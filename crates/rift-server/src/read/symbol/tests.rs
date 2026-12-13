@@ -224,7 +224,7 @@ fn a_miss_needs_complete_identity_coverage() -> TestResult {
 }
 
 fn insufficient() -> SymbolPresence {
-    SymbolPresence::Unavailable(SymbolUnavailableReason::InsufficientCoverage)
+    SymbolPresence::Unavailable(SymbolUnavailableReason::NoResultsFound)
 }
 
 #[test]
@@ -286,8 +286,8 @@ fn rust_miss(service: &ReadService) -> TestResult<SymbolPresence> {
     )
 }
 
-// Declarations in binary targets carry no identity; they used to mark Rust coverage
-// incomplete and turn every exact miss in such a package into `InsufficientCoverage`.
+// Declarations in binary targets carry no identity; an exact miss in such a package
+// still answers missing.
 #[test]
 fn a_rust_miss_beside_binary_targets_answers_missing() -> TestResult {
     let directory = tempfile::tempdir()?;

@@ -6,8 +6,8 @@ use rift_protocol::{
     read::{Pagination, SOURCE_READ_BYTES_MAX},
     symbol_read::{
         CandidateSymbol, SYMBOL_MAX_RESULTS, SYMBOL_SOURCES_MAX, SymbolBinding, SymbolCandidate,
-        SymbolCandidatesCoverage, SymbolCandidatesParams, SymbolCandidatesResult, SymbolSource,
-        SymbolSourceInclude, SymbolUnavailableReason,
+        SymbolCandidatesParams, SymbolCandidatesResult, SymbolSource, SymbolSourceInclude,
+        SymbolUnavailableReason,
     },
 };
 use std::collections::BTreeMap;
@@ -185,6 +185,12 @@ impl SymbolCandidateCatalog {
         }
         Ok(self)
     }
+    /// Whether every declaration of the address's language has identity, so the
+    /// candidates found are all of them.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        self.complete
+    }
     /// Retained locator metadata. Response cuts never remove entries from this inventory.
     pub fn contributions(&self) -> impl Iterator<Item = &CandidateContribution> {
         self.contributions.iter()
@@ -197,17 +203,6 @@ impl SymbolCandidateCatalog {
         self.contributions
             .iter()
             .filter(move |row| &row.identity == identity)
-    }
-    /// Resolves selected candidate identities for later graph reads.
-    ///
-    /// # Errors
-    /// Refuses a source or complete binding that selects no contribution, or an empty selection
-    /// that incomplete coverage cannot prove absent.
-    pub fn identities(
-        &self,
-        request: &SymbolCandidatesParams,
-    ) -> Result<Vec<&SymbolCandidateIdentity>, SymbolUnavailableReason> {
-        Ok(self.selected(request, None)?.keys().copied().collect())
     }
     /// Reads selected candidates without dropping retained locator metadata.
     #[must_use]
@@ -240,7 +235,6 @@ impl SymbolCandidateCatalog {
             fqdn: request.fqdn.clone(),
             candidates,
             pagination,
-            coverage: (!self.complete).then_some(SymbolCandidatesCoverage::Incomplete),
         };
         rift_protocol::message::encode_bounded(&answer, byte_limit)
             .map_err(|_| SymbolUnavailableReason::ResultBound)?;
@@ -285,13 +279,13 @@ impl SymbolCandidateCatalog {
         }
         // Found candidates are positive evidence; incomplete coverage refuses only absence.
         if selected.is_empty() && !self.complete {
-            return Err(SymbolUnavailableReason::InsufficientCoverage);
+            return Err(SymbolUnavailableReason::NoResultsFound);
         }
         if selected.values().any(|rows| {
             rows.split_first()
                 .is_some_and(|(first, rest)| rest.iter().any(|row| row.symbol != first.symbol))
         }) {
-            return Err(SymbolUnavailableReason::InsufficientCoverage);
+            return Err(SymbolUnavailableReason::NoResultsFound);
         }
         Ok(selected)
     }
@@ -319,7 +313,7 @@ fn project(
                 documentation: Vec::new(),
             });
         if selected.origin != source.origin {
-            return Err(SymbolUnavailableReason::InsufficientCoverage);
+            return Err(SymbolUnavailableReason::NoResultsFound);
         }
         if signatures {
             append_unique(&mut selected.signatures, &source.signatures);

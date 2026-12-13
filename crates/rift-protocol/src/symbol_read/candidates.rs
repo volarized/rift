@@ -225,15 +225,6 @@ pub struct SymbolCandidate {
     pub sources: Vec<SymbolSource>,
 }
 
-/// What found candidates prove about the other candidates of their address.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SymbolCandidatesCoverage {
-    /// Some declarations of this address's language lack identity, so other candidates
-    /// may exist. The listed candidates stand.
-    Incomplete,
-}
-
 /// Candidates, proven absence, or explicit selection unavailability.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
@@ -255,10 +246,6 @@ pub enum SymbolCandidatesResult {
         candidates: Vec<SymbolCandidate>,
         /// Candidate page and total after source and full binding selection.
         pagination: Pagination,
-        /// Present when other candidates may exist beside those found; absent when the
-        /// listed candidates are all of them.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        coverage: Option<SymbolCandidatesCoverage>,
     },
 }
 
@@ -272,10 +259,8 @@ impl SymbolCandidatesResult {
                 fqdn,
                 candidates,
                 pagination,
-                coverage,
             } => {
                 fqdn == &request.fqdn
-                    && (coverage.is_none() || pagination.total > 0)
                     && request.page > 0
                     && (1..=SYMBOL_MAX_RESULTS).contains(&request.max_results)
                     && pagination
@@ -347,7 +332,6 @@ mod tests {
         for value in [
             serde_json::json!({"fqdn":address,"candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}),
             serde_json::json!({"fqdn":address,"outcome":"unavailable","reason":"selection"}),
-            serde_json::json!({"fqdn":address,"candidates":[],"pagination":{"page":2,"pages":1,"max_results":10,"total":1},"coverage":"incomplete"}),
         ] {
             assert!(validator.is_valid(&value), "{value}");
             let decoded: SymbolCandidatesResult =
@@ -357,22 +341,6 @@ mod tests {
         let mixed = serde_json::json!({"fqdn":address,"candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0},"outcome":"unavailable","reason":"selection"});
         assert!(!validator.is_valid(&mixed));
         assert!(serde_json::from_value::<SymbolCandidatesResult>(mixed).is_err());
-    }
-
-    #[test]
-    fn incomplete_coverage_accompanies_found_candidates_only() {
-        let request: SymbolCandidatesParams = serde_json::from_value(
-            serde_json::json!({"fqdn":"rift://symbol/typescript/app#parse","page":2}),
-        )
-        .expect("request");
-        let answer = |total| SymbolCandidatesResult::Candidates {
-            fqdn: request.fqdn.clone(),
-            candidates: Vec::new(),
-            pagination: Pagination::new(2, request.max_results, total),
-            coverage: Some(SymbolCandidatesCoverage::Incomplete),
-        };
-        assert!(answer(1).is_valid_for_request(&request));
-        assert!(!answer(0).is_valid_for_request(&request));
     }
 
     #[test]

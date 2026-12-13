@@ -227,6 +227,10 @@ The answer holds one entry per address, in request order. Each entry contains in
 candidates. TypeScript overloads and merged declarations contribute sources to one candidate;
 independent declarations remain separate.
 
+`symbols` answers declarations of programming languages, which have public symbol addresses.
+Markdown headings and JSON, YAML, and TOML keys belong to their file and have no symbol
+address; find them with [`search`](#tool-search).
+
 <ReadExample name="local-symbol" />
 
 Use `include: ["signatures", "documentation"]` to request authored metadata. Each source keeps
@@ -257,11 +261,10 @@ candidate's sources. Several independent candidates can share one address, such 
 
 <ReadExample name="multi-declaration-next" />
 
-A completed selection with no candidates proves absence. When some declarations of the
-address's language lack identity, found candidates still answer with `coverage: "incomplete"`:
-other candidates may exist. With no candidate found, that gap leaves the entry
-unavailable. An unavailable entry carries the requested `fqdn` and a typed `reason`, including
-insufficient coverage or a refused selection.
+A completed selection with no candidates proves absence and answers an empty list. When the
+server cannot prove absence and finds no candidate, the entry is unavailable with
+`no_results_found`; candidates that are found always answer. An unavailable entry carries the
+requested `fqdn` and a typed `reason`, such as `no_results_found` or a refused selection.
 A conflicting source and binding cannot establish absence.
 The result's `revision` names the publication shared by candidates and proven absence.
 
@@ -361,10 +364,9 @@ See [Index](/docs/developer/architecture#index) for local updates.
 RDF triples for a graph query. `page` and `max_results` select answer rows. `symbols`
 reads select candidates with the same pair at the reported revision.
 
-A query over the captured inventory answers from partly covered facts. An empty result, a false
-`ASK`, a count, a negation, or an `OPTIONAL` requires complete coverage. The server returns
-`outcome: "unavailable"` with `insufficient_coverage` when that coverage is missing. Run
-`rift server logs` to inspect missing facts or preparation still in progress.
+An empty result, a false `ASK`, a count, a negation, or an `OPTIONAL` needs every fact it
+selects. When the server cannot establish such an answer, it returns `outcome: "unavailable"`
+with `no_results_found`. Run `rift server logs` to inspect the facts it lacked.
 
 The proxy returns text by default. Start `rift mcp --output=all` for structured
 results and output schemas. The map then carries both compact text and JSON.

@@ -516,11 +516,11 @@ fn search() -> Value {
                     "application/json": {
                         "schema": { "$ref": "#/components/schemas/SearchUnavailable" },
                         "examples": {
-                            "insufficient_coverage": {
+                            "no_results_found": {
                                 "summary": "Required edge coverage is unavailable",
                                 "value": {
                                     "outcome": "unavailable",
-                                    "reason": "insufficient_coverage",
+                                    "reason": "no_results_found",
                                 },
                             },
                         },
@@ -594,11 +594,11 @@ fn edges() -> Value {
                     "application/json": {
                         "schema": { "$ref": "#/components/schemas/SearchUnavailable" },
                         "examples": {
-                            "insufficient_coverage": {
+                            "no_results_found": {
                                 "summary": "Required edge coverage is unavailable",
                                 "value": {
                                     "outcome": "unavailable",
-                                    "reason": "insufficient_coverage",
+                                    "reason": "no_results_found",
                                 },
                             },
                         },
@@ -668,7 +668,7 @@ fn flows() -> Value {
 fn symbols() -> Value {
     json!({
         "summary": "Read one logical symbol or a list.",
-        "description": "Reads one exact logical symbol, or each of a list of distinct symbols, obtained from discovery or another read. The answer holds one entry per requested address, in request order: `found`, `missing` when the completely searched release holds no such symbol, or `unavailable` with its reason. The caller selects each entry's declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `insufficient_coverage` when it cannot establish that history.",
+        "description": "Reads one exact logical symbol, or each of a list of distinct symbols, obtained from discovery or another read. The answer holds one entry per requested address, in request order: `found`, `missing` when the completely searched release holds no such symbol, or `unavailable` with its reason. The caller selects each entry's declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `no_results_found` when it cannot establish that history.",
         "requestBody": {
             "description": "Reads one exact logical symbol, or each of a list, obtained from discovery or another read.",
             "required": true,
@@ -751,7 +751,7 @@ fn sources() -> Value {
                         "syntax": [{"unit":unit,"contribution":uri,"range":{"start":0,"end":12},"language":"rust","kind":"function_item","kinds":["declaration","definition"],"index":0}]
                     }},
                     "positions": {"value": {"results":[{"outcome":"found","position":position,"fqdn":"rift://symbol/rust/demo#f","kind":"function","target_source":uri}]}},
-                    "unavailable": {"value": {"outcome":"unavailable","reason":"insufficient_coverage"}}
+                    "unavailable": {"value": {"outcome":"unavailable","reason":"no_results_found"}}
                 }
             }}
         }}

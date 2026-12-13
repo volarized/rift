@@ -3,8 +3,8 @@
 mod candidates;
 pub use candidates::{
     CandidateSymbol, SYMBOL_BINDING_BYTES_MAX, SYMBOL_BINDING_FACTS_MAX, SYMBOL_SOURCES_MAX,
-    SymbolBinding, SymbolCandidate, SymbolCandidatesCoverage, SymbolCandidatesParams,
-    SymbolCandidatesResult, SymbolSource, SymbolSourceInclude,
+    SymbolBinding, SymbolCandidate, SymbolCandidatesParams, SymbolCandidatesResult, SymbolSource,
+    SymbolSourceInclude,
 };
 
 use schemars::JsonSchema;
@@ -545,8 +545,8 @@ pub enum SymbolUnavailableReason {
     ReadFailed,
     /// The publication failed validation.
     CorruptPublication,
-    /// Accepted facts do not cover this exact selection.
-    InsufficientCoverage,
+    /// The read found nothing it can answer for this exact selection.
+    NoResultsFound,
     /// The requested captured view expired or was explicitly removed.
     ViewExpired,
     /// The captured view belongs to another workspace or scope mapping.
@@ -564,7 +564,7 @@ pub enum SymbolUnavailableReason {
     {
         "outcome": "unavailable",
         "fqdn": "rift://symbol/local/~/rust/app/parser#parse",
-        "reason": "insufficient_coverage"
+        "reason": "no_results_found"
     }
 ]))]
 pub enum ExactSymbolResult {

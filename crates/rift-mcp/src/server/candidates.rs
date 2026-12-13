@@ -49,12 +49,12 @@ pub(crate) fn retrieval_publication(
         .and_then(|meta| meta.0.get(RETRIEVAL_PUBLICATION_KEY))
         .ok_or_else(|| {
             crate::global::publication_failure(
-                rift_protocol::context::SelectionUnavailable::InsufficientCoverage,
+                rift_protocol::context::SelectionUnavailable::EvidenceAbsent,
             )
         })?;
     serde_json::from_value(value.clone()).map_err(|_| {
         crate::global::publication_failure(
-            rift_protocol::context::SelectionUnavailable::InsufficientCoverage,
+            rift_protocol::context::SelectionUnavailable::EvidenceAbsent,
         )
     })
 }
@@ -315,7 +315,7 @@ impl RiftMcp {
             serde_json::from_slice::<SavedResponse>(&row.bytes)
         }) else {
             return Err(read_failure(crate::global::publication_failure(
-                rift_protocol::context::SelectionUnavailable::InsufficientCoverage,
+                rift_protocol::context::SelectionUnavailable::EvidenceAbsent,
             )));
         };
         let saved = saved.map_err(transport_failure)?;
@@ -327,7 +327,7 @@ impl RiftMcp {
             .map(PublicationAgreement::Read)
             .ok_or_else(|| {
                 read_failure(crate::global::publication_failure(
-                    rift_protocol::context::SelectionUnavailable::InsufficientCoverage,
+                    rift_protocol::context::SelectionUnavailable::EvidenceAbsent,
                 ))
             })
     }

@@ -3192,7 +3192,6 @@ fn source_symbols(page: &SymbolSyntaxPage) -> rift_protocol::mcp_symbol::Symbols
                 sources,
             }],
             pagination: page.pagination.clone(),
-            coverage: None,
         }],
         warnings: page.warnings.clone(),
     }
@@ -3881,27 +3880,19 @@ fn edges_render_groups_each_symbol_under_in_and_out() {
 fn canonical_read_render_keeps_missing_and_unavailable_distinct() {
     use rift_protocol::{
         identity::SymbolAddress,
-        symbol_read::{SymbolCandidatesCoverage, SymbolCandidatesResult, SymbolUnavailableReason},
+        symbol_read::{SymbolCandidatesResult, SymbolUnavailableReason},
     };
     let fqdn = SymbolAddress::parse("rift://symbol/rust/app/a#A").expect("public address");
     let missing = SymbolCandidatesResult::Candidates {
         fqdn: fqdn.clone(),
         candidates: Vec::new(),
         pagination: Pagination::new(1, 10, 0),
-        coverage: None,
-    };
-    let partial = SymbolCandidatesResult::Candidates {
-        fqdn: fqdn.clone(),
-        candidates: Vec::new(),
-        pagination: Pagination::new(2, 10, 1),
-        coverage: Some(SymbolCandidatesCoverage::Incomplete),
     };
     let unavailable = SymbolCandidatesResult::Unavailable {
         fqdn,
         reason: SymbolUnavailableReason::IndexPreparing,
     };
     assert_eq!(rendered(&missing), "rift://symbol/rust/app/a#A\n");
-    assert!(rendered(&partial).contains("coverage incomplete: other candidates may exist\n"));
     let text = rendered(&unavailable);
     assert!(text.contains("Indexing in progress, please try again in several seconds."));
     assert!(!text.contains("revision "));
@@ -4003,13 +3994,10 @@ fn a_preparing_read_without_counts_still_says_indexing_is_in_progress() {
 fn another_unavailable_reason_keeps_its_name_and_no_progress() {
     use rift_protocol::search_read::SearchUnavailable;
     use rift_protocol::symbol_read::SymbolUnavailableReason;
-    let reason = SymbolUnavailableReason::InsufficientCoverage;
+    let reason = SymbolUnavailableReason::NoResultsFound;
     let mut unavailable = unavailable_search(reason, vec![local_preparation(1, Some(2))]);
     unavailable.log_warnings();
-    assert_eq!(
-        rendered(&unavailable),
-        "unavailable | InsufficientCoverage\n"
-    );
+    assert_eq!(rendered(&unavailable), "unavailable | NoResultsFound\n");
     let SearchUnavailable::Unavailable { warnings, .. } = unavailable;
     assert!(
         warnings.is_empty(),

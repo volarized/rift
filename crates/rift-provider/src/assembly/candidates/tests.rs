@@ -158,12 +158,17 @@ fn metadata_byte_bound_preserves_locator_inventory_and_allows_omitted_sections()
     ));
     assert_eq!(catalog.contributions().count(), 1);
     assert_eq!(
-        catalog
-            .identities(&request)
+        identities(&catalog, &request)
             .expect("locator identity")
             .len(),
         1
     );
+}
+fn identities<'catalog>(
+    catalog: &'catalog SymbolCandidateCatalog,
+    request: &SymbolCandidatesParams,
+) -> Result<Vec<&'catalog SymbolCandidateIdentity>, SymbolUnavailableReason> {
+    Ok(catalog.selected(request, None)?.into_keys().collect())
 }
 fn candidates(answer: SymbolCandidatesResult) -> Vec<SymbolCandidate> {
     let SymbolCandidatesResult::Candidates { candidates, .. } = answer else {
@@ -228,7 +233,7 @@ fn identical_addresses_and_bytes_keep_full_bindings_and_internal_owners() {
     assert_eq!(candidates(catalog.read(&request)).len(), 3);
     request.source = Some(SourceAddress::parse(URI).expect("source"));
     request.binding = Some(left.binding.clone());
-    assert_eq!(catalog.identities(&request), Ok(vec![&left]));
+    assert_eq!(identities(&catalog, &request), Ok(vec![&left]));
     assert_eq!(candidates(catalog.read(&request)).len(), 1);
     request.binding = Some(
         SymbolBinding::new(BTreeMap::from([("module".into(), "reader".into())])).expect("partial"),
@@ -306,10 +311,7 @@ fn empty_inventory_distinguishes_coverage_failure_from_proven_absence() {
     assert!(candidates(SymbolCandidateCatalog::new(vec![], true).read(&request)).is_empty());
     assert_eq!(
         SymbolCandidateCatalog::new(vec![], false).read(&request),
-        SymbolCandidatesResult::unavailable(
-            &request,
-            SymbolUnavailableReason::InsufficientCoverage
-        )
+        SymbolCandidatesResult::unavailable(&request, SymbolUnavailableReason::NoResultsFound)
     );
 }
 #[test]
@@ -326,25 +328,8 @@ fn found_candidates_answer_under_incomplete_coverage() {
     let request = request();
     let answer = catalog.read(&request);
     assert!(answer.is_valid_for_request(&request), "{answer:?}");
-    let SymbolCandidatesResult::Candidates {
-        candidates,
-        coverage,
-        ..
-    } = answer
-    else {
-        panic!("candidate answer: {answer:?}")
-    };
-    assert_eq!(candidates.len(), 1);
-    assert_eq!(
-        coverage,
-        Some(rift_protocol::symbol_read::SymbolCandidatesCoverage::Incomplete)
-    );
-    let SymbolCandidatesResult::Candidates { coverage, .. } =
-        SymbolCandidateCatalog::new(catalog.contributions.clone(), true).read(&request)
-    else {
-        panic!("complete candidate answer")
-    };
-    assert_eq!(coverage, None);
+    assert!(!catalog.is_complete());
+    assert_eq!(candidates(answer).len(), 1);
 }
 #[test]
 fn fileless_metadata_keeps_original_origin_without_requiring_bytes() {
@@ -399,7 +384,7 @@ fn java_overloads_and_jpms_modules_keep_separate_candidate_identities() {
     request.fqdn =
         SymbolAddress::parse("rift://symbol/java/com/acme#Parser/parse").expect("address");
     assert_eq!(candidates(catalog.read(&request)).len(), 3);
-    let identities = catalog.identities(&request).expect("graph identities");
+    let identities = identities(&catalog, &request).expect("graph identities");
     assert_ne!(identities[0], identities[1]);
     assert_ne!(identities[1], identities[2]);
 }

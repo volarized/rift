@@ -79,7 +79,7 @@ impl ReadService {
             Err(error) if error.slug() == errors::server::read_unavailable::SLUG => {
                 return Ok(SymbolCandidatesResult::unavailable(
                     request,
-                    SymbolUnavailableReason::InsufficientCoverage,
+                    SymbolUnavailableReason::NoResultsFound,
                 ));
             }
             Err(error) => return Err(error),
@@ -99,7 +99,17 @@ impl ReadService {
                 SymbolUnavailableReason::Selection,
             ));
         };
-        Ok(catalog.read(request))
+        let answer = catalog.read(request);
+        if !catalog.is_complete() && matches!(answer, SymbolCandidatesResult::Candidates { .. }) {
+            // Found candidates answer; the coverage gap behind them is an operator condition.
+            rift_tracing::warn!(
+                component = "server",
+                operation = "symbols",
+                fqdn = request.fqdn.as_str(),
+                "declarations of this language lack identity, so other candidates may exist"
+            );
+        }
+        Ok(answer)
     }
 
     /// Establishes whether the served project tree holds `id`, at `revision` when named.
@@ -126,7 +136,7 @@ impl ReadService {
         Ok(if found {
             SymbolPresence::Found(served)
         } else {
-            SymbolPresence::Unavailable(SymbolUnavailableReason::InsufficientCoverage)
+            SymbolPresence::Unavailable(SymbolUnavailableReason::NoResultsFound)
         })
     }
 }

@@ -2468,10 +2468,7 @@ async fn search_calls_keep_local_and_captured_runtime_targets_without_a_global_c
         tool_request("search", &json!({"query":format!("ASK {{ <{caller}> :calls ?t FILTER NOT EXISTS {{ ?t :calls ?other }} }}")})),
     )
     .await?;
-    assert_eq!(
-        continuation["reason"], "insufficient_coverage",
-        "{continuation}"
-    );
+    assert_eq!(continuation["reason"], "no_results_found", "{continuation}");
     client.cancel().await?;
     Ok(())
 }

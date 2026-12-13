@@ -9,7 +9,7 @@ use rift_protocol::read::{
     TraversalDirection,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
-use rift_protocol::symbol_read::{SymbolCandidatesCoverage, SymbolCandidatesResult};
+use rift_protocol::symbol_read::SymbolCandidatesResult;
 
 use super::facts::{
     Facts, author_of, block_of, cut_hash, date_of, describe, location, spaced_name,
@@ -262,12 +262,8 @@ pub(super) fn canonical(
             fqdn,
             candidates,
             pagination,
-            coverage,
         } => {
             out.raw_line(0, fqdn.as_str())?;
-            if let Some(SymbolCandidatesCoverage::Incomplete) = coverage {
-                out.raw_line(0, "coverage incomplete: other candidates may exist")?;
-            }
             if pagination.pages > 0 || pagination.page > 1 {
                 out.raw_line(
                     0,

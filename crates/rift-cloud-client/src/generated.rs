@@ -3301,8 +3301,8 @@ pub enum SymbolUnavailableReason {
     ReadFailed,
     /// The publication failed validation.
     CorruptPublication,
-    /// Accepted facts do not cover this exact selection.
-    InsufficientCoverage,
+    /// The read found nothing it can answer for this exact selection.
+    NoResultsFound,
     /// The requested captured view expired or was explicitly removed.
     ViewExpired,
     /// The captured view belongs to another workspace or scope mapping.
@@ -3319,7 +3319,7 @@ impl core::fmt::Display for SymbolUnavailableReason {
             Self::IndexPreparing => write!(f, "index_preparing"),
             Self::ReadFailed => write!(f, "read_failed"),
             Self::CorruptPublication => write!(f, "corrupt_publication"),
-            Self::InsufficientCoverage => write!(f, "insufficient_coverage"),
+            Self::NoResultsFound => write!(f, "no_results_found"),
             Self::ViewExpired => write!(f, "view_expired"),
             Self::ViewContext => write!(f, "view_context"),
             Self::ResultBound => write!(f, "result_bound"),
@@ -3338,7 +3338,7 @@ impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
             "index_preparing" => Ok(SymbolUnavailableReason::IndexPreparing),
             "read_failed" => Ok(SymbolUnavailableReason::ReadFailed),
             "corrupt_publication" => Ok(SymbolUnavailableReason::CorruptPublication),
-            "insufficient_coverage" => Ok(SymbolUnavailableReason::InsufficientCoverage),
+            "no_results_found" => Ok(SymbolUnavailableReason::NoResultsFound),
             "view_expired" => Ok(SymbolUnavailableReason::ViewExpired),
             "view_context" => Ok(SymbolUnavailableReason::ViewContext),
             "result_bound" => Ok(SymbolUnavailableReason::ResultBound),
@@ -3352,7 +3352,7 @@ impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
                             "index_preparing",
                             "read_failed",
                             "corrupt_publication",
-                            "insufficient_coverage",
+                            "no_results_found",
                             "view_expired",
                             "view_context",
                             "result_bound",
@@ -4856,7 +4856,7 @@ pub enum SearchPackagesResponse {
     ///default: Unknown response
     Unknown,
 }
-/// Reads one exact logical symbol, or each of a list of distinct symbols, obtained from discovery or another read. The answer holds one entry per requested address, in request order: `found`, `missing` when the completely searched release holds no such symbol, or `unavailable` with its reason. The caller selects each entry's declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `insufficient_coverage` when it cannot establish that history.
+/// Reads one exact logical symbol, or each of a list of distinct symbols, obtained from discovery or another read. The answer holds one entry per requested address, in request order: `found`, `missing` when the completely searched release holds no such symbol, or `unavailable` with its reason. The caller selects each entry's declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `no_results_found` when it cannot establish that history.
 #[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
 pub struct SymbolsRequest {
     /// Reads one exact logical symbol, or each of a list, obtained from discovery or another read.

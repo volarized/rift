@@ -2330,9 +2330,8 @@ impl RiftMcp {
     /// `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
     /// `exclude` lists for several globs.
     ///
-    /// A query over the captured inventory answers from partly covered facts. A query whose
-    /// answer needs every fact answers `unavailable` with `insufficient_coverage` when the
-    /// selected coverage cannot establish that answer. A bound ends the answer with the rows
+    /// A query whose answer needs every fact it selects answers `unavailable` with
+    /// `no_results_found` when the server cannot establish that answer. A bound ends the answer with the rows
     /// it reached. The server records read warnings and bounds in its logs.
     #[tool(name = "search")]
     async fn search_query(
@@ -8638,7 +8637,7 @@ done
             let warnings = match result {
                 QueryReadResult::Results(answer) if whole_inventory => answer.warnings,
                 QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::InsufficientCoverage,
+                    reason: SymbolUnavailableReason::NoResultsFound,
                     warnings,
                     ..
                 }) if !whole_inventory => warnings,
@@ -8742,7 +8741,7 @@ done
                     result.warnings
                 }
                 QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::InsufficientCoverage,
+                    reason: SymbolUnavailableReason::NoResultsFound,
                     warnings,
                     ..
                 }) if !partial_rows => warnings,

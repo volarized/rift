@@ -74,17 +74,8 @@ async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {
         let symbol = &read["symbols"][0];
         assert_eq!(symbol["fqdn"], request["fqdn"], "{symbol}");
         assert_eq!(symbol["pagination"]["total"], 1, "{symbol}");
-        // The broken Python file leaves Python coverage incomplete: found Python
-        // candidates still answer, marked that others may exist.
-        let python = std::path::Path::new(path)
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("py"));
-        let coverage = if python {
-            serde_json::json!("incomplete")
-        } else {
-            serde_json::Value::Null
-        };
-        assert_eq!(symbol["coverage"], coverage, "{symbol}");
+        // The broken Python file leaves Python coverage incomplete; found Python
+        // candidates still answer in full.
         let candidate = &symbol["candidates"][0];
         assert_eq!(candidate["symbol"]["name"], name, "{symbol}");
         assert_eq!(candidate["symbol"]["fqdn"], request["fqdn"], "{symbol}");

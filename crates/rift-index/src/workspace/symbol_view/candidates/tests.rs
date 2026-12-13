@@ -150,7 +150,7 @@ fn typescript_enum_groups_require_full_bindings_and_keep_unrelated_kinds_separat
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].binding, selected.binding);
         assert_eq!(candidates[0].sources.len(), 1);
-        let identities = catalog.identities(&selected).expect("selected identity");
+        let identities = selected_identities(&catalog, &selected);
         assert_eq!(identities.len(), 1);
         let members = catalog
             .candidate_contributions(identities[0])
@@ -213,7 +213,7 @@ fn admitted_java_overloads_and_jpms_bindings_keep_candidates_and_graph_identity(
     let mut selected = request.clone();
     selected.source = Some(candidates[0].sources[0].uri.clone());
     selected.binding = candidates[0].binding.clone();
-    let identities = catalog.identities(&selected).expect("stable selection");
+    let identities = selected_identities(&catalog, &selected);
     assert_eq!(identities.len(), 1);
     let members = catalog
         .candidate_contributions(identities[0])
@@ -283,7 +283,7 @@ fn established_identity_without_presentation_cannot_prove_absence() {
     assert!(matches!(
         catalog.read(&request),
         SymbolCandidatesResult::Unavailable {
-            reason: rift_protocol::symbol_read::SymbolUnavailableReason::InsufficientCoverage,
+            reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
             ..
         }
     ));
@@ -380,7 +380,7 @@ fn typescript_enum_sources_and_namespace_keep_one_candidate_after_source_selecti
         assert_eq!(candidates.len(), 1, "namespace={namespace}");
         assert_eq!(pagination.total, 1);
         assert_eq!(candidates[0].sources.len(), if namespace { 3 } else { 2 });
-        let identities = catalog.identities(&request).expect("candidate identity");
+        let identities = selected_identities(&catalog, &request);
         assert_eq!(identities.len(), 1);
         let view = index.symbol_view().expect("captured publication");
         for source in &candidates[0].sources {
@@ -402,10 +402,7 @@ fn typescript_enum_sources_and_namespace_keep_one_candidate_after_source_selecti
                 candidates[0].sources.as_slice(),
                 std::slice::from_ref(source)
             );
-            assert_eq!(
-                catalog.identities(&selected).expect("selected identity"),
-                identities
-            );
+            assert_eq!(selected_identities(&catalog, &selected), identities);
             let members = catalog
                 .candidate_contributions(identities[0])
                 .filter(|member| selected.accepts_source(&member.source().uri))
@@ -569,7 +566,7 @@ fn incomplete_tsx_identity_coverage_refuses_semantic_typescript_absence() {
     assert!(matches!(
         result,
         SymbolCandidatesResult::Unavailable {
-            reason: rift_protocol::symbol_read::SymbolUnavailableReason::InsufficientCoverage,
+            reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
             ..
         }
     ));
@@ -591,4 +588,26 @@ fn complete_catalog(
 ) -> Result<rift_provider::SymbolCandidateCatalog, RiftError> {
     let positions = super::CandidateReads::default().positions(graph, address)?;
     catalog(graph, address, &positions, true, &BTreeMap::new())
+}
+
+/// Candidate identities whose contributions `request` selects, in candidate order.
+fn selected_identities<'catalog>(
+    catalog: &'catalog rift_provider::SymbolCandidateCatalog,
+    request: &SymbolCandidatesParams,
+) -> Vec<&'catalog SymbolCandidateIdentity> {
+    let mut selected = catalog
+        .contributions()
+        .filter(|row| {
+            row.address() == &request.fqdn
+                && request
+                    .binding
+                    .as_ref()
+                    .is_none_or(|binding| binding == row.identity().binding())
+                && request.accepts_source(&row.source().uri)
+        })
+        .map(CandidateContribution::identity)
+        .collect::<Vec<_>>();
+    selected.sort();
+    selected.dedup();
+    selected
 }
