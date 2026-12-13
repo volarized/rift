@@ -71,7 +71,41 @@ impl ShippedLanguage {
     /// The wire identity this variant spells.
     #[must_use]
     pub fn language(self) -> Language {
-        let (name, dialect) = match self {
+        let (name, dialect) = self.spelling();
+        Language {
+            name: name.to_owned(),
+            dialect: dialect.map(str::to_owned),
+        }
+    }
+
+    /// The shipped variant `language` spells, if this build ships it.
+    #[must_use]
+    pub fn of(language: &Language) -> Option<Self> {
+        Self::VARIANTS.iter().copied().find(|variant| {
+            let (name, dialect) = variant.spelling();
+            language.name == name && language.dialect.as_deref() == dialect
+        })
+    }
+
+    /// Whether the variant is a member of the ECMAScript family: JavaScript (JSX
+    /// included), TypeScript, or TSX.
+    #[must_use]
+    pub const fn is_ecmascript(self) -> bool {
+        matches!(
+            self,
+            Self::JavaScript | Self::TypeScript | Self::TypeScriptTsx
+        )
+    }
+
+    /// The language name this variant spells on the wire, without its dialect.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        self.spelling().0
+    }
+
+    /// The language name and dialect this variant spells on the wire.
+    const fn spelling(self) -> (&'static str, Option<&'static str>) {
+        match self {
             Self::Rust => ("rust", None),
             Self::JavaScript => ("javascript", None),
             Self::TypeScript => ("typescript", None),
@@ -92,10 +126,6 @@ impl ShippedLanguage {
             Self::Cpp => ("cpp", None),
             Self::Cython => ("cython", None),
             Self::Jsonc => ("jsonc", None),
-        };
-        Language {
-            name: name.to_owned(),
-            dialect: dialect.map(str::to_owned),
         }
     }
 
@@ -341,6 +371,20 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    #[test]
+    fn every_variant_reads_back_from_its_wire_identity() {
+        for variant in ShippedLanguage::VARIANTS {
+            assert_eq!(ShippedLanguage::of(&variant.language()), Some(*variant));
+        }
+        let unshipped = Language {
+            name: "typescript".to_owned(),
+            dialect: Some("angular".to_owned()),
+        };
+        assert_eq!(ShippedLanguage::of(&unshipped), None);
+        assert!(ShippedLanguage::TypeScriptTsx.is_ecmascript());
+        assert!(!ShippedLanguage::Python.is_ecmascript());
+    }
 
     #[test]
     fn test_definitions_cover_every_shipped_language_exactly_once() {

@@ -12,6 +12,7 @@ pub(super) use rust_late::{
     AfterExtern as LateAfterExtern, Before as LateBefore, Recovered, RustLate,
 };
 
+use rift_syntax::ShippedLanguage;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -984,12 +985,17 @@ struct PrimaryLanguages {
 }
 
 impl PrimaryLanguages {
-    fn for_language(&mut self, language: &str) -> Option<&mut PrimaryMeasurements> {
-        match language {
-            "javascript" => Some(&mut self.javascript),
-            "typescript" => Some(&mut self.typescript),
-            "rust" => Some(&mut self.rust),
-            "python" => Some(&mut self.python),
+    fn for_language(
+        &mut self,
+        language: Option<ShippedLanguage>,
+    ) -> Option<&mut PrimaryMeasurements> {
+        match language? {
+            ShippedLanguage::JavaScript => Some(&mut self.javascript),
+            ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx => {
+                Some(&mut self.typescript)
+            }
+            ShippedLanguage::Rust => Some(&mut self.rust),
+            ShippedLanguage::Python => Some(&mut self.python),
             _ => None,
         }
     }
@@ -1022,7 +1028,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             .0
             .iter()
             .map(|(&path, file)| {
-                if file.document.facts.language().name == "rust" {
+                if file.language == Some(ShippedLanguage::Rust) {
                     rust_paths.push(file.document.path.clone());
                 }
                 let held = previous
@@ -1128,9 +1134,9 @@ impl<'index, 'source> Replay<'index, 'source> {
         edge_calls: &BTreeMap<rift_core::SourceUnitId, EdgeCallCoverage>,
     ) -> FileOutput<'source> {
         let path = file.document.path;
-        let context_matches = match file.document.facts.language().name.as_str() {
-            "javascript" | "typescript" => Some(self.javascript_matches),
-            "rust" if self.current.rust.is_some() => Some(self.rust_matches),
+        let context_matches = match file.language {
+            Some(language) if language.is_ecmascript() => Some(self.javascript_matches),
+            Some(ShippedLanguage::Rust) if self.current.rust.is_some() => Some(self.rust_matches),
             _ => None,
         };
         let Some(context_matches) =
@@ -1183,10 +1189,7 @@ impl<'index, 'source> Replay<'index, 'source> {
 
     /// Counts which computed files produced rows without collecting per-file traces.
     pub(super) fn observe_primary(&mut self, file: &File<'_>, output: &FileOutput<'_>) {
-        let Some(measures) = self
-            .primary
-            .for_language(file.document.facts.language().name.as_str())
-        else {
+        let Some(measures) = self.primary.for_language(file.language) else {
             return;
         };
         match output {
@@ -1406,7 +1409,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         } else {
             self.recomputed_work = self.recomputed_work.saturating_add(used);
         }
-        let rust = file.document.facts.language().name == "rust";
+        let rust = file.language == Some(ShippedLanguage::Rust);
         self.reused_rust += usize::from(reused && rust);
         self.rust_recomputed += usize::from(!reused && rust);
         self.reused += usize::from(reused);
@@ -1422,10 +1425,11 @@ impl<'index, 'source> Replay<'index, 'source> {
             {
                 Entry::compact_units(&mut entry, &self.checks.units);
             }
-            if matches!(
-                file.document.facts.language().name.as_str(),
-                "javascript" | "typescript"
-            ) {
+            if file
+                .document
+                .language()
+                .is_some_and(ShippedLanguage::is_ecmascript)
+            {
                 self.ecmascript_tier.offer(path, &entry);
             }
             if self.admit(path, Pass::Primary, &mut entry, 0, false) {
@@ -1548,10 +1552,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         let mut omitted_packed_bytes = 0_usize;
         for (path, entry) in &self.current.entries {
             let file = &self.index.files.0[path.as_str()];
-            if let Some(measures) = self
-                .primary
-                .for_language(file.document.facts.language().name.as_str())
-            {
+            if let Some(measures) = self.primary.for_language(file.language) {
                 measures.retained += 1;
             }
             if let Some(anchor) = &entry.primary_rows {
@@ -1791,7 +1792,7 @@ impl StaticReplay {
         let mut prior = self.rust_paths.iter();
         let complete = files
             .values()
-            .filter(|file| file.document.facts.language().name == "rust")
+            .filter(|file| file.language == Some(ShippedLanguage::Rust))
             .all(|file| {
                 prior.next().is_some_and(|path| {
                     path == file.document.path
@@ -1842,7 +1843,7 @@ impl StaticReplay {
         let mut prior = self.rust_paths.iter();
         let complete = files
             .values()
-            .filter(|file| file.document.facts.language().name == "rust")
+            .filter(|file| file.language == Some(ShippedLanguage::Rust))
             .all(|file| {
                 prior.next().is_some_and(|path| {
                     path == file.document.path

@@ -20,6 +20,7 @@ pub(super) use initializers::{InitializerCalls, InitializerLibrary};
 pub(super) use names::ReassignedLocalRead;
 pub(super) use references::PythonNameSites;
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::read::SymbolKind;
@@ -72,7 +73,7 @@ impl EdgePythonModules {
         let mut stubs = BTreeMap::new();
         for file in files
             .values()
-            .filter(|file| file.document.facts.language().name == "python")
+            .filter(|file| file.language == Some(ShippedLanguage::Python))
         {
             if !work.charge() {
                 return None;

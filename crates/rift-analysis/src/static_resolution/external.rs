@@ -7,6 +7,7 @@
 //! the import form, the runtime declaration inventory, or an admitted dependency publication.
 
 use rift_syntax::EcmaScriptExtension;
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{DeclarationBinding, ReferenceRole, SourceRange, SourceUnitId};
@@ -548,7 +549,7 @@ fn npm_entry_language(manifest: &serde_json::Value, work: &mut Work) -> Option<&
         .and_then(PackageFileFields::declared_types)
         .is_some()
     {
-        return Some("typescript");
+        return Some(ShippedLanguage::TypeScript.name());
     }
     let mut pending = [PackageFileField::Main.name(), "module", "exports"]
         .iter()
@@ -564,14 +565,14 @@ fn npm_entry_language(manifest: &serde_json::Value, work: &mut Work) -> Option<&
                     .iter()
                     .any(|suffix| path.ends_with(suffix.as_str())) =>
             {
-                return Some("typescript");
+                return Some(ShippedLanguage::TypeScript.name());
             }
             serde_json::Value::Array(entries) => pending.extend(entries),
             serde_json::Value::Object(entries) => pending.extend(entries.values()),
             _ => {}
         }
     }
-    Some("javascript")
+    Some(ShippedLanguage::JavaScript.name())
 }
 
 fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Work) -> Option<()> {
@@ -725,16 +726,18 @@ impl<'source> Index<'source> {
             return None;
         }
         let position = call.range.start;
-        match file.document.facts.language().name.as_str() {
-            "rust" => match call.callee {
+        match file.language {
+            Some(ShippedLanguage::Rust) => match call.callee {
                 StaticCallee::Direct | StaticCallee::Qualified => {
                     self.external_rust(file, call.callee_range, position, true, work)
                 }
                 _ => None,
             },
             // A callee that is not a plain dotted path spells no declaration.
-            "python" => self.external_python(file, file.text(call.callee_range)?, position, work),
-            "javascript" | "typescript" => {
+            Some(ShippedLanguage::Python) => {
+                self.external_python(file, file.text(call.callee_range)?, position, work)
+            }
+            Some(language) if language.is_ecmascript() => {
                 self.external_javascript(file, file.text(call.callee_range)?, position, work)
             }
             _ => None,
@@ -811,10 +814,14 @@ impl<'source> Index<'source> {
         if file.blocked(range.start, work) {
             return None;
         }
-        match file.document.facts.language().name.as_str() {
-            "rust" => self.external_rust(file, range, range.start, false, work),
-            "python" => self.external_python(file, file.text(range)?, range.start, work),
-            "javascript" | "typescript" => {
+        match file.language {
+            Some(ShippedLanguage::Rust) => {
+                self.external_rust(file, range, range.start, false, work)
+            }
+            Some(ShippedLanguage::Python) => {
+                self.external_python(file, file.text(range)?, range.start, work)
+            }
+            Some(language) if language.is_ecmascript() => {
                 self.external_javascript(file, file.text(range)?, range.start, work)
             }
             _ => None,
