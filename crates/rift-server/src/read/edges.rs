@@ -227,7 +227,8 @@ fn width(entry: &EdgeEntry) -> u64 {
         .map_or(0, |range| range.end.saturating_sub(range.start))
 }
 
-fn entry(record: &StoredOccurrence, from: &SourceAddress) -> EdgeEntry {
+/// The wire entry of one physical occurrence whose edge starts at `from`.
+pub(super) fn entry(record: &StoredOccurrence, from: &SourceAddress) -> EdgeEntry {
     let local = record.source.without_range() == from.without_range();
     let target = &record.target;
     let (range, source) = match &target.scope {

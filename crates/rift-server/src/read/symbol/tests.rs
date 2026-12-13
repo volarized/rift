@@ -1514,3 +1514,111 @@ fn engine_call(
         extensions: Extensions::default(),
     })
 }
+
+fn flow_request(name: &str) -> TestResult<rift_protocol::symbol_read::SymbolCandidatesParams> {
+    Ok(serde_json::from_value(serde_json::json!({
+        "fqdn": format!("rift://symbol/typescript/index#{name}")
+    }))?)
+}
+
+/// The member names of each flow `walk` found, step by step.
+fn flow_names(walk: &rift_provider::traversal::FlowWalk) -> Vec<Vec<String>> {
+    walk.flows
+        .iter()
+        .map(|flow| {
+            flow.iter()
+                .map(|step| {
+                    let member = &step.visit.candidate.member;
+                    member.rsplit('/').next().unwrap_or(member).to_owned()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Walks every call flow between two symbols of `index.ts` in `direction`.
+fn walk_between(
+    evidence: &mut rift_index::OccurrenceFlowEvidence<'_>,
+    (from, to): (&str, &str),
+    direction: rift_protocol::read::TraversalDirection,
+) -> TestResult<rift_provider::traversal::FlowWalk> {
+    use rift_provider::traversal::{self, FlowEnd, FlowFilter, FlowWalkLimits};
+    let starts = evidence
+        .symbol_visits(&flow_request(from)?)
+        .map_err(|reason| format!("{reason:?}"))?;
+    let end = FlowEnd {
+        candidates: evidence
+            .symbol_visits(&flow_request(to)?)
+            .map_err(|reason| format!("{reason:?}"))?
+            .into_iter()
+            .map(|visit| visit.candidate)
+            .collect(),
+        source: None,
+    };
+    let limits = FlowWalkLimits {
+        steps_max: 8,
+        flows_max: 4,
+        visits_max: 64,
+        extensions_max: 256,
+    };
+    let filter = FlowFilter {
+        direction,
+        kinds: std::collections::BTreeSet::from([rift_protocol::read::EdgeKind::Calls]),
+    };
+    Ok(traversal::walk(starts, &end, evidence, limits, &filter)
+        .map_err(|reason| format!("{reason:?}"))?)
+}
+
+#[test]
+fn flow_evidence_walks_callers_and_engine_claims_both_ways() -> TestResult {
+    use rift_index::OccurrenceFlowEvidence;
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        read::TraversalDirection,
+    };
+    let directory = tempfile::tempdir()?;
+    let body = "export function leaf() { return 1; }\nexport function mid() { return leaf(); }\nexport function top() { return mid(); }\nexport function extra() { return 2; }\n";
+    std::fs::write(directory.path().join("index.ts"), body)?;
+    let service = build(directory.path())?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let mut evidence = OccurrenceFlowEvidence::new(&service.index, &context)
+        .map_err(|reason| format!("{reason:?}"))?;
+    let callers = walk_between(&mut evidence, ("leaf", "top"), TraversalDirection::In)?;
+    assert_eq!(
+        flow_names(&callers),
+        vec![vec!["leaf".to_owned(), "mid".to_owned(), "top".to_owned()]],
+        "{callers:#?}"
+    );
+    let call = body.find("return 2").ok_or("extra body")?;
+    let claims = rift_index::ProviderClaims {
+        rows: vec![engine_call(
+            &SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#extra")?,
+            SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#leaf")?,
+            &format!("{call}-{}", call + 8),
+        )?],
+        coverage: std::collections::BTreeMap::new(),
+    };
+    let mut resolved = OccurrenceFlowEvidence::new(&service.index, &context)
+        .and_then(|evidence| evidence.with_claims(&claims))
+        .map_err(|reason| format!("{reason:?}"))?;
+    let out = walk_between(&mut resolved, ("extra", "leaf"), TraversalDirection::Out)?;
+    assert_eq!(
+        flow_names(&out),
+        vec![vec!["extra".to_owned(), "leaf".to_owned()]],
+        "a language engine claim is walked like a static one: {out:#?}"
+    );
+    let back = walk_between(&mut resolved, ("leaf", "extra"), TraversalDirection::In)?;
+    assert_eq!(
+        flow_names(&back),
+        vec![vec!["leaf".to_owned(), "extra".to_owned()]],
+        "{back:#?}"
+    );
+    Ok(())
+}

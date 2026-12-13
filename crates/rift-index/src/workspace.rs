@@ -5673,6 +5673,22 @@ impl WorkspaceIndex {
                 .static_call_evidence_complete(unit.unit(), None)
     }
 
+    /// Whether static call evidence covers every call inside one contribution: no build
+    /// warning, and no unresolved call site overlapping its byte range.
+    pub(crate) fn static_call_evidence_complete_within(
+        &self,
+        (unit, start, end): &(rift_core::SourceUnitId, u64, u64),
+    ) -> bool {
+        let range = rift_syntax::ByteRange {
+            start: *start,
+            end: *end,
+        };
+        self.warnings.is_empty()
+            && self
+                .semantics
+                .static_call_evidence_complete(unit, Some(range))
+    }
+
     /// Assembles readable symbol through its normalized record.
     ///
     /// # Errors

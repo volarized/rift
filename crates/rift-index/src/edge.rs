@@ -1,6 +1,7 @@
 pub use rift_analysis::{EDGES_MAX, Edge, EdgeStore};
 
 mod occurrences;
+pub use occurrences::{AddressChoices, OccurrenceFlowEvidence};
 
 /// Claims of language engines and servers for one read, with the coverage each established.
 #[derive(Clone, Debug, Default)]

@@ -31,7 +31,7 @@ mod flows;
 mod inventory;
 mod precision;
 mod targets;
-pub(super) use flows::{AcquiredFlows, FlowAcquisition, stored_flows};
+pub(super) use flows::{AcquiredFlows, FlowAcquisition};
 pub(crate) use inventory::EngineInventoryCache;
 use inventory::InventoryRead;
 use precision::TargetAmbiguity;

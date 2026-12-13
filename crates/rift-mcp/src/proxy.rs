@@ -4019,6 +4019,17 @@ mod tests {
                 "search",
                 json!({"query": "SELECT ?symbol { SERVICE :search { ?hit :query 'known'; :scope 'local@sample'; :symbol ?symbol } }"}),
             ),
+            // The source endpoint names the project; the symbol endpoint reads there too.
+            (
+                "flows",
+                json!({
+                    "from": "rift://symbol/typescript/index#known",
+                    "to": {
+                        "fqdn": "rift://symbol/typescript/index#known",
+                        "source": "rift://source?namespace=local&project=sample&worktree=local&path=index.ts"
+                    }
+                }),
+            ),
         ] {
             let request =
                 CallToolRequestParams::new(tool).with_arguments(serde_json::from_value(arguments)?);
@@ -4031,7 +4042,15 @@ mod tests {
             let value = answer
                 .structured_content
                 .ok_or("structured project answer")?;
-            if tool == "edges" {
+            if tool == "flows" {
+                assert_eq!(
+                    value["to"]["source"]
+                        .as_str()
+                        .map(|source| source.contains("project=sample")),
+                    Some(true),
+                    "the answer echoes the requested endpoint: {value}"
+                );
+            } else if tool == "edges" {
                 let candidate = &value["symbols"][0]["candidates"][0];
                 assert_eq!(
                     candidate["sources"][0]

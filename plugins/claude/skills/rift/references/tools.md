@@ -36,17 +36,18 @@ Parameters:
 
 ## flows
 
-Reads the flows from the symbol `from` to the symbol `to`: the paths of call edges that
-lead from one to the other, shortest first, each listing its steps in call order. The
-walk is the one `SERVICE :flows` runs, seeded with the pair. Both symbols belong to one
-owner. Use `edges` for the direct edges of one symbol.
+Reads the flows from `from` to `to`: paths of established edges, shortest first, each
+step naming the exact `kind` of the edge that reaches it. An endpoint is a symbol
+address, a source address, or an object with `fqdn` and the `symbols` `source` and
+`binding` selectors. A source selects a contribution or a callable scope inside it.
+Competing bindings stop their branch and return in `unresolved`. Use `edges` for the
+direct edges of one symbol.
 
 Parameters:
 
-- `from` (required) - The symbol each flow starts at: the first caller.
-- `to` (required) - The symbol each flow ends at: the last callee.
-- `registry` - Selects the defining registry of a package pair.
-- `revision` - Selects a commit, release, or served tree.
+- `from` (required) - Where each flow starts: a symbol address, a source address, or an endpoint object.
+- `to` (required) - Where each flow ends.
+- `revision` - State of the selected workspace.
 - `max_results` - Flows to return, at most 32.
 
 ## search

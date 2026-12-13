@@ -1,0 +1,223 @@
+//! Flows walked over the candidate-bound call claims of one read.
+
+use std::collections::BTreeSet;
+
+use rift_error::RiftError;
+use rift_index::OccurrenceFlowEvidence;
+use rift_protocol::{
+    context::LocalContext,
+    mcp_edges::CandidateEdge,
+    mcp_flows::{
+        CandidateFlow, CandidateFlowStep, FLOW_STEPS_MAX, FlowEndpoint, FlowsToolParams,
+        FlowsToolResult,
+    },
+    read::ReadWarning,
+    symbol_read::{SymbolBinding, SymbolCandidatesParams, SymbolUnavailableReason},
+};
+use rift_provider::traversal::{
+    self, FLOW_PATH_EXTENSIONS_MAX, FLOW_VISITS_MAX, FlowEnd, FlowVisit, FlowWalk, FlowWalkLimits,
+    StoppedOccurrence, WalkStep,
+};
+
+use super::ReadService;
+
+impl ReadService {
+    /// Walks the flows from `request.from` to `request.to` over the static call claims of this
+    /// snapshot in `context`. Both endpoints are selected before the walk. Selectors that
+    /// disagree answer `selection`; an endpoint or walk that finds nothing answers
+    /// `no_results_found`.
+    ///
+    /// # Errors
+    /// Returns revision failures. Selection and empty reads are typed outcomes.
+    pub fn flows_in_context(
+        &self,
+        request: &FlowsToolParams,
+        ready: bool,
+        context: &LocalContext,
+    ) -> Result<FlowsToolResult, RiftError> {
+        let served = self.served_revision()?;
+        let unavailable = |reason| {
+            Ok(FlowsToolResult::unavailable(
+                request,
+                served.clone(),
+                reason,
+            ))
+        };
+        if !ready {
+            return unavailable(SymbolUnavailableReason::IndexPreparing);
+        }
+        self.accept_revision(request.revision.as_ref())?;
+        if let rift_protocol::revision::RevisionPoint::Commit(commit) = served.point()
+            && context.source().selector("revision") != Some(commit)
+        {
+            return unavailable(SymbolUnavailableReason::Selection);
+        }
+        let mut evidence = match OccurrenceFlowEvidence::new(self.index(), context) {
+            Ok(evidence) => evidence,
+            Err(reason) => return unavailable(reason),
+        };
+        let walked = match walk_endpoints(&mut evidence, request) {
+            Ok(walked) => walked,
+            Err(reason) => return unavailable(reason),
+        };
+        let warnings = walk_warnings(&walked);
+        let unresolved = walked.stopped.iter().flat_map(unresolved_edges).collect();
+        if walked.flows.is_empty() {
+            return Ok(FlowsToolResult::Unavailable {
+                from: request.from.clone(),
+                to: request.to.clone(),
+                revision: served,
+                reason: SymbolUnavailableReason::NoResultsFound,
+                unresolved,
+                warnings,
+            });
+        }
+        let flows = walked
+            .flows
+            .iter()
+            .map(|steps| CandidateFlow {
+                steps: steps
+                    .iter()
+                    .map(|step| flow_step(&evidence, step))
+                    .collect(),
+            })
+            .collect();
+        Ok(FlowsToolResult::Flows {
+            from: request.from.clone(),
+            to: request.to.clone(),
+            revision: served,
+            flows,
+            unresolved,
+            warnings,
+        })
+    }
+}
+
+/// Selects both endpoints, then walks between them.
+fn walk_endpoints(
+    evidence: &mut OccurrenceFlowEvidence<'_>,
+    request: &FlowsToolParams,
+) -> Result<FlowWalk, SymbolUnavailableReason> {
+    let starts = endpoint_visits(evidence, &request.from, request)?;
+    let ends = endpoint_visits(evidence, &request.to, request)?;
+    let end = FlowEnd {
+        candidates: ends.iter().map(|visit| visit.candidate.clone()).collect(),
+        source: request
+            .to
+            .source()
+            .and(ends.first())
+            .and_then(|visit| visit.scope.clone().or_else(|| visit.source.clone())),
+    };
+    let limits = FlowWalkLimits {
+        steps_max: usize::try_from(FLOW_STEPS_MAX).unwrap_or(usize::MAX),
+        flows_max: usize::try_from(request.max_results).unwrap_or(usize::MAX),
+        visits_max: FLOW_VISITS_MAX,
+        extensions_max: FLOW_PATH_EXTENSIONS_MAX,
+    };
+    traversal::walk(
+        starts,
+        &end,
+        evidence,
+        limits,
+        &traversal::FlowFilter::outgoing(),
+    )
+}
+
+/// The visits one endpoint selects.
+fn endpoint_visits(
+    evidence: &mut OccurrenceFlowEvidence<'_>,
+    endpoint: &FlowEndpoint,
+    request: &FlowsToolParams,
+) -> Result<Vec<FlowVisit>, SymbolUnavailableReason> {
+    let selection = |fqdn, source, binding| SymbolCandidatesParams {
+        fqdn,
+        revision: request.revision.clone(),
+        source,
+        binding,
+        include: BTreeSet::new(),
+        page: 1,
+        max_results: rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
+    };
+    let visits = match endpoint {
+        FlowEndpoint::Symbol(fqdn) => {
+            evidence.symbol_visits(&selection(fqdn.clone(), None, None))?
+        }
+        FlowEndpoint::Source(source) => evidence.source_visits(source)?,
+        FlowEndpoint::Selection(selected) => evidence.symbol_visits(&selection(
+            selected.fqdn.clone(),
+            selected.source.clone(),
+            selected.binding.clone(),
+        ))?,
+    };
+    if visits.is_empty() {
+        return Err(SymbolUnavailableReason::NoResultsFound);
+    }
+    Ok(visits)
+}
+
+/// One wire step. `source` and `binding` appear when the symbol address alone leaves several
+/// choices.
+fn flow_step(evidence: &OccurrenceFlowEvidence<'_>, step: &WalkStep) -> CandidateFlowStep {
+    let choices = evidence.choices(&step.visit);
+    let source = step
+        .visit
+        .scope
+        .clone()
+        .or_else(|| step.visit.source.clone());
+    CandidateFlowStep {
+        symbol: step.visit.symbol.clone(),
+        kind: step.kind.clone(),
+        source: (step.visit.scope.is_some() || choices.sources > 1)
+            .then_some(source)
+            .flatten(),
+        binding: (choices.bindings > 1)
+            .then(|| binding(&step.visit.candidate.binding))
+            .flatten(),
+    }
+}
+
+/// Operator warnings for a walk that a coverage gap, bound or stopped branch interrupted.
+fn walk_warnings(walked: &FlowWalk) -> Vec<ReadWarning> {
+    let mut warnings = Vec::new();
+    if !walked.covered || !walked.stopped.is_empty() {
+        warnings.push(ReadWarning::EdgeCoverageMissing {
+            kinds: Vec::new(),
+            detail: format!(
+                "the flow walk met uncovered uses or {} stopped branches",
+                walked.stopped.len()
+            ),
+        });
+    }
+    if walked.bounded {
+        warnings.push(ReadWarning::TraversalTruncated {
+            visited: u64::try_from(walked.visited).unwrap_or(u64::MAX),
+            detail: "the flow walk reached its visit, step or extension bound".to_owned(),
+        });
+    }
+    warnings
+}
+
+fn binding(binding: &SymbolBinding) -> Option<SymbolBinding> {
+    (!binding.is_empty()).then(|| binding.clone())
+}
+
+/// The competing claims of one stopped occurrence, one edge per claim.
+fn unresolved_edges(stopped: &StoppedOccurrence) -> Vec<CandidateEdge> {
+    stopped
+        .claims
+        .iter()
+        .filter_map(|claim| {
+            let owner = claim.owner.as_ref()?;
+            Some(CandidateEdge {
+                from: owner.source.clone(),
+                from_symbol: Some(stopped.visit.symbol.clone()),
+                from_binding: binding(&owner.candidate.binding),
+                to: claim.target.symbol.clone(),
+                providers: BTreeSet::from([claim.provider]),
+                kind: claim.kind.clone(),
+                kinds: claim.kinds.clone(),
+                entries: vec![super::edges::entry(claim, &owner.source)],
+            })
+        })
+        .collect()
+}
