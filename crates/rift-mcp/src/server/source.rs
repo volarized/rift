@@ -7,6 +7,8 @@ use rmcp::ErrorData;
 use rmcp::model::{ReadResourceResult, ResourceContents};
 
 use super::{ReadAnswer, RiftMcp, wire};
+use crate::failure::McpErrorExt as _;
+use crate::output::ToolFailure;
 
 struct SourceAnswer {
     result: ReadSourceResult,
@@ -28,28 +30,24 @@ impl RiftMcp {
         let address = SourceAddress::parse(uri).map_err(|error| refused(error.to_string()))?;
         let request = ReadSourceParams::bytes(address.clone());
         let result = if address.namespace() == SourceNamespace::Local {
-            let git = address
-                .selector("revision")
-                .map(|revision| {
-                    rift_protocol::revision::Revision::parse(&format!(
-                        "rift://revision/git/{revision}"
-                    ))
-                })
-                .transpose()
-                .map_err(|error| refused(error.to_string()))?
-                .and_then(|revision| revision.git_revision());
-            let answer = self
-                .read_at(git, move |reads| {
-                    Ok(SourceAnswer {
-                        result: reads.read_source(&request)?,
-                        warnings: Vec::new(),
+            if address.selector("revision").is_some() {
+                self.read_committed_source(address.clone())
+                    .await
+                    .map_err(|error| refused(error.to_string()))?
+            } else {
+                let answer = self
+                    .read_at(None, move |reads| {
+                        Ok(SourceAnswer {
+                            result: reads.read_source(&request)?,
+                            warnings: Vec::new(),
+                        })
                     })
-                })
-                .await
-                .map_err(|error| refused(error.to_string()))?
-                .0;
-            crate::output::log_warnings(&answer.warnings);
-            answer.result
+                    .await
+                    .map_err(|error| refused(error.to_string()))?
+                    .0;
+                crate::output::log_warnings(&answer.warnings);
+                answer.result
+            }
         } else {
             let deadline = self.request_deadline().await;
             let resolved = self
@@ -88,6 +86,31 @@ impl RiftMcp {
             })
             .collect();
         Ok(ReadResourceResult::new(contents))
+    }
+}
+
+impl RiftMcp {
+    /// Reads one committed file range from its Git blob on the worker pool.
+    async fn read_committed_source(
+        &self,
+        address: SourceAddress,
+    ) -> Result<ReadSourceResult, ToolFailure> {
+        let deadline = self.request_deadline().await;
+        let resolved = self
+            .published_workspace(wire::ErrorPhase::Read, deadline)
+            .await?;
+        let read = self.revision_read(&resolved.published)?;
+        self.blocking
+            .run("committed source read", move || {
+                rift_server::ReadService::read_committed_source(
+                    &read.root,
+                    &read.visibility,
+                    read.limits.file_bytes_max(),
+                    &address,
+                )
+            })
+            .await
+            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
     }
 }
 

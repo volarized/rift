@@ -333,7 +333,8 @@ impl WorkspaceIndexLimits {
     }
 
     /// Returns maximum bytes accepted for one source file.
-    pub(crate) const fn file_bytes_max(self) -> usize {
+    #[must_use]
+    pub const fn file_bytes_max(self) -> usize {
         self.file_bytes_max
     }
 

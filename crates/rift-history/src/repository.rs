@@ -397,6 +397,36 @@ impl Repository {
         Ok(files)
     }
 
+    /// The revision's committed regular file at one workspace-relative path; `None` for an
+    /// absent path, a directory, a symbolic link, or a submodule.
+    ///
+    /// The lookup descends only the tree entries along `path`, so its cost follows the
+    /// path's depth, never the size of the commit tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] for an unreadable object store.
+    #[must_use = "the committed file answers the lookup"]
+    pub fn tree_file(
+        &self,
+        revision: &ResolvedRevision,
+        path: &str,
+    ) -> Result<Option<TreeFile>, RiftError> {
+        let commit = self.inner.find_commit(revision.commit).map_err(|error| {
+            errors::history::storage()
+                .operation("read commit")
+                .detail(&error)
+                .error()
+        })?;
+        Ok(
+            blob_entry(&commit, &self.repository_path(path))?.map(|(blob, executable)| TreeFile {
+                path: path.to_owned(),
+                blob,
+                executable,
+            }),
+        )
+    }
+
     /// Reads one committed file's bytes, refusing a blob over `bytes_max`
     /// before loading it.
     ///
