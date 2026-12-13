@@ -408,24 +408,15 @@ impl LocalSymbolViewInput {
         cancellation: &rift_search::sparql::QueryCancellation,
         deadline: std::time::Instant,
     ) -> Result<InventoryCoverage, RiftError> {
-        use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
         use rift_protocol::read::TextRange;
         use rift_protocol::source_bytes::{ReadSourceParams, ReadSourceResult, SourceInclude};
-        use rift_search::sparql::{RevisionIri, SymbolAddress, SyntaxLocation};
+        use rift_search::sparql::{RevisionIri, SyntaxLocation};
 
         let coverage = self.project_symbols(selection.symbols, dataset, cancellation, deadline)?;
         let index = &self.material.index;
         let revision = RevisionIri::parse(&reads.served_revision()?.to_string())?;
-        for (id, symbol) in index.objects() {
-            check_graph_projection(cancellation, deadline)?;
-            if !matches_symbol(
-                selection.symbols,
-                SymbolAddress::Established(id),
-                symbol?.facts().name(),
-            ) {
-                continue;
-            }
-            let mut files = BTreeMap::<&rift_core::ProjectPath, Vec<TextRange>>::new();
+        let mut files = BTreeMap::<&rift_core::ProjectPath, Vec<(&SymbolFqdn, TextRange)>>::new();
+        for id in self.syntax_symbols(selection.symbols)? {
             let mut offset = 0;
             loop {
                 check_graph_projection(cancellation, deadline)?;
@@ -439,46 +430,65 @@ impl LocalSymbolViewInput {
                     files
                         .entry(matched.file.path())
                         .or_default()
-                        .push(super::text_range(matched.symbol.item_range));
+                        .push((id, super::text_range(matched.symbol.item_range)));
                 }
                 if offset >= total {
                     break;
                 }
             }
-            for (path, ranges) in files {
-                check_graph_projection(cancellation, deadline)?;
-                let Some(covering) = ranges.iter().cloned().reduce(|covering, range| TextRange {
-                    start: covering.start.min(range.start),
-                    end: covering.end.max(range.end),
-                }) else {
-                    continue;
-                };
-                let file = SourceAddress::builder(
-                    SourceNamespace::Local,
-                    SourceTarget::Path(path.as_str().to_owned()),
-                )
-                .range(covering)
-                .build()?;
-                let mut request = ReadSourceParams::bytes(file);
-                request.include.insert(SourceInclude::Syntax);
-                let ReadSourceResult::Read(read) = reads.read_source(&request)? else {
+        }
+        for (path, contributions) in files {
+            check_graph_projection(cancellation, deadline)?;
+            let unit = super::file_id(path);
+            let requests = contributions
+                .iter()
+                .map(|(_, range)| {
+                    let mut request = ReadSourceParams::bytes(unit.with_range(range.clone())?);
+                    request.include.insert(SourceInclude::Syntax);
+                    Ok(request)
+                })
+                .collect::<Result<Vec<_>, RiftError>>()?;
+            for ((id, range), answer) in contributions.iter().zip(reads.read_sources(&requests)?) {
+                let ReadSourceResult::Read(read) = answer else {
                     return errors::server::search_coverage_unavailable()
                         .operation("source syntax")
                         .fail();
                 };
-                let unit = super::file_id(path);
-                for range in &ranges {
-                    dataset.insert_contribution_syntax(
-                        id,
-                        &revision,
-                        SyntaxLocation { unit: &unit, range },
-                        &read,
-                        selection.source,
-                    )?;
-                }
+                dataset.insert_contribution_syntax(
+                    id,
+                    &revision,
+                    SyntaxLocation { unit: &unit, range },
+                    &read,
+                    selection.source,
+                )?;
             }
         }
         Ok(coverage)
+    }
+
+    /// The established symbols a syntax projection reads: the identified symbol by direct
+    /// lookup, or every captured symbol a name or whole inventory selects.
+    fn syntax_symbols<'view>(
+        &'view self,
+        selection: rift_search::sparql::SymbolSelection<'_>,
+    ) -> Result<Vec<&'view SymbolFqdn>, RiftError> {
+        use rift_search::sparql::{SymbolAddress, SymbolSelection};
+        let index = &self.material.index;
+        if let SymbolSelection::Identified(selected) = selection {
+            let identity = SymbolFqdn::parse(selected)?;
+            return Ok(index.established_identity(&identity).into_iter().collect());
+        }
+        let mut selected = Vec::new();
+        for (id, symbol) in index.objects() {
+            if matches_symbol(
+                selection,
+                SymbolAddress::Established(id),
+                symbol?.facts().name(),
+            ) {
+                selected.push(id);
+            }
+        }
+        Ok(selected)
     }
 
     /// Root of the immutable publication admitted by this input.

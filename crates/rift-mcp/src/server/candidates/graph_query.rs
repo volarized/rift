@@ -2285,12 +2285,21 @@ mod tests {
         let second = unit
             .with_range(rift_protocol::read::TextRange { start: 13, end: 25 })
             .expect("second declaration");
-        json!({"contents":[{"uri":uri,"mimeType":"text/plain","text":"fn root() {}\nfn root() {}"}],"syntax":[
-            {"index":0,"unit":unit,"contribution":first,"language":"rust","kind":"function_item","range":{"start":0,"end":12}},
-            {"index":1,"parent":0,"unit":unit,"contribution":first,"language":"rust","kind":"identifier","range":{"start":3,"end":7}},
-            {"index":2,"unit":unit,"contribution":second,"language":"rust","kind":"function_item","range":{"start":13,"end":25}},
-            {"index":3,"parent":2,"unit":unit,"contribution":second,"language":"rust","kind":"identifier","range":{"start":16,"end":20}}
-        ]})
+        let range = uri.range().cloned().expect("selected range");
+        let text = "fn root() {}";
+        let syntax = [
+            json!({"index":0,"unit":unit,"contribution":first,"language":"rust","kind":"function_item","range":{"start":0,"end":12}}),
+            json!({"index":1,"parent":0,"unit":unit,"contribution":first,"language":"rust","kind":"identifier","range":{"start":3,"end":7}}),
+            json!({"index":2,"unit":unit,"contribution":second,"language":"rust","kind":"function_item","range":{"start":13,"end":25}}),
+            json!({"index":3,"parent":2,"unit":unit,"contribution":second,"language":"rust","kind":"identifier","range":{"start":16,"end":20}}),
+        ]
+        .into_iter()
+        .filter(|element| {
+            element["range"]["start"].as_u64() >= Some(range.start)
+                && element["range"]["end"].as_u64() <= Some(range.end)
+        })
+        .collect::<Vec<_>>();
+        json!({"contents":[{"uri":uri,"mimeType":"text/plain","text":text}],"syntax":syntax})
     }
 
     fn remote_syntax_symbols(request: &Value, partial: bool) -> Value {
@@ -2402,7 +2411,11 @@ mod tests {
             let observed = Arc::clone(&observed);
             async move {
                 let request: Value = serde_json::from_slice(&bytes).expect("exact syntax element request");
-                assert_eq!(request["uri"], "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#0-25");
+                let file = "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs";
+                assert!(
+                    [format!("{file}#0-12"), format!("{file}#13-25")].contains(&request["uri"].as_str().unwrap_or_default().to_owned()),
+                    "each contribution is read alone: {request}"
+                );
                 assert_eq!(request["include"], json!(["syntax"]));
                 observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 json_response(&remote_source_page(&request))
@@ -2443,7 +2456,7 @@ mod tests {
         let QueryAnswer::Bindings { bindings, .. } = result.answer else {
             return Err("expected exact syntax element bindings".into());
         };
-        assert_eq!(pages.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(pages.load(std::sync::atomic::Ordering::Relaxed), 2);
         let sources = bindings
             .iter()
             .map(|row| match &row["text"] {

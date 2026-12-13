@@ -301,6 +301,15 @@ impl WorkspaceSymbolView {
             .transpose()
     }
 
+    /// The view's own key for an established identity, borrowed for the view's lifetime.
+    #[must_use]
+    pub fn established_identity(&self, identity: &SymbolFqdn) -> Option<&SymbolFqdn> {
+        self.declarations
+            .assembled
+            .get_key_value(identity)
+            .map(|(identity, _)| identity)
+    }
+
     /// Iterates established objects without cloning their captured presentation.
     pub fn objects(
         &self,
