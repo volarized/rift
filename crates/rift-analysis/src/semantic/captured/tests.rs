@@ -58,11 +58,17 @@ fn project_with_edges(
         .iter()
         .map(|file| PackageSource::new(file.path(), file.source()))
         .collect::<Vec<_>>();
+    // A test capture keys each context file by its content, as the index keys a file whose
+    // read no boundary proved.
+    let metadata = metadata
+        .iter()
+        .map(|source| source.with_file_digest(FileDigest::of(source.text().as_bytes())))
+        .collect::<Vec<_>>();
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
         &language,
         &sources,
-        metadata,
+        &metadata,
         &[],
         ExactPackageLimits::new(16, 32_768),
     )

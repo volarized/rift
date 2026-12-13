@@ -320,6 +320,20 @@ impl<'source> PackageSource<'source> {
         }
     }
 
+    /// Retains the identity key the capture read this file under: its Git blob, or the stat
+    /// record of the read.
+    #[must_use]
+    pub const fn with_file_digest(mut self, digest: rift_core::FileDigest) -> Self {
+        self.source_digest = Some(digest);
+        self
+    }
+
+    /// The identity key the capture retained for this file, when it named one.
+    #[cfg(feature = "collector")]
+    pub(crate) const fn file_digest(self) -> Option<rift_core::FileDigest> {
+        self.source_digest
+    }
+
     /// Retains a released physical source unit and its origin beside the analysis path.
     ///
     /// # Errors

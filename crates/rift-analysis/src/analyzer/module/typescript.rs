@@ -701,10 +701,11 @@ fn declaration_targets<'facts>(
     targets
 }
 
+/// Whether `file` is a captured source of the input with ECMAScript facts. Selection proves
+/// the file is the captured one, and the index keys its facts by the file's identity.
 fn selected_source_is_valid(files: &PackageFiles<'_>, file: &SelectedFile<'_>) -> bool {
     ShippedLanguage::of(file.syntax.language()).is_some_and(ShippedLanguage::is_ecmascript)
-        && file.syntax.source_digest().is_some()
-        && files.contains_source(file.path, file.source.len())
+        && files.contains_source(file.path)
 }
 
 /// Whether the selected package manifest permits `CommonJS` resolution of `.js` files.

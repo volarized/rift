@@ -7169,7 +7169,10 @@ fn captured_project_semantics(
         .collect::<BTreeMap<_, _>>();
     let metadata = metadata
         .values()
-        .map(|file| rift_analysis::PackageSource::new(file.path(), file.content()))
+        .map(|file| {
+            rift_analysis::PackageSource::new(file.path(), file.content())
+                .with_file_digest(file.digest())
+        })
         .collect::<Vec<_>>();
     let input = rift_analysis::ModulePlacementInput::workspace(
         owner,
