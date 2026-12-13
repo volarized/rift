@@ -393,8 +393,18 @@ impl PublishedWorkspace {
 
     /// This publication over the same index with `context` as its known dependency
     /// context: the same epoch, files, configuration and map, and no row built again.
+    ///
+    /// Engine occurrence answers stay while no resolver input changed identity, including a
+    /// lookup that found no file; any other change resolves them again on their next read.
     fn with_dependency_context(&self, context: Arc<DependencyContext>) -> Self {
         let mut twin = self.under(self.configuration.clone(), self.epoch);
+        if self
+            .reads
+            .dependency_context()
+            .invalidates_occurrence(&context, None)
+        {
+            twin.engine_inventory = Arc::default();
+        }
         twin.reads = Arc::new(self.reads.with_dependency_context(context));
         // The map lists the context's packages, so a map built before the context was
         // known is not shared. The startup capture still waits for its first request.
@@ -12219,6 +12229,48 @@ pub(crate) mod tests {
         assert_eq!(epoch, pending.epoch);
         assert!(Arc::ptr_eq(&carried, &capture));
         assert!(pending.take_prepared_read_capture().is_none());
+        Ok(())
+    }
+
+    /// A context read again under unchanged resolver input identities keeps the engine
+    /// answers; a lockfile an earlier lookup found absent drops them.
+    #[tokio::test]
+    async fn the_context_twin_keeps_engine_answers_until_a_resolver_input_changes() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\n\n[dependencies]\nserde = \"1\"\n",
+        )?;
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "pub fn beacon() {}\n")?;
+        let (context, _invalidations) = initial_preparation_context(root)?;
+        pending_complete_publication(&context).await?;
+        let known = known_context_publication(&context).await?;
+        let read = || -> TestResult<Arc<rift_dependency::DependencyContext>> {
+            let policy = known.source_policy.as_deref().ok_or("a source policy")?;
+            let dependencies = known.configuration.dependencies_configuration();
+            Ok(Arc::new((context.context_reader)(
+                &context.root,
+                policy,
+                &dependencies,
+                &|| false,
+            )?))
+        };
+        let unchanged = read()?;
+        assert!(unchanged.resolver_inputs().is_some());
+        let twin = known.with_dependency_context(unchanged);
+        assert!(Arc::ptr_eq(&twin.engine_inventory, &known.engine_inventory));
+
+        fs::write(
+            root.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"beacon\"\nversion = \"1.0.0\"\n",
+        )?;
+        let twin = known.with_dependency_context(read()?);
+        assert!(!Arc::ptr_eq(
+            &twin.engine_inventory,
+            &known.engine_inventory
+        ));
         Ok(())
     }
 
