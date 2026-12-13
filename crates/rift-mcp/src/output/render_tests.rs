@@ -3152,7 +3152,7 @@ fn syntax_fixture() -> SyntaxFixture {
             .expect("tree revision"),
         declarations: vec![rift_protocol::read::SourceExcerpt {
             span: rift_protocol::read::SourceUnitSpan {
-                unit: SourceAddress::local_file("src/config.rs"),
+                unit: SourceAddress::local_file("src/config.rs").expect("local file"),
                 range: range(105, 160),
             },
             text: TEXT.to_owned(),
@@ -3871,7 +3871,7 @@ fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation()
             },
             source: Some(SourceExcerpt {
                 span: SourceUnitSpan {
-                    unit: SourceAddress::local_file("a.rs"),
+                    unit: SourceAddress::local_file("a.rs").expect("local file"),
                     range: span,
                 },
                 text: source.to_owned(),

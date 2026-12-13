@@ -18,7 +18,8 @@ const HIT_FIELDS: &[&str] = &["path", "unit", "start", "end", "line"];
 /// Exact published declaration facts, independent of retrieval ranking readiness.
 pub(crate) fn declaration(name: &str, path: &str) -> QueryParams {
     let name = Literal::from(name);
-    let unit = rift_protocol::identity::SourceAddress::local_file(path);
+    let unit =
+        rift_protocol::identity::SourceAddress::local_file(path).expect("query fixture file");
     QueryParams {
         include: rift_protocol::query::QueryInclude::default(),
         query: format!(

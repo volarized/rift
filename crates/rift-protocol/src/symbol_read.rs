@@ -443,7 +443,7 @@ impl SymbolContribution {
     #[must_use]
     pub fn span(&self) -> Option<crate::read::SourceUnitSpan> {
         let unit = match (&self.path, &self.unit) {
-            (Some(path), None) => SourceAddress::local_file(path.0.clone()),
+            (Some(path), None) => SourceAddress::local_file(path.0.clone()).ok()?,
             (None, Some(unit)) => unit.clone(),
             _ => return None,
         };

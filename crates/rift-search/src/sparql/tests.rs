@@ -1414,7 +1414,7 @@ fn lamp_read(text: &str) -> rift_protocol::source_bytes::SourceRead {
 fn contribution_syntax_renumbers_parents_from_the_item_and_slices_read_bytes()
 -> Result<(), RiftError> {
     let lamp = symbol(MAIN);
-    let unit = SourceAddress::local_file("lib.rs");
+    let unit = SourceAddress::local_file("lib.rs").expect("local file");
     let span = TextRange { start: 4, end: 8 };
     let location = SyntaxLocation {
         unit: &unit,

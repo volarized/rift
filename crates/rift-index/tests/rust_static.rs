@@ -311,6 +311,7 @@ fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
                     rift_protocol::read::SourceAddress::local_file(
                         contribution.file.path().as_str()
                     )
+                    .expect("fixture file")
                 );
                 assert_eq!(
                     (span.range.start, span.range.end),

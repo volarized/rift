@@ -1067,7 +1067,7 @@ mod tests {
 
     #[test]
     fn occurrences_outside_a_contribution_do_not_spend_its_budget() {
-        let unit = SourceAddress::local_file("lib.rs");
+        let unit = SourceAddress::local_file("lib.rs").expect("local file");
         let scopes = ContributionScopes::new(std::iter::once(Some((
             unit.clone(),
             TextRange { start: 0, end: 2 },

@@ -1942,7 +1942,9 @@ pub(crate) fn language_selects(filter: &Language, candidate: &Language) -> bool 
 }
 
 pub(crate) fn file_id(path: &CoreProjectPath) -> SourceAddress {
-    SourceAddress::local_file(path.as_str())
+    SourceAddress::local_file(path.as_str()).unwrap_or_else(|error| {
+        panic!("a nonempty validated project file path must form a source address: {error}")
+    })
 }
 
 /// Projects one index-build warning onto its wire form.

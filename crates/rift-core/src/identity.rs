@@ -447,6 +447,10 @@ impl SourceUnitId {
     }
 
     /// The canonical source address of this file, with no state selector.
+    ///
+    /// # Panics
+    /// Panics if the unit violates the owner, path or encoded-length invariants checked by
+    /// its constructors.
     #[must_use]
     pub fn address(&self) -> rift_protocol::identity::SourceAddress {
         match (&self.owner, self.resolver.as_str()) {
@@ -457,9 +461,11 @@ impl SourceUnitId {
                 &TYPESHED_RUNTIME,
                 self.key.as_str(),
             ),
-            _ => return rift_protocol::identity::SourceAddress::local_file(self.key.as_str()),
+            _ => rift_protocol::identity::SourceAddress::local_file(self.key.as_str()),
         }
-        .unwrap_or_else(|_| rift_protocol::identity::SourceAddress::local_file(self.key.as_str()))
+        .unwrap_or_else(|error| {
+            panic!("a validated source unit must form a source address: {error}")
+        })
     }
 
     /// The path this file's declarations embed in their symbol addresses after the language.

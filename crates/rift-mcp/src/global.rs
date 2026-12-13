@@ -600,7 +600,7 @@ fn released_source_lookup(
     uri: &rift_protocol::identity::SourceAddress,
 ) -> Option<ReleasedSourceLookup> {
     use rift_protocol::identity::{SourceNamespace, SourceTarget, SymbolNamespace};
-    let SourceTarget::Path(path) = uri.target() else {
+    let SourceTarget::Path(_) = uri.target() else {
         return None;
     };
     let owner = match uri.namespace() {
@@ -624,7 +624,7 @@ fn released_source_lookup(
         .selector("registry")
         .and_then(|registry| Registry::parse(registry).ok())
         .map(ReleaseOrigin::from);
-    let unit = rift_protocol::identity::SourceAddress::released_file(&owner, path).ok()?;
+    let unit = uri.without_range();
     Some(ReleasedSourceLookup {
         owner,
         revision,
@@ -654,7 +654,12 @@ fn runtime_callee_selected(
         let Ok(unit) = rift_core::SourceUnitId::for_origin(&origin, callee.path()) else {
             continue;
         };
-        if unit.address() != selected.span.unit {
+        let address = unit.address();
+        if address.target() != selected.span.unit.target()
+            || address.namespace() != selected.span.unit.namespace()
+            || address.selector("package") != selected.span.unit.selector("package")
+            || address.selector("runtime") != selected.span.unit.selector("runtime")
+        {
             continue;
         }
         let CalleePackage::Runtime(runtime) = callee.package() else {
@@ -1815,6 +1820,7 @@ fn failure_state(error: &RiftError) -> RouteState {
 
 #[cfg(test)]
 mod tests {
+
     use std::borrow::Cow;
     use std::error::Error as _;
     use std::sync::{Arc, Mutex};
@@ -1831,6 +1837,62 @@ mod tests {
     use rift_tracing::{ScopedRecorder, SeriesValue};
 
     /// A `/v1/context` answer: `resolution` with the capabilities every read respects.
+    #[test]
+    fn selected_maven_position_source_round_trips_artifact_and_range() {
+        use rift_protocol::identity::{SourceAddress, SymbolNamespace};
+        use rift_protocol::source_bytes::selected_source_address;
+        let owner = SymbolNamespace::registry_package(
+            "maven",
+            "repo.maven.apache.org/maven2",
+            "com.acme:demo",
+        )
+        .expect("Maven owner");
+        let unit =
+            SourceAddress::released_file(&owner, "com/acme/Main.java").expect("Maven producer");
+        assert_eq!(
+            unit.released_path().expect("released path").0,
+            owner.address_namespace()
+        );
+        for artifact in ["demo-1.0-sources.jar", "demo-1.0-tests.jar"] {
+            let uri = SourceAddress::parse(&format!(
+                "rift://source?namespace=maven&registry=repo.maven.apache.org/maven2&package=com.acme:demo&revision=1.0&artifact={artifact}&path=com/acme/Main.java#2-9"
+            )).expect("selected position source");
+            let position = rift_protocol::source_read::SourcePosition {
+                unit: uri.without_range(),
+                line: 0,
+                character: 2,
+            };
+            let request = rift_protocol::source_read::FindDeclarationsParams {
+                position_encoding: rift_protocol::source_read::PositionEncoding::Utf8,
+                positions: vec![position.clone()],
+            };
+            let answer: rift_protocol::source_read::FindDeclarationsResult =
+                serde_json::from_value(serde_json::json!({"results": [{
+                    "outcome": "found", "position": position,
+                    "fqdn": "rift://symbol/java#Main/main", "kind": "method_declaration",
+                    "target_source": uri,
+                }]}))
+                .expect("Maven position answer");
+            assert!(answer.is_valid_for(&request));
+            let rift_protocol::source_read::DeclarationPositionResult::Found {
+                target_source, ..
+            } = &answer.results[0]
+            else {
+                panic!("a Maven declaration must be found");
+            };
+            let selected =
+                super::released_source_lookup(target_source).expect("selected Maven source");
+            assert_eq!(selected.owner, owner);
+            let replayed = selected_source_address(
+                &selected.span,
+                &selected.revision,
+                selected.origin.as_ref(),
+            )
+            .expect("replay selected position source");
+            assert_eq!(replayed, uri);
+        }
+    }
+
     fn context_answer(mut resolution: serde_json::Value) -> serde_json::Value {
         resolution["bounds"] = serde_json::json!({
             "supported_package_managers": ["cargo", "npm"],

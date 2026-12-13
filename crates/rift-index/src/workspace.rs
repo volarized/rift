@@ -1818,7 +1818,10 @@ fn framework_warnings(
     path: &ProjectPath,
     warnings: &[rift_protocol::read::ReadWarning],
 ) -> Vec<WorkspaceIndexWarning> {
-    let unit = rift_protocol::read::SourceAddress::local_file(path.as_str());
+    let unit =
+        rift_protocol::read::SourceAddress::local_file(path.as_str()).unwrap_or_else(|error| {
+            panic!("a nonempty validated project file path must form a source address: {error}")
+        });
     warnings
         .iter()
         .filter_map(|warning| match warning {

@@ -2658,7 +2658,8 @@ mod tests {
     /// address codec, and a path no project file can have refuses.
     #[test]
     fn a_project_file_is_a_project_source_unit() {
-        let unit = SourceAddress::local_file("packages/@scope/caf\u{e9} file.rs");
+        let unit =
+            SourceAddress::local_file("packages/@scope/caf\u{e9} file.rs").expect("local file");
         assert_eq!(
             unit.as_str(),
             "rift://source?namespace=local&path=packages/@scope/caf%C3%A9%20file.rs"
@@ -2670,11 +2671,7 @@ mod tests {
                 .expect("package unit");
         assert_eq!(package.local_path(), None);
         for refused in ["", "/src/lib.rs", "src/../lib.rs", "src//lib.rs"] {
-            let spelled = SourceAddress::local_file(refused);
-            assert!(
-                SourceAddress::parse(spelled.as_str()).is_err(),
-                "{refused:?}"
-            );
+            assert!(SourceAddress::local_file(refused).is_err(), "{refused:?}");
         }
         assert!(serde_json::from_value::<SourceAddress>(json!("rift://file/src/lib.rs")).is_err());
     }

@@ -200,18 +200,10 @@ impl SourceAddress {
 
     /// The file at `path` in the served project's saved worktree, with no state selector.
     ///
-    /// It validates nothing; every consumer that accepts an address parses it, which refuses
-    /// a path no project file can have.
-    #[must_use]
-    pub fn local_file(path: impl Into<String>) -> Self {
-        Self {
-            namespace: SourceNamespace::Local,
-            selectors: Vec::new(),
-            target: SourceTarget::Path(path.into()),
-            range: None,
-            text: std::sync::Arc::from(""),
-        }
-        .spelled()
+    /// # Errors
+    /// Refuses an invalid root-relative file path or an encoded address above the byte limit.
+    pub fn local_file(path: impl Into<String>) -> Result<Self, RiftError> {
+        Self::builder(SourceNamespace::Local, SourceTarget::Path(path.into())).build()
     }
 
     /// The canonical spelling.
@@ -654,6 +646,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_file_validates_paths_and_encoded_byte_bound() {
+        let prefix = format!("{SOURCE_ADDRESS_PREFIX}local&path=");
+        let encoded_budget = SYMBOL_FQDN_BYTES_MAX - prefix.len();
+        let path = format!(
+            "{}{}",
+            "é".repeat(encoded_budget / 6),
+            "a".repeat(encoded_budget % 6)
+        );
+        let exact = SourceAddress::local_file(path.clone()).expect("exact encoded bound");
+        assert_eq!(exact.as_str().len(), SYMBOL_FQDN_BYTES_MAX);
+        assert_eq!(SourceAddress::parse(exact.as_str()).expect("replay"), exact);
+        for path in [
+            "../outside.rs".to_owned(),
+            String::new(),
+            "a\\b.rs".to_owned(),
+            format!("{path}a"),
+            "é".repeat(1500),
+        ] {
+            assert!(SourceAddress::local_file(path).is_err());
+        }
+    }
+
+    #[test]
     fn round_trips_every_namespace_and_fileless_origins() {
         for value in [
             "rift://source?namespace=local&path=src/main.rs",
@@ -1017,7 +1032,7 @@ mod schema_tests {
                 .expect("fileless source");
         assert!(key.with_range(TextRange { start: 0, end: 1 }).is_err());
         let span = crate::read::SourceUnitSpan {
-            unit: crate::read::SourceAddress::local_file("src/é +&#%2F.rs"),
+            unit: crate::read::SourceAddress::local_file("src/é +&#%2F.rs").expect("local file"),
             range: TextRange { start: 1, end: 5 },
         };
         assert_eq!(
