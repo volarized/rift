@@ -22,6 +22,7 @@ pub mod documentation;
 pub mod edge_read;
 pub mod error;
 pub mod feedback;
+pub mod file_identity;
 pub mod identity;
 pub mod index;
 pub mod lock;

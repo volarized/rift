@@ -94,15 +94,32 @@ impl StaticInputs for FilesystemInputs<'_> {
         self.policy.collection
     }
 
-    /// The regular file at `path` when it fits `bytes_max`. A larger file
-    /// answers its size, and anything else answers absent.
+    /// The regular file at `path` when it fits `bytes_max`, named by the stat record of
+    /// the open handle taken before its bytes are read. A larger file answers its size,
+    /// and anything else answers absent.
     fn read_file(&mut self, path: &Path, bytes_max: u64) -> FileObservation {
-        match fs::metadata(path) {
-            Ok(metadata) if !metadata.is_file() => FileObservation::Absent,
-            Ok(metadata) if metadata.len() > bytes_max => FileObservation::OverBound {
+        use std::io::Read as _;
+
+        let Ok(mut file) = fs::File::open(path) else {
+            return FileObservation::Absent;
+        };
+        let Ok(metadata) = file.metadata() else {
+            return FileObservation::Absent;
+        };
+        if !metadata.is_file() {
+            return FileObservation::Absent;
+        }
+        if metadata.len() > bytes_max {
+            return FileObservation::OverBound {
                 bytes: metadata.len(),
+            };
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+        match file.read_to_end(&mut bytes) {
+            Ok(_) => FileObservation::Bytes {
+                bytes,
+                identity: rift_core::FileIdentity::Stat(rift_core::FileStat::of(&metadata)),
             },
-            Ok(_) => fs::read(path).map_or(FileObservation::Absent, FileObservation::Bytes),
             Err(_) => FileObservation::Absent,
         }
     }
@@ -533,10 +550,15 @@ mod tests {
             FileObservation::Absent,
             "a directory is not a file"
         );
+        let stat = rift_core::FileStat::of(&std::fs::metadata(&manifest).expect("stat"));
+        let read = FileObservation::Bytes {
+            bytes: b"[package]\n".to_vec(),
+            identity: rift_core::FileIdentity::Stat(stat),
+        };
         let within = inputs.read_file(&manifest, 64);
-        assert_eq!(within, FileObservation::Bytes(b"[package]\n".to_vec()));
+        assert_eq!(within, read);
         let exact = inputs.read_file(&manifest, 10);
-        assert_eq!(exact, FileObservation::Bytes(b"[package]\n".to_vec()));
+        assert_eq!(exact, read);
         let over = inputs.read_file(&manifest, 9);
         assert_eq!(over, FileObservation::OverBound { bytes: 10 });
     }

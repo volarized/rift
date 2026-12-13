@@ -517,7 +517,7 @@ pub(crate) async fn callee_declarations_bounded(
         }
         let answer = client.find_declarations_with_evidence(&request).await?;
         publication
-            .observe(answer.evidence.as_ref())
+            .observe(&answer.evidence)
             .map_err(publication_failure)?;
         let encoding = match request.position_encoding {
             rift_protocol::source_read::PositionEncoding::Utf8 => {
@@ -688,7 +688,7 @@ async fn captured_callee_source(
         }
         let answer = client.read_source_with_evidence(&request).await?;
         publication
-            .observe(answer.evidence.as_ref())
+            .observe(&answer.evidence)
             .map_err(publication_failure)?;
         let matched = match answer.value {
             rift_protocol::source_bytes::ReadSourceResult::Read(read) => {
@@ -2779,8 +2779,12 @@ mod tests {
         ) -> rift_dependency::FileObservation {
             self.0.iter().find(|(held, _)| held == path).map_or(
                 rift_dependency::FileObservation::Absent,
-                |(_, content)| {
-                    rift_dependency::FileObservation::Bytes(content.clone().into_bytes())
+                |(_, content)| rift_dependency::FileObservation::Bytes {
+                    bytes: content.clone().into_bytes(),
+                    identity: rift_core::FileIdentity::Blob {
+                        id: rift_core::GitBlobId::from_bytes([1; 20]),
+                        length: content.len() as u64,
+                    },
                 },
             )
         }
@@ -3622,7 +3626,7 @@ pub(crate) async fn source_syntax_page(
         request.include.insert(SourceInclude::Syntax);
         let answer = client.read_source_with_evidence(&request).await?;
         publication
-            .observe(answer.evidence.as_ref())
+            .observe(&answer.evidence)
             .map_err(publication_failure)?;
         let ReadSourceResult::Read(read) = answer.value else {
             return Err(source_syntax_unavailable());

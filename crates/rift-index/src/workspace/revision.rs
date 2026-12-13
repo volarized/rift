@@ -450,14 +450,16 @@ impl BuildRead {
         let peer = self.peer.as_ref()?;
         let identity = self.git.as_ref()?.blob(path.as_str(), file)?;
         let executable = metadata_is_executable(metadata);
-        let content = peer
-            .index
-            .held_content(path, identity.digest(), executable)?;
+        let content = peer.index.held_content(
+            path,
+            rift_core::FileDigest::of_identity(identity),
+            executable,
+        )?;
         peer.taken.fetch_add(1, Ordering::Relaxed);
         Some(TextSourceFile::holding(
             path.clone(),
             content,
-            identity.digest(),
+            rift_core::FileDigest::of_identity(identity),
             executable,
             ReadRecord {
                 identity,

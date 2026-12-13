@@ -374,7 +374,7 @@ fn a_seeded_commit_names_each_file_by_its_blob_id() -> TestResult {
     let path = ProjectPath::new("seeded.rs")?;
     assert_eq!(
         store.inventory(seeded.id, 32)?[&path].digest,
-        identity.digest()
+        rift_core::FileDigest::of_identity(identity)
     );
     Ok(())
 }

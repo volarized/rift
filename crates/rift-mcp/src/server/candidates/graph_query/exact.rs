@@ -46,7 +46,7 @@ impl ExactFacts {
     fn capture(
         revision: &Revision,
         source: bool,
-        evidence: Option<&rift_protocol::context::PublicationEvidence>,
+        evidence: &rift_protocol::context::PublicationEvidence,
     ) -> Result<Self, RiftError> {
         let mut publication = rift_protocol::context::PublicationAgreement::default();
         publication
@@ -167,7 +167,7 @@ impl RiftMcp {
         let mut result = ExactFacts::capture(
             &revision,
             contributions.is_some_and(|selected| selected.source),
-            answer.evidence.as_ref(),
+            &answer.evidence,
         )?;
         let syntax_selection = contributions.is_some().then(|| answer.value.clone());
         match answer.value {
@@ -275,7 +275,7 @@ impl RiftMcp {
             }
             request.page += 1;
             let answer = client.symbol_with_evidence(&request).await?;
-            if let Err(reason) = result.publication.observe(answer.evidence.as_ref()) {
+            if let Err(reason) = result.publication.observe(&answer.evidence) {
                 return Ok(Some(unavailable(reason.reason())));
             }
             selected = answer.value;

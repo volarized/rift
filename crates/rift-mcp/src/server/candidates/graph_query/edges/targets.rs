@@ -113,15 +113,10 @@ impl AdjacencyWalk<'_> {
             &mut self.remaining.requests_max,
         )
         .await?;
-        if !matches!(
-            declarations.publication,
-            rift_protocol::context::PublicationAgreement::Unread
-        ) {
-            self.acquired
-                .publication
-                .observe(declarations.publication.evidence())
-                .map_err(crate::global::publication_failure)?;
-        }
+        self.acquired
+            .publication
+            .join(&declarations.publication)
+            .map_err(crate::global::publication_failure)?;
         let dependencies = self.resolved.published.reads.dependency_context();
         let mut named = Vec::with_capacity(callees.len());
         for callee in callees {
@@ -166,7 +161,7 @@ impl AdjacencyWalk<'_> {
                     .await?;
                 self.acquired
                     .publication
-                    .observe(answer.evidence.as_ref())
+                    .observe(&answer.evidence)
                     .map_err(crate::global::publication_failure)?;
                 let rift_protocol::symbol_read::ExactSymbolResult::Found {
                     symbol, revision, ..

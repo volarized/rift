@@ -517,7 +517,7 @@ impl TextSourceFile {
         let digest = if read.is_some_and(|read| !read.proven) {
             FileDigest::of(content.as_bytes())
         } else {
-            identity.digest()
+            FileDigest::of_identity(identity)
         };
         Self::keyed(path, content, digest, executable, read)
     }
@@ -8049,7 +8049,7 @@ impl TreeCapture {
 /// The stat identity key of one file read from its metadata alone, with its executable
 /// bit when `with_mode` asks for it.
 fn stat_key(stat: FileStat, with_mode: bool) -> FileDigest {
-    let key = FileIdentity::Stat(stat).digest();
+    let key = FileDigest::of_identity(FileIdentity::Stat(stat));
     if with_mode {
         key.file_state(stat.executable())
     } else {

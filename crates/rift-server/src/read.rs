@@ -2496,7 +2496,12 @@ pub(crate) mod tests {
             }
             fn read_file(&mut self, path: &std::path::Path, _: u64) -> FileObservation {
                 if path.file_name().is_some_and(|name| name == "package.json") {
-                    FileObservation::Bytes(br#"{"name":"beacon","version":"1.0.0"}"#.to_vec())
+                    let bytes = br#"{"name":"beacon","version":"1.0.0"}"#.to_vec();
+                    let identity = rift_core::FileIdentity::Blob {
+                        id: rift_core::GitBlobId::from_bytes([1; 20]),
+                        length: bytes.len() as u64,
+                    };
+                    FileObservation::Bytes { bytes, identity }
                 } else {
                     FileObservation::Absent
                 }
