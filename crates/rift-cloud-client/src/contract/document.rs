@@ -751,7 +751,7 @@ fn sources() -> Value {
                         "syntax": [{"unit":unit,"contribution":uri,"range":{"start":0,"end":12},"language":"rust","kind":"function_item","kinds":["declaration","definition"],"index":0}]
                     }},
                     "positions": {"value": {"results":[{"outcome":"found","position":position,"fqdn":"rift://symbol/rust/demo#f","kind":"function","target_source":uri}]}},
-                    "unavailable": {"value": {"outcome":"unavailable","reason":"insufficient_coverage"}}
+                    "unavailable": {"value": {"outcome":"unavailable","reason":"exact_release"}}
                 }
             }}
         }}
