@@ -617,17 +617,17 @@ impl<'input> PackageFiles<'input> {
 pub(super) fn resolve(
     files: &PackageFiles<'_>,
     metadata: &PackageMetadata,
-    language: &str,
+    language: EcmaScriptLanguage,
 ) -> Entry {
     if metadata.exports.is_some() {
         return entry_path(metadata, language).map_or(Entry::Absent, Entry::File);
     }
-    match EcmaScriptLanguage::parse(language) {
-        Some(EcmaScriptLanguage::TypeScript) => files.types(metadata),
-        Some(EcmaScriptLanguage::JavaScript) => {
+    match language {
+        EcmaScriptLanguage::TypeScript => files.types(metadata),
+        EcmaScriptLanguage::JavaScript => {
             files.runtime(metadata.main(), metadata.module.as_deref())
         }
-        _ => Entry::Absent,
+        EcmaScriptLanguage::Tsx => Entry::Absent,
     }
 }
 
