@@ -1,3 +1,5 @@
+mod remote_edges;
+
 use super::RiftMcp;
 use super::read_failure;
 use crate::output::Json;
@@ -70,7 +72,7 @@ impl RiftMcp {
             .await
     }
 
-    /// Reads the edges of each selected candidate from one accepted local publication.
+    /// Reads the edges of each selected candidate from its accepted publication.
     pub(in crate::server) async fn read_edges(
         &self,
         mut params: EdgesParams,
@@ -83,7 +85,15 @@ impl RiftMcp {
                 .revision
                 .as_ref()
                 .and_then(rift_protocol::revision::Revision::git_revision);
-            if git.is_some() {
+            let remote = params.source.as_ref().is_some_and(|source| {
+                source.namespace() != rift_protocol::identity::SourceNamespace::Local
+            });
+            let remote = remote
+                || params
+                    .revision
+                    .as_ref()
+                    .is_some_and(|revision| revision.release_version().is_some());
+            if git.is_some() && !remote {
                 return self
                     .read_at(git, move |reads| {
                         edge_read(reads, &params, &rift_index::ProviderClaims::default())
@@ -95,6 +105,11 @@ impl RiftMcp {
                 .published_workspace(super::wire::ErrorPhase::Read, deadline)
                 .await?;
             let resolved = self.with_known_dependency_context(resolved, deadline).await;
+            if remote {
+                return remote_edges::read(self, &resolved, params, deadline)
+                    .await
+                    .map(Json);
+            }
             let addresses = params
                 .fqdn
                 .iter()

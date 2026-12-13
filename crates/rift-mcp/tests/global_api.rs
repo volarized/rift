@@ -182,6 +182,8 @@ pub(crate) struct FixtureOptions {
     pub(crate) withheld_features: &'static [&'static str],
     /// Raw edge operations the fixture advertises.
     pub(crate) edges: EdgeFixture,
+    /// Maximum seeds accepted in one edge request.
+    pub(crate) edge_ids_max: u64,
     /// The status of the problem the stats endpoint answers.
     pub(crate) capabilities_problem: Option<StatusCode>,
 }
@@ -199,6 +201,7 @@ impl Default for FixtureOptions {
             query_narrowed: true,
             withheld_features: &[],
             edges: EdgeFixture::Unavailable,
+            edge_ids_max: 16,
             capabilities_problem: None,
         }
     }
@@ -423,12 +426,12 @@ async fn global_handler(
     if path.ends_with("/symbols") {
         state.hold_read().await;
         if options.refused_symbol.is_some_and(|named| {
-            let id = json!(named_identity(named));
-            requested_ids(&body["fqdn"]).contains(&id)
+            let id = named_address(named);
+            requested_ids(&body["fqdn"]).as_slice() == [id]
         }) {
             return problem_response(StatusCode::BAD_REQUEST);
         }
-        return symbols_response(&state, options.symbol, &body);
+        return symbols_response(&state, options.symbol, options.refused_symbol, &body);
     }
     if path.ends_with("/sources") {
         state.hold_read().await;
@@ -518,7 +521,7 @@ fn capabilities(options: &FixtureOptions) -> Value {
         advertised["edge_features"] = json!([{
             "direction": "out", "kinds": ["contains"],
             "bounds": {
-                "max_ids": 16, "max_kinds": 16, "max_edges": 100,
+                "max_ids": options.edge_ids_max, "max_kinds": 16, "max_edges": 100,
                 "max_occurrences": 100, "max_symbols": 100, "max_sources": 100
             }
         }]);
@@ -727,10 +730,24 @@ fn page(items: &[Value], warnings: &Value) -> Value {
     })
 }
 
-fn symbols_response(state: &FixtureState, fixture: SymbolFixture, body: &Value) -> Response {
+fn named_address(named: &NamedPosition) -> Value {
+    let id = rift_protocol::identity::SymbolFqdn::parse(&named_identity(named))
+        .expect("fixture identity");
+    json!(rift_analysis::PackageAnalyzer::owner_address(&id).expect("public address"))
+}
+
+fn symbols_response(
+    state: &FixtureState,
+    fixture: SymbolFixture,
+    refused: Option<&NamedPosition>,
+    body: &Value,
+) -> Response {
     use rift_protocol::identity::{SymbolAddress, SymbolFqdn};
     let mut revision = body["revision"].as_str().map(str::to_owned);
     let entries=requested_ids(&body["fqdn"]).into_iter().map(|logical| {
+        if refused.is_some_and(|named| named_address(named) == logical) {
+            return json!({"fqdn":logical,"outcome":"unavailable","reason":"read_failed"});
+        }
         let internal=fixture_declarations(fixture).iter().map(|name|collected_identity(fixture,name)).chain(NAMED_POSITIONS.iter().map(named_identity)).find(|id| {
             SymbolFqdn::parse(id).ok().and_then(|id|SymbolAddress::new(&id.language(),&id.path()).ok()).is_some_and(|id|json!(id)==logical)
         });
