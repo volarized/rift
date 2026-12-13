@@ -442,6 +442,26 @@ fn candidate_selection_retains_competing_target_claims_for_the_same_use() {
 }
 
 #[test]
+fn a_source_selected_read_keeps_a_claim_reaching_another_member_of_its_candidate() {
+    let first = contribution("caller", "src/a.ts");
+    let second = contribution("caller-b", "src/b.ts");
+    let catalog = SymbolCandidateCatalog::new(vec![first.clone(), second.clone()], true);
+    let mut reaching_a = row(EdgeProvider::Static);
+    reaching_a.target.source = Some(first.source().uri.clone());
+    let mut reaching_b = row(EdgeProvider::Lsp);
+    reaching_b.target.source = Some(second.source().uri.clone());
+    let publication = publication(vec![reaching_a, reaching_b.clone()]);
+    let mut selected = request(TraversalDirection::In);
+    selected.symbol.source = Some(first.source().uri.clone());
+    let result = publication
+        .read(&catalog, &context(), &evidence(), &selected)
+        .expect("source-selected read");
+    assert_eq!(result.candidates[0].selected.len(), 1);
+    assert_eq!(result.candidates[0].records.len(), 2);
+    assert!(result.candidates[0].records.contains(&reaching_b));
+}
+
+#[test]
 fn agreeing_provider_members_and_implicit_context_share_one_portable_use() {
     let first = contribution("caller", "src/caller.ts");
     let second = contribution("caller", "src/caller.ts").with_member(ContributionReference::new(

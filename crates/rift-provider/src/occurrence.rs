@@ -286,7 +286,8 @@ impl OccurrencePublication {
                 )?;
             }
         }
-        // Competing claims at a selected physical occurrence follow its selected records.
+        // Competing claims at a selected physical occurrence follow its selected records. Claims
+        // compare on their complete target evidence: candidate, source and callable scope.
         let mut physical = BTreeMap::<(String, String), BTreeMap<_, BTreeSet<_>>>::new();
         for (candidate, records) in &rows {
             for (record, _) in records.values() {
@@ -295,15 +296,22 @@ impl OccurrencePublication {
                     .or_default()
                     .entry(candidate.clone())
                     .or_default()
-                    .insert(record.target.candidate.clone());
+                    .insert((
+                        record.target.candidate.clone(),
+                        target_key(&record.target, context)?,
+                    ));
             }
         }
         for row in applicable() {
             let Some(selected) = physical.get(&physical_key(row, context)?) else {
                 continue;
             };
+            let target = (
+                row.target.candidate.clone(),
+                target_key(&row.target, context)?,
+            );
             for (candidate, targets) in selected {
-                if !targets.contains(&row.target.candidate) {
+                if !targets.contains(&target) {
                     let records = rows.entry(candidate.clone()).or_default();
                     retain_record(records, row, false, &mut remaining)?;
                 }

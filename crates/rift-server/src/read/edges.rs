@@ -133,7 +133,8 @@ fn encoded(value: &impl serde::Serialize) -> Result<Vec<u8>, SymbolUnavailableRe
         .map_err(|_| SymbolUnavailableReason::ResultBound)
 }
 
-/// Adds the selected owned records of `candidate` as grouped edges. Ownerless uses establish no
+/// Adds the owned records of `candidate` as grouped edges: its selected records and the
+/// competing claims at their uses, each grouped by its own target. Ownerless uses establish no
 /// source contribution and stay out of edge reads. Records that link several ranges of one
 /// occurrence give one entry at the widest range.
 fn project(
@@ -142,11 +143,7 @@ fn project(
     include: EdgesInclude,
     adjacency: &mut Adjacency,
 ) -> Result<(), SymbolUnavailableReason> {
-    for record in candidate
-        .selected
-        .iter()
-        .filter_map(|index| candidate.records.get(*index))
-    {
+    for record in &candidate.records {
         let Some(owner) = &record.owner else {
             continue;
         };

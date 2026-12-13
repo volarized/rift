@@ -129,6 +129,11 @@ impl CandidateContribution {
     pub fn matches_source(&self, source: &SourceAddress) -> bool {
         SymbolCandidatesParams::accepts_selected_source(source, &self.source.uri)
     }
+    /// Portable categories of the candidate this contribution belongs to.
+    #[must_use]
+    pub fn source_kinds(&self) -> &[rift_protocol::read::SymbolKind] {
+        &self.symbol.kinds
+    }
     /// Public symbol address established by the language provider.
     #[must_use]
     pub const fn address(&self) -> &SymbolAddress {

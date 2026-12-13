@@ -1175,6 +1175,95 @@ fn engine_claims_compare_with_static_uses_at_one_call_site() -> TestResult {
     Ok(())
 }
 
+/// An incoming read keeps a competing claim at a use that reaches the selected candidate, as
+/// its own edge beside the selected one.
+#[test]
+fn incoming_edges_keep_competing_claims_at_a_selected_use() -> TestResult {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        mcp_edges::{EdgesInclude, SymbolEdgesResult},
+        read::{EdgeKind, EdgeProvider, TraversalDirection},
+        symbol_read::SymbolCandidatesParams,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export function first() {}\nexport function second() {}\n\
+         export function busy() { first(); }\n",
+    )?;
+    let service = build(directory.path())?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let request: SymbolCandidatesParams = serde_json::from_value(
+        serde_json::json!({"fqdn": "rift://symbol/typescript/index#first"}),
+    )?;
+    let incoming = [TraversalDirection::In];
+    let publication = service
+        .index
+        .occurrence_publication(
+            &context,
+            &request,
+            &incoming,
+            &rift_index::ProviderClaims::default(),
+        )
+        .map_err(|reason| format!("{reason:?}"))?;
+    let selection = rift_provider::OccurrenceSelection {
+        symbol: request.clone(),
+        direction: TraversalDirection::In,
+        providers: BTreeSet::new(),
+        kinds: BTreeSet::from([EdgeKind::Calls]),
+    };
+    let static_only = service
+        .occurrence_read(&publication, &context, &selection)?
+        .map_err(|reason| format!("{reason:?}"))?;
+    let call = static_only.candidates[0]
+        .records
+        .first()
+        .ok_or("static call")?;
+    let owner = call
+        .owner
+        .as_ref()
+        .ok_or("call owner")?
+        .candidate
+        .owner
+        .clone();
+    let first = call.target.candidate.owner.as_str();
+    let second = SymbolFqdn::parse(&first.replace("#first", "#second"))?;
+    let claims = rift_index::ProviderClaims {
+        rows: vec![engine_call(&owner, second, &call.key)?],
+        coverage: BTreeMap::from([(EdgeProvider::Engine, true)]),
+    };
+    let answer = service.symbol_edges_in_context(
+        &request,
+        &incoming,
+        EdgesInclude::default(),
+        &context,
+        &claims,
+    )?;
+    assert!(
+        answer.is_valid_for_request(&request, &incoming),
+        "{answer:#?}"
+    );
+    let SymbolEdgesResult::Candidates { candidates, .. } = answer else {
+        return Err("incoming candidates".into());
+    };
+    let targets = candidates[0]
+        .edges
+        .iter()
+        .filter(|edge| edge.kind.0 == "calls")
+        .filter_map(|edge| edge.to.as_str().rsplit_once('#').map(|(_, name)| name))
+        .collect::<Vec<_>>();
+    assert_eq!(targets, ["first", "second"], "{candidates:#?}");
+    Ok(())
+}
+
 /// A language engine call claim from `from` to `to` at the range `key` of `index.ts`.
 fn engine_call(
     from: &SymbolFqdn,
