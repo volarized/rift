@@ -355,7 +355,10 @@ mod tests {
     fn file(root: &Path, path: &str) -> rift_history::GitSourceFile {
         rift_history::Repository::open(root)
             .expect("repository")
-            .source_file(rift_history::GitSourceState::Index, None, path)
+            .select_source(rift_history::GitSourceState::Index, None)
+            .expect("selected index")
+            .file(path)
+            .expect("stage zero entry")
             .expect("stage zero file")
     }
 
@@ -745,7 +748,10 @@ mod contract_tests {
         let repository = rift_history::Repository::open(root).expect("repository");
         let revision = repository.resolve("HEAD").expect("commit");
         repository
-            .source_file(rift_history::GitSourceState::Commit(revision), None, path)
+            .select_source(rift_history::GitSourceState::Commit(revision), None)
+            .expect("selected commit")
+            .file(path)
+            .expect("committed entry")
             .expect("committed file")
     }
 

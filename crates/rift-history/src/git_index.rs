@@ -69,6 +69,8 @@ impl GitIndexSource {
             index,
             options: self.options,
             prefix: self.prefix.clone(),
+            #[cfg(unix)]
+            device: stat.status.device,
         })
     }
 }
@@ -77,6 +79,8 @@ impl GitIndexSource {
 /// entry names.
 #[derive(Clone)]
 pub struct GitIndexSnapshot {
+    #[cfg(unix)]
+    device: u64,
     index: Arc<gix::index::File>,
     options: gix::index::entry::stat::Options,
     prefix: String,
@@ -129,8 +133,16 @@ impl GitIndexSnapshot {
             return None;
         }
         let stat = Stat::from_fs(&metadata).ok()?;
-        if !entry.stat.matches(&stat, self.options)
-            || entry.stat.is_racy(self.index.timestamp(), self.options)
+        let mut options = self.options;
+        #[cfg(unix)]
+        if metadata.dev() == self.device {
+            // File and index timestamps use the same filesystem clock and precision.
+            // Retain its fractional tick instead of treating the whole second as racy.
+            options.use_nsec = true;
+            options.check_stat = true;
+        }
+        if !entry.stat.matches(&stat, options)
+            || entry.stat.is_racy(self.index.timestamp(), options)
         {
             return None;
         }

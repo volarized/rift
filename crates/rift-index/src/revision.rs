@@ -296,6 +296,67 @@ impl WorkspaceIndex {
         read: &mut CommittedBytes<'_>,
         cache: crate::WorkspaceContentCache,
     ) -> Result<Self, RiftError> {
+        let visible = RevisionPaths::build(repository.root(), visibility)?;
+        let listed = repository.tree_files(
+            revision,
+            &|path| visible.includes(path),
+            limits.revision_tree_entries_max(),
+        )?;
+        Self::from_git_files(
+            (repository, owner),
+            &listed,
+            limits,
+            (text_inclusion, languages),
+            selection,
+            read,
+            cache,
+        )
+    }
+
+    /// Builds one selected Git index or commit through the shared source selection.
+    ///
+    /// # Errors
+    /// Refuses incomplete inventories, invalid paths, configuration or analysis bounds.
+    pub fn at_source_selection(
+        selected: &rift_history::GitSourceSelection,
+        limits: WorkspaceIndexLimits,
+        visibility: &SourceVisibility,
+        (text_inclusion, languages): (
+            &rift_core::TextFileInclusion,
+            &rift_core::LanguageFileSelections,
+        ),
+        cache: crate::WorkspaceContentCache,
+        selection: &dyn Fn(&str) -> bool,
+    ) -> Result<Self, RiftError> {
+        let repository = selected.repository();
+        let visible = RevisionPaths::build(repository.root(), visibility)?;
+        let listed = selected.files(
+            &|path| visible.includes(path),
+            limits.revision_tree_entries_max(),
+        )?;
+        Self::from_git_files(
+            (repository, rift_protocol::identity::SymbolNamespace::Local),
+            &listed,
+            limits,
+            (text_inclusion, languages),
+            selection,
+            &mut |file, limit| repository.blob_bytes(file, limit).map(Some),
+            cache,
+        )
+    }
+
+    fn from_git_files(
+        (repository, owner): (&Repository, rift_protocol::identity::SymbolNamespace),
+        listed: &[TreeFile],
+        limits: WorkspaceIndexLimits,
+        (text_inclusion, languages): (
+            &rift_core::TextFileInclusion,
+            &rift_core::LanguageFileSelections,
+        ),
+        selection: &dyn Fn(&str) -> bool,
+        read: &mut CommittedBytes<'_>,
+        cache: crate::WorkspaceContentCache,
+    ) -> Result<Self, RiftError> {
         super::workspace::validate_project_owner(&owner)?;
         let root = repository.root().to_path_buf();
         let composition = revision_composition()?;
@@ -304,12 +365,7 @@ impl WorkspaceIndex {
             languages,
             text_inclusion,
         )?);
-        let visible = RevisionPaths::build(&root, visibility)?;
-        let listed = repository.tree_files(
-            revision,
-            &|path| visible.includes(path),
-            limits.revision_tree_entries_max(),
-        )?;
+
         let inventory = listed
             .iter()
             .map(|file| (file.path(), file))
@@ -377,6 +433,8 @@ impl WorkspaceIndex {
                 break;
             }
         }
+        // Resolver context stays in text_files, without publishing its unchanged declarations.
+        contents.retain_contribution_paths(&selected, selected.len() < inventory.len());
         Self::from_parts_with_owner(
             (root, owner),
             contents,
@@ -482,11 +540,30 @@ fn hold_revision_file(
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Ok(()),
         Err(error) if error.slug() == rift_error::errors::history::blob_too_large::SLUG => {
+            contents.leave_out(crate::WorkspaceIndexWarning::FileTooLarge {
+                path: ProjectPath::new(tree_file.path().to_owned())?,
+                error: std::sync::Arc::new(error),
+            });
             return Ok(());
         }
         Err(error) => return error.fail(),
     };
-    if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+    if bytes.contains(&0) {
+        contents.leave_out(crate::WorkspaceIndexWarning::BinarySource(
+            ProjectPath::new(tree_file.path().to_owned())?,
+        ));
+        return Ok(());
+    }
+    if let Err(source) = std::str::from_utf8(&bytes) {
+        contents.leave_out(crate::WorkspaceIndexWarning::InvalidUtf8Source {
+            path: ProjectPath::new(tree_file.path().to_owned())?,
+            error: std::sync::Arc::new(
+                errors::index::workspace_invalid_source()
+                    .path(&context_path)
+                    .source(source)
+                    .error(),
+            ),
+        });
         return Ok(());
     }
     let Some(class) = language.classifies(&context_path)?.or_else(|| {

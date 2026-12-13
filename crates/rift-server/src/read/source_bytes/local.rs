@@ -65,20 +65,25 @@ pub(super) fn local_source_bytes(
             let repository = Repository::open(root)?;
             let revision = repository.resolve(revision)?;
             let id = revision.commit_id();
-            let file = repository.source_file(GitSourceState::Commit(revision), submodule, path)?;
+            let file = repository
+                .select_source(GitSourceState::Commit(revision), submodule)?
+                .file(path)?
+                .ok_or_else(|| unavailable(address))?;
             (
                 cache.git_source_bytes(&file, policy.source_limits())?,
                 Some(id),
             )
         }
         None if address.selector("cached").is_some() => {
-            let file =
-                Repository::open(root)?.source_file(GitSourceState::Index, submodule, path)?;
+            let file = Repository::open(root)?
+                .select_source(GitSourceState::Index, submodule)?
+                .file(path)?
+                .ok_or_else(|| unavailable(address))?;
             (cache.git_source_bytes(&file, policy.source_limits())?, None)
         }
         None => {
             if let Some(submodule) = submodule {
-                saved_child(root, submodule)?;
+                rift_history::validate_saved_submodule(root, submodule)?;
             }
             (Arc::new(policy.source_bytes(&relative)?), None)
         }
@@ -132,34 +137,6 @@ fn resolved_address(
         builder = builder.range(range.clone());
     }
     builder.build()
-}
-
-fn saved_child(root: &std::path::Path, submodule: &str) -> Result<(), RiftError> {
-    // Each directory prefix may be an ordinary directory or an initialized child checkout.
-    // At least the final prefix must be a child, rather than discovery finding its parent.
-    let mut child = root.to_path_buf();
-    for component in submodule.split('/') {
-        child.push(component);
-        let metadata = std::fs::symlink_metadata(&child).map_err(|error| {
-            errors::server::read_storage()
-                .operation("read child checkout")
-                .path(submodule)
-                .io(error)
-                .error()
-        })?;
-        if !metadata.is_dir() {
-            return errors::server::read_source_unavailable()
-                .path(submodule)
-                .fail();
-        }
-    }
-    let repository = Repository::open(&child)?;
-    if repository.worktree_root() != repository.root() {
-        return errors::server::read_source_unavailable()
-            .path(submodule)
-            .fail();
-    }
-    Ok(())
 }
 
 fn unavailable(address: &SourceAddress) -> RiftError {

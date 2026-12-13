@@ -476,7 +476,14 @@ pub struct TextSourceFile {
     digest: FileDigest,
     state_digest: FileDigest,
     executable: bool,
-    read: Option<ReadRecord>,
+    read: CapturedFileIdentity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapturedFileIdentity {
+    Object(FileIdentity),
+    Working(ReadRecord),
+    Unknown,
 }
 
 /// What one build read of a working-tree file observed: the file's identity, the stat
@@ -496,7 +503,7 @@ impl TextSourceFile {
     #[cfg(test)]
     pub(crate) fn from_content(path: ProjectPath, content: String) -> Self {
         let digest = FileDigest::of(content.as_bytes());
-        Self::keyed(path, content, digest, false, None)
+        Self::keyed(path, content, digest, false, CapturedFileIdentity::Unknown)
     }
 
     /// One catalog file keyed by `identity`, which names its content without a read:
@@ -519,7 +526,16 @@ impl TextSourceFile {
         } else {
             identity.digest()
         };
-        Self::keyed(path, content, digest, executable, read)
+        Self::keyed(
+            path,
+            content,
+            digest,
+            executable,
+            read.map_or(
+                CapturedFileIdentity::Object(identity),
+                CapturedFileIdentity::Working,
+            ),
+        )
     }
 
     fn keyed(
@@ -527,7 +543,7 @@ impl TextSourceFile {
         content: String,
         digest: FileDigest,
         executable: bool,
-        read: Option<ReadRecord>,
+        read: CapturedFileIdentity,
     ) -> Self {
         Self {
             path,
@@ -554,7 +570,7 @@ impl TextSourceFile {
             digest,
             state_digest: digest.file_state(executable),
             executable,
-            read: Some(read),
+            read: CapturedFileIdentity::Working(read),
         }
     }
 
@@ -565,21 +581,24 @@ impl TextSourceFile {
         Self {
             state_digest: self.digest.file_state(executable),
             executable,
-            read,
+            read: read.map_or(self.read, CapturedFileIdentity::Working),
             ..self.clone()
         }
     }
 
     /// What the build read observed, `None` for a file read from Git objects.
     pub(crate) const fn read_record(&self) -> Option<ReadRecord> {
-        self.read
+        match self.read {
+            CapturedFileIdentity::Working(read) => Some(read),
+            CapturedFileIdentity::Object(_) | CapturedFileIdentity::Unknown => None,
+        }
     }
 
     /// The record a capture compares this file against.
     pub(crate) fn held(&self) -> HeldRecord<'_> {
         HeldRecord {
-            stat: self.read.map(|read| read.stat),
-            proven: self.read.is_some_and(|read| read.proven),
+            stat: self.read_record().map(|read| read.stat),
+            proven: self.read_record().is_some_and(|read| read.proven),
             state: self.state_digest,
             content: self.content.as_bytes(),
             executable: self.executable,
@@ -1518,7 +1537,7 @@ impl LeftOutFileState {
             state: file.state_digest,
             source: Arc::clone(&file.content),
             executable: file.executable,
-            read: file.read,
+            read: file.read_record(),
         }
     }
 
@@ -2938,6 +2957,16 @@ impl IndexContents {
         self.text_files.len()
     }
 
+    pub(crate) fn retain_contribution_paths(
+        &mut self,
+        paths: &BTreeSet<ProjectPath>,
+        partial: bool,
+    ) {
+        self.files.retain(|path, _| paths.contains(path));
+        self.raw_syntax.retain(|path, _| paths.contains(path));
+        self.partial = partial;
+    }
+
     pub(crate) fn module_source_paths(
         &self,
         owner: &SymbolNamespace,
@@ -4292,7 +4321,9 @@ impl WorkspaceIndex {
                     digest: state.content,
                     state_digest: state.state,
                     executable: state.executable,
-                    read: state.read,
+                    read: state
+                        .read
+                        .map_or(CapturedFileIdentity::Unknown, CapturedFileIdentity::Working),
                 })
             })
     }
@@ -4422,6 +4453,27 @@ impl WorkspaceIndex {
             notebooks,
             warnings,
         })
+    }
+
+    /// Projects one established lookup identity into its public symbol address.
+    ///
+    /// # Errors
+    /// Refuses an identity whose module cannot be established.
+    pub fn public_symbol_address(
+        &self,
+        identity: &SymbolFqdn,
+    ) -> Result<rift_protocol::identity::SymbolAddress, RiftError> {
+        rift_analysis::PackageAnalyzer::symbol_address(
+            &identity.namespace().with_registry(None)?,
+            &identity.language(),
+            &identity.path(),
+        )
+    }
+
+    /// Shares the captured source and syntax cache with bounded selected reads.
+    #[must_use]
+    pub const fn content_cache(&self) -> &WorkspaceContentCache {
+        &self.content_cache
     }
 
     /// Returns canonical real workspace root.
@@ -5231,7 +5283,7 @@ impl WorkspaceIndex {
             file.source.to_owned(),
             file.digest,
             file.executable,
-            None,
+            CapturedFileIdentity::Unknown,
         );
         let read = self
             .language
@@ -5354,6 +5406,16 @@ impl WorkspaceIndex {
             .map(|file| file.digest())
             .or_else(|| self.text_files.get(path).map(|file| file.digest()))
             .or_else(|| self.left_out.get(path).map(|state| state.content))
+    }
+
+    /// Returns the captured stat or Git identity without reading source bytes.
+    #[must_use]
+    pub fn captured_file_identity(&self, path: &ProjectPath) -> Option<FileIdentity> {
+        self.text_files.get(path).and_then(|file| match file.read {
+            CapturedFileIdentity::Object(identity) => Some(identity),
+            CapturedFileIdentity::Working(read) => Some(read.identity),
+            CapturedFileIdentity::Unknown => None,
+        })
     }
 
     /// Returns the captured bytes and executable state identity of a path.
