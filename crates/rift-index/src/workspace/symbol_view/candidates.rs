@@ -159,7 +159,7 @@ fn typescript_merge(kind: &str, (classes, enums, functions): (usize, usize, bool
     match (classes, enums, functions) {
         (0, 0, _) => matches!(kind, "interface" | "function" | "method" | "namespace"),
         (1, 0, false) => matches!(kind, "class" | "interface" | "namespace"),
-        (0, 1, false) => matches!(kind, "enum" | "namespace"),
+        (0, 1.., false) => matches!(kind, "enum" | "namespace"),
         _ => false,
     }
 }

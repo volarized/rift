@@ -444,11 +444,7 @@ async fn capture_paged_examples(
     );
     let mut lines = next["text"].as_str().ok_or("paged symbol text")?.lines();
     assert_eq!(lines.next(), Some(address), "{next}");
-    assert_eq!(
-        lines.next().map(str::trim),
-        Some("page 2/2, total 2 results"),
-        "{next}"
-    );
+    assert_eq!(lines.next().map(str::trim), Some("sources 2/2:"), "{next}");
     assert!(lines.any(|line| line == "candidate:"), "{next}");
     for (name, example) in [
         ("multi-declaration-full", all),
@@ -622,7 +618,8 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
         .to_owned();
     assert_eq!(local_text.lines().next(), Some(address.as_str()), "{local}");
     assert!(
-        local_text.contains("candidate:\n")
+        local_text.contains("sources 1/1:\n")
+            && local_text.contains("candidate:\n")
             && local_text.contains("rift://source?")
             && local_text.contains("Loads the workspace configuration")
             && !local_text.lines().any(|line| line == "edges:"),

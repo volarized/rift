@@ -264,8 +264,11 @@ pub(super) fn canonical(
             pagination,
         } => {
             out.raw_line(0, fqdn.as_str())?;
-            if let Some(page) = layout::page_fact(pagination) {
-                out.raw_line(0, &page)?;
+            if pagination.pages > 0 || pagination.page > 1 {
+                out.raw_line(
+                    0,
+                    &format!("sources {}/{}:", pagination.page, pagination.pages),
+                )?;
             }
             for candidate in candidates {
                 out.raw_line(0, "candidate:")?;
