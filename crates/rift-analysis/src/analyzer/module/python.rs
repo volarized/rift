@@ -193,7 +193,11 @@ pub(super) fn local_module(input: &ModulePlacementInput<'_>, path: &str) -> Opti
     } else {
         &path[parent.len() + 1..]
     };
-    let relative = relative.strip_prefix("src/").unwrap_or(relative);
+    // Build backends discover a project's packages in its `src` directory; a file outside
+    // any project imports from the directory it lies in.
+    let relative = metadata
+        .and_then(|_| relative.strip_prefix("src/"))
+        .unwrap_or(relative);
     let (module, _) = rift_syntax::PythonExtension::split(relative)?;
     let mut parts = module.split('/').collect::<Vec<_>>();
     if parts
