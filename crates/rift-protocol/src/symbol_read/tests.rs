@@ -203,7 +203,7 @@ fn declaration_projection_references_one_object() {
     let binding: SymbolContribution = serde_json::from_value(neither).expect("valid fixture");
     assert!(!binding.is_valid_for(&symbol));
     let mut both = declaration("src/parse.rs", 0, 0);
-    both["unit"] = json!("rift://source/project/src/parse.rs");
+    both["unit"] = json!("rift://source?namespace=local&path=src/parse.rs");
     let binding: SymbolContribution = serde_json::from_value(both).expect("valid fixture");
     assert!(!binding.is_valid_for(&symbol));
 }

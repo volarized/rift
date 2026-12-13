@@ -22,7 +22,7 @@ use rift_protocol::dependencies::{
 use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
     Digest, ExactKind, Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
-    SOURCE_WARNINGS_MAX, SearchScope, SourceLocationKind, SourceUnitId, Symbol, SymbolFqdn,
+    SOURCE_WARNINGS_MAX, SearchScope, SourceAddress, SourceLocationKind, Symbol, SymbolFqdn,
     SymbolLookupHit, SymbolLookupParams, SymbolLookupResult, TextRange, TreeRevision,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
@@ -1817,14 +1817,14 @@ fn assembled_wire_symbol(readable: &ReadableSymbol) -> Symbol {
 fn hit_location(
     location: Option<SourceLocationKind>,
     path: &CoreProjectPath,
-) -> (Option<ProjectPath>, Option<SourceUnitId>) {
+) -> (Option<ProjectPath>, Option<SourceAddress>) {
     match location {
         None | Some(SourceLocationKind::Project) => (Some(project_path(path)), None),
         Some(
             SourceLocationKind::Dependency
             | SourceLocationKind::Stdlib
             | SourceLocationKind::External,
-        ) => (None, Some(source_unit_id(path))),
+        ) => (None, Some(file_id(path))),
     }
 }
 
@@ -1941,8 +1941,8 @@ pub(crate) fn language_selects(filter: &Language, candidate: &Language) -> bool 
         && (filter.dialect.is_none() || filter.dialect == candidate.dialect)
 }
 
-pub(crate) fn file_id(path: &CoreProjectPath) -> SourceUnitId {
-    SourceUnitId::project(path.as_str())
+pub(crate) fn file_id(path: &CoreProjectPath) -> SourceAddress {
+    SourceAddress::local_file(path.as_str())
 }
 
 /// Projects one index-build warning onto its wire form.
@@ -2046,14 +2046,14 @@ fn unparsed_warning(unparsed: &[&WorkspaceIndexWarning]) -> Option<ReadWarning> 
 pub(crate) fn object_unavailable(matched: SymbolMatch<'_>) -> ReadWarning {
     object_unavailable_at(
         &matched.symbol.qualified_name,
-        Some(source_unit_id(matched.file.path())),
+        Some(file_id(matched.file.path())),
         Some(text_range(matched.symbol.range)),
     )
 }
 
 pub(crate) fn object_unavailable_at(
     qualified_name: &str,
-    unit: Option<SourceUnitId>,
+    unit: Option<SourceAddress>,
     range: Option<TextRange>,
 ) -> ReadWarning {
     ReadWarning::ObjectUnavailable(rift_protocol::read::ObjectUnavailable {
@@ -2064,15 +2064,6 @@ pub(crate) fn object_unavailable_at(
         bound: u64::try_from(rift_protocol::read::SYMBOL_NAME_CHARACTERS_MAX)
             .expect("the public name bound fits u64"),
     })
-}
-
-/// Mints the project resolver's source-unit identity: the resolver name, then the
-/// project-relative path as the resolver's own canonical unit key.
-pub(crate) fn source_unit_id(path: &CoreProjectPath) -> SourceUnitId {
-    SourceUnitId(format!(
-        "rift://source/project/{}",
-        rift_core::encode_path(path.as_str())
-    ))
 }
 
 /// Project-relative path, as the wire model carries it.
@@ -3283,7 +3274,7 @@ pub(crate) mod tests {
             .filter_map(|warning| match warning {
                 ReadWarning::SourceUnavailable {
                     unit: Some(unit), ..
-                } => Some(unit.0.as_str()),
+                } => Some(unit.as_str()),
                 _ => None,
             })
             .collect();
@@ -5107,7 +5098,7 @@ pub(crate) mod tests {
         if let Some(identity) = identity {
             builder = builder
                 .source(rift_core::DeclarationBinding::new(
-                    rift_core::SourceUnitId::parse("rift://source/rift.sources.project/src/lib.rs")
+                    rift_core::SourceUnitId::parse("rift://source?namespace=local&path=src/lib.rs")
                         .expect("source unit"),
                     rift_core::SourceRange::new(0, 8).expect("range"),
                 ))

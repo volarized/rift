@@ -1902,7 +1902,7 @@ mod tests {
                     "matched_by": ["documentation"],
                     "source": "# Guide"
                 },
-                { "hit": { "target": "file", "size": 3 }, "unit": "rift://source/p/a.rs" }
+                { "hit": { "target": "file", "size": 3 }, "unit": "rift://source?namespace=local&path=a.rs" }
             ],
             "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 10}
         });
@@ -1912,7 +1912,7 @@ mod tests {
 \t\tdocs/g.md:7 | documentation
 \t\trift://symbol/local/~/rust/@file/a.rs#a
 \t\t# Guide
-\t[2] rift://source/p/a.rs
+\t[2] rift://source?namespace=local&path=a.rs
 ";
         assert_eq!(text_states(Tool::Search, text, &answer), Ok(()));
         let moved = edited(text, "docs/g.md:7", "docs/g.md:8")?;

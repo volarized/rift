@@ -350,7 +350,7 @@ fn restored_facts_in_child() {
             restored.publication().revision.to_string(),
             "rift://revision/cargo/beacon@2.0.0"
         );
-        assert!(declaration.unit.0.ends_with("/src/moved.rs"));
+        assert!(declaration.unit.as_str().ends_with("src/moved.rs"));
     }
 }
 

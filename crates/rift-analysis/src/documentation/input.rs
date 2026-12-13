@@ -507,7 +507,7 @@ pub(super) fn validate_identity(identity: &DocumentationContentIdentity) -> Resu
         DocumentationSourceIdentity::Project { path } => {
             !path.0.is_empty() && ProjectPath::new(&path.0).is_ok()
         }
-        DocumentationSourceIdentity::Package { unit } => SourceUnitId::parse(&unit.0).is_ok(),
+        DocumentationSourceIdentity::Package { unit } => SourceUnitId::parse(unit.as_str()).is_ok(),
     };
     if !accepted {
         return errors::analysis::documentation_identity_invalid()
@@ -604,10 +604,10 @@ fn validate_selection(source: &DocumentationSource) -> Result<(), RiftError> {
 }
 
 fn validate_package_origin(
-    unit: &rift_protocol::read::SourceUnitId,
+    unit: &rift_protocol::read::SourceAddress,
     source: &DocumentationSource,
 ) -> Result<(), RiftError> {
-    let parsed = SourceUnitId::parse(&unit.0).map_err(|_| {
+    let parsed = SourceUnitId::parse(unit.as_str()).map_err(|_| {
         errors::analysis::documentation_identity_invalid()
             .field("source.unit")
             .error()
@@ -682,7 +682,7 @@ fn validate_format(source: &DocumentationSource) -> Result<(), RiftError> {
 pub(super) fn source_path(identity: &DocumentationContentIdentity) -> Result<String, RiftError> {
     match &identity.source {
         DocumentationSourceIdentity::Project { path } => Ok(path.0.clone()),
-        DocumentationSourceIdentity::Package { unit } => SourceUnitId::parse(&unit.0)
+        DocumentationSourceIdentity::Package { unit } => SourceUnitId::parse(unit.as_str())
             .map(|unit| unit.key().as_str().to_owned())
             .map_err(|_| {
                 errors::analysis::documentation_identity_invalid()
@@ -769,7 +769,7 @@ mod tests {
         DocumentationSourceIdentity, NotebookCell, NotebookCellIdentity, NotebookCellKind,
     };
     use rift_protocol::read::{
-        PackageIdentity, ProjectPath, SourceKind, SourceLocationKind, SourceUnitId, SymbolOrigin,
+        PackageIdentity, ProjectPath, SourceAddress, SourceKind, SourceLocationKind, SymbolOrigin,
         TextRange,
     };
 
@@ -979,7 +979,10 @@ mod tests {
     fn package_source(text: &str) -> DocumentationSource {
         let mut record = source("README.md", text);
         record.identity.source = DocumentationSourceIdentity::Package {
-            unit: SourceUnitId("rift://source/cargo/beacon/~/README.md".to_owned()),
+            unit: SourceAddress::parse(
+                "rift://source?namespace=cargo&package=beacon&path=README.md",
+            )
+            .expect("source address"),
         };
         record.origin = SymbolOrigin {
             location: Some(SourceLocationKind::Dependency),
@@ -1023,7 +1026,10 @@ mod tests {
         let package = record.origin.package.as_mut().expect("package");
         package.registry = "registry.example:8443/team/api".to_owned();
         record.identity.source = DocumentationSourceIdentity::Package {
-            unit: SourceUnitId("rift://source/cargo/beacon/~/guide.ipynb".to_owned()),
+            unit: SourceAddress::parse(
+                "rift://source?namespace=cargo&package=beacon&path=guide.ipynb",
+            )
+            .expect("source address"),
         };
         record.format = DocumentationSourceFormat::Notebook;
         record.media_type = "application/x-ipynb+json".to_owned();
@@ -1056,18 +1062,12 @@ mod tests {
             violation(other_registry, "cell"),
             DocumentationViolation::Origin
         );
-        let mut wrong_path = record.clone();
-        wrong_path.identity.source = DocumentationSourceIdentity::Package {
-            unit: SourceUnitId("rift://source/cargo/beacon/~/../guide.ipynb".to_owned()),
-        };
-        assert_eq!(
-            violation(wrong_path, "cell"),
-            DocumentationViolation::Identity
-        );
-
         let mut runtime = record.clone();
         runtime.identity.source = DocumentationSourceIdentity::Package {
-            unit: SourceUnitId("rift://source/stdlib/cpython/~/guide.ipynb".to_owned()),
+            unit: SourceAddress::parse(
+                "rift://source?namespace=stdlib&runtime=cpython&path=guide.ipynb",
+            )
+            .expect("source address"),
         };
         runtime.origin.location = Some(SourceLocationKind::Stdlib);
         runtime.origin.package = None;

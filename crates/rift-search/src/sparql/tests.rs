@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use rift_error::{ErrorSlug, RiftError, errors};
 use rift_protocol::read::{
-    Edge, EdgeKind, Language, SourceUnitId, SourceUnitSpan, SymbolFqdn, TextRange,
+    Edge, EdgeKind, Language, SourceAddress, SourceUnitSpan, SymbolFqdn, TextRange,
     TraversalDirection,
 };
 use rift_protocol::revision::Revision;
@@ -16,7 +16,7 @@ use super::{
 const MAIN: &str = "rift://symbol/local/~/rust/app/main";
 const PARSE: &str = "rift://symbol/local/~/rust/app/parser/parse";
 const LOAD: &str = "rift://symbol/local/~/rust/app/config/load";
-const UNIT: &str = "rift://source/project/src/main.rs";
+const UNIT: &str = "rift://source?namespace=local&path=src/main.rs";
 const COMMIT: &str = "rift://revision/git/0123456789abcdef0123456789abcdef01234567";
 const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
 const TREE: &str = "rift://revision/tree/9f86d081884c7d65.1";
@@ -39,7 +39,7 @@ fn revision(iri: &str) -> RevisionIri {
 /// A dataset holding every fact kind once.
 fn model(limits: GraphLimits) -> Result<GraphDataset, RiftError> {
     let (main, parse, load) = (symbol(MAIN), symbol(PARSE), symbol(LOAD));
-    let unit = SourceUnitId(UNIT.to_owned());
+    let unit = SourceAddress::parse(UNIT).expect("source address");
     let (commit, release, tree) = (revision(COMMIT), revision(RELEASE), revision(TREE));
     let language = rust();
     let facts = [
@@ -100,7 +100,7 @@ fn model(limits: GraphLimits) -> Result<GraphDataset, RiftError> {
 fn insert_syntax_elements(
     graph: &mut GraphDatasetBuilder,
     main: &SymbolFqdn,
-    unit: &SourceUnitId,
+    unit: &SourceAddress,
     revision: &RevisionIri,
     language: &Language,
 ) -> Result<(), RiftError> {
@@ -231,7 +231,10 @@ fn reified_edge_keeps_target_and_provider_evidence_for_each_use() {
     for (provider, start) in [("static", 10), ("lsp", 64), ("static", 10)] {
         let edge = edge_use(MAIN, provider, 0);
         let contribution = SourceUnitSpan {
-            unit: SourceUnitId("rift://source/cargo/demo/~/src/lib.rs".to_owned()),
+            unit: SourceAddress::parse(
+                "rift://source?namespace=cargo&package=demo&path=src/lib.rs",
+            )
+            .expect("source address"),
             range: TextRange {
                 start,
                 end: start + 42,
@@ -379,7 +382,7 @@ fn reified_edge_preserves_the_plain_triple_bound() {
 fn a_contribution_at_the_same_bytes_in_two_revisions_has_two_graph_addresses() {
     let mut graph = GraphDataset::builder(GraphLimits::default());
     let symbol = symbol(MAIN);
-    let unit = SourceUnitId(UNIT.to_owned());
+    let unit = SourceAddress::parse(UNIT).expect("source address");
     let span = SyntaxLocation {
         unit: &unit,
         range: &TextRange { start: 4, end: 30 },
@@ -1411,7 +1414,7 @@ fn lamp_read(text: &str) -> rift_protocol::source_bytes::SourceRead {
 fn contribution_syntax_renumbers_parents_from_the_item_and_slices_read_bytes()
 -> Result<(), RiftError> {
     let lamp = symbol(MAIN);
-    let unit = SourceUnitId::project("lib.rs");
+    let unit = SourceAddress::local_file("lib.rs");
     let span = TextRange { start: 4, end: 8 };
     let location = SyntaxLocation {
         unit: &unit,

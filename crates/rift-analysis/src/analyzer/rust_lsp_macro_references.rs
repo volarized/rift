@@ -7,8 +7,8 @@ use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol, StoredEdge};
 use rift_protocol::producer::FactProducer;
 use rift_protocol::read::{
-    EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, ExtensionKey, Extensions, SourceKind,
-    SourceUnitId, SourceUnitSpan, Symbol, TextRange,
+    EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, ExtensionKey, Extensions, SourceAddress,
+    SourceKind, SourceUnitSpan, Symbol, TextRange,
 };
 use rift_syntax::{
     ByteRange, RustGrammarSyntaxKind as K, RustSymbolKind, RustSyntaxProvider, StaticBinding,
@@ -484,7 +484,7 @@ fn matches_written(unit: &PackageSourceUnit, range: SourceRange, name: &str) -> 
 type EdgeKey<'a> = (
     &'a SymbolFqdn,
     &'a SymbolFqdn,
-    &'a SourceUnitId,
+    &'a SourceAddress,
     u64,
     u64,
     EdgeKind,

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rift_analysis::{PackageImportRoot, PackageImportRootOrigin};
 use rift_error::RiftError;
-use rift_protocol::read::{SourceUnitId, SourceUnitSpan, Symbol, SymbolFqdn};
+use rift_protocol::read::{SourceAddress, SourceUnitSpan, Symbol, SymbolFqdn};
 use rift_protocol::revision::Revision;
 use rift_search::sparql::{
     GraphDatasetBuilder, GraphFact, RevisionIri, SymbolAddress, SyntaxAddress, SyntaxFact,
@@ -24,7 +24,7 @@ pub(super) struct InstalledTarget {
     pub(super) callee: PackageCallee,
     pub(super) symbol: Symbol,
     pub(super) revision: Revision,
-    pub(super) unit: SourceUnitId,
+    pub(super) unit: SourceAddress,
     pub(super) target_source: SourceUnitSpan,
     pub(super) multiple_contributions: bool,
     pub(super) source: Arc<String>,

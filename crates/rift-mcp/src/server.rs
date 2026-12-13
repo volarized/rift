@@ -6644,7 +6644,7 @@ done
         assert!(
             result.warnings.iter().any(|warning| matches!(
                 warning,
-                ReadWarning::SourceUnavailable { unit: Some(unit), .. } if unit.0.contains("invalid.rs")
+                ReadWarning::SourceUnavailable { unit: Some(unit), .. } if unit.as_str().contains("invalid.rs")
             )),
             "the answer must name the file the index omitted: {:?}",
             result.warnings

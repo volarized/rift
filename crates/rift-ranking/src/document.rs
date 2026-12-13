@@ -16,7 +16,7 @@
 //! which is a range of that file text.
 
 use data_encoding::HEXLOWER;
-use rift_core::constants::{DIGEST_WIRE_CHARS, SOURCE_UNIT_ID_BYTES_MAX, SOURCE_UNIT_URI_PREFIX};
+use rift_core::constants::{DIGEST_WIRE_CHARS, SOURCE_ADDRESS_PREFIX, SOURCE_UNIT_ID_BYTES_MAX};
 use rift_core::{Language, PackageIdentity, ProjectPath, SourceUnitId};
 use sha2::{Digest as _, Sha256};
 
@@ -385,7 +385,7 @@ impl DocumentIdentity {
     #[must_use]
     pub fn as_unit(&self) -> Option<(&str, &str)> {
         self.0
-            .starts_with(SOURCE_UNIT_URI_PREFIX)
+            .starts_with(SOURCE_ADDRESS_PREFIX)
             .then(|| self.0.split_once(UNIT_QUALIFIER_SEPARATOR))
             .flatten()
     }

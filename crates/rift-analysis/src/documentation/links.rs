@@ -10,7 +10,7 @@ use rift_protocol::documentation::{
     DocumentationLinkResolution, DocumentationSource, DocumentationSourceIdentity,
     DocumentationTarget, DocumentationUnresolvedReason,
 };
-use rift_protocol::read::{ProjectPath, SourceUnitId, TextRange};
+use rift_protocol::read::{ProjectPath, TextRange};
 use url::Url;
 
 use super::input::source_file_path;
@@ -433,7 +433,7 @@ fn target_identity(
                     .error()
             })?;
             DocumentationSourceIdentity::Package {
-                unit: SourceUnitId(unit.to_string()),
+                unit: unit.address(),
             }
         }
     };

@@ -638,7 +638,7 @@ impl EngineInventoryAnswer {
             provider: self.provider,
             trees: [&self.workspace_root, reads.index().root()],
             source: file.source(),
-            unit: crate::read::source_unit_id(&self.path),
+            unit: crate::read::file_id(&self.path),
             direction: TraversalDirection::Out,
         };
         let mut calls = Vec::new();
@@ -1047,7 +1047,7 @@ fn inventory_call_sites(
             at: offset as u64,
             caller,
             source: rift_protocol::read::SourceUnitSpan {
-                unit: crate::read::source_unit_id(file.path()),
+                unit: crate::read::file_id(file.path()),
                 range: rift_protocol::read::TextRange {
                     start: call.range.start,
                     end: call.range.end,

@@ -1817,7 +1817,7 @@ fn framework_warnings(
     path: &ProjectPath,
     warnings: &[rift_protocol::read::ReadWarning],
 ) -> Vec<WorkspaceIndexWarning> {
-    let unit = rift_protocol::read::SourceUnitId::project(path.as_str());
+    let unit = rift_protocol::read::SourceAddress::local_file(path.as_str());
     warnings
         .iter()
         .filter_map(|warning| match warning {
@@ -15265,7 +15265,7 @@ mod tests {
         use rift_protocol::documentation::{
             DocumentationContentIdentity, DocumentationLinkResolution, DocumentationSourceIdentity,
         };
-        use rift_protocol::read::SourceUnitId;
+        use rift_protocol::read::SourceAddress;
 
         let directory = tempfile::tempdir().expect("temporary workspace");
         let root = directory.path();
@@ -15308,7 +15308,10 @@ mod tests {
         }));
         let package_owner = DocumentationContentIdentity {
             source: DocumentationSourceIdentity::Package {
-                unit: SourceUnitId("rift://source/cargo/example@1.0.0/src/lib.rs".into()),
+                unit: SourceAddress::parse(
+                    "rift://source?namespace=local&path=example@1.0.0/src/lib.rs",
+                )
+                .expect("source address"),
             },
             cell: None,
         };

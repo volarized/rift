@@ -614,7 +614,7 @@ fn checked_local_export_selectors_survive_a_separate_import_type() {
 fn assert_local_export_bounds(
     publication: &PackagePublication,
     semantics: &crate::WorkspaceSemantics,
-    unit: &rift_protocol::read::SourceUnitId,
+    unit: &rift_protocol::read::SourceAddress,
     references: &[rift_protocol::index::StoredEdge],
 ) {
     let prior = publication

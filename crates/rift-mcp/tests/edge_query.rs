@@ -1089,7 +1089,7 @@ async fn test_python_declarations_include_locals_empty_modules_and_project_files
     );
     assert_eq!(
         contributions["declarations"][0]["source"]["span"],
-        json!({"unit":"rift://source/project/pkg/empty.py","range":{"start":0,"end":0}})
+        json!({"unit":"rift://source?namespace=local&path=pkg/empty.py","range":{"start":0,"end":0}})
     );
     client.cancel().await?;
     task.await?;

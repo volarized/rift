@@ -16,7 +16,7 @@ fn accesses(sources: &[(&str, &str)]) -> (Vec<String>, StaticResolution) {
         .filter(|access| {
             access.edge_kind.is_none()
                 && matches!(access.role, ReferenceRole::Read | ReferenceRole::Write)
-                && access.binding.unit().to_string() == "rift://source/project/main.py"
+                && access.binding.unit().to_string() == "rift://source?namespace=local&path=main.py"
                 && !source_of(access, source).contains('.')
         })
         .map(|access| {

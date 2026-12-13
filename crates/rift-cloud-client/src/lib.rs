@@ -73,7 +73,7 @@ pub use generated::{
     PositionEncoding as PackageDeclarationRequestPositionEncoding, ProblemDetails, QueryTerm,
     ReadBounds, ResolvedRequirement, SearchPackagesRequest, SearchPackagesRequestQuery,
     SearchPackagesResponse, SearchTraversal, SearchUnavailable, Signature, SignatureLink,
-    SourceKind, SourceLocationKind, SourceUnitId, Stats, Symbol, SymbolKind, SymbolOrigin,
+    SourceAddress, SourceKind, SourceLocationKind, Stats, Symbol, SymbolKind, SymbolOrigin,
     TextRange, TraversalDirection, TypeBinding, TypeBindingOrigin, TypeBindingRole, TypeExpression,
     Warning, WarningCode,
 };

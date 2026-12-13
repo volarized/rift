@@ -875,7 +875,6 @@ fn source_contract_uses_source_and_logical_addresses_throughout() -> TestResult 
     assert!(visited.contains("SourceAddress"));
     assert!(visited.contains("SymbolAddress"));
     for internal in [
-        "SourceUnitId",
         "SourceUnitSpan",
         "SymbolFqdn",
         "Revision",

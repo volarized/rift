@@ -680,7 +680,10 @@ mod tests {
             Some("index.ts")
         );
         let source = declaration.source.as_ref().ok_or("source is selected")?;
-        assert_eq!(source.span.unit.as_str(), "rift://source/project/index.ts");
+        assert_eq!(
+            source.span.unit.as_str(),
+            "rift://source?namespace=local&path=index.ts"
+        );
         assert_eq!(source.span.range, declaration.binding.range);
         assert_eq!(source.span.range.start, "export ".len() as u64);
         assert_eq!(source.text, "function known(x: number) { return x; }");

@@ -6,7 +6,7 @@ use std::path::Path;
 use rift_core::ProjectPath;
 use rift_error::{RiftError, errors};
 use rift_protocol::configuration::{SyntaxFrameworkConfiguration, TailwindVersion};
-use rift_protocol::read::{ReadWarning, SourceUnitId, SyntaxFramework};
+use rift_protocol::read::{ReadWarning, SourceAddress, SyntaxFramework};
 use rift_syntax::{
     AngularTemplate, ByteRange, EcmaScriptExtension, SyntaxDocument, SyntaxLimits, SyntaxSource,
 };
@@ -605,7 +605,7 @@ impl<'source> FrameworkInputs<'source> {
 
 fn warning(path: &ProjectPath, framework: SyntaxFramework, detail: &str) -> ReadWarning {
     ReadWarning::FrameworkContextUnresolved {
-        unit: SourceUnitId::project(path.as_str()),
+        unit: SourceAddress::local_file(path.as_str()),
         framework,
         detail: detail.to_owned(),
     }

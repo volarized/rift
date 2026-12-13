@@ -8,8 +8,8 @@ use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol};
 use rift_protocol::producer::FactProducer;
 use rift_protocol::read::{
-    Digest, ExactKind, ExtensionKey, ExtensionValue, Extensions, SourceKind,
-    SourceUnitId as PublishedUnitId, Symbol, SymbolKind, TextRange,
+    Digest, ExactKind, ExtensionKey, ExtensionValue, Extensions, SourceAddress as PublishedUnitId,
+    SourceKind, Symbol, SymbolKind, TextRange,
 };
 use rift_protocol::revision::Revision;
 use rift_syntax::{
@@ -2517,7 +2517,12 @@ pub mod shadow {
                 .iter()
                 .find(|row| row.source == name)
                 .expect("authored macro name");
-            assert!(declaration.unit.as_str().contains("/beacon/~/src/lib.rs"));
+            assert!(
+                declaration
+                    .unit
+                    .as_str()
+                    .contains("package=beacon&path=src/lib.rs")
+            );
             let object = accepted
                 .objects
                 .iter()
@@ -2534,7 +2539,7 @@ pub mod shadow {
                 provenance["definition_unit"]
                     .as_str()
                     .expect("definition provenance")
-                    .ends_with(&format!("/{expected_owner}/~/src/lib.rs"))
+                    .ends_with(&format!("package={expected_owner}&path=src/lib.rs"))
             );
             if name == "Shadowed" {
                 assert!(provenance.get("dependency_definition").is_none());

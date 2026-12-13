@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::RiftError;
 use rift_protocol::edge_read::{EdgeSearchPage, EdgeSearchRequest, QuerySource};
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, parse_source_unit_identity};
-use rift_protocol::read::{PAGE_LIMIT_MAX, SourceKind, SourceUnitId};
+use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::read::{PAGE_LIMIT_MAX, SourceAddress, SourceKind};
 
 use super::invalid;
 
@@ -73,9 +73,8 @@ pub(super) fn validate_page(
                 declaration.is_valid_for(&symbol.symbol)
                     && crate::symbol::valid_origin(&declaration.origin, &owner, version)
                     && declaration.unit.as_ref().is_some_and(|unit| {
-                        parse_source_unit_identity(unit.as_str()).is_ok_and(|(physical, _)| {
-                            physical.as_ref() == Some(&owner.address_namespace())
-                        })
+                        unit.released_path()
+                            .is_some_and(|(physical, _)| physical == owner.address_namespace())
                     })
             })
         {
@@ -94,7 +93,7 @@ pub(super) fn validate_page(
                 "edge source bytes differ from their selected full digest",
             ));
         }
-        let (owner, _) = parse_source_unit_identity(source.unit.as_str())?;
+        let owner = source.unit.released_path().map(|(owner, _)| owner);
         if !owner.is_some_and(|owner| {
             matches!(
                 owner,
@@ -176,9 +175,9 @@ fn require_symbol(id: &SymbolFqdn, symbols: &BTreeSet<&SymbolFqdn>) -> Result<()
 }
 
 fn require_source(
-    unit: &SourceUnitId,
+    unit: &SourceAddress,
     range: &rift_protocol::read::TextRange,
-    sources: &BTreeMap<&SourceUnitId, &QuerySource>,
+    sources: &BTreeMap<&SourceAddress, &QuerySource>,
     request: &EdgeSearchRequest,
 ) -> Result<(), RiftError> {
     if range.start > range.end || range.end > 9_007_199_254_740_991 {

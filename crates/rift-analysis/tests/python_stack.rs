@@ -262,7 +262,10 @@ fn a_chain_of_container_elements_ends() {
         .map(|edge| {
             let site = edge.occurrence.as_ref().expect("written iterable");
             assert_eq!(edge.from.as_str(), owner);
-            assert_eq!(site.unit.0, "rift://source/pypi/beacon/~/module.py");
+            assert_eq!(
+                site.unit.as_str(),
+                "rift://source?namespace=pypi&package=beacon&path=module.py"
+            );
             let name = edge
                 .to
                 .as_str()
@@ -311,7 +314,10 @@ fn a_chain_of_reexports_ends() {
         .iter()
         .map(|edge| {
             let site = edge.occurrence.as_ref().expect("written qualifier");
-            assert_eq!(site.unit.0, "rift://source/pypi/beacon/~/module.py");
+            assert_eq!(
+                site.unit.as_str(),
+                "rift://source?namespace=pypi&package=beacon&path=module.py"
+            );
             site.range.start..site.range.end
         })
         .collect::<Vec<_>>();

@@ -1950,7 +1950,7 @@ fn calls<'source>(
     result: &'source StaticResolution,
     path: &'source str,
 ) -> impl Iterator<Item = &'source StaticOccurrence> {
-    let unit = format!("rift://source/project/{path}");
+    let unit = format!("rift://source?namespace=local&path={path}");
     result.occurrences.iter().filter(move |occurrence| {
         occurrence.role == ReferenceRole::Call && occurrence.binding.unit().to_string() == unit
     })
@@ -2129,7 +2129,7 @@ fn javascript_module_level_occurrence_keeps_its_physical_target() {
             .expect("target declaration")
             .unit()
             .to_string(),
-        "rift://source/project/tasks.mjs"
+        "rift://source?namespace=local&path=tasks.mjs"
     );
     let range = call
         .target_binding
@@ -6122,7 +6122,7 @@ fn test_rust_enclosing_trait_calls_keep_the_implementation_binding() {
     assert_eq!(&source[start..end], declaration);
     assert_eq!(
         binding.unit().to_string(),
-        "rift://source/project/src/lib.rs"
+        "rift://source?namespace=local&path=src/lib.rs"
     );
     assert_eq!(
         binding.range().start(),

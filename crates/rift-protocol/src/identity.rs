@@ -17,6 +17,7 @@ pub use symbol_address::{SYMBOL_ADDRESS_PATTERN, SymbolAddress};
 
 pub use source_address::{
     SOURCE_ADDRESS_PREFIX, SourceAddress, SourceAddressBuilder, SourceNamespace, SourceTarget,
+    encoded_value_len,
 };
 
 pub use origin::ReleaseOrigin;
@@ -70,35 +71,6 @@ pub const SYMBOL_FQDN_PATTERN: &str = concat!(
 
 const NAMESPACE_BOUNDARY: &str = "/~/";
 
-/// Structural physical source pattern. The codec also validates decoded paths and spelling.
-pub const SOURCE_UNIT_ID_PATTERN: &str = concat!(
-    r"^rift://source/[a-z][a-z0-9_.-]{0,127}/",
-    r"(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+",
-    r"(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*$"
-);
-
-/// Structural generic source pattern used beside released namespace validation.
-pub const GENERIC_SOURCE_UNIT_ID_PATTERN: &str = concat!(
-    r"^rift://source/[a-z][a-z0-9_.-]{0,127}/",
-    r"(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%(?:2[0-9A-E]|[34689A-F][0-9A-F]|5[0-9ABDEF]|7[0-9A-E]))+",
-    r"(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%(?:2[0-9A-E]|[34689A-F][0-9A-F]|5[0-9ABDEF]|7[0-9A-E]))+)*$"
-);
-
-/// Structural released source pattern used beside generic source resolver validation.
-pub const RELEASED_SOURCE_UNIT_ID_PATTERN: &str = concat!(
-    r"^rift://source/(?:(?:cargo|npm|pypi)",
-    package_namespace_elements_pattern!(),
-    r"|stdlib/[a-z][a-z0-9_-]*)/~/",
-    r"(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%(?:2[0-9A-E]|[34689A-F][0-9A-F]|5[0-9ABDEF]|7[0-9A-D]))+",
-    r"(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%(?:2[0-9A-E]|[34689A-F][0-9A-F]|5[0-9ABDEF]|7[0-9A-D]))+)*$"
-);
-
-pub(crate) const RELEASED_SOURCE_DRIVE_PATTERN: &str = concat!(
-    r"^rift://source/(?:(?:cargo|npm|pypi)",
-    package_namespace_elements_pattern!(),
-    r"|stdlib/[a-z][a-z0-9_-]*)/~/[A-Za-z]:"
-);
-
 /// Encoded width of a complete SHA-256 revision.
 const REVISION_HEX_BYTES: usize = 64;
 
@@ -123,9 +95,6 @@ const COMPONENT_ESCAPE_SET: &AsciiSet = &NON_ALPHANUMERIC
 
 /// Symbol module and fragment segments retain literal tildes.
 const SYMBOL_COMPONENT_ESCAPE_SET: &AsciiSet = &COMPONENT_ESCAPE_SET.remove(b'~');
-
-/// Generic source-unit keys retain hierarchy and literal tildes.
-const SOURCE_UNIT_ESCAPE_SET: &AsciiSet = &COMPONENT_ESCAPE_SET.remove(b'/').remove(b'~');
 
 /// Defining namespace of a logical symbol.
 #[derive(
@@ -996,79 +965,13 @@ fn canonical_semver(value: &str) -> bool {
     semver::Version::parse(value).is_ok_and(|version| version.to_string() == value)
 }
 
-/// Canonical address of a released source file under its defining package or runtime.
-///
-/// # Errors
-/// Returns a violation for an unresolved namespace, invalid relative path or encoded length.
-pub fn released_source_identity<R>(
-    namespace: &SymbolNamespace<R>,
-    path: &str,
-) -> Result<String, RiftError> {
-    if !source_unit_path_is_valid(path) || namespace.validate_coordinates().is_err() {
-        return Err(source_unit_address_error());
-    }
-    match namespace {
-        SymbolNamespace::Package { manager, .. } if released_source_resolver_is_valid(manager) => {}
-        SymbolNamespace::Runtime { .. } => {}
-        _ => return Err(source_unit_address_error()),
-    }
-    let value = format!(
-        "rift://source/{}{NAMESPACE_BOUNDARY}{}",
-        namespace.wire_namespace(),
-        encode_source_unit_key(path)
-    );
-    if value.len() > SYMBOL_FQDN_BYTES_MAX {
-        return Err(source_unit_too_long());
-    }
-    Ok(value)
-}
-
-/// The namespace and root-relative path of a canonical released source address.
-///
-/// # Errors
-/// Returns a violation for malformed namespace, source path, encoding or spelling.
-pub fn parse_released_source_identity(
-    value: &str,
-) -> Result<(SymbolAddressNamespace, String), RiftError> {
-    if value.len() > SYMBOL_FQDN_BYTES_MAX {
-        return Err(source_unit_too_long());
-    }
-    let (namespace, path) = value
-        .strip_prefix("rift://source/")
-        .and_then(|address| address.split_once(NAMESPACE_BOUNDARY))
-        .ok_or_else(source_unit_address_error)?;
-    let namespace = parse_symbol_namespace(namespace).map_err(|_| source_unit_address_error())?;
-    let path = decode_source_unit_key(path)?;
-    if released_source_identity(&namespace, &path)? != value {
-        return Err(source_unit_spelling_error());
-    }
-    Ok((namespace, path))
-}
-
-/// Whether a source resolver uses its canonical lowercase spelling.
-#[must_use]
-pub fn source_resolver_is_valid(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    value.len() <= 128
-        && bytes.next().is_some_and(|byte| byte.is_ascii_lowercase())
-        && bytes.all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_.-".contains(&byte)
-        })
-}
-
-/// Whether a UTF-8 byte remains literal in a generic source-unit key.
+/// Whether a UTF-8 byte may stay literal in a source address value.
 #[must_use]
 pub fn source_unit_key_byte_is_safe(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"/!$&'()*+,;=:@-._~".contains(&byte)
 }
 
-/// Encodes the existing generic source-unit key alphabet canonically.
-#[must_use]
-pub fn encode_source_unit_key(value: &str) -> String {
-    utf8_percent_encode(value, SOURCE_UNIT_ESCAPE_SET).to_string()
-}
-
-/// Decodes the existing generic source-unit key alphabet.
+/// Decodes one percent-encoded source address value.
 ///
 /// # Errors
 /// Returns a violation for oversized input, malformed escapes or invalid UTF-8.
@@ -1126,60 +1029,23 @@ pub fn source_unit_path_is_valid(value: &str) -> bool {
             .any(|segment| matches!(segment, "" | "." | ".."))
 }
 
-/// Parses one canonical physical source address without reading its content.
-///
-/// Released source units use the symbol namespace codec. Project and custom resolver
-/// keys retain their existing source-unit alphabet and root-relative paths.
-///
-/// # Errors
-/// Returns a violation for invalid ownership, paths, UTF-8 or canonical spelling.
-pub fn parse_source_unit_identity(
-    value: &str,
-) -> Result<(Option<SymbolAddressNamespace>, String), RiftError> {
-    let (_, namespace, path) = parse_source_unit_components(value)?;
-    Ok((namespace, path))
-}
+/// RFC 3986 path characters of a file identity path, keeping its hierarchy and `~`.
+const IDENTITY_PATH_ESCAPE_SET: &AsciiSet = &COMPONENT_ESCAPE_SET.remove(b'/').remove(b'~');
 
-/// Whether a canonical physical source identity uses the project resolver.
-///
-/// # Errors
-/// Returns the same refusal as [`parse_source_unit_identity`] for an invalid identity.
-pub fn source_unit_is_project(value: &str) -> Result<bool, RiftError> {
-    let (resolver, _, _) = parse_source_unit_components(value)?;
-    Ok(resolver == "project")
-}
-
-fn parse_source_unit_components(
-    value: &str,
-) -> Result<(&str, Option<SymbolAddressNamespace>, String), RiftError> {
-    if value.len() > SYMBOL_FQDN_BYTES_MAX {
-        return Err(source_unit_too_long());
+/// The path a file's declarations embed in their symbol addresses after the language: the
+/// released owner's namespace and `/~/`, or else the resolver and `/`, then the encoded
+/// root-relative path.
+#[must_use]
+pub fn file_identity_path<R>(
+    owner: Option<&SymbolNamespace<R>>,
+    resolver: &str,
+    path: &str,
+) -> String {
+    let path = utf8_percent_encode(path, IDENTITY_PATH_ESCAPE_SET);
+    match owner {
+        Some(owner) => format!("{}{NAMESPACE_BOUNDARY}{path}", owner.wire_namespace()),
+        None => format!("{resolver}/{path}"),
     }
-    let address = value
-        .strip_prefix("rift://source/")
-        .ok_or_else(source_unit_address_error)?;
-    let (resolver, encoded) = address
-        .split_once('/')
-        .ok_or_else(source_unit_address_error)?;
-    if released_source_resolver_is_valid(resolver) {
-        let (namespace, path) = parse_released_source_identity(value)?;
-        if !source_unit_path_is_valid(&path) {
-            return Err(source_unit_address_error());
-        }
-        return Ok((resolver, Some(namespace), path));
-    }
-    if !source_resolver_is_valid(resolver) {
-        return Err(source_unit_address_error());
-    }
-    let path = decode_source_unit_key(encoded)?;
-    if !source_unit_path_is_valid(&path) {
-        return Err(source_unit_address_error());
-    }
-    let canonical = encode_source_unit_key(&path);
-    if canonical != encoded {
-        return Err(source_unit_spelling_error());
-    }
-    Ok((resolver, None, path))
 }
 
 fn source_unit_address_error() -> RiftError {
@@ -1204,12 +1070,6 @@ fn source_unit_too_long() -> RiftError {
     errors::core::source_unit_id_too_long()
         .identity("source_unit")
         .error()
-}
-
-/// Resolvers with an established released source namespace grammar.
-#[must_use]
-pub fn released_source_resolver_is_valid(value: &str) -> bool {
-    matches!(value, "cargo" | "npm" | "pypi" | "stdlib")
 }
 
 #[cfg(test)]

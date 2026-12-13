@@ -7,8 +7,9 @@ use rift_error::RiftError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
-    Registry, SYMBOL_FQDN_BYTES_MAX, decode_source_unit_key, source_unit_address_error,
-    source_unit_path_is_valid, source_unit_spelling_error, source_unit_too_long,
+    Registry, SYMBOL_FQDN_BYTES_MAX, SymbolAddressNamespace, SymbolNamespace,
+    decode_source_unit_key, source_unit_address_error, source_unit_path_is_valid,
+    source_unit_spelling_error, source_unit_too_long,
 };
 use crate::read::TextRange;
 
@@ -105,7 +106,7 @@ impl SourceNamespace {
 }
 
 /// A source's file path, fileless origin key or collected response URL.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum SourceTarget {
     /// Recorded, root-relative file path.
     Path(String),
@@ -116,6 +117,12 @@ pub enum SourceTarget {
 }
 
 impl SourceTarget {
+    /// The decoded path, fileless key or URL.
+    #[must_use]
+    pub fn value(&self) -> &str {
+        self.parts().1
+    }
+
     fn parts(&self) -> (&'static str, &str) {
         match self {
             Self::Path(value) => ("path", value),
@@ -125,14 +132,54 @@ impl SourceTarget {
     }
 }
 
+/// Encoded bytes of one selector or target value in a source address, without allocating.
+#[must_use]
+pub fn encoded_value_len(value: &str) -> usize {
+    utf8_percent_encode(value, VALUE_ESCAPE_SET)
+        .map(str::len)
+        .sum()
+}
+
 /// A validated canonical source address. Parsing performs no file or state lookup.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// It holds its canonical spelling, which equality, order and hashing compare.
+#[derive(Clone, Debug)]
 pub struct SourceAddress {
     namespace: SourceNamespace,
     selectors: Vec<(String, String)>,
     target: SourceTarget,
     range: Option<TextRange>,
+    text: std::sync::Arc<str>,
 }
+
+impl PartialEq for SourceAddress {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for SourceAddress {}
+
+impl PartialOrd for SourceAddress {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SourceAddress {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.text.cmp(&other.text)
+    }
+}
+
+impl std::hash::Hash for SourceAddress {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text.hash(state);
+    }
+}
+
+/// Formats the canonical spelling of an address from its parts.
+struct Spelling<'address>(&'address SourceAddress);
 
 /// Collects source selectors before validating their combination and canonical spelling.
 #[derive(Clone, Debug)]
@@ -147,13 +194,111 @@ impl SourceAddress {
             selectors: Vec::new(),
             target,
             range: None,
+            text: std::sync::Arc::from(""),
         })
+    }
+
+    /// The file at `path` in the served project's saved worktree, with no state selector.
+    ///
+    /// It validates nothing; every consumer that accepts an address parses it, which refuses
+    /// a path no project file can have.
+    #[must_use]
+    pub fn local_file(path: impl Into<String>) -> Self {
+        Self {
+            namespace: SourceNamespace::Local,
+            selectors: Vec::new(),
+            target: SourceTarget::Path(path.into()),
+            range: None,
+            text: std::sync::Arc::from(""),
+        }
+        .spelled()
+    }
+
+    /// The canonical spelling.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// The shared canonical spelling, for retained-size accounting.
+    pub(crate) const fn spelling(&self) -> &std::sync::Arc<str> {
+        &self.text
+    }
+
+    fn spelled(mut self) -> Self {
+        self.text = std::sync::Arc::from(Spelling(&self).to_string());
+        self
+    }
+
+    /// The file at root-relative `path` under the package or runtime that defines it, across
+    /// its releases: no registry, revision or artifact selector.
+    ///
+    /// # Errors
+    /// Refuses a local owner, an invalid owner or path, and an encoded address above the limit.
+    pub fn released_file<R>(owner: &SymbolNamespace<R>, path: &str) -> Result<Self, RiftError> {
+        owner
+            .validate_coordinates()
+            .map_err(|_| source_unit_address_error())?;
+        let (namespace, selector, value) = match owner {
+            SymbolNamespace::Package { manager, name, .. } => (
+                match manager.as_str() {
+                    "cargo" => SourceNamespace::Cargo,
+                    "pypi" => SourceNamespace::Pypi,
+                    "npm" => SourceNamespace::Npm,
+                    _ => return Err(source_unit_address_error()),
+                },
+                "package",
+                name,
+            ),
+            SymbolNamespace::Runtime { runtime } => (SourceNamespace::Stdlib, "runtime", runtime),
+            _ => return Err(source_unit_address_error()),
+        };
+        Self::builder(namespace, SourceTarget::Path(path.to_owned()))
+            .selector(selector, value.clone())
+            .build()
+    }
+
+    /// The root-relative path of a saved-worktree project file without a state selector.
+    #[must_use]
+    pub fn local_path(&self) -> Option<&str> {
+        match (&self.namespace, self.selectors.as_slice(), &self.target) {
+            (SourceNamespace::Local, [], SourceTarget::Path(path)) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// The defining package or runtime and root-relative path of a released file across its
+    /// releases, as [`Self::released_file`] spells it.
+    #[must_use]
+    pub fn released_path(&self) -> Option<(SymbolAddressNamespace, &str)> {
+        let SourceTarget::Path(path) = &self.target else {
+            return None;
+        };
+        let [(key, value)] = self.selectors.as_slice() else {
+            return None;
+        };
+        let owner = match (self.namespace, key.as_str()) {
+            (SourceNamespace::Cargo | SourceNamespace::Pypi | SourceNamespace::Npm, "package") => {
+                SymbolNamespace::Package {
+                    manager: self.namespace.as_str().to_owned(),
+                    registry: (),
+                    name: value.clone(),
+                }
+            }
+            (SourceNamespace::Stdlib, "runtime") => SymbolNamespace::Runtime {
+                runtime: value.clone(),
+            },
+            _ => return None,
+        };
+        owner.validate_coordinates().ok()?;
+        Some((owner, path))
     }
 
     /// Splits selectors and the range before decoding each value exactly once.
     ///
     /// # Errors
-    /// Refuses retired forms, repeated or unknown selectors, invalid ranges, paths and escapes.
+    /// Refuses unknown namespaces, repeated or unknown selectors, invalid ranges, paths and
+    /// escapes.
     pub fn parse(value: &str) -> Result<Self, RiftError> {
         if value.len() > SYMBOL_FQDN_BYTES_MAX {
             return Err(source_unit_too_long());
@@ -202,13 +347,14 @@ impl SourceAddress {
             selectors,
             target: target.ok_or_else(source_unit_address_error)?,
             range,
+            text: std::sync::Arc::from(value),
         };
         address.validate()?;
         let order = namespace.selectors();
         address
             .selectors
             .sort_by_key(|(key, _)| order.iter().position(|held| *held == key));
-        if address.to_string() != value {
+        if Spelling(&address).to_string() != value {
             return Err(source_unit_spelling_error());
         }
         Ok(address)
@@ -229,6 +375,11 @@ impl SourceAddress {
             .map(|(_, value)| value.as_str())
     }
 
+    /// Every decoded origin and state selector, in canonical order.
+    pub fn selectors(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.selectors.iter().map(|(key, value)| (key, value))
+    }
+
     /// The decoded recorded path, fileless key or response URL.
     #[must_use]
     pub const fn target(&self) -> &SourceTarget {
@@ -246,7 +397,7 @@ impl SourceAddress {
     pub fn without_range(&self) -> Self {
         let mut address = self.clone();
         address.range = None;
-        address
+        address.spelled()
     }
 
     /// Selects another half-open byte range in the same source state.
@@ -257,7 +408,7 @@ impl SourceAddress {
         let mut address = self.clone();
         address.range = Some(range);
         address.validate()?;
-        Ok(address)
+        Ok(address.spelled())
     }
 
     fn validate(&self) -> Result<(), RiftError> {
@@ -314,7 +465,7 @@ impl SourceAddress {
         {
             return invalid();
         }
-        if self.to_string().len() > SYMBOL_FQDN_BYTES_MAX {
+        if Spelling(self).to_string().len() > SYMBOL_FQDN_BYTES_MAX {
             return Err(source_unit_too_long());
         }
         Ok(())
@@ -346,31 +497,38 @@ impl SourceAddressBuilder {
         self.0
             .selectors
             .sort_by_key(|(key, _)| order.iter().position(|held| *held == key));
-        Ok(self.0)
+        Ok(self.0.spelled())
     }
 }
 
 impl fmt::Display for SourceAddress {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.text)
+    }
+}
+
+impl fmt::Display for Spelling<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let address = self.0;
         write!(
             formatter,
             "{SOURCE_ADDRESS_PREFIX}{}",
-            self.namespace.as_str()
+            address.namespace.as_str()
         )?;
-        for (key, value) in &self.selectors {
+        for (key, value) in &address.selectors {
             write!(
                 formatter,
                 "&{key}={}",
                 utf8_percent_encode(value, VALUE_ESCAPE_SET)
             )?;
         }
-        let (key, value) = self.target.parts();
+        let (key, value) = address.target.parts();
         write!(
             formatter,
             "&{key}={}",
             utf8_percent_encode(value, VALUE_ESCAPE_SET)
         )?;
-        if let Some(range) = &self.range {
+        if let Some(range) = &address.range {
             write!(formatter, "#{}-{}", range.start, range.end)?;
         }
         Ok(())
@@ -379,7 +537,7 @@ impl fmt::Display for SourceAddress {
 
 impl Serialize for SourceAddress {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string())
+        serializer.serialize_str(&self.text)
     }
 }
 
@@ -632,10 +790,8 @@ mod tests {
     }
 
     #[test]
-    fn refuses_retired_forms_repeated_selectors_and_invalid_combinations() {
+    fn refuses_unknown_namespaces_repeated_selectors_and_invalid_combinations() {
         for value in [
-            "rift://source/project/src/lib.rs",
-            "rift://source/cargo/demo/~/src/lib.rs",
             "rift://source?namespace=project&path=a",
             "rift://source?path=a&namespace=local",
             "rift://source?namespace=local",
@@ -792,7 +948,6 @@ mod schema_tests {
             ),
             ("rift://source?namespace=local&path=.../file.rs", true),
             ("rift://source?namespace=local&path=.gitignore", true),
-            ("rift://source/project/src/lib.rs", false),
             ("rift://source?namespace=project&path=a", false),
             ("rift://source?namespace=local&path=a&path=b", false),
             (
@@ -843,7 +998,7 @@ mod schema_tests {
                 .expect("fileless source");
         assert!(key.with_range(TextRange { start: 0, end: 1 }).is_err());
         let span = crate::read::SourceUnitSpan {
-            unit: crate::read::SourceUnitId::project("src/é +&#%2F.rs"),
+            unit: crate::read::SourceAddress::local_file("src/é +&#%2F.rs"),
             range: TextRange { start: 1, end: 5 },
         };
         assert_eq!(
@@ -853,15 +1008,12 @@ mod schema_tests {
             "rift://source?namespace=local&path=src/%C3%A9%20%2B%26%23%252F.rs#1-5"
         );
         let released = crate::read::SourceUnitSpan {
-            unit: crate::read::SourceUnitId::parse("rift://source/cargo/demo/~/src/lib.rs")
-                .expect("internal released unit"),
+            unit: crate::read::SourceAddress::parse(
+                "rift://source?namespace=cargo&package=demo&path=src/lib.rs",
+            )
+            .expect("internal released unit"),
             range: TextRange { start: 1, end: 5 },
         };
         assert!(released.saved_worktree_address().is_err());
-        let invalid = crate::read::SourceUnitSpan {
-            unit: crate::read::SourceUnitId("rift://source/project/src%2Flib.rs".into()),
-            range: TextRange { start: 0, end: 1 },
-        };
-        assert!(invalid.saved_worktree_address().is_err());
     }
 }

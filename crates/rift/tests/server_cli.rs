@@ -1368,7 +1368,9 @@ fn lexical_hit_with_validated_view(
     assert_eq!(query::literal(&row, "target")?, "documentation");
     assert_eq!(query::literal(&row, "matched_by")?, "content");
     let span = rift_protocol::read::SourceUnitSpan {
-        unit: rift_protocol::read::SourceUnitId::parse("rift://source/project/notes.md")?,
+        unit: rift_protocol::read::SourceAddress::parse(
+            "rift://source?namespace=local&path=notes.md",
+        )?,
         range: rift_protocol::read::TextRange {
             start: query::literal(&row, "start")?.parse()?,
             end: query::literal(&row, "end")?.parse()?,

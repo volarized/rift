@@ -7,7 +7,7 @@ use crate::{
     documentation::DocumentationContext,
     identity::{Registry, SymbolFqdn},
     read::{
-        PAGE_LIMIT_MAX, ProjectPath, ReadWarning, SourceUnitId, Symbol, SymbolHistory,
+        PAGE_LIMIT_MAX, ProjectPath, ReadWarning, SourceAddress, Symbol, SymbolHistory,
         SymbolInclude, SymbolOrigin, TextRange,
     },
     revision::Revision,
@@ -424,7 +424,7 @@ pub struct SymbolContribution {
     pub path: Option<ProjectPath>,
     /// Released source unit. Exactly one of `path` and `unit` is present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<SourceUnitId>,
+    pub unit: Option<SourceAddress>,
     /// The declaration's complete byte range in its source.
     pub range: TextRange,
     /// One-based line where this declaration begins.
@@ -443,7 +443,7 @@ impl SymbolContribution {
     #[must_use]
     pub fn span(&self) -> Option<crate::read::SourceUnitSpan> {
         let unit = match (&self.path, &self.unit) {
-            (Some(path), None) => SourceUnitId::project(&path.0),
+            (Some(path), None) => SourceAddress::local_file(path.0.clone()),
             (None, Some(unit)) => unit.clone(),
             _ => return None,
         };

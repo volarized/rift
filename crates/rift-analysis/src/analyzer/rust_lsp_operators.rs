@@ -9,7 +9,7 @@ use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol, StoredEdge};
 use rift_protocol::producer::FactProducer;
 use rift_protocol::read::{
-    EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceKind, SourceUnitId,
+    EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceAddress, SourceKind,
     SourceUnitSpan, Symbol, SymbolKind, TextRange,
 };
 use rift_syntax::RustQuery;
@@ -209,7 +209,7 @@ impl PackageAnalyzer {
     }
 }
 
-type EdgeKey<'a> = (&'a SymbolFqdn, &'a SymbolFqdn, &'a SourceUnitId, u64, u64);
+type EdgeKey<'a> = (&'a SymbolFqdn, &'a SymbolFqdn, &'a SourceAddress, u64, u64);
 
 fn edge_key(edge: &StoredEdge) -> Option<EdgeKey<'_>> {
     let span = edge.occurrence.as_ref()?;

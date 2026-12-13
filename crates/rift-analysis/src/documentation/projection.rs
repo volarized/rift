@@ -935,7 +935,7 @@ fn owner_identities(block: &DocumentationBlock) -> Result<Vec<DocumentIdentity>,
             })?,
         ];
     if let DocumentationSourceIdentity::Package { unit } = &block.source.source {
-        let unit = rift_core::SourceUnitId::parse(&unit.0).map_err(|error| {
+        let unit = rift_core::SourceUnitId::parse(unit.as_str()).map_err(|error| {
             errors::analysis::documentation_identity_invalid()
                 .field("block.source")
                 .source(error)
@@ -976,7 +976,7 @@ fn heading_identity(
                 })
         }
         DocumentationSourceIdentity::Package { unit } => {
-            let unit = rift_core::SourceUnitId::parse(&unit.0).map_err(|error| {
+            let unit = rift_core::SourceUnitId::parse(unit.as_str()).map_err(|error| {
                 errors::analysis::documentation_identity_invalid()
                     .field("heading.identity")
                     .source(error)
@@ -1790,7 +1790,7 @@ mod tests {
 
     #[test]
     fn attached_package_block_uses_the_symbol_address_and_source_unit() {
-        let unit = "rift://source/cargo/beacon/~/src/lib.rs";
+        let unit = "rift://source?namespace=cargo&package=beacon&path=src/lib.rs";
         let symbol = "rift://symbol/cargo/beacon/~/rust/beacon#Beacon/new";
         let mut source = source(
             "src/lib.rs",
@@ -1798,7 +1798,7 @@ mod tests {
             DocumentationSourceFormat::AttachedComment,
         );
         source.identity.source = DocumentationSourceIdentity::Package {
-            unit: rift_protocol::read::SourceUnitId(unit.to_owned()),
+            unit: rift_protocol::read::SourceAddress::parse(unit).expect("source address"),
         };
         let block = block(
             &source,

@@ -39,7 +39,8 @@ pub(crate) const COLLECTED: (&str, &str, &str) = ("cargo", "demo", "1.0.0");
 pub(crate) const INTRODUCING_RELEASE: &str = "rift://revision/cargo/demo@0.9.0";
 
 /// The source unit every collected declaration lives in.
-pub(crate) const COLLECTED_UNIT: &str = "rift://source/cargo/demo/~/src/lib.rs";
+pub(crate) const COLLECTED_UNIT: &str =
+    "rift://source?namespace=cargo&package=demo&path=src/lib.rs";
 
 /// The collected package's `src/lib.rs`.
 const COLLECTED_SOURCE: &str = "pub fn helper_beacon() {}\npub fn beacon() {}\n";
@@ -709,7 +710,7 @@ pub(crate) fn named_identity(named: &NamedPosition) -> String {
 /// Whole collected file selected for a fixture position.
 pub(crate) fn named_source(named: &NamedPosition) -> rift_protocol::identity::SourceAddress {
     let span = rift_protocol::read::SourceUnitSpan {
-        unit: rift_protocol::read::SourceUnitId::parse(&named_unit(named)).expect("internal unit"),
+        unit: rift_protocol::read::SourceAddress::parse(&named_unit(named)).expect("internal unit"),
         range: rift_protocol::read::TextRange { start: 0, end: 0 },
     };
     let revision =

@@ -66,12 +66,12 @@ def preparing_local(
     False
     >>> pending = {"outcome": "unavailable", "reason": "index_preparing", "warnings": [{"code": "local_index_preparing"}]}
     >>> for code in ("source_unavailable", "framework_context_unresolved", "large_file_unparsed"):
-    ...     mixed = {**pending, "warnings": [*pending["warnings"], {"code": code, "unit": "rift://source/project/lib.rs"}]}
+    ...     mixed = {**pending, "warnings": [*pending["warnings"], {"code": code, "unit": "rift://source?namespace=local&path=lib.rs"}]}
     ...     assert preparing_local(mixed, selection="current")
     ...     assert not preparing_local(mixed)
-    ...     assert not preparing_local({"warnings": [{"code": code, "unit": "rift://source/project/lib.rs"}]}, selection="current")
+    ...     assert not preparing_local({"warnings": [{"code": code, "unit": "rift://source?namespace=local&path=lib.rs"}]}, selection="current")
     >>> for code in ("results_truncated", "global_response_invalid", "edge_coverage_missing"):
-    ...     mixed = {**pending, "warnings": [*pending["warnings"], {"code": code, "unit": "rift://source/project/lib.rs"}]}
+    ...     mixed = {**pending, "warnings": [*pending["warnings"], {"code": code, "unit": "rift://source?namespace=local&path=lib.rs"}]}
     ...     assert not preparing_local(mixed, selection="current")
     """
     if selection != "current":

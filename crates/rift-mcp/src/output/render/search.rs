@@ -3,7 +3,7 @@
 //! Hits an edge walk reached are written as a tree by the `walk` module.
 
 use rift_protocol::documentation::DocumentationHit;
-use rift_protocol::read::{ProjectPath, SourceUnitId, Symbol, SymbolFqdn, TextRange};
+use rift_protocol::read::{ProjectPath, SourceAddress, Symbol, SymbolFqdn, TextRange};
 use rift_protocol::revision::Revision;
 use rift_protocol::search::{
     CommitHit, GraphHop, MatchedField, SearchHit, SearchHitTarget, SymbolChange,
@@ -34,7 +34,7 @@ struct HitView<'a> {
     range: Option<&'a TextRange>,
     line: Option<u64>,
     path: Option<&'a ProjectPath>,
-    unit: Option<&'a SourceUnitId>,
+    unit: Option<&'a SourceAddress>,
     traversal_path: Option<&'a [GraphHop]>,
     change: Option<&'a SymbolChange>,
     last_revision: Option<&'a Revision>,

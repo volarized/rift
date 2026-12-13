@@ -8,7 +8,9 @@ use sha2::{Digest as _, Sha256};
 
 fn anchors(text: &str, parsed: &str, captured: bool) -> BTreeMap<String, SymbolFqdn> {
     let path = ProjectPath::new("main.py").expect("selected source");
-    let original = SourcePath::new("captured/main.py").expect("original member");
+    let original =
+        SourcePath::new("typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/main.pyi")
+            .expect("original member");
     let unit = SourceUnitId::new(
         SourceResolverId::new("external").expect("resolver"),
         original.clone(),

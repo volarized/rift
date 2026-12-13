@@ -161,7 +161,7 @@ fn declaration_bound_keeps_original_units_and_reports_incomplete_coverage() {
     assert_eq!(result.declarations.len(), 1);
     let binding = &result.declarations[0];
     assert_eq!(binding.symbol.as_str(), id);
-    assert!(binding.unit.0.ends_with("/src/click/core.py"));
+    assert!(binding.unit.as_str().ends_with("src/click/core.py"));
     let start = usize::try_from(binding.range.start).expect("source start");
     let end = usize::try_from(binding.range.end).expect("source end");
     assert_eq!(binding.source, files[0].1[start..end]);
@@ -234,12 +234,12 @@ fn same_module_keeps_implementation_and_stub_bindings_on_one_object() {
     assert!(
         bindings
             .iter()
-            .any(|binding| binding.unit.0.ends_with("/src/click/core.py"))
+            .any(|binding| binding.unit.as_str().ends_with("src/click/core.py"))
     );
     assert!(
         bindings
             .iter()
-            .any(|binding| binding.unit.0.ends_with("/src/click/core.pyi"))
+            .any(|binding| binding.unit.as_str().ends_with("src/click/core.pyi"))
     );
     for binding in bindings {
         assert!(binding.signature_indices.iter().all(|index| {
@@ -287,7 +287,7 @@ fn unproved_namespace_keeps_object_facts_and_refuses_directory_binding() {
     assert!(result.declarations.is_empty());
     assert!(!result.coverage[0].identity_complete);
     assert!(result.warnings.iter().any(|warning| matches!(warning, PackageAnalysisWarning::IdentityUnresolved { qualified_name, unit, .. }
-        if qualified_name == "echo" && unit.as_ref().is_some_and(|unit| unit.0.ends_with("/src/click/core.py")))));
+        if qualified_name == "echo" && unit.as_ref().is_some_and(|unit| unit.as_str().ends_with("src/click/core.py")))));
 }
 
 #[test]
@@ -462,7 +462,7 @@ fn logical_runtime_object_keeps_released_physical_binding() {
         .iter()
         .find(|declaration| &declaration.symbol == id)
         .expect("physical binding");
-    assert_eq!(declaration.unit.0, unit.to_string());
+    assert_eq!(declaration.unit.as_str(), unit.to_string());
     assert_eq!(declaration.origin.package.as_ref(), Some(&package));
     assert!(declaration.origin.runtime.is_none());
     assert_eq!(declaration.source, source.trim_end());
@@ -555,7 +555,10 @@ fn assert_archive_script_facts(publication: &PackagePublication, text: &str) {
         .find(|record| record.path.0 == "bin/demo")
         .expect("original script source");
     assert_eq!(physical.source, text);
-    assert_eq!(physical.unit.as_str(), "rift://source/pypi/demo/~/bin/demo");
+    assert_eq!(
+        physical.unit.as_str(),
+        "rift://source?namespace=pypi&package=demo&path=bin/demo"
+    );
     let declarations = publication
         .declarations
         .iter()
@@ -1136,7 +1139,7 @@ fn python_wildcard_imports_keep_the_written_module_and_star() {
             && edge
                 .occurrence
                 .as_ref()
-                .is_some_and(|site| site.unit.0.ends_with(module))
+                .is_some_and(|site| site.unit.as_str().ends_with(module))
     };
     let module_ranges = |path| {
         let mut ranges = complete
@@ -1151,10 +1154,10 @@ fn python_wildcard_imports_keep_the_written_module_and_star() {
         ranges.sort_unstable();
         ranges
     };
-    assert_eq!(module_ranges("/demo/wild.py"), [(5, 10), (18, 19)]);
-    assert_eq!(module_ranges("/demo/named.py"), [(5, 10)]);
+    assert_eq!(module_ranges("demo/wild.py"), [(5, 10), (18, 19)]);
+    assert_eq!(module_ranges("demo/named.py"), [(5, 10)]);
     assert!(complete.edges.iter().any(|edge| {
-        target(edge, "/demo/named.py", "/demo/leaf#Item")
+        target(edge, "demo/named.py", "/demo/leaf#Item")
             && edge
                 .occurrence
                 .as_ref()
@@ -1163,8 +1166,8 @@ fn python_wildcard_imports_keep_the_written_module_and_star() {
     assert!(complete.edges.iter().all(|edge| {
         edge.kinds != [EdgeKind::Imports]
             || edge.occurrence.as_ref().is_none_or(|site| {
-                !site.unit.0.ends_with("/demo/absent.py")
-                    && (!site.unit.0.ends_with("/demo/relative.py") || site.range.start != 5)
+                !site.unit.as_str().ends_with("demo/absent.py")
+                    && (!site.unit.as_str().ends_with("demo/relative.py") || site.range.start != 5)
             })
     }));
 
@@ -1172,7 +1175,7 @@ fn python_wildcard_imports_keep_the_written_module_and_star() {
         .edges
         .iter()
         .filter(|edge| {
-            !target(edge, "/demo/wild.py", "/demo/leaf")
+            !target(edge, "demo/wild.py", "/demo/leaf")
                 || edge
                     .occurrence
                     .as_ref()
@@ -1191,8 +1194,8 @@ fn python_wildcard_imports_keep_the_written_module_and_star() {
         .iter()
         .filter(|edge| {
             edge.kinds == [EdgeKind::Contains]
-                || target(edge, "/demo/named.py", "/demo/leaf#Item")
-                || target(edge, "/demo/relative.py", "/demo")
+                || target(edge, "demo/named.py", "/demo/leaf#Item")
+                || target(edge, "demo/relative.py", "/demo")
         })
         .cloned()
         .collect::<Vec<_>>();

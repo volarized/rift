@@ -18,11 +18,11 @@ const HIT_FIELDS: &[&str] = &["path", "unit", "start", "end", "line"];
 /// Exact published declaration facts, independent of retrieval ranking readiness.
 pub(crate) fn declaration(name: &str, path: &str) -> QueryParams {
     let name = Literal::from(name);
-    let unit = rift_protocol::identity::encode_source_unit_key(path);
+    let unit = rift_protocol::identity::SourceAddress::local_file(path);
     QueryParams {
         include: rift_protocol::query::QueryInclude::default(),
         query: format!(
-            "SELECT ?symbol ?name ?kind ?language ?unit ?source ?start ?end {{ ?symbol a :Symbol; :name {name}; :name ?name; :kind ?kind; :language ?language . ?syntax_element :of ?symbol; :index 0; :source ?source; :range [ :unit <rift://source/project/{unit}>; :unit ?unit; :start ?start; :end ?end ] }}"
+            "SELECT ?symbol ?name ?kind ?language ?unit ?source ?start ?end {{ ?symbol a :Symbol; :name {name}; :name ?name; :kind ?kind; :language ?language . ?syntax_element :of ?symbol; :index 0; :source ?source; :range [ :unit <{unit}>; :unit ?unit; :start ?start; :end ?end ] }}"
         ),
         language: QueryLanguage::Sparql,
         ..Default::default()

@@ -9,7 +9,7 @@ use crate::documentation::DocumentationContext;
 use crate::identity::{KnownRegistry, Registry, SymbolFqdn};
 use crate::read::{
     ExactKind, MAX_RESULTS_DEFAULT, PAGE_DEFAULT, PAGE_LIMIT_MAX, Pagination, ProjectPath,
-    ReadWarning, SourceExcerpt, SourceUnitId, Symbol, SymbolHistory, SymbolInclude,
+    ReadWarning, SourceAddress, SourceExcerpt, Symbol, SymbolHistory, SymbolInclude,
     TraversalDirection,
 };
 use crate::revision::Revision;
@@ -184,7 +184,7 @@ pub struct ContributionEdge {
     pub path: Option<ProjectPath>,
     /// Released source unit of the other symbol's declaration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<SourceUnitId>,
+    pub unit: Option<SourceAddress>,
     /// One-based line where the other symbol's declaration begins, beside its `path` or `unit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1_u64))]
@@ -218,7 +218,9 @@ impl SymbolContribution {
                         self.binding.range.end - self.binding.range.start == bytes
                     })
                     && match (&self.binding.path, &self.binding.unit) {
-                        (Some(path), None) => source.span.unit == SourceUnitId::project(&path.0),
+                        (Some(path), None) => {
+                            source.span.unit.local_path() == Some(path.0.as_str())
+                        }
                         (None, Some(unit)) => &source.span.unit == unit,
                         _ => false,
                     }

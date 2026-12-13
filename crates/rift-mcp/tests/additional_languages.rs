@@ -269,13 +269,13 @@ async fn syntax_elements_summaries_continue_over_declarations_and_refuse_another
             .first()
             .map(|(unit, start)| (unit.as_str(), *start)),
         Some((
-            "rift://source/project/index.d.ts",
+            "rift://source?namespace=local&path=index.d.ts",
             "export declare ".len() as u64
         ))
     );
     assert_eq!(
         contributions.last().map(|(unit, _)| unit.as_str()),
-        Some("rift://source/project/index.js")
+        Some("rift://source?namespace=local&path=index.js")
     );
     let refused = client
         .call_tool(tool_request(
