@@ -5873,18 +5873,22 @@ done
         let contributions = call_syntax(&client).await?;
         assert_preparing_syntax_refusal(&contributions)?;
 
+        let address = symbol_request(beacon)?["fqdn"].clone();
         let flows = client
             .call_tool(
                 CallToolRequestParams::new("flows")
-                    .with_arguments(arguments(&json!({"from": beacon, "to": beacon}))?),
+                    .with_arguments(arguments(&json!({"from": address, "to": address}))?),
             )
             .await?;
-        assert_eq!(flows.is_error, Some(true), "{flows:?}");
-        assert_eq!(
-            failure_identity(&flows),
-            Some("rift.server.search_coverage_unavailable"),
-            "{flows:?}"
-        );
+        assert_ne!(flows.is_error, Some(true), "{flows:?}");
+        let text = flows
+            .content
+            .iter()
+            .filter_map(|content| content.as_text())
+            .map(|content| content.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains(crate::output::INDEXING_MESSAGE), "{text}");
         client.cancel().await?;
         serving.await?;
         Ok(())
@@ -5918,7 +5922,13 @@ done
         for (tool, parameters) in [
             ("symbols", symbol_request(beacon)?),
             ("symbols", symbol_request(beacon)?),
-            ("flows", json!({"from": beacon, "to": beacon})),
+            (
+                "flows",
+                json!({
+                    "from": symbol_request(beacon)?["fqdn"],
+                    "to": symbol_request(beacon)?["fqdn"]
+                }),
+            ),
         ] {
             let answer = client
                 .call_tool(CallToolRequestParams::new(tool).with_arguments(arguments(&parameters)?))
@@ -10150,15 +10160,6 @@ done
                 .map_err(rmcp::ErrorData::from)?;
             TestResult::Ok(usize::from(resolved.context_pending.is_some()))
         };
-        let flows = || async {
-            let params = serde_json::from_value(json!({"from": seed, "to": seed}))?;
-            let answer = server
-                .local_flows(&params)
-                .await
-                .map_err(rmcp::ErrorData::from)?;
-            let pending = ReadWarning::DependencyContextPending;
-            TestResult::Ok(usize::from(answer.warnings.contains(&pending)))
-        };
         let pending_in_map = |published: &PublishedWorkspace| {
             published
                 .workspace_map()
@@ -10173,12 +10174,10 @@ done
         let during = read().await;
         let elapsed = started.elapsed();
         let walk_during = walk().await;
-        let flows_during = flows().await;
         let map_during = pending_in_map(&*current_publication(&server).await);
         drop(release);
         let during = during?;
         assert_eq!(walk_during?, 1, "an outgoing local walk");
-        assert_eq!(flows_during?, 1, "local flows");
         assert_eq!(map_during, 1, "the map of the pending publication");
         assert!(elapsed < budget, "elapsed={elapsed:?}, budget={budget:?}");
         assert_eq!(pending(&during), 1, "{during:?}");
@@ -10187,7 +10186,6 @@ done
         let known = known_context_publication(&server).await?;
         assert_eq!(pending_in_map(&known), 0, "the map is built again");
         assert_eq!(walk().await?, 0, "an outgoing local walk");
-        assert_eq!(flows().await?, 0, "local flows");
         let after = read().await?;
         assert_eq!(pending(&after), 0, "{after:?}");
         assert_eq!(after.warnings.len(), other_warnings, "{after:?}");

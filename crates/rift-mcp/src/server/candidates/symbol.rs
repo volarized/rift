@@ -730,7 +730,7 @@ mod tests {
             flows, warnings, ..
         } = answer
         else {
-            return Err(format!("the walk must run: {answer:#?}").into());
+            return Err(format!("the walk must find a flow: {answer:#?}").into());
         };
         let steps = flows
             .iter()
@@ -742,6 +742,11 @@ mod tests {
             })
             .collect();
         Ok((steps, warnings.is_empty()))
+    }
+
+    /// Whether `answer` reports `reason`.
+    fn unavailable(answer: &FlowsToolResult, reason: SymbolUnavailableReason) -> bool {
+        matches!(answer, FlowsToolResult::Unavailable { reason: answered, .. } if *answered == reason)
     }
 
     #[tokio::test]
@@ -759,29 +764,45 @@ mod tests {
         assert!(complete, "{answer:#?}");
         let reversed: FlowsToolParams =
             serde_json::from_value(json!({"from": id("parse"), "to": id("main")}))?;
-        let (steps, complete) = flow_steps(&server.read_flows(reversed).await?.0)?;
-        assert!(steps.is_empty());
-        assert!(complete, "an uninterrupted empty walk logs no warning");
+        let Json(answer) = server.read_flows(reversed).await?;
+        assert!(
+            unavailable(&answer, SymbolUnavailableReason::NoResultsFound),
+            "{answer:#?}"
+        );
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_source_endpoint_starts_at_its_exact_contribution() -> TestResult {
+    async fn a_source_endpoint_starts_at_its_exact_contribution_or_its_scope() -> TestResult {
         let body =
             "export function leaf() { return 1; }\nexport function main() { return leaf(); }\n";
         let (_directory, server) = edge_server(body).await?;
-        let start = body.find("export function main").ok_or("main")?;
-        let source = format!(
-            "rift://source?namespace=local&path=index.ts#{start}-{}",
-            body.trim_end().len()
-        );
-        let params: FlowsToolParams = serde_json::from_value(json!({
-            "from": source,
-            "to": {"fqdn": "rift://symbol/typescript/index#leaf"}
-        }))?;
+        let edges = read_edges_of(&server, "main").await?;
+        let source = only_candidate(&edges, "main")?
+            .sources
+            .first()
+            .ok_or("main has a source")?
+            .clone();
+        let leaf = json!({"fqdn": "rift://symbol/typescript/index#leaf"});
+        let params: FlowsToolParams =
+            serde_json::from_value(json!({"from": source.to_string(), "to": leaf}))?;
         let Json(answer) = server.read_flows(params).await?;
         let (steps, _) = flow_steps(&answer)?;
         assert_eq!(steps.len(), 1, "{answer:#?}");
+        let call = body.find("return leaf()").ok_or("the call")?;
+        let scope = format!(
+            "rift://source?namespace=local&path=index.ts#{call}-{}",
+            call + "return leaf()".len()
+        );
+        let params: FlowsToolParams = serde_json::from_value(json!({"from": scope, "to": leaf}))?;
+        let Json(answer) = server.read_flows(params).await?;
+        let FlowsToolResult::Flows { flows, .. } = &answer else {
+            return Err(format!("a scope inside main reaches leaf: {answer:#?}").into());
+        };
+        assert!(
+            flows.iter().all(|flow| flow.steps[0].source.is_some()),
+            "a scope step names its source: {answer:#?}"
+        );
         let unknown: FlowsToolParams = serde_json::from_value(json!({
             "from": "rift://source?namespace=local&path=missing.ts#0-4",
             "to": "rift://symbol/typescript/index#leaf"
@@ -795,6 +816,15 @@ mod tests {
                     ..
                 }
             ),
+            "{answer:#?}"
+        );
+        let absent: FlowsToolParams = serde_json::from_value(json!({
+            "from": "rift://symbol/typescript/index#main",
+            "to": "rift://symbol/typescript/index#absent"
+        }))?;
+        let Json(answer) = server.read_flows(absent).await?;
+        assert!(
+            unavailable(&answer, SymbolUnavailableReason::NoResultsFound),
             "{answer:#?}"
         );
         Ok(())

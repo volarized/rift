@@ -3982,13 +3982,6 @@ fn tree_revision() -> rift_protocol::revision::Revision {
     rift_protocol::revision::Revision::tree("0000000000000000.1").expect("tree revision")
 }
 
-const FLOW_CONFIG: &str = "rift://symbol/local/~/rust/example_project/config";
-
-/// The symbol `name` of the example project's `config` module.
-fn config_symbol(name: &str) -> SymbolFqdn {
-    SymbolFqdn::parse(&format!("{FLOW_CONFIG}#{name}")).expect("a symbol of the example project")
-}
-
 #[test]
 fn a_flow_leads_each_step_with_the_kind_of_its_edge() {
     let mut out = TextWriter::new(1 << 10);
@@ -4085,10 +4078,27 @@ fn flows_render_one_step_per_line_a_blank_line_between_two_flows() {
     );
 }
 
+/// An unavailable flows answer from `load_default_config` to `parse_config`.
+fn unavailable_flows(
+    reason: rift_protocol::symbol_read::SymbolUnavailableReason,
+) -> rift_protocol::mcp_flows::FlowsToolResult {
+    use rift_protocol::mcp_flows::{FlowEndpoint, FlowsToolResult};
+
+    FlowsToolResult::Unavailable {
+        from: FlowEndpoint::Symbol(config_address("load_default_config")),
+        to: FlowEndpoint::Symbol(config_address("parse_config")),
+        revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),
+        reason,
+        warnings: Vec::new(),
+    }
+}
+
 #[test]
 fn no_flow_names_the_requested_pair() {
+    use rift_protocol::symbol_read::SymbolUnavailableReason;
+
     golden(
-        &walked_flows(Vec::new()),
+        &unavailable_flows(SymbolUnavailableReason::NoResultsFound),
         &[
             "no flow from rift://symbol/rust/example_project/config#load_default_config \
              to rift://symbol/rust/example_project/config#parse_config",
@@ -4099,26 +4109,16 @@ fn no_flow_names_the_requested_pair() {
 
 #[test]
 fn an_unavailable_flow_walk_names_its_reason() {
-    use rift_protocol::mcp_flows::{FlowEndpoint, FlowsToolResult};
     use rift_protocol::symbol_read::SymbolUnavailableReason;
 
-    let answer = FlowsToolResult::Unavailable {
-        from: FlowEndpoint::Symbol(config_address("load_default_config")),
-        to: FlowEndpoint::Symbol(config_address("parse_config")),
-        revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),
-        reason: SymbolUnavailableReason::Selection,
-        warnings: Vec::new(),
-    };
-    let text = rendered(&answer);
-    assert!(
-        text.starts_with(
-            "flows from rift://symbol/rust/example_project/config#load_default_config"
-        ),
-        "{text}"
-    );
-    assert!(
-        text.ends_with("commit 1f2080e4\n") || text.ends_with("commit 1f2080e4"),
-        "{text}"
+    golden(
+        &unavailable_flows(SymbolUnavailableReason::Selection),
+        &[
+            "flows from rift://symbol/rust/example_project/config#load_default_config \
+             to rift://symbol/rust/example_project/config#parse_config",
+            "unavailable | Selection",
+            "commit 1f2080e4",
+        ],
     );
 }
 

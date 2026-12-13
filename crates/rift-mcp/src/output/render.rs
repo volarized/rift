@@ -230,6 +230,14 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
         let (from, to) = (flow::endpoint(from), flow::endpoint(to));
         match self {
             FlowsToolResult::Unavailable {
+                reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
+                revision,
+                ..
+            } => {
+                out.raw_line(0, &format!("no flow from {from} to {to}"))?;
+                layout::selected_revision(out, Some(revision))
+            }
+            FlowsToolResult::Unavailable {
                 reason, revision, ..
             } => {
                 out.raw_line(0, &format!("flows from {from} to {to}"))?;
@@ -242,9 +250,6 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
                 unresolved,
                 ..
             } => {
-                if flows.is_empty() {
-                    out.raw_line(0, &format!("no flow from {from} to {to}"))?;
-                }
                 for (index, candidate) in flows.iter().enumerate() {
                     if index > 0 {
                         out.blank_line()?;

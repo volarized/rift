@@ -552,6 +552,8 @@ pub enum SymbolUnavailableReason {
     ResultBound,
     /// Source and complete binding selectors do not establish one applicable selection.
     Selection,
+    /// The read found nothing for this selection.
+    NoResultsFound,
 }
 
 /// Exactly one logical object, definite absence, or explicit selection unavailability.

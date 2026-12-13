@@ -49,7 +49,7 @@ impl LanguageMembers {
     ) -> Result<Self, SymbolUnavailableReason> {
         let catalog = index
             .occurrence_candidates(&language.name)
-            .map_err(|_| SymbolUnavailableReason::InsufficientCoverage)?
+            .map_err(|_| SymbolUnavailableReason::ReadFailed)?
             .in_local_context(context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
         let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
@@ -75,7 +75,7 @@ impl LanguageMembers {
         let complete = produces_calls(language)
             && index
                 .identity_coverage_complete(language)
-                .map_err(|_| SymbolUnavailableReason::InsufficientCoverage)?;
+                .map_err(|_| SymbolUnavailableReason::ReadFailed)?;
         Ok(Self {
             contributions,
             members,
@@ -156,7 +156,8 @@ impl<'index> StaticFlowEvidence<'index> {
     /// Groups the captured static calls of `index` by unit for one walk in `context`.
     ///
     /// # Errors
-    /// Refuses a context of another owner and missing static provider coverage.
+    /// Refuses a context of another owner, and answers nothing found when no static provider
+    /// published calls.
     pub fn new(
         index: &'index crate::WorkspaceIndex,
         context: &LocalContext,
@@ -168,7 +169,7 @@ impl<'index> StaticFlowEvidence<'index> {
             .normalized_graph()
             .publications()
             .provider(&syntax)
-            .ok_or(SymbolUnavailableReason::InsufficientCoverage)?
+            .ok_or(SymbolUnavailableReason::NoResultsFound)?
             .revision()
             .get();
         let mut calls = BTreeMap::<SourceUnitId, Vec<_>>::new();
@@ -198,14 +199,15 @@ impl<'index> StaticFlowEvidence<'index> {
         }
         self.languages
             .get(&key)
-            .ok_or(SymbolUnavailableReason::InsufficientCoverage)
+            .ok_or(SymbolUnavailableReason::ReadFailed)
     }
 
     /// The visits a symbol endpoint selects: each selected contribution, or the innermost
     /// contribution holding a selected callable scope.
     ///
     /// # Errors
-    /// Refuses a selection that names no contribution or scope, and incomplete coverage.
+    /// Refuses selectors that disagree, and answers nothing found for a selection that names no
+    /// contribution or scope.
     pub fn symbol_visits(
         &mut self,
         request: &SymbolCandidatesParams,
@@ -213,7 +215,7 @@ impl<'index> StaticFlowEvidence<'index> {
         let catalog = self
             .index
             .symbol_candidates(&request.fqdn)
-            .map_err(|_| SymbolUnavailableReason::InsufficientCoverage)?
+            .map_err(|_| SymbolUnavailableReason::ReadFailed)?
             .in_local_context(&self.context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
         let selected = match catalog.selected_contributions(request) {
@@ -282,7 +284,7 @@ impl<'index> StaticFlowEvidence<'index> {
             .map(|position| members.visit(*position, scope.clone()))
             .collect::<Vec<_>>();
         if visits.is_empty() {
-            return Err(SymbolUnavailableReason::Selection);
+            return Err(SymbolUnavailableReason::NoResultsFound);
         }
         Ok(visits)
     }

@@ -53,6 +53,9 @@ impl FlowEndpoint {
 /// A symbol address with the `symbols` candidate selectors.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("examples" = [
+    {"fqdn": "rift://symbol/typescript/@acme/ui/src/Button#Button", "source": "rift://source?namespace=local&path=src/Button.tsx#37-127"}
+]))]
 pub struct FlowSelection {
     /// Public symbol address.
     pub fqdn: SymbolAddress,
@@ -115,8 +118,27 @@ pub struct CandidateFlow {
 /// The flows between two endpoints, or a typed cause of unavailability.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(transform = crate::schema::require_result_object)]
+#[schemars(extend("examples" = [
+    {
+        "from": "rift://symbol/typescript/@acme/ui/src/Button#Button",
+        "to": "rift://symbol/typescript/@acme/ui/src/label#formatLabel",
+        "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+        "flows": [{"steps": [
+            {"symbol": "rift://symbol/typescript/@acme/ui/src/Button#Button"},
+            {"symbol": "rift://symbol/typescript/@acme/ui/src/label#formatLabel", "kind": "calls"}
+        ]}]
+    },
+    {
+        "outcome": "unavailable",
+        "from": "rift://symbol/typescript/@acme/ui/src/label#formatLabel",
+        "to": "rift://symbol/typescript/@acme/ui/src/Button#Button",
+        "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1",
+        "reason": "no_results_found"
+    }
+]))]
 pub enum FlowsToolResult {
-    /// An endpoint selection or its coverage could not be established.
+    /// An endpoint selection failed, or the read found no flow.
     Unavailable {
         /// The requested start.
         from: FlowEndpoint,
@@ -124,7 +146,8 @@ pub enum FlowsToolResult {
         to: FlowEndpoint,
         /// Publication the selection was attempted in.
         revision: Revision,
-        /// Typed selection, coverage or result-bound failure.
+        /// `no_results_found` when an endpoint or the walk found nothing; otherwise the typed
+        /// selection or read failure.
         reason: SymbolUnavailableReason,
         /// Read conditions recorded in the server log.
         #[serde(skip)]
@@ -140,7 +163,7 @@ pub enum FlowsToolResult {
         /// Publication the walk read.
         revision: Revision,
         /// Distinct flows, shortest first.
-        #[schemars(length(max = FLOWS_MAX_RESULTS))]
+        #[schemars(length(min = 1, max = FLOWS_MAX_RESULTS))]
         flows: Vec<CandidateFlow>,
         /// Competing claims where a branch stopped, one edge per claim.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -152,7 +175,7 @@ pub enum FlowsToolResult {
 }
 
 impl FlowsToolResult {
-    /// The answer for `request` when an endpoint or its coverage could not be selected.
+    /// The answer for `request` when an endpoint selection failed or the read found nothing.
     #[must_use]
     pub fn unavailable(
         request: &FlowsToolParams,
@@ -197,6 +220,9 @@ impl FlowsToolResult {
         let Self::Flows { flows, .. } = self else {
             return echoed;
         };
+        if flows.is_empty() {
+            return false;
+        }
         let steps = |flow: &CandidateFlow| {
             u64::try_from(flow.steps.len()).is_ok_and(|steps| (2..=FLOW_STEPS_MAX).contains(&steps))
                 && flow
@@ -379,7 +405,10 @@ mod tests {
             "to": {"fqdn": "rift://symbol/typescript/app#parse", "source": to}
         }))?;
         assert!(matches!(request.from, FlowEndpoint::Symbol(_)));
-        assert_eq!(request.to.source().map(ToString::to_string).as_deref(), Some(to));
+        assert_eq!(
+            request.to.source().map(ToString::to_string).as_deref(),
+            Some(to)
+        );
         let source: FlowsToolParams =
             serde_json::from_value(json!({"from": to, "to": from, "max_results": 2}))?;
         assert!(matches!(source.from, FlowEndpoint::Source(_)));
@@ -414,6 +443,12 @@ mod tests {
             serde_json::from_value::<FlowsToolParams>(example.clone())?;
         }
         assert!(!validator.is_valid(&json!({"from": from, "to": from, "max_results": 33})));
+        let output = serde_json::to_value(schemars::schema_for!(FlowsToolResult))?;
+        let validator = jsonschema::validator_for(&output)?;
+        for example in output["examples"].as_array().ok_or("examples")? {
+            assert!(validator.is_valid(example), "{example}");
+            serde_json::from_value::<FlowsToolResult>(example.clone())?;
+        }
         Ok(())
     }
 }

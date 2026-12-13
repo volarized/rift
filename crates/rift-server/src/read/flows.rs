@@ -23,11 +23,12 @@ use super::ReadService;
 
 impl ReadService {
     /// Walks the flows from `request.from` to `request.to` over the static call claims of this
-    /// snapshot in `context`. Both endpoints are selected before the walk. An endpoint that
-    /// selects nothing, or whose selectors disagree with the context, answers `unavailable`.
+    /// snapshot in `context`. Both endpoints are selected before the walk. Selectors that
+    /// disagree answer `selection`; an endpoint or walk that finds nothing answers
+    /// `no_results_found`.
     ///
     /// # Errors
-    /// Returns revision failures. Selection, coverage and bounds are typed outcomes.
+    /// Returns revision failures. Selection and empty reads are typed outcomes.
     pub fn flows_in_context(
         &self,
         request: &FlowsToolParams,
@@ -59,6 +60,16 @@ impl ReadService {
             Ok(walked) => walked,
             Err(reason) => return unavailable(reason),
         };
+        let warnings = walk_warnings(&walked);
+        if walked.flows.is_empty() {
+            let mut answer = FlowsToolResult::unavailable(
+                request,
+                served,
+                SymbolUnavailableReason::NoResultsFound,
+            );
+            *answer.warnings_mut() = warnings;
+            return Ok(answer);
+        }
         let flows = walked
             .flows
             .iter()
@@ -75,7 +86,7 @@ impl ReadService {
             revision: served,
             flows,
             unresolved: walked.stopped.iter().flat_map(unresolved_edges).collect(),
-            warnings: walk_warnings(&walked),
+            warnings,
         })
     }
 }
@@ -119,15 +130,21 @@ fn endpoint_visits(
         page: 1,
         max_results: rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
     };
-    match endpoint {
-        FlowEndpoint::Symbol(fqdn) => evidence.symbol_visits(&selection(fqdn.clone(), None, None)),
-        FlowEndpoint::Source(source) => evidence.source_visits(source),
+    let visits = match endpoint {
+        FlowEndpoint::Symbol(fqdn) => {
+            evidence.symbol_visits(&selection(fqdn.clone(), None, None))?
+        }
+        FlowEndpoint::Source(source) => evidence.source_visits(source)?,
         FlowEndpoint::Selection(selected) => evidence.symbol_visits(&selection(
             selected.fqdn.clone(),
             selected.source.clone(),
             selected.binding.clone(),
-        )),
+        ))?,
+    };
+    if visits.is_empty() {
+        return Err(SymbolUnavailableReason::NoResultsFound);
     }
+    Ok(visits)
 }
 
 /// One wire step. `source` and `binding` appear when the symbol address alone leaves several

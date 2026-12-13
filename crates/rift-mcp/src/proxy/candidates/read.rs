@@ -1,7 +1,7 @@
 use super::{CANDIDATE_BYTES_MAX, RiftProxy, invalid};
 use rift_error::{RiftError, errors};
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult};
-use rift_protocol::mcp_flows::{FlowsToolParams, FlowsToolResult as FlowsResult};
+use rift_protocol::mcp_flows::{FlowsToolParams, FlowsToolResult};
 use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
 use rmcp::handler::server::tool::IntoCallToolResult;
 use rmcp::model::{
@@ -161,7 +161,7 @@ impl RiftProxy {
                 "project response has no structured result",
             )
         })?;
-        let mut answer: FlowsResult = serde_json::from_value(value)
+        let mut answer: FlowsToolResult = serde_json::from_value(value)
             .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
         if !answer.is_valid_for_request(&dispatched) {
             return Err(invalid("from", "the project answered another pair"));
