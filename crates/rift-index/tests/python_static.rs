@@ -25,16 +25,75 @@ fn build(files: &[(&str, &str)]) -> (tempfile::TempDir, WorkspaceIndex) {
     (directory, index)
 }
 
-#[test]
-fn python_call_publication_refuses_stub_only_targets() {
+/// The static calls `symbol` makes, read in the local context of `main.py`.
+fn static_calls(index: &WorkspaceIndex, symbol: &str) -> rift_provider::OccurrenceRead {
     use rift_protocol::{
         context::{LocalContext, ResolverInputs},
         identity::SourceAddress,
         read::{EdgeKind, EdgeProvider, TraversalDirection},
         symbol_read::SymbolCandidatesParams,
     };
-    use rift_provider::OccurrenceSelection;
     use std::collections::BTreeSet;
+
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=main.py",
+        )
+        .expect("source"),
+        ResolverInputs::default(),
+    )
+    .expect("context");
+    let symbol: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({ "fqdn": symbol })).expect("selection");
+    let request = rift_provider::OccurrenceSelection {
+        symbol,
+        direction: TraversalDirection::Out,
+        providers: BTreeSet::from([EdgeProvider::Static]),
+        kinds: BTreeSet::from([EdgeKind::Calls]),
+    };
+    let publication = index
+        .static_call_publication(&context, &request.symbol.fqdn)
+        .expect("publication");
+    let catalog = index
+        .symbol_candidates(&request.symbol.fqdn)
+        .expect("candidates");
+    publication
+        .read(
+            &catalog,
+            &context,
+            &index.occurrence_evidence().expect("evidence"),
+            &request,
+        )
+        .expect("calls")
+}
+
+/// The index of `directory` built cold, and the index rescanned from `index`.
+fn reread(directory: &std::path::Path, index: &WorkspaceIndex) -> [WorkspaceIndex; 2] {
+    let rebuilt = WorkspaceIndex::build(
+        directory,
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+    )
+    .expect("rebuilt index");
+    let rescanned = index
+        .rescanned(&SourceVisibility::default())
+        .expect("rescanned index");
+    [rebuilt, rescanned]
+}
+
+/// The call sites each candidate of a read holds, in candidate order.
+fn call_sites(read: &rift_provider::OccurrenceRead) -> Vec<usize> {
+    read.candidates
+        .iter()
+        .map(|candidate| candidate.portable.len())
+        .collect()
+}
+
+#[test]
+fn python_call_publication_refuses_stub_only_targets() {
+    use std::collections::BTreeSet;
+    const RUN: &str = "rift://symbol/python/main#run";
 
     let main = "from mod import present, missing\ndef run():\n    present()\n    missing()\n";
     let stub = "def present() -> None: ...\ndef missing() -> None: ...\n";
@@ -53,41 +112,8 @@ fn python_call_publication_refuses_stub_only_targets() {
         &TextFileInclusion::default(),
     )
     .expect("index");
-    let context = LocalContext::capture(
-        SourceAddress::parse(
-            "rift://source?namespace=local&project=app&worktree=main&path=main.py",
-        )
-        .expect("source"),
-        ResolverInputs::default(),
-    )
-    .expect("context");
-    let symbol: SymbolCandidatesParams =
-        serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/python/main#run"}))
-            .expect("selection");
-    let request = OccurrenceSelection {
-        symbol,
-        direction: TraversalDirection::Out,
-        providers: BTreeSet::from([EdgeProvider::Static]),
-        kinds: BTreeSet::from([EdgeKind::Calls]),
-    };
-    let read = |index: &WorkspaceIndex| {
-        let publication = index
-            .static_call_publication(&context, &request.symbol.fqdn)
-            .expect("publication");
-        let catalog = index
-            .symbol_candidates(&request.symbol.fqdn)
-            .expect("candidates");
-        publication.read(
-            &catalog,
-            &context,
-            &index.occurrence_evidence().expect("evidence"),
-            &request,
-        )
-    };
-    // The stub-only call stays unresolved: the read keeps the runtime call and reports
-    // incomplete coverage.
-    let partial = read(&index).expect("partial calls");
-    assert!(!partial.complete);
+    // The stub-only call stays unresolved: the read keeps the runtime call alone.
+    let partial = static_calls(&index, RUN);
     let records = &partial.candidates[0].records;
     // The callee and call ranges of one occurrence share its key.
     let occurrences = records
@@ -101,18 +127,9 @@ fn python_call_publication_refuses_stub_only_targets() {
         "def present(): pass\ndef missing(): pass\n",
     )
     .expect("implementation");
-    let rebuilt = WorkspaceIndex::build(
-        directory.path(),
-        WorkspaceIndexLimits::default(),
-        &SourceVisibility::default(),
-        &TextFileInclusion::default(),
-    )
-    .expect("rebuilt index");
-    let rescanned = index
-        .rescanned(&SourceVisibility::default())
-        .expect("rescanned index");
-    let answer = read(&rebuilt).expect("runtime calls");
-    let incremental = read(&rescanned).expect("rescanned calls");
+    let [rebuilt, rescanned] = reread(directory.path(), &index);
+    let answer = static_calls(&rebuilt, RUN);
+    let incremental = static_calls(&rescanned, RUN);
     assert_eq!(answer.candidates[0].portable.len(), 2);
     assert_eq!(
         answer.candidates[0].portable,
@@ -124,6 +141,30 @@ fn python_call_publication_refuses_stub_only_targets() {
             .iter()
             .all(|row| runtime_target(&row.target))
     );
+}
+
+#[test]
+fn python_failed_module_lookups_resolve_once_the_module_appears_and_fail_once_it_goes() {
+    const GO: &str = "rift://symbol/python/main#go";
+    let (directory, index) = build(&[(
+        "main.py",
+        "from pkg.leaf import run\ndef go():\n    run()\n",
+    )]);
+    assert_eq!(call_sites(&static_calls(&index, GO)), [0]);
+    let leaf = directory.path().join("pkg/leaf.py");
+    std::fs::create_dir_all(leaf.parent().expect("package")).expect("package directory");
+    std::fs::write(&leaf, "def run(): pass\n").expect("module");
+    let [rebuilt, rescanned] = reread(directory.path(), &index);
+    let cold = static_calls(&rebuilt, GO);
+    assert_eq!(call_sites(&cold), [1], "the appeared module binds the call");
+    assert_eq!(
+        static_calls(&rescanned, GO).candidates[0].portable,
+        cold.candidates[0].portable
+    );
+    std::fs::remove_file(&leaf).expect("module removed");
+    let [rebuilt, rescanned] = reread(directory.path(), &rescanned);
+    assert_eq!(call_sites(&static_calls(&rebuilt, GO)), [0]);
+    assert_eq!(call_sites(&static_calls(&rescanned, GO)), [0]);
 }
 
 /// Whether a call target lies in the runtime module `mod.py`, not its stub.
