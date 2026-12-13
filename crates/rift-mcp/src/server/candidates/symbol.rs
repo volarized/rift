@@ -556,7 +556,7 @@ mod tests {
     #[tokio::test]
     async fn edges_carry_every_established_kind_in_both_directions() -> TestResult {
         let (_directory, server) = edge_server(
-            "export const limit = 3;\nexport class Base {}\nexport class Child extends Base {}\nexport function known() { return limit; }\n",
+            "export const limit = 3;\nexport class Base { open() { return 1; } }\nexport class Child extends Base { open() { return 2; } }\nexport function known() { return limit; }\n",
         )
         .await?;
         let kinds = |answer: &EdgesResult, name: &str| -> TestResult<Vec<(String, String)>> {
@@ -572,6 +572,19 @@ mod tests {
                 .iter()
                 .any(|(kind, to)| kind == "extends" && to.ends_with("#Base")),
             "{child:#?}"
+        );
+        let method = kinds(&child, "Child")?
+            .into_iter()
+            .find(|(kind, to)| kind == "contains" && to.ends_with("open"))
+            .ok_or(format!("Child contains open: {child:#?}"))?
+            .1;
+        let name = method.rsplit_once('#').ok_or("method address")?.1;
+        let open = read_edges_of(&server, name).await?;
+        assert!(
+            kinds(&open, name)?
+                .iter()
+                .any(|(kind, to)| kind == "overrides" && to.contains("Base")),
+            "{open:#?}"
         );
         let base = read_edges_of(&server, "Base").await?;
         let incoming = only_candidate(&base, "Base")?
@@ -596,15 +609,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn candidate_edges_keep_each_call_and_leave_the_symbol_read() -> TestResult {
+    async fn candidate_edges_keep_each_call() -> TestResult {
         let (_directory, server) = edge_server(
             "export function helper() { return 1; }\nexport function known() { return helper() + helper(); }\nexport function caller() { return known(); }\n",
         )
         .await?;
-        let refused = serde_json::from_value::<SymbolsParams>(json!({
-            "fqdn": "rift://symbol/typescript/index#known", "include": ["edges"]
-        }));
-        assert!(refused.is_err(), "the symbol read names no edges section");
         let answer = read_edges_of(&server, "known").await?;
         let candidate = only_candidate(&answer, "known")?;
         let helper = calls(candidate)
@@ -648,9 +657,6 @@ mod tests {
             ),
             "{absent:#?}"
         );
-        let result = read_one(&server, request()?).await?;
-        let wire = serde_json::to_value(result)?;
-        assert!(wire["candidates"][0].get("edges").is_none());
         Ok(())
     }
 

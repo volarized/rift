@@ -11,7 +11,7 @@ use rift_protocol::{
         EdgesInclude, SymbolEdgesResult,
     },
     occurrence::{OccurrenceCandidate, StoredOccurrence},
-    read::{EdgeKind, EdgeProvider, Pagination, TraversalDirection},
+    read::{EdgeProvider, Pagination, TraversalDirection},
     symbol_read::{SymbolBinding, SymbolCandidatesParams, SymbolUnavailableReason},
 };
 use rift_provider::{CandidateOccurrences, OccurrenceSelection, SymbolCandidateIdentity};
@@ -61,27 +61,13 @@ impl ReadService {
             Err(reason) => return unavailable(reason),
         };
         let mut pagination: Option<Pagination> = None;
-        let uncovered = EdgeKind::all()
-            .iter()
-            .filter(|kind| !publication.kinds().is_empty() && !publication.kinds().contains(kind))
-            .map(AsRef::as_ref)
-            .collect::<Vec<&str>>();
-        if !uncovered.is_empty() {
-            rift_tracing::warn!(
-                component = "server",
-                operation = "read.edges",
-                symbol = %request.fqdn,
-                kinds = ?uncovered,
-                "no occurrence provider covers these edge kinds"
-            );
-        }
         let mut candidates = BTreeMap::<SymbolCandidateIdentity, Adjacency>::new();
         for direction in directions {
             let selection = OccurrenceSelection {
                 symbol: request.clone(),
                 direction: *direction,
                 providers: std::collections::BTreeSet::new(),
-                kinds: publication.kinds().clone(),
+                kinds: std::collections::BTreeSet::new(),
             };
             let read = match self.occurrence_read(&publication, context, &selection)? {
                 Ok(read) => read,

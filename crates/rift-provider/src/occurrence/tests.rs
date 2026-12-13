@@ -522,30 +522,6 @@ fn agreeing_providers_count_one_use_and_disputes_stay_separate() {
 }
 
 #[test]
-fn scoped_kind_coverage_never_proves_other_absence() {
-    let publication = OccurrencePublication::new_for_kinds(
-        vec![row(EdgeProvider::Static)],
-        BTreeMap::from([(EdgeProvider::Static, true)]),
-        context(),
-        evidence(),
-        PublicationLimits::default(),
-        BTreeSet::from([EdgeKind::Calls]),
-    )
-    .expect("scoped publication");
-    assert_eq!(publication.kinds(), &BTreeSet::from([EdgeKind::Calls]));
-    let mut selected = request(TraversalDirection::Out);
-    assert!(!read(&publication, &selected).complete);
-    selected.kinds.insert(EdgeKind::Calls);
-    let calls = read(&publication, &selected);
-    assert!(calls.complete);
-    assert_eq!(calls.candidates[0].portable.len(), 1);
-    selected.kinds.insert(EdgeKind::Reads);
-    let reads = read(&publication, &selected);
-    assert!(!reads.complete);
-    assert_eq!(reads.candidates[0].portable.len(), 1);
-}
-
-#[test]
 fn aggregate_bytes_bound_admission_and_every_retained_claim() {
     let sized = |count: u64| {
         (0..count)

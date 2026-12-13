@@ -92,8 +92,6 @@ pub struct StaticUsage<'a> {
 /// Original static use before adjacency projection or span deduplication.
 #[derive(Clone, Debug)]
 pub struct StaticUse<'a> {
-    /// Stable row position within this immutable static publication.
-    pub ordinal: usize,
     /// Exact source expression and physical unit.
     pub source: &'a rift_core::DeclarationBinding,
     /// Exact callee bytes of a call, explicitly linked to this expression by the resolver.
@@ -719,19 +717,9 @@ impl WorkspaceSemantics {
 
     fn hold_static_resolution(
         &mut self,
-        mut resolution: StaticResolution,
+        resolution: StaticResolution,
         previous: Option<&Arc<crate::static_resolution::UsageOrder>>,
     ) {
-        let anchored = resolution
-            .replay
-            .as_ref()
-            .map_or_else(std::collections::HashSet::new, |replay| {
-                replay.anchored_primary_rows()
-            });
-        resolution.occurrences.retain_usages(
-            |address| anchored.contains(&address),
-            StaticOccurrence::is_usage,
-        );
         self.static_occurrence_order = rift_tracing::traced!(
             component = "analysis",
             operation = "analysis.static_usage_index",
@@ -776,11 +764,9 @@ impl WorkspaceSemantics {
             .static_resolution
             .occurrences
             .iter()
-            .enumerate()
             // A structural relation names its owner; without one it establishes no use.
-            .filter(|(_, row)| row.edge_kind.is_none() || row.edge_from.is_some())
-            .map(|(ordinal, row)| StaticUse {
-                ordinal,
+            .filter(|row| row.edge_kind.is_none() || row.edge_from.is_some())
+            .map(|row| StaticUse {
                 source: &row.binding,
                 callee: (row.role == rift_core::ReferenceRole::Call).then_some(row.callee_range),
                 kind: row
@@ -795,29 +781,21 @@ impl WorkspaceSemantics {
                 target: row.target.clone(),
                 target_source: row.target_binding.as_ref(),
             });
-        let offset = self.static_resolution.occurrences.len();
-        let external =
-            self.static_resolution
-                .external
-                .iter()
-                .enumerate()
-                .map(move |(ordinal, row)| StaticUse {
-                    ordinal: offset + ordinal,
-                    source: &row.binding,
-                    callee: (row.role == rift_core::ReferenceRole::Call)
-                        .then_some(row.callee_range),
-                    kind: row
-                        .edge_kind
-                        .unwrap_or_else(|| crate::edge::role_kind(row.role)),
-                    derivation: if row.declared {
-                        EdgeDerivation::Resolution
-                    } else {
-                        EdgeDerivation::Syntax
-                    },
-                    owner: row.edge_from.as_ref(),
-                    target: rift_provider::NormalizedTarget::Symbol(row.target.clone()),
-                    target_source: row.target_binding.as_ref(),
-                });
+        let external = self.static_resolution.external.iter().map(|row| StaticUse {
+            source: &row.binding,
+            callee: (row.role == rift_core::ReferenceRole::Call).then_some(row.callee_range),
+            kind: row
+                .edge_kind
+                .unwrap_or_else(|| crate::edge::role_kind(row.role)),
+            derivation: if row.declared {
+                EdgeDerivation::Resolution
+            } else {
+                EdgeDerivation::Syntax
+            },
+            owner: row.edge_from.as_ref(),
+            target: rift_provider::NormalizedTarget::Symbol(row.target.clone()),
+            target_source: row.target_binding.as_ref(),
+        });
         internal.chain(external)
     }
 

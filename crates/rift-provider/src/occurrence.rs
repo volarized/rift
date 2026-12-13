@@ -119,7 +119,6 @@ pub struct OccurrencePublication {
     coverage: BTreeMap<EdgeProvider, bool>,
     context: LocalContext,
     evidence: PublicationEvidence,
-    kinds: BTreeSet<EdgeKind>,
 }
 
 impl OccurrencePublication {
@@ -133,29 +132,6 @@ impl OccurrencePublication {
         context: LocalContext,
         evidence: PublicationEvidence,
         limits: PublicationLimits,
-    ) -> Result<Self, SymbolUnavailableReason> {
-        Self::new_for_kinds(
-            records,
-            coverage,
-            context,
-            evidence,
-            limits,
-            BTreeSet::new(),
-        )
-    }
-
-    /// Admits a publication restricted to explicitly requested portable kinds.
-    /// An empty kind set retains the unrestricted provider contract.
-    ///
-    /// # Errors
-    /// Returns the same admission failures as [`Self::new`].
-    pub fn new_for_kinds(
-        records: Vec<StoredOccurrence>,
-        coverage: BTreeMap<EdgeProvider, bool>,
-        context: LocalContext,
-        evidence: PublicationEvidence,
-        limits: PublicationLimits,
-        kinds: BTreeSet<EdgeKind>,
     ) -> Result<Self, SymbolUnavailableReason> {
         if records.len() > limits.contributions_per_provider_max() {
             return Err(SymbolUnavailableReason::ResultBound);
@@ -175,14 +151,7 @@ impl OccurrencePublication {
             coverage,
             context,
             evidence,
-            kinds,
         })
-    }
-
-    /// Portable kinds this publication covers. Empty covers every kind.
-    #[must_use]
-    pub const fn kinds(&self) -> &BTreeSet<EdgeKind> {
-        &self.kinds
     }
 
     /// Original claims, without address projection or span deduplication.
@@ -210,7 +179,7 @@ impl OccurrencePublication {
 
     /// Selects exact candidate members before grouping, bounds and candidate paging.
     ///
-    /// Kinds or providers outside the publication's coverage leave the read incomplete.
+    /// Providers outside the publication's coverage leave the read incomplete.
     ///
     /// # Errors
     /// Refuses unavailable candidate or source selection, another publication, and result bounds.
@@ -227,9 +196,7 @@ impl OccurrencePublication {
             return Err(SymbolUnavailableReason::ResultBound);
         }
         self.accept_publication(context, evidence)?;
-        let complete = (self.kinds.is_empty()
-            || (!request.kinds.is_empty() && request.kinds.is_subset(&self.kinds)))
-            && self.covers(&request.providers);
+        let complete = self.covers(&request.providers);
         let catalog = catalog
             .clone()
             .in_local_context(context)
