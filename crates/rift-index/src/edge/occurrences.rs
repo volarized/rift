@@ -32,12 +32,10 @@ impl crate::WorkspaceIndex {
         context: &LocalContext,
         address: &rift_protocol::identity::SymbolAddress,
     ) -> Result<OccurrencePublication, SymbolUnavailableReason> {
-        if !produces_calls(&address.language()) {
-            return Err(SymbolUnavailableReason::InsufficientCoverage);
-        }
+        accept_language(address)?;
         let catalog = self
             .occurrence_candidates(&address.language().name)
-            .map_err(|_| SymbolUnavailableReason::InsufficientCoverage)?
+            .map_err(|_| SymbolUnavailableReason::ReadFailed)?
             .in_local_context(context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
         let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
@@ -53,7 +51,7 @@ impl crate::WorkspaceIndex {
             .normalized_graph()
             .publications()
             .provider(&syntax)
-            .ok_or(SymbolUnavailableReason::InsufficientCoverage)?;
+            .ok_or(SymbolUnavailableReason::NoResultsFound)?;
         accept_owner(self.namespace(), context)?;
         let mut complete = calls_complete(self)?;
         let mut records = Vec::new();
@@ -203,7 +201,7 @@ fn local_source(
     let project = rift_core::ProjectPath::new(binding.unit().key().as_str())
         .and_then(|path| SourceUnitId::for_project(&path));
     if project.ok().as_ref() != Some(binding.unit()) {
-        return Err(SymbolUnavailableReason::InsufficientCoverage);
+        return Err(SymbolUnavailableReason::NoResultsFound);
     }
     let source = SourceAddress::builder(
         SourceNamespace::Local,
@@ -236,6 +234,22 @@ fn retain(
         .ok_or(SymbolUnavailableReason::ResultBound)?;
     rows.push(row);
     Ok(())
+}
+
+/// Refuses an address whose language emits no static calls, logging the gap for operators.
+fn accept_language(
+    address: &rift_protocol::identity::SymbolAddress,
+) -> Result<(), SymbolUnavailableReason> {
+    if produces_calls(&address.language()) {
+        return Ok(());
+    }
+    rift_tracing::warn!(
+        component = "index",
+        operation = "read.edges",
+        symbol = %address,
+        "static analysis of this language emits no call occurrences"
+    );
+    Err(SymbolUnavailableReason::NoResultsFound)
 }
 
 /// Whether static analysis of `language` emits call evidence and forms public addresses for
@@ -273,7 +287,7 @@ fn calls_complete(index: &crate::WorkspaceIndex) -> Result<bool, SymbolUnavailab
         complete &= index.static_call_evidence_complete(file.path())
             && index
                 .identity_coverage_complete(file.syntax().language())
-                .map_err(|_| SymbolUnavailableReason::InsufficientCoverage)?;
+                .map_err(|_| SymbolUnavailableReason::ReadFailed)?;
     }
     Ok(complete)
 }

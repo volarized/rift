@@ -11,7 +11,7 @@ use rift_protocol::{
         EdgesInclude, SymbolEdgesResult,
     },
     occurrence::{OccurrenceCandidate, StoredOccurrence},
-    read::{Pagination, TraversalDirection},
+    read::{EdgeKind, EdgeProvider, Pagination, TraversalDirection},
     symbol_read::{SymbolBinding, SymbolCandidatesParams, SymbolUnavailableReason},
 };
 use rift_provider::{CandidateOccurrences, OccurrenceSelection, SymbolCandidateIdentity};
@@ -19,8 +19,15 @@ use rift_provider::{CandidateOccurrences, OccurrenceSelection, SymbolCandidateId
 use super::ReadService;
 
 /// Grouping of occurrences into one edge: owning contribution and candidate, target candidate,
-/// exact kind and portable kinds.
-type EdgeKey = (String, Vec<u8>, OccurrenceCandidate, String, Vec<u8>);
+/// provider, exact kind and portable kinds.
+type EdgeKey = (
+    String,
+    Vec<u8>,
+    OccurrenceCandidate,
+    EdgeProvider,
+    String,
+    Vec<u8>,
+);
 /// One physical occurrence with its target evidence.
 type EntryKey = (String, String, Vec<u8>);
 
@@ -33,7 +40,7 @@ struct Adjacency {
 impl ReadService {
     /// Reads the edges of each selected candidate of `request` from the captured static
     /// occurrences of this snapshot, in `directions`, after context, candidate and source
-    /// selection. The flag reports whether analysis covered every relation kind and occurrence.
+    /// selection. A coverage gap is logged as an operator warning.
     ///
     /// # Errors
     /// Returns revision and index failures. Selection, coverage and bounds are typed outcomes.
@@ -44,14 +51,27 @@ impl ReadService {
         include: EdgesInclude,
         ready: bool,
         context: &LocalContext,
-    ) -> Result<(SymbolEdgesResult, bool), RiftError> {
-        let unavailable = |reason| Ok((SymbolEdgesResult::unavailable(request, reason), false));
+    ) -> Result<SymbolEdgesResult, RiftError> {
+        let unavailable = |reason| Ok(SymbolEdgesResult::unavailable(request, reason));
         let publication = match self.index.static_call_publication(context, &request.fqdn) {
             Ok(publication) => publication,
             Err(reason) => return unavailable(reason),
         };
         let mut pagination: Option<Pagination> = None;
-        let mut complete = true;
+        let uncovered = EdgeKind::all()
+            .iter()
+            .filter(|kind| !publication.kinds().contains(kind))
+            .map(AsRef::as_ref)
+            .collect::<Vec<&str>>();
+        if !uncovered.is_empty() {
+            rift_tracing::warn!(
+                component = "server",
+                operation = "read.edges",
+                symbol = %request.fqdn,
+                kinds = ?uncovered,
+                "no occurrence provider covers these edge kinds"
+            );
+        }
         let mut candidates = BTreeMap::<SymbolCandidateIdentity, Adjacency>::new();
         for direction in directions {
             let selection = OccurrenceSelection {
@@ -64,7 +84,15 @@ impl ReadService {
                 Ok(read) => read,
                 Err(reason) => return unavailable(reason),
             };
-            complete &= read.complete;
+            if !read.complete {
+                rift_tracing::warn!(
+                    component = "server",
+                    operation = "read.edges",
+                    symbol = %request.fqdn,
+                    direction = ?direction,
+                    "analysis did not cover every edge kind of the read"
+                );
+            }
             pagination.get_or_insert(read.pagination);
             for candidate in read.candidates {
                 let adjacency = candidates
@@ -99,14 +127,11 @@ impl ReadService {
                     .collect(),
             })
             .collect();
-        Ok((
-            SymbolEdgesResult::Candidates {
-                fqdn: request.fqdn.clone(),
-                candidates,
-                pagination,
-            },
-            complete,
-        ))
+        Ok(SymbolEdgesResult::Candidates {
+            fqdn: request.fqdn.clone(),
+            candidates,
+            pagination,
+        })
     }
 }
 
@@ -141,6 +166,7 @@ fn project(
             owner.source.to_string(),
             encoded(&owner.candidate)?,
             record.target.candidate.clone(),
+            record.provider,
             record.kind.0.clone(),
             encoded(&record.kinds)?,
         );

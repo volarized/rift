@@ -251,16 +251,17 @@ fn selected_contributions_do_not_expand_back_to_all_candidate_members() {
 }
 
 #[test]
-fn narrower_source_selection_requires_established_incoming_target_source() {
-    let publication = publication(vec![row(EdgeProvider::Static)]);
+fn a_source_selection_keeps_binding_only_incoming_entries_of_the_selected_candidate() {
+    let mut binding_only = row(EdgeProvider::Static);
+    binding_only.target.source = None;
+    let publication = publication(vec![binding_only]);
     let mut selected = request(TraversalDirection::In);
     selected.symbol.source = Some(source("src/caller.ts", 0, 100));
-    assert_eq!(
-        publication
-            .read(&catalog(), &context(), &evidence(), &selected)
-            .expect_err("unknown target source"),
-        SymbolUnavailableReason::InsufficientCoverage
-    );
+    let result = publication
+        .read(&catalog(), &context(), &evidence(), &selected)
+        .expect("binding-only incoming read");
+    assert_eq!(result.candidates[0].records.len(), 1);
+    assert!(result.candidates[0].records[0].target.source.is_none());
 }
 
 #[test]

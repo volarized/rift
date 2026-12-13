@@ -3816,10 +3816,9 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
             },
             SymbolEdgesResult::Unavailable {
                 fqdn: address(unread),
-                reason: SymbolUnavailableReason::InsufficientCoverage,
+                reason: SymbolUnavailableReason::NoResultsFound,
             },
         ],
-        complete: false,
         warnings: Vec::new(),
     };
     let text = rendered(&answer);
@@ -3834,15 +3833,11 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
         .collect::<Vec<_>>()
         .join("\n")
         + "\n";
-    assert!(
-        text.starts_with(&format!(
-            "{id}\ncandidate:\n{from}\ncalls | {from} | rift://symbol/rust/app/b#B | static\n20-23 | {target}\n\n{lonely}\ncandidate:\n{from}\n\n{unread}\nunavailable | InsufficientCoverage\n"
-        )),
-        "{text}"
-    );
-    assert!(
-        text.ends_with("incomplete: analysis did not cover every edge kind\n"),
-        "{text}"
+    assert_eq!(
+        text,
+        format!(
+            "{id}\ncandidate:\n{from}\ncalls | {from} | rift://symbol/rust/app/b#B | static\n20-23 | {target}\n\n{lonely}\ncandidate:\n{from}\n\n{unread}\nunavailable | NoResultsFound\n"
+        )
     );
 }
 

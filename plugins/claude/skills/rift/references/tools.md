@@ -8,8 +8,7 @@ Reads the edges of each candidate at each public `fqdn`, in request order. `sour
 `binding` select candidates before grouping and paging, as in `symbols`. Each edge groups
 the occurrences of one source contribution reaching one target candidate under one exact
 `kind`; each entry is one physical occurrence. `direction` reads `in` or `out` alone.
-`complete` is `false` when analysis left an edge kind uncovered, so empty edges prove
-nothing. Use `search` for walks over several edges.
+Use `search` for walks over several edges.
 
 Parameters:
 

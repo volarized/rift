@@ -163,7 +163,7 @@ impl OccurrencePublication {
         for row in &records {
             validate(row)?;
             if !coverage.contains_key(&row.provider) {
-                return Err(SymbolUnavailableReason::InsufficientCoverage);
+                return Err(SymbolUnavailableReason::CorruptPublication);
             }
         }
         Ok(Self {
@@ -201,7 +201,7 @@ impl OccurrencePublication {
         }
         self.evidence
             .accept(evidence)
-            .map_err(|_| SymbolUnavailableReason::InsufficientCoverage)
+            .map_err(|_| SymbolUnavailableReason::CorruptPublication)
     }
 
     /// Selects exact candidate members before grouping, bounds and candidate paging.
@@ -312,12 +312,6 @@ impl OccurrencePublication {
             let Some((identity, members)) = endpoint.and_then(|key| members.get(key)) else {
                 continue;
             };
-            if request.direction == TraversalDirection::In
-                && request.symbol.source.is_some()
-                && row.target.source.is_none()
-            {
-                return Err(SymbolUnavailableReason::InsufficientCoverage);
-            }
             if selected_row(row, identity, members, request) {
                 retain_record(
                     rows.entry(OccurrenceCandidate::from(*identity))

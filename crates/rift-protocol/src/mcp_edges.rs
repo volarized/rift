@@ -262,8 +262,8 @@ impl SymbolEdgesResult {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [
-    {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","candidates":[{"sources":["rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-48"],"edges":[{"from":"rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-48","to":"rift://symbol/typescript/app/lexer#next","kind":"calls","kinds":["calls"],"entries":[{"range":{"start":30,"end":36},"derivation":"resolution","target_source":"rift://source?namespace=local&project=local&worktree=local&path=lexer.ts#0-31"}]}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}],"complete":false},
-    {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","outcome":"unavailable","reason":"insufficient_coverage"}],"complete":false}
+    {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","candidates":[{"sources":["rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-48"],"edges":[{"from":"rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-48","to":"rift://symbol/typescript/app/lexer#next","kind":"calls","kinds":["calls"],"entries":[{"range":{"start":30,"end":36},"derivation":"resolution","target_source":"rift://source?namespace=local&project=local&worktree=local&path=lexer.ts#0-31"}]}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]},
+    {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","outcome":"unavailable","reason":"no_results_found"}]}
 ]))]
 pub struct EdgesResult {
     /// Publication shared by every candidate in this result.
@@ -271,9 +271,6 @@ pub struct EdgesResult {
     /// Candidate edges or a typed unavailable result for each requested address.
     #[schemars(length(min = 1, max = SYMBOL_FQDNS_MAX))]
     pub symbols: Vec<SymbolEdgesResult>,
-    /// Whether analysis covered every relation kind and occurrence of the requested scope.
-    /// Empty adjacency proves absence only when `complete` is `true`.
-    pub complete: bool,
     /// Read conditions recorded in the server log.
     #[serde(skip)]
     pub warnings: Vec<ReadWarning>,
@@ -321,9 +318,8 @@ mod tests {
                         "entries": [{"range": {"start": 30, "end": 36}, "derivation": "resolution"}]
                     }]
                 }], "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}},
-                {"fqdn": "rift://symbol/typescript/app#main", "outcome": "unavailable", "reason": "insufficient_coverage"}
-            ],
-            "complete": true
+                {"fqdn": "rift://symbol/typescript/app#main", "outcome": "unavailable", "reason": "no_results_found"}
+            ]
         }))?;
         assert!(answer.is_valid_for_request(&request));
         let schema = serde_json::to_value(schemars::schema_for!(EdgesParams))?;

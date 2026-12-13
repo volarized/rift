@@ -334,28 +334,25 @@ fn edge_read(
     use rift_protocol::mcp_edges::SymbolEdgesResult;
     let (served, context) = local_scope(reads)?;
     let directions = params.directions();
-    let mut complete = true;
     let mut symbols = Vec::with_capacity(params.fqdn.as_slice().len());
     for fqdn in &params.fqdn {
         let request = params.candidate(fqdn);
-        let (answer, covered) =
-            match select_source(reads, &served, params.revision.as_ref(), request.clone())? {
-                Ok(request) => reads.symbol_edges_in_context(
-                    &request,
-                    &directions,
-                    params.include.unwrap_or_default(),
-                    publication_ready,
-                    &context,
-                )?,
-                Err(reason) => (SymbolEdgesResult::unavailable(&request, reason), false),
-            };
-        complete &= covered;
+        let answer = match select_source(reads, &served, params.revision.as_ref(), request.clone())?
+        {
+            Ok(request) => reads.symbol_edges_in_context(
+                &request,
+                &directions,
+                params.include.unwrap_or_default(),
+                publication_ready,
+                &context,
+            )?,
+            Err(reason) => SymbolEdgesResult::unavailable(&request, reason),
+        };
         symbols.push(answer);
     }
     Ok(EdgesResult {
         revision: served,
         symbols,
-        complete,
         warnings: Vec::new(),
     })
 }
@@ -586,10 +583,6 @@ mod tests {
         }));
         assert!(refused.is_err(), "the symbol read names no edges section");
         let answer = read_edges_of(&server, "known").await?;
-        assert!(
-            answer.complete,
-            "static analysis covers every call of the workspace"
-        );
         let candidate = only_candidate(&answer, "known")?;
         let helper = candidate
             .edges

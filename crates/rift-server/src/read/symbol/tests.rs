@@ -1149,7 +1149,7 @@ fn admitted_occurrences_read_original_records_through_selected_index_candidates(
     let changed = build(directory.path())?;
     assert!(matches!(
         changed.occurrence_read(&publication, &context, &request, true)?,
-        Err(SymbolUnavailableReason::InsufficientCoverage)
+        Err(SymbolUnavailableReason::CorruptPublication)
     ));
     assert!(
         service
