@@ -343,7 +343,7 @@ fn edge_read(
                 Ok(request) => reads.symbol_edges_in_context(
                     &request,
                     &directions,
-                    params.include,
+                    params.include.unwrap_or_default(),
                     publication_ready,
                     &context,
                 )?,
@@ -586,7 +586,10 @@ mod tests {
         }));
         assert!(refused.is_err(), "the symbol read names no edges section");
         let answer = read_edges_of(&server, "known").await?;
-        assert!(!answer.complete, "static calls cover the calls kind alone");
+        assert!(
+            answer.complete,
+            "static analysis covers every call of the workspace"
+        );
         let candidate = only_candidate(&answer, "known")?;
         let helper = candidate
             .edges
@@ -688,6 +691,35 @@ mod tests {
         let candidate = only_candidate(&lonely, "lonely")?;
         assert!(candidate.edges.is_empty());
         assert_eq!(candidate.sources.len(), 1);
+        Ok(())
+    }
+
+    /// Data files beside the code hold no calls and leave its occurrences published.
+    #[tokio::test]
+    async fn python_calls_publish_beside_a_pyproject_manifest() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "")?;
+        std::fs::write(
+            directory.path().join("pyproject.toml"),
+            "[project]\nname = \"beacon\"\nversion = \"1.0.0\"\n",
+        )?;
+        std::fs::write(
+            directory.path().join("main.py"),
+            "def helper():\n    return 1\n\ndef known():\n    return helper()\n",
+        )?;
+        let server =
+            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
+        let params: EdgesParams =
+            serde_json::from_value(json!({"fqdn": "rift://symbol/python/main#known"}))?;
+        let answer = server.read_edges(params).await?.0;
+        let candidate = only_candidate(&answer, "known")?;
+        assert!(
+            candidate
+                .edges
+                .iter()
+                .any(|edge| edge.to.as_str().ends_with("#helper")),
+            "{candidate:#?}"
+        );
         Ok(())
     }
 

@@ -8837,7 +8837,9 @@ done
             "the engine answers the warming query: {:?}",
             warm.warnings
         );
-        published.engine_inventory.clear().await;
+        // The dependency context may have been published since: clear the cache it serves.
+        let current = Arc::clone(&server.published.read().await.current);
+        current.engine_inventory.clear().await;
         delay_inventory_revalidation(server, directory.path().canonicalize()?);
         let result = server
             .graph_query(calls())

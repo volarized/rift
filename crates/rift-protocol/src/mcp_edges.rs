@@ -24,6 +24,7 @@ pub const CANDIDATE_EDGES_MAX: usize = 10_000;
 /// Optional projections of an edge read. An omitted member is `false`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("examples" = [{"providers": true}]))]
 pub struct EdgesInclude {
     /// Attaches the sorted providers that reported each edge.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -55,8 +56,8 @@ pub struct EdgesParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<TraversalDirection>,
     /// Projections attached to each edge.
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub include: EdgesInclude,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include: Option<EdgesInclude>,
     /// One-based candidate page after selection.
     #[serde(default = "default_page")]
     #[schemars(range(min = 1_u64))]
@@ -67,13 +68,6 @@ pub struct EdgesParams {
     pub max_results: u64,
 }
 
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde passes the field by reference"
-)]
-fn is_default(include: &EdgesInclude) -> bool {
-    *include == EdgesInclude::default()
-}
 fn default_page() -> u64 {
     PAGE_DEFAULT
 }

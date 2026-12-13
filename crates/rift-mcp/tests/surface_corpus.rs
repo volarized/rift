@@ -159,7 +159,7 @@ pub(crate) async fn prepared_corpus(
             object.remove("symbol_path");
             object.insert("fqdn".to_owned(), json!(id));
         }
-        if *tool == "symbols" {
+        if matches!(*tool, "symbols" | "edges") {
             let id = request["fqdn"].as_str().ok_or("observed internal symbol")?;
             request["fqdn"] = crate::workspace_client::symbol_request(id)?["fqdn"].clone();
         }
@@ -386,15 +386,11 @@ pub(crate) const TRAVERSAL_CALLEE: &str = "rift://symbol/local/~/python/traversa
 pub(crate) const TRAVERSAL_CALLER: &str =
     "rift://symbol/local/~/python/traversal_caller#calls_callee";
 
-/// Edge and flow reads: a project symbol, a collected package symbol, and a pair the
-/// traversal fixture joins by one call edge.
+/// Edge and flow reads: a project symbol and a pair the traversal fixture joins by one call
+/// edge.
 fn edge_read_corpus() -> Vec<(&'static str, Value)> {
     vec![
         ("edges", json!({ "name": "beacon_one" })),
-        (
-            "edges",
-            json!({ "name": "helper_beacon", "scope": "global" }),
-        ),
         (
             "flows",
             json!({ "from": TRAVERSAL_CALLER, "to": TRAVERSAL_CALLEE }),

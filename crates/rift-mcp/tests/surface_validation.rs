@@ -162,7 +162,6 @@ fn assert_wire_hygiene(name: &str, request: &Value, structured: &Value) {
 
 /// Exact retrieval reaches the released owner its canonical identity names.
 fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
-    use rift_protocol::{identity::SymbolNamespace, symbol_read::SymbolFqdns};
     if name == "symbols" {
         let params: rift_protocol::mcp_symbol::SymbolsParams =
             serde_json::from_value(request.clone()).ok()?;
@@ -171,12 +170,10 @@ fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
         }));
     }
     if name == "edges" {
-        let names = serde_json::from_value::<SymbolFqdns>(request["fqdn"].clone()).ok()?;
-        return Some(names.iter().any(|name| {
-            matches!(
-                name.namespace(),
-                SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
-            )
+        let params: rift_protocol::mcp_edges::EdgesParams =
+            serde_json::from_value(request.clone()).ok()?;
+        return Some(params.source.as_ref().is_some_and(|source| {
+            source.namespace() != rift_protocol::identity::SourceNamespace::Local
         }));
     }
     if name != "search" {
@@ -219,23 +216,9 @@ fn exact_reads_require_the_fqdn_field() {
 }
 
 #[test]
-fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity() -> TestResult {
-    use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
-    let package = global_api::collected_identity(global_api::SymbolFixture::Valid, "beacon");
-    let runtime = global_api::named_identity(&global_api::NAMED_POSITIONS[0]);
-    let local = SymbolFqdn::new(
-        SymbolNamespace::Local,
-        &rift_protocol::read::Language::from_identity_segment("rust")?,
-        &rift_protocol::identity::SymbolPath::from_module(vec!["beacon".into()]),
-    )?
-    .as_str()
-    .to_owned();
-    for (identity, reaches_dependencies) in [(package, true), (runtime, true), (local, false)] {
-        assert_eq!(
-            request_reaches_dependencies("edges", &json!({"fqdn": identity})),
-            Some(reaches_dependencies)
-        );
-    }
+fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity() {
+    let edges = json!({"fqdn": "rift://symbol/rust/beacon#beacon"});
+    assert_eq!(request_reaches_dependencies("edges", &edges), Some(false));
     let package_source = json!({"unit": global_api::COLLECTED_UNIT});
     assert_source_unit_ids_use_served_resolvers(&package_source, "released source", true);
     assert!(
@@ -262,7 +245,6 @@ fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity(
         request_reaches_dependencies("symbols", &json!({"fqdn":"rift://symbol/rust/demo#beacon"})),
         Some(false)
     );
-    Ok(())
 }
 
 /// Walks `value`, proving every `rift://source/` identity uses a resolver the request can

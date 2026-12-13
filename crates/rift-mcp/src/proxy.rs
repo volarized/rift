@@ -4008,7 +4008,13 @@ mod tests {
     /// Asserts the registered project's edges and search answer for `known` through `proxy`.
     async fn assert_project_reads(proxy: &RiftProxy, known: &str) -> TestResult {
         for (tool, arguments) in [
-            ("edges", json!({"fqdn": known})),
+            (
+                "edges",
+                json!({
+                    "fqdn": "rift://symbol/typescript/index#known",
+                    "source": "rift://source?namespace=local&project=sample&worktree=local&path=index.ts"
+                }),
+            ),
             (
                 "search",
                 json!({"query": "SELECT ?symbol { SERVICE :search { ?hit :query 'known'; :scope 'local@sample'; :symbol ?symbol } }"}),
@@ -4026,8 +4032,14 @@ mod tests {
                 .structured_content
                 .ok_or("structured project answer")?;
             if tool == "edges" {
-                assert_eq!(value["symbols"][0]["outcome"], "found", "{value}");
-                assert_eq!(value["symbols"][0]["fqdn"], known, "{value}");
+                let candidate = &value["symbols"][0]["candidates"][0];
+                assert_eq!(
+                    candidate["sources"][0]
+                        .as_str()
+                        .map(|source| source.contains("project=sample")),
+                    Some(true),
+                    "{value}"
+                );
             } else {
                 assert_eq!(
                     value["answer"]["bindings"].as_array().map(Vec::len),
