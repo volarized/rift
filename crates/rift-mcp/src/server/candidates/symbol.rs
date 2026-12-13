@@ -264,7 +264,7 @@ pub(in crate::server) struct ReleaseLists {
 impl ReleaseLists {
     fn read<'read>(
         &'read self,
-        publication: Option<&'read rift_protocol::context::PublicationEvidence>,
+        publication: &'read rift_protocol::context::PublicationEvidence,
     ) -> projections::ReleaseRead<'read> {
         projections::ReleaseRead {
             client: &self.client,
@@ -391,7 +391,7 @@ async fn release_group_edges(
             )
         })?;
         let edges = Box::pin(projections::release_symbol_edges(
-            lists.read(answer.evidence.as_ref()),
+            lists.read(&answer.evidence),
             &ids,
             &revision,
             registry.as_ref(),

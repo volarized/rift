@@ -2705,7 +2705,10 @@ impl RiftMcp {
             )
             .await;
         let publication = if route.client.is_some() && !route.remote_packages.is_empty() {
-            PublicationAgreement::Read(remote.publication.take())
+            remote
+                .publication
+                .take()
+                .map_or(PublicationAgreement::Unread, PublicationAgreement::Read)
         } else {
             PublicationAgreement::Unread
         };
@@ -2757,7 +2760,10 @@ impl RiftMcp {
             })
             .await;
         let publication = if route.client.is_some() && !route.remote_packages.is_empty() {
-            PublicationAgreement::Read(remote.publication.clone())
+            remote
+                .publication
+                .clone()
+                .map_or(PublicationAgreement::Unread, PublicationAgreement::Read)
         } else {
             PublicationAgreement::Unread
         };

@@ -68,9 +68,10 @@ impl RiftMcp {
                 .await
                 .map_err(|error| refused(error.to_string()))?;
             client
-                .read_source(&request)
+                .read_source_with_evidence(&request)
                 .await
                 .map_err(|error| refused(error.to_string()))?
+                .value
         };
         let ReadSourceResult::Read(read) = result else {
             return Err(refused(format!(

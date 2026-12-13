@@ -319,12 +319,17 @@ impl RiftMcp {
             )));
         };
         let saved = saved.map_err(transport_failure)?;
-        Ok(saved
-            .response
-            .global
-            .map_or(PublicationAgreement::Unread, |global| {
-                PublicationAgreement::Read(global.publication)
-            }))
+        let Some(global) = saved.response.global else {
+            return Ok(PublicationAgreement::Unread);
+        };
+        global
+            .publication
+            .map(PublicationAgreement::Read)
+            .ok_or_else(|| {
+                read_failure(crate::global::publication_failure(
+                    rift_protocol::context::SelectionUnavailable::InsufficientCoverage,
+                ))
+            })
     }
 
     async fn current_captured_read<Answer>(
@@ -1051,10 +1056,9 @@ mod tests {
         assert!(super::retrieval_publication(&result).is_err());
         for publication in [
             PublicationAgreement::Unread,
-            PublicationAgreement::Read(None),
-            PublicationAgreement::Read(Some(
+            PublicationAgreement::Read(
                 PublicationEvidence::new("analyzer-v1", "corpus-v1").expect("evidence"),
-            )),
+            ),
         ] {
             super::set_retrieval_publication(&mut result, &publication);
             let decoded = super::retrieval_publication(&result).expect("explicit publication");
@@ -1065,6 +1069,7 @@ mod tests {
         }
         for invalid in [
             serde_json::json!(null),
+            serde_json::json!({"state":"read","evidence":null}),
             serde_json::json!({"state":"read","evidence":{"analyzer_revision":"","corpus_revision":"corpus-v1"}}),
         ] {
             result

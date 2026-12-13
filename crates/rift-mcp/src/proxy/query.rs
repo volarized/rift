@@ -375,9 +375,7 @@ impl RiftProxy {
                 Err(ProducerFailure::Forwarded(response)) => return Ok(Err(response)),
                 Err(ProducerFailure::Internal(error)) => return Err(error),
             };
-            if !matches!(observed, PublicationAgreement::Unread)
-                && let Err(reason) = publication.observe(observed.evidence())
-            {
+            if let Err(reason) = publication.join(&observed) {
                 return Ok(Err(Box::new(render(unavailable(reason.reason())))));
             }
             // Each service's rows are already within the solution bound; the services
@@ -459,9 +457,7 @@ impl RiftProxy {
                 Ok(result) => result,
                 Err(reason) => return Ok(Err(reason)),
             };
-            if !matches!(observed, PublicationAgreement::Unread)
-                && let Err(reason) = publication.observe(observed.evidence())
-            {
+            if let Err(reason) = publication.join(&observed) {
                 return Ok(Err(unavailable_read(reason.reason())));
             }
             let stopped =

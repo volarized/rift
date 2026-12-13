@@ -3,6 +3,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use rift_core::FileIdentity;
 use rift_protocol::read::ProjectPath;
 use serde::Serialize;
 use strum::VariantArray;
@@ -157,7 +158,12 @@ pub enum FileObservation {
     /// No readable file stands at the path.
     Absent,
     /// The file's whole content, within the requested bound.
-    Bytes(Vec<u8>),
+    Bytes {
+        /// The content the reader saw.
+        bytes: Vec<u8>,
+        /// The Git blob or stat record the reader observed before it read `bytes`.
+        identity: FileIdentity,
+    },
     /// The file exists but holds more bytes than the requested bound.
     OverBound {
         /// The file's size on disk.

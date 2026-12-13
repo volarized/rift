@@ -854,8 +854,13 @@ fn invalid(field: &str, detail: &str) -> RiftError {
 fn captured_publication(pools: &[SearchCandidatePool]) -> Result<PublicationAgreement, RiftError> {
     let mut publication = PublicationAgreement::default();
     for pool in pools.iter().filter(|pool| pool.backend == "global") {
+        let evidence = pool.publication.as_ref().ok_or_else(|| {
+            crate::global::publication_failure(
+                rift_protocol::context::SelectionUnavailable::InsufficientCoverage,
+            )
+        })?;
         publication
-            .observe(pool.publication.as_ref())
+            .observe(evidence)
             .map_err(crate::global::publication_failure)?;
     }
     Ok(publication)

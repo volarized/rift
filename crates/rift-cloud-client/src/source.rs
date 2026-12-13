@@ -13,25 +13,12 @@ use crate::{
 };
 
 impl GlobalClient {
-    /// Names declarations holding source positions in one immutable selection.
+    /// Names declarations holding source positions in one immutable selection, with the
+    /// publication evidence returned beside every outcome.
     ///
     /// # Errors
-    ///
     /// Returns [`RiftError`] when the request or answer breaks the contract, declaration lookup
     /// is unavailable, or the endpoint is unavailable.
-    pub async fn find_declarations(
-        &self,
-        request: &FindDeclarationsParams,
-    ) -> Result<FindDeclarationsResult, RiftError> {
-        self.find_declarations_with_evidence(request)
-            .await
-            .map(|read| read.value)
-    }
-
-    /// Names declarations with the publication evidence returned beside every outcome.
-    ///
-    /// # Errors
-    /// Returns the request, response and transport failures of [`Self::find_declarations`].
     ///
     /// # Cancel safety
     /// Cancellation drops the request without changing the selected publication.
@@ -128,24 +115,12 @@ impl GlobalClient {
 }
 
 impl GlobalClient {
-    /// Reads exact bytes and requested syntax from a collected source address.
+    /// Reads exact bytes and requested syntax from a collected source address, with the
+    /// publication evidence returned beside every outcome.
     ///
     /// # Errors
     /// Returns a request, transport or response violation when the selected address cannot
     /// be read within the advertised bounds.
-    pub async fn read_source(
-        &self,
-        request: &rift_protocol::source_bytes::ReadSourceParams,
-    ) -> Result<rift_protocol::source_bytes::ReadSourceResult, RiftError> {
-        self.read_source_with_evidence(request)
-            .await
-            .map(|read| read.value)
-    }
-
-    /// Reads selected bytes with the publication evidence returned beside every outcome.
-    ///
-    /// # Errors
-    /// Returns the request, response and transport failures of [`Self::read_source`].
     ///
     /// # Cancel safety
     /// Cancellation drops the request without changing the selected publication.

@@ -17,11 +17,10 @@ use crate::workspace::{CommittedFile, WorkspaceIndex};
 /// The key of one committed file: its blob id names the bytes, so a checkout whose file
 /// is that blob keys it the same without reading it.
 fn committed_digest(file: &TreeFile, text: &str) -> FileDigest {
-    FileIdentity::Blob {
+    FileDigest::of_identity(FileIdentity::Blob {
         id: file.blob(),
         length: u64::try_from(text.len()).unwrap_or(u64::MAX),
-    }
-    .digest()
+    })
 }
 
 impl WorkspaceIndex {
