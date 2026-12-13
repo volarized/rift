@@ -942,16 +942,20 @@ async fn test_python_rebindings_share_the_existing_symbol_contributions() -> Tes
             json!({"result":"boolean", "value":true}),
             "{answer}"
         );
-        let params = rift_protocol::read::SymbolSyntaxParams::of(
-            rift_protocol::read::SymbolFqdn::parse(expected).expect("canonical symbol FQDN"),
-        );
-        let request = workspace_client::tool_request("symbols", &serde_json::to_value(params)?);
-        let contributions = workspace_client::call_retrying_acceptance(&client, request).await?;
-        let contributions = &contributions["symbols"][0];
+        let request =
+            workspace_client::tool_request("symbols", &workspace_client::symbol_request(expected)?);
+        let read = workspace_client::call_retrying_acceptance(&client, request).await?;
+        let candidates = read["symbols"][0]["candidates"]
+            .as_array()
+            .ok_or("symbol candidates")?;
         assert_eq!(
-            contributions["pagination"]["total"],
-            json!(2),
-            "{contributions}"
+            candidates
+                .iter()
+                .filter_map(|candidate| candidate["sources"].as_array())
+                .map(Vec::len)
+                .sum::<usize>(),
+            2,
+            "{read}"
         );
     }
     let params = QueryParams {
@@ -1075,24 +1079,27 @@ async fn test_python_declarations_include_locals_empty_modules_and_project_files
     };
     let answer = query_after_population(&client, &params).await?;
     assert_eq!(answer["answer"], json!({"result":"boolean", "value":true}));
-    let symbol = rift_protocol::read::SymbolFqdn::parse("rift://symbol/local/~/python/pkg/empty")
-        .expect("canonical symbol FQDN");
-    let params = rift_protocol::read::SymbolSyntaxParams::of(symbol);
-    let request = workspace_client::tool_request("symbols", &serde_json::to_value(params)?);
-    let contributions = workspace_client::call_retrying_acceptance(&client, request).await?;
-    let contributions = &contributions["symbols"][0];
+    let request = workspace_client::tool_request(
+        "symbols",
+        &workspace_client::symbol_request("rift://symbol/local/~/python/pkg/empty")?,
+    );
+    let read = workspace_client::call_retrying_acceptance(&client, request).await?;
+    let read = &read["symbols"][0];
+    assert_eq!(read["pagination"]["total"], json!(1), "{read}");
+    let source = rift_protocol::identity::SourceAddress::parse(
+        read["candidates"][0]["sources"][0]["uri"]
+            .as_str()
+            .ok_or("candidate source")?,
+    )?;
     assert_eq!(
-        contributions["pagination"]["total"],
-        json!(1),
-        "{contributions}"
+        source.target(),
+        &rift_protocol::identity::SourceTarget::Path("pkg/empty.py".into()),
+        "{read}"
     );
     assert_eq!(
-        contributions["declarations"][0]["source"]["text"],
-        json!("")
-    );
-    assert_eq!(
-        contributions["declarations"][0]["source"]["span"],
-        json!({"unit":"rift://source/project/pkg/empty.py","range":{"start":0,"end":0}})
+        source.range().map(|range| (range.start, range.end)),
+        Some((0, 0)),
+        "{read}"
     );
     client.cancel().await?;
     task.await?;
@@ -1185,11 +1192,7 @@ async fn test_edge_rust_static_inventory_and_multiple_contributions_are_queryabl
         },
     )
     .await?;
-    assert_eq!(
-        absence["reason"],
-        json!("insufficient_coverage"),
-        "{absence}"
-    );
+    assert_eq!(absence["reason"], json!("no_results_found"), "{absence}");
     client.cancel().await?;
     task.await?;
     Ok(())

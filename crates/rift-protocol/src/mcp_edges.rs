@@ -6,13 +6,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{SourceAddress, SymbolAddress};
-use crate::mcp_symbol::SymbolAddresses;
 use crate::producer::FactProducer;
 use crate::read::{
     EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, MAX_RESULTS_DEFAULT, PAGE_DEFAULT,
     Pagination, ReadWarning, TextRange, TraversalDirection,
 };
 use crate::revision::Revision;
+use crate::symbol_read::SymbolAddresses;
 use crate::symbol_read::{
     SYMBOL_FQDNS_MAX, SYMBOL_MAX_RESULTS, SymbolBinding, SymbolCandidatesParams,
     SymbolUnavailableReason,

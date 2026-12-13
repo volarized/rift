@@ -49,7 +49,6 @@ impl ReadService {
         request: &SymbolCandidatesParams,
         directions: &[TraversalDirection],
         include: EdgesInclude,
-        ready: bool,
         context: &LocalContext,
         claims: &rift_index::ProviderClaims,
     ) -> Result<SymbolEdgesResult, RiftError> {
@@ -84,7 +83,7 @@ impl ReadService {
                 providers: std::collections::BTreeSet::new(),
                 kinds: publication.kinds().clone(),
             };
-            let read = match self.occurrence_read(&publication, context, &selection, ready)? {
+            let read = match self.occurrence_read(&publication, context, &selection)? {
                 Ok(read) => read,
                 Err(reason) => return unavailable(reason),
             };

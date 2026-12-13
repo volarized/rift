@@ -13,7 +13,7 @@ use rift_mcp::index_management::{
 use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
 use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolNamespace};
 use rift_protocol::lock::{
-    IndexCompactStep, IndexJobState, IndexPhase, IndexSyncMode, IndexSyncRequest, IndexSyncStatus,
+    IndexCompactStep, IndexJobState, IndexSyncMode, IndexSyncRequest, IndexSyncStatus,
     IndexSyncStep, ServerLock,
 };
 use rift_tracing::Readings;
@@ -1973,54 +1973,8 @@ impl PathReport {
         if !self.syncing {
             return "idle".to_owned();
         }
-        let Some(sync) = self.sync else {
-            return "indexing".to_owned();
-        };
-        let phase = sync.phase.map_or("indexing", |phase| match phase {
-            IndexPhase::Discovering => "discovering",
-            IndexPhase::Preparing => "preparing",
-            IndexPhase::Assembling => "assembling",
-            IndexPhase::Publishing => "publishing",
-        });
-        let mut parts = vec![match (sync.prepared, sync.total) {
-            (Some(prepared), Some(total)) => {
-                format!("{phase} {}/{} files", number(prepared), number(total))
-            }
-            (Some(prepared), None) => format!("{phase} {} files", number(prepared)),
-            (None, _) => phase.to_owned(),
-        }];
-        match sync.files_per_second {
-            Some(0) => parts.push("<1 files/s".to_owned()),
-            Some(rate) => parts.push(format!("{} files/s", number(rate))),
-            None => {}
-        }
-        if let Some(seconds) = sync.remaining_seconds {
-            parts.push(format!("~{}", time_left(seconds)));
-        }
-        if let Some(step) = sync.step {
-            parts.push(
-                match step {
-                    IndexSyncStep::SourcePrepared => "source prepared",
-                    IndexSyncStep::DocumentationWritten => "documentation written",
-                    IndexSyncStep::SourceIndexed => "source indexed",
-                }
-                .to_owned(),
-            );
-        }
-        parts.join(", ")
-    }
-}
-
-/// `seconds` as `42s`, `1m 04s`, or `2h 05m`.
-fn time_left(seconds: u64) -> String {
-    const MINUTE: u64 = 60;
-    const HOUR: u64 = 60 * MINUTE;
-    if seconds >= HOUR {
-        format!("{}h {:02}m", seconds / HOUR, seconds % HOUR / MINUTE)
-    } else if seconds >= MINUTE {
-        format!("{}m {:02}s", seconds / MINUTE, seconds % MINUTE)
-    } else {
-        format!("{seconds}s")
+        self.sync
+            .map_or_else(|| "indexing".to_owned(), |sync| sync.progress_text(number))
     }
 }
 

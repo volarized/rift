@@ -9,6 +9,8 @@ use super::{
 mod candidates;
 mod retained_size;
 
+pub(super) use candidates::CandidateReads;
+
 #[cfg(test)]
 mod tests;
 
