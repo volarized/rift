@@ -307,8 +307,8 @@ two entries. A use with no owning contribution is not an edge.
 `direction` set to `in` or `out` reads one direction. Omitted, it reads both. On incoming edges,
 `from_symbol` names the caller. `include: {"providers": true}` lists the providers of each edge.
 
-`complete` is `true` when analysis covered every edge kind of the selected candidates. Empty
-`edges` prove absence only then. A selection Rift cannot establish answers `outcome: unavailable`
+`complete` is `true` when analysis covered every edge kind the answer reads. Empty `edges`
+prove absence only then. A selection Rift cannot establish answers `outcome: unavailable`
 with a typed `reason`.
 
 <ReadExample name="local-edges" />

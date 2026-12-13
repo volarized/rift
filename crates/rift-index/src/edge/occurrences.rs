@@ -32,6 +32,9 @@ impl crate::WorkspaceIndex {
         context: &LocalContext,
         address: &rift_protocol::identity::SymbolAddress,
     ) -> Result<OccurrencePublication, SymbolUnavailableReason> {
+        if !produces_calls(&address.language()) {
+            return Err(SymbolUnavailableReason::InsufficientCoverage);
+        }
         let catalog = self
             .occurrence_candidates(&address.language().name)
             .map_err(|_| SymbolUnavailableReason::InsufficientCoverage)?
@@ -197,7 +200,9 @@ fn local_source(
     binding: &DeclarationBinding,
     context: &LocalContext,
 ) -> Result<SourceAddress, SymbolUnavailableReason> {
-    if binding.unit().resolver().as_str() != "project" {
+    let project = rift_core::ProjectPath::new(binding.unit().key().as_str())
+        .and_then(|path| SourceUnitId::for_project(&path));
+    if project.ok().as_ref() != Some(binding.unit()) {
         return Err(SymbolUnavailableReason::InsufficientCoverage);
     }
     let source = SourceAddress::builder(
@@ -233,11 +238,36 @@ fn retain(
     Ok(())
 }
 
+/// Whether static analysis of `language` emits call evidence and forms public addresses for
+/// its symbols.
+fn produces_calls(language: &rift_protocol::read::Language) -> bool {
+    use rift_syntax::ShippedLanguage;
+    rift_syntax::definitions()
+        .iter()
+        .map(|definition| definition.shipped())
+        .find(|shipped| &shipped.language() == language)
+        .is_some_and(|shipped| {
+            matches!(
+                shipped,
+                ShippedLanguage::Rust
+                    | ShippedLanguage::JavaScript
+                    | ShippedLanguage::TypeScript
+                    | ShippedLanguage::TypeScriptTsx
+                    | ShippedLanguage::Python
+                    | ShippedLanguage::Java
+                    | ShippedLanguage::Kotlin
+            )
+        })
+}
+
+/// Whether static call evidence covers every language that produces calls. Data and markup
+/// files hold no calls, so they neither prove nor deny coverage.
 fn calls_complete(index: &crate::WorkspaceIndex) -> Result<bool, SymbolUnavailableReason> {
     let mut complete = index.file_count() > 0;
     let mut languages = BTreeSet::new();
     for file in index.files() {
-        if !languages.insert(file.syntax().language().identity_segment()) {
+        let language = file.syntax().language();
+        if !produces_calls(language) || !languages.insert(language.identity_segment()) {
             continue;
         }
         complete &= index.static_call_evidence_complete(file.path())

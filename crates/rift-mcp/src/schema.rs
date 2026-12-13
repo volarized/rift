@@ -48,22 +48,14 @@ impl RiftMcp {
     }
 }
 
-/// The symbol the examples of a server reading the global scope by default name: a trait of a
-/// crates.io release the global index holds.
-const GLOBAL_EXAMPLE_SYMBOL: &str =
-    "rift://symbol/cargo/serde_core/~/rust/serde_core/ser#Serialize";
-
-/// The caller the flow example of a server reading the global scope by default starts at, in
-/// the package of [`GLOBAL_EXAMPLE_SYMBOL`].
+/// The caller the flow example of a server reading the global scope by default starts at: a
+/// trait method of a crates.io release the global index holds.
 const GLOBAL_EXAMPLE_CALLER: &str =
     "rift://symbol/cargo/serde_core/~/rust/serde_core/ser#Serialize/serialize";
 
 /// The callee the flow example of a server reading the global scope by default ends at.
 const GLOBAL_EXAMPLE_CALLEE: &str =
     "rift://symbol/cargo/serde_core/~/rust/serde_core/ser#Serializer/serialize_str";
-
-/// The release of [`GLOBAL_EXAMPLE_SYMBOL`]'s package the pinned examples read.
-const GLOBAL_EXAMPLE_REVISION: &str = "rift://revision/cargo/serde_core@1.0.229";
 
 /// The search example of a server reading the global scope by default. Its `SERVICE :search`
 /// names no `:scope`, so the workspace's default scope selects the package it names.
@@ -73,16 +65,16 @@ const GLOBAL_EXAMPLE_SEARCH: &str = concat!(
     ":symbol ?symbol; :index ?index . ?symbol :fqdn ?id; :registry ?registry; :name ?name } } ORDER BY ?index LIMIT 5"
 );
 
-/// Replaces the examples of `search`, `edges`, `flows` with ones that read a package
+/// Replaces the examples of `search` and `flows` with ones that read a package
 /// release, for a server whose `[search] default_scope` is `global`, and drops every other
 /// example that names a project: in nested input definitions and in output schemas too.
 ///
 /// The declared examples name a project's own symbols and files, which a server holding no
-/// project cannot answer. Symbol candidates retain their public-address examples because
-/// their source selection is independent of the search default.
+/// project cannot answer. Symbol and edge candidates retain their public-address examples
+/// because their source selection is independent of the search default.
 pub(crate) fn serve_global_examples(tools: &mut [rmcp::model::Tool]) {
     for tool in tools.iter_mut() {
-        if tool.name == "symbols" {
+        if matches!(tool.name.as_ref(), "symbols" | "edges") {
             continue;
         }
         drop_local_examples(Arc::make_mut(&mut tool.input_schema));
@@ -93,10 +85,6 @@ pub(crate) fn serve_global_examples(tools: &mut [rmcp::model::Tool]) {
     for tool in tools {
         let examples = match tool.name.as_ref() {
             "search" => json!([{ "query": GLOBAL_EXAMPLE_SEARCH }]),
-            "edges" => json!([
-                { "fqdn": GLOBAL_EXAMPLE_SYMBOL },
-                { "fqdn": GLOBAL_EXAMPLE_SYMBOL, "revision": GLOBAL_EXAMPLE_REVISION },
-            ]),
             "flows" => json!([
                 { "from": GLOBAL_EXAMPLE_CALLER, "to": GLOBAL_EXAMPLE_CALLEE },
             ]),
@@ -288,7 +276,7 @@ mod tests {
             let examples = served.input_schema["examples"]
                 .as_array()
                 .expect("every tool lists examples");
-            if served.name == "symbols" {
+            if matches!(served.name.as_ref(), "symbols" | "edges") {
                 assert_eq!(served.input_schema, declared.input_schema);
                 assert_eq!(served.output_schema, declared.output_schema);
                 let schema = serde_json::Value::Object(served.input_schema.as_ref().clone());
@@ -298,7 +286,7 @@ mod tests {
                 }
                 continue;
             }
-            if !matches!(served.name.as_ref(), "search" | "edges" | "flows") {
+            if !matches!(served.name.as_ref(), "search" | "flows") {
                 let kept = declared.input_schema["examples"]
                     .as_array()
                     .expect("every tool lists examples")
@@ -345,8 +333,7 @@ mod tests {
             (package.manager.as_str(), package.registry.as_deref()),
             ("cargo", Some("crates.io"))
         );
-        assert!(GLOBAL_EXAMPLE_SYMBOL.contains(&format!("/{}/", package.name)));
-        assert!(GLOBAL_EXAMPLE_REVISION.contains(&format!("/{}@", package.name)));
+        assert!(GLOBAL_EXAMPLE_CALLER.contains(&format!("/{}/", package.name)));
     }
 
     /// The input schema of `tool`, then its output schema when it has one.
@@ -409,7 +396,7 @@ mod tests {
         serve_global_examples(&mut served);
         let mut symbols = 0_usize;
         for tool in &served {
-            if tool.name == "symbols" {
+            if matches!(tool.name.as_ref(), "symbols" | "edges") {
                 let original = declared
                     .iter()
                     .find(|original| original.name == tool.name)

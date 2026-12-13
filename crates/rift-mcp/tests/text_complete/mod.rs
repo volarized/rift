@@ -98,40 +98,58 @@ fn flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), S
     Ok(())
 }
 
-/// Checks an `edges` answer: each entry opens with its identity, a missing one names it as not
-/// found, and each edge of a found one sits under the `in:` or `out:` group of its direction
-/// as `kind: symbol`.
+/// Checks an `edges` answer: each entry opens with its address, an unavailable one names its
+/// reason, and each candidate lists its sources, then each edge as `kind | from | to` with
+/// every occurrence of that edge below it.
 fn edges_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
     let entries = structured["symbols"].as_array().ok_or("$.symbols")?;
-    let mut lines = text.lines();
+    let mut lines = text.lines().map(str::trim);
     for entry in entries {
         let id = entry["fqdn"].as_str().ok_or("$.symbols[].fqdn")?;
-        let missing = format!("symbol not found: {id}");
-        if !lines.any(|line| line == id || line == missing) {
+        if !lines.any(|line| line == id) {
             return Err(format!("missing the block of {id}"));
         }
-        let edges = match entry["outcome"].as_str() {
-            Some("found") => entry["edges"].as_array().ok_or("$.symbols[].edges")?,
-            Some("missing" | "unavailable") => continue,
-            _ => return Err("$.symbols[].outcome".to_owned()),
-        };
-        let mut group = None;
-        for edge in edges {
-            let direction = edge["direction"].as_str().ok_or("$.edges[].direction")?;
-            let line = format!(
-                "{}: {}",
-                edge["kind"].as_str().ok_or("$.edges[].kind")?,
-                edge["symbol"].as_str().ok_or("$.edges[].symbol")?
-            );
-            if group != Some(direction) {
-                let title = format!("{direction}:");
-                if !lines.any(|text| text.trim() == title) {
-                    return Err(format!("missing the `{title}` group of {id}"));
+        if entry["outcome"] == "unavailable" {
+            continue;
+        }
+        let candidates = entry["candidates"]
+            .as_array()
+            .ok_or("$.symbols[].candidates")?;
+        for candidate in candidates {
+            for source in candidate["sources"]
+                .as_array()
+                .ok_or("$.candidates[].sources")?
+            {
+                let source = source.as_str().ok_or("$.candidates[].sources[]")?;
+                if !lines.any(|line| line == source) {
+                    return Err(format!("missing the source `{source}` of {id}"));
                 }
-                group = Some(direction);
             }
-            if !lines.any(|text| text.trim() == line) {
-                return Err(format!("missing the edge `{line}` of {id}"));
+            for edge in candidate["edges"].as_array().into_iter().flatten() {
+                let from = edge["from_symbol"]
+                    .as_str()
+                    .or_else(|| edge["from"].as_str())
+                    .ok_or("$.edges[].from")?;
+                let line = format!(
+                    "{} | {from} | {}",
+                    edge["kind"].as_str().ok_or("$.edges[].kind")?,
+                    edge["to"].as_str().ok_or("$.edges[].to")?
+                );
+                if !lines.any(|text| text.starts_with(&line)) {
+                    return Err(format!("missing the edge `{line}` of {id}"));
+                }
+                for occurrence in edge["entries"].as_array().ok_or("$.edges[].entries")? {
+                    let place = match occurrence["range"].as_object() {
+                        Some(range) => format!("{}-{}", range["start"], range["end"]),
+                        None => occurrence["source"]
+                            .as_str()
+                            .ok_or("$.entries[].source")?
+                            .to_owned(),
+                    };
+                    if !lines.any(|text| text.starts_with(&place)) {
+                        return Err(format!("missing the occurrence `{place}` of {id}"));
+                    }
+                }
             }
         }
     }
