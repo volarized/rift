@@ -8,6 +8,7 @@ use rift_core::{ContributionReference, DeclarationBinding, ProviderId, SourceUni
 use rift_protocol::{
     context::LocalContext,
     identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolFqdn},
+    index::StoredEdge,
     occurrence::{OccurrenceCandidate, OccurrenceOwner, OccurrenceTarget, StoredOccurrence},
     read::{EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, TextRange, TraversalDirection},
     symbol_read::{SymbolCandidatesParams, SymbolUnavailableReason},
@@ -43,7 +44,8 @@ impl crate::WorkspaceIndex {
         .collect())
     }
 
-    /// Publishes the captured static uses and contribution edges of every kind adjacent to
+    /// Publishes the captured static uses, contribution edges and `claims` of language engines
+    /// and servers, of every kind, adjacent to
     /// the candidates `request` selects, in `directions`: uses their contributions own and uses
     /// that reach them, with their exact admitted candidate membership. Each record is keyed by
     /// its authored range, so claims of other providers for the same use compare with it. A
@@ -52,11 +54,12 @@ impl crate::WorkspaceIndex {
     ///
     /// # Errors
     /// Refuses missing candidate metadata, invalid context or selection, and publication bounds.
-    pub fn static_occurrence_publication(
+    pub fn occurrence_publication(
         &self,
         context: &LocalContext,
         request: &SymbolCandidatesParams,
         directions: &[TraversalDirection],
+        claims: &super::ProviderClaims,
     ) -> Result<OccurrencePublication, SymbolUnavailableReason> {
         accept_language(&request.fqdn)?;
         let catalog = self
@@ -95,9 +98,18 @@ impl crate::WorkspaceIndex {
         for edge in self.normalized_graph().edges() {
             publication.add_edge(edge, &syntax)?;
         }
+        for row in claims
+            .rows
+            .iter()
+            .filter(|row| row.provider != EdgeProvider::Static)
+        {
+            publication.add_claim(row)?;
+        }
+        let mut coverage = claims.coverage.clone();
+        coverage.insert(EdgeProvider::Static, publication.complete);
         OccurrencePublication::new(
             publication.records,
-            BTreeMap::from([(EdgeProvider::Static, publication.complete)]),
+            coverage,
             context.clone(),
             self.occurrence_evidence()?,
             PublicationLimits::default(),
@@ -140,34 +152,29 @@ impl<'a> Resolver<'a> {
     }
 
     /// Members at the innermost admitted contribution enclosing `source`.
-    fn enclosing(&self, source: &DeclarationBinding) -> Vec<Member<'a>> {
+    fn enclosing(&self, (unit, start, end): &Coordinate) -> Vec<Member<'a>> {
         self.scopes
-            .get(source.unit())
-            .and_then(|scopes| scopes.resolve(source.range().start(), source.range().end()))
-            .and_then(|&(start, end)| {
-                self.members
-                    .get_key_value(&(source.unit().clone(), start, end))
-            })
+            .get(unit)
+            .and_then(|scopes| scopes.resolve(*start, *end))
+            .and_then(|&(start, end)| self.members.get_key_value(&(unit.clone(), start, end)))
             .map(|(coordinate, rows)| rows.iter().map(|row| (coordinate, *row)).collect())
             .unwrap_or_default()
     }
 
     /// Members of the owner a structural relation names, in the unit of `source`; the ones
     /// enclosing `source` when any do.
-    fn named(&self, owner: &SymbolFqdn, source: &DeclarationBinding) -> Vec<Member<'a>> {
+    fn named(&self, owner: &SymbolFqdn, (unit, start, end): &Coordinate) -> Vec<Member<'a>> {
         let local = self
             .by_owner
             .get(owner)
             .into_iter()
             .flatten()
-            .filter(|((unit, _, _), _)| unit == source.unit())
+            .filter(|((owner_unit, _, _), _)| owner_unit == unit)
             .copied()
             .collect::<Vec<_>>();
         let enclosing = local
             .iter()
-            .filter(|((_, start, end), _)| {
-                *start <= source.range().start() && source.range().end() <= *end
-            })
+            .filter(|((_, owner_start, owner_end), _)| owner_start <= start && end <= owner_end)
             .copied()
             .collect::<Vec<_>>();
         if enclosing.is_empty() {
@@ -178,11 +185,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// Members `target` establishes, at its exact contribution when one is known.
-    fn targets(
-        &self,
-        target: &NormalizedTarget,
-        source: Option<&DeclarationBinding>,
-    ) -> Vec<Member<'a>> {
+    fn targets(&self, target: &NormalizedTarget, source: Option<&Coordinate>) -> Vec<Member<'a>> {
         let matches = |member: &CandidateContribution| match target {
             NormalizedTarget::Symbol(owner) => member.identity().owner() == owner,
             NormalizedTarget::Contribution(reference) => member.member() == reference,
@@ -190,7 +193,7 @@ impl<'a> Resolver<'a> {
         if let Some(source) = source {
             return self
                 .members
-                .get_key_value(&coordinate(source))
+                .get_key_value(source)
                 .map(|(coordinate, rows)| {
                     rows.iter()
                         .filter(|row| matches(row))
@@ -217,7 +220,7 @@ struct Publication<'a> {
     revision: u64,
     limit: usize,
     records: Vec<StoredOccurrence>,
-    seen: BTreeSet<(Coordinate, String)>,
+    seen: BTreeSet<(EdgeProvider, Coordinate, String)>,
     complete: bool,
 }
 
@@ -227,8 +230,11 @@ struct Use<'a> {
     unit: Coordinate,
     key: String,
     callee: Option<rift_syntax::ByteRange>,
-    kind: EdgeKind,
+    kind: ExactKind,
+    kinds: Vec<EdgeKind>,
     derivation: EdgeDerivation,
+    confidence: Option<f64>,
+    producer: Option<rift_protocol::producer::FactProducer>,
     provider: EdgeProvider,
     owners: Vec<Member<'a>>,
     targets: Vec<Member<'a>>,
@@ -239,24 +245,30 @@ impl<'a> Publication<'a> {
         &mut self,
         row: &rift_analysis::StaticUse<'_>,
     ) -> Result<(), SymbolUnavailableReason> {
+        let unit = coordinate(row.source);
         let owners = match row.owner {
-            Some(owner) => self.members.named(owner, row.source),
-            None => self.members.enclosing(row.source),
+            Some(owner) => self.members.named(owner, &unit),
+            None => self.members.enclosing(&unit),
         };
         let range = row.callee.unwrap_or_else(|| rift_syntax::ByteRange {
             start: row.source.range().start(),
             end: row.source.range().end(),
         });
         let found = Use {
-            source: local_source(row.source, self.context)?,
-            unit: coordinate(row.source),
+            source: local_source(&unit, self.context)?,
             key: format!("{}-{}", range.start, range.end),
             callee: row.callee,
-            kind: row.kind,
+            kind: ExactKind(row.kind.as_ref().to_owned()),
+            kinds: vec![row.kind],
             derivation: row.derivation,
+            confidence: None,
+            producer: None,
             provider: EdgeProvider::Static,
             owners,
-            targets: self.members.targets(&row.target, row.target_source),
+            targets: self
+                .members
+                .targets(&row.target, row.target_source.map(coordinate).as_ref()),
+            unit,
         };
         self.add(&found)
     }
@@ -276,24 +288,57 @@ impl<'a> Publication<'a> {
             .get(reference)
             .cloned()
             .unwrap_or_default();
+        let unit = coordinate(occurrence);
+        let kind = rift_analysis::edge_kind(edge.kind());
         let found = Use {
-            source: local_source(occurrence, self.context)?,
-            unit: coordinate(occurrence),
-            key: format!(
-                "{}-{}",
-                occurrence.range().start(),
-                occurrence.range().end()
-            ),
+            source: local_source(&unit, self.context)?,
+            key: format!("{}-{}", unit.1, unit.2),
+            unit,
             callee: None,
-            kind: rift_analysis::edge_kind(edge.kind()),
+            kind: ExactKind(kind.as_ref().to_owned()),
+            kinds: vec![kind],
             derivation,
+            confidence: None,
+            producer: None,
             provider: if reference.provider() == syntax {
                 EdgeProvider::Static
             } else {
                 EdgeProvider::Engine
             },
             owners,
-            targets: self.members.targets(edge.target(), edge.target_source()),
+            targets: self
+                .members
+                .targets(edge.target(), edge.target_source().map(coordinate).as_ref()),
+        };
+        self.add(&found)
+    }
+
+    /// Adds one language engine or server claim at its physical occurrence. A claim outside
+    /// the local workspace or without an occurrence establishes no local use.
+    fn add_claim(&mut self, row: &StoredEdge) -> Result<(), SymbolUnavailableReason> {
+        let Some(unit) = row.occurrence.as_ref().and_then(span_coordinate) else {
+            return Ok(());
+        };
+        let mut owners = self.members.named(&row.from, &unit);
+        if owners.is_empty() {
+            owners = self.members.enclosing(&unit);
+        }
+        let target = row.target_source.as_ref().and_then(span_coordinate);
+        let found = Use {
+            source: local_source(&unit, self.context)?,
+            key: format!("{}-{}", unit.1, unit.2),
+            callee: None,
+            kind: row.kind.clone(),
+            kinds: row.kinds.clone(),
+            derivation: row.derivation,
+            confidence: row.confidence,
+            producer: row.producer.clone(),
+            provider: row.provider,
+            owners,
+            targets: self
+                .members
+                .targets(&NormalizedTarget::Symbol(row.to.clone()), target.as_ref()),
+            unit,
         };
         self.add(&found)
     }
@@ -316,9 +361,13 @@ impl<'a> Publication<'a> {
         }
         // Static rows lack expansion-instance keys. Retain every claim, but do not establish
         // an exact count when several rows share one authored use.
-        self.complete &= self.seen.insert((found.unit.clone(), found.key.clone()));
+        let fresh = self
+            .seen
+            .insert((found.provider, found.unit.clone(), found.key.clone()));
+        if found.provider == EdgeProvider::Static {
+            self.complete &= fresh && !found.targets.is_empty();
+        }
         if found.targets.is_empty() {
-            self.complete = false;
             return Ok(());
         }
         // Equal source spans can have independent candidates. Keep every admitted owner.
@@ -339,13 +388,13 @@ impl<'a> Publication<'a> {
                         source: Some(target.source().uri.clone()),
                         scope: None,
                     },
-                    kind: ExactKind(found.kind.as_ref().to_owned()),
-                    kinds: vec![found.kind],
+                    kind: found.kind.clone(),
+                    kinds: found.kinds.clone(),
                     provider: found.provider,
                     provider_revision: self.revision,
-                    producer: None,
+                    producer: found.producer.clone(),
                     derivation: found.derivation,
-                    confidence: None,
+                    confidence: found.confidence,
                 };
                 match found.callee {
                     Some(callee) => retain_ranges(&mut self.records, record, callee, self.limit)?,
@@ -355,6 +404,12 @@ impl<'a> Publication<'a> {
         }
         Ok(())
     }
+}
+
+/// The coordinate of a span in a workspace unit, absent for another source.
+fn span_coordinate(span: &rift_protocol::read::SourceUnitSpan) -> Option<Coordinate> {
+    let unit = span.unit.0.parse::<SourceUnitId>().ok()?;
+    Some((unit, span.range.start, span.range.end))
 }
 
 fn coordinate(binding: &DeclarationBinding) -> Coordinate {
@@ -403,21 +458,21 @@ fn owner_scopes(members: &Members<'_>) -> Owners {
 }
 
 fn local_source(
-    binding: &DeclarationBinding,
+    (unit, start, end): &Coordinate,
     context: &LocalContext,
 ) -> Result<SourceAddress, SymbolUnavailableReason> {
-    let project = rift_core::ProjectPath::new(binding.unit().key().as_str())
+    let project = rift_core::ProjectPath::new(unit.key().as_str())
         .and_then(|path| SourceUnitId::for_project(&path));
-    if project.ok().as_ref() != Some(binding.unit()) {
+    if project.ok().as_ref() != Some(unit) {
         return Err(SymbolUnavailableReason::NoResultsFound);
     }
     let source = SourceAddress::builder(
         SourceNamespace::Local,
-        SourceTarget::Path(binding.unit().key().as_str().to_owned()),
+        SourceTarget::Path(unit.key().as_str().to_owned()),
     )
     .range(TextRange {
-        start: binding.range().start(),
-        end: binding.range().end(),
+        start: *start,
+        end: *end,
     })
     .build()
     .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;

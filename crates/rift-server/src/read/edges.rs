@@ -39,7 +39,7 @@ struct Adjacency {
 
 impl ReadService {
     /// Reads the edges of each selected candidate of `request` from the captured occurrences
-    /// of every kind in this snapshot, in `directions`, after context, candidate and source
+    /// of every kind in this snapshot and the language engine `claims`, in `directions`, after context, candidate and source
     /// selection. A coverage gap is logged as an operator warning.
     ///
     /// # Errors
@@ -51,11 +51,12 @@ impl ReadService {
         include: EdgesInclude,
         ready: bool,
         context: &LocalContext,
+        claims: &rift_index::ProviderClaims,
     ) -> Result<SymbolEdgesResult, RiftError> {
         let unavailable = |reason| Ok(SymbolEdgesResult::unavailable(request, reason));
         let publication = match self
             .index
-            .static_occurrence_publication(context, request, directions)
+            .occurrence_publication(context, request, directions, claims)
         {
             Ok(publication) => publication,
             Err(reason) => return unavailable(reason),

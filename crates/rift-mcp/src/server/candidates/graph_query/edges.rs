@@ -26,6 +26,7 @@ use super::super::super::{RequestDeadline, ResolvedWorkspace, RiftMcp};
 use super::exact::exact_request;
 use super::installed::{InstalledAnalyses, InstalledTarget};
 
+mod claims;
 mod flows;
 mod inventory;
 mod precision;

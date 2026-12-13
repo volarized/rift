@@ -65,7 +65,9 @@ impl RiftMcp {
                 .and_then(rift_protocol::revision::Revision::git_revision);
             if git.is_some() {
                 return self
-                    .read_at(git, move |reads| edge_read(reads, &params, true))
+                    .read_at(git, move |reads| {
+                        edge_read(reads, &params, true, &rift_index::ProviderClaims::default())
+                    })
                     .await;
             }
             let deadline = self.request_deadline().await;
@@ -74,8 +76,17 @@ impl RiftMcp {
                 .await?;
             let resolved = self.with_known_dependency_context(resolved, deadline).await;
             let ready = resolved.published.preparation.is_none();
+            let addresses = params
+                .fqdn
+                .iter()
+                .map(|fqdn| params.candidate(fqdn).fqdn)
+                .collect::<Vec<_>>();
+            let claims = self
+                .provider_claims(&resolved, &addresses, &params.directions(), deadline.at())
+                .await
+                .map_err(read_failure)?;
             self.current_tree_read(&resolved, !resolved.verified_current, move |reads| {
-                edge_read(reads, &params, ready)
+                edge_read(reads, &params, ready, &claims)
             })
             .await
         }))
@@ -336,6 +347,7 @@ fn edge_read(
     reads: &rift_server::ReadService,
     params: &EdgesParams,
     publication_ready: bool,
+    claims: &rift_index::ProviderClaims,
 ) -> Result<EdgesResult, RiftError> {
     use rift_protocol::mcp_edges::SymbolEdgesResult;
     let (served, context) = local_scope(reads)?;
@@ -351,6 +363,7 @@ fn edge_read(
                 params.include.unwrap_or_default(),
                 publication_ready,
                 &context,
+                claims,
             )?,
             Err(reason) => SymbolEdgesResult::unavailable(&request, reason),
         };

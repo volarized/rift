@@ -1246,7 +1246,12 @@ fn normal_static_publication_follows_local_edits_without_graph_reconstruction() 
     > {
         let publication = match service
             .index
-            .static_occurrence_publication(&context, &request.symbol, &[request.direction])
+            .occurrence_publication(
+                &context,
+                &request.symbol,
+                &[request.direction],
+                &rift_index::ProviderClaims::default(),
+            )
         {
             Ok(publication) => publication,
             Err(reason) => return Ok(Err(reason)),
@@ -1350,6 +1355,7 @@ fn edge_bounds_follow_candidate_and_direction_selection() -> TestResult {
             EdgesInclude::default(),
             true,
             &context,
+            &rift_index::ProviderClaims::default(),
         )?)
     };
     for direction in [TraversalDirection::In, TraversalDirection::Out] {
@@ -1370,4 +1376,141 @@ fn edge_bounds_follow_candidate_and_direction_selection() -> TestResult {
         }
     ));
     Ok(())
+}
+
+/// A language engine claim at the authored call site of a static use shares its physical key:
+/// an agreeing target counts one portable use with both original records, and a conflicting
+/// target stays a separate claim.
+#[test]
+fn engine_claims_compare_with_static_uses_at_one_call_site() -> TestResult {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        read::{EdgeKind, EdgeProvider, TraversalDirection},
+        symbol_read::SymbolCandidatesParams,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export function first() {}\nexport function second() {}\n\
+         export function busy() { first(); }\n",
+    )?;
+    let service = build(directory.path())?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let symbol: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
+        "fqdn": "rift://symbol/typescript/index#busy",
+        "source": context.source(),
+        "binding": {}
+    }))?;
+    let selection = rift_provider::OccurrenceSelection {
+        symbol: symbol.clone(),
+        direction: TraversalDirection::Out,
+        providers: BTreeSet::new(),
+        kinds: BTreeSet::from([EdgeKind::Calls]),
+    };
+    let read = |claims: &rift_index::ProviderClaims| -> TestResult<rift_provider::OccurrenceRead> {
+        let publication = service
+            .index
+            .occurrence_publication(&context, &symbol, &[TraversalDirection::Out], claims)
+            .map_err(|reason| format!("{reason:?}"))?;
+        Ok(service
+            .occurrence_read(&publication, &context, &selection, true)?
+            .map_err(|reason| format!("{reason:?}"))?)
+    };
+    let alone = read(&rift_index::ProviderClaims::default())?;
+    let call = alone.candidates[0]
+        .records
+        .iter()
+        .find(|row| row.kinds.contains(&EdgeKind::Calls))
+        .ok_or("static call")?
+        .clone();
+    let owner = call
+        .owner
+        .as_ref()
+        .ok_or("call owner")?
+        .candidate
+        .owner
+        .clone();
+    let first = call.target.candidate.owner.clone();
+    let second =
+        rift_protocol::identity::SymbolFqdn::parse(&first.as_str().replace("#first", "#second"))?;
+    let claim = |to| engine_call(&owner, to, &call.key);
+    let claims = rift_index::ProviderClaims {
+        rows: vec![claim(first.clone())?, claim(second)?],
+        coverage: BTreeMap::from([(EdgeProvider::Engine, true)]),
+    };
+    let both = read(&claims)?;
+    assert!(both.complete);
+    let candidate = &both.candidates[0];
+    let engine = |row: &&rift_protocol::occurrence::StoredOccurrence| {
+        row.provider == EdgeProvider::Engine && row.key == call.key
+    };
+    assert_eq!(candidate.records.iter().filter(engine).count(), 2);
+    let calls = candidate
+        .portable
+        .iter()
+        .filter(|portable| portable.kind == EdgeKind::Calls)
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let agreeing = calls
+        .iter()
+        .find(|portable| portable.target.candidate.owner == first)
+        .ok_or("agreeing use")?;
+    let providers = agreeing
+        .records
+        .iter()
+        .map(|index| candidate.records[*index].provider)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        providers,
+        BTreeSet::from([EdgeProvider::Static, EdgeProvider::Engine])
+    );
+    let disputed = calls
+        .iter()
+        .find(|portable| portable.target.candidate.owner != first)
+        .ok_or("conflicting claim")?;
+    assert_eq!(disputed.records.len(), 1);
+    assert!(engine(&&candidate.records[disputed.records[0]]));
+    Ok(())
+}
+
+/// A language engine call claim from `from` to `to` at the range `key` of `index.ts`.
+fn engine_call(
+    from: &SymbolFqdn,
+    to: SymbolFqdn,
+    key: &str,
+) -> TestResult<rift_protocol::index::StoredEdge> {
+    use rift_protocol::read::{
+        EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceUnitId,
+        SourceUnitSpan, TextRange,
+    };
+    let (start, end) = key.split_once('-').ok_or("range key")?;
+    let unit = rift_core::SourceUnitId::for_project(&rift_core::ProjectPath::new("index.ts")?)?;
+    Ok(rift_protocol::index::StoredEdge {
+        from: from.clone(),
+        kind: ExactKind("calls".to_owned()),
+        kinds: vec![EdgeKind::Calls],
+        to,
+        occurrence: Some(SourceUnitSpan {
+            unit: SourceUnitId(unit.to_string()),
+            range: TextRange {
+                start: start.parse()?,
+                end: end.parse()?,
+            },
+        }),
+        target_source: None,
+        target_revision: None,
+        provider: EdgeProvider::Engine,
+        derivation: EdgeDerivation::Resolution,
+        confidence: None,
+        producer: None,
+        extensions: Extensions::default(),
+    })
 }
