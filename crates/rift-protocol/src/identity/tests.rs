@@ -1,7 +1,21 @@
 use super::{
-    Registry, SYMBOL_FQDN_BYTES_MAX, SymbolFqdn, SymbolNamespace, SymbolPath,
-    source_unit_is_project,
+    Registry, SYMBOL_FQDN_BYTES_MAX, SourceAddress, SymbolAddressNamespace, SymbolFqdn,
+    SymbolNamespace, SymbolPath,
 };
+
+/// The released owner and path a canonical source address names, when it names one.
+fn released(value: &str) -> Option<(SymbolAddressNamespace, String)> {
+    let address = SourceAddress::parse(value).ok()?;
+    let (owner, path) = address.released_path()?;
+    Some((owner, path.to_owned()))
+}
+
+/// The canonical source address of a released file.
+fn released_file<R>(owner: &SymbolNamespace<R>, path: &str) -> Option<String> {
+    SourceAddress::released_file(owner, path)
+        .ok()
+        .map(|address| address.to_string())
+}
 use crate::read::Language;
 
 const REVISION: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -9,228 +23,52 @@ const REVISION: &str = "0123456789abcdef0123456789abcdef0123456789abcdef01234567
 #[test]
 fn test_released_source_owner_and_path_round_trip() {
     for value in [
-        "rift://source/cargo/example/~/src/lib.rs",
-        "rift://source/npm/@types/node/~/fs.d.ts",
-        "rift://source/npm/example/~/src/file~2.ts",
-        "rift://source/stdlib/cpython/~/Lib/sys.py",
+        "rift://source?namespace=cargo&package=example&path=src/lib.rs",
+        "rift://source?namespace=npm&package=@types/node&path=fs.d.ts",
+        "rift://source?namespace=npm&package=example&path=src/file~2.ts",
+        "rift://source?namespace=stdlib&runtime=cpython&path=Lib/sys.py",
     ] {
-        let (owner, path) =
-            super::parse_released_source_identity(value).expect("canonical source owner");
-        assert_eq!(
-            super::released_source_identity(&owner, &path).expect("canonical source path"),
-            value
-        );
+        let (owner, path) = released(value).expect("canonical source owner");
+        assert_eq!(released_file(&owner, &path).as_deref(), Some(value));
     }
     for invalid in [
-        "rift://source/cargo/example@1.0.0/~/src/lib.rs",
-        "rift://source/stdlib/cpython@3.12.9/~/Lib/sys.py",
-        "rift://source/stdlib/cpython",
-        "rift://source/cargo/crates.io/example/src/lib.rs",
-        "rift://source/cargo/example/~/../lib.rs",
-        "rift://source/cargo/example/~/%2Flib.rs",
-        "rift://source/cargo/example/~/%6Cib.rs",
-        "rift://source/cargo/example/~/lib.rs?rev=x",
-        "rift://source/local/rust/lib.rs",
+        "rift://source?namespace=cargo&package=example@1.0.0&path=src/lib.rs",
+        "rift://source?namespace=stdlib&runtime=cpython@3.12.9&path=Lib/sys.py",
+        "rift://source?namespace=local&path=cpython",
+        "rift://source?namespace=local&path=crates.io/example/src/lib.rs",
+        "rift://source?namespace=cargo&package=example&path=../lib.rs",
+        "rift://source?namespace=cargo&package=example&path=/lib.rs",
+        "rift://source?namespace=local&path=rust/lib.rs",
     ] {
-        assert!(
-            super::parse_released_source_identity(invalid).is_err(),
-            "{invalid}"
-        );
-    }
-}
-
-#[test]
-fn test_source_unit_boundary_keeps_resolvers_paths_and_released_owners_distinct() {
-    use crate::read::SourceUnitId;
-
-    for (value, released) in [
-        ("rift://source/project/src/file~2.rs", false),
-        (
-            "rift://source/project/registry.example/demo@1.0.0/file.rs",
-            false,
-        ),
-        (
-            "rift://source/custom/registry.example/demo@1.0.0/file.rs",
-            false,
-        ),
-        ("rift://source/project/src/caf%C3%A9%20file.rs", false),
-        ("rift://source/project/src/cafe%CC%81.rs", false),
-        ("rift://source/cargo/demo/~/src/lib.rs", true),
-        ("rift://source/npm/@types/node/~/fs~2.d.ts", true),
-        ("rift://source/stdlib/cpython/~/Lib/sys.py", true),
-        ("rift://source/pypi/demo/~/notebook.ipynb/cell:2", true),
-    ] {
-        let (owner, _) = super::parse_source_unit_identity(value).expect("canonical source unit");
-        assert_eq!(owner.is_some(), released, "{value}");
-        let id = SourceUnitId::parse(value).expect("typed source unit");
-        assert_eq!(id.as_str(), value);
-        assert_eq!(
-            serde_json::from_value::<SourceUnitId>(serde_json::json!(value))
-                .expect("source unit JSON"),
-            id
-        );
-    }
-    for value in [
-        "rift://source/project/",
-        "rift://source/project/a//b",
-        "rift://source/project/../file.rs",
-        "rift://source/project/%2E/file.rs",
-        "rift://source/project/src%2Flib.rs",
-        "rift://source/project/src/%7E2.rs",
-        "rift://source/project/src/%FF.rs",
-        "rift://source/project/src/%G0.rs",
-        "rift://source/project/src/%1.rs",
-        "rift://source/project/src/%0A.rs",
-        "rift://source/project/C:/file.rs",
-        "rift://source/project/src%5Clib.rs",
-        "rift://source/Project/file.rs",
-        "rift://source/cargo/demo@1.0.0/~/lib.rs",
-        "rift://source/stdlib/cpython@3.12.9/~/Lib/sys.py",
-        "rift://source/npm/demo/~/file%7E2.ts",
-    ] {
-        assert!(SourceUnitId::parse(value).is_err(), "{value}");
-        assert!(
-            serde_json::from_value::<SourceUnitId>(serde_json::json!(value)).is_err(),
-            "{value}"
-        );
-    }
-    let custom: SymbolNamespace = SymbolNamespace::Package {
-        manager: "custom".into(),
-        registry: "registry.example".into(),
-        name: "demo".into(),
-    };
-    assert!(super::released_source_identity(&custom, "file.rs").is_err());
-}
-
-pub(super) fn error_violation(error: &rift_error::RiftError) -> String {
-    assert_eq!(error.slug().as_str(), "rift.core.symbol_fqdn_invalid");
-    error
-        .context()
-        .find(|(key, _)| *key == "violation")
-        .expect("registered violation evidence")
-        .1
-}
-
-#[test]
-fn test_source_unit_boundary_checks_decoded_and_encoded_limits() {
-    use crate::read::SourceUnitId;
-    let exact_path = format!("rift://source/project/{}", "a".repeat(4096));
-    assert!(SourceUnitId::parse(&exact_path).is_ok());
-    assert!(SourceUnitId::parse(&format!("{exact_path}a")).is_err());
-    let overhead = "rift://source/project/".len();
-    let budget = SYMBOL_FQDN_BYTES_MAX - overhead;
-    let encoded = format!("{}{}", "%25".repeat(budget / 3), "a".repeat(budget % 3));
-    let exact_wire = format!("rift://source/project/{encoded}");
-    assert_eq!(exact_wire.len(), SYMBOL_FQDN_BYTES_MAX);
-    assert!(SourceUnitId::parse(&exact_wire).is_ok());
-    let error = super::parse_source_unit_identity(&format!("{exact_wire}a"))
-        .expect_err("encoded address exceeds the byte limit");
-    assert_eq!(error.slug().as_str(), "rift.core.source_unit_id_too_long");
-}
-
-#[test]
-fn test_source_unit_schema_preserves_owner_boundaries_and_relative_paths() {
-    use crate::read::SourceUnitId;
-    let schema = serde_json::to_value(schemars::schema_for!(SourceUnitId)).expect("source schema");
-    let validator = jsonschema::validator_for(&schema).expect("source pattern compiles");
-    for (value, accepted) in [
-        ("rift://source/project/src/file~2.rs", true),
-        (
-            "rift://source/custom/registry.example/demo@1.0.0/file.rs",
-            true,
-        ),
-        ("rift://source/npm/@types/node/~/fs~2.d.ts", true),
-        ("rift://source/stdlib/cpython/~/Lib/sys.py", true),
-        ("rift://source/project/src/cafe%CC%81.rs", true),
-        ("rift://source/cargo/demo@1.0.0/~/src/lib.rs", false),
-        ("rift://source/stdlib/cpython@3.12.9/~/Lib/sys.py", false),
-        ("rift://source/project/src//lib.rs", false),
-        ("rift://source/project/src/../lib.rs", false),
-        ("rift://source/project/src%2Flib.rs", false),
-        ("rift://source/project/src%5Clib.rs", false),
-        ("rift://source/project/src%2flib.rs", false),
-        ("rift://source/project/src/%0A.rs", false),
-        ("rift://source/project/src/%7F.rs", false),
-        ("rift://source/project/.", false),
-        ("rift://source/stdlib/cpython/~/C:/sys.py", false),
-        ("rift://source/project/C:/file.rs", false),
-        ("rift://source/npm/demo/~/file%7E2.ts", false),
-    ] {
-        assert_eq!(
-            validator.is_valid(&serde_json::json!(value)),
-            accepted,
-            "schema: {value}"
-        );
-        assert_eq!(
-            SourceUnitId::parse(value).is_ok(),
-            accepted,
-            "codec: {value}"
-        );
-    }
-}
-
-#[test]
-fn source_unit_project_scope_uses_the_canonical_resolver() {
-    for (address, project) in [
-        ("rift://source/project/src/lib.rs", true),
-        ("rift://source/project2/src/lib.rs", false),
-        ("rift://source/cargo2/src/lib.rs", false),
-        ("rift://source/cargo/beacon/~/src/lib.rs", false),
-        ("rift://source/npm/@types/node/~/index.d.ts", false),
-        ("rift://source/stdlib/python/~/sys/__init__.pyi", false),
-    ] {
-        assert_eq!(
-            source_unit_is_project(address).expect("canonical source scope"),
-            project
-        );
-        assert_eq!(
-            crate::read::SourceUnitId::parse(address)
-                .expect("canonical source")
-                .is_project(),
-            project
-        );
-    }
-    for address in [
-        "rift://source/project/../secret.rs",
-        "rift://source/%70roject/src/lib.rs",
-        "rift://source/project/src%2Flib.rs",
-        "rift://source/cargo/beacon@1.0.0/~/src/lib.rs",
-    ] {
-        assert!(source_unit_is_project(address).is_err());
-        assert!(!crate::read::SourceUnitId(address.to_owned()).is_project());
+        assert!(released(invalid).is_none(), "{invalid}");
     }
 }
 
 #[test]
 fn source_unit_refusals_name_the_physical_address() {
-    use crate::read::SourceUnitId;
-
     for (value, slug) in [
         (
-            "rift://source/project/../lib.rs",
+            "rift://source?namespace=local&path=../lib.rs",
             "rift.core.source_unit_id_invalid_address",
         ),
         (
-            "rift://source/project/%FF.rs",
+            "rift://source?namespace=local&path=%FF.rs",
             "rift.core.source_unit_id_invalid_encoding",
         ),
         (
-            "rift://source/project/src%2Flib.rs",
+            "rift://source?namespace=local&path=src%2Flib.rs",
             "rift.core.source_unit_id_non_canonical",
         ),
-        (
-            "rift://source/cargo/demo@1.0.0/~/lib.rs",
-            "rift.core.source_unit_id_invalid_address",
-        ),
     ] {
-        let error = SourceUnitId::parse(value).expect_err("invalid physical address");
+        let error = SourceAddress::parse(value).expect_err("invalid physical address");
         assert_eq!(error.slug().as_str(), slug, "{value}");
     }
     let oversized = format!(
-        "rift://source/project/{}",
+        "rift://source?namespace=local&path={}",
         "x".repeat(SYMBOL_FQDN_BYTES_MAX)
     );
-    let error = SourceUnitId::parse(&oversized).expect_err("source address exceeds the byte limit");
+    let error =
+        SourceAddress::parse(&oversized).expect_err("source address exceeds the byte limit");
     assert_eq!(error.slug().as_str(), "rift.core.source_unit_id_too_long");
 }
 
@@ -296,14 +134,14 @@ fn test_released_source_full_encoded_bound() {
         registry: "registry.example".to_owned(),
         name: "example".to_owned(),
     };
-    let prefix = "rift://source/npm/example/~/";
+    let prefix = "rift://source?namespace=npm&package=example&path=";
     let budget = SYMBOL_FQDN_BYTES_MAX - prefix.len();
     let path = format!("{}{}", "%".repeat(budget / 3), "x".repeat(budget % 3));
-    let value = super::released_source_identity(&owner, &path).expect("encoded ceiling");
+    let value = released_file(&owner, &path).expect("encoded ceiling");
     assert_eq!(value.len(), SYMBOL_FQDN_BYTES_MAX);
-    assert!(super::parse_released_source_identity(&value).is_ok());
-    assert!(super::released_source_identity(&owner, &(path + "x")).is_err());
-    assert!(super::parse_released_source_identity(&(value + "x")).is_err());
+    assert!(released(&value).is_some());
+    assert!(released_file(&owner, &(path + "x")).is_none());
+    assert!(released(&(value + "x")).is_none());
 }
 
 fn language() -> Language {
@@ -509,16 +347,17 @@ fn scoped_package_symbol_binds_distinct_registries() {
             SymbolFqdn::new(owner, &symbol.language(), &symbol.path()).expect("canonical symbol");
         assert_eq!(constructed.as_str().to_owned(), address);
     }
-    let source = super::released_source_identity(&other, "src/sub.ts").expect("source identity");
-    assert_eq!(source, "rift://source/npm/@scope/parser/~/src/sub.ts");
+    let source = released_file(&other, "src/sub.ts").expect("source identity");
     assert_eq!(
-        super::parse_released_source_identity(&source)
-            .expect("source owner")
-            .0,
+        source,
+        "rift://source?namespace=npm&package=@scope/parser&path=src/sub.ts"
+    );
+    assert_eq!(
+        released(&source).expect("source owner").0,
         other.address_namespace()
     );
     assert_eq!(
-        super::released_source_identity(&public, "src/sub.ts").expect("source identity"),
+        released_file(&public, "src/sub.ts").expect("source identity"),
         source
     );
     let release = crate::revision::Revision::release(&other, "1.0.0").expect("release identity");
@@ -749,7 +588,7 @@ fn test_invalid_structure_names_owners_and_versions_are_refused() {
         "rift://symbol/go/github.com/%2Fname/~/go/repo#Name",
         "rift://symbol/local/~/rust",
         "rift://symbol/local/~//Name",
-        "rift://source/project/README.md",
+        "rift://source?namespace=local&path=README.md",
         "rift://symbol/local@/~/rust/app#Name",
         "rift://symbol/local@all/~/rust/app#Name",
         "rift://symbol/local@Upper/~/rust/app#Name",
@@ -913,4 +752,13 @@ fn registry_packages_are_admitted_under_their_canonical_names_only() {
             .expect_err("a name the grammar does not spell");
         assert_eq!(error.slug().as_str(), "rift.core.symbol_fqdn_invalid");
     }
+}
+
+pub(super) fn error_violation(error: &rift_error::RiftError) -> String {
+    assert_eq!(error.slug().as_str(), "rift.core.symbol_fqdn_invalid");
+    error
+        .context()
+        .find(|(key, _)| *key == "violation")
+        .expect("registered violation evidence")
+        .1
 }

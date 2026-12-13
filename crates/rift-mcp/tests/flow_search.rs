@@ -385,7 +385,7 @@ async fn assert_javascript_evidence(
 }
 
 fn call_site(row: &Value) -> TestResult<(u64, &str, usize)> {
-    let unit = format!("rift://source/project/{JAVASCRIPT_PATH}");
+    let unit = format!("rift://source?namespace=local&path={JAVASCRIPT_PATH}");
     assert_eq!(iri(row, "unit")?, unit);
     let name = literal(row, "name")?;
     let start = literal(row, "start")?.parse()?;

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::configuration::{ByteSize, ConfigurationViolation, first_out_of_range};
 use crate::read::{
-    Digest, Language, PathPattern, ProjectPath, SourceUnitId, SymbolFqdn, SymbolOrigin, TextRange,
+    Digest, Language, PathPattern, ProjectPath, SourceAddress, SymbolFqdn, SymbolOrigin, TextRange,
 };
 use crate::source::pattern_list_violation;
 
@@ -106,7 +106,7 @@ pub enum DocumentationSourceIdentity {
     /// A source unit supplied by an exact package adapter.
     Package {
         /// Canonical package source identity.
-        unit: SourceUnitId,
+        unit: SourceAddress,
     },
 }
 

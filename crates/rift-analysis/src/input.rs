@@ -1039,8 +1039,10 @@ mod tests {
     #[test]
     fn captured_external_source_requires_original_path_digest_and_origin() {
         let alias = ProjectPath::new("runtime/module.pyi").expect("analysis path");
-        let original =
-            rift_core::SourcePath::new("captured/stdlib/module.pyi").expect("original source path");
+        let original = rift_core::SourcePath::new(
+            "typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/module.pyi",
+        )
+        .expect("original source path");
         let unit = SourceUnitId::new(
             rift_core::SourceResolverId::new("external").expect("external resolver"),
             original.clone(),
@@ -1171,9 +1173,12 @@ mod tests {
         );
         let custom = rift_core::SourceUnitId::new(
             rift_core::SourceResolverId::new("external").expect("resolver"),
-            rift_core::SourcePath::new("original.rs").expect("original path"),
+            rift_core::SourcePath::new(
+                "typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/original.pyi",
+            )
+            .expect("original path"),
         )
-        .expect("custom source unit");
+        .expect("captured source unit");
         assert!(
             PackageSource::new(&alias, "source")
                 .with_source_unit(&custom, &physical_origin)
@@ -1495,7 +1500,7 @@ mod tests {
         .expect("registry selection is independent of the source address length");
 
         let encoded_path = "é".repeat(1_000);
-        let error = rift_protocol::identity::released_source_identity(
+        let error = rift_protocol::identity::SourceAddress::released_file(
             &long_owner.address_namespace(),
             &encoded_path,
         )

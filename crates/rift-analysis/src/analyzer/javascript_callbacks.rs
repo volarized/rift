@@ -35,7 +35,7 @@ struct Callback {
 struct CallbackFile<'file> {
     file: &'file AnalyzedFile,
     module: &'file SymbolFqdn,
-    unit: rift_protocol::read::SourceUnitId,
+    unit: rift_protocol::read::SourceAddress,
     lines: Vec<usize>,
     scopes: EnclosingDefinitions<Option<Callback>>,
     member_receivers: BTreeMap<ByteRange, ByteRange>,

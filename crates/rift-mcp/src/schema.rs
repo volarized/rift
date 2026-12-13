@@ -155,7 +155,9 @@ fn names_a_project(example: &serde_json::Value) -> bool {
             !Revision::parse(address)
                 .is_ok_and(|revision| matches!(revision.point(), RevisionPoint::Release(..)))
         } else {
-            address.starts_with("rift://source/project/")
+            rift_protocol::identity::SourceAddress::parse(address).is_ok_and(|source| {
+                source.namespace() == rift_protocol::identity::SourceNamespace::Local
+            })
         }
     })
 }

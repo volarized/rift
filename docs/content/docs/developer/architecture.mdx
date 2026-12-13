@@ -190,10 +190,9 @@ reports the rest as a degradation. For a read whose `scope` reaches packages, th
 `package_context_degraded`. The next.js repository holds 876 `package.json` files, so the log
 records `620 of 876 package.json manifests were not read: at most 256 are read per workspace`.
 
-Each readable project file becomes a source unit in the source catalog, named by a
-`SourceUnitId` such as
-`rift://source/project/src/lib.rs`. A package file the global index answers from takes the same
-form. Its
+Each readable project file becomes a source unit in the source catalog, named by a source
+address such as `rift://source?namespace=local&path=src/lib.rs`. A package file the global index
+answers from takes the same form. Its
 `location` says whether it belongs to the project, a dependency, the standard library, or an
 external source. Its `source_kind` separately says whether a human authored it or a tool
 generated it.

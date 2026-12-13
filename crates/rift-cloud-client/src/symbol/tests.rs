@@ -52,7 +52,7 @@ fn declaration(end: usize) -> Value {
         "origin": {"location": "dependency", "source_kind": "authored", "package": {
             "manager": "cargo", "registry": "crates.io", "name": "tokio", "version": "1.50.0"
         }},
-        "unit": "rift://source/cargo/tokio/~/src/lib.rs",
+        "unit": "rift://source?namespace=cargo&package=tokio&path=src/lib.rs",
         "range": {"start": 0, "end": end},
         "line": 1,
         "signature_indices": [],
@@ -119,7 +119,7 @@ fn exact_answer_enforces_projection_and_declaration_bounds() {
     let result = found(vec![declaration(18)]);
     assert!(valid_result(&request, &result, 100));
     let mut foreign = declaration(18);
-    foreign["unit"] = json!("rift://source/cargo/other/~/src/lib.rs");
+    foreign["unit"] = json!("rift://source?namespace=cargo&package=other&path=src/lib.rs");
     assert!(!valid_result(&request, &found(vec![foreign]), 100));
     request.max_results = 1;
     let result = found(vec![declaration(18), declaration(14)]);
@@ -286,8 +286,7 @@ fn exact_response_keeps_service_problem_separate_from_unavailable() {
 }
 
 fn documented_result() -> Value {
-    let content =
-        json!({"source": {"kind": "package", "unit": "rift://source/cargo/tokio/~/README.md"}});
+    let content = json!({"source": {"kind": "package", "unit": "rift://source?namespace=cargo&package=tokio&path=README.md"}});
     let mut result = serde_json::to_value(found(vec![declaration(18)])).expect("found");
     result["documentation"] = json!({
         "documentation_revision": "0123abcd", "truncated": false,
@@ -353,7 +352,7 @@ fn canonical_documentation_keeps_original_associations_and_refuses_tampered_fact
         ),
         (
             "/documentation/references/0/documentation/source/identity/source/unit",
-            json!("rift://source/cargo/other/~/README.md"),
+            json!("rift://source?namespace=cargo&package=other&path=README.md"),
         ),
         (
             "/documentation/references/0/documentation/source/revision",
@@ -367,7 +366,7 @@ fn canonical_documentation_keeps_original_associations_and_refuses_tampered_fact
         ("/declarations/0/origin/package/version", json!("1.49.0")),
         (
             "/declarations/0/unit",
-            json!("rift://source/cargo/other/~/src/lib.rs"),
+            json!("rift://source?namespace=cargo&package=other&path=src/lib.rs"),
         ),
     ] {
         let mut changed_result = original.clone();
@@ -388,7 +387,7 @@ fn canonical_documentation_keeps_original_associations_and_refuses_tampered_fact
     ));
     let mut warning = original;
     warning["documentation"]["warnings"] = json!([{
-        "source": {"source": {"kind": "package", "unit": "rift://source/cargo/other/~/README.md"}},
+        "source": {"source": {"kind": "package", "unit": "rift://source?namespace=cargo&package=other&path=README.md"}},
         "stage": "source", "kind": "source_unavailable", "count": 1
     }]);
     assert!(!valid_result(
@@ -403,7 +402,7 @@ fn canonical_documentation_keeps_original_associations_and_refuses_tampered_fact
 #[test]
 fn canonical_runtime_documentation_preserves_exact_runtime_source_owner() {
     let id = "rift://symbol/stdlib/node/~/javascript/fs#readFileSync";
-    let unit = "rift://source/stdlib/node/~/doc/api/fs.md";
+    let unit = "rift://source?namespace=stdlib&runtime=node&path=doc/api/fs.md";
     let mut value = documented_result();
     value["symbol"]["fqdn"] = json!(id);
     value["symbol"]

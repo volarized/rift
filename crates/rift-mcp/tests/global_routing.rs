@@ -1356,7 +1356,10 @@ fn assert_matching_source_syntax(package: &[Value], local: &[Value]) {
             assert_eq!(remote[field], project[field], "{field}: {package:#?}");
         }
         assert_eq!(remote["unit"]["value"], COLLECTED_UNIT);
-        assert_eq!(project["unit"]["value"], "rift://source/project/src/lib.rs");
+        assert_eq!(
+            project["unit"]["value"],
+            "rift://source?namespace=local&path=src/lib.rs"
+        );
     }
 }
 

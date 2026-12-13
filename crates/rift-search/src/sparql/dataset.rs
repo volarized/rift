@@ -8,7 +8,7 @@ use rift_error::{RiftError, errors};
 use rift_protocol::identity::{
     NAMESPACE_URI_PREFIX, SourceAddress, SymbolAddressNamespace, SymbolNamespace,
 };
-use rift_protocol::read::{Language, SourceUnitId, SymbolFqdn, TextRange};
+use rift_protocol::read::{Language, SymbolFqdn, TextRange};
 use rift_protocol::source_bytes::{SourceContent, SourceRead};
 use sha2::{Digest as _, Sha256};
 
@@ -23,8 +23,8 @@ pub use flows::{FlowCallSite, QueryFlows};
 
 /// IRI prefix of a symbol FQDN.
 const SYMBOL_PREFIX: &str = "rift://symbol/";
-/// IRI prefix of a source unit identity.
-const SOURCE_UNIT_PREFIX: &str = "rift://source/";
+/// IRI prefix of a source file address.
+const SOURCE_UNIT_PREFIX: &str = rift_protocol::identity::SOURCE_ADDRESS_PREFIX;
 /// IRI prefix of a revision identity.
 const REVISION_PREFIX: &str = "rift://revision/";
 /// IRI prefix of a git commit revision, which the dataset also types `Commit`.
@@ -76,7 +76,7 @@ pub enum SyntaxAddress<'a> {
     /// A syntax element outside every declaration, such as a file's outermost syntax element.
     Unit {
         /// The source unit holding it.
-        unit: &'a SourceUnitId,
+        unit: &'a SourceAddress,
         /// The syntax element's preorder position among the unit's syntax elements outside every declaration.
         index: u64,
     },
@@ -86,7 +86,7 @@ pub enum SyntaxAddress<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct SyntaxLocation<'a> {
     /// The source unit holding the syntax element.
-    pub unit: &'a SourceUnitId,
+    pub unit: &'a SourceAddress,
     /// The syntax element's bytes in that unit.
     pub range: &'a TextRange,
 }
@@ -701,8 +701,8 @@ impl TripleWriter {
         resource
     }
 
-    fn unit(&mut self, unit: &SourceUnitId) -> Result<NamedNode, RiftError> {
-        let iri = identity_iri(&unit.0, SOURCE_UNIT_PREFIX)?;
+    fn unit(&mut self, unit: &SourceAddress) -> Result<NamedNode, RiftError> {
+        let iri = identity_iri(unit.as_str(), SOURCE_UNIT_PREFIX)?;
         Ok(self.typed(iri, VocabularyClass::SourceUnit))
     }
 
@@ -787,7 +787,7 @@ impl TripleWriter {
     fn location(
         &mut self,
         subject: &BlankNode,
-        unit: &SourceUnitId,
+        unit: &SourceAddress,
         range: &TextRange,
     ) -> Result<(), RiftError> {
         self.location_with(subject, Property::Range, unit, range)
@@ -797,7 +797,7 @@ impl TripleWriter {
         &mut self,
         subject: &BlankNode,
         property: Property,
-        unit: &SourceUnitId,
+        unit: &SourceAddress,
         range: &TextRange,
     ) -> Result<(), RiftError> {
         let unit = self.unit(unit)?;

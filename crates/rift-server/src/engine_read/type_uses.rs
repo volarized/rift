@@ -99,7 +99,7 @@ impl ReadService {
             occurrence
                 .source
                 .unit
-                .project_path()
+                .local_path()
                 .ok_or_else(graph_reference_coverage)?,
         )?;
         let file = self

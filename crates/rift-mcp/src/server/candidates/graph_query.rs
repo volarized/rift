@@ -1663,7 +1663,7 @@ mod tests {
         assert!(
             matches!(evidence, QueryReadResult::Results(ref result)
             if matches!(&result.answer, QueryAnswer::Bindings { bindings, .. }
-                if matches!(&bindings[0]["unit"], rift_protocol::query::RdfTerm::Iri { value } if value == "rift://source/project/helper.py")
+                if matches!(&bindings[0]["unit"], rift_protocol::query::RdfTerm::Iri { value } if value == "rift://source?namespace=local&path=helper.py")
                 && matches!(&bindings[0]["source"], rift_protocol::query::RdfTerm::Literal { value, .. } if value.contains("return 7")))),
             "{evidence:?}"
         );
@@ -1736,7 +1736,7 @@ mod tests {
         });
         let prefix = "// header\n";
         let text = format!("{prefix}fn {name}() {{ \"café\"; }}");
-        let unit = format!("rift://source/cargo/{package}/~/src/{name}.rs");
+        let unit = format!("rift://source?namespace=cargo&package={package}&path=src/{name}.rs");
         let digest =
             data_encoding::HEXLOWER.encode(rift_core::FileDigest::of(text.as_bytes()).as_bytes());
         (
@@ -2239,7 +2239,10 @@ mod tests {
         assert_eq!(bindings.len(), 1);
         let row = serde_json::to_value(&bindings[0])?;
         assert_eq!(row["source"]["value"], "fn a() { \"café\"; }");
-        assert_eq!(row["unit"]["value"], "rift://source/cargo/demo/~/src/a.rs");
+        assert_eq!(
+            row["unit"]["value"],
+            "rift://source?namespace=cargo&package=demo&path=src/a.rs"
+        );
         assert_eq!(row["provider"]["value"], "static");
         assert_eq!(row["start"]["value"], "10");
         assert_eq!(row["end"]["value"], "29");
@@ -2292,7 +2295,7 @@ mod tests {
 
     fn remote_syntax_symbols(request: &Value, partial: bool) -> Value {
         const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
-        const UNIT: &str = "rift://source/cargo/demo/~/src/lib.rs";
+        const UNIT: &str = "rift://source?namespace=cargo&package=demo&path=src/lib.rs";
         assert_eq!(request["fqdn"], ROOT);
         assert_eq!(request["revision"], RELEASE);
         assert_eq!(request["registry"], "crates.io");
@@ -2379,7 +2382,7 @@ mod tests {
     #[tokio::test]
     async fn graph_query_reads_remote_syntax_element_pages_at_the_selected_release() -> TestResult {
         const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
-        const UNIT: &str = "rift://source/cargo/demo/~/src/lib.rs";
+        const UNIT: &str = "rift://source?namespace=cargo&package=demo&path=src/lib.rs";
         let pages = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = Arc::clone(&pages);
         let partial = Arc::new(std::sync::atomic::AtomicBool::new(false));

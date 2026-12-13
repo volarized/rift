@@ -129,7 +129,7 @@ mod tests {
         let fixture = json!({
             "from": "rift://symbol/local/~/rust/app/caller", "to": "rift://symbol/local/~/rust/app/callee",
             "kind": "calls", "kinds": ["calls"], "provider": "static", "derivation": "resolution",
-            "occurrence": {"unit": "rift://source/project/src/lib.rs", "range": {"start": 10, "end": 16}}
+            "occurrence": {"unit": "rift://source?namespace=local&path=src/lib.rs", "range": {"start": 10, "end": 16}}
         });
         let row: StoredEdge = serde_json::from_value(fixture)?;
         for provider in [

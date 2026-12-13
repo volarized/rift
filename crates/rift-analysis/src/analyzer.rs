@@ -42,7 +42,7 @@ use rift_protocol::index::{
 };
 use rift_protocol::producer::{FactCoverage, FactKind};
 use rift_protocol::read::{
-    Digest, EdgeKind, ExactKind, Language, ProjectPath, SourceLocationKind, SourceUnitId, Symbol,
+    Digest, EdgeKind, ExactKind, Language, ProjectPath, SourceAddress, SourceLocationKind, Symbol,
     SymbolKind, SymbolOrigin, TextRange,
 };
 use rift_syntax::{
@@ -1672,7 +1672,7 @@ fn publication_coverage(
     let units = records
         .units
         .iter()
-        .map(|unit| (&unit.unit.0, unit.source_complete))
+        .map(|unit| (&unit.unit, unit.source_complete))
         .collect::<BTreeMap<_, _>>();
     languages
         .into_values()
@@ -1683,7 +1683,7 @@ fn publication_coverage(
             let mut inventory_complete = true;
             let mut syntax_complete = true;
             for held in selected {
-                inventory_complete &= units.get(&held.placement.unit().to_string()) == Some(&true);
+                inventory_complete &= units.get(&held.placement.unit().address()) == Some(&true);
                 inventory_complete &= held.file.syntax().left_out_declaration_count() == 0
                     || retained_syntax_complete;
                 syntax_complete &= held.file.syntax().declaration_syntax_complete()
@@ -1960,7 +1960,7 @@ fn add_notebook_document(
     package_language: &Language,
     held: &AnalyzedFile,
     cell: &crate::documentation::notebook::NotebookCellContent,
-    unit: &SourceUnitId,
+    unit: &SourceAddress,
     document_id: String,
     records: &mut Records,
 ) -> Result<(), RiftError> {
@@ -2085,7 +2085,7 @@ fn package_file_input<'source>(
     }
     if u64::try_from(text.len()).unwrap_or(u64::MAX) <= retained_bytes_max && !text.is_empty() {
         input = input.with_chunks(vec![DocumentationChunk {
-            identity: unit.0,
+            identity: unit.to_string(),
             range: TextRange {
                 start: 0,
                 end: u64::try_from(text.len()).unwrap_or(u64::MAX),
@@ -2223,7 +2223,7 @@ fn append_attached_comment<'source>(
     };
     if source_bytes <= inputs.retained_bytes_max && !source_text.is_empty() {
         input = match input.with_chunks(vec![DocumentationChunk {
-            identity: unit.0,
+            identity: unit.to_string(),
             range: TextRange {
                 start: 0,
                 end: u64::try_from(source_text.len()).unwrap_or(u64::MAX),
@@ -2281,7 +2281,7 @@ fn package_declarations<'declaration>(
         let facts = bindings
             .get(&(
                 declaration.symbol.as_str(),
-                declaration.unit.0.clone(),
+                declaration.unit.to_string(),
                 declaration.range.start,
                 declaration.range.end,
             ))
@@ -2473,18 +2473,17 @@ fn javascript_declaration_scopes(syntax: &SyntaxFacts) -> Option<crate::Enclosin
 
 impl Records {
     fn sort_publication(&mut self) {
-        self.units
-            .sort_by(|left, right| left.unit.0.cmp(&right.unit.0));
+        self.units.sort_by(|left, right| left.unit.cmp(&right.unit));
         self.declarations.sort_by(|left, right| {
             (
                 &left.symbol.as_str().to_owned(),
-                &left.unit.0,
+                left.unit.as_str(),
                 left.range.start,
                 left.range.end,
             )
                 .cmp(&(
                     &right.symbol.as_str().to_owned(),
-                    &right.unit.0,
+                    right.unit.as_str(),
                     right.range.start,
                     right.range.end,
                 ))
@@ -2516,7 +2515,7 @@ impl Records {
             let rift_provider::NormalizedTarget::Symbol(target) = &occurrence.target else {
                 continue;
             };
-            let unit = occurrence.binding.unit().to_string();
+            let unit = occurrence.binding.unit().address();
             if digests.get(occurrence.binding.unit()) != Some(&occurrence.source_digest) {
                 continue;
             }
@@ -2552,7 +2551,7 @@ impl Records {
                         .answers_for_symbol(symbol)
                         .then(|| revision.clone()),
                     symbol: symbol.clone(),
-                    unit: SourceUnitId(unit),
+                    unit,
                     range: TextRange { start, end },
                     producer: None,
                 },
@@ -2612,14 +2611,14 @@ impl Records {
         &mut self,
         package: &SymbolNamespace,
         language: &Language,
-        unit: &SourceUnitId,
+        unit: &SourceAddress,
         path: &ProjectPath,
         retained: RetainedSource,
         content_digest: Digest,
     ) -> Result<(), RiftError> {
         let name = file_name(path);
         let document = PackageDocument {
-            identity: unit.0.clone(),
+            identity: unit.to_string(),
             kind: PackageDocumentKind::File,
             unit: unit.clone(),
             language: language.clone(),
@@ -2657,7 +2656,7 @@ impl Records {
         let units = self
             .units
             .iter()
-            .map(|unit| (unit.unit.0.clone(), unit.source_complete))
+            .map(|unit| (unit.unit.to_string(), unit.source_complete))
             .collect::<BTreeMap<_, _>>();
         let mut modules = BTreeMap::new();
         let sources = analyzed
@@ -2724,9 +2723,9 @@ impl Records {
                         .ok()
                         .zip(usize::try_from(span.range.end).ok())
                         .filter(|(start, end)| start <= end)
-                        .and_then(|(start, end)| sources.get(&span.unit.0)?.get(start..end))
+                        .and_then(|(start, end)| sources.get(span.unit.as_str())?.get(start..end))
                         .is_some();
-                    if !units.contains_key(&span.unit.0) {
+                    if !units.contains_key(span.unit.as_str()) {
                         self.identity_incomplete = true;
                         continue;
                     }
@@ -3025,9 +3024,9 @@ impl Records {
                     .ok()
                     .zip(usize::try_from(span.range.end).ok())
                     .filter(|(start, end)| start < end)
-                    .and_then(|(start, end)| sources.get(&span.unit.0)?.get(start..end))
+                    .and_then(|(start, end)| sources.get(span.unit.as_str())?.get(start..end))
                     .is_some();
-                if !units.contains_key(&span.unit.0) {
+                if !units.contains_key(span.unit.as_str()) {
                     self.identity_incomplete = true;
                     continue;
                 }
@@ -3084,7 +3083,7 @@ impl Records {
         let admitted = self
             .units
             .iter()
-            .map(|unit| unit.unit.0.clone())
+            .map(|unit| unit.unit.to_string())
             .collect::<BTreeSet<_>>();
         for record in semantics.graph().records() {
             if record
@@ -3173,13 +3172,13 @@ impl Records {
         let admitted = self
             .units
             .iter()
-            .map(|unit| unit.unit.0.clone())
+            .map(|unit| unit.unit.to_string())
             .collect::<BTreeSet<_>>();
         for held in analyzed {
             let unit = wire_unit(held.placement.unit());
             complete &= held.file.syntax().left_out_declaration_count()
                 == held.file.syntax().left_out_symbols().len();
-            if !admitted.contains(&unit.0) {
+            if !admitted.contains(unit.as_str()) {
                 complete = false;
                 continue;
             }
@@ -3617,8 +3616,8 @@ fn file_digest(digest: crate::FileDigest) -> Digest {
     digest.wire()
 }
 
-fn wire_unit(unit: &CoreSourceUnitId) -> SourceUnitId {
-    SourceUnitId(unit.to_string())
+fn wire_unit(unit: &CoreSourceUnitId) -> SourceAddress {
+    unit.address()
 }
 
 fn wire_path(path: &CoreProjectPath) -> ProjectPath {
@@ -3682,16 +3681,7 @@ fn placement_of(
                 .error()
         })?,
     };
-    let address = unit.to_string();
-    let identity_path = address
-        .strip_prefix("rift://source/")
-        .ok_or_else(|| {
-            errors::analysis::package_identity_invalid()
-                .package(package_label(package))
-                .path(Path::new(path.as_str()))
-                .error()
-        })?
-        .to_owned();
+    let identity_path = unit.identity_path();
     Ok(DocumentPlacement::new(
         file.origin().unwrap_or(origin).clone(),
         unit,
@@ -4616,7 +4606,7 @@ mod tests {
                     .expect("release analysis");
                 assert!(publication.publication().declarations.iter().any(|row| {
                     row.symbol.as_str().ends_with("/chosen#serve")
-                        && row.unit.as_str().ends_with("/src/chosen.rs")
+                        && row.unit.as_str().ends_with("src/chosen.rs")
                 }));
             } else {
                 assert!(selected.is_err(), "manifest release differs from the owner");
@@ -4663,7 +4653,8 @@ mod tests {
         assert_eq!(publication.namespace, owner);
         assert_eq!(publication.units.len(), 2);
         assert!(publication.units.iter().any(|unit| {
-            unit.unit.as_str() == "rift://source/stdlib/cpython/~/sys/__init__.pyi"
+            unit.unit.as_str()
+                == "rift://source?namespace=stdlib&runtime=cpython&path=sys/__init__.pyi"
         }));
         assert!(!publication.objects.is_empty());
         assert!(publication.objects.iter().all(|object| {
@@ -4681,7 +4672,7 @@ mod tests {
                 && source.origin.runtime.as_ref() == Some(&runtime)
                 && matches!(&source.identity.source,
                     DocumentationSourceIdentity::Package { unit }
-                    if unit.as_str() == "rift://source/stdlib/cpython/~/README.md")
+                    if unit.as_str() == "rift://source?namespace=stdlib&runtime=cpython&path=README.md")
         }));
     }
 
@@ -4905,7 +4896,7 @@ mod tests {
         );
         assert_eq!(
             document_identities(&publication, PackageDocumentKind::File),
-            ["rift://source/cargo/beacon/~/src/lib.rs"]
+            ["rift://source?namespace=cargo&package=beacon&path=src/lib.rs"]
         );
         assert_eq!(
             publication.revision.to_string(),
@@ -5049,7 +5040,7 @@ mod tests {
         );
         assert_eq!(
             block.chunks[0].identity,
-            "rift://source/cargo/beacon/~/src/lib.rs"
+            "rift://source?namespace=cargo&package=beacon&path=src/lib.rs"
         );
     }
 
@@ -5644,7 +5635,7 @@ class _Hidden(_Alone):
             changed_documents,
             [
                 "rift://symbol/cargo/beacon/~/rust/beacon/a#alpha",
-                "rift://source/cargo/beacon/~/src/a.rs",
+                "rift://source?namespace=cargo&package=beacon&path=src/a.rs",
             ],
             "the changed declaration's own document and its file's document move"
         );
@@ -5788,7 +5779,7 @@ class _Hidden(_Alone):
         assert_eq!(cells.len(), 2, "{cells:?}");
         assert_eq!(cells[0].unit, cells[1].unit);
         assert_ne!(cells[0].identity, cells[1].identity);
-        assert!(cells.iter().all(|cell| cell.identity != cell.unit.0));
+        assert!(cells.iter().all(|cell| cell.identity != cell.unit.as_str()));
 
         let artifact = rift_core::package_records::encode_package_publication(&publication)
             .expect("notebook cells encode");
@@ -5818,7 +5809,7 @@ class _Hidden(_Alone):
             publication
                 .documents
                 .iter()
-                .all(|document| !document.unit.0.ends_with("/notebooks/broken.ipynb"))
+                .all(|document| !document.unit.as_str().ends_with("notebooks/broken.ipynb"))
         );
         assert!(documentation.coverage.selected >= 3);
         assert_eq!(documentation.coverage.omitted, 1);
@@ -5826,15 +5817,16 @@ class _Hidden(_Alone):
             matches!(
                 &source.identity.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("/README.md")
+                    if unit.as_str().ends_with("README.md")
             )
         }));
         assert!(documentation.blocks.iter().any(|block| {
             block.source.source
                 == DocumentationSourceIdentity::Package {
-                    unit: rift_protocol::read::SourceUnitId(
-                        "rift://source/cargo/beacon/~/README.md".to_owned(),
-                    ),
+                    unit: rift_protocol::read::SourceAddress::parse(
+                        "rift://source?namespace=cargo&package=beacon&path=README.md",
+                    )
+                    .expect("source address"),
                 }
         }));
         assert!(
@@ -5850,7 +5842,7 @@ class _Hidden(_Alone):
                 && matches!(
                     &warning.source.source,
                     DocumentationSourceIdentity::Package { unit }
-                        if unit.0.ends_with("/notebooks/broken.ipynb")
+                        if unit.as_str().ends_with("notebooks/broken.ipynb")
                 )
         }));
     }
@@ -5888,7 +5880,7 @@ class _Hidden(_Alone):
         assert_eq!(
             unit.to_string(),
             format!(
-                "rift://source/cargo/{}/~/notebooks/{}guide.ipynb",
+                "rift://source?namespace=cargo&package={}&path=notebooks/{}guide.ipynb",
                 package.name,
                 "%25".repeat(percent_bytes)
             )
@@ -5906,7 +5898,7 @@ class _Hidden(_Alone):
         let publication = analysis.publication();
         let notebook_source = DocumentationContentIdentity {
             source: DocumentationSourceIdentity::Package {
-                unit: rift_protocol::read::SourceUnitId(unit.to_string()),
+                unit: unit.address(),
             },
             cell: Some(rift_protocol::documentation::NotebookCell {
                 identity: rift_protocol::documentation::NotebookCellIdentity::Authored {
@@ -5923,7 +5915,7 @@ class _Hidden(_Alone):
             matches!(
                 &block.source.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("/README.md")
+                    if unit.as_str().ends_with("README.md")
             )
         }));
         assert!(
@@ -5937,7 +5929,7 @@ class _Hidden(_Alone):
             publication
                 .documents
                 .iter()
-                .all(|document| document.unit.0 != unit.to_string())
+                .all(|document| document.unit.as_str() != unit.to_string())
         );
         assert!(publication.documentation.warnings.iter().any(|warning| {
             warning.source == notebook_source
@@ -5968,7 +5960,7 @@ class _Hidden(_Alone):
             matches!(
                 &source.identity.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("/README.md")
+                    if unit.as_str().ends_with("README.md")
             )
         }));
         assert!(documentation.warnings.iter().any(|warning| {
@@ -5977,7 +5969,7 @@ class _Hidden(_Alone):
                 && matches!(
                     &warning.source.source,
                     DocumentationSourceIdentity::Package { unit }
-                        if unit.0.ends_with("/docs/large.txt")
+                        if unit.as_str().ends_with("docs/large.txt")
                 )
         }));
     }
@@ -6009,9 +6001,11 @@ class _Hidden(_Alone):
         .expect("captured bounded library root");
         let publication = analysis.publication();
         let documentation = &publication.documentation;
-        let markdown_unit = format!("rift://source/cargo/beacon/~/{markdown_path}");
-        let rst_unit = format!("rift://source/cargo/beacon/~/{rst_path}");
-        let attached_unit = format!("rift://source/cargo/beacon/~/{attached_path}");
+        let markdown_unit =
+            format!("rift://source?namespace=cargo&package=beacon&path={markdown_path}");
+        let rst_unit = format!("rift://source?namespace=cargo&package=beacon&path={rst_path}");
+        let attached_unit =
+            format!("rift://source?namespace=cargo&package=beacon&path={attached_path}");
 
         assert_eq!(documentation.coverage.selected, 3);
         assert_eq!(documentation.coverage.parsed, 3);
@@ -6020,35 +6014,35 @@ class _Hidden(_Alone):
             matches!(
                 &source.identity.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0 == markdown_unit
+                    if unit.as_str() == markdown_unit
             )
         }));
         assert!(documentation.sources.iter().any(|source| {
             matches!(
                 &source.identity.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0 == rst_unit
+                    if unit.as_str() == rst_unit
             )
         }));
         assert!(documentation.sources.iter().any(|source| {
             matches!(
                 &source.identity.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0 == attached_unit
+                    if unit.as_str() == attached_unit
             )
         }));
         assert!(documentation.blocks.iter().any(|block| {
             matches!(
                 &block.source.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("README.md")
+                    if unit.as_str().ends_with("README.md")
             )
         }));
         assert!(documentation.blocks.iter().any(|block| {
             matches!(
                 &block.source.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("guide.rst")
+                    if unit.as_str().ends_with("guide.rst")
             )
         }));
         assert!(documentation.blocks.iter().any(|block| {
@@ -6056,7 +6050,7 @@ class _Hidden(_Alone):
                 && matches!(
                     &block.source.source,
                     DocumentationSourceIdentity::Package { unit }
-                        if unit.0 == attached_unit
+                        if unit.as_str() == attached_unit
                 )
         }));
     }

@@ -160,11 +160,11 @@ fn position_results_keep_order_without_conflating_physical_and_logical_owner() {
     assert!(!result.is_valid_for(&request));
     result.results.swap(0, 1);
     result.warnings.push(SourceUnavailable::Unavailable {
-        reason: SymbolUnavailableReason::InsufficientCoverage,
+        reason: SymbolUnavailableReason::ReadFailed,
     });
     assert!(
         !result.is_valid_for(&request),
-        "incomplete coverage cannot certify absence"
+        "an unavailable read cannot certify absence"
     );
     result.warnings.clear();
     let unknown_result = json!({"outcome":"missing","position":{"unit":PACKAGE,"line":0,"character":0},"unknown":true});

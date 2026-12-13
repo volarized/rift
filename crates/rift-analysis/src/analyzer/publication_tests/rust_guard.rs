@@ -61,10 +61,9 @@ fn member_pair(source: &str, caller: &str, site: &str, target: Option<&str>) {
         let range = TextRange { start, end };
         let complete = |edge: &rift_protocol::index::StoredEdge| {
             edge.kinds == [kind]
-                && edge
-                    .occurrence
-                    .as_ref()
-                    .is_some_and(|location| location.unit.0 == unit && location.range == range)
+                && edge.occurrence.as_ref().is_some_and(|location| {
+                    location.unit.as_str() == unit && location.range == range
+                })
         };
         let stored = semantics
             .edges()

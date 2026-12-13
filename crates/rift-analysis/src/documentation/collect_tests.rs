@@ -521,7 +521,10 @@ fn package_input_at<'a>(
 ) -> DocumentationInput<'a> {
     let mut record = source(path, text);
     record.identity.source = DocumentationSourceIdentity::Package {
-        unit: rift_protocol::read::SourceUnitId(format!("rift://source/cargo/beacon/~/{path}")),
+        unit: rift_protocol::read::SourceAddress::parse(&format!(
+            "rift://source?namespace=cargo&package=beacon&path={path}"
+        ))
+        .expect("source address"),
     };
     record.origin = SymbolOrigin {
         location: Some(SourceLocationKind::Dependency),
@@ -634,7 +637,7 @@ fn package_sibling_link_resolves_with_exact_source_unit() {
         } if matches!(
             &source.source,
             DocumentationSourceIdentity::Package { unit }
-                if unit.0 == "rift://source/cargo/beacon/~/src/lib.md"
+                if unit.as_str() == "rift://source?namespace=cargo&package=beacon&path=src/lib.md"
         )
     ));
 }

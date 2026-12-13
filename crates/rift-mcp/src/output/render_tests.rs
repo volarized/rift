@@ -6,7 +6,7 @@ use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
     CommitAuthor, DiagnosticContext, Documentation, DocumentationFormat, EdgeKind, ExactKind,
     Extensions, HistoryChange, HistoryCommit, HistoryEdge, Language, PackageIdentity, Pagination,
-    ProjectPath, ReadWarning, RevisionId, Signature, SourceKind, SourceLocationKind, SourceUnitId,
+    ProjectPath, ReadWarning, RevisionId, Signature, SourceAddress, SourceKind, SourceLocationKind,
     Symbol, SymbolFqdn, SymbolHistory, SymbolKind, SymbolLookupHit, SymbolLookupResult,
     SymbolOrigin, SymbolVersionKind, TextRange,
 };
@@ -188,8 +188,8 @@ fn project_path(path: &str) -> ProjectPath {
     ProjectPath(path.to_owned())
 }
 
-fn source_unit(unit: &str) -> SourceUnitId {
-    SourceUnitId(unit.to_owned())
+fn source_unit(unit: &str) -> SourceAddress {
+    SourceAddress::parse(unit).expect("source address")
 }
 
 fn search_result(
@@ -715,7 +715,7 @@ fn a_hit_without_a_place_or_matched_field_writes_no_facts_line() {
 
 #[test]
 fn a_dependency_hit_is_placed_by_its_unit() {
-    let unit = "rift://source/cargo/serde/~/lib.rs";
+    let unit = "rift://source?namespace=cargo&package=serde&path=lib.rs";
     let with_line = SearchHit {
         unit: Some(source_unit(unit)),
         line: Some(3),
@@ -734,10 +734,10 @@ fn a_dependency_hit_is_placed_by_its_unit() {
         &[
             "2 results",
             "\t[1] struct A",
-            "\t\trift://source/cargo/serde/~/lib.rs:3 | name",
+            "\t\trift://source?namespace=cargo&package=serde&path=lib.rs:3 | name",
             "\t\trift://symbol/local/~/rust/app/a#A",
             "\t[2] struct B",
-            "\t\trift://source/cargo/serde/~/lib.rs",
+            "\t\trift://source?namespace=cargo&package=serde&path=lib.rs",
             "\t\trift://symbol/local/~/rust/app/a#B",
         ],
     );
@@ -818,7 +818,9 @@ fn every_exceptional_fact_is_written_in_order() {
     let hit = SearchHit {
         score: Some(1.5),
         distance: Some(1),
-        unit: Some(source_unit("rift://source/cargo/serde/~/lib.rs")),
+        unit: Some(source_unit(
+            "rift://source?namespace=cargo&package=serde&path=lib.rs",
+        )),
         line: Some(3),
         matched_by: vec![MatchedField::Edge],
         ..search_hit(SearchHitTarget::Symbol {
@@ -830,7 +832,7 @@ fn every_exceptional_fact_is_written_in_order() {
         &[
             "1 result",
             "\tstruct A",
-            "\trift://source/cargo/serde/~/lib.rs:3 | edge | score 1.5 | dependency rift://revision/cargo/serde@1.0.0 | generated | deprecated | test | document local",
+            "\trift://source?namespace=cargo&package=serde&path=lib.rs:3 | edge | score 1.5 | dependency rift://revision/cargo/serde@1.0.0 | generated | deprecated | test | document local",
             "\trift://symbol/local/~/rust/app/a#A",
         ],
     );
@@ -1729,7 +1731,9 @@ fn a_symbol_writes_every_line_of_a_symbol_hit_at_its_further_line_indent() {
     let hit = SearchHit {
         score: Some(1.5),
         matched_by: vec![MatchedField::Edge, MatchedField::Name],
-        unit: Some(source_unit("rift://source/cargo/serde/~/lib.rs")),
+        unit: Some(source_unit(
+            "rift://source?namespace=cargo&package=serde&path=lib.rs",
+        )),
         line: Some(3),
         source: Some("struct Config {\n\n    a: u8,\n}".to_owned()),
         change: Some(SymbolChange {
@@ -1755,7 +1759,7 @@ fn a_symbol_writes_every_line_of_a_symbol_hit_at_its_further_line_indent() {
             "",
             "\t\t↳ constructs (providers: static)",
             "\t\t\tstruct Config",
-            "\t\t\tin rift://source/cargo/serde/~/lib.rs:3 | name | score 1.5 | dependency rift://revision/cargo/serde@1.0.0 | generated | deprecated | test | document local",
+            "\t\t\tin rift://source?namespace=cargo&package=serde&path=lib.rs:3 | name | score 1.5 | dependency rift://revision/cargo/serde@1.0.0 | generated | deprecated | test | document local",
             "\t\t\tat rift://symbol/cargo/serde/~/rust/serde#Config",
             "\t\t\tSettings of a run.",
             "\t\t\tmoved | old/lib.rs → new/lib.rs",
@@ -1984,7 +1988,9 @@ fn a_file_hit_writes_its_place_and_the_source_directly_under_it() {
     };
     let by_unit = SearchHit {
         matched_by: vec![MatchedField::Path],
-        unit: Some(source_unit("rift://source/cargo/serde/~/lib.rs")),
+        unit: Some(source_unit(
+            "rift://source?namespace=cargo&package=serde&path=lib.rs",
+        )),
         ..search_hit(SearchHitTarget::File {
             size: 0,
             languages: Vec::new(),
@@ -2001,7 +2007,7 @@ fn a_file_hit_writes_its_place_and_the_source_directly_under_it() {
             "\t[1] src/lib.rs:7 | content | score 3",
             "\t\tline one",
             "\t\tline two",
-            "\t[2] rift://source/cargo/serde/~/lib.rs | path",
+            "\t[2] rift://source?namespace=cargo&package=serde&path=lib.rs | path",
             "\t[3]",
         ],
     );
@@ -2048,7 +2054,7 @@ fn a_documentation_hit_is_headed_by_its_heading_path() {
 fn a_documentation_hit_in_a_package_is_placed_by_its_source_unit() {
     let mut hit = documentation_hit();
     hit.block.source.source = rift_protocol::documentation::DocumentationSourceIdentity::Package {
-        unit: source_unit("rift://source/cargo/serde/~/README.md"),
+        unit: source_unit("rift://source?namespace=cargo&package=serde&path=README.md"),
     };
     let answer = only_page(vec![SearchHit {
         matched_by: vec![MatchedField::Documentation],
@@ -2061,7 +2067,7 @@ fn a_documentation_hit_in_a_package_is_placed_by_its_source_unit() {
         &[
             "1 result",
             "\tGuide",
-            "\trift://source/cargo/serde/~/README.md:1 | documentation",
+            "\trift://source?namespace=cargo&package=serde&path=README.md:1 | documentation",
         ],
     );
 }
@@ -2534,7 +2540,9 @@ fn a_symbol_without_an_identity_shows_its_range_and_a_dependency_hit_its_unit() 
     anonymous.symbol.fqdn = None;
     let mut dependency = symbol_hit();
     dependency.path = None;
-    dependency.unit = Some(source_unit("rift://source/cargo/serde/~/lib.rs"));
+    dependency.unit = Some(source_unit(
+        "rift://source?namespace=cargo&package=serde&path=lib.rs",
+    ));
     dependency.line = 3;
     golden(
         &symbol_result(vec![anonymous, dependency], pagination(0, 1)),
@@ -2544,7 +2552,7 @@ fn a_symbol_without_an_identity_shows_its_range_and_a_dependency_hit_its_unit() 
             "\t\ta.rs:1",
             "\t\t0..9",
             "\t[2] struct A",
-            "\t\trift://source/cargo/serde/~/lib.rs:3",
+            "\t\trift://source?namespace=cargo&package=serde&path=lib.rs:3",
             "\t\trift://symbol/local/~/rust/app/a#A",
         ],
     );
@@ -2993,7 +3001,9 @@ fn a_commit_edge_names_its_path_only_when_it_differs_from_the_hit() {
     ));
     let mut dependency = symbol_hit();
     dependency.path = None;
-    dependency.unit = Some(source_unit("rift://source/cargo/serde/~/lib.rs"));
+    dependency.unit = Some(source_unit(
+        "rift://source?namespace=cargo&package=serde&path=lib.rs",
+    ));
     dependency.history = Some(history(
         vec![version(
             "cccccccc33",
@@ -3142,7 +3152,7 @@ fn syntax_fixture() -> SyntaxFixture {
             .expect("tree revision"),
         declarations: vec![rift_protocol::read::SourceExcerpt {
             span: rift_protocol::read::SourceUnitSpan {
-                unit: SourceUnitId::project("src/config.rs"),
+                unit: SourceAddress::local_file("src/config.rs"),
                 range: range(105, 160),
             },
             text: TEXT.to_owned(),
@@ -3218,7 +3228,11 @@ fn source_symbols(fixture: &SyntaxFixture) -> rift_protocol::mcp_symbol::Symbols
                 .map(|declaration| SymbolContribution {
                     binding: rift_protocol::symbol_read::SymbolContribution {
                         origin: symbol.origin.clone(),
-                        path: declaration.span.unit.project_path().map(ProjectPath),
+                        path: declaration
+                            .span
+                            .unit
+                            .local_path()
+                            .map(|path| ProjectPath(path.to_owned())),
                         unit: None,
                         range: declaration.span.range.clone(),
                         line: 1,
@@ -3543,19 +3557,19 @@ fn diagnostics_follow_the_message_and_the_limit_one_compiler_style_line_each() {
         diagnostic(
             "error",
             Some("E0308"),
-            Some("rift://source/project/src/lib.rs"),
+            Some("rift://source?namespace=local&path=src/lib.rs"),
             (3, 9),
         ),
         diagnostic(
             "warning",
             None,
-            Some("rift://source/project/src/a%20b.rs"),
+            Some("rift://source?namespace=local&path=src/a%20b.rs"),
             (7, 0),
         ),
         diagnostic(
             "hint",
             None,
-            Some("rift://source/project/src/lib.rs"),
+            Some("rift://source?namespace=local&path=src/lib.rs"),
             (0, 0),
         ),
         diagnostic("info", Some("W1"), None, (0, 0)),
@@ -3567,7 +3581,7 @@ fn diagnostics_follow_the_message_and_the_limit_one_compiler_style_line_each() {
             "the provider reported findings",
             "limit diagnostics: 5 over 4",
             "error[E0308] src/lib.rs:3:9: mismatched types\\nexpected `u8`",
-            "warning src/a%20b.rs:7: mismatched types\\nexpected `u8`",
+            "warning src/a b.rs:7: mismatched types\\nexpected `u8`",
             "hint src/lib.rs: mismatched types\\nexpected `u8`",
             "info[W1]: mismatched types\\nexpected `u8`",
             "cause - capability unavailable",
@@ -3581,7 +3595,7 @@ fn diagnostics_follow_the_message_and_the_limit_one_compiler_style_line_each() {
 #[test]
 fn identities_are_written_whole_and_hashes_are_cut() {
     let symbol_fqdn = "rift://symbol/local/~/rust/rift_server/read#ReadService/read_source";
-    let unit = "rift://source/project/packages/@scope/name/package.json";
+    let unit = "rift://source?namespace=local&path=packages/@scope/name/package.json";
     let mut hit = search_hit(symbol_target(Some(symbol_fqdn), "ReadService"));
     hit.unit = Some(source_unit(unit));
     let search = rendered(&only_page(vec![hit]));
@@ -3857,7 +3871,7 @@ fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation()
             },
             source: Some(SourceExcerpt {
                 span: SourceUnitSpan {
-                    unit: SourceUnitId::project("a.rs"),
+                    unit: SourceAddress::local_file("a.rs"),
                     range: span,
                 },
                 text: source.to_owned(),

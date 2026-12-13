@@ -53,13 +53,6 @@ static REGEX_SEARCH_HIT_LAST_REVISION: std::sync::LazyLock<regex::Regex> = std::
         )
         .expect("invalid regex")
 });
-static REGEX_SEARCH_HIT_UNIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-{
-    regex::Regex::new(
-            "^rift://source/[a-z][a-z0-9_.-]{0,127}/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*$",
-        )
-        .expect("invalid regex")
-});
 static REGEX_SYMBOL_FQDN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 {
     regex::Regex::new(
@@ -204,8 +197,8 @@ pub struct PackageIdentity {
     #[validate(length(max = 4_096u64))]
     pub version: String,
 }
-/// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-pub type SourceUnitId = String;
+/// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+pub type SourceAddress = String;
 /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
 /// and is connected through Edge.
 #[serde_with::skip_serializing_none]
@@ -1137,7 +1130,7 @@ pub enum DocumentationSourceIdentity {
     #[default]
     ProjectPath(DocumentationSourceIdentityProjectPath),
     /// A source unit supplied by an exact package adapter.
-    SourceUnitId(DocumentationSourceIdentitySourceUnitId),
+    SourceAddress(DocumentationSourceIdentitySourceAddress),
 }
 impl DocumentationSourceIdentity {
     /// A visible workspace file.
@@ -1148,8 +1141,8 @@ impl DocumentationSourceIdentity {
         })
     }
     /// A source unit supplied by an exact package adapter.
-    pub fn unit_id(unit: String) -> Self {
-        Self::SourceUnitId(DocumentationSourceIdentitySourceUnitId {
+    pub fn address(unit: String) -> Self {
+        Self::SourceAddress(DocumentationSourceIdentitySourceAddress {
             unit,
             ..Default::default()
         })
@@ -1786,11 +1779,8 @@ pub struct SearchHit {
         regex(path = "REGEX_DOCUMENTATION_LICENSE_FILE_PATH")
     )]
     pub path: Option<String>,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    #[validate(
-        length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_UNIT")
-    )]
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
     pub unit: Option<String>,
     /// Shortest edge path to this hit, present when a traversal reached it,
     /// including a hit also matched lexically.
@@ -2304,11 +2294,8 @@ impl<'de> serde::Deserialize<'de> for EdgeKind {
 )]
 #[serde(deny_unknown_fields)]
 pub struct SourceUnitSpan {
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    #[validate(
-        length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_UNIT")
-    )]
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
     pub unit: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -2721,7 +2708,7 @@ pub struct SymbolContribution {
     /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
     /// fails the read that touches them with `content_unavailable`.
     pub path: Option<String>,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: Option<String>,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -2920,7 +2907,7 @@ pub struct CoChangeTruncation {
 pub struct ReadWarning {
     #[default(Some("object_unavailable".to_string()))]
     pub code: Option<String>,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: Option<String>,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -3392,8 +3379,6 @@ pub enum SourceContent {
     /// Source bytes that do not form UTF-8.
     Address2(SourceContentSourceAddress2),
 }
-/// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-pub type SourceAddress = String;
 /// One grammar element in the selected file. Offsets refer to the full file.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
@@ -3869,7 +3854,7 @@ pub struct QuerySymbol {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct QuerySource {
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: String,
     /// Complete lowercase SHA-256 digest of immutable source bytes.
     pub digest: String,
@@ -4209,11 +4194,8 @@ pub struct PackageSearchHit {
     /// The provider's qualified declaration name used for identifier ranking, with its original spelling.
     #[validate(length(min = 1u64, max = 8_192u64))]
     pub qualified_name: String,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    #[validate(
-        length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_UNIT")
-    )]
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
     pub unit: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -4359,7 +4341,7 @@ pub struct PackagePatternDeclaration {
 pub struct PackagePatternHit {
     /// One package as its package manager identifies it.
     pub package: PackageIdentity,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -5460,14 +5442,11 @@ pub struct DocumentationSourceIdentityProjectPath {
     oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields, default)]
-pub struct DocumentationSourceIdentitySourceUnitId {
+pub struct DocumentationSourceIdentitySourceAddress {
     #[default("package".to_string())]
     pub kind: String,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    #[validate(
-        length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_UNIT")
-    )]
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
     pub unit: String,
 }
 /// A valid identifier stored in the notebook.
@@ -6069,7 +6048,7 @@ pub struct PackageSearchItemVariant0 {
     pub symbol: Symbol,
     /// The provider's qualified declaration name used for identifier ranking, with its original spelling.
     pub qualified_name: String,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -6142,7 +6121,7 @@ pub struct PackageSearchItemVariant2 {
     /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
     /// fails the read that touches them with `content_unavailable`.
     pub path: Option<String>,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: Option<String>,
     /// Shortest edge path to this hit, present when a traversal reached it,
     /// including a hit also matched lexically.

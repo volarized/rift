@@ -4522,7 +4522,7 @@ fn registry_conditional_chain_admits_the_authored_nested_module() {
                     .as_str()
                     .ends_with("/crate_root/engines/chosen#Chosen")
                     && declaration.source == "pub struct Chosen;"
-                    && declaration.unit.0.ends_with("/src/engines/chosen.rs")
+                    && declaration.unit.as_str().ends_with("src/engines/chosen.rs")
             }));
         }
         let call = |module: &str| {
@@ -5700,7 +5700,8 @@ fn assert_guarded_module(
     assert_eq!(unit.source, GUARDED_CHILD);
     assert!(unit.source_complete);
     assert!(publication.declarations.iter().any(|row| {
-        row.symbol.as_str().ends_with("/direct#preserved") && row.unit.0.ends_with("/src/direct.rs")
+        row.symbol.as_str().ends_with("/direct#preserved")
+            && row.unit.as_str().ends_with("src/direct.rs")
     }));
     let module = path
         .rsplit('/')

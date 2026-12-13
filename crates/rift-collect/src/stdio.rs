@@ -318,7 +318,8 @@ mod tests {
     use crate::{Coverage, Inventory};
 
     fn fixture_source(filename: &str, text: &str) -> CollectionSource {
-        let unit = SourceUnitId::parse(&format!("rift://source/project/{filename}")).expect("unit");
+        let unit = SourceUnitId::parse(&format!("rift://source?namespace=local&path={filename}"))
+            .expect("unit");
         CollectionSource::new(unit, None, None, filename.into(), text.into()).expect("source")
     }
 

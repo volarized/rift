@@ -35,7 +35,7 @@ fn manifest(root: &Path, revision: &str) -> std::path::PathBuf {
             "context": "c".repeat(64),
             "category": "calls",
             "sources": [{
-                "unit": "rift://source/project/entry.py",
+                "unit": "rift://source?namespace=local&path=entry.py",
                 "path": "entry.py",
                 "filename": "entry.py"
             }]
@@ -214,7 +214,7 @@ async fn jvm_cli_uses_separate_checkpoints_for_syntax_and_lsp() {
             "revision": "a".repeat(64),
             "context": "b".repeat(64),
             "category": "calls",
-            "sources": [{"unit": "rift://source/project/Entry.java", "path": "Entry.java", "filename": "Entry.java"}]
+            "sources": [{"unit": "rift://source?namespace=local&path=Entry.java", "path": "Entry.java", "filename": "Entry.java"}]
         })
         .to_string(),
     )

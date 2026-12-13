@@ -231,9 +231,9 @@ fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity(
     Ok(())
 }
 
-/// Walks `value`, proving every `rift://source/` identity uses a resolver the request can
-/// reach: the project resolver always, and the Cargo resolver when the exact owner or
-/// search scope reaches the packages the global API serves.
+/// Walks `value`, proving every source address names a file the request can reach: a
+/// project file always, and a Cargo package file when the exact owner or search scope reaches
+/// the packages the global API serves.
 fn assert_source_unit_ids_use_served_resolvers(
     value: &Value,
     context: &str,
@@ -241,20 +241,20 @@ fn assert_source_unit_ids_use_served_resolvers(
 ) {
     match value {
         Value::String(text) => {
-            if let Some(rest) = text.strip_prefix("rift://source/") {
-                let qualified_project = rest
-                    .strip_prefix("rift.sources.project/")
-                    .and_then(|path| path.split_once('/'))
-                    .is_some_and(|(selection, source)| {
-                        rift_protocol::identity::SourceDigest::parse(selection).is_ok()
-                            && rift_protocol::identity::SourceDigest::parse(source).is_ok()
-                    });
-                let served = rest.starts_with("project/")
-                    || qualified_project
-                    || (reaches_dependencies && rest.starts_with("cargo/"));
+            if text.starts_with(rift_protocol::identity::SOURCE_ADDRESS_PREFIX) {
+                let namespace = rift_protocol::identity::SourceAddress::parse(text)
+                    .map(|address| address.namespace());
+                let served = matches!(
+                    namespace,
+                    Ok(rift_protocol::identity::SourceNamespace::Local)
+                ) || (reaches_dependencies
+                    && matches!(
+                        namespace,
+                        Ok(rift_protocol::identity::SourceNamespace::Cargo)
+                    ));
                 assert!(
                     served,
-                    "{context} source-unit id must use a served resolver: {text}"
+                    "{context} source address must name a served file: {text}"
                 );
             }
         }
@@ -768,7 +768,7 @@ fn source_units(structured: &Value) -> Vec<String> {
                     };
                     if key == "unit"
                         && let Some(identity) = identity
-                        && identity.starts_with("rift://source/project/")
+                        && identity.starts_with("rift://source?namespace=local&")
                     {
                         found.push(identity.to_owned());
                     } else {
@@ -956,7 +956,8 @@ async fn assert_complete_remote_binding(
     );
     for row in rows {
         let unit = workspace_client::query::iri(row, "unit")?;
-        let (owner, _) = rift_protocol::identity::parse_source_unit_identity(unit)?;
+        let address = rift_protocol::identity::SourceAddress::parse(unit)?;
+        let owner = address.released_path().map(|(owner, _)| owner);
         assert!(
             matches!(owner, Some(rift_protocol::identity::SymbolNamespace::Package { name, .. })
             if name == "demo"),

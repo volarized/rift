@@ -499,9 +499,21 @@ fn static_call_targets_follow_edits_and_held_views_keep_original_occurrences() {
     let edited_view = static_project(&[&edited, &moved_target], 8, Some(&original_view));
     let cold_view = static_project(&[&edited, &moved_target], 8, None);
     for (view, source, expected) in [
-        (&original_view, &original, "rift://source/project/jobs.mjs"),
-        (&edited_view, &edited, "rift://source/project/tasks.mjs"),
-        (&cold_view, &edited, "rift://source/project/tasks.mjs"),
+        (
+            &original_view,
+            &original,
+            "rift://source?namespace=local&path=jobs.mjs",
+        ),
+        (
+            &edited_view,
+            &edited,
+            "rift://source?namespace=local&path=tasks.mjs",
+        ),
+        (
+            &cold_view,
+            &edited,
+            "rift://source?namespace=local&path=tasks.mjs",
+        ),
     ] {
         let call = view
             .static_occurrences()
@@ -759,7 +771,7 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
                     .expect("physical source")
                     .unit()
                     .to_string(),
-                "rift://source/project/src/lib.rs"
+                "rift://source?namespace=local&path=src/lib.rs"
             );
         }
         let input = ModulePlacementInput::project(

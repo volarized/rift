@@ -14,8 +14,8 @@ use rift_protocol::mcp_symbol::{
     SymbolContribution, SymbolResult, SymbolSection, SymbolSections,
 };
 use rift_protocol::read::{
-    ExactKind, PackageIdentity, ProjectPath, RuntimeIdentity, SOURCE_READ_BYTES_MAX, SourceExcerpt,
-    SourceUnitId, SourceUnitSpan, SymbolFqdn, SymbolHistory, SymbolInclude, TextRange,
+    ExactKind, PackageIdentity, ProjectPath, RuntimeIdentity, SOURCE_READ_BYTES_MAX, SourceAddress,
+    SourceExcerpt, SourceUnitSpan, SymbolFqdn, SymbolHistory, SymbolInclude, TextRange,
     TraversalDirection,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
@@ -108,7 +108,7 @@ fn project_sources(reads: &ReadService, declarations: &mut [SymbolContribution])
         declaration.source = binding.path.as_ref().and_then(|path| {
             let text = reads.declaration_source(binding)?;
             excerpt(
-                SourceUnitId::project(&path.0),
+                SourceAddress::local_file(path.0.clone()),
                 &binding.range,
                 text,
                 &mut remaining,
@@ -125,7 +125,7 @@ fn project_sources(reads: &ReadService, declarations: &mut [SymbolContribution])
 }
 
 fn excerpt(
-    unit: SourceUnitId,
+    unit: SourceAddress,
     range: &TextRange,
     text: &str,
     remaining: &mut u64,
@@ -278,7 +278,7 @@ impl<Unit: Ord> ContributionScopes<Unit> {
 }
 
 /// Where a symbol is declared: its path or released unit, and its first line.
-type Place = (Option<ProjectPath>, Option<SourceUnitId>, u64);
+type Place = (Option<ProjectPath>, Option<SourceAddress>, u64);
 
 /// The edges the declarations of one symbol list: every incoming edge of the symbol, since a
 /// reference names the symbol and not one declaration, and for each declaration the outgoing
@@ -411,7 +411,7 @@ fn project_contribution_edges(
     let scopes = ContributionScopes::new(declarations.iter().map(|declaration| {
         let span = declaration.binding.span()?;
         Some((
-            span.unit.0.parse::<rift_core::SourceUnitId>().ok()?,
+            rift_core::SourceUnitId::from_address(&span.unit).ok()?,
             span.range,
         ))
     }));
@@ -1070,7 +1070,7 @@ mod tests {
 
     #[test]
     fn occurrences_outside_a_contribution_do_not_spend_its_budget() {
-        let unit = SourceUnitId::project("lib.rs");
+        let unit = SourceAddress::local_file("lib.rs");
         let scopes = ContributionScopes::new(std::iter::once(Some((
             unit.clone(),
             TextRange { start: 0, end: 2 },

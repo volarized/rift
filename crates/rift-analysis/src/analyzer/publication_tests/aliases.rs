@@ -320,7 +320,7 @@ fn javascript_star_reexport_does_not_forward_a_quoted_default() {
             .all(|edge| {
                 edge.occurrence
                     .as_ref()
-                    .is_some_and(|site| !site.unit.as_str().ends_with("/index.mjs"))
+                    .is_some_and(|site| !site.unit.as_str().ends_with("index.mjs"))
             })
     );
 }
@@ -438,12 +438,12 @@ fn explicit_alias_keeps_defining_object_and_original_export_span() {
     assert!(
         bindings
             .iter()
-            .any(|binding| binding.unit.0.ends_with("/index.mjs"))
+            .any(|binding| binding.unit.as_str().ends_with("index.mjs"))
     );
     assert!(
         bindings
             .iter()
-            .any(|binding| binding.unit.0.ends_with("/index.d.ts")
+            .any(|binding| binding.unit.as_str().ends_with("index.d.ts")
                 && binding.source == "function format(value: string): string;"
                 && TYPESCRIPT[usize::try_from(binding.range.start).expect("binding start")
                     ..usize::try_from(binding.range.end).expect("binding end")]

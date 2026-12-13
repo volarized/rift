@@ -632,13 +632,13 @@ fn released_source_lookup(
         .selector("registry")
         .and_then(|registry| Registry::parse(registry).ok())
         .map(ReleaseOrigin::from);
-    let unit = rift_protocol::identity::released_source_identity(&owner, path).ok()?;
+    let unit = rift_protocol::identity::SourceAddress::released_file(&owner, path).ok()?;
     Some(ReleasedSourceLookup {
         owner,
         revision,
         origin,
         span: rift_protocol::read::SourceUnitSpan {
-            unit: rift_protocol::read::SourceUnitId::parse(&unit).ok()?,
+            unit,
             range: uri
                 .range()
                 .cloned()
@@ -670,7 +670,7 @@ async fn captured_callee_source(
         let Ok(unit) = rift_core::SourceUnitId::for_origin(&origin, callee.path()) else {
             continue;
         };
-        let unit = rift_protocol::read::SourceUnitId(unit.to_string());
+        let unit = unit.address();
         if unit != selected.span.unit {
             continue;
         }
@@ -793,7 +793,7 @@ fn batched_positions(
     let mut asked = HashSet::new();
     for (position_encoding, key) in positions {
         let (Ok(unit), Ok(revision)) = (
-            rift_protocol::read::SourceUnitId::parse(&key.unit),
+            rift_protocol::read::SourceAddress::parse(&key.unit),
             rift_protocol::revision::Revision::parse(&key.revision),
         ) else {
             continue;
@@ -1446,10 +1446,10 @@ fn ranking_identity(hit: &SearchHit) -> Result<DocumentIdentity, RiftError> {
 /// A unit-addressed symbol hit's identity: its source unit and the qualified name its
 /// symbol address encodes.
 fn unit_identity(
-    unit: &rift_protocol::read::SourceUnitId,
+    unit: &rift_protocol::read::SourceAddress,
     symbol_fqdn: &SymbolFqdn,
 ) -> Result<DocumentIdentity, RiftError> {
-    let unit = rift_core::SourceUnitId::parse(&unit.0).map_err(|_| {
+    let unit = rift_core::SourceUnitId::from_address(unit).map_err(|_| {
         errors::mcp::project_hit_unit_invalid()
             .hit(symbol_fqdn.as_str().to_owned())
             .error()
@@ -2170,13 +2170,13 @@ mod tests {
     /// beside no package candidate answers every one of them.
     #[test]
     fn merge_search_ranks_every_kind_of_project_hit() {
-        use rift_protocol::read::{SearchParams, SearchResult, SourceUnitId};
+        use rift_protocol::read::{SearchParams, SearchResult, SourceAddress};
 
         let example: SearchResult = authored_example();
-        let unit = "rift://source/rift.sources.project/src/lib.rs";
+        let unit = "rift://source?namespace=local&path=src/lib.rs";
         let mut unit_hit = example.results[0].clone();
         unit_hit.path = None;
-        unit_hit.unit = Some(SourceUnitId(unit.to_owned()));
+        unit_hit.unit = Some(SourceAddress::parse(unit).expect("source address"));
         let documentation_hit = documentation_hits().remove(0);
         let revision = "9c1d4e7a2b8f03d5e6a1c4b7d9e2f0a3b5c8d1e4";
         let commit_hit: SearchHit = serde_json::from_value(serde_json::json!({
@@ -2270,7 +2270,7 @@ mod tests {
     /// internal error, naming the hit, or its kind when it carries no identity.
     #[test]
     fn merge_search_refuses_a_project_hit_it_cannot_place() {
-        use rift_protocol::read::{SearchParams, SearchResult, SourceUnitId};
+        use rift_protocol::read::{SearchParams, SearchResult, SourceAddress};
 
         let example: SearchResult = authored_example();
         let symbol = &example.results[0];
@@ -2289,7 +2289,7 @@ mod tests {
         }
         let placed = "rift://symbol/local/~/rust/app/config#load_config";
         let with_unit = |hit: SearchHit, unit: &str| SearchHit {
-            unit: Some(SourceUnitId(unit.to_owned())),
+            unit: Some(SourceAddress::parse(unit).expect("source address")),
             ..hit
         };
         let mut pathless = example.results[1].clone();
@@ -2306,7 +2306,10 @@ mod tests {
                 errors::mcp::project_hit_identity_missing::SLUG,
             ),
             (
-                with_unit(symbol.clone(), "not-a-rift-source-uri"),
+                with_unit(
+                    symbol.clone(),
+                    "rift://source?namespace=local&revision=main&path=src/lib.rs",
+                ),
                 placed,
                 errors::mcp::project_hit_unit_invalid::SLUG,
             ),
@@ -2979,7 +2982,7 @@ mod tests {
 
     fn position(name: &str, line: u64) -> super::CalleePosition {
         super::CalleePosition {
-            unit: format!("rift://source/pypi/{name}/~/{name}/core.py"),
+            unit: format!("rift://source?namespace=pypi&package={name}&path={name}/core.py"),
             revision: format!("rift://revision/pypi/{name}@1.0.0"),
             origin: Some(super::Registry::parse("pypi.org").expect("origin").into()),
             line,
@@ -3238,7 +3241,7 @@ mod tests {
         use rift_protocol::read::{Pagination, ReadWarning, SearchHit, SearchParams, SearchResult};
         use serde_json::json;
 
-        let unit = "rift://source/cargo/demo/~/src/lib.rs";
+        let unit = "rift://source?namespace=cargo&package=demo&path=src/lib.rs";
         let package = json!({"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"});
         let hit = |value: serde_json::Value| -> SearchHit {
             serde_json::from_value(value).expect("search hit fixture")
@@ -3318,8 +3321,8 @@ mod tests {
         use rift_protocol::read::{Pagination, SearchHit, SearchParams, SearchResult};
         use serde_json::json;
 
-        let facade = "rift://source/cargo/demo/~/src/facade.rs";
-        let task = "rift://source/cargo/demo/~/src/task.rs";
+        let facade = "rift://source?namespace=cargo&package=demo&path=src/facade.rs";
+        let task = "rift://source?namespace=cargo&package=demo&path=src/task.rs";
         let package = json!({"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"});
         let hit = |value: serde_json::Value| -> SearchHit {
             serde_json::from_value(value).expect("search hit fixture")
@@ -3393,7 +3396,7 @@ mod tests {
         };
         use serde_json::json;
 
-        let unit = "rift://source/cargo/demo/~/src/lib.rs";
+        let unit = "rift://source?namespace=cargo&package=demo&path=src/lib.rs";
         let package = |registry: &str, version: &str| PackageIdentity {
             manager: "cargo".to_owned(),
             registry: registry.to_owned(),

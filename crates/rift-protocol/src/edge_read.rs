@@ -1,7 +1,7 @@
 //! Complete adjacency acquired through the existing global search operation.
 
 use crate::read::{
-    Edge, EdgeKind, PackageIdentity, RuntimeIdentity, SourceUnitId, SourceUnitSpan, Symbol,
+    Edge, EdgeKind, PackageIdentity, RuntimeIdentity, SourceAddress, SourceUnitSpan, Symbol,
     SymbolFqdn, TraversalDirection,
 };
 use crate::symbol_read::{CapturedView, CapturedViewId, SymbolContribution, SymbolFqdns};
@@ -184,7 +184,7 @@ impl EdgeRecordId {
             optional(hasher, value.map(ToString::to_string).as_deref());
         }
         fn span(hasher: &mut sha2::Sha256, span: &SourceUnitSpan) {
-            field(hasher, span.unit.as_str());
+            field(hasher, &span.unit.to_string());
             hasher.update(span.range.start.to_be_bytes());
             hasher.update(span.range.end.to_be_bytes());
         }
@@ -383,7 +383,7 @@ pub struct QuerySymbol {
 #[serde(deny_unknown_fields)]
 pub struct QuerySource {
     /// The physical source owner and path.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// Full digest of the selected physical bytes, including when text is unrequested.
     pub digest: crate::identity::SourceDigest,
     /// Exact UTF-8 text of the selected source unit, absent when unavailable or unrequested.
@@ -480,7 +480,7 @@ pub enum EdgeSearchResult {
 mod tests {
     use super::{EDGE_RECORD_ID_HEX_LEN, EdgeRecordId, EdgeRecordIdentity};
     use crate::identity::SymbolFqdn;
-    use crate::read::{EdgeKind, ExactKind, SourceUnitId, SourceUnitSpan, TextRange};
+    use crate::read::{EdgeKind, ExactKind, SourceAddress, SourceUnitSpan, TextRange};
     use crate::revision::Revision;
 
     const FROM: &str = "rift://symbol/pypi/idna/~/python/idna/codec#Codec";
@@ -492,7 +492,10 @@ mod tests {
 
     fn span(start: u64) -> SourceUnitSpan {
         SourceUnitSpan {
-            unit: SourceUnitId("rift://source/pypi/idna/~/idna/codec.py".to_owned()),
+            unit: SourceAddress::parse(
+                "rift://source?namespace=pypi&package=idna&path=idna/codec.py",
+            )
+            .expect("source address"),
             range: TextRange {
                 start,
                 end: start + 6,
@@ -567,7 +570,7 @@ mod tests {
         let first = edge_id(EDGE);
         assert_eq!(first, edge_id(EDGE));
         assert_eq!(first, "158b56c8");
-        assert_eq!(usage_id(EDGE, EdgeKind::Calls), "6bd5956a");
+        assert_eq!(usage_id(EDGE, EdgeKind::Calls), "cb81e3d9");
         let anonymous = Case { from: "", ..EDGE };
         for id in [first, usage_id(anonymous, EdgeKind::Calls)] {
             assert_eq!(id.len(), EDGE_RECORD_ID_HEX_LEN);

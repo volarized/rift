@@ -630,7 +630,7 @@ pub type ScopedIdentityAnchors = BTreeMap<String, BTreeMap<usize, SymbolFqdn>>;
 /// `unit` is the [`SourceUnitId`] every declaration's binding names, and
 /// `identity_path` is the path segment each [`SymbolFqdn`] embeds after the
 /// language. The project placement files a document under
-/// `rift://source/project/<path>` with the path itself as the identity path;
+/// `rift://source?namespace=local&path=<path>` with the path itself as the identity path;
 /// a dependency placement names the package's own unit and embeds
 /// `<manager>/<name>@<version>/<path>` instead.
 #[derive(Debug, Clone, PartialEq)]
@@ -731,7 +731,7 @@ impl DocumentPlacement {
         }
     }
 
-    /// The project placement: `rift://source/project/<path>` with the path itself.
+    /// The project placement: `rift://source?namespace=local&path=<path>` with the path itself.
     ///
     /// # Errors
     ///
@@ -1460,7 +1460,7 @@ fn enclosing_ordinal(latest: Option<&crate::SyntaxSymbol>, symbol: &crate::Synta
 
 /// Mints one syntax document's project source-unit identity.
 ///
-/// The spelling is `rift://source/project/<escaped path>`, the identity every
+/// The spelling is `rift://source?namespace=local&path=<escaped path>`, the identity every
 /// project-tree Contribution carries, so a consumer joining another provider's
 /// facts to this document addresses the same unit.
 ///
@@ -1966,7 +1966,7 @@ mod tests {
         );
         assert_eq!(
             spawn.source().map(|binding| binding.unit().to_string()),
-            Some("rift://source/cargo/tokio/~/src/lib.rs".to_owned())
+            Some("rift://source?namespace=cargo&package=tokio&path=src/lib.rs".to_owned())
         );
         assert_eq!(
             spawn.origin().location(),

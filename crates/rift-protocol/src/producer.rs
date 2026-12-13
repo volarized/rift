@@ -13,7 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::read::{
-    EdgeDerivation, EdgeKind, ExactKind, Extensions, Language, SourceUnitId, SourceUnitSpan,
+    EdgeDerivation, EdgeKind, ExactKind, Extensions, Language, SourceAddress, SourceUnitSpan,
     SymbolFqdn, TextRange,
 };
 
@@ -307,7 +307,7 @@ pub struct ProducerOccurrence {
     /// The symbol the source names.
     pub symbol: SymbolFqdn,
     /// The unit carrying the occurrence.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// The occurrence's byte range inside `unit`.
     pub range: TextRange,
 }

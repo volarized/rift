@@ -98,7 +98,7 @@ fn typescript_secondary_aliases_keep_repeated_conditional_properties() {
 
 fn assert_branch_properties(
     found: &PackagePublication,
-    unit: &rift_protocol::read::SourceUnitId,
+    unit: &rift_protocol::read::SourceAddress,
     source: &str,
     alias: &str,
     spellings: &[&str],
