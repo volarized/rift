@@ -3301,6 +3301,63 @@ export function leaf() {}",
 }
 
 #[test]
+fn captured_static_replay_follows_an_installed_package_entry_language() {
+    const IMPORTER: (&str, &str) = (
+        "src/app.ts",
+        "import { run } from \"pkg\";\nexport function go() { run(); }\n",
+    );
+    const APP: (&str, &str) = (
+        "package.json",
+        "{\"name\":\"app\",\"dependencies\":{\"pkg\":\"^1\"}}",
+    );
+    let parsed = parse_sources(&[IMPORTER]);
+    let mut previous: Option<std::sync::Arc<super::StaticReplay>> = None;
+    // Only the installed manifest changes: the importer's source and syntax stay the same.
+    for (entry, target) in [
+        ("./entry.js", "rift://symbol/npm/pkg/~/javascript/pkg#run"),
+        ("./entry.ts", "rift://symbol/npm/pkg/~/typescript/pkg#run"),
+    ] {
+        let manifest = format!("{{\"name\":\"pkg\",\"exports\":\"{entry}\"}}");
+        let metadata = [APP, ("node_modules/pkg/package.json", manifest.as_str())];
+        let cold = resolution_from_parsed(
+            "typescript",
+            &[IMPORTER],
+            &metadata,
+            WORK_MAX,
+            &parsed,
+            &resolve_unshared,
+        );
+        let mut warm = resolution_from_parsed(
+            "typescript",
+            &[IMPORTER],
+            &metadata,
+            WORK_MAX,
+            &parsed,
+            &|graph, documents, namespace, work_max| {
+                super::resolve_reusing(
+                    graph,
+                    documents,
+                    &[],
+                    namespace,
+                    work_max,
+                    previous.as_deref(),
+                )
+            },
+        );
+        let replay = warm.replay.take();
+        assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "{entry}");
+        assert!(
+            warm.external
+                .iter()
+                .any(|occurrence| occurrence.target.as_str() == target),
+            "{entry}: {:?}",
+            warm.external
+        );
+        previous = replay;
+    }
+}
+
+#[test]
 fn captured_static_replay_rechecks_targets_in_the_new_provider_revision() {
     const SOURCES: [(&str, &str); 3] = [
         (

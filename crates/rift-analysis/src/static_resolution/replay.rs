@@ -321,7 +321,7 @@ impl Source {
 #[derive(Debug, PartialEq, Eq)]
 struct JavaScriptContext {
     modules: ModuleContext,
-    dependencies: Vec<(String, BTreeMap<String, String>)>,
+    owners: super::external::JavaScriptOwners,
 }
 
 /// Rust resolution indexes crate names and members across the selected Rust files. Reuse
@@ -1012,7 +1012,7 @@ impl<'index, 'source> Replay<'index, 'source> {
     ) -> Self {
         let javascript = JavaScriptContext {
             modules: index.javascript.context(),
-            dependencies: index.owners.javascript_dependencies().to_vec(),
+            owners: index.owners.javascript_owners(),
         };
         let rust = no_shared_sources
             .then(|| RustContext::captured(namespace))

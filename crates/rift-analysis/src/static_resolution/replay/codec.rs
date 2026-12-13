@@ -104,7 +104,7 @@ impl StaticReplay {
         match language? {
             language if language.is_ecmascript() => *self.portable_javascript.get_or_init(|| {
                 let context = self.javascript.as_ref()?;
-                digest_json(&(context.modules.witness(), &context.dependencies))
+                digest_json(&(context.modules.witness(), &context.owners))
             }),
             ShippedLanguage::Rust => *self.portable_rust.get_or_init(|| {
                 let context = self.rust.as_ref()?;
