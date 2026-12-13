@@ -67,7 +67,7 @@ impl ReadService {
     ) -> Result<rift_protocol::symbol_read::SymbolCandidatesResult, RiftError> {
         use rift_protocol::symbol_read::{SymbolCandidatesResult, SymbolUnavailableReason};
         self.accept_revision(request.revision.as_ref())?;
-        let catalog = match self.index.symbol_candidates(&request.fqdn) {
+        let catalog = match self.index.symbol_candidates(request) {
             Ok(catalog) => catalog,
             Err(error) if error.slug() == errors::server::read_unavailable::SLUG => {
                 return Ok(SymbolCandidatesResult::unavailable(

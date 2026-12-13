@@ -2,9 +2,9 @@
 
 use rift_core::{Contribution, ContributionKey, ContributionReference, SymbolRecord};
 use rift_protocol::{
-    identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolAddress, SymbolFqdn},
+    identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolFqdn},
     read::{SourceLocation, TextRange},
-    symbol_read::SymbolBinding,
+    symbol_read::{SymbolBinding, SymbolCandidatesParams},
 };
 use rift_provider::{
     CandidateContribution, NormalizedGraph, SymbolAssembler, SymbolCandidateCatalog,
@@ -19,14 +19,17 @@ mod directory;
 pub(in crate::workspace) use directory::CandidateReads;
 
 impl WorkspaceIndex {
-    /// Retains every matching contribution before response bounds and source selection.
+    /// Retains the contributions `request`'s address names and its binding and source
+    /// select, before response bounds.
     ///
     /// # Errors
-    /// Returns the original provider or identity failure when candidate metadata cannot be established.
+    /// Returns the original provider or identity failure when the metadata of a selected
+    /// candidate cannot be established.
     pub fn symbol_candidates(
         &self,
-        address: &SymbolAddress,
+        request: &SymbolCandidatesParams,
     ) -> Result<SymbolCandidateCatalog, RiftError> {
+        let address = &request.fqdn;
         // The declaration inventory the publication prepared for its reads carries the
         // coverage; a candidate read never walks the workspace again.
         let complete = !self.inventory_partial()
@@ -38,27 +41,31 @@ impl WorkspaceIndex {
                 .semantic_language_complete(&address.language());
         let graph = self.normalized_graph();
         let positions = self.candidate_reads.positions(graph, address)?;
-        catalog(graph, address, &positions, complete, &self.files)
+        catalog(graph, request, &positions, complete, &self.files)
     }
 }
 
-/// Candidates of the records at `positions`, the current records `address` names.
+/// Candidates `request` selects among the records at `positions`, the current records its
+/// address names.
 fn catalog(
     graph: &NormalizedGraph,
-    address: &SymbolAddress,
+    request: &SymbolCandidatesParams,
     positions: &[usize],
     complete: bool,
     files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
 ) -> Result<SymbolCandidateCatalog, RiftError> {
-    let (rows, grouped) = contributions(graph, address, positions, files)?;
+    let (rows, grouped) = contributions(graph, request, positions, files)?;
     Ok(SymbolCandidateCatalog::new(rows, complete && grouped))
 }
 
-/// The candidate contributions of the records at `positions`, and whether every record
-/// established at least one candidate group.
+/// The candidate contributions `request` selects among the records at `positions`, and
+/// whether every record holds at least one contribution with facts.
+///
+/// Binding and source selection precede grouping and assembly, so an unselected
+/// contribution never fails the read.
 fn contributions(
     graph: &NormalizedGraph,
-    address: &SymbolAddress,
+    request: &SymbolCandidatesParams,
     positions: &[usize],
     files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
 ) -> Result<(Vec<CandidateContribution>, bool), RiftError> {
@@ -72,13 +79,14 @@ fn contributions(
         record_namespace(graph, position, owner)?;
         let members = graph
             .record_contributions(position)
-            .filter(|row| row.facts().is_some());
-        let groups = candidate_groups(owner, members, files)?;
-        if groups.is_empty() {
+            .filter(|row| row.facts().is_some())
+            .collect::<Vec<_>>();
+        if members.is_empty() {
             complete = false;
+            continue;
         }
-        for (binding, members) in groups {
-            append_group(graph, owner, address, binding, &members, files, &mut rows)?;
+        for (binding, members) in candidate_groups(owner, &members, files, request)? {
+            append_group(graph, owner, request, binding, &members, files, &mut rows)?;
         }
     }
     Ok((rows, complete))
@@ -91,12 +99,14 @@ enum CandidateGroup {
     Member(ContributionReference),
 }
 type Group<'graph> = ((SymbolBinding, CandidateGroup), Vec<&'graph Contribution>);
+/// Groups the members `request`'s binding selects. Grouping weighs every member, so a
+/// selected candidate keeps the identity an unselected read gives it.
 fn candidate_groups<'graph>(
     owner: &SymbolFqdn,
-    members: impl Iterator<Item = &'graph Contribution>,
+    members: &[&'graph Contribution],
     files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
+    request: &SymbolCandidatesParams,
 ) -> Result<Vec<Group<'graph>>, RiftError> {
-    let members = members.collect::<Vec<_>>();
     // A TypeScript source anchored under a JavaScript owner carries the resolver's
     // established declaration alias. Keep its overloads with that implementation.
     let typescript = owner.language().name == "typescript"
@@ -106,7 +116,7 @@ fn candidate_groups<'graph>(
                 .is_some_and(|facts| source_language(member, facts, files).name == "typescript")
         });
     let mut declarations = BTreeMap::<SymbolBinding, (usize, usize, bool)>::new();
-    for member in &members {
+    for member in members {
         let counts = declarations
             .entry(member.candidate_binding().cloned().unwrap_or_default())
             .or_default();
@@ -118,8 +128,15 @@ fn candidate_groups<'graph>(
         }
     }
     let mut groups = BTreeMap::<_, Vec<_>>::new();
-    for member in &members {
+    for member in members {
         let binding = member.candidate_binding().cloned().unwrap_or_default();
+        if request
+            .binding
+            .as_ref()
+            .is_some_and(|selected| selected != &binding)
+        {
+            continue;
+        }
         let kind = member
             .facts()
             .map(|facts| facts.kind().0.as_str())
@@ -131,7 +148,12 @@ fn candidate_groups<'graph>(
             (_, _) if typescript && typescript_merge(kind, declarations[&binding]) => {
                 CandidateGroup::Merged
             }
-            _ => CandidateGroup::Source(source_address(member)?.to_string()),
+            _ => match source_address(member) {
+                Ok(uri) => CandidateGroup::Source(uri.to_string()),
+                // A source-selected read cannot select a source without an address.
+                Err(_) if request.source.is_some() => continue,
+                Err(error) => return Err(error),
+            },
         };
         groups
             .entry((binding, independent))
@@ -153,12 +175,30 @@ fn typescript_merge(kind: &str, (classes, enums, functions): (usize, usize, bool
 fn append_group(
     graph: &NormalizedGraph,
     owner: &SymbolFqdn,
-    address: &SymbolAddress,
+    request: &SymbolCandidatesParams,
     (binding, _): (SymbolBinding, CandidateGroup),
     members: &[&Contribution],
     files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
     rows: &mut Vec<CandidateContribution>,
 ) -> Result<(), RiftError> {
+    let mut sources = Vec::with_capacity(members.len());
+    for member in members {
+        let Some(source_facts) = member.facts() else {
+            continue;
+        };
+        let uri = match source_address(member) {
+            Ok(uri) if selects_coordinates(request, &uri) => uri,
+            Ok(_) => continue,
+            // A source-selected read cannot select a source without an address.
+            Err(_) if request.source.is_some() => continue,
+            Err(error) => return Err(error),
+        };
+        sources.push((*member, source_facts, uri));
+    }
+    if sources.is_empty() {
+        return Ok(());
+    }
+    // The identity and facts weigh every member of the group, selected or not.
     let mut keys = members
         .iter()
         .map(|member| member.key().clone())
@@ -180,15 +220,11 @@ fn append_group(
     let facts = assembled
         .facts()
         .ok_or_else(|| rift_error::errors::index::workspace_provider().error())?;
-    for member in members {
-        let Some(source_facts) = member.facts() else {
-            continue;
-        };
-        let uri = source_address(member)?;
+    for (member, source_facts, uri) in sources {
         rows.push(
             CandidateContribution::new(
                 identity.clone(),
-                address.clone(),
+                request.fqdn.clone(),
                 uri,
                 source_facts,
                 member.origin(),
@@ -199,6 +235,18 @@ fn append_group(
         );
     }
     Ok(())
+}
+
+/// Whether `uri` names the namespace, target and range `request`'s source selects. The
+/// catalog checks the context selectors a local source gains once it is read in context.
+fn selects_coordinates(request: &SymbolCandidatesParams, uri: &SourceAddress) -> bool {
+    request.source.as_ref().is_none_or(|selected| {
+        selected.namespace() == uri.namespace()
+            && selected.target() == uri.target()
+            && selected
+                .range()
+                .is_none_or(|range| uri.range() == Some(range))
+    })
 }
 
 fn source_language<'source>(
