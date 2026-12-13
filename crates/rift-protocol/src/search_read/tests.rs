@@ -9,7 +9,7 @@ fn search_selection_failures_preserve_existing_typed_causes() {
         SymbolUnavailableReason::IndexPreparing,
         SymbolUnavailableReason::ReadFailed,
         SymbolUnavailableReason::CorruptPublication,
-        SymbolUnavailableReason::InsufficientCoverage,
+        SymbolUnavailableReason::NoResultsFound,
         SymbolUnavailableReason::ViewExpired,
         SymbolUnavailableReason::ViewContext,
     ] {

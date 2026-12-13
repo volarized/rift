@@ -2,7 +2,7 @@
 
 use rift_error::{RiftError, errors};
 use rift_protocol::{
-    identity::{SymbolAddress, SymbolNamespace, SymbolPath},
+    identity::{SymbolAddress, SymbolFqdn, SymbolNamespace, SymbolPath},
     read::Language,
 };
 use rift_syntax::EcmaScriptExtension;
@@ -15,9 +15,35 @@ pub(in crate::analyzer) fn symbol_address(
     path: &SymbolPath,
 ) -> Result<SymbolAddress, RiftError> {
     namespace.validate()?;
+    project(namespace, language, path)
+}
+
+/// Whether an established owner has a public address. A file-keyed owner has one only in a
+/// language whose module is its file; the document keys of other languages have none.
+pub(in crate::analyzer) fn has_public_address(owner: &SymbolFqdn) -> bool {
+    let (_, language, path) = owner.parts();
+    !path.is_file() || file_is_module(&language)
+}
+
+/// Whether `language` names a module by its file path.
+fn file_is_module(language: &Language) -> bool {
+    ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript)
+}
+
+/// The public address of an established owner. Its registry plays no part in the address.
+pub(in crate::analyzer) fn owner_address(owner: &SymbolFqdn) -> Result<SymbolAddress, RiftError> {
+    let (namespace, language, path) = owner.parts();
+    project(&namespace, &language, &path)
+}
+
+fn project<Registry>(
+    namespace: &SymbolNamespace<Registry>,
+    language: &Language,
+    path: &SymbolPath,
+) -> Result<SymbolAddress, RiftError> {
     let mut module = path.module().to_vec();
     if path.is_file() {
-        if !ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript) {
+        if !file_is_module(language) {
             return errors::analysis::package_input_identity_invalid().fail();
         }
         let file = module
@@ -100,6 +126,20 @@ mod tests {
     }
 
     use std::collections::BTreeSet;
+
+    #[test]
+    fn an_owner_projects_to_the_address_its_registered_namespace_does() {
+        let language = Language::from_identity_segment("typescript").expect("language");
+        let path = SymbolPath::file("lib/index.ts", vec!["open".into()]);
+        let owner = SymbolNamespace::registry_package("npm", "registry.npmjs.org", "@scope/demo")
+            .expect("owner");
+        let identity = rift_protocol::identity::SymbolFqdn::new(owner.clone(), &language, &path)
+            .expect("identity");
+        assert_eq!(
+            owner_address(&identity).expect("owner address"),
+            symbol_address(&owner, &language, &path).expect("public address")
+        );
+    }
 
     #[test]
     fn producer_normalizes_python_names_and_ecmascript_file_modules() {

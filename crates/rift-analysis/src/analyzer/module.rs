@@ -1,7 +1,7 @@
 //! Logical Python placement from accepted import roots, preserving original source paths.
 
 mod address;
-pub(super) use address::symbol_address;
+pub(super) use address::{has_public_address, owner_address, symbol_address};
 
 use rift_syntax::ShippedLanguage;
 use std::{

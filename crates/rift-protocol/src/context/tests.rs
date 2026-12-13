@@ -114,7 +114,7 @@ fn pins_conflict_before_catalog_selection_and_top_level_revision_requires_one_ow
     for (failure, reason) in [
         (
             SelectionUnavailable::Ambiguous,
-            SymbolUnavailableReason::InsufficientCoverage,
+            SymbolUnavailableReason::NoResultsFound,
         ),
         (
             SelectionUnavailable::Conflicting,
@@ -129,12 +129,12 @@ fn pins_conflict_before_catalog_selection_and_top_level_revision_requires_one_ow
             SymbolUnavailableReason::ViewContext,
         ),
         (
-            SelectionUnavailable::InsufficientCoverage,
-            SymbolUnavailableReason::InsufficientCoverage,
+            SelectionUnavailable::EvidenceAbsent,
+            SymbolUnavailableReason::NoResultsFound,
         ),
         (
             SelectionUnavailable::Bound,
-            SymbolUnavailableReason::InsufficientCoverage,
+            SymbolUnavailableReason::NoResultsFound,
         ),
     ] {
         assert_eq!(failure.reason(), reason);
@@ -202,7 +202,7 @@ fn discovery_keeps_compatible_artifacts_and_exact_addresses_select_the_artifact(
     assert_eq!(catalog[0].accept_source(&address), Ok(()));
     assert_eq!(
         GlobalContext::default().select_exact(&address, &catalog, &[]),
-        Err(SelectionUnavailable::InsufficientCoverage)
+        Err(SelectionUnavailable::EvidenceAbsent)
     );
     assert_eq!(
         GlobalContext::default().select_exact(&address, &catalog, &native),

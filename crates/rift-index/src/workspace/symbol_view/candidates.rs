@@ -12,8 +12,11 @@ use rift_provider::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
-use super::super::{IndexedFile, ProjectPath, WorkspaceIndex, WorkspaceSymbolView};
+use super::super::{IndexedFile, ProjectPath, WorkspaceIndex};
 use rift_error::RiftError;
+
+mod directory;
+pub(in crate::workspace) use directory::CandidateReads;
 
 impl WorkspaceIndex {
     /// Retains every matching contribution before response bounds and source selection.
@@ -24,73 +27,73 @@ impl WorkspaceIndex {
         &self,
         address: &SymbolAddress,
     ) -> Result<SymbolCandidateCatalog, RiftError> {
+        // The declaration inventory the publication prepared for its reads carries the
+        // coverage; a candidate read never walks the workspace again.
         let complete = !self.inventory_partial()
             && self
-                .symbol_coverage()
+                .symbol_declarations
+                .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
+                .as_ref()
+                .map_err(Clone::clone)?
                 .semantic_language_complete(&address.language());
-        catalog(
-            self.normalized_graph(),
-            &address.language().name,
-            Some(address),
-            complete,
-            &self.files,
-        )
+        let graph = self.normalized_graph();
+        let positions = self.candidate_reads.positions(graph, address)?;
+        catalog(graph, address, &positions, complete, &self.files)
     }
 
-    /// Candidates of every symbol in `language`, the targets a static call can reach.
+    /// Candidates of every symbol in `language`, the targets a static use can reach.
     pub(crate) fn occurrence_candidates(
         &self,
         language: &str,
     ) -> Result<SymbolCandidateCatalog, RiftError> {
-        catalog(self.normalized_graph(), language, None, false, &self.files)
+        let graph = self.normalized_graph();
+        let mut rows = Vec::new();
+        for position in 0..graph.record_count() {
+            let Some((_, Some(owner))) = graph.record_state(position) else {
+                continue;
+            };
+            if owner.language().name != language {
+                continue;
+            }
+            let address = rift_analysis::PackageAnalyzer::symbol_address(
+                &record_namespace(graph, position, owner)?,
+                &owner.language(),
+                &owner.path(),
+            )?;
+            rows.extend(contributions(graph, &address, &[position], &self.files)?.0);
+        }
+        Ok(SymbolCandidateCatalog::new(rows, false))
     }
 }
 
-impl WorkspaceSymbolView {
-    /// Reads candidate metadata from this immutable publication, without consulting live files.
-    ///
-    /// # Errors
-    /// Returns the provider or identity failure when candidate metadata cannot be established.
-    pub fn symbol_candidates(
-        &self,
-        address: &SymbolAddress,
-    ) -> Result<SymbolCandidateCatalog, RiftError> {
-        catalog(
-            self.normalized_graph(),
-            &address.language().name,
-            Some(address),
-            self.identity_complete
-                && self
-                    .declarations
-                    .semantic_language_complete(&address.language()),
-            &self.files,
-        )
-    }
-}
-
+/// Candidates of the records at `positions`, the current records `address` names.
 fn catalog(
     graph: &NormalizedGraph,
-    language: &str,
-    address: Option<&SymbolAddress>,
-    mut complete: bool,
+    address: &SymbolAddress,
+    positions: &[usize],
+    complete: bool,
     files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
 ) -> Result<SymbolCandidateCatalog, RiftError> {
+    let (rows, grouped) = contributions(graph, address, positions, files)?;
+    Ok(SymbolCandidateCatalog::new(rows, complete && grouped))
+}
+
+/// The candidate contributions of the records at `positions`, and whether every record
+/// established at least one candidate group.
+fn contributions(
+    graph: &NormalizedGraph,
+    address: &SymbolAddress,
+    positions: &[usize],
+    files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
+) -> Result<(Vec<CandidateContribution>, bool), RiftError> {
+    let mut complete = true;
     let mut rows = Vec::new();
-    for position in 0..graph.record_count() {
+    for &position in positions {
         let Some((_, Some(owner))) = graph.record_state(position) else {
             continue;
         };
-        if owner.language().name != language {
-            continue;
-        }
-        let public = rift_analysis::PackageAnalyzer::symbol_address(
-            &record_namespace(graph, position, owner)?,
-            &owner.language(),
-            &owner.path(),
-        )?;
-        if address.is_some_and(|address| &public != address) {
-            continue;
-        }
+        // A package owner names exactly one registry among its contributions.
+        record_namespace(graph, position, owner)?;
         let members = graph
             .record_contributions(position)
             .filter(|row| row.facts().is_some());
@@ -99,10 +102,10 @@ fn catalog(
             complete = false;
         }
         for (binding, members) in groups {
-            append_group(graph, owner, &public, binding, &members, files, &mut rows)?;
+            append_group(graph, owner, address, binding, &members, files, &mut rows)?;
         }
     }
-    Ok(SymbolCandidateCatalog::new(rows, complete))
+    Ok((rows, complete))
 }
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]

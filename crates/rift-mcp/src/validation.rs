@@ -592,30 +592,6 @@ impl LocalIndexPreparation {
             edges: self.progress.edges(),
         }
     }
-
-    pub(crate) fn warning(&self) -> Option<ReadWarning> {
-        if self.total.is_some_and(|total| self.prepared >= total) {
-            return None;
-        }
-        Some(ReadWarning::LocalIndexPreparing {
-            prepared: u64::try_from(self.prepared).unwrap_or(u64::MAX),
-            total: self
-                .total
-                .map(|total| u64::try_from(total).unwrap_or(u64::MAX)),
-            ready_in: None,
-            detail: "selected local files are still being prepared".to_owned(),
-        })
-    }
-
-    /// The answer of a read that needs every selected file, carrying how far preparation
-    /// has come.
-    pub(crate) fn unavailable(&self) -> rift_protocol::search_read::SearchUnavailable {
-        rift_protocol::search_read::SearchUnavailable::Unavailable {
-            reason: rift_protocol::symbol_read::SymbolUnavailableReason::IndexPreparing,
-            view: None,
-            warnings: self.warning().into_iter().collect(),
-        }
-    }
 }
 
 fn publication_map(
@@ -634,9 +610,6 @@ fn publication_map(
             },
         )
     });
-    if let Some(warning) = preparation.and_then(LocalIndexPreparation::warning) {
-        map.warnings.push(warning);
-    }
     // A complete map built before the dependency context is known lists no package of it.
     // The publication that carries the known context starts with no map, so this one is
     // never served past the pending window.
@@ -12273,8 +12246,8 @@ pub(crate) mod tests {
         ));
         // Occurrence reads capture the new resolver observations, so a publication accepted
         // under the previous context no longer matches.
-        let (_, before) = crate::server::candidates::symbol::local_scope(&known.reads)?;
-        let (_, after) = crate::server::candidates::symbol::local_scope(&twin.reads)?;
+        let before = known.reads.local_context()?;
+        let after = twin.reads.local_context()?;
         assert!(before.inputs().inputs().next().is_some());
         assert_ne!(before.inputs(), after.inputs());
         Ok(())
@@ -15537,41 +15510,5 @@ pub(crate) mod tests {
             published_facts(stable_candidate(root, 0)?.as_ref())?
         );
         Ok(())
-    }
-
-    #[test]
-    fn test_local_index_preparation_unavailable_carries_prepared_and_total_files() {
-        use crate::validation::LocalIndexPreparation;
-        use rift_protocol::read::ReadWarning;
-        use rift_protocol::search_read::SearchUnavailable;
-        use rift_protocol::symbol_read::SymbolUnavailableReason;
-        let preparation = LocalIndexPreparation {
-            prepared: 3,
-            total: Some(8),
-            source_paths: Arc::default(),
-            other_paths: Arc::default(),
-            map_source_paths: Arc::default(),
-            map_text_paths: Arc::default(),
-            progress: Arc::default(),
-        };
-        let SearchUnavailable::Unavailable {
-            reason,
-            view,
-            warnings,
-        } = preparation.unavailable();
-        assert_eq!(reason, SymbolUnavailableReason::IndexPreparing);
-        assert!(view.is_none());
-        assert!(
-            matches!(
-                warnings.as_slice(),
-                [ReadWarning::LocalIndexPreparing {
-                    prepared: 3,
-                    total: Some(8),
-                    ready_in: None,
-                    ..
-                }]
-            ),
-            "one local preparation warning carries the counts: {warnings:?}"
-        );
     }
 }

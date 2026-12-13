@@ -92,6 +92,60 @@ pub struct ServerIndexStatus {
     pub edges: Option<u64>,
 }
 
+impl ServerIndexStatus {
+    /// The index work as an operator reads it, with `number` spelling the counts: the phase
+    /// with its file progress, the recent rate, the time left at that rate, and the last
+    /// completed sync step, as in `preparing 512/2,944 files, 38 files/s, ~1m 04s`.
+    #[must_use]
+    pub fn progress_text(&self, number: fn(u64) -> String) -> String {
+        let phase = self.phase.map_or("indexing", |phase| match phase {
+            IndexPhase::Discovering => "discovering",
+            IndexPhase::Preparing => "preparing",
+            IndexPhase::Assembling => "assembling",
+            IndexPhase::Publishing => "publishing",
+        });
+        let mut parts = vec![match (self.prepared, self.total) {
+            (Some(prepared), Some(total)) => {
+                format!("{phase} {}/{} files", number(prepared), number(total))
+            }
+            (Some(prepared), None) => format!("{phase} {} files", number(prepared)),
+            (None, _) => phase.to_owned(),
+        }];
+        match self.files_per_second {
+            Some(0) => parts.push("<1 files/s".to_owned()),
+            Some(rate) => parts.push(format!("{} files/s", number(rate))),
+            None => {}
+        }
+        if let Some(seconds) = self.remaining_seconds {
+            parts.push(format!("~{}", time_left(seconds)));
+        }
+        if let Some(step) = self.step {
+            parts.push(
+                match step {
+                    IndexSyncStep::SourcePrepared => "source prepared",
+                    IndexSyncStep::DocumentationWritten => "documentation written",
+                    IndexSyncStep::SourceIndexed => "source indexed",
+                }
+                .to_owned(),
+            );
+        }
+        parts.join(", ")
+    }
+}
+
+/// `seconds` as `42s`, `1m 04s`, or `2h 05m`.
+fn time_left(seconds: u64) -> String {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 60 * MINUTE;
+    if seconds >= HOUR {
+        format!("{}h {:02}m", seconds / HOUR, seconds % HOUR / MINUTE)
+    } else if seconds >= MINUTE {
+        format!("{}m {:02}s", seconds / MINUTE, seconds % MINUTE)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
 /// What a server's index work does now.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

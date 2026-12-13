@@ -129,6 +129,33 @@ impl Records {
         }
     }
 
+    /// The root shared with every layout that carries it, and the records added after it.
+    pub(super) fn segments(&self) -> (&Arc<Vec<SymbolRecord>>, &[SymbolRecord]) {
+        match self {
+            Self::Dense(rows) => (rows, &[]),
+            Self::Carried(set) => (&set.root, &set.added),
+        }
+    }
+
+    /// Current position of the root or added record at `offset`, absent when this layout
+    /// dropped it.
+    pub(super) fn position_of(&self, root: bool, offset: usize) -> Option<usize> {
+        match self {
+            Self::Dense(rows) => (root && offset < rows.len()).then_some(offset),
+            Self::Carried(set) => {
+                let mut start = 0;
+                for run in &set.runs {
+                    let held = run.first..run.first + (run.end - start);
+                    if run.root == root && held.contains(&offset) {
+                        return Some(start + (offset - run.first));
+                    }
+                    start = run.end;
+                }
+                None
+            }
+        }
+    }
+
     pub(super) fn as_slice(&self) -> &[SymbolRecord] {
         match self {
             Self::Dense(rows) => rows,
@@ -312,6 +339,16 @@ mod tests {
         assert!(next.carry(2).is_some());
         let next = next.finish();
         assert!(next.borrowed_layout());
+        assert!(std::sync::Arc::ptr_eq(next.segments().0, root.segments().0));
+        assert_eq!(next.segments().1.len(), 1);
+        assert_eq!(
+            [next.position_of(true, 0), next.position_of(false, 0)],
+            [Some(0), Some(1)]
+        );
+        assert_eq!(next.position_of(true, 2), Some(2));
+        assert_eq!(next.position_of(true, 1), None);
+        assert_eq!(root.position_of(true, 1), Some(1));
+        assert_eq!(root.position_of(false, 0), None);
         assert_eq!(
             next.at(0).expect("group").contributions(),
             [key(2, "a"), key(2, "b")]

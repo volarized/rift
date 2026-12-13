@@ -2,6 +2,15 @@ pub use rift_analysis::{EDGES_MAX, Edge, EdgeStore};
 
 mod occurrences;
 
+/// Claims of language engines and servers for one read, with the coverage each established.
+#[derive(Clone, Debug, Default)]
+pub struct ProviderClaims {
+    /// Original rows, each at its physical occurrence.
+    pub rows: Vec<rift_protocol::index::StoredEdge>,
+    /// Whether each provider answered every selected declaration.
+    pub coverage: std::collections::BTreeMap<rift_protocol::read::EdgeProvider, bool>,
+}
+
 impl crate::WorkspaceIndex {
     /// Reads admitted occurrence records through this publication's selected candidate members.
     ///
