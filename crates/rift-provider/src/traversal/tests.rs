@@ -177,7 +177,7 @@ fn a_flow_records_each_step_and_the_exact_kind_that_reached_it() -> TestResult {
         ..Claims::default()
     };
     let found = run(&mut claims, &button, &end(&[&format]), LIMITS)?;
-    assert!(found.complete);
+    assert!(!found.is_interrupted());
     assert_eq!(
         found.flows,
         vec![vec![
@@ -211,7 +211,7 @@ fn a_recursive_symbol_returns_to_itself_and_the_walk_ends() -> TestResult {
         ..Claims::default()
     };
     let found = run(&mut claims, &walker, &end(&[&walker]), LIMITS)?;
-    assert!(found.complete);
+    assert!(!found.is_interrupted());
     assert_eq!(
         symbols(&found),
         vec![
@@ -243,7 +243,10 @@ fn an_exact_source_start_walks_only_that_contribution() -> TestResult {
     };
     let to_right = run(&mut claims, &first, &end(&[&right]), LIMITS)?;
     assert!(to_right.flows.is_empty());
-    assert!(to_right.complete, "a complete empty walk proves no flow");
+    assert!(
+        !to_right.is_interrupted(),
+        "an uninterrupted empty walk proves no flow"
+    );
     let to_left = run(&mut claims, &first, &end(&[&left]), LIMITS)?;
     assert_eq!(
         symbols(&to_left),
@@ -267,7 +270,7 @@ fn an_exact_source_end_filters_established_paths() -> TestResult {
     };
     let found = run(&mut claims, &caller, &exact, LIMITS)?;
     assert!(found.flows.is_empty());
-    assert!(found.complete);
+    assert!(!found.is_interrupted());
     let exact = FlowEnd {
         source: first.source.clone(),
         ..end(&[&first])
@@ -338,7 +341,7 @@ fn a_closure_call_enters_only_the_closure_scope() -> TestResult {
         through_closure_to_other.flows.is_empty(),
         "the closure scope does not hold other()"
     );
-    assert!(through_closure_to_other.complete);
+    assert!(!through_closure_to_other.is_interrupted());
     Ok(())
 }
 
@@ -363,7 +366,7 @@ fn a_generator_resume_enters_the_body_its_call_created() -> TestResult {
         ..Claims::default()
     };
     let found = run(&mut claims, &consumer, &end(&[&fetch]), LIMITS)?;
-    assert!(found.complete);
+    assert!(!found.is_interrupted());
     assert!(
         found
             .flows
@@ -404,7 +407,7 @@ fn a_parameter_call_follows_only_its_established_argument_binding() -> TestResul
         unbound.flows.is_empty(),
         "a syntax observation establishes no step"
     );
-    assert!(!unbound.complete);
+    assert!(unbound.is_interrupted());
     assert_eq!(unbound.stopped.len(), 1);
     assert_eq!(unbound.stopped[0].visit, apply);
     Ok(())
@@ -424,7 +427,7 @@ fn competing_provider_claims_stop_the_branch_without_reachability() -> TestResul
     };
     let found = run(&mut claims, &button, &end(&[&static_label]), LIMITS)?;
     assert!(found.flows.is_empty());
-    assert!(!found.complete);
+    assert!(found.is_interrupted());
     assert_eq!(found.stopped.len(), 1);
     assert_eq!(
         found.stopped[0].claims.len(),
@@ -448,7 +451,7 @@ fn competing_bindings_of_one_address_stop_the_branch() -> TestResult {
     };
     let found = run(&mut claims, &caller, &end(&[&first, &second]), LIMITS)?;
     assert!(found.flows.is_empty());
-    assert!(!found.complete);
+    assert!(found.is_interrupted());
     assert_eq!(found.stopped[0].claims.len(), 2);
     Ok(())
 }
@@ -466,13 +469,13 @@ fn each_established_dispatch_target_supplies_a_branch() -> TestResult {
         ..Claims::default()
     };
     let found = run(&mut claims, &caller, &end(&[&dog, &cat]), LIMITS)?;
-    assert!(found.complete);
+    assert!(!found.is_interrupted());
     assert_eq!(found.flows.len(), 2);
     Ok(())
 }
 
 #[test]
-fn an_uncovered_visit_leaves_an_empty_walk_incomplete() -> TestResult {
+fn an_uncovered_visit_interrupts_an_empty_walk() -> TestResult {
     let caller = visit("main", "src/main.ts", 0, 90)?;
     let leaf = visit("leaf", "src/leaf.ts", 0, 20)?;
     let mut claims = Claims {
@@ -481,7 +484,7 @@ fn an_uncovered_visit_leaves_an_empty_walk_incomplete() -> TestResult {
     };
     let found = run(&mut claims, &caller, &end(&[&leaf]), LIMITS)?;
     assert!(found.flows.is_empty());
-    assert!(!found.complete);
+    assert!(found.is_interrupted());
     Ok(())
 }
 
@@ -505,14 +508,17 @@ fn a_spent_visit_bound_interrupts_the_walk() -> TestResult {
     let to_last = end(&[&chain[3]]);
     let full = run(&mut claims, &chain[0], &to_last, LIMITS)?;
     assert_eq!(full.flows.len(), 1);
-    assert!(full.complete);
+    assert!(!full.is_interrupted());
     let visits = FlowWalkLimits {
         visits_max: 2,
         ..LIMITS
     };
     let interrupted = run(&mut claims, &chain[0], &to_last, visits)?;
     assert!(interrupted.flows.is_empty());
-    assert!(!interrupted.complete, "an interrupted walk proves nothing");
+    assert!(
+        interrupted.is_interrupted(),
+        "an interrupted walk proves nothing"
+    );
     let steps = FlowWalkLimits {
         steps_max: 3,
         ..LIMITS
@@ -520,8 +526,8 @@ fn a_spent_visit_bound_interrupts_the_walk() -> TestResult {
     let cut = run(&mut claims, &chain[0], &to_last, steps)?;
     assert!(cut.flows.is_empty());
     assert!(
-        !cut.complete,
-        "a step bound that cut a path leaves the walk incomplete"
+        cut.is_interrupted(),
+        "a step bound that cut a path interrupts the walk"
     );
     Ok(())
 }
@@ -539,6 +545,6 @@ fn heuristic_claims_establish_no_step() -> TestResult {
     };
     let found = run(&mut claims, &caller, &end(&[&leaf]), LIMITS)?;
     assert!(found.flows.is_empty());
-    assert!(!found.complete);
+    assert!(found.is_interrupted());
     Ok(())
 }

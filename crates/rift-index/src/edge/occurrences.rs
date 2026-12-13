@@ -15,6 +15,9 @@ use rift_provider::{
     CandidateContribution, NormalizedTarget, OccurrencePublication, PublicationLimits,
 };
 
+mod flows;
+pub use flows::{AddressChoices, StaticFlowEvidence};
+
 type Coordinate = (SourceUnitId, u64, u64);
 type Members<'a> = BTreeMap<Coordinate, Vec<&'a CandidateContribution>>;
 type Owners = BTreeMap<SourceUnitId, EnclosingDefinitions<(u64, u64)>>;
@@ -47,7 +50,7 @@ impl crate::WorkspaceIndex {
                 .contributions()
                 .filter(|member| member.member().provider() == &syntax),
         )?;
-        let owners = owner_scopes(&members);
+        let owners = owner_scopes(members.keys());
         let (selected, units) = selected_coordinates(&members, address);
         let provider = self
             .normalized_graph()
@@ -81,10 +84,7 @@ impl crate::WorkspaceIndex {
                 .get(&coordinate(target_source))
                 .into_iter()
                 .flatten()
-                .filter(|member| match &call.target {
-                    NormalizedTarget::Symbol(owner) => member.identity().owner() == owner,
-                    NormalizedTarget::Contribution(reference) => member.member() == reference,
-                })
+                .filter(|member| targets(&call, member))
                 .copied()
                 .collect::<Vec<_>>();
             if targets.is_empty() {
@@ -104,24 +104,13 @@ impl crate::WorkspaceIndex {
             );
             for target in targets {
                 for owner in &owning {
-                    let record = StoredOccurrence {
-                        source: local_source(call.source, context)?,
-                        key: format!("static:{}", call.ordinal),
-                        owner: owner.map(OccurrenceOwner::from),
-                        target: OccurrenceTarget {
-                            candidate: OccurrenceCandidate::from(target.identity()),
-                            symbol: target.address().clone(),
-                            source: Some(target.source().uri.clone()),
-                            scope: None,
-                        },
-                        kind: ExactKind("calls".to_owned()),
-                        kinds: vec![EdgeKind::Calls],
-                        provider: EdgeProvider::Static,
-                        provider_revision: provider.revision().get(),
-                        producer: None,
-                        derivation: EdgeDerivation::Resolution,
-                        confidence: None,
-                    };
+                    let record = call_record(
+                        &call,
+                        owner.map(OccurrenceOwner::from),
+                        target,
+                        context,
+                        provider.revision().get(),
+                    )?;
                     retain_ranges(&mut records, record, call.callee, limit, &mut bytes)?;
                 }
             }
@@ -135,6 +124,42 @@ impl crate::WorkspaceIndex {
             BTreeSet::from([EdgeKind::Calls]),
         )
     }
+}
+
+/// Whether `member` is the target `call` established: the same owner, or the same member.
+fn targets(call: &rift_analysis::StaticCall<'_>, member: &CandidateContribution) -> bool {
+    match &call.target {
+        NormalizedTarget::Symbol(owner) => member.identity().owner() == owner,
+        NormalizedTarget::Contribution(reference) => member.member() == reference,
+    }
+}
+
+/// The resolved `calls` claim of one static call reaching `target`.
+fn call_record(
+    call: &rift_analysis::StaticCall<'_>,
+    owner: Option<OccurrenceOwner>,
+    target: &CandidateContribution,
+    context: &LocalContext,
+    provider_revision: u64,
+) -> Result<StoredOccurrence, SymbolUnavailableReason> {
+    Ok(StoredOccurrence {
+        source: local_source(call.source, context)?,
+        key: format!("static:{}", call.ordinal),
+        owner,
+        target: OccurrenceTarget {
+            candidate: OccurrenceCandidate::from(target.identity()),
+            symbol: target.address().clone(),
+            source: Some(target.source().uri.clone()),
+            scope: None,
+        },
+        kind: ExactKind("calls".to_owned()),
+        kinds: vec![EdgeKind::Calls],
+        provider: EdgeProvider::Static,
+        provider_revision,
+        producer: None,
+        derivation: EdgeDerivation::Resolution,
+        confidence: None,
+    })
 }
 
 fn coordinate(binding: &DeclarationBinding) -> Coordinate {
@@ -182,9 +207,9 @@ fn selected_coordinates<'a>(
     (selected, units)
 }
 
-fn owner_scopes(members: &Members<'_>) -> Owners {
+fn owner_scopes<'a>(coordinates: impl Iterator<Item = &'a Coordinate>) -> Owners {
     let mut units = BTreeMap::<_, Vec<_>>::new();
-    for (unit, start, end) in members.keys() {
+    for (unit, start, end) in coordinates {
         units
             .entry(unit.clone())
             .or_default()

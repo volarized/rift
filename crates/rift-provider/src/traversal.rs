@@ -150,16 +150,28 @@ pub struct StoppedOccurrence {
     pub claims: Vec<StoredOccurrence>,
 }
 
-/// Flows found by one walk, the branches it stopped, and whether it covered every path.
+/// Flows found by one walk, the branches it stopped, and what interrupted it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlowWalk {
     /// Distinct flows, shortest first, then in step order of their visits.
     pub flows: Vec<Vec<WalkStep>>,
     /// Stopped branches, at most [`FLOW_UNRESOLVED_MAX`].
     pub stopped: Vec<StoppedOccurrence>,
-    /// Whether no coverage gap, bound or stopped branch can change `flows`. An empty
-    /// complete walk proves that no flow exists.
-    pub complete: bool,
+    /// Whether the evidence of every read visit covered each use inside it.
+    pub covered: bool,
+    /// Whether a visit, step or extension bound cut a path the answer would list.
+    pub bounded: bool,
+    /// Visits whose claims the walk read.
+    pub visited: usize,
+}
+
+impl FlowWalk {
+    /// Whether a coverage gap, bound or stopped branch can change `flows`. A walk that is not
+    /// interrupted and found no flow proves that no flow exists.
+    #[must_use]
+    pub fn is_interrupted(&self) -> bool {
+        !self.covered || self.bounded || !self.stopped.is_empty()
+    }
 }
 
 /// One established hop from a visit.
@@ -180,7 +192,8 @@ struct Reach {
     nodes: Vec<Node>,
     index: BTreeMap<VisitKey, usize>,
     stopped: Vec<StoppedOccurrence>,
-    complete: bool,
+    covered: bool,
+    bounded: bool,
 }
 
 impl Reach {
@@ -191,7 +204,7 @@ impl Reach {
             return Some(*index);
         }
         if self.nodes.len() >= visits_max {
-            self.complete = false;
+            self.bounded = true;
             return None;
         }
         let index = self.nodes.len();
@@ -203,9 +216,11 @@ impl Reach {
         Some(index)
     }
 
+    /// Keeps a stopped branch. Past [`FLOW_UNRESOLVED_MAX`] the branch only clears coverage.
     fn stop(&mut self, visit: &FlowVisit, claims: Vec<StoredOccurrence>) {
-        self.complete = false;
-        if self.stopped.len() < FLOW_UNRESOLVED_MAX {
+        if self.stopped.len() >= FLOW_UNRESOLVED_MAX {
+            self.covered = false;
+        } else {
             self.stopped.push(StoppedOccurrence {
                 visit: visit.clone(),
                 claims,
@@ -229,7 +244,7 @@ pub fn walk(
     limits: FlowWalkLimits,
 ) -> Result<FlowWalk, SymbolUnavailableReason> {
     let mut reach = Reach {
-        complete: true,
+        covered: true,
         ..Reach::default()
     };
     let mut queue = VecDeque::new();
@@ -249,7 +264,7 @@ pub fn walk(
         }
         let visit = reach.nodes[index].visit.clone();
         let claims = evidence.claims(&visit)?;
-        reach.complete &= claims.complete;
+        reach.covered &= claims.complete;
         let hops = hops(&visit, claims.records, &mut reach, limits.visits_max);
         queue.extend(hops.iter().map(|hop| hop.to));
         reach.nodes[index].hops = hops;
@@ -257,8 +272,10 @@ pub fn walk(
     let (flows, listed) = list_flows(&reach, &origins, end, limits);
     Ok(FlowWalk {
         flows,
+        visited: read.len(),
         stopped: reach.stopped,
-        complete: reach.complete && listed,
+        covered: reach.covered,
+        bounded: reach.bounded || !listed,
     })
 }
 

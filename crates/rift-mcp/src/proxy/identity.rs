@@ -181,17 +181,40 @@ pub(super) fn qualify_search(
 
 /// Qualifies the pair and every step of each flow with `backend`.
 pub(super) fn qualify_flows(
-    result: &mut rift_protocol::mcp_flows::FlowsResult,
+    result: &mut rift_protocol::mcp_flows::FlowsToolResult,
     backend: &str,
 ) -> Result<(), RiftError> {
-    qualify_id(&mut result.from, backend)?;
-    qualify_id(&mut result.to, backend)?;
-    for flow in &mut result.flows {
-        for step in &mut flow.steps {
-            qualify_id(&mut step.symbol, backend)?;
+    use rift_protocol::mcp_flows::FlowsToolResult;
+    let owner = backend_source_owner(backend);
+    if let FlowsToolResult::Flows {
+        flows, unresolved, ..
+    } = result
+    {
+        let steps = flows.iter_mut().flat_map(|flow| &mut flow.steps);
+        for source in steps.filter_map(|step| step.source.as_mut()) {
+            qualify_source(source, "flows", &owner)?;
+        }
+        for edge in unresolved {
+            qualify_source(&mut edge.from, "flows", &owner)?;
+            for entry in &mut edge.entries {
+                let target_scope = entry
+                    .target_binding
+                    .as_mut()
+                    .and_then(|binding| binding.source.as_mut());
+                for source in [
+                    entry.source.as_mut(),
+                    entry.target_source.as_mut(),
+                    target_scope,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    qualify_source(source, "flows", &owner)?;
+                }
+            }
         }
     }
-    qualify_warnings(&mut result.warnings, backend)
+    qualify_warnings(result.warnings_mut(), backend)
 }
 
 /// The `project` and `profile` selectors that address a source of `backend` on the proxy.

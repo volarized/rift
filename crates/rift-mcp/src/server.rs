@@ -2312,16 +2312,18 @@ impl RiftMcp {
         Box::pin(self.read_edges(params)).await
     }
 
-    /// Reads the flows from the symbol `from` to the symbol `to`: the paths of call edges that
-    /// lead from one to the other, shortest first, each listing its steps in call order. The
-    /// walk is the one `SERVICE :flows` runs, seeded with the pair. Both symbols belong to one
-    /// owner. Use `edges` for the direct edges of one symbol.
+    /// Reads the flows from `from` to `to`: paths of edges of every kind, shortest first, each
+    /// step naming the exact `kind` of the edge that reaches it. An endpoint is a symbol
+    /// address, a source address, or an object with `fqdn` and the `symbols` `source` and
+    /// `binding` selectors. A source selects a contribution or a callable scope inside it.
+    /// Competing bindings stop their branch and return in `unresolved`. Use `edges` for the
+    /// direct edges of one symbol.
     #[tool]
     async fn flows(
         &self,
         Parameters(params): Parameters<rift_protocol::mcp_flows::FlowsToolParams>,
-    ) -> Result<Json<rift_protocol::mcp_flows::FlowsResult>, ToolFailure> {
-        Box::pin(self.read_flows(params.into())).await
+    ) -> Result<Json<rift_protocol::mcp_flows::FlowsToolResult>, ToolFailure> {
+        Box::pin(self.read_flows(params)).await
     }
 
     /// The search tool allows you to query the codebase and find relevant symbols, source addresses, edges
