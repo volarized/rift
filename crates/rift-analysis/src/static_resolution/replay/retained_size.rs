@@ -145,8 +145,8 @@ impl Source {
             } else {
                 0
             };
-        let content = match &self.content {
-            super::SourceContent::Shared(source)
+        let content = match &self.content.shared {
+            Some(source)
                 if source.strong_count() == 0 && tracker.track(source.as_ptr().cast::<()>()) =>
             {
                 std::mem::size_of::<String>() + 2 * std::mem::size_of::<usize>()

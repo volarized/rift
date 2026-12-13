@@ -64,6 +64,8 @@ pub(crate) struct StaticSource<'source> {
     pub(crate) captured: Option<CapturedRows<'source>>,
     pub(crate) replay_facts: Option<&'source Arc<SyntaxFacts>>,
     pub(crate) replay_content: Option<&'source Arc<String>>,
+    /// The index's identity key for this file's bytes; replay reuses a pass only under it.
+    pub(crate) replay_key: Option<FileDigest>,
     pub(crate) placement: &'source DocumentPlacement,
     pub(crate) replay_placement: Option<&'source Arc<DocumentPlacement>>,
 }

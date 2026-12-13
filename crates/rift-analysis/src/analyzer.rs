@@ -143,6 +143,7 @@ impl AnalyzedFile {
             captured: None,
             replay_facts: None,
             replay_content: None,
+            replay_key: None,
             replay_placement: None,
             placement: &self.placement,
         }

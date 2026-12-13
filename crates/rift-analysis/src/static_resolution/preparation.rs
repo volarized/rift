@@ -330,6 +330,7 @@ mod tests {
             captured: None,
             replay_facts: Some(&parsed[index]),
             replay_content: None,
+            replay_key: None,
             replay_placement: None,
         });
         let sources = paths

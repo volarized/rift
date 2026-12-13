@@ -1913,6 +1913,8 @@ fn resolution_with_contents(
             captured: None,
             replay_facts: Some(facts),
             replay_content: contents.get(index).copied().flatten(),
+            // The index keys a file by its identity; a fixture's content stands in for it.
+            replay_key: Some(rift_core::FileDigest::of(source.source.as_bytes())),
             replay_placement: None,
             placement: &placed.placement,
         })
@@ -7045,6 +7047,7 @@ fn captured_ordinals_preserve_overloads_appended_aliases_and_negative_probes() {
         placement: &placement,
         replay_facts: Some(&facts),
         replay_content: None,
+        replay_key: None,
         replay_placement: None,
     };
     assert_captured_ordinals(&source, &accepted, &fork, count);

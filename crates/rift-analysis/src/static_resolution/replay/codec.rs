@@ -146,14 +146,19 @@ impl StaticReplay {
 impl Source {
     fn portable(&self) -> Option<[u8; DIGEST_BYTES]> {
         *self.portable.get_or_init(|| {
+            // The file key names the bytes; the analyzer digest, language and syntax
+            // limits name how they were parsed.
             let facts = self.facts.upgrade()?;
-            if self.content.digest()? != *facts.source_digest()? {
-                return None;
-            }
-            let syntax = FileDigest::of(&facts.encode().ok()?);
+            let limits = facts.syntax_limits()?;
             let placement = self.placement.placement_digest()?;
             digest_json(&(
-                syntax.as_bytes(),
+                self.content.key.as_bytes(),
+                facts.language(),
+                (
+                    limits.source_bytes_max(),
+                    limits.syntax_elements_max(),
+                    limits.syntax_depth_max(),
+                ),
                 placement.as_bytes(),
                 &self.package_binding_admission,
             ))

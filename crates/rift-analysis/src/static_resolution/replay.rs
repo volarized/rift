@@ -226,38 +226,29 @@ impl<'source> Files<'source> {
     }
 }
 
+/// The captured file's content key, and its shared text while the index holds it.
+///
+/// The key is the index's file identity key: a Git blob or the stat record a read proved.
+/// Equal keys name equal bytes, so replay compares keys and never reads the bytes again.
 #[derive(Debug)]
-enum SourceContent {
-    Shared(Weak<String>),
-    Digest(FileDigest),
+struct SourceContent {
+    key: FileDigest,
+    shared: Option<Weak<String>>,
 }
 
 impl SourceContent {
-    fn captured(document: &StaticSource<'_>) -> Self {
-        match document
-            .replay_content
-            .filter(|source| std::ptr::eq(source.as_str(), document.source))
-        {
-            Some(source) => Self::Shared(Arc::downgrade(source)),
-            None => Self::Digest(FileDigest::of(document.source.as_bytes())),
-        }
+    fn captured(document: &StaticSource<'_>) -> Option<Self> {
+        Some(Self {
+            key: document.replay_key?,
+            shared: document
+                .replay_content
+                .filter(|source| std::ptr::eq(source.as_str(), document.source))
+                .map(Arc::downgrade),
+        })
     }
 
     fn matches(&self, document: &StaticSource<'_>) -> bool {
-        match self {
-            Self::Shared(prior) => document.replay_content.is_some_and(|source| {
-                std::ptr::eq(prior.as_ptr(), Arc::as_ptr(source))
-                    && std::ptr::eq(source.as_str(), document.source)
-            }),
-            Self::Digest(digest) => *digest == FileDigest::of(document.source.as_bytes()),
-        }
-    }
-
-    fn digest(&self) -> Option<FileDigest> {
-        match self {
-            Self::Shared(source) => Some(FileDigest::of(source.upgrade()?.as_bytes())),
-            Self::Digest(digest) => Some(*digest),
-        }
+        document.replay_key == Some(self.key)
     }
 }
 
@@ -282,7 +273,7 @@ impl Source {
             .map_or_else(|| Arc::new(document.placement.clone()), Arc::clone);
         Some(Self {
             facts: Arc::downgrade(facts),
-            content: SourceContent::captured(document),
+            content: SourceContent::captured(document)?,
             placement,
             package_binding_admission: file.package_binding_admission.clone(),
             portable: OnceLock::new(),
@@ -299,9 +290,9 @@ impl Source {
 
     /// Whether `file` differs from the source this was captured from by a body edit
     /// (`SyntaxFacts::body_edit`) under the same package binding admissions. The earlier
-    /// facts and the earlier shared text must still be held; a digest alone answers no.
+    /// facts and the earlier shared text must still be held; a key alone answers no.
     fn body_edit(&self, file: &File<'_>) -> bool {
-        let SourceContent::Shared(text) = &self.content else {
+        let Some(text) = &self.content.shared else {
             return false;
         };
         self.package_binding_admission == file.package_binding_admission
