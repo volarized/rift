@@ -128,7 +128,7 @@ impl SitePackages {
         let record = self.directory.join(dist_info).join(RECORD_FILE_NAME);
         let maximum = inputs.collection().record_size.bytes();
         let text = match inputs.read_file(&record, maximum) {
-            FileObservation::Bytes(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            FileObservation::Bytes { bytes, .. } => String::from_utf8_lossy(&bytes).into_owned(),
             FileObservation::Absent | FileObservation::OverBound { .. } => return BTreeSet::new(),
         };
         record_import_roots(&text, dist_info)

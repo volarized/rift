@@ -471,16 +471,13 @@ fn first_place(declaration: rift_protocol::symbol_read::SymbolContribution) -> P
 pub(super) struct ReleaseRead<'read> {
     pub(super) client: &'read GlobalClient,
     pub(super) deadline: RequestDeadline,
-    pub(super) publication: Option<&'read rift_protocol::context::PublicationEvidence>,
+    pub(super) publication: &'read rift_protocol::context::PublicationEvidence,
 }
 
 impl ReleaseRead<'_> {
-    fn accept(
-        self,
-        next: Option<&rift_protocol::context::PublicationEvidence>,
-    ) -> Result<(), ToolFailure> {
-        rift_protocol::context::PublicationAgreement::Read(self.publication.cloned())
-            .observe(next)
+    fn accept(self, next: &rift_protocol::context::PublicationEvidence) -> Result<(), ToolFailure> {
+        self.publication
+            .accept(next)
             .map_err(crate::global::publication_failure)
             .map_err(super::read_failure)
     }
@@ -585,7 +582,7 @@ async fn release_sources(
             client.read_source_with_evidence(&request),
         )
         .await?;
-        read.accept(answer.evidence.as_ref())?;
+        read.accept(&answer.evidence)?;
         let ReadSourceResult::Read(read) = answer.value else {
             continue;
         };
@@ -627,7 +624,7 @@ async fn release_history(
                 return None;
             }
         };
-    if let Err(error) = read.accept(answer.evidence.as_ref()) {
+    if let Err(error) = read.accept(&answer.evidence) {
         section_warning("history", &format!("{error:?}"));
         return None;
     }
@@ -843,7 +840,7 @@ async fn release_places(
         };
         match within_deadline(deadline, "symbols", client.symbols_with_evidence(&request)).await {
             Ok(answer) => {
-                if let Err(error) = read.accept(answer.evidence.as_ref()) {
+                if let Err(error) = read.accept(&answer.evidence) {
                     section_warning("edges", &format!("{error:?}"));
                     continue;
                 }
@@ -929,7 +926,7 @@ async fn release_edges(
             if let Err(error) = evidence
                 .map_err(crate::global::publication_failure)
                 .map_err(super::read_failure)
-                .and_then(|evidence| read.accept(Some(&evidence)))
+                .and_then(|evidence| read.accept(&evidence))
             {
                 section_warning("edges", &format!("{error:?}"));
                 return None;

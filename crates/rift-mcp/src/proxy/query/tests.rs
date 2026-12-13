@@ -29,7 +29,7 @@ struct RecordingUpstream {
     /// The revision its pattern search names, as a served project names its own.
     revision: Option<String>,
     root: String,
-    publications: Vec<Option<&'static str>>,
+    publications: Vec<&'static str>,
     empty: bool,
 }
 
@@ -104,7 +104,7 @@ impl RecordingUpstream {
                     expires_at: view.expires_at.clone(),
                 },
                 revision: None,
-                publication: evidence,
+                publication: Some(evidence),
                 inputs: global_inputs,
             })
         } else {
@@ -152,10 +152,11 @@ impl rmcp::ServerHandler for RecordingUpstream {
             rift_protocol::context::PublicationAgreement::Unread
         } else {
             rift_protocol::context::PublicationAgreement::Read(
-                self.publications[call.min(self.publications.len() - 1)].map(|corpus| {
-                    rift_protocol::context::PublicationEvidence::new("analyzer-v1", corpus)
-                        .expect("publication")
-                }),
+                rift_protocol::context::PublicationEvidence::new(
+                    "analyzer-v1",
+                    self.publications[call.min(self.publications.len() - 1)],
+                )
+                .expect("publication"),
             )
         };
         let mut retrieval = json!({
@@ -580,8 +581,8 @@ async fn combined_graph_retrieval_requires_matching_publications_including_empty
                         .to_string_lossy()
                         .into_owned(),
                     publications: vec![
-                        Some("corpus-v1"),
-                        Some(if changed { "corpus-v2" } else { "corpus-v1" }),
+                        "corpus-v1",
+                        if changed { "corpus-v2" } else { "corpus-v1" },
                     ],
                     empty,
                     ..Default::default()

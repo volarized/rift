@@ -600,7 +600,12 @@ mod tests {
             };
             assert_eq!(
                 cache
-                    .restore(identity.digest(), source, (limits.syntax(), 0), provider)
+                    .restore(
+                        rift_core::FileDigest::of_identity(identity),
+                        source,
+                        (limits.syntax(), 0),
+                        provider
+                    )
                     .is_some(),
                 saved,
                 "{source}",

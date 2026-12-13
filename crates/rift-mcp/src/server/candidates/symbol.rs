@@ -48,7 +48,7 @@ impl RiftMcp {
                 let read = lists.client.symbols_with_evidence(&request);
                 match within_deadline(lists.deadline, "symbols", read).await {
                     Ok(answer) => {
-                        let read = lists.read(answer.evidence.as_ref());
+                        let read = lists.read(&answer.evidence);
                         for ((position, id), exact) in group.ids.iter().zip(answer.value.symbols) {
                             let mut answer = SymbolResult::from_exact(exact, &sections);
                             if let SymbolResult::Found(found) = &mut answer {
@@ -359,7 +359,7 @@ pub(in crate::server) struct ReleaseLists {
 impl ReleaseLists {
     fn read<'read>(
         &'read self,
-        publication: Option<&'read rift_protocol::context::PublicationEvidence>,
+        publication: &'read rift_protocol::context::PublicationEvidence,
     ) -> projections::ReleaseRead<'read> {
         projections::ReleaseRead {
             client: &self.client,
@@ -486,7 +486,7 @@ async fn release_group_edges(
             )
         })?;
         let edges = Box::pin(projections::release_symbol_edges(
-            lists.read(answer.evidence.as_ref()),
+            lists.read(&answer.evidence),
             &ids,
             &revision,
             registry.as_ref(),

@@ -39,7 +39,10 @@ async fn source_answer(
 ) -> Result<ReadSourceResult, RiftError> {
     let (_server, client) =
         operation_client(OperationFixture::Sources(value, StatusCode::OK)).await;
-    client.read_source(request).await
+    client
+        .read_source_with_evidence(request)
+        .await
+        .map(|read| read.value)
 }
 
 #[tokio::test]
@@ -50,8 +53,9 @@ async fn source_read_sends_only_the_selected_address_and_requested_syntax() {
     ))
     .await;
     let answer = client
-        .read_source(&source_request())
+        .read_source_with_evidence(&source_request())
         .await
+        .map(|read| read.value)
         .expect("source bytes and syntax");
     let expected: ReadSourceResult =
         serde_json::from_value(source_response_json()).expect("source response");
@@ -92,8 +96,9 @@ async fn omitted_null_and_empty_source_include_read_bytes_without_syntax() {
         let request: ReadSourceParams =
             serde_json::from_value(value).expect("optional source include");
         let answer = client
-            .read_source(&request)
+            .read_source_with_evidence(&request)
             .await
+            .map(|read| read.value)
             .expect("source bytes without syntax");
         assert_eq!(
             serde_json::to_value(answer).expect("source result"),
@@ -123,8 +128,9 @@ async fn source_requests_outside_the_served_form_refuse_before_any_request() {
     ] {
         let request = ReadSourceParams::bytes(SourceAddress::parse(uri).expect("address shape"));
         let error = client
-            .read_source(&request)
+            .read_source_with_evidence(&request)
             .await
+            .map(|read| read.value)
             .expect_err("refused selection");
         assert_registered_field(&error, "rift.client.request_invalid", "uri");
     }
@@ -179,8 +185,9 @@ async fn a_result_count_past_the_advertised_bound_and_a_disabled_client_refuse()
     let mut request = super::symbol_request();
     request.max_results = rift_protocol::symbol_read::SYMBOL_MAX_RESULTS + 1;
     let error = client
-        .symbol(&request)
+        .symbol_with_evidence(&request)
         .await
+        .map(|read| read.value)
         .expect_err("result count past the bound");
     assert_registered_field(&error, "rift.client.request_invalid", "max_results");
     assert_eq!(server.state.last_path.lock().await.as_deref(), None);
@@ -190,8 +197,9 @@ async fn a_result_count_past_the_advertised_bound_and_a_disabled_client_refuse()
     })
     .expect("disabled client");
     let error = disabled
-        .read_source(&source_request())
+        .read_source_with_evidence(&source_request())
         .await
+        .map(|read| read.value)
         .expect_err("disabled client");
     assert_registered_field(&error, "rift.client.configuration_invalid", "enabled");
 }
@@ -200,8 +208,9 @@ async fn a_result_count_past_the_advertised_bound_and_a_disabled_client_refuse()
 async fn a_global_api_without_the_sources_feature_refuses_before_the_read() {
     let (server, client) = operation_client(OperationFixture::Declarations).await;
     let error = client
-        .read_source(&source_request())
+        .read_source_with_evidence(&source_request())
         .await
+        .map(|read| read.value)
         .expect_err("unadvertised feature");
     assert_registered_field(&error, "rift.client.configuration_invalid", "feature");
     assert_eq!(server.state.requests.load(Ordering::SeqCst), 1);
@@ -295,8 +304,9 @@ async fn a_page_over_the_advertised_declaration_bound_refuses() {
     value["pagination"]["total"] = json!(count);
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(value)).await;
     let error = client
-        .symbol(&super::symbol_request())
+        .symbol_with_evidence(&super::symbol_request())
         .await
+        .map(|read| read.value)
         .expect_err("page over the declaration bound");
     assert_registered_field(&error, "rift.client.response_invalid", "body");
 }
@@ -378,9 +388,9 @@ async fn source_publications_cover_bytes_and_refusals_and_reject_inventory_chang
             .expect("source operation");
         assert_eq!(
             answer.evidence,
-            Some(PublicationEvidence::new("analyzer-v1", corpus).expect("publication"))
+            PublicationEvidence::new("analyzer-v1", corpus).expect("publication")
         );
-        assert_eq!(agreement.observe(answer.evidence.as_ref()), expected);
+        assert_eq!(agreement.observe(&answer.evidence), expected);
         assert_eq!(
             server.state.last_path.lock().await.as_deref(),
             Some("/rift/rest/v1/sources")

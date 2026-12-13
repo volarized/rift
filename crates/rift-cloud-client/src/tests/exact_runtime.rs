@@ -36,7 +36,11 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
         .expect("exact runtime request");
     let expected = symbol_response();
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(expected.clone())).await;
-    let answer = client.symbol(&request).await.expect("paired declarations");
+    let answer = client
+        .symbol_with_evidence(&request)
+        .await
+        .map(|read| read.value)
+        .expect("paired declarations");
     assert_eq!(serde_json::to_value(answer).expect("answer"), expected);
 
     let mut reversed = expected.clone();
@@ -46,8 +50,9 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
         .reverse();
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(reversed)).await;
     let error = client
-        .symbol(&request)
+        .symbol_with_evidence(&request)
         .await
+        .map(|read| read.value)
         .expect_err("reversed contribution order");
     assert_registered_field(&error, "rift.client.response_invalid", "body");
 
@@ -68,7 +73,11 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
         let mut invalid = expected.clone();
         *invalid.pointer_mut(field).expect("fixture field") = value;
         let (_server, client) = operation_client(OperationFixture::ExactSymbol(invalid)).await;
-        let error = client.symbol(&request).await.expect_err(field);
+        let error = client
+            .symbol_with_evidence(&request)
+            .await
+            .map(|read| read.value)
+            .expect_err(field);
         assert_registered_field(&error, "rift.client.response_invalid", "body");
     }
 
@@ -85,8 +94,9 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
     other["declarations"][1]["unit"] = json!("rift://source/stdlib/pypy/~/json/__init__.py");
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(other)).await;
     let error = client
-        .symbol(&other_request)
+        .symbol_with_evidence(&other_request)
         .await
+        .map(|read| read.value)
         .expect_err("unrelated runtime with stub");
     assert_registered_field(&error, "rift.client.response_invalid", "body");
 }
@@ -113,8 +123,9 @@ async fn runtime_syntax_read_accepts_only_the_selected_pinned_typeshed_stub() {
     ))
     .await;
     let answer = client
-        .read_source(&request)
+        .read_source_with_evidence(&request)
         .await
+        .map(|read| read.value)
         .expect("Typeshed syntax source");
     let ReadSourceResult::Read(read) = answer else {
         panic!("source bytes")
@@ -145,7 +156,11 @@ async fn runtime_syntax_read_accepts_only_the_selected_pinned_typeshed_stub() {
         *invalid.pointer_mut(field).expect("fixture field") = value;
         let (_server, client) =
             operation_client(OperationFixture::Sources(invalid, StatusCode::OK)).await;
-        let error = client.read_source(&request).await.expect_err(field);
+        let error = client
+            .read_source_with_evidence(&request)
+            .await
+            .map(|read| read.value)
+            .expect_err(field);
         assert_registered_field(&error, "rift.client.response_invalid", "body");
     }
 }
