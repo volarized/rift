@@ -245,8 +245,9 @@ result contains candidates and sources. Public HTTP symbol transport and release
 their own contract.
 
 `max_results` bounds candidates. `page` selects a page after source and full binding selection.
-Several independent declarations can share one address, such as the `cfg(unix)` and
-`cfg(windows)` declarations of `data_dir`:
+Readable output labels these pages `sources 1/2:` and `sources 2/2:` and lists each
+candidate's sources. Several independent candidates can share one address, such as the
+`cfg(unix)` and `cfg(windows)` sources of `data_dir`:
 
 <span id="symbols-scope" />
 

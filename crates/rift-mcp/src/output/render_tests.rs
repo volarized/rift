@@ -3285,9 +3285,14 @@ fn contributions_render_empty_declarations_and_continuation() {
     let mut answer = example::<SymbolSyntaxPage>(0);
     answer.declarations.clear();
     answer.pagination = Pagination::new(2, 10, 20);
-    let text = rendered(&source_symbols(&answer));
+    let response = source_symbols(&answer);
+    assert_eq!(
+        serde_json::to_value(&response).expect("source response")["symbols"][0]["pagination"],
+        json!({"page":2,"pages":2,"max_results":10,"total":20})
+    );
+    let text = rendered(&response);
     assert!(!text.contains("source:"));
-    assert!(text.contains("page 2/2, total 20 results"));
+    assert!(text.contains("sources 2/2:"));
 }
 
 #[test]
@@ -3730,7 +3735,7 @@ fn candidate_example(uri: &str) -> rift_protocol::symbol_read::SymbolCandidatesR
         "fqdn":"rift://symbol/rust/app/a#A",
         "candidates":[{"symbol":{"fqdn":"rift://symbol/rust/app/a#A","name":"A","kind":"struct"},
             "binding":{"module":"app"}, "sources":[{"uri":uri,"language":"rust","origin":{"location":"project","source_kind":"authored"},
-                "signatures":[{"display":"struct A;","language":"rust"}],"documentation":[{"format":"plain","text":"A declaration."}]}]}],
+                "signatures":[{"display":"struct A;","language":"rust"}],"documentation":[{"format":"plain","text":"A source."}]}]}],
         "pagination":{"page":2,"pages":2,"max_results":1,"total":2}
     })).expect("candidate fixture")
 }
@@ -3741,12 +3746,51 @@ fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation()
         "rift://source?namespace=local&project=local&worktree=local&path=a.rs#0-9",
     );
     let text = rendered(&answer);
-    assert!(text.contains("page 2/2, total 2 results"), "{text}");
+    assert_eq!(text.lines().nth(1), Some("sources 2/2:"), "{text}");
     assert!(text.contains("module: app"), "{text}");
     assert!(text.contains("path=a.rs#0-9"), "{text}");
     assert!(text.contains("struct A;"), "{text}");
-    assert!(text.contains("A declaration."), "{text}");
+    assert!(text.contains("A source."), "{text}");
     assert_no_trailing_space(&text);
+}
+
+#[test]
+fn local_symbols_render_plural_sources_with_one_based_pages() {
+    let uri = "rift://source?namespace=local&project=local&worktree=local&path=a.rs#0-9";
+    for page in [1, 2] {
+        let mut candidate = candidate_example(uri);
+        let rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { pagination, .. } =
+            &mut candidate
+        else {
+            unreachable!()
+        };
+        pagination.page = page;
+        let answer = rift_protocol::mcp_symbol::SymbolsResult {
+            revision: tree_revision(),
+            symbols: vec![candidate],
+            warnings: Vec::new(),
+        };
+        let wire = serde_json::to_value(&answer).expect("candidate response");
+        golden(
+            &answer,
+            &[
+                "rift://symbol/rust/app/a#A",
+                &format!("sources {page}/2:"),
+                "candidate:",
+                "\tmodule: app",
+                &format!("\t{uri}"),
+                "\t\trust",
+                "\t\tstruct A;",
+                "\t\tA source.",
+            ],
+        );
+        assert_eq!(
+            serde_json::to_value(&answer).expect("unchanged response"),
+            wire
+        );
+        assert_eq!(wire["symbols"][0]["pagination"]["max_results"], 1);
+        assert_eq!(wire["symbols"][0]["pagination"]["total"], 2);
+    }
 }
 
 #[test]
@@ -3770,7 +3814,7 @@ fn symbols_render_each_source_with_requested_metadata() {
         .collect::<Vec<_>>();
     let text = rendered(&answer);
     assert_eq!(text.matches("struct A;").count(), 2);
-    assert_eq!(text.matches("A declaration.").count(), 2);
+    assert_eq!(text.matches("A source.").count(), 2);
     for uri in uris {
         assert!(text.contains(&uri), "{text}");
     }
