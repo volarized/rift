@@ -26,7 +26,7 @@ pub fn document() -> Value {
         "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
         "info": {
             "title": "Rift Global Package API",
-            "description": "REST contract for the package context, declaration search, and symbol, edge, flow, and source reads, with namespace statistics. Callers send `Rift-Api-Version: 2` to select versionless identities and revision-based exact reads.",
+            "description": "REST contract for declaration search and symbol, edge, flow, and source reads, with namespace statistics.",
             "version": "0.0.73",
         },
         "security": security(),
@@ -516,11 +516,11 @@ fn search() -> Value {
                     "application/json": {
                         "schema": { "$ref": "#/components/schemas/SearchUnavailable" },
                         "examples": {
-                            "insufficient_coverage": {
-                                "summary": "Required edge coverage is unavailable",
+                            "no_results_found": {
+                                "summary": "No answer for the selected publication",
                                 "value": {
                                     "outcome": "unavailable",
-                                    "reason": "insufficient_coverage",
+                                    "reason": "no_results_found",
                                 },
                             },
                         },
@@ -594,11 +594,11 @@ fn edges() -> Value {
                     "application/json": {
                         "schema": { "$ref": "#/components/schemas/SearchUnavailable" },
                         "examples": {
-                            "insufficient_coverage": {
-                                "summary": "Required edge coverage is unavailable",
+                            "no_results_found": {
+                                "summary": "No answer for the selected publication",
                                 "value": {
                                     "outcome": "unavailable",
-                                    "reason": "insufficient_coverage",
+                                    "reason": "no_results_found",
                                 },
                             },
                         },
@@ -668,7 +668,7 @@ fn flows() -> Value {
 fn symbols() -> Value {
     json!({
         "summary": "Read one logical symbol or a list.",
-        "description": "Reads one exact logical symbol, or each of a list of distinct symbols, obtained from discovery or another read. The answer holds one entry per requested address, in request order: `found`, `missing` when the completely searched release holds no such symbol, or `unavailable` with its reason. The caller selects each entry's declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `insufficient_coverage` when it cannot establish that history.",
+        "description": "Reads one exact logical symbol, or each of a list of distinct symbols, obtained from discovery or another read. The answer holds one entry per requested address, in request order: `found`, `missing` when the completely searched release holds no such symbol, or `unavailable` with its reason. The caller selects each entry's declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `no_results_found` when it cannot establish that history.",
         "requestBody": {
             "description": "Reads one exact logical symbol, or each of a list, obtained from discovery or another read.",
             "required": true,
@@ -721,9 +721,9 @@ fn sources() -> Value {
     let unit = "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs";
     let uri = format!("{unit}#0-12");
     let position = json!({"unit":unit,"line":0,"character":7});
-    json!({
+    let mut operation = json!({
         "summary": "Read selected source bytes and syntax, or find declarations at source positions.",
-        "description": "The server reads the exact source address in `uri`. With `include: [\"syntax\"]`, metadata identifies the established declaration holding each element. Offsets refer to the full file. Each position names a whole collected file in `unit`; origin and state are part of that address. Found results carry a logical symbol and exact target source. Missing requires complete coverage; competing innermost declarations yield unavailable.",
+        "description": "The server reads the exact source address in `uri`. With `include: [\"syntax\"]`, metadata identifies the established declaration holding each element. Offsets refer to the full file. Each position names a whole collected file in `unit`; origin and state are part of that address. Found results carry a logical symbol and exact target source. Positions count UTF-8 bytes or UTF-16 code units within decoded lines ending at LF, CRLF or EOF. A position must end at a character boundary. Malformed batches are rejected before lookup; invalid positions in a valid batch yield unavailable. Proven absence yields missing; competing innermost declarations yield unavailable. Results retain request order. Found results carry target_binding when addresses leave several candidates.",
         "requestBody": {
             "required": true,
             "content": {"application/json": {
@@ -750,12 +750,28 @@ fn sources() -> Value {
                         "contents": [{"uri":uri,"mimeType":"text/plain","text":"pub fn f(){}"}],
                         "syntax": [{"unit":unit,"contribution":uri,"range":{"start":0,"end":12},"language":"rust","kind":"function_item","kinds":["declaration","definition"],"index":0}]
                     }},
-                    "positions": {"value": {"results":[{"outcome":"found","position":position,"fqdn":"rift://symbol/rust/demo#f","kind":"function","target_source":uri}]}},
-                    "unavailable": {"value": {"outcome":"unavailable","reason":"insufficient_coverage"}}
+                    "positions": {"value": {"results":[{"outcome":"found","position":position,"fqdn":"rift://symbol/rust/demo#f","kind":"function","target_source":uri,"target_binding":{"module":"demo"}}]}},
+                    "unavailable": {"value": {"outcome":"unavailable","reason":"no_results_found"}}
                 }
             }}
         }}
-    })
+    });
+    let evidence = serde_json::to_value(
+        rift_protocol::context::PublicationEvidence::new("analyzer-v1", "corpus-v1")
+            .expect("fixed publication evidence"),
+    )
+    .expect("publication evidence JSON");
+    for example in operation["responses"]["200"]["content"]["application/json"]["examples"]
+        .as_object_mut()
+        .expect("source response examples")
+        .values_mut()
+    {
+        example["value"]
+            .as_object_mut()
+            .expect("source response object")
+            .extend(evidence.as_object().expect("evidence object").clone());
+    }
+    operation
 }
 
 fn bounds_value() -> Value {

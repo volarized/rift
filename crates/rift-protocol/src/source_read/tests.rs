@@ -123,12 +123,12 @@ fn position_results_keep_order_without_conflating_physical_and_logical_owner() {
                     .expect("logical symbol"),
                 kind: ExactKind("class".to_owned()),
                 target_source: unit(&format!("{RUNTIME}#0-20")),
+                target_binding: None,
             },
             DeclarationPositionResult::Missing {
                 position: request.positions[1].clone(),
             },
         ],
-        warnings: Vec::new(),
     };
     assert!(result.is_valid_for(&request));
     let found = |result: &mut FindDeclarationsResult, kind: &str, source: &str| {
@@ -159,14 +159,6 @@ fn position_results_keep_order_without_conflating_physical_and_logical_owner() {
     result.results.swap(0, 1);
     assert!(!result.is_valid_for(&request));
     result.results.swap(0, 1);
-    result.warnings.push(SourceUnavailable::Unavailable {
-        reason: SymbolUnavailableReason::InsufficientCoverage,
-    });
-    assert!(
-        !result.is_valid_for(&request),
-        "incomplete coverage cannot certify absence"
-    );
-    result.warnings.clear();
     let unknown_result = json!({"outcome":"missing","position":{"unit":PACKAGE,"line":0,"character":0},"unknown":true});
     assert!(serde_json::from_value::<DeclarationPositionResult>(unknown_result).is_err());
     let unknown = json!({"position_encoding":"utf-8","positions":[{"unit":PACKAGE,"line":0,"character":0}],"unknown":true});
@@ -231,10 +223,10 @@ fn one_batch_keeps_origins_and_releases_distinct_at_one_coordinate() {
         position,
         fqdn: fqdn.clone(),
         kind: ExactKind("function".to_owned()),
+        target_binding: None,
     };
     let mut result = FindDeclarationsResult {
         results: vec![found(public), found(mirror), found(git), found(later)],
-        warnings: Vec::new(),
     };
     assert!(result.is_valid_for(&request));
     result.results.swap(0, 1);
@@ -247,5 +239,55 @@ fn one_batch_keeps_origins_and_releases_distinct_at_one_coordinate() {
         .unit
         .with_range(crate::read::TextRange { start: 0, end: 12 })
         .expect("mirror declaration");
+    assert!(!result.is_valid_for(&request));
+}
+
+#[test]
+fn mixed_position_outcomes_retain_target_binding_and_request_order() {
+    let mut request = request();
+    request.positions.extend([
+        SourcePosition {
+            line: 1,
+            ..position(PACKAGE)
+        },
+        SourcePosition {
+            line: 2,
+            ..position(PACKAGE)
+        },
+    ]);
+    let binding = crate::symbol_read::SymbolBinding::new(std::collections::BTreeMap::from([(
+        "artifact".to_owned(),
+        "demo-1.0.0".to_owned(),
+    )]))
+    .expect("binding");
+    let mut result = FindDeclarationsResult {
+        results: vec![
+            DeclarationPositionResult::Found {
+                position: request.positions[0].clone(),
+                fqdn: SymbolAddress::parse("rift://symbol/rust/demo#read").expect("symbol"),
+                kind: ExactKind("function".to_owned()),
+                target_source: unit(&format!("{PACKAGE}#0-12")),
+                target_binding: Some(binding),
+            },
+            DeclarationPositionResult::Missing {
+                position: request.positions[1].clone(),
+            },
+            DeclarationPositionResult::Unavailable {
+                position: request.positions[2].clone(),
+                reason: SymbolUnavailableReason::NoResultsFound,
+            },
+        ],
+    };
+    assert!(result.is_valid_for(&request));
+    let value = serde_json::to_value(&result).expect("result JSON");
+    assert_eq!(
+        value["results"][0]["target_binding"]["artifact"],
+        "demo-1.0.0"
+    );
+    assert_eq!(
+        serde_json::from_value::<FindDeclarationsResult>(value).expect("typed result"),
+        result
+    );
+    result.results.swap(1, 2);
     assert!(!result.is_valid_for(&request));
 }

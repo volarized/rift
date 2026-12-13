@@ -5,8 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::{SourceAddress, SourceTarget, SymbolAddress};
 use crate::read::ExactKind;
-use crate::source_bytes::SourceUnavailable;
-use crate::symbol_read::SymbolUnavailableReason;
+use crate::symbol_read::{SymbolBinding, SymbolUnavailableReason};
 
 /// Most positions submitted to one declaration-position read.
 pub const SOURCE_POSITIONS_MAX: usize = 1000;
@@ -24,7 +23,7 @@ pub enum PositionEncoding {
     Utf16,
 }
 
-/// One exact position in a whole collected source.
+/// One exact position in a whole collected source. Lines end at LF, CRLF or EOF.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourcePosition {
@@ -34,6 +33,7 @@ pub struct SourcePosition {
     #[schemars(range(min = 0_u64, max = SOURCE_POSITION_MAX))]
     pub line: u64,
     /// Zero-based offset counted using the request's position encoding.
+    /// Positions use character boundaries within the decoded line, including its end.
     #[schemars(range(min = 0_u64, max = SOURCE_POSITION_MAX))]
     pub character: u64,
 }
@@ -65,6 +65,9 @@ pub enum DeclarationPositionResult {
         /// Exact declaration source in its selected publication. Unresolved ownership
         /// at the position produces an unavailable result.
         target_source: SourceAddress,
+        /// Complete resolver facts distinguishing candidates at the target address.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_binding: Option<SymbolBinding>,
     },
     /// The selected publication establishes no declaration at this position.
     Missing {
@@ -87,9 +90,6 @@ pub struct FindDeclarationsResult {
     /// Exact outcomes in request order.
     #[schemars(length(max = SOURCE_POSITIONS_MAX))]
     pub results: Vec<DeclarationPositionResult>,
-    /// Typed source refusals affecting batch coverage.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<SourceUnavailable>,
 }
 
 impl SourcePosition {
@@ -135,7 +135,6 @@ impl DeclarationPositionResult {
 
 impl FindDeclarationsResult {
     /// Checks ordered outcomes, exact target ranges and agreement of source states.
-    /// A warning prevents an absence from being certified.
     #[must_use]
     pub fn is_valid_for(&self, request: &FindDeclarationsParams) -> bool {
         if !request.is_valid() || self.results.len() != request.positions.len() {
@@ -163,8 +162,8 @@ impl FindDeclarationsResult {
                                 && selected_states_agree(&position.unit, target_source)
                                 && kind.is_valid()
                         }
-                        DeclarationPositionResult::Missing { .. } => self.warnings.is_empty(),
-                        DeclarationPositionResult::Unavailable { .. } => true,
+                        DeclarationPositionResult::Missing { .. }
+                        | DeclarationPositionResult::Unavailable { .. } => true,
                     }
             })
     }

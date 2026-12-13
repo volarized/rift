@@ -2566,8 +2566,8 @@ async fn source_declaration_batch_preserves_runtime_and_stub_owners_in_request_o
     .expect("position request");
     let value = serde_json::json!({"results":[
         {"outcome":"found","position":positions[0],"fqdn":"rift://symbol/python/pathlib#Path","kind":"class","target_source":"rift://source?namespace=stdlib&runtime=cpython&revision=3.12.9&path=Lib/pathlib.py#0-20"},
-        {"outcome":"unavailable","position":positions[1],"reason":"insufficient_coverage"}
-    ],"warnings":[]});
+        {"outcome":"unavailable","position":positions[1],"reason":"no_results_found"}
+    ]});
     let (server, client) = operation_client(OperationFixture::SourceDeclarations(
         value.clone(),
         StatusCode::OK,
@@ -2609,7 +2609,7 @@ async fn source_declaration_batch_refuses_reordering_views_and_whole_batch_missi
         serde_json::json!({"position_encoding":"utf-8","positions":positions}),
     )
     .expect("position request");
-    let value = serde_json::json!({"results":[{"outcome":"missing","position":positions[0]},{"outcome":"missing","position":positions[1]}],"warnings":[]});
+    let value = serde_json::json!({"results":[{"outcome":"missing","position":positions[0]},{"outcome":"missing","position":positions[1]}]});
     let mut reordered = value.clone();
     reordered["results"]
         .as_array_mut()

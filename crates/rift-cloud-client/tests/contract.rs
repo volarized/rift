@@ -555,8 +555,9 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
             serde_json::from_value::<PackagePatternPage>(value)?;
         }
         "#/components/schemas/ReadSourceResult" => {
-            let result =
-                serde_json::from_value::<rift_protocol::source_bytes::ReadSourceResult>(value)?;
+            let result = serde_json::from_value::<rift_protocol::source_bytes::ReadSourceResult>(
+                source_payload(value)?,
+            )?;
             if let rift_protocol::source_bytes::ReadSourceResult::Read(read) = result {
                 assert_eq!(read.contents.len(), 1);
                 assert!(
@@ -571,7 +572,7 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
         "#/components/schemas/FindDeclarationsResult" => {
             let result = serde_json::from_value::<
                 rift_protocol::source_read::FindDeclarationsResult,
-            >(value)?;
+            >(source_payload(value)?)?;
             let request = rift_protocol::source_read::FindDeclarationsParams {
                 position_encoding: rift_protocol::source_read::PositionEncoding::Utf8,
                 positions: result
@@ -593,6 +594,13 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
         other => return Err(format!("contract example names no generated type: {other}").into()),
     }
     Ok(true)
+}
+
+fn source_payload(mut value: Value) -> TestResult<Value> {
+    let fields = value.as_object_mut().ok_or("source response object")?;
+    fields.remove("analyzer_revision");
+    fields.remove("corpus_revision");
+    Ok(value)
 }
 
 fn validate_examples(
@@ -886,6 +894,40 @@ fn source_contract_uses_source_and_logical_addresses_throughout() -> TestResult 
             !visited.contains(internal),
             "source boundary contains internal lookup model {internal}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn source_request_forms_are_mutually_exclusive() -> TestResult {
+    let document = contract();
+    let components = document["components"]["schemas"]
+        .as_object()
+        .ok_or("schemas")?;
+    let schema = standalone_schema(
+        &document["paths"]["/v1/sources"]["post"]["requestBody"]["content"]["application/json"]["schema"],
+        components,
+    );
+    let validator = jsonschema::validator_for(&schema)?;
+    let uri =
+        "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=lib.rs";
+    let positions = json!([{"unit":uri,"line":0,"character":0}]);
+    for value in [
+        json!({"uri":uri}),
+        json!({"position_encoding":"utf-8","positions":positions}),
+        json!({"position_encoding":"utf-16","positions":positions}),
+    ] {
+        assert!(validator.is_valid(&value), "{value}");
+    }
+    for value in [
+        json!({}),
+        json!({"uri":uri,"position_encoding":"utf-8","positions":positions}),
+        json!({"positions":positions}),
+        json!({"position_encoding":"utf-32","positions":positions}),
+        json!({"position_encoding":"utf-8","positions":[]}),
+        json!({"uri":uri,"include":["declarations"]}),
+    ] {
+        assert!(!validator.is_valid(&value), "{value}");
     }
     Ok(())
 }

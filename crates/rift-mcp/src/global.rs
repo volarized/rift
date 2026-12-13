@@ -533,10 +533,25 @@ pub(crate) async fn callee_declarations_bounded(
                 fqdn: id,
                 kind,
                 target_source,
+                target_binding,
             } = result
             else {
                 continue;
             };
+            if target_binding
+                .as_ref()
+                .is_some_and(|binding| !binding.is_empty())
+            {
+                rift_tracing::warn!(
+                    component = "global",
+                    operation = "declaration_position",
+                    "declaration target requires a candidate binding"
+                );
+                return errors::server::read_unavailable()
+                    .operation("declaration position")
+                    .detail("no_results_found: target binding cannot be selected")
+                    .fail();
+            }
             let (Some(selected), Some(target)) = (
                 released_source_lookup(&position.unit),
                 released_source_lookup(&target_source),

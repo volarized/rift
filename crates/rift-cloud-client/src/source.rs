@@ -104,6 +104,18 @@ impl GlobalClient {
                         )))
                         .await;
                 }
+                if parsed.value.results.iter().any(|result| {
+                    matches!(
+                        result,
+                        rift_protocol::source_read::DeclarationPositionResult::Unavailable {
+                            reason:
+                                rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
+                            ..
+                        }
+                    )
+                }) {
+                    warn_source_no_results();
+                }
                 Ok(rift_protocol::context::PublicationRead {
                     value: parsed.value,
                     evidence: parsed.evidence,
@@ -165,11 +177,27 @@ impl GlobalClient {
                 )))
                 .await;
         }
+        if let rift_protocol::source_bytes::ReadSourceResult::Unavailable(
+            rift_protocol::source_bytes::SourceUnavailable::Unavailable {
+                reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
+            },
+        ) = &parsed.value
+        {
+            warn_source_no_results();
+        }
         Ok(rift_protocol::context::PublicationRead {
             value: parsed.value,
             evidence: parsed.evidence,
         })
     }
+}
+
+fn warn_source_no_results() {
+    rift_tracing::warn!(
+        component = "global",
+        operation = "sources",
+        "source read has no answer for the selected publication"
+    );
 }
 
 fn validate_source_request(

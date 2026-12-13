@@ -930,6 +930,7 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let _ = generator.subschema_for::<rift_protocol::source_bytes::ReadSourceResult>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsParams>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsResult>();
+    let _ = generator.subschema_for::<rift_protocol::context::PublicationEvidence>();
 
     let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsParams>();
     let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsResult>();
@@ -940,7 +941,7 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
 
     // oas3 0.22 omits JSON Schema keywords used by shared models, including
     // patternProperties. Compare those schemas as JSON to retain their exact shape.
-    generator
+    let mut schemas: serde_json::Map<String, Value> = generator
         .take_definitions(true)
         .into_iter()
         .map(|(name, mut schema)| {
@@ -959,7 +960,41 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
                     (name, schema)
                 }),
         )
-        .collect()
+        .collect();
+    let evidence = schemas["PublicationEvidence"].clone();
+    for name in ["SourceRead", "SourceUnavailable", "FindDeclarationsResult"] {
+        add_source_publication_evidence(&mut schemas[name], &evidence);
+    }
+    schemas
+}
+
+fn add_source_publication_evidence(schema: &mut Value, evidence: &Value) {
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.extend(
+            evidence["properties"]
+                .as_object()
+                .expect("evidence properties")
+                .clone(),
+        );
+        schema["required"]
+            .as_array_mut()
+            .expect("source response required fields")
+            .extend(
+                evidence["required"]
+                    .as_array()
+                    .expect("evidence required fields")
+                    .iter()
+                    .cloned(),
+            );
+    } else {
+        for keyword in ["oneOf", "anyOf", "allOf"] {
+            if let Some(branches) = schema.get_mut(keyword).and_then(Value::as_array_mut) {
+                for branch in branches {
+                    add_source_publication_evidence(branch, evidence);
+                }
+            }
+        }
+    }
 }
 
 fn normalize_shared_string_enum(schema: &mut Value) {

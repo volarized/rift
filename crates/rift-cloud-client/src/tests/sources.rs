@@ -165,7 +165,7 @@ async fn a_source_the_release_does_not_hold_reports_unavailable() {
 #[tokio::test]
 async fn unavailable_source_results_refuse_unknown_fields_and_reasons() {
     for value in [
-        json!({"outcome":"unavailable","reason":"insufficient_coverage","uri":UNIT}),
+        json!({"outcome":"unavailable","reason":"no_results_found","uri":UNIT}),
         json!({"outcome":"unavailable","reason":"unknown"}),
     ] {
         let error = source_answer(value, &source_request())
@@ -425,5 +425,76 @@ async fn invalid_source_publication_evidence_refuses_bytes_and_unavailable_resul
                 .expect_err("evidence refusal");
             assert_registered_field(&error, "rift.client.response_invalid", "corpus_revision");
         }
+    }
+}
+
+#[tokio::test]
+async fn source_without_an_answer_returns_a_typed_unavailable_result() {
+    let value = json!({"outcome":"unavailable","reason":"no_results_found"});
+    let result = source_answer(value.clone(), &source_request())
+        .await
+        .expect("typed unavailable");
+    assert_eq!(serde_json::to_value(result).expect("source result"), value);
+}
+
+#[tokio::test]
+async fn source_ranges_preserve_utf8_bytes_crlf_and_empty_eof() {
+    for (fragment, text) in [("4-10", "😀\r\n"), ("10-10", "")] {
+        let uri = format!("{UNIT}#{fragment}");
+        let request = ReadSourceParams::bytes(SourceAddress::parse(&uri).expect("source range"));
+        let value = json!({"contents":[{"uri":uri,"mimeType":"text/plain","text":text}]});
+        let result = source_answer(value.clone(), &request)
+            .await
+            .expect("exact source bytes");
+        assert_eq!(serde_json::to_value(result).expect("source result"), value);
+    }
+}
+
+#[tokio::test]
+async fn bytes_and_position_reads_require_one_publication_including_misses() {
+    use rift_protocol::context::{PublicationAgreement, SelectionUnavailable};
+    use rift_protocol::source_read::{FindDeclarationsParams, PositionEncoding, SourcePosition};
+
+    let request = ReadSourceParams::bytes(SourceAddress::parse(UNIT).expect("source unit"));
+    let mut bytes =
+        json!({"contents":[{"uri":UNIT,"mimeType":"text/plain","text":"// comment\n"}]});
+    bytes["analyzer_revision"] = json!("analyzer-v1");
+    bytes["corpus_revision"] = json!("corpus-v1");
+    let (_source_server, source_client) =
+        operation_client(OperationFixture::Sources(bytes, StatusCode::OK)).await;
+    let bytes = source_client
+        .read_source_with_evidence(&request)
+        .await
+        .expect("source bytes");
+    let mut agreement = PublicationAgreement::default();
+    agreement
+        .observe(&bytes.evidence)
+        .expect("source publication");
+    let position = SourcePosition {
+        unit: request.uri,
+        line: 0,
+        character: 7,
+    };
+    let request = FindDeclarationsParams {
+        position_encoding: PositionEncoding::Utf8,
+        positions: vec![position.clone()],
+    };
+    for (corpus, expected) in [
+        ("corpus-v1", Ok(())),
+        ("corpus-v2", Err(SelectionUnavailable::Stale)),
+    ] {
+        let response = json!({
+            "results":[{"outcome":"missing","position":position}],
+            "analyzer_revision":"analyzer-v1", "corpus_revision":corpus
+        });
+        let (_position_server, position_client) = operation_client(
+            OperationFixture::SourceDeclarations(response, StatusCode::OK),
+        )
+        .await;
+        let positions = position_client
+            .find_declarations_with_evidence(&request)
+            .await
+            .expect("position miss");
+        assert_eq!(agreement.observe(&positions.evidence), expected);
     }
 }
