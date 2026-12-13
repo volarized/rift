@@ -530,8 +530,7 @@ pub(crate) struct LocalIndexPreparation {
     pub(crate) total: Option<usize>,
     pub(crate) source_paths: Arc<Vec<ProjectPath>>,
     pub(crate) other_paths: Arc<Vec<ProjectPath>>,
-    pub(crate) map_source_paths: Arc<Vec<(ProjectPath, rift_protocol::read::Language)>>,
-    pub(crate) map_text_paths: Arc<Vec<ProjectPath>>,
+    pub(crate) discovered_paths: Arc<Vec<ProjectPath>>,
     /// The preparation's live counts: files found while discovering, then files
     /// prepared, and the symbols and edges counted so far. They move between publications.
     pub(crate) progress: Arc<rift_index::PreparationProgress>,
@@ -590,15 +589,7 @@ fn publication_map(
     configuration: &ConfigurationState,
 ) -> WorkspaceMap {
     let mut map = rift_tracing::traced!(component = "index", operation = "index.map", {
-        preparation.map_or_else(
-            || reads.workspace_map(),
-            |preparation| {
-                reads.workspace_preparation_map(
-                    &preparation.map_source_paths,
-                    &preparation.map_text_paths,
-                )
-            },
-        )
+        reads.workspace_map()
     });
     // A complete map built before the dependency context is known lists no package of it.
     // The publication that carries the known context starts with no map, so this one is
@@ -2545,8 +2536,7 @@ pub(crate) fn empty_workspace_preparation_with_owner(
         total: None,
         source_paths: Arc::new(Vec::new()),
         other_paths: Arc::new(Vec::new()),
-        map_source_paths: Arc::new(Vec::new()),
-        map_text_paths: Arc::new(Vec::new()),
+        discovered_paths: Arc::new(Vec::new()),
         progress: preparation.progress(),
     };
     let published = Arc::new(PublishedWorkspace {
@@ -4657,8 +4647,7 @@ pub(crate) struct InitialWorkspacePreparation {
     source_policy: Arc<WorkspaceSourcePolicy>,
     configuration: ConfigurationState,
     total: usize,
-    map_source_paths: Arc<Vec<(ProjectPath, rift_protocol::read::Language)>>,
-    map_text_paths: Arc<Vec<ProjectPath>>,
+    discovered_paths: Arc<Vec<ProjectPath>>,
     last: LastCapture,
 }
 
@@ -4691,55 +4680,50 @@ pub(crate) async fn discover_initial_workspace(
         None => None,
     };
     let seeded_root = context.root.clone();
-    let (preparation, source_policy, total, map_source_paths, map_text_paths, empty_index) =
-        context
-            .blocking
-            .run_with_cancellation(
-                "initial index discovery",
-                cancellation.clone(),
-                move |token| {
-                    let cancelled = || token.is_cancelled();
-                    let empty_index = preparation.empty_snapshot()?;
-                    let policy = WorkspaceSourcePolicy::build_with_languages_cancellable(
-                        &root,
-                        effective_limits,
-                        &visibility,
-                        &text_inclusion,
-                        &languages,
-                        &cancelled,
-                    )?;
-                    let mut preparation = preparation;
-                    if let Some((peer, peer_root)) = published_peer {
-                        offer_peer(&mut preparation, &seeded_root, peer, &peer_root);
-                    }
-                    let total = preparation.discover(&visibility, &cancelled)?;
-                    let map_paths = preparation.discovered_map_paths()?;
-                    // The first publication carries the documentation pages, read ahead
-                    // of every source, so a docs read answers before the sources are
-                    // prepared.
-                    let empty_index = if total > 0 {
-                        preparation.read_pages(&cancelled)?
-                    } else {
-                        empty_index
-                    };
-                    Ok((
-                        preparation,
-                        Arc::new(policy),
-                        total,
-                        Arc::new(map_paths.source),
-                        Arc::new(map_paths.text),
-                        empty_index,
-                    ))
-                },
-            )
-            .await?;
+    let (preparation, source_policy, total, discovered_paths, empty_index) = context
+        .blocking
+        .run_with_cancellation(
+            "initial index discovery",
+            cancellation.clone(),
+            move |token| {
+                let cancelled = || token.is_cancelled();
+                let empty_index = preparation.empty_snapshot()?;
+                let policy = WorkspaceSourcePolicy::build_with_languages_cancellable(
+                    &root,
+                    effective_limits,
+                    &visibility,
+                    &text_inclusion,
+                    &languages,
+                    &cancelled,
+                )?;
+                let mut preparation = preparation;
+                if let Some((peer, peer_root)) = published_peer {
+                    offer_peer(&mut preparation, &seeded_root, peer, &peer_root);
+                }
+                let total = preparation.discover(&visibility, &cancelled)?;
+                let discovered_paths = preparation.discovered_paths()?;
+                // Read documentation pages before sources so attachment can reuse them.
+                let empty_index = if total > 0 {
+                    preparation.read_pages(&cancelled)?
+                } else {
+                    empty_index
+                };
+                Ok((
+                    preparation,
+                    Arc::new(policy),
+                    total,
+                    Arc::new(discovered_paths),
+                    empty_index,
+                ))
+            },
+        )
+        .await?;
     let initial = InitialWorkspacePreparation {
         preparation,
         source_policy,
         configuration: configuration.clone(),
         total,
-        map_source_paths,
-        map_text_paths,
+        discovered_paths,
         last: LastCapture::default(),
     };
     // Boxed: the publication future holds the discovery result, the empty index, and the
@@ -4765,16 +4749,14 @@ async fn publish_initial_empty(
         source_policy,
         configuration: initial_configuration,
         total,
-        map_source_paths,
-        map_text_paths,
+        discovered_paths,
         last,
     } = initial;
     let root = context.root.clone();
     let state = Arc::clone(&context.published);
     let validation = Arc::clone(&context.validation);
     let source_policy_for_publish = Arc::clone(&source_policy);
-    let map_source_paths_for_publish = Arc::clone(&map_source_paths);
-    let map_text_paths_for_publish = Arc::clone(&map_text_paths);
+    let discovered_paths_for_publish = Arc::clone(&discovered_paths);
     let progress = preparation.progress();
     let lexical = context.lexical.clone();
     let cancellation = validation.cancellation.clone();
@@ -4790,8 +4772,7 @@ async fn publish_initial_empty(
                     total: Some(total),
                     source_paths: Arc::new(Vec::new()),
                     other_paths: Arc::new(Vec::new()),
-                    map_source_paths: Arc::clone(&map_source_paths_for_publish),
-                    map_text_paths: Arc::clone(&map_text_paths_for_publish),
+                    discovered_paths: Arc::clone(&discovered_paths_for_publish),
                     progress: Arc::clone(&progress),
                 });
                 let candidate = preparation_publication(
@@ -4829,8 +4810,7 @@ async fn publish_initial_empty(
         source_policy,
         configuration: initial_configuration,
         total,
-        map_source_paths,
-        map_text_paths,
+        discovered_paths,
         last,
     }))
 }
@@ -4999,8 +4979,7 @@ async fn prepare_initial_workspace_batch(
     let previous_capture = std::mem::take(&mut initial.last);
     let complete = target == initial.total;
     let lexical = context.lexical.clone();
-    let map_source_paths = Arc::clone(&initial.map_source_paths);
-    let map_text_paths = Arc::clone(&initial.map_text_paths);
+    let discovered_paths = Arc::clone(&initial.discovered_paths);
     let batch = InitialWorkspaceBatch {
         preparation: initial.preparation,
         target,
@@ -5012,8 +4991,7 @@ async fn prepare_initial_workspace_batch(
         configuration,
         source_policy,
         previous_capture,
-        map_source_paths,
-        map_text_paths,
+        discovered_paths,
         lexical,
     };
     let (preparation, last, outcome) = context
@@ -5038,8 +5016,7 @@ struct InitialWorkspaceBatch {
     configuration: ConfigurationState,
     source_policy: Arc<WorkspaceSourcePolicy>,
     previous_capture: LastCapture,
-    map_source_paths: Arc<Vec<(ProjectPath, rift_protocol::read::Language)>>,
-    map_text_paths: Arc<Vec<ProjectPath>>,
+    discovered_paths: Arc<Vec<ProjectPath>>,
     lexical: Option<LexicalLane>,
 }
 
@@ -5097,8 +5074,7 @@ fn prepare_initial_batch(
         total: Some(batch.total),
         source_paths: Arc::new(source_paths),
         other_paths: Arc::new(other_paths),
-        map_source_paths: batch.map_source_paths,
-        map_text_paths: batch.map_text_paths,
+        discovered_paths: batch.discovered_paths,
         progress: preparation.progress(),
     });
     let mut candidate = preparation_publication(
@@ -12210,8 +12186,7 @@ pub(crate) mod tests {
             configuration: initial.configuration,
             source_policy: initial.source_policy,
             previous_capture: initial.last,
-            map_source_paths: initial.map_source_paths,
-            map_text_paths: initial.map_text_paths,
+            discovered_paths: initial.discovered_paths,
             lexical: None,
         }
     }

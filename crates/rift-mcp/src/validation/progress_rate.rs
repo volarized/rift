@@ -269,8 +269,7 @@ mod tests {
             total: Some(total),
             source_paths: Arc::default(),
             other_paths: Arc::default(),
-            map_source_paths: Arc::default(),
-            map_text_paths: Arc::default(),
+            discovered_paths: Arc::default(),
             progress: Arc::clone(&progress),
         };
         let start = Instant::now();

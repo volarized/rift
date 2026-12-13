@@ -4423,14 +4423,12 @@ impl RiftMcp {
     /// language server state from the engine pool serving that configuration.
     async fn read_map(&self, uri: &str) -> Result<ReadResourceResult, ErrorData> {
         self.ensure_workspace_root().await?;
-        let current = Arc::clone(&read_published(&self.published).await.current);
-        // The map lists the dependency context's packages.
+        let deadline = self.request_deadline().await;
         let current = self
-            .dependency_context_known_by(
-                current,
-                tokio::time::Instant::now() + STALE_FRESHNESS_WAIT,
-            )
-            .await;
+            .published_for_revisions(wire::ErrorPhase::Read, deadline)
+            .await
+            .map_err(ErrorData::from)?
+            .published;
         if current.map.get().is_none() {
             let published = Arc::clone(&current);
             self.blocking
@@ -4457,7 +4455,6 @@ impl RiftMcp {
         }
         resource::map_answer(uri, &map)
     }
-
     /// Refuses cached workspace resources after their root disappears.
     async fn ensure_workspace_root(&self) -> Result<(), ErrorData> {
         match tokio::fs::metadata(&self.root).await {
@@ -4718,6 +4715,10 @@ impl ServerHandler for RiftMcp {
             answered = span
                 .instrument(async {
                     if let Some(answer) = crate::skills::read(&request.uri) {
+                        let deadline = self.request_deadline().await;
+                        self.published_for_revisions(wire::ErrorPhase::Read, deadline)
+                            .await
+                            .map_err(ErrorData::from)?;
                         Ok(answer.into())
                     } else if source::is_source(&request.uri) {
                         self.read_source_resource(&request.uri)
@@ -5608,6 +5609,60 @@ done
         Ok(())
     }
 
+    #[tokio::test]
+    async fn resource_reads_wait_until_the_preparation_is_published() -> TestResult {
+        let (_directory, assembled) = starting_fixture().await?;
+        let initial = crate::validation::discover_initial_workspace(&assembled.context)
+            .await?
+            .ok_or("initial discovery was cancelled")?;
+        let map = assembled.server.read_map("rift://map");
+        let source = assembled
+            .server
+            .read_source_resource("rift://source?namespace=local&path=src/lib.rs");
+        tokio::pin!(map, source);
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(map.as_mut(), context).is_pending());
+            assert!(std::future::Future::poll(source.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        crate::validation::prepare_initial_workspace_from(&assembled.context, initial).await?;
+        let map = map.await?;
+        let value: serde_json::Value =
+            serde_json::from_str(&resource_json_text(&map, "rift://map")?)?;
+        let rust = value["languages"]
+            .as_array()
+            .and_then(|languages| {
+                languages
+                    .iter()
+                    .find(|language| language["language"] == "rust")
+            })
+            .ok_or("published map carries Rust totals")?;
+        assert_eq!(rust["files"], 1);
+        assert_eq!(rust["symbols"], 1);
+        let source = source.await?;
+        assert!(matches!(&source.contents[0],
+            rmcp::model::ResourceContents::TextResourceContents { text, .. }
+                if text == "pub fn beacon() {}\n"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn source_resource_deadline_reports_indexing_progress() -> TestResult {
+        let (_directory, assembled) = starting_fixture().await?;
+        let _initial = crate::validation::discover_initial_workspace(&assembled.context)
+            .await?
+            .ok_or("initial discovery was cancelled")?;
+        let error = assembled
+            .server
+            .read_source_resource("rift://source?namespace=local&path=src/lib.rs")
+            .await
+            .expect_err("source waits for publication");
+        let text = error.to_string();
+        assert!(text.contains("the index is still"), "{text}");
+        Ok(())
+    }
+
     /// While the initial preparation runs, a read waits the readiness timeout and fails with
     /// the indexing progress; once the preparation is published it answers every fact.
     #[tokio::test]
@@ -5630,21 +5685,12 @@ done
         let initial = crate::validation::discover_initial_workspace(&assembled.context)
             .await?
             .ok_or("initial discovery was cancelled")?;
-        let map = preparation_resource(&client, "rift://map").await?;
-        assert!(map.get("warnings").is_none());
-        let rust = map["languages"]
-            .as_array()
-            .and_then(|languages| {
-                languages
-                    .iter()
-                    .find(|language| language["language"] == "rust")
-            })
-            .ok_or("the preparation map carries Rust totals")?;
-        assert_eq!(rust["files"], 1);
-        assert_eq!(rust["symbols"], 0);
-        assert_eq!(map["modules"][0]["path"], "src");
-        assert_eq!(map["modules"][0]["files"], 1);
-        assert_eq!(map["modules"][0]["symbols"], 0);
+        let error = client
+            .read_resource(rmcp::model::ReadResourceRequestParams::new("rift://map"))
+            .await
+            .expect_err("map waits until the preparation is published");
+        let text = error.to_string();
+        assert!(text.contains("the index is still"), "{text}");
 
         assert_indexing_failure(&call_syntax(&client).await?);
         assert_indexing_failure(&client.call_tool(request.clone()).await?);
@@ -5872,14 +5918,12 @@ done
         progress.prepared = preparation.prepared();
         progress.source_paths = Arc::new(source_paths);
         progress.other_paths = Arc::new(other_paths);
-        let map =
-            reads.workspace_preparation_map(&progress.map_source_paths, &progress.map_text_paths);
         let publication = Arc::get_mut(&mut partial).ok_or("fixture owns partial publication")?;
         publication.revision = *reads.workspace_revision();
         publication.reads = Arc::new(reads);
         publication.source_policy = current.source_policy.as_ref().map(Arc::clone);
         publication.preparation = Some(progress);
-        publication.map = Arc::new(std::sync::OnceLock::from(map));
+        publication.map = Arc::default();
         context.published.write().await.current = partial;
         Ok(())
     }
@@ -12346,16 +12390,22 @@ done
     }
 
     #[tokio::test]
-    async fn map_counts_and_settings_keep_their_accepted_publication() -> TestResult {
+    async fn map_counts_and_settings_follow_the_published_configuration() -> TestResult {
         let (directory, assembled) = unsupervised_fixture().await?;
         let server = &assembled.server;
 
         let first = server.read_map("rift://map").await?;
         super::hermetic_workspace(directory.path(), "[languages.rust]\nenabled = false\n")?;
         fs::write(directory.path().join("late.rs"), "pub fn late() {}\n")?;
+        assembled.context.validation.observe_whole_workspace()?;
+        let pending = assembled.context.validation.take_pending();
+        assert_eq!(
+            rebuild_workspace(&assembled.context, pending, workspace_capture()).await?,
+            RebuildOutcome::Published
+        );
         let next = server.read_map("rift://map").await?;
         let json = resource_json_text(&next, "rift://map")?;
-        assert_eq!(json, resource_json_text(&first, "rift://map")?);
+        assert_ne!(json, resource_json_text(&first, "rift://map")?);
 
         let value: serde_json::Value = serde_json::from_str(&json)?;
         let rust = value["languages"]
@@ -12366,9 +12416,9 @@ done
                     .find(|language| language["language"] == "rust")
             })
             .ok_or("map reports Rust configuration and counts")?;
-        assert_eq!(rust["files"], 1);
-        assert_eq!(rust["symbols"], 1);
-        assert_eq!(rust["enabled"], true);
+        assert_eq!(rust["files"], 0);
+        assert_eq!(rust["symbols"], 0);
+        assert_eq!(rust["enabled"], false);
         assert_eq!(
             value["configuration_revision"].as_str().map(str::len),
             Some(8)

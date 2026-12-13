@@ -471,17 +471,6 @@ impl ReadService {
             .collect())
     }
 
-    /// Builds file counts for paths already selected by workspace discovery. Symbol facts
-    /// and dependency entries remain empty until the prepared index is complete.
-    #[must_use]
-    pub fn workspace_preparation_map(
-        &self,
-        source: &[(CoreProjectPath, Language)],
-        text: &[CoreProjectPath],
-    ) -> WorkspaceMap {
-        crate::map::build_preparation_map(source, text, self.revisions.wire_index_tree_revision())
-    }
-
     /// Whether static edge producers completed captured sources within their bounds.
     ///
     /// # Errors

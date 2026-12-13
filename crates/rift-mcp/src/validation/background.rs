@@ -256,12 +256,7 @@ fn compared_changes(
     let Some(preparation) = &current.preparation else {
         return (changes, false);
     };
-    let known: std::collections::BTreeSet<_> = preparation
-        .map_source_paths
-        .iter()
-        .map(|(path, _)| path)
-        .chain(preparation.map_text_paths.iter())
-        .collect();
+    let known: std::collections::BTreeSet<_> = preparation.discovered_paths.iter().collect();
     let known_path_removed = known.iter().any(|path| !root.join(path.as_str()).is_file());
     changes.retain(|path, change| !(change == PathChange::Added && known.contains(path)));
     (changes, known_path_removed)
@@ -1036,10 +1031,7 @@ mod tests {
             .as_mut()
             .expect("empty fixture is preparing");
         preparation.total = Some(1);
-        preparation.map_source_paths = Arc::new(vec![(
-            rift_core::ProjectPath::new("lib.rs")?,
-            rift_protocol::read::Language::from_identity_segment("rust")?,
-        )]);
+        preparation.discovered_paths = Arc::new(vec![rift_core::ProjectPath::new("lib.rs")?]);
         let unchanged = Arc::clone(&current);
         let (validation, _invalidations) = super::super::IndexValidation::new(limits.files_max());
         let context = IndexSupervisorContext {

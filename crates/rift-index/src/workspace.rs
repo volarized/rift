@@ -1904,15 +1904,6 @@ fn framework_warnings(
         .collect()
 }
 
-/// Project-relative paths selected for one workspace map.
-#[derive(Default)]
-pub struct WorkspaceMapPaths {
-    /// Source paths and their selected language.
-    pub source: Vec<(ProjectPath, rift_protocol::read::Language)>,
-    /// Baseline text paths, excluding lockfiles.
-    pub text: Vec<ProjectPath>,
-}
-
 /// What one index's documentation holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocumentationPhase {
@@ -2587,37 +2578,18 @@ impl WorkspaceIndexPreparation {
         Ok(matches.then_some(current))
     }
 
-    /// Project-relative paths discovered under this preparation's visibility policy, split
-    /// into source files and baseline text files. Excluded lockfiles are omitted because the
-    /// workspace map does not count them as indexed files.
+    /// Project-relative paths selected by this preparation's discovery.
     ///
     /// # Errors
-    ///
     /// Returns [`RiftError`] when a discovered path cannot be made project-relative.
-    pub fn discovered_map_paths(&self) -> Result<WorkspaceMapPaths, RiftError> {
+    pub fn discovered_paths(&self) -> Result<Vec<ProjectPath>, RiftError> {
         let Some(paths) = &self.discovered else {
-            return Ok(WorkspaceMapPaths::default());
+            return Ok(Vec::new());
         };
-        let project_path = |path: &Path| {
-            let relative = path.strip_prefix(&self.root).map_err(|error| {
-                errors::index::workspace_invalid_path()
-                    .path(path)
-                    .source(error)
-                    .error()
-            })?;
-            relative_path(relative)
-        };
-        let source = paths
-            .source
-            .iter()
-            .map(|(path, provider)| Ok((project_path(path)?, provider.language().clone())))
-            .collect::<Result<Vec<_>, RiftError>>()?;
-        let text = paths
-            .text
-            .iter()
-            .map(|path| project_path(path))
-            .collect::<Result<Vec<_>, RiftError>>()?;
-        Ok(WorkspaceMapPaths { source, text })
+        self.relative_paths(
+            paths,
+            (paths.source.len(), paths.text.len(), paths.lockfiles.len()),
+        )
     }
 
     fn paths_through(&self, count: usize) -> Result<Vec<ProjectPath>, RiftError> {

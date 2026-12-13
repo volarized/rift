@@ -5,7 +5,7 @@ use rift_protocol::source_bytes::{ReadSourceParams, ReadSourceResult, SourceCont
 use rmcp::ErrorData;
 use rmcp::model::{ReadResourceResult, ResourceContents};
 
-use super::{ConfigurationState, RiftMcp, read_published, wire};
+use super::{ConfigurationState, RiftMcp, wire};
 
 impl RiftMcp {
     pub(super) async fn read_source_resource(
@@ -16,12 +16,17 @@ impl RiftMcp {
         let address = SourceAddress::parse(uri).map_err(|error| refused(error.to_string()))?;
         let selected = connection_source(&address)?;
         let request = ReadSourceParams::bytes(selected);
+        let deadline = self.request_deadline().await;
+        let resolved = self
+            .published_for_revisions(wire::ErrorPhase::Read, deadline)
+            .await
+            .map_err(ErrorData::from)?;
         let result = if address.namespace() == SourceNamespace::Local {
             let root = self.root.clone();
             let source_root = self.source_root.clone();
             let base_limits = self.limits;
             let cache = self.blocking.content_cache();
-            let reads = std::sync::Arc::clone(&read_published(&self.published).await.current.reads);
+            let reads = std::sync::Arc::clone(&resolved.published.reads);
             self.blocking
                 .run("local source bytes", move || {
                     let configuration = ConfigurationState::accept(&root);
@@ -57,11 +62,6 @@ impl RiftMcp {
                 .await
                 .map_err(|error| refused(error.to_string()))?
         } else {
-            let deadline = self.request_deadline().await;
-            let resolved = self
-                .published_workspace(wire::ErrorPhase::Read, deadline)
-                .await
-                .map_err(|error| refused(error.to_string()))?;
             let client = self
                 .global
                 .client(&resolved.published.configuration.global_configuration())

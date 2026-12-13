@@ -110,53 +110,6 @@ pub(crate) fn build_workspace_map(
     }
 }
 
-/// Builds the workspace map's file counts from discovered paths before syntax analysis ends.
-///
-/// The caller supplies paths returned by the same workspace discovery that admits files to
-/// the index. Symbols and resolved context are not ready until the final index publication.
-pub(crate) fn build_preparation_map(
-    source: &[(CoreProjectPath, Language)],
-    text: &[CoreProjectPath],
-    revision: TreeRevision,
-) -> WorkspaceMap {
-    let mut language_counts: BTreeMap<String, (Language, u64)> = BTreeMap::new();
-    let mut directory_counts: BTreeMap<ProjectPath, FileSymbolCounts> = BTreeMap::new();
-
-    for (path, language) in source {
-        language_counts
-            .entry(language.identity_segment())
-            .or_insert_with(|| (language.clone(), 0))
-            .1 += 1;
-        credit_directories(&mut directory_counts, path, |counts| counts.files += 1);
-    }
-    for path in text {
-        credit_directories(&mut directory_counts, path, |counts| counts.files += 1);
-    }
-
-    let mut languages: Vec<MapLanguage> = language_counts
-        .into_values()
-        .map(|(language, files)| MapLanguage::indexed(language, files, 0))
-        .collect();
-    languages.truncate(MAP_LANGUAGES_MAX);
-    WorkspaceMap {
-        revision,
-        configuration_revision: None,
-        languages,
-        modules: module_tree(&directory_counts),
-        hubs: Vec::new(),
-        entry_points: Vec::new(),
-        docs: Vec::new(),
-        module_edges: Vec::new(),
-        packages: Vec::new(),
-        recommendations: Vec::new(),
-        warnings: Vec::new(),
-    }
-}
-
-/// Maps every indexed file's minted source-unit identity back to its project path, so a
-/// [`SymbolRecord`]'s contribution - which names only the unit - can be attributed to a
-/// directory. Only [`WorkspaceIndex::files`] mint a unit: a baseline text file carries no
-/// syntax document, so it declares no symbols and needs no entry here.
 fn source_unit_paths(index: &WorkspaceIndex) -> BTreeMap<CoreSourceUnitId, CoreProjectPath> {
     index
         .files()
@@ -517,37 +470,6 @@ mod tests {
             HistoryConfiguration::default(),
         )?;
         Ok((directory, service))
-    }
-
-    #[test]
-    fn preparation_map_reports_discovered_paths_without_symbol_facts() -> TestResult {
-        let source = vec![(
-            CoreProjectPath::new("src/main.rs")?,
-            rift_protocol::read::Language {
-                name: "rust".to_owned(),
-                dialect: None,
-            },
-        )];
-        let text = vec![CoreProjectPath::new("docs/guide.md")?];
-        let map = super::build_preparation_map(
-            &source,
-            &text,
-            rift_protocol::read::TreeRevision("0000000000000000.1".to_owned()),
-        );
-
-        assert_eq!(map.languages[0].language.name, "rust");
-        assert_eq!(map.languages[0].files, 1);
-        assert_eq!(map.languages[0].symbols, 0);
-        assert_eq!(map.modules.len(), 2);
-        assert_eq!(map.modules[0].path.0, "docs");
-        assert_eq!(map.modules[0].files, 1);
-        assert_eq!(map.modules[1].path.0, "src");
-        assert_eq!(map.modules[1].files, 1);
-        assert!(map.modules.iter().all(|module| module.symbols == 0));
-        assert!(map.hubs.is_empty());
-        assert!(map.entry_points.is_empty());
-        assert!(map.module_edges.is_empty());
-        Ok(())
     }
 
     /// The provider every hand-built contribution publishes under. The hub ranking selects
