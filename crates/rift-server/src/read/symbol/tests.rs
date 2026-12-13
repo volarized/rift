@@ -118,7 +118,7 @@ fn current_singleton_reads_its_revision_without_initializing_the_directory() -> 
 }
 
 #[test]
-fn singleton_contributions_match_the_full_declaration_directory() -> TestResult {
+fn file_declarations_match_the_full_declaration_directory() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("index.ts");
     let source = r#"
@@ -131,8 +131,6 @@ fn singleton_contributions_match_the_full_declaration_directory() -> TestResult 
     "#;
     std::fs::write(&path, source)?;
     let reads = build(directory.path())?;
-    let id = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#known")?;
-    let key = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
     let property = rift_protocol::identity::SymbolFqdn::parse(
         "rift://symbol/local/~/typescript/@file/index.ts#recursive",
     )?;
@@ -146,32 +144,27 @@ fn singleton_contributions_match_the_full_declaration_directory() -> TestResult 
                 record.identity() == Some(&property) && record.contributions().len() == 2
             })
     );
-    assert!(reads.index.exact_relative_singleton(&property).is_none());
-    let mut params = rift_protocol::read::SymbolSyntaxParams {
-        fqdn: rift_protocol::symbol_read::SymbolFqdns::one(id),
-        registry: None,
-        revision: None,
-        page: 1,
-        max_results: 1,
+    let file = rift_core::ProjectPath::new("index.ts")?;
+    let agree = |reads: &ReadService| -> TestResult {
+        let established = reads
+            .index
+            .file_declarations_established(&file)
+            .ok_or("a file its graph records decide")?;
+        let directory = (0..established.len())
+            .map(|position| Ok(reads.index.symbol_fqdn_at(&file, position)?.is_some()))
+            .collect::<Result<Vec<_>, RiftError>>()?;
+        assert_eq!(established, directory);
+        assert!(established.contains(&true));
+        Ok(())
     };
-    let direct = reads.symbol_syntax(&params)?;
-    assert!(reads.index.exact_relative_singleton(&key).is_some());
-    params.revision = Some(reads.served_revision()?);
-    assert_eq!(direct, reads.symbol_syntax(&params)?);
-    assert!(reads.index.exact_relative_singleton(&key).is_none());
+    agree(&reads)?;
 
     std::fs::write(&path, source.replace("return 1", "return 2"))?;
     let cold = build(directory.path())?;
     let changes =
         rift_index::PathChanges::between(&reads.workspace_digests(), &cold.workspace_digests());
-    let current = reads.rebuilt(&changes)?;
-    params.revision = None;
-    let fresh = current.symbol_syntax(&params)?;
-    assert_ne!(fresh, direct);
-    assert!(current.index.exact_relative_singleton(&key).is_some());
-    params.revision = Some(cold.served_revision()?);
-    assert_eq!(unrevised(&fresh), unrevised(&cold.symbol_syntax(&params)?));
-    assert!(cold.index.exact_relative_singleton(&key).is_none());
+    agree(&reads.rebuilt(&changes)?)?;
+    agree(&cold)?;
     Ok(())
 }
 

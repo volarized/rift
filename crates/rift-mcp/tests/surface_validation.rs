@@ -164,9 +164,7 @@ fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
 
 #[test]
 fn exact_reads_require_the_fqdn_field() {
-    use rift_protocol::{
-        mcp_edges::EdgesParams, mcp_symbol::SymbolsParams, read::SymbolSyntaxParams,
-    };
+    use rift_protocol::{mcp_edges::EdgesParams, mcp_symbol::SymbolsParams};
 
     let address = "rift://symbol/local/~/rust/app#beacon";
     for field in ["fqdn", "id", "symbol"] {
@@ -177,11 +175,7 @@ fn exact_reads_require_the_fqdn_field() {
             accepted
         );
         assert_eq!(
-            serde_json::from_value::<EdgesParams>(request.clone()).is_ok(),
-            accepted
-        );
-        assert_eq!(
-            serde_json::from_value::<SymbolSyntaxParams>(request).is_ok(),
+            serde_json::from_value::<EdgesParams>(request).is_ok(),
             accepted
         );
     }
