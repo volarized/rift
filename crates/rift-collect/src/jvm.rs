@@ -30,6 +30,7 @@ impl Collector for JvmSyntaxCollector {
 fn syntax_batch(selected: &CollectionSource, category: Category) -> Result<Batch, RiftError> {
     let Some(language) = JvmLanguage::from_filename(selected.filename()) else {
         return Ok(Batch {
+            bindings: None,
             coverage: Coverage::Unsupported,
             observations: Vec::new(),
         });
@@ -55,6 +56,7 @@ fn syntax_batch(selected: &CollectionSource, category: Category) -> Result<Batch
         end: range.end,
     };
     Ok(Batch {
+        bindings: None,
         coverage: if found.complete {
             Coverage::Complete
         } else {

@@ -13,10 +13,9 @@ workspace = true
 
 [features]
 default = ["runtime"]
-runtime = ["dep:rift-error", "dep:rift-syntax", "dep:lsp-types", "dep:rift-lsp", "dep:tempfile", "dep:tokio", "dep:toasty", "dep:toasty-driver-sqlite"]
+runtime = ["dep:rift-error", "dep:rift-syntax", "dep:rift-lsp", "dep:tempfile", "dep:tokio", "dep:toasty", "dep:toasty-driver-sqlite"]
 
 [dependencies]
-lsp-types = { workspace = true, optional = true }
 rift-core.workspace = true
 rift-error = { workspace = true, optional = true }
 rift-lsp = { workspace = true, optional = true }

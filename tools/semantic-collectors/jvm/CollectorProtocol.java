@@ -33,7 +33,7 @@ final class CollectorProtocol {
     private final OutputStream output;
     private long supportId;
 
-    record Source(String unit, String filename, String sha256, String text) {}
+    record Source(String unit, String filename, String sha256, String text, String key) {}
     record Extraction(Facts.Category category, Integer observationsMax, Source source) {}
     record Request(String jsonrpc, JsonElement id, String method, Extraction params) {}
     private record Support(String unit) {}

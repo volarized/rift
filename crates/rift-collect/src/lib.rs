@@ -2,24 +2,26 @@
 
 #[cfg(feature = "runtime")]
 mod cache;
+mod compiler_bindings;
 #[cfg(feature = "runtime")]
 mod jvm;
-#[cfg(feature = "runtime")]
-mod lsp;
 mod model;
 #[cfg(feature = "runtime")]
 mod stdio;
 
 #[cfg(feature = "runtime")]
 pub use cache::{CollectionCache, CollectionStats};
+pub use compiler_bindings::{
+    CompilationBindings, CompilerClaim, CompilerOccurrenceBatch, CompilerPublication,
+    DeclarationBinding,
+};
 #[cfg(feature = "runtime")]
 pub use jvm::JvmSyntaxCollector;
-#[cfg(feature = "runtime")]
-pub use lsp::LspCollector;
 pub use model::{
     Batch, ByteRange, Category, CollectionError, CollectionInput, CollectionSource, Collector,
-    Coverage, DEPENDENCIES_MAX, Evidence, Inventory, OBSERVATIONS_MAX, Observation, Producer,
-    SOURCE_BYTES_MAX, SOURCE_COUNT_MAX, SourceAnchor, SourceDependencies,
+    Coverage, DEPENDENCIES_MAX, Evidence, Inventory, OBSERVATIONS_MAX, Observation,
+    PRODUCER_CONTEXT_BYTES_MAX, Producer, SOURCE_BYTES_MAX, SOURCE_COUNT_MAX, SourceAnchor,
+    SourceDependencies,
 };
 #[cfg(feature = "runtime")]
 pub use stdio::{StdioCollector, contract_schema};

@@ -5,3 +5,4 @@
 mod cli;
 mod collection;
 mod jvm;
+mod jvm_bindings;

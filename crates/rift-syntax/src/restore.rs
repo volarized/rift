@@ -138,7 +138,9 @@ fn grammar(shipped: ShippedLanguage) -> &'static tree_sitter::Language {
     match shipped {
         ShippedLanguage::Rust => RUST.get_or_init(crate::rust::rust_grammar),
         ShippedLanguage::Java => crate::jvm::JvmLanguage::Java.grammar(),
-        ShippedLanguage::Kotlin => crate::jvm::JvmLanguage::Kotlin.grammar(),
+        ShippedLanguage::Kotlin | ShippedLanguage::KotlinScript => {
+            crate::jvm::JvmLanguage::Kotlin.grammar()
+        }
         ShippedLanguage::JavaScript => {
             JAVASCRIPT.get_or_init(crate::javascript::javascript_grammar)
         }
@@ -182,7 +184,7 @@ impl SyntaxNames {
     pub fn symbol_kind(&self, name: &str) -> Option<&'static str> {
         let base = match self.shipped {
             ShippedLanguage::Rust => crate::rust::restored_symbol_kind(name),
-            ShippedLanguage::Java | ShippedLanguage::Kotlin => {
+            ShippedLanguage::Java | ShippedLanguage::Kotlin | ShippedLanguage::KotlinScript => {
                 crate::jvm::restored_symbol_kind(name)
             }
             ShippedLanguage::JavaScript => {
@@ -214,21 +216,10 @@ impl SyntaxNames {
             ShippedLanguage::Toml => crate::toml::restored_symbol_kind(name),
             ShippedLanguage::Python => crate::python::restored_symbol_kind(name),
         };
-        let base = base.or_else(|| match self.shipped {
+        base.or_else(|| match self.shipped {
             ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx => {
                 embedded_symbol_kind(name)
             }
-            _ => None,
-        });
-        base.or_else(|| match self.shipped {
-            ShippedLanguage::Html
-            | ShippedLanguage::HtmlAngular
-            | ShippedLanguage::Css
-            | ShippedLanguage::Vue
-            | ShippedLanguage::Svelte
-            | ShippedLanguage::JavaScript
-            | ShippedLanguage::TypeScript
-            | ShippedLanguage::TypeScriptTsx => crate::tailwind::restored_symbol_kind(name),
             _ => None,
         })
     }

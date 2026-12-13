@@ -18,7 +18,7 @@ fn producer(revision: &[u8], context: &[u8]) -> Producer {
     Producer::new(
         ProviderId::new("fixture.collector").expect("fixture provider"),
         FileDigest::of(revision),
-        FileDigest::of(context),
+        context.to_vec(),
     )
 }
 
@@ -27,7 +27,7 @@ fn inventory(dependency: Option<&str>, filename: &str) -> Inventory {
     let mut add = |path: &str, filename: &str, text: &str| {
         inventory
             .insert(
-                CollectionSource::new(unit(path), None, None, filename.into(), text.into())
+                CollectionSource::new(unit(path), None, None, filename.into(), text.into(), 0)
                     .expect("source"),
             )
             .expect("distinct source");
@@ -78,6 +78,7 @@ impl Fixture {
         self.requests.push(source.unit().clone());
         if category != Category::Calls {
             return Ok(Batch {
+                bindings: None,
                 coverage: Coverage::Unsupported,
                 observations: vec![],
             });
@@ -89,6 +90,7 @@ impl Fixture {
                 OtherSource::Interrupted => return Err(Error::Deadline),
             };
             return Ok(Batch {
+                bindings: None,
                 coverage,
                 observations: vec![],
             });
@@ -126,6 +128,7 @@ impl Fixture {
             })
             .collect();
         Ok(Batch {
+            bindings: None,
             coverage: Coverage::Complete,
             observations,
         })
@@ -543,18 +546,20 @@ async fn recollecting_an_old_dependency_promotes_it_into_the_reuse_window() {
 fn inventory_rejects_duplicate_and_oversized_sources() {
     let id = unit("entry.py");
     let mut sources = Inventory::default();
-    let source = CollectionSource::new(id.clone(), None, None, "entry.py".into(), "f()".into())
+    let source = CollectionSource::new(id.clone(), None, None, "entry.py".into(), "f()".into(), 7)
         .expect("admit");
     assert_eq!(source.digest(), FileDigest::of(b"f()"));
+    assert_eq!(source.binding_revision(), 7);
     sources.insert(source).expect("insert");
     assert_eq!(sources.units().collect::<Vec<_>>(), [&id]);
 
-    let duplicate = CollectionSource::new(id.clone(), None, None, "other.py".into(), "g()".into())
-        .expect("admit");
+    let duplicate =
+        CollectionSource::new(id.clone(), None, None, "other.py".into(), "g()".into(), 0)
+            .expect("admit");
     assert!(sources.insert(duplicate).is_err());
-    assert!(CollectionSource::new(id.clone(), None, None, String::new(), "f()".into()).is_err());
+    assert!(CollectionSource::new(id.clone(), None, None, String::new(), "f()".into(), 0).is_err());
     let too_long = " ".repeat(rift_collect::SOURCE_BYTES_MAX + 1);
-    assert!(CollectionSource::new(id, None, None, "entry.py".into(), too_long.into()).is_err());
+    assert!(CollectionSource::new(id, None, None, "entry.py".into(), too_long.into(), 0).is_err());
     assert!(CollectionInput::new(&sources, &unit("other.py")).is_err());
 }
 
@@ -608,6 +613,7 @@ fn evidence_and_coverage_must_match_admitted_occurrences() {
         assert!(
             input
                 .validate(&Batch {
+                    bindings: None,
                     coverage,
                     observations
                 })
@@ -640,7 +646,33 @@ async fn invalid_selection_runs_no_collector() {
             .is_err()
         );
     }
+    let oversized = producer(b"one", &[0; rift_collect::PRODUCER_CONTEXT_BYTES_MAX + 1]);
+    assert!(
+        collect(
+            &cache,
+            &oversized,
+            &mut worker,
+            &inputs,
+            &[unit("entry.py")],
+            Category::Calls
+        )
+        .await
+        .is_err()
+    );
     assert!(worker.requests.is_empty());
+    let exact = producer(b"one", &[0; rift_collect::PRODUCER_CONTEXT_BYTES_MAX]);
+    let (stats, _) = collect(
+        &cache,
+        &exact,
+        &mut worker,
+        &inputs,
+        &[unit("entry.py")],
+        Category::Calls,
+    )
+    .await
+    .expect("exact context bound");
+    assert_eq!(stats.collected, 1);
+    assert_eq!(worker.requests, [unit("entry.py")]);
 }
 
 #[cfg(unix)]
@@ -703,6 +735,7 @@ async fn released_checkpoints_keep_one_unit_under_distinct_origins() {
                     Some(origin),
                     "entry.py".into(),
                     text.into(),
+                    0,
                 )
                 .expect("released source"),
             )
@@ -739,7 +772,8 @@ async fn released_checkpoints_keep_one_unit_under_distinct_origins() {
             Some(other),
             Some(registry("pypi.org")),
             "entry.py".into(),
-            public_bytes.into()
+            public_bytes.into(),
+            0
         )
         .is_err()
     );
@@ -825,4 +859,47 @@ async fn a_cache_of_another_layout_is_dropped_and_collected_again() {
     .expect("cold");
 
     assert_eq!(cold.collected, 1);
+}
+
+#[tokio::test]
+async fn partial_sources_warn_once_per_collection_run() {
+    struct Partial;
+    impl Collector for Partial {
+        type Error = Error;
+        fn collect(
+            &mut self,
+            _: &mut CollectionInput<'_>,
+            _: Category,
+        ) -> impl std::future::Future<Output = Result<Batch, Error>> {
+            std::future::ready(Ok(Batch {
+                bindings: None,
+                coverage: Coverage::Partial,
+                observations: vec![],
+            }))
+        }
+    }
+    let (_recorder, mut logs) = rift_tracing::ScopedRecorder::builder()
+        .capture("warn")
+        .install()
+        .expect("recorder");
+    let directory = tempdir().expect("cache directory");
+    let cache = CollectionCache::open(&directory.path().join("cache.sqlite"))
+        .await
+        .expect("cache");
+    let inputs = inventory(None, "entry.py");
+    let producer = producer(b"partial", b"context");
+    let stats = cache
+        .collect(
+            &producer,
+            &mut Partial,
+            &inputs,
+            &[unit("entry.py"), unit("other.py")],
+            Category::Calls,
+            |_, _| Ok(()),
+        )
+        .await
+        .expect("partial run");
+    assert_eq!(stats.partial, 2);
+    let records = logs.queued_records();
+    assert_eq!(records.len(), 1);
 }

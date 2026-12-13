@@ -3,6 +3,19 @@ import java.io.File
 import java.io.OutputStream
 import java.io.PrintStream
 import java.nio.file.Path
+import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
+import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
+import org.jetbrains.kotlin.ir.IrElement
+import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
+import org.jetbrains.kotlin.ir.declarations.IrClass
+import org.jetbrains.kotlin.ir.declarations.IrFunction
+import org.jetbrains.kotlin.backend.jvm.extensions.ClassGenerator
+import org.jetbrains.kotlin.backend.jvm.extensions.ClassGeneratorExtension
+import org.jetbrains.kotlin.ir.expressions.IrCall
+import org.jetbrains.kotlin.ir.util.fileOrNull
+import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
+import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
+import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.KtFakeSourceElementKind
 import org.jetbrains.kotlin.KtPsiSourceElement
 import org.jetbrains.kotlin.KtRealSourceElementKind
@@ -103,8 +116,9 @@ import org.jetbrains.kotlin.util.OperatorNameConventions
 
 class KotlinFacts : KotlinCompiler {
     override fun collect(
-        facts: Facts, paths: List<Path>, classpath: List<Path>, home: Path, output: Path,
-        stdlib: Boolean, settings: KotlinLanguageSettings,
+        facts: Facts, paths: List<Path>, classpath: List<Path>, modulepath: List<Path>, rootModules: List<String>,
+        home: Path, output: Path,
+        stdlib: Boolean, settings: KotlinLanguageSettings, commonSources: List<Path>,
     ) {
         val options = mutableListOf(
             "-kotlin-home", home.toString(), "-d", output.toString(),
@@ -128,6 +142,12 @@ class KotlinFacts : KotlinCompiler {
         val compiler = K2JVMCompiler()
         val arguments = compiler.createArguments()
         compiler.parseArguments(options.toTypedArray(), arguments)
+        if (modulepath.isNotEmpty()) arguments.javaModulePath = modulepath.joinToString(File.pathSeparator)
+        if (rootModules.isNotEmpty()) arguments.additionalJavaModules = rootModules.toTypedArray()
+        if (commonSources.isNotEmpty()) {
+            arguments.multiPlatform = true
+            arguments.commonSources = commonSources.map(Path::toString).toTypedArray()
+        }
         if (friends.isNotEmpty()) arguments.friendPaths = friends.map(Path::toString).toTypedArray()
 
         val active = KotlinFactsRegistrar.facts
@@ -151,7 +171,10 @@ class KotlinFactsRegistrar : CompilerPluginRegistrar() {
     override val pluginId = "rift.jvm.collector"
 
     override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
-        FirExtensionRegistrarAdapter.registerExtension(Registrar(checkNotNull(facts.get())))
+        val selected = checkNotNull(facts.get())
+        FirExtensionRegistrarAdapter.registerExtension(Registrar(selected))
+        IrGenerationExtension.registerExtension(RuntimeTargets(selected))
+        if (selected.captureBinary) ClassGeneratorExtension.registerExtension(BinaryDeclarations(selected))
     }
 
     private class Registrar(val facts: Facts) : FirExtensionRegistrar() {
@@ -162,6 +185,73 @@ class KotlinFactsRegistrar : CompilerPluginRegistrar() {
 
     companion object {
         internal val facts = ThreadLocal<Facts>()
+    }
+}
+
+private fun irDeclaration(facts: Facts, anchor: Facts.Anchor, declaration: IrFunction) {
+    val file = declaration.fileOrNull ?: return
+    val name = declaration.fqNameWhenAvailable?.asString() ?: return
+    val packageName = file.packageFqName.asString()
+    facts.declaration(anchor, packageName, name.removePrefix(if (packageName.isEmpty()) "" else "$packageName.").replace('.', '/'), "")
+}
+
+private class BinaryDeclarations(private val facts: Facts) : ClassGeneratorExtension {
+    override fun generateClass(generator: ClassGenerator, declaration: IrClass?): ClassGenerator {
+        return object : ClassGenerator by generator {
+            private var owner = ""
+            override fun defineClass(version: Int, access: Int, name: String, signature: String?, superName: String, interfaces: Array<out String>) {
+                owner = name
+                generator.defineClass(version, access, name, signature, superName, interfaces)
+            }
+            override fun newMethod(declaration: IrFunction?, access: Int, name: String, desc: String, signature: String?, exceptions: Array<out String>?) : org.jetbrains.org.objectweb.asm.MethodVisitor {
+                val path = declaration?.fileOrNull?.fileEntry?.name
+                val unit = path?.let { facts.source(Path.of(it)) }
+                val method = "$owner/$name$desc"
+                if (unit != null && declaration.startOffset >= 0 && declaration.endOffset > declaration.startOffset) {
+                    check(facts.binaryDeclarations.size < 16_384) { "binary declaration bound exceeded" }
+                    val anchor = Facts.Anchor(unit, Facts.Range(declaration.startOffset, declaration.endOffset))
+                    facts.binaryDeclarations[method] = anchor
+                    irDeclaration(facts, anchor, declaration)
+                }
+                val visitor = generator.newMethod(declaration, access, name, desc, signature, exceptions)
+                if (unit != null && !declaration.origin.isSynthetic) return visitor
+                return object : org.jetbrains.org.objectweb.asm.MethodVisitor(org.jetbrains.org.objectweb.asm.Opcodes.ASM9, visitor) {
+                    override fun visitMethodInsn(opcode: Int, owner: String, name: String, descriptor: String, isInterface: Boolean) {
+                        facts.binaryAlias(method, "$owner/$name$descriptor")
+                        super.visitMethodInsn(opcode, owner, name, descriptor, isInterface)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI::class)
+private class RuntimeTargets(private val facts: Facts) : IrGenerationExtension {
+    override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
+        if (facts.category != Facts.Category.CALLS || !facts.hasPendingRuntime()) return
+        for (file in moduleFragment.files) {
+            if (facts.source(Path.of(file.fileEntry.name)) != 0) continue
+            file.acceptChildrenVoid(object : IrVisitorVoid() {
+                override fun visitElement(element: IrElement) {
+                    if (facts.hasPendingRuntime()) element.acceptChildrenVoid(this)
+                }
+
+                override fun visitCall(expression: IrCall) {
+                    val target = expression.symbol.owner
+                    val path = target.fileOrNull?.fileEntry?.name
+                    val unit = path?.let { facts.source(Path.of(it)) }
+                    if (!target.isExpect && unit != null && target.startOffset >= 0 &&
+                        target.endOffset > target.startOffset && expression.startOffset >= 0 &&
+                        expression.endOffset > expression.startOffset) {
+                        val anchor = Facts.Anchor(unit, Facts.Range(target.startOffset, target.endOffset))
+                        irDeclaration(facts, anchor, target)
+                        facts.resolveRuntime(Facts.Range(expression.startOffset, expression.endOffset), anchor)
+                    }
+                    expression.acceptChildrenVoid(this)
+                }
+            })
+        }
     }
 }
 
@@ -205,7 +295,15 @@ private class KotlinCheckers(session: FirSession, val facts: Facts) :
                 (declaration as? KtParameter)?.takeIf { it.hasValOrVar() }?.nameIdentifier.range()
             else -> source.range()
         }
-        return range?.let { Facts.Anchor(id, it) }
+        return range?.let {
+            val anchor = Facts.Anchor(id, it)
+            val names = generateSequence(declaration as PsiElement?) { node -> node.parent }
+                .filterIsInstance<org.jetbrains.kotlin.psi.KtNamedDeclaration>()
+                .mapNotNull { node -> node.name }.toList().asReversed()
+            val file = declaration.containingFile as? org.jetbrains.kotlin.psi.KtFile
+            if (file != null && names.isNotEmpty()) facts.declaration(anchor, file.packageFqName.asString(), names.joinToString("/"), "")
+            anchor
+        }
     }
 
     private fun FirValueParameter.argumentTarget(): Facts.Anchor? {
@@ -232,15 +330,17 @@ private class KotlinCheckers(session: FirSession, val facts: Facts) :
         val source = this?.source as? KtPsiSourceElement ?: return null
         val token = (source.psi as? KtPropertyAccessor)?.namePlaceholder.range() ?: return null
         val target = anchor() ?: return null
-        return Facts.Anchor(target.source(), token)
+        val accessor = Facts.Anchor(target.source(), token)
+        facts.declaration(target)?.let { facts.declaration(accessor, it.packageName(), it.member(), it.module()) }
+        return accessor
     }
 
     private fun CheckerContext.isSelected() =
         containingFilePath?.let { facts.source(Path.of(it)) == 0 } == true
 
     private fun CheckerContext.enclosing() =
-        containingDeclarations.asReversed().firstNotNullOfOrNull { symbol ->
-            symbol.source.range()
+        containingDeclarations.asReversed().firstNotNullOfOrNull { declaration ->
+            declaration.anchor()?.range()
         }
 
     private fun FirQualifiedAccessExpression.referenceRange(): Facts.Range? {
@@ -439,7 +539,12 @@ private class KotlinCheckers(session: FirSession, val facts: Facts) :
                             alias?.originalConstructor?.symbol ?: symbol
                         }
                     } else symbol
-                    facts.add(occurrence, context.enclosing(), target.anchor())
+                    if (facts.category == Facts.Category.CALLS &&
+                        (target as? FirCallableSymbol<*>)?.resolvedStatus?.isExpect == true) {
+                        facts.awaitRuntime(occurrence, context.enclosing())
+                    } else {
+                        facts.add(occurrence, context.enclosing(), target.anchor())
+                    }
                 }
             }
         )

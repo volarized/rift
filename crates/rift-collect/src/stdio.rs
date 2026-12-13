@@ -121,6 +121,7 @@ struct SupportRequest {
 #[derive(JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SourceInput<'a> {
+    key: &'a str,
     unit: String,
     filename: &'a str,
     sha256: &'a str,
@@ -130,6 +131,7 @@ struct SourceInput<'a> {
 impl<'a> From<&'a CollectionSource> for SourceInput<'a> {
     fn from(source: &'a CollectionSource) -> Self {
         Self {
+            key: source.unit().key().as_str(),
             unit: source.unit().to_string(),
             filename: source.filename(),
             sha256: source.sha256(),
@@ -319,7 +321,7 @@ mod tests {
 
     fn fixture_source(filename: &str, text: &str) -> CollectionSource {
         let unit = SourceUnitId::parse(&format!("rift://source/project/{filename}")).expect("unit");
-        CollectionSource::new(unit, None, None, filename.into(), text.into()).expect("source")
+        CollectionSource::new(unit, None, None, filename.into(), text.into(), 0).expect("source")
     }
 
     #[tokio::test]

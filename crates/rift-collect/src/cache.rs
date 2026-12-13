@@ -48,10 +48,16 @@ struct CheckpointKey<'a> {
 }
 
 impl CheckpointKey<'_> {
+    fn context(&self) -> Vec<u8> {
+        let mut context = self.producer.context().to_vec();
+        context.extend_from_slice(&self.source.binding_revision().to_le_bytes());
+        context
+    }
+
     fn query(&self) -> toasty::stmt::Query<toasty::stmt::List<Checkpoint>> {
         let unit = self.source.unit().to_string();
         let revision = self.producer.revision();
-        let context = self.producer.context();
+        let context = self.context();
         let source = self.source.revision();
         let fields = Checkpoint::fields();
         toasty::stmt::Query::all()
@@ -61,7 +67,7 @@ impl CheckpointKey<'_> {
             .filter(fields.release().eq(self.release.as_str()))
             .filter(fields.origin().eq(self.origin.clone()))
             .filter(fields.revision().eq(revision.as_bytes().to_vec()))
-            .filter(fields.context().eq(context.as_bytes().to_vec()))
+            .filter(fields.context().eq(context))
             .filter(fields.source().eq(source.as_bytes().to_vec()))
     }
 }
@@ -157,6 +163,11 @@ impl CollectionCache {
     where
         Error: From<C::Error>,
     {
+        if producer.context().len() > crate::PRODUCER_CONTEXT_BYTES_MAX {
+            return Err(Error::Input(
+                "resolver selectors exceed their byte bound".into(),
+            ));
+        }
         if selection.len() > SOURCE_COUNT_MAX {
             return Err(Error::Input("selection exceeds its source bound".into()));
         }
@@ -199,6 +210,14 @@ impl CollectionCache {
                 }
             };
             visit(source, &batch)?;
+        }
+        if stats.partial > 0 {
+            rift_tracing::warn!(
+                component = "collection",
+                operation = "collector.collect",
+                partial = stats.partial,
+                "collection left source inspections unresolved"
+            );
         }
         Ok(stats)
     }
@@ -270,7 +289,7 @@ impl CollectionCache {
         let witness = FileDigest::of(&dependencies).as_bytes().to_vec();
         let unit = key.source.unit().to_string();
         let revision = key.producer.revision().as_bytes().to_vec();
-        let context = key.producer.context().as_bytes().to_vec();
+        let context = key.context();
         let source = key.source.revision().as_bytes().to_vec();
         let mut connection = self.database.connection().await?;
         configure(&mut connection).await?;

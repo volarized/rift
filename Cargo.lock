@@ -4352,7 +4352,6 @@ dependencies = [
 name = "rift-collect"
 version = "0.0.125"
 dependencies = [
- "lsp-types",
  "rift-core",
  "rift-error",
  "rift-lsp",

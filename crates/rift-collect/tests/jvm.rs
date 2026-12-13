@@ -18,6 +18,7 @@ async fn jvm_syntax_records_valid_utf8_sites_from_parser_filenames() {
         None,
         r"C:\repo\Client.java".to_owned(),
         source.into(),
+        0,
     )
     .expect("fixture source");
     let mut inventory = Inventory::default();
@@ -48,6 +49,7 @@ async fn unsupported_source_does_not_emit_observations() {
         None,
         "Readme.md".to_owned(),
         "# Readme".into(),
+        0,
     )
     .expect("fixture source");
     let mut inventory = Inventory::default();

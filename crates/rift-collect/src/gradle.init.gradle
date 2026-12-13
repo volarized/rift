@@ -1,11 +1,45 @@
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import java.nio.file.Files
-import java.nio.file.LinkOption
-import java.security.MessageDigest
 import org.gradle.api.tasks.SourceSet
 import org.gradle.api.tasks.bundling.Jar
 import org.gradle.api.tasks.compile.JavaCompile
+import org.gradle.api.tasks.wrapper.Wrapper
+
+import org.gradle.configuration.ApplyScriptPluginBuildOperationType
+import org.gradle.internal.configuration.inputs.InstrumentedInputs
+import org.gradle.internal.configuration.inputs.InstrumentedInputsListener
+import org.gradle.internal.operations.BuildOperationListener
+import org.gradle.internal.operations.BuildOperationListenerManager
+import java.lang.reflect.Proxy
+
+final int BUILD_INPUTS_MAX = 16_384
+def buildInputs = Collections.synchronizedSortedSet(new TreeSet<String>())
+def exportDirectory = new File(System.getenv('RIFT_GRADLE_SOURCES')).parentFile.toPath().toAbsolutePath().normalize()
+def remember = { File file ->
+    if (file != null && !file.toPath().toAbsolutePath().normalize().startsWith(exportDirectory)) synchronized (buildInputs) {
+        buildInputs.add(file.toPath().toAbsolutePath().normalize().toString())
+        if (buildInputs.size() > BUILD_INPUTS_MAX) throw new GradleException('Gradle build input path bound exceeded')
+    }
+}
+def previousInputs = InstrumentedInputs.listener()
+def inputObserver = Proxy.newProxyInstance(InstrumentedInputsListener.classLoader,
+    [InstrumentedInputsListener] as Class[], { proxy, method, arguments ->
+        if (arguments && arguments[0] instanceof File) remember(arguments[0])
+        method.invoke(previousInputs, arguments)
+    } as java.lang.reflect.InvocationHandler)
+InstrumentedInputs.setListener(inputObserver as InstrumentedInputsListener)
+def scriptObserver = [started: { operation, event ->
+    def details = operation.details
+    if (details instanceof ApplyScriptPluginBuildOperationType.Details && details.file != null) remember(new File(details.file))
+}, progress: { id, event -> }, finished: { operation, event -> }] as BuildOperationListener
+def operations = gradle.services.get(BuildOperationListenerManager)
+operations.addListener(scriptObserver)
+def stopObserving = {
+    InstrumentedInputs.setListener(previousInputs)
+    operations.removeListener(scriptObserver)
+}
+gradle.buildFinished { stopObserving() }
 
 enum JvmSource {
     JAVA('.java'), KOTLIN('.kt')
@@ -50,58 +84,20 @@ def languageSettings = { task ->
     ]
 }
 
-def fingerprints = { compilations ->
-    def result = new TreeMap()
-    byte[] buffer = new byte[64 * 1024]
-    long remainingBytes = 4L << 30
-    int remainingPaths = 100_000
-    compilations.collectMany { it.classpath + (it.kotlin?.friend_paths ?: []) }.unique().each { name ->
-        def root = new File(name).toPath()
-        def entries = []
-        Files.walk(root).withCloseable { stream ->
-            stream.iterator().each { entry ->
-                if (--remainingPaths < 0) {
-                    throw new GradleException('collector classpath exceeds its path bound')
-                }
-                if (Files.isSymbolicLink(entry)) {
-                    throw new GradleException("symbolic link in collector classpath: $entry")
-                }
-                if (Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)) {
-                    entries.add(entry)
-                }
-            }
-        }
-        def digest = MessageDigest.getInstance('SHA-256')
-        entries.sort().each { entry ->
-            def fileDigest = MessageDigest.getInstance('SHA-256')
-            Files.newInputStream(entry).withCloseable { input ->
-                int count
-                while ((count = input.read(buffer)) != -1) {
-                    remainingBytes -= count
-                    if (remainingBytes < 0) {
-                        throw new GradleException('collector classpath exceeds its byte bound')
-                    }
-                    fileDigest.update(buffer, 0, count)
-                }
-            }
-            digest.update(root.relativize(entry).toString().getBytes('UTF-8'))
-            digest.update((byte) 0)
-            digest.update(fileDigest.digest())
-        }
-        result[name] = digest.digest().encodeHex().toString()
-    }
-    result
-}
-
 gradle.projectsEvaluated {
+    gradle.startParameter.allInitScripts.each(remember)
+    gradle.rootProject.tasks.withType(Wrapper).each { wrapper ->
+        [wrapper.scriptFile, wrapper.batchScript, wrapper.jarFile, wrapper.propertiesFile].each(remember)
+    }
     gradle.rootProject.tasks.register('riftCollectContext') {
         doLast {
+            stopObserving()
             def admitted = new JsonSlurper().parse(new File(System.getenv('RIFT_GRADLE_SOURCES')))
             def sources = admitted.groupBy { it.path }
             def assignments = [:]
             def compilations = []
             def javaByArtifact = [:]
-            def javaRelativePaths = [:]
+            def coordinates = [:]
             def javaClasspaths = [:]
             def javaClasspath = { task -> javaClasspaths.computeIfAbsent(task) { paths(task.classpath.files) } }
             def inputs = { files, language ->
@@ -132,17 +128,16 @@ gradle.projectsEvaluated {
                     def kotlinInputs = inputs(kotlinFiles?.files ?: [], JvmSource.KOTLIN)
                     def selectedJava = units(javaInputs.findAll { it.selected })
                     def selectedKotlin = units(kotlinInputs.findAll { it.selected })
+                    if (!selectedJava.isEmpty() || !selectedKotlin.isEmpty()) {
+                    project.configurations.getByName(sourceSet.compileClasspathConfigurationName)
+                        .resolvedConfiguration.resolvedArtifacts.each { artifact ->
+                            def id = artifact.moduleVersion.id
+                            coordinates[artifact.file.canonicalPath] = [group: id.group, name: id.name,
+                                version: id.version, extension: artifact.extension, classifier: artifact.classifier ?: '']
+                        }
+                    }
                     def outputs = sourceSet.output.classesDirs.files
                     if (!javaInputs.isEmpty()) {
-                        def roots = sourceSet.java.srcDirs.collect { it.canonicalFile.toPath() }
-                            .sort { -it.nameCount }
-                        javaInputs.each { input ->
-                            def file = new File(input.path).toPath()
-                            def root = roots.find { file.startsWith(it) }
-                            if (root != null) {
-                                javaRelativePaths.putIfAbsent(input.unit, root.relativize(file))
-                            }
-                        }
                         def artifacts = paths(outputs)
                         if (sourceSet.name == SourceSet.MAIN_SOURCE_SET_NAME) {
                             def jar = project.tasks.findByName('jar')
@@ -166,23 +161,10 @@ gradle.projectsEvaluated {
                 }
             }
             compilations.each { compilation ->
-                // Multi-release sources can replace a class from the compile classpath.
-                def visibleJava = compilation.support.collect { javaRelativePaths[it] }.findAll { it != null }.toSet()
-                def classpath = new LinkedHashSet(compilation.classpath)
-                def dependencies = compilation.classpath.collectMany { javaByArtifact[it] ?: [] }.unique { it.task.path }
-                def dependencyJava = dependencies.collectMany { dependency ->
-                    def support = dependency.units.findAll { unit ->
-                        def relative = javaRelativePaths[unit]
-                        relative == null || visibleJava.add(relative)
-                    }
-                    if (!support.isEmpty() && compilation.kotlin == null) {
-                        // Supporting sources can need compile-only dependencies absent from their published API.
-                        classpath.addAll(javaClasspath(dependency.task))
-                    }
-                    support
+                compilation.artifacts = compilation.classpath.collect { binary ->
+                    def dependencies = javaByArtifact[binary] ?: []
+                    [binary: binary, sources: dependencies.collectMany { it.units }.unique().sort(), coordinate: coordinates[binary]]
                 }
-                compilation.support = (compilation.support + dependencyJava).unique().sort()
-                compilation.classpath = classpath.toList()
             }
             def missing = admitted.find { source ->
                 source.selected && JvmSource.values().any { it.matches(source.path) } &&
@@ -191,12 +173,9 @@ gradle.projectsEvaluated {
             if (missing != null) {
                 throw new GradleException("source ${missing.unit} is outside Gradle JVM source sets")
             }
-            def report = JsonOutput.toJson([
-                gradle_version: gradle.gradleVersion,
-                java_version: System.getProperty('java.version'),
-                compilations: compilations,
-                artifacts: fingerprints(compilations),
-            ]).getBytes('UTF-8')
+            def model = [gradle_version: gradle.gradleVersion,
+                java_version: System.getProperty('java.version'), compilations: compilations]
+            def report = JsonOutput.toJson(model + [build_inputs: buildInputs.toList()]).getBytes('UTF-8')
             if (report.length > (8 << 20)) {
                 throw new GradleException('Gradle context exceeds its byte bound')
             }

@@ -3754,7 +3754,7 @@ impl PackageLanguage {
             ShippedLanguage::Rust => Some(Self::Rust),
             ShippedLanguage::Python => Some(Self::Python),
             ShippedLanguage::Java => Some(Self::Java),
-            ShippedLanguage::Kotlin => Some(Self::Kotlin),
+            ShippedLanguage::Kotlin | ShippedLanguage::KotlinScript => Some(Self::Kotlin),
             ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx => Some(Self::TypeScript),
             ShippedLanguage::Html => Some(Self::Html),
             ShippedLanguage::HtmlAngular => Some(Self::HtmlAngular),
@@ -3778,7 +3778,11 @@ impl PackageLanguage {
         match self {
             Self::Rust => &[ShippedLanguage::Rust],
             Self::Python => &[ShippedLanguage::Python, ShippedLanguage::Cython],
-            Self::Java | Self::Kotlin => &[ShippedLanguage::Java, ShippedLanguage::Kotlin],
+            Self::Java | Self::Kotlin => &[
+                ShippedLanguage::Java,
+                ShippedLanguage::Kotlin,
+                ShippedLanguage::KotlinScript,
+            ],
             Self::TypeScript => &[
                 ShippedLanguage::JavaScript,
                 ShippedLanguage::TypeScript,

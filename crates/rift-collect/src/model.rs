@@ -33,12 +33,15 @@ pub enum CollectionError {
     Observation(String),
 }
 
+/// Maximum bytes identifying resolver selectors outside the source inventory.
+pub const PRODUCER_CONTEXT_BYTES_MAX: usize = 128;
+
 /// Stable collector identity and exact implementation and context revisions.
 #[derive(Clone, Debug)]
 pub struct Producer {
     id: ProviderId,
     revision: FileDigest,
-    context: FileDigest,
+    context: Vec<u8>,
 }
 
 impl Producer {
@@ -47,7 +50,7 @@ impl Producer {
     /// The context covers configuration, engines, dependencies and other inputs outside the
     /// inventory. The revision covers collector code and any normalization outside this crate.
     #[must_use]
-    pub const fn new(id: ProviderId, revision: FileDigest, context: FileDigest) -> Self {
+    pub const fn new(id: ProviderId, revision: FileDigest, context: Vec<u8>) -> Self {
         Self {
             id,
             revision,
@@ -67,10 +70,10 @@ impl Producer {
         self.revision
     }
 
-    /// Exact revision of the producer's context outside the inventory.
+    /// Exact resolver selectors of the producer context outside the inventory.
     #[must_use]
-    pub const fn context(&self) -> FileDigest {
-        self.context
+    pub fn context(&self) -> &[u8] {
+        &self.context
     }
 }
 
@@ -178,9 +181,12 @@ pub struct Observation {
 }
 
 /// Observations and coverage for one producer, source and category.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Batch {
+    /// Candidate bindings established by the same compiler invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bindings: Option<crate::CompilationBindings>,
     /// Coverage of the requested category. Complete coverage can include unresolved sites.
     pub coverage: Coverage,
     /// Original observations in producer order.
@@ -198,6 +204,7 @@ pub struct CollectionSource {
     digest: FileDigest,
     sha256: String,
     revision: FileDigest,
+    binding_revision: u64,
 }
 
 impl CollectionSource {
@@ -211,6 +218,7 @@ impl CollectionSource {
         origin: Option<ReleaseOrigin>,
         filename: String,
         text: Arc<str>,
+        binding_revision: u64,
     ) -> Result<Self, CollectionError> {
         let selected = match (unit.source_owner(), &release, &origin) {
             (Some(namespace), Some(release), origin) => {
@@ -249,7 +257,14 @@ impl CollectionSource {
             digest,
             sha256,
             revision,
+            binding_revision,
         })
+    }
+
+    /// Incremental revision of the compiler selection governing these source observations.
+    #[must_use]
+    pub const fn binding_revision(&self) -> u64 {
+        self.binding_revision
     }
 
     /// Canonical source identity.
