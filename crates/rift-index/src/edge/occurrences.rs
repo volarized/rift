@@ -20,17 +20,20 @@ type Members<'a> = BTreeMap<Coordinate, Vec<&'a CandidateContribution>>;
 type Owners = BTreeMap<SourceUnitId, EnclosingDefinitions<(u64, u64)>>;
 
 impl crate::WorkspaceIndex {
-    /// Publishes captured local static calls with their exact admitted candidate membership.
-    /// Only explicit `calls` requests are covered. Other kinds require their own provider evidence.
+    /// Publishes the captured local static calls adjacent to `address` with their exact admitted
+    /// candidate membership: calls in a file that holds one of its contributions and calls that
+    /// reach one. The publication covers the `calls` kind alone. A read derives it from the
+    /// analysis rows of its snapshot, so an edit costs no publication work until a read.
     ///
     /// # Errors
     /// Refuses missing candidate metadata, invalid context or publication bounds.
     pub fn static_call_publication(
         &self,
         context: &LocalContext,
+        address: &rift_protocol::identity::SymbolAddress,
     ) -> Result<OccurrencePublication, SymbolUnavailableReason> {
         let catalog = self
-            .occurrence_candidates()
+            .occurrence_candidates(&address.language().name)
             .map_err(|_| SymbolUnavailableReason::InsufficientCoverage)?
             .in_local_context(context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
@@ -42,6 +45,7 @@ impl crate::WorkspaceIndex {
                 .filter(|member| member.member().provider() == &syntax),
         )?;
         let owners = owner_scopes(&members);
+        let (selected, units) = selected_coordinates(&members, address);
         let provider = self
             .normalized_graph()
             .publications()
@@ -56,7 +60,13 @@ impl crate::WorkspaceIndex {
             .min(PublicationLimits::default().contributions_per_provider_max());
         let mut bytes = rift_provider::OCCURRENCE_PUBLICATION_BYTES_MAX;
         let mut seen = BTreeSet::new();
-        for call in self.static_calls() {
+        let adjacent = self.static_calls().filter(|call| {
+            units.contains(call.source.unit())
+                || call
+                    .target_source
+                    .is_some_and(|target| selected.contains(&coordinate(target)))
+        });
+        for call in adjacent {
             // These rows lack expansion-instance keys. Retain every claim, but do not
             // establish an exact count when several rows share the original coordinates.
             complete &= seen.insert((coordinate(call.source), call.callee.start, call.callee.end));
@@ -97,6 +107,7 @@ impl crate::WorkspaceIndex {
                         owner: owner.map(OccurrenceOwner::from),
                         target: OccurrenceTarget {
                             candidate: OccurrenceCandidate::from(target.identity()),
+                            symbol: target.address().clone(),
                             source: Some(target.source().uri.clone()),
                             scope: None,
                         },
@@ -152,6 +163,20 @@ fn member_coordinates<'a>(
             .push(row);
     }
     Ok(members)
+}
+
+/// Coordinates of the contributions of `address` and the files that hold them.
+fn selected_coordinates<'a>(
+    members: &'a Members<'_>,
+    address: &rift_protocol::identity::SymbolAddress,
+) -> (BTreeSet<&'a Coordinate>, BTreeSet<&'a SourceUnitId>) {
+    let selected = members
+        .iter()
+        .filter(|(_, rows)| rows.iter().any(|member| member.address() == address))
+        .map(|(coordinate, _)| coordinate)
+        .collect::<BTreeSet<_>>();
+    let units = selected.iter().map(|(unit, _, _)| unit).collect();
+    (selected, units)
 }
 
 fn owner_scopes(members: &Members<'_>) -> Owners {

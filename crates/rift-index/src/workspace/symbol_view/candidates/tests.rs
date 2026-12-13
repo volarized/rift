@@ -127,7 +127,14 @@ fn typescript_enum_groups_require_full_bindings_and_keep_unrelated_kinds_separat
     let request: SymbolCandidatesParams =
         serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/typescript/index#Mode"}))
             .expect("request");
-    let catalog = catalog(&graph, Some(&request.fqdn), true, &BTreeMap::new()).expect("catalog");
+    let catalog = catalog(
+        &graph,
+        &request.fqdn.language().name,
+        Some(&request.fqdn),
+        true,
+        &BTreeMap::new(),
+    )
+    .expect("catalog");
     let SymbolCandidatesResult::Candidates { candidates, .. } = catalog.read(&request) else {
         panic!("candidates")
     };
@@ -200,7 +207,14 @@ fn admitted_java_overloads_and_jpms_bindings_keep_candidates_and_graph_identity(
     let graph = graph(Vec::from(rows));
     assert_eq!(graph.record_count(), 3);
     let request:SymbolCandidatesParams=serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/java/com/acme/util#Parser/parse","include":["signatures"]})).expect("request");
-    let catalog = catalog(&graph, Some(&request.fqdn), true, &BTreeMap::new()).expect("catalog");
+    let catalog = catalog(
+        &graph,
+        &request.fqdn.language().name,
+        Some(&request.fqdn),
+        true,
+        &BTreeMap::new(),
+    )
+    .expect("catalog");
     let SymbolCandidatesResult::Candidates { candidates, .. } = catalog.read(&request) else {
         panic!("candidates")
     };
@@ -238,7 +252,14 @@ fn admitted_fileless_origins_keep_namespace_and_requested_metadata() {
         &[],
     )]);
     let request:SymbolCandidatesParams=serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/python/builtins#parse","source":uri,"include":["signatures","documentation"]})).expect("request");
-    let catalog = catalog(&graph, Some(&request.fqdn), true, &BTreeMap::new()).expect("catalog");
+    let catalog = catalog(
+        &graph,
+        &request.fqdn.language().name,
+        Some(&request.fqdn),
+        true,
+        &BTreeMap::new(),
+    )
+    .expect("catalog");
     let SymbolCandidatesResult::Candidates { candidates, .. } = catalog.read(&request) else {
         panic!("fileless metadata")
     };
@@ -279,7 +300,14 @@ fn established_identity_without_presentation_cannot_prove_absence() {
     let request: SymbolCandidatesParams =
         serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/python/builtins#parse"}))
             .expect("request");
-    let catalog = catalog(&graph, Some(&request.fqdn), true, &BTreeMap::new()).expect("catalog");
+    let catalog = catalog(
+        &graph,
+        &request.fqdn.language().name,
+        Some(&request.fqdn),
+        true,
+        &BTreeMap::new(),
+    )
+    .expect("catalog");
     assert!(matches!(
         catalog.read(&request),
         SymbolCandidatesResult::Unavailable {

@@ -3,10 +3,9 @@
 use rift_protocol::documentation::{
     DocumentationContext, DocumentationHit, DocumentationReferenceHit,
 };
-use rift_protocol::mcp_edges::SymbolEdge;
 use rift_protocol::read::{
-    CoChangeTruncation, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory, SymbolLookupHit,
-    TraversalDirection,
+    CoChangeTruncation, EdgeProvider, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory,
+    SymbolLookupHit,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
 use rift_protocol::symbol_read::SymbolCandidatesResult;
@@ -14,7 +13,7 @@ use rift_protocol::symbol_read::SymbolCandidatesResult;
 use super::facts::{
     Facts, author_of, block_of, cut_hash, date_of, describe, location, spaced_name,
 };
-use super::layout::{self, Lines};
+use super::layout::Lines;
 use crate::output::text::TextError;
 
 /// Levels that indent an entry under its section label.
@@ -293,96 +292,74 @@ pub(super) fn canonical(
     }
 }
 
-/// One direction of edges as an answer lists them, with the details that answer has.
-pub(super) struct EdgeDirection<'a> {
-    direction: TraversalDirection,
-    /// The edges listed and the edges known in this direction, when the answer counts them.
-    count: Option<(u64, u64)>,
-    edges: Vec<EdgeLine<'a>>,
-}
-
-/// One listed edge: its kind, the symbol at the other end, and where that symbol is declared,
-/// empty when the answer does not place it.
-struct EdgeLine<'a> {
-    kind: &'a str,
-    fqdn: &'a str,
-    place: String,
-}
-
-impl<'a> EdgeDirection<'a> {
-    /// The directions of `edges`, `in` before `out`, in the order given within each; a
-    /// direction without edges is left out. Neither counted nor placed.
-    pub(super) fn listed(edges: &'a [SymbolEdge]) -> impl Iterator<Item = Self> {
-        [TraversalDirection::In, TraversalDirection::Out]
-            .into_iter()
-            .map(|direction| Self {
-                direction,
-                count: None,
-                edges: edges
-                    .iter()
-                    .filter(|edge| edge.direction == direction)
-                    .map(|edge| EdgeLine {
-                        kind: &edge.kind.0,
-                        fqdn: edge.symbol.as_str(),
-                        place: String::new(),
-                    })
-                    .collect(),
-            })
-            .filter(|direction| !direction.edges.is_empty())
-    }
-}
-
-/// Writes each direction as `in:` or `out:`, followed by `shown/total` when counted, then one
-/// line per edge: kind, the other symbol, and where it is declared when placed. The layout of
-/// edges in every answer that lists them.
-pub(super) fn edge_directions<'a>(
-    lines: &mut Lines<'_>,
-    directions: impl IntoIterator<Item = EdgeDirection<'a>>,
-) -> Result<(), TextError> {
-    for direction in directions {
-        let name = match direction.direction {
-            TraversalDirection::In => "in:",
-            TraversalDirection::Out => "out:",
-        };
-        match direction.count {
-            Some((shown, total)) => lines.line(0, &format!("{name} {shown}/{total}"))?,
-            None => lines.line(0, name)?,
-        }
-        for edge in &direction.edges {
-            let mut facts = Facts::default();
-            facts.push_value(edge.kind);
-            facts.push_value(edge.fqdn);
-            facts.push(&edge.place);
-            lines.line(1, facts.as_str())?;
-        }
-    }
-    Ok(())
-}
-
-/// Writes the edges of one symbol: its identity, the edges grouped under `in:` and `out:`,
-/// then the release or commit they were read at.
+/// Writes the candidate edges of one address: each candidate's binding and sources, then one
+/// line per edge with its kind, target and providers, and one indented line per occurrence.
 pub(super) fn edges(
     out: &mut crate::output::text::TextWriter,
-    symbol: &rift_protocol::mcp_edges::SymbolEdges,
+    result: &rift_protocol::mcp_edges::SymbolEdgesResult,
 ) -> Result<(), TextError> {
-    use rift_protocol::mcp_edges::SymbolEdges;
+    use rift_protocol::mcp_edges::SymbolEdgesResult;
 
-    match symbol {
-        SymbolEdges::Found { .. } => out.raw_line(0, symbol.fqdn().as_str())?,
-        SymbolEdges::Missing { fqdn: id, .. } => {
-            out.raw_line(0, &format!("symbol not found: {}", id.as_str()))?;
+    match result {
+        SymbolEdgesResult::Unavailable { fqdn, reason } => {
+            out.raw_line(0, fqdn.as_str())?;
+            out.raw_line(0, &super::unavailable::line(*reason))
         }
-        SymbolEdges::Unavailable {
-            fqdn: id, reason, ..
+        SymbolEdgesResult::Candidates {
+            fqdn,
+            candidates,
+            pagination,
         } => {
-            out.raw_line(0, &super::unavailable::line(*reason))?;
-            out.raw_line(0, id.as_str())?;
+            out.raw_line(0, fqdn.as_str())?;
+            if pagination.pages > 1 || pagination.page > 1 {
+                out.raw_line(
+                    0,
+                    &format!("candidates {}/{}:", pagination.page, pagination.pages),
+                )?;
+            }
+            for candidate in candidates {
+                out.raw_line(0, "candidate:")?;
+                if let Some(binding) = &candidate.binding {
+                    for (key, value) in binding.facts() {
+                        Lines::new(out, 0, 1).line(0, &format!("{key}: {value}"))?;
+                    }
+                }
+                for source in &candidate.sources {
+                    out.raw_line(1, &source.to_string())?;
+                }
+                for edge in &candidate.edges {
+                    let mut facts = Facts::default();
+                    facts.push_value(&edge.kind.0);
+                    // An incoming edge names its caller; an outgoing one, its own source.
+                    match &edge.from_symbol {
+                        Some(caller) => facts.push_value(caller.as_str()),
+                        None => facts.push_value(&edge.from.to_string()),
+                    }
+                    facts.push_value(edge.to.as_str());
+                    for provider in &edge.providers {
+                        facts.push_value(match provider {
+                            EdgeProvider::Static => "static",
+                            EdgeProvider::Engine => "engine",
+                            EdgeProvider::Lsp => "lsp",
+                        });
+                    }
+                    Lines::new(out, 0, 1).line(0, facts.as_str())?;
+                    for entry in &edge.entries {
+                        let place = match (&entry.range, &entry.source) {
+                            (Some(range), _) => format!("{}-{}", range.start, range.end),
+                            (None, Some(source)) => source.to_string(),
+                            (None, None) => String::new(),
+                        };
+                        let mut facts = Facts::default();
+                        facts.push_value(&place);
+                        if let Some(target) = &entry.target_source {
+                            facts.push_value(&target.to_string());
+                        }
+                        Lines::new(out, 0, 1).line(1, facts.as_str())?;
+                    }
+                }
+            }
+            Ok(())
         }
     }
-    let edges = symbol.edges();
-    if !edges.is_empty() {
-        out.raw_line(0, "edges:")?;
-        edge_directions(&mut Lines::new(out, 0, 1), EdgeDirection::listed(edges))?;
-    }
-    layout::selected_revision(out, symbol.revision())
 }

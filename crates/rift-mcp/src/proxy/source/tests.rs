@@ -80,12 +80,13 @@ fn selectors_choose_only_registered_roots_and_must_agree() -> TestResult {
         vec![("worktree", root)],
         vec![("project", "sample"), ("worktree", root)],
     ] {
-        let params = serde_json::from_value(serde_json::json!({
-            "fqdn":"rift://symbol/rust/app#load", "source":address(&selectors)
-        }))?;
+        let params: rift_protocol::mcp_symbol::SymbolsParams =
+            serde_json::from_value(serde_json::json!({
+                "fqdn":"rift://symbol/rust/app#load", "source":address(&selectors)
+            }))?;
         assert!(std::ptr::eq(
             selected,
-            proxy.symbols_backend(&request, &params)?
+            proxy.source_selected_backend(&request, params.source.as_ref())?
         ));
     }
     assert!(

@@ -3221,66 +3221,6 @@ fn contributions_render_declaration_location_and_source_without_an_empty_edges_h
 }
 
 #[test]
-fn every_answer_lays_out_edges_alike_with_the_details_it_has() {
-    use rift_protocol::mcp_edges::{EdgesResult, SymbolEdge, SymbolEdges};
-    use rift_protocol::read::TraversalDirection;
-    let module = "rift://symbol/local/~/rust/app/config";
-    let parse = "rift://symbol/local/~/rust/app/config#parse_config";
-    let read = "rift://symbol/stdlib/rust/~/rust/std/fs#read_to_string";
-    let fqdn = |symbol: &str| SymbolFqdn::parse(symbol).expect("canonical symbol FQDN");
-
-    // Without details: the contributions and edges answers list each direction uncounted and unplaced.
-    let edge = |direction, kind: &str, symbol: &str| SymbolEdge {
-        direction,
-        kind: ExactKind(kind.to_owned()),
-        symbol: fqdn(symbol),
-    };
-    let edges = vec![
-        edge(TraversalDirection::Out, "calls", parse),
-        edge(TraversalDirection::In, "contains", module),
-        edge(TraversalDirection::Out, "calls", read),
-    ];
-    let bare = format!(
-        "\nedges:\n\tin:\n\t\tcontains | {module}\n\tout:\n\t\tcalls | {parse}\n\t\tcalls | {read}\n"
-    );
-    let mut contributions = EdgesResult {
-        symbols: vec![SymbolEdges::Found {
-            fqdn: example::<SymbolSyntaxPage>(0).fqdn,
-            revision: tree_revision(),
-            origin: None,
-            edges: edges.clone(),
-            warnings: Vec::new(),
-        }],
-    };
-    let contributions_text = rendered(&contributions);
-    assert_no_trailing_space(&contributions_text);
-    assert!(contributions_text.contains(&bare), "{contributions_text}");
-    assert!(
-        !contributions_text.contains("note:"),
-        "{contributions_text}"
-    );
-    let edges_text = rendered(&EdgesResult {
-        symbols: vec![SymbolEdges::Found {
-            origin: None,
-            fqdn: example::<SymbolSyntaxPage>(0).fqdn,
-            revision: tree_revision(),
-            edges,
-            warnings: Vec::new(),
-        }],
-    });
-    assert!(edges_text.contains(&bare), "{edges_text}");
-
-    if let SymbolEdges::Found { edges, .. } = &mut contributions.symbols[0] {
-        edges.clear();
-    }
-    let empty = rendered(&contributions);
-    assert!(
-        !empty.contains("edges:") && !empty.contains("in:"),
-        "{empty}"
-    );
-}
-
-#[test]
 fn contributions_render_empty_declarations_and_continuation() {
     let mut answer = example::<SymbolSyntaxPage>(0);
     answer.declarations.clear();
@@ -3822,57 +3762,87 @@ fn symbols_render_each_source_with_requested_metadata() {
 }
 
 #[test]
-fn edges_render_groups_each_symbol_under_in_and_out() {
-    use rift_protocol::mcp_edges::{EdgesResult, SymbolEdge, SymbolEdges};
-    use rift_protocol::read::TraversalDirection;
-    let id = "rift://symbol/local/~/rust/app/a#A";
-    let other = "rift://symbol/local/~/rust/app/d#D";
-    let first = "rift://symbol/local/~/rust/app/b#B";
-    let second = "rift://symbol/local/~/rust/app/c#C";
-    let missing = "rift://symbol/local/~/rust/app/e#E";
-    let unread = "rift://symbol/local/~/rust/app/f#F";
-    let edge = |direction, kind: &str, symbol: &str| SymbolEdge {
-        direction,
-        kind: ExactKind(kind.to_owned()),
-        symbol: SymbolFqdn::parse(symbol).expect("canonical symbol FQDN"),
+fn edges_render_each_candidate_with_its_edges_and_occurrences() {
+    use rift_protocol::{
+        identity::{SourceAddress, SymbolAddress},
+        mcp_edges::{CandidateEdge, CandidateEdges, EdgeEntry, EdgesResult, SymbolEdgesResult},
+        read::{EdgeDerivation, EdgeKind, EdgeProvider, TextRange},
+        symbol_read::SymbolUnavailableReason,
     };
+    let id = "rift://symbol/rust/app/a#A";
+    let lonely = "rift://symbol/rust/app/d#D";
+    let unread = "rift://symbol/rust/app/f#F";
+    let from = "rift://source?namespace=local&path=src/a.rs#0-40";
+    let target = "rift://source?namespace=local&path=src/b.rs#0-20";
+    let address = |value: &str| SymbolAddress::parse(value).expect("public address");
+    let source = |value: &str| SourceAddress::parse(value).expect("source address");
     let answer = EdgesResult {
+        revision: tree_revision(),
         symbols: vec![
-            SymbolEdges::Found {
-                origin: None,
-                fqdn: SymbolFqdn::parse(id).expect("canonical symbol FQDN"),
-                revision: tree_revision(),
-                edges: vec![
-                    edge(TraversalDirection::In, "references", second),
-                    edge(TraversalDirection::Out, "calls", first),
-                    edge(TraversalDirection::Out, "calls", second),
-                ],
-                warnings: Vec::new(),
+            SymbolEdgesResult::Candidates {
+                fqdn: address(id),
+                candidates: vec![CandidateEdges {
+                    binding: None,
+                    sources: vec![source(from)],
+                    edges: vec![CandidateEdge {
+                        from: source(from),
+                        from_symbol: None,
+                        from_binding: None,
+                        to: address("rift://symbol/rust/app/b#B"),
+                        providers: std::collections::BTreeSet::from([EdgeProvider::Static]),
+                        kind: ExactKind("calls".to_owned()),
+                        kinds: vec![EdgeKind::Calls],
+                        entries: vec![EdgeEntry {
+                            range: Some(TextRange { start: 20, end: 23 }),
+                            source: None,
+                            derivation: EdgeDerivation::Resolution,
+                            confidence: None,
+                            target_source: Some(source(target)),
+                            target_binding: None,
+                            producer: None,
+                        }],
+                    }],
+                }],
+                pagination: Pagination::new(1, 10, 1),
             },
-            SymbolEdges::Found {
-                origin: None,
-                fqdn: SymbolFqdn::parse(other).expect("canonical symbol FQDN"),
-                revision: tree_revision(),
-                edges: Vec::new(),
-                warnings: Vec::new(),
+            SymbolEdgesResult::Candidates {
+                fqdn: address(lonely),
+                candidates: vec![CandidateEdges {
+                    binding: None,
+                    sources: vec![source(from)],
+                    edges: Vec::new(),
+                }],
+                pagination: Pagination::new(1, 10, 1),
             },
-            SymbolEdges::Missing {
-                fqdn: SymbolFqdn::parse(missing).expect("canonical symbol FQDN"),
-                revision: tree_revision(),
-                origin: None,
-                warnings: Vec::new(),
+            SymbolEdgesResult::Unavailable {
+                fqdn: address(unread),
+                reason: SymbolUnavailableReason::InsufficientCoverage,
             },
-            SymbolEdges::unavailable(
-                SymbolFqdn::parse(unread).expect("canonical symbol FQDN"),
-                rift_protocol::symbol_read::SymbolUnavailableReason::ReadFailed,
-            ),
         ],
+        complete: false,
+        warnings: Vec::new(),
     };
-    assert_eq!(
-        rendered(&answer),
-        format!(
-            "{id}\nedges:\n\tin:\n\t\treferences | {second}\n\tout:\n\t\tcalls | {first}\n\t\tcalls | {second}\n\n{other}\n\nsymbol not found: {missing}\n\nunavailable | ReadFailed\n{unread}\n"
-        )
+    let text = rendered(&answer);
+    assert_no_trailing_space(&text);
+    assert!(
+        text.contains("\n\tcalls | ") && text.contains("\n\t\t20-23 | "),
+        "{text:?}"
+    );
+    let text = text
+        .lines()
+        .map(str::trim_start)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert!(
+        text.starts_with(&format!(
+            "{id}\ncandidate:\n{from}\ncalls | {from} | rift://symbol/rust/app/b#B | static\n20-23 | {target}\n\n{lonely}\ncandidate:\n{from}\n\n{unread}\nunavailable | InsufficientCoverage\n"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("incomplete: analysis did not cover every edge kind\n"),
+        "{text}"
     );
 }
 

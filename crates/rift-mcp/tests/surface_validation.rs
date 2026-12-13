@@ -205,7 +205,8 @@ fn exact_reads_require_the_fqdn_field() {
             accepted
         );
         assert_eq!(
-            serde_json::from_value::<EdgesParams>(request.clone()).is_ok(),
+            serde_json::from_value::<EdgesParams>(json!({(field):"rift://symbol/rust/app#beacon"}))
+                .is_ok(),
             accepted
         );
         assert_eq!(
