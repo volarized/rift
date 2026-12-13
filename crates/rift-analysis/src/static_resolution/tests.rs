@@ -1032,23 +1032,30 @@ fn test_python_wildcard_imports_keep_modules_and_resolve_exports() {
 }
 
 #[test]
-fn test_python_wildcard_imports_refuse_unknown_and_ambiguous_modules() {
+fn test_python_wildcard_imports_refuse_unknown_modules_and_read_the_selected_package() {
     let result = resolution(
         "python",
         &[
             ("main.py", "from missing import *\nfrom pkg.leaf import *\n"),
-            ("pkg/leaf.py", "value = 1\n"),
+            ("pkg/leaf.py", "shadowed = 1\n"),
             ("pkg/leaf/__init__.py", "value = 2\n"),
         ],
         &[],
         WORK_MAX,
     );
+    let imports = result
+        .occurrences
+        .iter()
+        .filter(|edge| edge.role == ReferenceRole::Import)
+        .map(target)
+        .collect::<Vec<_>>();
+    assert!(!imports.is_empty(), "{result:?}");
     assert!(
-        result
-            .occurrences
-            .iter()
-            .all(|edge| edge.role != ReferenceRole::Import),
-        "{result:?}"
+        imports.iter().all(
+            |target| target.starts_with("rift://symbol/local/~/python/pkg/leaf")
+                && !target.ends_with("#shadowed")
+        ),
+        "{imports:?}"
     );
 }
 

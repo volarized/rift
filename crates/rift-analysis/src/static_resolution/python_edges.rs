@@ -25,8 +25,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, PythonBuiltin, PythonExtension, PythonKeyword, StaticBinding, StaticBindingKind,
-    StaticCall, StaticCallee, SyntaxSymbol,
+    ByteRange, PythonBuiltin, PythonExtension, PythonKeyword, PythonName, StaticBinding,
+    StaticBindingKind, StaticCall, StaticCallee, SyntaxSymbol,
 };
 
 pub(super) use self::star_imports::Read;
@@ -69,8 +69,7 @@ pub(super) struct EdgePythonModules {
 
 impl EdgePythonModules {
     pub(super) fn build_edge(files: &BTreeMap<&str, File<'_>>, work: &mut Work) -> Option<Self> {
-        let mut paths = BTreeMap::<_, Option<String>>::new();
-        let mut stubs = BTreeMap::new();
+        let mut found = BTreeMap::<String, BTreeMap<&str, RootFiles<'_>>>::new();
         for file in files
             .values()
             .filter(|file| file.language == Some(ShippedLanguage::Python))
@@ -89,27 +88,47 @@ impl EdgePythonModules {
                 continue;
             };
             let path = file.document.path.as_str();
-            paths
+            let Some((stem, extension)) = PythonExtension::split(path) else {
+                continue;
+            };
+            let (directory, package) = match stem.rsplit_once('/') {
+                Some((directory, name)) if PythonName::DunderInit.matches(name) => {
+                    (directory, true)
+                }
+                None if PythonName::DunderInit.matches(stem) => ("", true),
+                _ => (stem, false),
+            };
+            let relative = module.join("/");
+            // A file whose directory does not end in its module path forms its own root.
+            let root = directory
+                .strip_suffix(relative.as_str())
+                .filter(|root| root.is_empty() || root.ends_with('/'))
+                .unwrap_or(directory);
+            found
                 .entry(module.join("."))
-                .and_modify(|entry| {
-                    if let Some(implementation) = entry.as_deref() {
-                        // Physical path order visits a .py file before its adjacent .pyi.
-                        if let (
-                            Some((stem, PythonExtension::Pyi)),
-                            Some((implementation_stem, PythonExtension::Py)),
-                        ) = (
-                            PythonExtension::split(path),
-                            PythonExtension::split(implementation),
-                        ) && stem == implementation_stem
-                        {
-                            stubs.insert(implementation.to_owned(), path.to_owned());
-                            return;
-                        }
-                        stubs.remove(implementation);
+                .or_default()
+                .entry(root)
+                .or_default()
+                .insert(path, package, extension);
+        }
+        let mut paths = BTreeMap::new();
+        let mut stubs = BTreeMap::new();
+        for (name, roots) in found {
+            // The order of several import roots is unknown here, so their module stays unselected.
+            let selected = match roots.into_values().collect::<Vec<_>>().as_slice() {
+                [files] => files.select(),
+                _ => (None, None),
+            };
+            let path = match selected {
+                (Some(runtime), Some(checked)) => {
+                    if checked != runtime {
+                        stubs.insert(runtime.to_owned(), checked.to_owned());
                     }
-                    *entry = None;
-                })
-                .or_insert_with(|| Some(path.to_owned()));
+                    Some(runtime)
+                }
+                (runtime, checked) => runtime.or(checked),
+            };
+            paths.insert(name, path.map(str::to_owned));
         }
         Some(Self { paths, stubs })
     }
@@ -147,6 +166,40 @@ impl EdgePythonModules {
             .next()
             .is_some_and(|name| matches!(name, "__init__.py" | "__init__.pyi"));
         Some(python_import_target(anchor, package, module)?.join("."))
+    }
+}
+
+/// The files one import root holds for a module name.
+#[derive(Default)]
+struct RootFiles<'path> {
+    package_py: Option<&'path str>,
+    package_pyi: Option<&'path str>,
+    module_py: Option<&'path str>,
+    module_pyi: Option<&'path str>,
+}
+
+impl<'path> RootFiles<'path> {
+    fn insert(&mut self, path: &'path str, package: bool, extension: PythonExtension) {
+        let slot = match (package, extension) {
+            (true, PythonExtension::Py) => &mut self.package_py,
+            (true, PythonExtension::Pyi) => &mut self.package_pyi,
+            (false, PythonExtension::Py) => &mut self.module_py,
+            (false, PythonExtension::Pyi) => &mut self.module_pyi,
+        };
+        *slot = Some(path);
+    }
+
+    /// The file the runtime path finder imports and the one a type checker reads. Both take a
+    /// regular package before a module file of the same name; the checker takes a stub first
+    /// in each place, so it differs from the runtime file only where it reads a stub.
+    fn select(&self) -> (Option<&'path str>, Option<&'path str>) {
+        let runtime = self.package_py.or(self.module_py);
+        let checked = self
+            .package_pyi
+            .or(self.package_py)
+            .or(self.module_pyi)
+            .or(self.module_py);
+        (runtime, checked)
     }
 }
 

@@ -178,7 +178,8 @@ fn runtime_target(target: &rift_protocol::occurrence::OccurrenceTarget) -> bool 
 fn test_python_reexports_keep_the_written_module_and_terminal_import() {
     let source = "from __future__ import annotations\nimport typing\n\nif typing.TYPE_CHECKING:\n    from .barrel import Settings as Selected, Other\n\ndef enabled(record: Selected) -> bool:\n    return record.enabled\n";
     let direct_source = "from .model import Settings\n";
-    let refused = "from .shadowed import Settings as Shadowed\nfrom .cycle_a import Settings as Cyclic\nfrom .ambiguous import Settings as Ambiguous\n";
+    let refused =
+        "from .shadowed import Settings as Shadowed\nfrom .cycle_a import Settings as Cyclic\n";
     let (_directory, index) = build(&[
         ("pkg/__init__.py", ""),
         (
@@ -202,14 +203,6 @@ fn test_python_reexports_keep_the_written_module_and_terminal_import() {
         (
             "pkg/cycle_b.py",
             "from .cycle_a import Settings as Settings\n",
-        ),
-        (
-            "pkg/ambiguous.py",
-            "from .model import Settings as Settings\n",
-        ),
-        (
-            "pkg/ambiguous/__init__.py",
-            "from ..model import Settings as Settings\n",
         ),
         ("pkg/refused.py", refused),
     ]);
@@ -273,7 +266,7 @@ fn test_python_reexports_keep_the_written_module_and_terminal_import() {
         let range = edge.occurrence().range();
         let start = usize::try_from(range.start()).expect("source start");
         let end = usize::try_from(range.end()).expect("source end");
-        assert!(![".shadowed", ".cycle_a", ".ambiguous"].contains(&&refused[start..end]));
+        assert!(![".shadowed", ".cycle_a"].contains(&&refused[start..end]));
     }
     assert_eq!(index.edges().dropped_edges(), 0);
 }
