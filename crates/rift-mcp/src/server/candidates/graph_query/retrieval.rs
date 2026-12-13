@@ -37,7 +37,7 @@ impl RiftMcp {
 /// [`PRODUCER_PAGES_MAX`] pages with what it holds. The evaluation then answers and pages
 /// over those rows, so `pagination.total` counts what the producer returned. Each cut is
 /// written to the log once per retrieval and never reaches the answer. Missing facts (a
-/// preparing index, a stale view, an absent package, a failed global read) still refuse.
+/// stale view) still refuse. Operator diagnostics are logged beside the producer rows.
 pub(crate) async fn collect_retrieval<E, F>(
     mut request: SearchParams,
     limits: rift_search::sparql::GraphLimits,
@@ -69,6 +69,7 @@ where
             SearchReadResult::Unavailable(reason) => return Ok(Err(reason)),
         };
         cuts.take_reported(&mut page.warnings);
+        crate::output::record_warnings(&mut page.warnings);
         if let Some(reason) = page_failure(&request, &page, held.as_deref()) {
             return Ok(Err(unavailable(reason, page)));
         }
@@ -121,7 +122,7 @@ where
 }
 
 /// Why one acquired page cannot join the held ones: it answers another page or another
-/// view, or a warning says the facts it selects are missing.
+/// view.
 fn page_failure(
     request: &SearchParams,
     page: &SearchResult,
@@ -134,10 +135,7 @@ fn page_failure(
     if moved {
         return Some(SymbolUnavailableReason::ViewContext);
     }
-    retrieval_coverage_for(
-        page.warnings.iter(),
-        request.view.is_none() && request.revision.is_none(),
-    )
+    None
 }
 
 /// Adds `page` to the held rows, pinning later pages to the view the first one names.
@@ -316,205 +314,35 @@ fn unavailable(reason: SymbolUnavailableReason, page: Box<SearchResult>) -> Sear
 }
 
 #[cfg(test)]
-fn retrieval_coverage(warnings: &[ReadWarning], current: bool) -> Option<SymbolUnavailableReason> {
-    retrieval_coverage_for(warnings.iter(), current)
-}
-
-pub(crate) fn retrieval_coverage_for<'warning>(
-    warnings: impl Iterator<Item = &'warning ReadWarning>,
-    current: bool,
-) -> Option<SymbolUnavailableReason> {
-    let mut preparing = false;
-    let mut incomplete = false;
-    for warning in warnings {
-        if failed_retrieval(warning) {
-            return Some(SymbolUnavailableReason::ReadFailed);
-        }
-        if !incomplete_retrieval(warning) {
-            continue;
-        }
-        if current && matches!(warning, ReadWarning::PatternIndexPreparing { .. }) {
-            preparing = true;
-        } else {
-            incomplete = true;
-        }
-    }
-    if incomplete {
-        Some(SymbolUnavailableReason::NoResultsFound)
-    } else {
-        preparing.then_some(SymbolUnavailableReason::IndexPreparing)
-    }
-}
-
-/// Whether `warning` names a global API read that failed: the answer lacks the package
-/// hits because the request failed, not because the index lacks them.
-fn failed_retrieval(warning: &ReadWarning) -> bool {
-    matches!(
-        warning,
-        ReadWarning::GlobalApiUnavailable { .. }
-            | ReadWarning::GlobalPublicationIncompatible { .. }
-            | ReadWarning::GlobalResponseInvalid { .. }
-    )
-}
-
-/// Whether `warning` leaves the selected producer pages short of the facts they select.
-///
-/// A `package_substituted` entry is answered completely from the nearest collected release,
-/// so it leaves nothing out.
-fn incomplete_retrieval(warning: &ReadWarning) -> bool {
-    if let ReadWarning::PackageContextDegraded { resolver, .. } = warning {
-        return resolver.split('/').next() != Some(rift_dependency::STANDARD_LIBRARY_MANAGER);
-    }
-    matches!(
-        warning,
-        ReadWarning::StaleIndex { .. }
-            | ReadWarning::LexicalRankingUnavailable { .. }
-            | ReadWarning::PatternIndexPreparing { .. }
-            | ReadWarning::HistoryStoreFilling { .. }
-            | ReadWarning::GlobalAccessDisabled
-            | ReadWarning::GlobalPageWarning { .. }
-            | ReadWarning::PackageAbsent { .. }
-            | ReadWarning::PackageRequirementAbsent { .. }
-    )
-}
-
-#[cfg(test)]
 mod tests {
-    use super::{ReadWarning, SymbolUnavailableReason, incomplete_retrieval, retrieval_coverage};
+    use super::ReadWarning;
 
-    #[test]
-    fn pattern_preparation_is_retryable_only_for_current_reads() {
-        let preparing = ReadWarning::PatternIndexPreparing {
-            prepared: 1,
-            total: 2,
-            detail: "fixture".to_owned(),
-        };
-        assert_eq!(
-            retrieval_coverage(std::slice::from_ref(&preparing), true),
-            Some(SymbolUnavailableReason::IndexPreparing)
-        );
-        assert_eq!(
-            retrieval_coverage(std::slice::from_ref(&preparing), false),
-            Some(SymbolUnavailableReason::NoResultsFound)
-        );
-        // D37: a producer bound is no missing fact, so preparation beside it stays
-        // retryable, and preparation beside a missing fact still refuses.
-        assert_eq!(
-            retrieval_coverage(
-                &[
-                    preparing.clone(),
-                    ReadWarning::LexicalRankingTruncated { matches_max: 1 }
-                ],
-                true,
-            ),
-            Some(SymbolUnavailableReason::IndexPreparing)
-        );
-        assert_eq!(
-            retrieval_coverage(&[preparing, ReadWarning::GlobalAccessDisabled], true),
-            Some(SymbolUnavailableReason::NoResultsFound)
-        );
-    }
-
-    /// D37 (#713): every producer bound leaves the retrieval answering what it returned.
-    #[test]
-    fn producer_bound_does_not_refuse_search() {
-        for bound in [
-            ReadWarning::ResultsTruncated { results_max: 1000 },
-            ReadWarning::LexicalRankingTruncated { matches_max: 1000 },
-            ReadWarning::QueryNarrowed { terms_max: 4 },
-        ] {
-            assert!(super::is_producer_bound(&bound), "{bound:?}");
-            assert!(!incomplete_retrieval(&bound), "{bound:?}");
-            assert_eq!(
-                retrieval_coverage(std::slice::from_ref(&bound), true),
-                None,
-                "{bound:?}"
-            );
-            assert_eq!(
-                retrieval_coverage(std::slice::from_ref(&bound), false),
-                None,
-                "{bound:?}"
-            );
-        }
-    }
-
-    fn substituted() -> ReadWarning {
-        ReadWarning::PackageSubstituted {
-            entry: rift_protocol::dependencies::PackageContextEntry::new(
-                "cargo",
-                "tokio",
-                rift_protocol::dependencies::PackageSelector::Version("1.47.1".to_owned()),
-                rift_protocol::dependencies::PackageAvailability::Canonical,
-            ),
-            package: rift_protocol::read::PackageIdentity {
-                manager: "cargo".to_owned(),
-                registry: "crates.io".to_owned(),
-                name: "tokio".to_owned(),
-                version: "1.51.3".to_owned(),
+    #[tokio::test]
+    async fn a_producer_diagnostic_logs_beside_the_answered_rows() {
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .capture("warn")
+            .install()
+            .expect("recorder");
+        let result = super::collect_retrieval(
+            serde_json::from_value(serde_json::json!({"query":"beacon"})).expect("selection"),
+            rift_search::sparql::GraphLimits::default(),
+            |error| error,
+            |_request| async {
+                let mut page = page_of(3, 1, 1);
+                page.warnings = vec![ReadWarning::GlobalAccessDisabled];
+                Ok((
+                    super::SearchReadResult::Results(Box::new(page)),
+                    super::PublicationAgreement::Unread,
+                ))
             },
-        }
-    }
-
-    #[test]
-    fn a_substituted_release_answers_completely() {
-        assert_eq!(retrieval_coverage(&[substituted()], true), None);
-        assert_eq!(
-            retrieval_coverage(
-                &[
-                    substituted(),
-                    ReadWarning::PackageAbsent {
-                        package: rift_protocol::read::PackageIdentity {
-                            manager: "cargo".to_owned(),
-                            registry: "crates.io".to_owned(),
-                            name: "missing-helper".to_owned(),
-                            version: "0.1.0".to_owned(),
-                        },
-                    },
-                ],
-                true,
-            ),
-            Some(SymbolUnavailableReason::NoResultsFound),
-            "an absent package still leaves its hits out"
-        );
-    }
-
-    #[test]
-    fn a_failed_global_read_is_not_missing_coverage() {
-        use rift_protocol::read::GlobalFailureClass;
-        for failed in [
-            ReadWarning::GlobalApiUnavailable {
-                failure_class: GlobalFailureClass::RetryExhausted,
-            },
-            ReadWarning::GlobalResponseInvalid {
-                failure_class: GlobalFailureClass::InvalidResponse,
-            },
-            ReadWarning::GlobalPublicationIncompatible {
-                failure_class: GlobalFailureClass::CorpusRevision,
-            },
-        ] {
-            assert_eq!(
-                retrieval_coverage(
-                    &[
-                        ReadWarning::LexicalRankingTruncated { matches_max: 1 },
-                        failed.clone()
-                    ],
-                    true,
-                ),
-                Some(SymbolUnavailableReason::ReadFailed),
-                "{failed:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn runtime_probe_does_not_invalidate_ranked_package_coverage() {
-        for (resolver, incomplete) in [("stdlib/python", false), ("stdlib", false), ("uv", true)] {
-            let warning = ReadWarning::PackageContextDegraded {
-                resolver: resolver.to_owned(),
-                reason: "fixture context unavailable".to_owned(),
-            };
-            assert_eq!(incomplete_retrieval(&warning), incomplete, "{resolver}");
-        }
+        )
+        .await
+        .expect("acquisition")
+        .expect("producer rows");
+        assert_eq!(result.0.results.len(), 3);
+        assert!(drain.queued_records().iter().any(|record| {
+            record.message() == "read warning" && record.fields().contains("global_access_disabled")
+        }));
     }
 
     /// The authored search example, `rows` hits long, as page `page` of `pages`.

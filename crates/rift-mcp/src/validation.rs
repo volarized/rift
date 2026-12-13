@@ -3493,6 +3493,8 @@ pub(crate) enum LexicalCommitState {
 /// What the lane has been handed and not yet run, and what the store is owed.
 #[derive(Debug, Default)]
 struct LexicalBacklog {
+    /// Whether the last trigram batch finished every row after the latest write.
+    trigrams_ready: bool,
     /// The write waiting behind the running one. A write handed while one waits merges
     /// into it, so the lane holds one write however long the running one takes.
     held: Option<LexicalCommit>,
@@ -3517,6 +3519,7 @@ impl LexicalBacklog {
     /// Holds `commit` for the task, merging it into the held write when there is one, and
     /// returns the publication the merge released.
     fn hand(&mut self, commit: LexicalCommit) -> Option<Arc<PublishedWorkspace>> {
+        self.trigrams_ready = false;
         let Some(held) = self.held.take() else {
             self.held = Some(commit);
             self.held_since = Some(Instant::now());
@@ -3709,8 +3712,7 @@ impl LexicalQueue {
 ///
 /// Between writes the lane indexes the file rows the trigram index lacks, one transaction
 /// under the same two bounds at a time, and a held write always runs before the next one.
-/// No request waits for those transactions: a regex search verifies the rows the trigram
-/// index lacks, or answers from the rows it holds and warns `pattern_index_preparing`.
+/// Reads wait for those transactions within their request deadline before selecting rows.
 #[derive(Clone, Debug)]
 pub(crate) struct LexicalLane {
     queue: Arc<LexicalQueue>,
@@ -3865,8 +3867,13 @@ impl LexicalLane {
         self.queue.locked().report_of(tree_revision)
     }
 
+    /// Whether the trigram batches have indexed every row handed to the lane.
+    pub(crate) fn trigrams_ready(&self) -> bool {
+        self.queue.locked().trigrams_ready
+    }
+
     /// A wake-up for the lane's next landing: a write's end, success or failure, or a
-    /// merge into the held write.
+    /// merge into the held write, or a trigram batch.
     ///
     /// Created before [`Self::commit_report`] is read, it cannot miss a landing between
     /// that read and its await: tokio's `Notified` "is guaranteed to receive wakeups
@@ -4057,10 +4064,8 @@ impl<Store: LexicalStore> LexicalTask<Store> {
     /// Runs one trigram batch on its own task, as a write's parts run, and answers whether
     /// the trigram index still lacks rows.
     ///
-    /// A refused batch is recorded and answers that nothing more is owed: the next write
-    /// owes a batch again, so a store that keeps refusing costs one attempt per write
-    /// rather than a loop of refusals. Its rows stay lacking meanwhile, and a regex search
-    /// verifies them or warns that the trigram index is still being prepared.
+    /// A refused batch leaves reads waiting for readiness until their deadline. The next
+    /// lexical write retries the batch.
     async fn index_trigrams(&self) -> bool {
         let store = Arc::clone(&self.store);
         let running = tokio::spawn(async move { store.index_trigrams().await });
@@ -4073,7 +4078,14 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                     pending = batch.pending(),
                     "the trigram index took a batch of file rows"
                 );
-                batch.pending() > 0
+                let pending = batch.pending() > 0;
+                {
+                    let mut backlog = self.queue.locked();
+                    backlog.trigrams_ready =
+                        !pending && backlog.held.is_none() && backlog.running.is_empty();
+                }
+                self.queue.landed.notify_waiters();
+                pending
             }
             Err(error) => {
                 if !self.cancellation.is_cancelled() {
@@ -4081,9 +4093,8 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                         component = "search",
                         operation = "search.commit",
                         error = %error,
-                        "the trigram index could not take a batch of file rows; regex \
-                         searches verify the rows it lacks or warn, and the next lexical \
-                         write retries"
+                        "the trigram index could not take a batch of file rows; reads wait \
+                         for readiness and the next lexical write retries"
                     );
                 }
                 false

@@ -2118,7 +2118,7 @@ impl RiftMcp {
                 .commit_report(current.reads.tree_revision())
                 .state,
             LexicalCommitState::Settled
-        );
+        ) || !self.lexical.trigrams_ready();
         let rebuilding = !failed && current.epoch != observed;
         let live = preparation.filter(|_| !failed).map(|preparation| {
             preparation.live_status(
@@ -2304,19 +2304,10 @@ impl RiftMcp {
                         .into_call_tool_result();
                 }
             };
-        let current = params.view.is_none() && params.revision.is_none();
         match self.graph_search(params).await {
             Ok((answer, publication)) => {
-                use rift_protocol::search_read::SearchReadResult;
-                let coverage = match &answer {
-                    SearchReadResult::Results(page) => {
-                        candidates::retrieval_coverage_for(page.warnings.iter(), current)
-                    }
-                    SearchReadResult::Unavailable(_) => None,
-                };
                 let mut response = Json(answer).into_call_tool_result()?;
                 if let CallToolResponse::Complete(result) = &mut response {
-                    candidates::set_retrieval_coverage(result, coverage);
                     candidates::set_retrieval_publication(result, &publication);
                 }
                 Ok(response)
@@ -2930,7 +2921,7 @@ impl RiftMcp {
         published: &PublishedWorkspace,
     ) -> Result<Option<SearchRanking>, ToolFailure> {
         if params.pattern.is_some() {
-            return self.pattern_ranking(params, published).await.map(Some);
+            return self.pattern_ranking(params, published).await;
         }
         // A global scope never consults the project store: the project answers no hit,
         // and the package hits come from the global index.
@@ -3014,31 +3005,24 @@ impl RiftMcp {
     /// The files the trigram index selects for one `pattern` request against `published`,
     /// under the `[search]` pattern bounds.
     ///
-    /// The publication holds the text the matcher verifies, so the store only narrows
-    /// which files are read: a pattern the read path refuses, one with no prefilter, a
-    /// store that handed the read no pooled connection within `[search] busy_timeout`,
-    /// and a store that does not hold the captured tree all
-    /// leave the read path to verify every held file, and the answer is complete either
-    /// way. Nothing waits for a lexical commit in flight or for the lexical lane's trigram
-    /// batches: the rows the trigram index lacks ride the selection, and the read path
-    /// verifies them, or answers from the rows the index holds and warns
-    /// `pattern_index_preparing`. A `global` scope verifies no project file, so the store
-    /// is not read.
+    /// A pattern without a prefilter verifies every held file. A store that has not
+    /// indexed the captured tree leaves the caller waiting within the read deadline.
+    /// A global scope reads no project store.
     async fn pattern_ranking(
         &self,
         params: &SearchParams,
         published: &PublishedWorkspace,
-    ) -> Result<SearchRanking, ToolFailure> {
+    ) -> Result<Option<SearchRanking>, ToolFailure> {
         let answer = StoreAnswer::identifier_only().with_pattern_bounds(self.pattern_bounds);
         if params.scope == SearchScope::Global {
-            return Ok(SearchRanking::unranked(answer));
+            return Ok(Some(SearchRanking::unranked(answer)));
         }
         let index = &self.search_index;
         let Ok(Some(pattern)) = rift_server::accepted_pattern(params, self.pattern_bounds) else {
-            return Ok(SearchRanking::unranked(answer));
+            return Ok(Some(SearchRanking::unranked(answer)));
         };
         let Some(prefilter) = pattern.prefilter().cloned() else {
-            return Ok(SearchRanking::unranked(answer));
+            return Ok(Some(SearchRanking::unranked(answer)));
         };
         let line_bound = pattern.is_line_bound();
         let tree_revision = published.reads.tree_revision();
@@ -3067,15 +3051,19 @@ impl RiftMcp {
         )
         .await;
         let selected = match scoped.map_err(StoreReadFailure::from) {
-            Ok(RevisionScoped::Matched(candidates)) => Some(candidates),
-            Ok(RevisionScoped::OtherRevision(_) | RevisionScoped::NoRevision)
+            Ok(RevisionScoped::Matched(candidates)) if candidates.unindexed().is_none() => {
+                Some(candidates)
+            }
+            Ok(
+                RevisionScoped::Matched(_)
+                | RevisionScoped::OtherRevision(_)
+                | RevisionScoped::NoRevision,
+            )
             | Err(StoreReadFailure::ConnectionUnavailable) => None,
             Err(StoreReadFailure::Refused(refusal)) => return refusal.fail(),
         };
-        Ok(SearchRanking::unranked(match selected {
-            Some(candidates) => answer.with_pattern_candidates(candidates),
-            None => answer,
-        }))
+        Ok(selected
+            .map(|candidates| SearchRanking::unranked(answer.with_pattern_candidates(candidates))))
     }
 
     /// The store's answer for `tree_revision` in both query phases, read as deep as
@@ -3575,6 +3563,7 @@ impl RiftMcp {
                     Ok(resolved) if resolved.published.preparation.is_none() => {
                         let revision = resolved.published.reads.tree_revision();
                         if self.lexical.commit_report(revision).state == LexicalCommitState::Settled
+                            && self.lexical.trigrams_ready()
                         {
                             let ready = loop {
                                 let ready = match self.repository_read(&resolved.published).await {
@@ -5523,17 +5512,8 @@ done
         assert!(status.total.is_some_and(|total| total > 0));
         crate::validation::prepare_initial_workspace_from(&assembled.context, initial).await?;
         assert_eq!(assembled.server.index_status().await.prepared, None);
-        {
-            let lane = &assembled.server.lexical;
-            let landed = lane.landed();
-            let publication = current_publication(&assembled.server).await;
-            if matches!(
-                lane.commit_report(publication.reads.tree_revision()).state,
-                LexicalCommitState::Committing
-            ) {
-                tokio::time::timeout(UNWAITED_READ_MAX, landed).await?;
-            }
-        }
+        let map = assembled.server.read_map("rift://map").await?;
+        assert!(!map.contents.is_empty());
         assert!(!assembled.server.index_status().await.indexing);
         Ok(())
     }
@@ -11509,8 +11489,17 @@ done
         .await?;
         let server = assembled.supervised().await;
         double.release_one();
-        search_after_population(&server, "beacon").await?;
-        Ok((server, double))
+        for _attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
+            let published = current_publication(&server).await;
+            if server.lexical.commit_state(published.reads.tree_revision())
+                == LexicalCommitState::Settled
+                && double.trigram_arrivals() > double.trigram_batches()
+            {
+                return Ok((server, double));
+            }
+            tokio::time::sleep(SEARCH_TIER_POLL).await;
+        }
+        Err("the lexical write never reached its held trigram batch".into())
     }
 
     /// One hit of a pattern answer as its path and byte range.
@@ -11538,55 +11527,31 @@ done
             .search(params, &StoreAnswer::identifier_only())?)
     }
 
-    /// Rows the trigram index lacks are verified beside the ones it selects while they fit
-    /// the `[search]` bounds, so a search right after a write, with every trigram batch
-    /// held, answers at once and in full, warning nothing.
+    /// A read waits for held trigram batches, then answers from their indexed rows.
     #[tokio::test(start_paused = true)]
-    async fn a_pattern_search_verifies_the_rows_the_trigram_index_lacks_while_they_fit()
-    -> TestResult {
+    async fn a_pattern_search_waits_for_the_trigram_batches() -> TestResult {
         let directory = tempfile::tempdir()?;
-        let (server, _double) = Box::pin(server_with_trigrams_held(directory.path(), "")).await?;
+        let (server, double) = Box::pin(server_with_trigrams_held(directory.path(), "")).await?;
         let params: SearchParams =
             serde_json::from_value(json!({"pattern": r"harbor note 1\d\b", "target": "file"}))?;
-        let answer = tokio::time::timeout(
-            UNWAITED_READ_MAX,
-            server.answered_search(Parameters(params.clone())),
-        )
-        .await
-        .map_err(|_| "a pattern search never waits for the trigram index")??
-        .0;
-        assert!(answer.warnings.is_empty(), "{:?}", answer.warnings);
+        let mut read = Box::pin(server.answered_search(Parameters(params.clone())));
+        tokio::select! {
+            _ = &mut read => return Err("the read answered while its trigram batch was held".into()),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {},
+        }
+        double.release_trigrams();
+        let answer = read.await?.0;
         assert_eq!(pattern_hits(&answer).len(), 10, "notes 10 to 19");
         assert_eq!(
             pattern_hits(&answer),
             pattern_hits(&scanned(&server, &params).await?)
         );
-
-        let published = current_publication(&server).await;
-        let ranking = server
-            .ranking(&params, &published)
-            .await?
-            .ok_or("a pattern always ranks")?;
-        let unindexed = ranking
-            .answer
-            .pattern_candidates()
-            .and_then(rift_index::PatternCandidates::unindexed)
-            .ok_or("every batch after the write is held, so rows still lack trigrams")?;
-        assert_eq!(unindexed.prepared(), 0);
-        assert!(
-            unindexed.completed().is_some(),
-            "the lacking rows fit the default bounds"
-        );
         Ok(())
     }
 
-    /// Past `pattern_candidate_rows`, a search while every trigram batch is held answers at
-    /// once from the rows the index holds, and carries `pattern_index_preparing` counting
-    /// them; the answer validates against the served `search` output schema. Once the
-    /// batches land, the warning goes and the answer equals a scan of every held file.
+    /// A held trigram batch past the read deadline reports the shared indexing progress.
     #[tokio::test(start_paused = true)]
-    async fn a_pattern_search_past_the_bounds_warns_until_the_trigram_index_catches_up()
-    -> TestResult {
+    async fn a_pattern_search_deadline_reports_the_held_trigram_batches() -> TestResult {
         let directory = tempfile::tempdir()?;
         let (server, double) = Box::pin(server_with_trigrams_held(
             directory.path(),
@@ -11595,46 +11560,28 @@ done
         .await?;
         let params: SearchParams =
             serde_json::from_value(json!({"pattern": r"harbor note 1\d\b", "target": "file"}))?;
-        let held = tokio::time::timeout(
-            UNWAITED_READ_MAX,
-            server.answered_search(Parameters(params.clone())),
-        )
-        .await
-        .map_err(|_| "a pattern search never waits for the trigram index")??
-        .0;
-        let preparing: Vec<(u64, u64)> = held
-            .warnings
-            .iter()
-            .filter_map(|warning| match warning {
-                ReadWarning::PatternIndexPreparing {
-                    prepared, total, ..
-                } => Some((*prepared, *total)),
-                _ => None,
-            })
-            .collect();
-        let [(prepared, total)] = preparing.as_slice() else {
-            return Err(format!("one preparation warning: {:?}", held.warnings).into());
+        let progress = server
+            .index_status()
+            .await
+            .progress_text(|count| count.to_string());
+        let failure = super::LIST_DEADLINE
+            .scope(
+                RequestDeadline::starting(Duration::from_millis(100)),
+                server.answered_search(Parameters(params.clone())),
+            )
+            .await
+            .err()
+            .ok_or("the held batch outlasts the deadline")?;
+        let super::ToolFailure::Registered(failure, _) = failure else {
+            return Err("a held trigram batch returns a registered failure".into());
         };
-        assert_eq!(*prepared, 0, "the held batches indexed no row");
-        assert!(*total > 100, "every note and lib.rs store a row: {total}");
-        assert!(
-            held.results.is_empty(),
-            "the index holds no row to verify: {:?}",
-            held.results
-        );
+        assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
+        assert!(failure.to_string().contains(&progress), "{failure:?}");
         double.release_trigrams();
-        let mut settled = server.answered_search(Parameters(params.clone())).await?.0;
-        for _attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
-            if settled.warnings.is_empty() {
-                break;
-            }
-            tokio::time::sleep(SEARCH_TIER_POLL).await;
-            settled = server.answered_search(Parameters(params.clone())).await?.0;
-        }
-        assert!(settled.warnings.is_empty(), "{:?}", settled.warnings);
-        assert_eq!(pattern_hits(&settled).len(), 10, "notes 10 to 19");
+        let answer = server.answered_search(Parameters(params.clone())).await?.0;
+        assert_eq!(pattern_hits(&answer).len(), 10, "notes 10 to 19");
         assert_eq!(
-            pattern_hits(&settled),
+            pattern_hits(&answer),
             pattern_hits(&scanned(&server, &params).await?)
         );
         Ok(())
@@ -11705,10 +11652,9 @@ done
         let directory = tempfile::tempdir()?;
         let (server, double) = server_over_gated_store(directory.path(), "").await?;
         assert!(server.index_status().await.indexing);
-        let lane = &server.lexical;
-        let landed = lane.landed();
         double.release_one();
-        tokio::time::timeout(UNWAITED_READ_MAX, landed).await?;
+        let map = server.read_map("rift://map").await?;
+        assert!(!map.contents.is_empty());
         assert!(!server.index_status().await.indexing);
         Ok(())
     }

@@ -120,9 +120,8 @@ impl RecordingUpstream {
             results_max: 100,
             global,
         };
-        let mut result =
+        let result =
             CallToolResult::structured(serde_json::to_value(response).expect("candidate response"));
-        crate::server::candidates::set_retrieval_coverage(&mut result, None);
         result.into()
     }
 }
@@ -176,7 +175,6 @@ impl rmcp::ServerHandler for RecordingUpstream {
         std::future::ready(match request.name.as_ref() {
             "search_retrieval" => {
                 let mut result = CallToolResult::structured(retrieval);
-                crate::server::candidates::set_retrieval_coverage(&mut result, None);
                 crate::server::candidates::set_retrieval_publication(&mut result, &publication);
                 Ok(result.into())
             }

@@ -1661,7 +1661,7 @@ impl ServerHandler for RiftProxy {
             answered = span
                 .instrument(async {
                     rift_tracing::debug!("tool forward started");
-                    // These peer calls carry evidence a proxy needs to decide coverage.
+                    // These peer calls carry publication evidence for combined reads.
                     // They are unavailable to clients of the proxy's MCP connection.
                     let registered: Result<_, RiftError> = match request.name.as_ref() {
                         crate::feedback::TOOL_NAME => self.forward_feedback(request).await,
@@ -1791,6 +1791,7 @@ fn list_tools_request(page: Option<PaginatedRequestParams>) -> ClientRequest {
 #[cfg(test)]
 mod tests {
     use crate::failure::WireFailure as _;
+    use rmcp::handler::server::tool::IntoCallToolResult as _;
     use std::any::TypeId;
     use std::net::Ipv4Addr;
     use std::sync::Arc;
@@ -3300,10 +3301,9 @@ mod tests {
                     )
                     .with_meta(Some(
                         serde_json::from_value(json!({
-                            crate::server::candidates::RETRIEVAL_COVERAGE_KEY: null,
                             crate::server::candidates::RETRIEVAL_PUBLICATION_KEY: {"state":"unread"}
                         }))
-                        .expect("complete candidate coverage"),
+                        .expect("candidate publication"),
                     ))
                     .into())
                 }
@@ -3337,21 +3337,30 @@ mod tests {
                         )
                         .with_meta(Some(
                             serde_json::from_value(json!({
-                                crate::server::candidates::RETRIEVAL_COVERAGE_KEY: null,
                             crate::server::candidates::RETRIEVAL_PUBLICATION_KEY: {"state":"unread"}
                             }))
-                            .expect("complete retrieval coverage"),
+                            .expect("retrieval publication"),
                         ))
                         .into()));
                     }
-                    assert!(matches!(pattern, "beacon" | "partial"));
+                    if pattern == "waiting" {
+                        return std::future::ready(
+                            errors::server::read_unavailable()
+                                .operation("current workspace read")
+                                .detail("indexing: publishing file rows")
+                                .mcp()
+                                .tool_failure(wire::ErrorPhase::Read)
+                                .into_call_tool_result(),
+                        );
+                    }
+                    assert_eq!(pattern, "beacon");
                     let answer: rift_protocol::search_read::SearchReadResult = serde_json::from_value(json!({
                         "results": [{"hit":{"target":"symbol", "symbol":{
                             "fqdn":"rift://symbol/local/~/rust/app#beacon", "language":"rust", "name":"beacon", "kind":"function"
                         }}, "path":"lib.rs", "source":"fn beacon() {}", "range":{"start":0,"end":14}, "line":1}],
                         "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 10}
                     })).expect("typed latest search result");
-                    let meta = search_retrieval_meta(pattern);
+                    let meta = search_retrieval_meta();
                     Ok(CallToolResult::structured(
                         serde_json::to_value(answer).expect("search result"),
                     )
@@ -3420,20 +3429,12 @@ mod tests {
         })
     }
 
-    fn search_retrieval_meta(pattern: &str) -> rmcp::model::MetaObject {
+    fn search_retrieval_meta() -> rmcp::model::MetaObject {
         let mut meta = rmcp::model::MetaObject::new();
         meta.insert("traceparent".to_owned(), json!("selected-search"));
         meta.insert(
             crate::server::candidates::RETRIEVAL_PUBLICATION_KEY.to_owned(),
             json!({"state":"unread"}),
-        );
-        meta.insert(
-            crate::server::candidates::RETRIEVAL_COVERAGE_KEY.to_owned(),
-            if pattern == "partial" {
-                json!("read_failed")
-            } else {
-                json!(null)
-            },
         );
         meta
     }
@@ -4210,11 +4211,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_peer_coverage_outcome_prevents_a_query_from_counting_partial_rows() -> TestResult {
+    async fn a_peer_readiness_failure_is_forwarded_unchanged() -> TestResult {
         let primary = tempfile::tempdir()?;
         let proxy = profile_proxy(primary.path())?;
         let upstream = connect_selected_upstream(&proxy, ":docs").await?;
-        let request = selected_pattern("partial", "local:docs")?;
+        let request = selected_pattern("waiting", "local:docs")?;
         let CallToolResponse::Complete(answer) = proxy
             .routed_read(&request)
             .await?
@@ -4222,11 +4223,17 @@ mod tests {
         else {
             return Err("complete selected search".into());
         };
-        assert_eq!(
-            answer.structured_content,
-            Some(json!({"outcome": "unavailable", "reason": "read_failed"})),
-        );
-        assert!(answer.meta.is_none());
+        let CallToolResponse::Complete(expected) = errors::server::read_unavailable()
+            .operation("current workspace read")
+            .detail("indexing: publishing file rows")
+            .mcp()
+            .tool_failure(wire::ErrorPhase::Read)
+            .into_call_tool_result()?
+        else {
+            return Err("a registered readiness failure completes the call".into());
+        };
+        assert_eq!(answer.structured_content, expected.structured_content);
+        assert_eq!(answer.is_error, Some(true));
         upstream.cancel().await?;
         Ok(())
     }

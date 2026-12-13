@@ -11,8 +11,8 @@ use rift_core::{LanguageFileSelections, ProjectPath, SourceVisibility, TextFileI
 use rift_index::DatabaseName;
 use rift_index::{
     DatabasePool, LexicalChange, LexicalIndexLimits, LexicalSearchIndex, LexicalStamp,
-    PatternCandidates, RevisionScoped, TrigramBatch, UnindexedRows, WorkspaceDatabase,
-    WorkspaceIndex, WorkspaceIndexLimits,
+    PatternCandidates, RevisionScoped, TrigramBatch, WorkspaceDatabase, WorkspaceIndex,
+    WorkspaceIndexLimits,
 };
 use rift_ranking::{
     DocumentFields, DocumentIdentity, DocumentKind, DocumentLocation, IndexDocument, Pattern,
@@ -534,72 +534,27 @@ async fn the_trigram_index_matches_its_rows_after_every_replace_and_apply() -> T
     Ok(())
 }
 
-/// The rows a write stores wait for the trigram index, so a selection finds none of them
-/// and names them instead. Each joins the selection with its span for a line-bound pattern
-/// and as its whole file for one that may cross a line, while they fit the room the
-/// candidate bound leaves past the rows the selection read; past it they are counted and
-/// not listed. Once the index catches up, the selection finds them and names nothing.
+/// Pending rows report progress until their trigram batches make them searchable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rows_a_write_stores_wait_for_the_trigram_index_and_join_the_selection() -> TestResult {
+async fn rows_a_write_stores_are_counted_until_the_trigram_index_catches_up() -> TestResult {
     let (tree, workspace) = chunked_tree(&[
         ("long.txt", long_text("the Beacon lantern sits here")),
         ("short.txt", "no light at all\n".to_owned()),
     ])?;
     let rows = file_rows(&workspace)?;
-    let long_rows = rows - 1;
-    assert!(long_rows > 1, "the long file splits into rows: {rows}");
+    assert!(rows > 2, "the long file splits into rows: {rows}");
     let directory = TempDir::new()?;
     let index = store(&directory).await?;
     index
         .replace_all(&workspace.index_documents(), "revision-1")
         .await?;
-
     let found = candidates(&index, "revision-1", r"Beacon\s+lantern", ROWS_MAX).await?;
-    assert!(found.candidates().is_empty(), "the index holds no row yet");
     let unindexed = found.unindexed().ok_or("every file row waits")?;
     assert_eq!((unindexed.prepared(), unindexed.total()), (0, rows));
-    let completed = unindexed.completed().ok_or("the rows fit the room")?;
-    let listed: Vec<(&str, usize)> = completed
-        .iter()
-        .map(|candidate| (candidate.path().as_str(), candidate.spans().len()))
-        .collect();
-    assert_eq!(
-        listed,
-        [("long.txt", usize::try_from(long_rows)?), ("short.txt", 1)]
-    );
-
-    let crossing = candidates(&index, "revision-1", r"Beacon\nlantern", ROWS_MAX).await?;
-    let whole = crossing
-        .unindexed()
-        .and_then(UnindexedRows::completed)
-        .ok_or("the rows fit the room")?;
-    assert_eq!(whole.len(), 2);
-    assert!(
-        whole.iter().all(|candidate| candidate.spans().is_empty()),
-        "a pattern crossing a line verifies each lacking file whole: {whole:?}"
-    );
-
-    let exact = candidates(&index, "revision-1", "Beacon", u32::try_from(rows)?).await?;
-    assert!(
-        exact
-            .unindexed()
-            .and_then(UnindexedRows::completed)
-            .is_some(),
-        "a bound equal to the lacking rows lists them"
-    );
-    let short = candidates(&index, "revision-1", "Beacon", u32::try_from(rows - 1)?).await?;
-    let unindexed = short.unindexed().ok_or("the rows still wait")?;
-    assert_eq!(
-        unindexed.completed(),
-        None,
-        "one row past the room lists none"
-    );
-    assert_eq!((unindexed.prepared(), unindexed.total()), (0, rows));
-
     catch_up_trigrams(&index).await?;
     let found = candidates(&index, "revision-1", r"Beacon\s+lantern", ROWS_MAX).await?;
-    assert_eq!(found.unindexed(), None);
     assert_eq!(found.candidates().len(), 1);
+    assert_eq!(found.candidates()[0].path().as_str(), "long.txt");
 
     std::fs::write(tree.path().join("short.txt"), "a new light\n")?;
     let edited = vec![ProjectPath::new("short.txt")?];
@@ -607,26 +562,19 @@ async fn rows_a_write_stores_wait_for_the_trigram_index_and_join_the_selection()
         edited.clone(),
         indexed_tree(tree.path())?.index_documents_for(&edited),
     );
-    let stamp = LexicalStamp::published("revision-2", "derivation-a");
-    index.apply(&change, &stamp).await?;
-    let room = u32::try_from(long_rows)?;
-    let fits = candidates(&index, "revision-2", "filler line", room + 1).await?;
-    let unindexed = fits.unindexed().ok_or("the edited row waits")?;
+    index
+        .apply(
+            &change,
+            &LexicalStamp::published("revision-2", "derivation-a"),
+        )
+        .await?;
+    let pending = candidates(&index, "revision-2", "new light", ROWS_MAX).await?;
+    let unindexed = pending.unindexed().ok_or("the edited row waits")?;
     assert_eq!((unindexed.prepared(), unindexed.total()), (rows - 1, rows));
-    let paths: Vec<&str> = unindexed
-        .completed()
-        .ok_or("one lacking row fits a room of one")?
-        .iter()
-        .map(|candidate| candidate.path().as_str())
-        .collect();
-    assert_eq!(paths, ["long.txt", "short.txt"]);
-    let full = candidates(&index, "revision-2", "filler line", room).await?;
-    assert_eq!(
-        full.unindexed().and_then(UnindexedRows::completed),
-        None,
-        "a selection that fills the bound leaves no room"
-    );
-    assert_eq!(full.candidates().len(), 1, "the selection itself answers");
+    catch_up_trigrams(&index).await?;
+    let found = candidates(&index, "revision-2", "new light", ROWS_MAX).await?;
+    assert_eq!(found.candidates().len(), 1);
+    assert_eq!(found.candidates()[0].path().as_str(), "short.txt");
     Ok(())
 }
 

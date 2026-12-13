@@ -2061,9 +2061,8 @@ impl LexicalSearchIndex {
     /// runs; past it the answer says so and carries no candidate.
     ///
     /// The index holds the rows [`Self::index_trigrams`] has reached, so a row a write
-    /// stored since then selects nothing. The answer names those rows in
-    /// [`PatternCandidates::unindexed`], merged into the selection when they fit the rows
-    /// `rows_max` leaves, and counted for the caller to report when they do not.
+    /// stored since then selects nothing. The answer counts those rows in
+    /// [`PatternCandidates::unindexed`] so the caller waits for readiness before answering.
     ///
     /// # Errors
     ///

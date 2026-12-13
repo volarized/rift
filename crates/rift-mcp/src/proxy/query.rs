@@ -593,21 +593,8 @@ fn producer_result(
 ) -> Result<(SearchReadResult, PublicationAgreement), ProducerFailure> {
     let result = completed_producer(response)?;
     let result_value = decode(&result)?;
-    let coverage = super::candidates::decode_retrieval_coverage(&result)?;
     let publication = crate::server::candidates::retrieval_publication(&result)?;
-    Ok((
-        match (result_value, coverage) {
-            (SearchReadResult::Results(page), Some(reason)) => {
-                SearchReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason,
-                    view: page.view,
-                    warnings: page.warnings,
-                })
-            }
-            (result, _) => result,
-        },
-        publication,
-    ))
+    Ok((result_value, publication))
 }
 
 fn completed_producer(response: Response) -> Result<rmcp::model::CallToolResult, ProducerFailure> {

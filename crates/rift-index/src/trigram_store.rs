@@ -119,7 +119,7 @@ pub(crate) async fn candidates(
     else {
         return Ok(PatternCandidates::cut(rows_max));
     };
-    let unindexed = unindexed_rows(executor, &selection, line_bound, rows_max).await?;
+    let unindexed = unindexed_rows(executor).await?;
     Ok(PatternCandidates {
         candidates: grouped(selection.rows),
         truncated_at: None,
@@ -224,7 +224,6 @@ impl PatternCandidates {
 pub struct UnindexedRows {
     prepared: u64,
     total: u64,
-    completed: Option<Vec<PatternCandidate>>,
 }
 
 impl UnindexedRows {
@@ -240,14 +239,6 @@ impl UnindexedRows {
     pub const fn total(&self) -> u64 {
         self.total
     }
-
-    /// The selection merged with every row the index lacks, in project-path order, each of
-    /// those rows a candidate the index could not rule out; `None` when those rows numbered
-    /// more than the candidate bound left the selection room for.
-    #[must_use]
-    pub fn completed(&self) -> Option<&[PatternCandidate]> {
-        self.completed.as_deref()
-    }
 }
 
 /// What one prefilter selected: each selected row as its file and the bytes of the file
@@ -255,7 +246,6 @@ impl UnindexedRows {
 /// rows the selection read.
 struct Selection {
     rows: Vec<(ProjectPath, Option<Range<u64>>)>,
-    rows_read: u32,
 }
 
 /// Groups rows by file, from rows in any order: each file's spans in file order, or no
@@ -333,28 +323,6 @@ async fn trigram_rows(
     within_rows(&rows, rows_max)
 }
 
-/// The file rows the trigram index lacks, at most `rows_max` of them, as [`trigram_rows`]
-/// answers the rows it selects: a notebook cell's row stays out, since a caller verifies a
-/// notebook whole whatever the index holds.
-async fn pending_rows(
-    executor: &mut dyn Executor,
-    rows_max: u32,
-) -> Result<Option<FileRows>, RiftError> {
-    let rows = toasty::sql::query(
-        "SELECT lexical_documents.path, lexical_documents.byte_offset, \
-         lexical_documents.byte_length \
-         FROM lexical_trigram_pending \
-         JOIN lexical_documents ON lexical_documents.id = lexical_trigram_pending.id \
-         WHERE lexical_documents.byte_offset IS NOT NULL LIMIT ?1",
-    )
-    .bind(i64::from(rows_max) + 1)
-    .column_types(FILE_ROW_COLUMNS)
-    .exec(executor)
-    .await
-    .map_err(|source| errors::index::lexical_storage().source(source).error())?;
-    within_rows(&rows, rows_max)
-}
-
 /// One trigram row as its file and the bytes of the file it holds.
 fn decode_trigram_row(row: &Value) -> Result<(ProjectPath, Range<u64>), RiftError> {
     let Value::Record(record) = row else {
@@ -391,7 +359,6 @@ async fn selected_rows(
         return Ok(None);
     };
     Ok(Some(Selection {
-        rows_read: u32::try_from(rows.len()).unwrap_or(rows_max),
         rows: rows
             .into_iter()
             .map(|(path, span)| (path, Some(span)))
@@ -429,40 +396,19 @@ async fn literal_rows(
         })
         .map(|path| (path.clone(), None))
         .collect();
-    Ok(Some(Selection {
-        rows,
-        rows_read: rows_max - remaining,
-    }))
+    Ok(Some(Selection { rows }))
 }
 
-/// The file rows the trigram index lacks, or `None` when it holds every one.
-///
-/// The rows are listed while they fit the room `rows_max` leaves past the rows the
-/// selection read, and each joins the selection as a candidate the index could not rule
-/// out: its span for a `line_bound` pattern, its whole file for one that may cross a line.
-/// A caller that verifies them answers every match the stored text holds.
-async fn unindexed_rows(
-    executor: &mut dyn Executor,
-    selection: &Selection,
-    line_bound: bool,
-    rows_max: u32,
-) -> Result<Option<UnindexedRows>, RiftError> {
+/// Counts the rows the trigram index still lacks, or `None` when it holds every row.
+async fn unindexed_rows(executor: &mut dyn Executor) -> Result<Option<UnindexedRows>, RiftError> {
     let pending = pending_trigram_count(&mut *executor).await?;
     if pending == 0 {
         return Ok(None);
     }
     let total = file_row_count(&mut *executor).await?;
-    let room = rows_max.saturating_sub(selection.rows_read);
-    let completed = pending_rows(executor, room).await?.map(|listed| {
-        let pending = listed
-            .into_iter()
-            .map(|(path, span)| (path, line_bound.then_some(span)));
-        grouped(selection.rows.iter().cloned().chain(pending))
-    });
     Ok(Some(UnindexedRows {
         prepared: total.saturating_sub(pending),
         total,
-        completed,
     }))
 }
 

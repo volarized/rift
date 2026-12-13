@@ -2,7 +2,7 @@ mod graph_query;
 pub(crate) use graph_query::EngineInventoryCache;
 pub(crate) use graph_query::{
     QueryPageOptions, query_page,
-    retrieval::{bound_combined_rows, collect_retrieval, retrieval_coverage_for},
+    retrieval::{bound_combined_rows, collect_retrieval},
 };
 mod symbol;
 
@@ -12,7 +12,7 @@ use std::time::SystemTime;
 use rift_error::{RiftError, errors};
 use rift_protocol::context::PublicationAgreement;
 use rift_protocol::read::{ReadWarning, SearchParams};
-use rift_protocol::symbol_read::{CapturedView, SymbolUnavailableReason};
+use rift_protocol::symbol_read::CapturedView;
 use rift_server::SearchCandidateInputs;
 use rmcp::handler::server::tool::IntoCallToolResult as _;
 use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, MetaObject};
@@ -23,8 +23,6 @@ use serde::{Deserialize, Serialize};
 use super::{ReadAnswer, RiftMcp, ToolFailure, wire};
 
 const BYTES_MAX: usize = crate::global::candidates::CANDIDATE_BYTES_MAX;
-/// The producer's typed coverage outcome on a peer read.
-pub(crate) const RETRIEVAL_COVERAGE_KEY: &str = "rift/retrieval-coverage";
 /// Publication agreement carried by an internal retrieval producer, including empty pages.
 pub(crate) const RETRIEVAL_PUBLICATION_KEY: &str = "rift/retrieval-publication";
 
@@ -63,18 +61,6 @@ pub(crate) fn retrieval_publication(
 const SLOTS_DEFAULT: usize = 256;
 // The largest `[search.query] retained_views`, `QUERY_RETAINED_VIEWS_MAX`; a test pins it.
 const RELEASED_KEYS_MAX: usize = 4096;
-
-pub(crate) fn set_retrieval_coverage(
-    result: &mut CallToolResult,
-    reason: Option<SymbolUnavailableReason>,
-) {
-    let value = serde_json::to_value(reason)
-        .unwrap_or_else(|error| unreachable!("a retrieval outcome serializes: {error}"));
-    result
-        .meta
-        .get_or_insert_with(MetaObject::new)
-        .insert(RETRIEVAL_COVERAGE_KEY.to_owned(), value);
-}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -342,45 +328,30 @@ impl RiftMcp {
         request: CallToolRequestParams,
         operation: &rift_tracing::Span,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        let current = request
-            .arguments
-            .as_ref()
-            .and_then(|arguments| arguments.get("view"))
-            .is_none_or(serde_json::Value::is_null);
         let result = self.search_candidates_request(request).await;
         match result {
             Ok(mut answer) => {
                 use rift_protocol::search_read::SearchUnavailable;
-                let coverage = match &mut answer {
+                match &mut answer {
                     SearchCandidateResult::Captured(response) => {
-                        let warnings = response.inputs.warnings.iter().chain(
-                            response
-                                .global
-                                .iter()
-                                .flat_map(|pool| &pool.inputs.warnings),
-                        );
-                        let coverage = retrieval_coverage_for(warnings, current);
                         crate::output::record_warnings(&mut response.inputs.warnings);
                         if let Some(pool) = &mut response.global {
                             crate::output::record_warnings(&mut pool.inputs.warnings);
                         }
-                        coverage
                     }
                     SearchCandidateResult::Unavailable(SearchUnavailable::Unavailable {
                         warnings,
                         ..
                     }) => {
                         crate::output::record_warnings(warnings);
-                        None
                     }
-                };
+                }
                 let value = serde_json::to_value(answer).map_err(|source| {
                     let error = errors::mcp::forward_failed().source(source).error();
                     operation.record("error.type", error.slug().as_str());
                     error.mcp().tool_error(wire::ErrorPhase::Read)
                 })?;
-                let mut result = CallToolResult::structured(value);
-                set_retrieval_coverage(&mut result, coverage);
+                let result = CallToolResult::structured(value);
                 Ok(result.into())
             }
             Err(failure) => {
@@ -1029,24 +1000,6 @@ mod tests {
                 .expect("metadata")
                 .insert(super::RETRIEVAL_PUBLICATION_KEY.to_owned(), invalid);
             assert!(super::retrieval_publication(&result).is_err());
-        }
-    }
-
-    #[test]
-    fn retrieval_coverage_producer_always_sets_metadata() {
-        for reason in [
-            None,
-            Some(rift_protocol::symbol_read::SymbolUnavailableReason::ReadFailed),
-        ] {
-            let mut result = rmcp::model::CallToolResult::structured(serde_json::json!({}));
-            super::set_retrieval_coverage(&mut result, reason);
-            assert_eq!(
-                result
-                    .meta
-                    .as_ref()
-                    .and_then(|meta| meta.0.get(super::RETRIEVAL_COVERAGE_KEY)),
-                Some(&serde_json::to_value(reason).expect("typed coverage")),
-            );
         }
     }
 

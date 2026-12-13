@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::global::candidates::{CANDIDATE_BYTES_MAX, SearchCandidatePool};
 use crate::server::candidates::{
-    RETRIEVAL_COVERAGE_KEY, SearchCandidateRequest, SearchCandidateResponse, SearchCandidateResult,
+    SearchCandidateRequest, SearchCandidateResponse, SearchCandidateResult,
 };
 
 use super::RiftProxy;
@@ -25,7 +25,7 @@ pub(in crate::proxy) use read::dispatch_symbols_request;
 
 #[derive(Debug)]
 pub(super) enum CandidateAnswer {
-    Captured(CapturedCandidates, Option<SymbolUnavailableReason>),
+    Captured(CapturedCandidates),
     Response(CallToolResult),
     /// The reason the selected project cannot answer the retrieval.
     Unavailable(SymbolUnavailableReason),
@@ -415,13 +415,13 @@ impl RiftProxy {
                 SymbolUnavailableReason::ViewContext,
             )));
         }
-        let (captured, coverage) = match self.captured_candidates(&params, pools).await? {
+        let captured = match self.captured_candidates(&params, pools).await? {
             Err(error) => return Ok(Some(Err(error))),
             Ok(CandidateAnswer::Response(result)) => return Ok(Some(Ok(result.into()))),
             Ok(CandidateAnswer::Unavailable(reason)) => {
                 return Ok(Some(unavailable_search(reason)));
             }
-            Ok(CandidateAnswer::Captured(captured, coverage)) => (captured, coverage),
+            Ok(CandidateAnswer::Captured(captured)) => captured,
         };
         let view = match previous {
             Some(saved) => {
@@ -461,16 +461,9 @@ impl RiftProxy {
                 .filter(|pool| pool.backend != "global")
                 .map(|pool| pool.revision.as_ref()),
         )?;
-        let answer = match coverage {
-            Some(reason) => SearchReadResult::Unavailable(SearchUnavailable::Unavailable {
-                reason,
-                view: merged.view,
-                warnings: merged.warnings,
-            }),
-            None => SearchReadResult::Results(Box::new(merged)),
-        };
+        let answer = SearchReadResult::Results(Box::new(merged));
         let publication = captured_publication(&captured.pools)?;
-        Ok(Some(retrieval_response(answer, &publication, coverage)))
+        Ok(Some(retrieval_response(answer, &publication)))
     }
 
     fn candidate_context_matches(
@@ -527,7 +520,6 @@ impl RiftProxy {
         previous: &[SearchCandidatePool],
     ) -> Result<Result<CandidateAnswer, rmcp::ErrorData>, RiftError> {
         let mut pools = Vec::new();
-        let mut coverage = None;
         let mut ranking = None;
         let mut results_max = 0;
         for (name, backend) in self.candidate_backends(params)? {
@@ -546,13 +538,7 @@ impl RiftProxy {
                     return Ok(Ok(CandidateAnswer::Response(result)));
                 }
                 Ok(result) => match decode_response(&result)? {
-                    SearchCandidateResult::Captured(response) => {
-                        coverage = combine_retrieval_coverage(
-                            coverage,
-                            decode_retrieval_coverage(&result)?,
-                        );
-                        *response
-                    }
+                    SearchCandidateResult::Captured(response) => *response,
                     SearchCandidateResult::Unavailable(answer) => {
                         if let Some(reason) = view_refusal(&answer, named) {
                             return Ok(Ok(CandidateAnswer::Unavailable(reason)));
@@ -596,14 +582,11 @@ impl RiftProxy {
                 .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
         }
         let ranking = ranking.ok_or_else(|| invalid("scope", "primary project is unavailable"))?;
-        Ok(Ok(CandidateAnswer::Captured(
-            CapturedCandidates {
-                pools,
-                ranking,
-                results_max,
-            },
-            coverage,
-        )))
+        Ok(Ok(CandidateAnswer::Captured(CapturedCandidates {
+            pools,
+            ranking,
+            results_max,
+        })))
     }
 
     async fn candidate_response(
@@ -667,46 +650,6 @@ fn decode_response(result: &CallToolResult) -> Result<SearchCandidateResult, Rif
     })?;
     serde_json::from_value(value)
         .map_err(|source| errors::mcp::forward_failed().source(source).error())
-}
-
-pub(super) fn decode_retrieval_coverage(
-    result: &CallToolResult,
-) -> Result<Option<SymbolUnavailableReason>, RiftError> {
-    let coverage = result
-        .meta
-        .as_ref()
-        .and_then(|meta| meta.0.get(RETRIEVAL_COVERAGE_KEY))
-        .ok_or_else(|| {
-            errors::mcp::forward_failed()
-                .source(rmcp::ServiceError::UnexpectedResponse)
-                .error()
-        })?;
-    let reason = serde_json::from_value::<Option<SymbolUnavailableReason>>(coverage.clone())
-        .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-    if !matches!(
-        reason,
-        None | Some(
-            SymbolUnavailableReason::ReadFailed
-                | SymbolUnavailableReason::NoResultsFound
-                | SymbolUnavailableReason::IndexPreparing
-        )
-    ) {
-        return Err(invalid("coverage", "unexpected retrieval coverage outcome"));
-    }
-    Ok(reason)
-}
-
-fn combine_retrieval_coverage(
-    left: Option<SymbolUnavailableReason>,
-    right: Option<SymbolUnavailableReason>,
-) -> Option<SymbolUnavailableReason> {
-    [
-        SymbolUnavailableReason::ReadFailed,
-        SymbolUnavailableReason::NoResultsFound,
-        SymbolUnavailableReason::IndexPreparing,
-    ]
-    .into_iter()
-    .find(|reason| Some(*reason) == left || Some(*reason) == right)
 }
 
 /// The reason a project refused the view a continued search named, as the combined
@@ -822,12 +765,10 @@ fn captured_publication(pools: &[SearchCandidatePool]) -> Result<PublicationAgre
 fn retrieval_response(
     answer: SearchReadResult,
     publication: &PublicationAgreement,
-    coverage: Option<SymbolUnavailableReason>,
 ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
     let mut response = crate::output::Json(answer).into_call_tool_result()?;
     if let rmcp::model::CallToolResponse::Complete(result) = &mut response {
         crate::server::candidates::set_retrieval_publication(result, publication);
-        crate::server::candidates::set_retrieval_coverage(result, coverage);
     }
     Ok(response)
 }
@@ -842,7 +783,6 @@ fn unavailable_search(
             warnings: Vec::new(),
         }),
         &PublicationAgreement::Unread,
-        None,
     )
 }
 
@@ -860,60 +800,6 @@ mod tests {
     fn params() -> SearchParams {
         serde_json::from_value(json!({"query":"beacon","scope":"all","max_results":2}))
             .expect("search")
-    }
-
-    #[test]
-    fn retrieval_coverage_refuses_missing_metadata() {
-        for result in [
-            CallToolResult::structured(json!({})),
-            CallToolResult::structured(json!({})).with_meta(Some(rmcp::model::MetaObject(
-                serde_json::from_value(json!({"traceparent": "selected-search"}))
-                    .expect("unrelated metadata"),
-            ))),
-        ] {
-            let error = decode_retrieval_coverage(&result).expect_err("coverage is required");
-            assert_eq!(error.slug(), errors::mcp::forward_failed::SLUG);
-        }
-    }
-
-    #[test]
-    fn retrieval_coverage_accepts_explicit_complete_and_unavailable_outcomes() {
-        for reason in [
-            None,
-            Some(SymbolUnavailableReason::ReadFailed),
-            Some(SymbolUnavailableReason::NoResultsFound),
-            Some(SymbolUnavailableReason::IndexPreparing),
-        ] {
-            let mut meta = rmcp::model::MetaObject::new();
-            meta.insert(
-                RETRIEVAL_COVERAGE_KEY.to_owned(),
-                serde_json::to_value(reason).expect("typed coverage"),
-            );
-            let result = CallToolResult::structured(json!({})).with_meta(Some(meta));
-            assert_eq!(
-                decode_retrieval_coverage(&result).expect("coverage"),
-                reason
-            );
-        }
-    }
-
-    #[test]
-    fn combined_retrieval_coverage_keeps_the_strongest_unavailability() {
-        use SymbolUnavailableReason::{IndexPreparing, NoResultsFound, ReadFailed};
-
-        for (left, right, expected) in [
-            (None, None, None),
-            (None, Some(IndexPreparing), Some(IndexPreparing)),
-            (
-                Some(NoResultsFound),
-                Some(IndexPreparing),
-                Some(NoResultsFound),
-            ),
-            (Some(ReadFailed), Some(NoResultsFound), Some(ReadFailed)),
-        ] {
-            assert_eq!(combine_retrieval_coverage(left, right), expected);
-            assert_eq!(combine_retrieval_coverage(right, left), expected);
-        }
     }
 
     fn pool(backend: &str, root: &str, key: &str, expiry: &str) -> SearchCandidatePool {
