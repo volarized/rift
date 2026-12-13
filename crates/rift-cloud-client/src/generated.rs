@@ -3311,6 +3311,8 @@ pub enum SymbolUnavailableReason {
     ResultBound,
     /// Source and complete binding selectors do not establish one applicable selection.
     Selection,
+    /// The read found nothing for this selection.
+    NoResultsFound,
 }
 impl core::fmt::Display for SymbolUnavailableReason {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -3324,6 +3326,7 @@ impl core::fmt::Display for SymbolUnavailableReason {
             Self::ViewContext => write!(f, "view_context"),
             Self::ResultBound => write!(f, "result_bound"),
             Self::Selection => write!(f, "selection"),
+            Self::NoResultsFound => write!(f, "no_results_found"),
         }
     }
 }
@@ -3343,6 +3346,7 @@ impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
             "view_context" => Ok(SymbolUnavailableReason::ViewContext),
             "result_bound" => Ok(SymbolUnavailableReason::ResultBound),
             "selection" => Ok(SymbolUnavailableReason::Selection),
+            "no_results_found" => Ok(SymbolUnavailableReason::NoResultsFound),
             _ => {
                 Err(
                     serde::de::Error::unknown_variant(
@@ -3357,6 +3361,7 @@ impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
                             "view_context",
                             "result_bound",
                             "selection",
+                            "no_results_found",
                         ],
                     ),
                 )
