@@ -1,7 +1,7 @@
 //! Separate property identities in the written constraints and results of a type alias.
 
 use rift_syntax::EcmaScriptKeyword;
-use rift_syntax::{ByteRange, SyntaxLimits, SyntaxSource, TypeScriptDialect};
+use rift_syntax::{ByteRange, SyntaxLimits, TypeScriptDialect};
 use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind};
 
 use super::{
@@ -67,10 +67,7 @@ impl<'source> FileScopes<'source> {
                 })
             })
             .collect::<Vec<_>>();
-        let source = SyntaxSource {
-            path: file.path,
-            text: file.source,
-        };
+        let source = file.syntax_source();
         let Ok(checked) =
             dialect
                 .provider()

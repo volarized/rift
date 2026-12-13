@@ -9,7 +9,11 @@ use rift_syntax::{
 
 fn analyze(provider: &dyn SyntaxProvider, text: &str) -> SyntaxDocument {
     let path = ProjectPath::new("src/Beacon.component").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     provider
         .analyze(source, SyntaxLimits::default())
         .expect("component syntax")
@@ -22,7 +26,7 @@ fn vue_setup_and_ordinary_scripts_keep_original_unicode_offsets_and_styles() {
     assert!(!document.has_errors());
     assert_eq!(document.language().name, "vue");
     assert_eq!(
-        document.source_digest(),
+        document.source_identity(),
         Some(&FileDigest::of(text.as_bytes()))
     );
     let beam = document
@@ -156,7 +160,11 @@ fn combined_component_syntax_elements_cross_one_aggregate_bound() {
     let provider = VueSyntaxProvider::default();
     let complete = analyze(&provider, text);
     let path = ProjectPath::new("src/Beacon.vue").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let limits = SyntaxLimits::new(text.len(), complete.syntax_elements().len() - 1, 128)
         .expect("positive bounds");
     let error = provider
@@ -213,7 +221,11 @@ fn angular_external_template_parses_bindings_pipes_and_control_flow() {
 fn angular_inline_template_preserves_typescript_identity_and_unicode_offsets() {
     let text = "const heading = '灯';\n@Component({ template: `@if (ready) { <section>{{ title | uppercase }}</section> }` })\nexport class Beacon {}";
     let path = ProjectPath::new("src/beacon.ts").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let start = text.find('`').expect("opening template") + 1;
     let end = text.rfind('`').expect("closing template");
     let range = ByteRange {
@@ -264,7 +276,11 @@ fn angular_component_ownership_requires_runtime_import_and_class_decorator() {
     use rift_syntax::{AngularTemplate, angular_components};
     let text = "import { Component as Panel } from '@angular/core';\nimport * as ng from '@angular/core';\n@Panel({ template: `<section>灯 {{ title }}</section>`, templateUrl: './beacon.html' }) export class Beacon {}\n@ng . Component({ template: makeTemplate() }) class Dynamic {}\n@Panel(settings) class Settings {}\n@Other({ template: '<section />' }) class Unrelated {}";
     let path = ProjectPath::new("src/beacon.ts").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let document = TypeScriptDialect::TypeScript
         .provider()
         .analyze(source, SyntaxLimits::default())
@@ -304,7 +320,11 @@ fn angular_component_ownership_requires_runtime_import_and_class_decorator() {
         "import type { Component } from '@angular/core'; @Component({template:'x'}) class Beacon {}",
         "import { type Component } from '@angular/core'; @Component({template:'x'}) class Beacon {}",
     ] {
-        let source = SyntaxSource { path: &path, text };
+        let source = SyntaxSource {
+            path: &path,
+            text,
+            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+        };
         let document = TypeScriptDialect::TypeScript
             .provider()
             .analyze(source, SyntaxLimits::default())
@@ -321,7 +341,11 @@ fn angular_dynamic_and_escaped_template_bytes_remain_unresolved() {
     use rift_syntax::{AngularTemplate, angular_components};
     let text = "import { Component } from '@angular/core'; @Component({ template: `<span>${title}</span>`, templateUrl: './beacon\\x2ehtml' }) class Beacon {}";
     let path = ProjectPath::new("src/beacon.ts").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let document = TypeScriptDialect::TypeScript
         .provider()
         .analyze(source, SyntaxLimits::default())
@@ -340,7 +364,11 @@ fn angular_dynamic_and_escaped_template_bytes_remain_unresolved() {
 fn angular_inline_ranges_reject_duplicates_overlap_and_invalid_utf8() {
     let text = "const title = '灯'; const template = `<section>{{ title }}</section>`;";
     let path = ProjectPath::new("src/beacon.ts").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let host = TypeScriptDialect::TypeScript
         .provider()
         .analyze(source, SyntaxLimits::default())
@@ -373,7 +401,11 @@ fn component_host_and_embedded_depth_share_exact_configured_bound() {
     let text = "<template><section><div>{{title}}</div></section></template><script>function beam(){ return () => ({value:1}); }</script>";
     let provider = VueSyntaxProvider::default();
     let path = ProjectPath::new("src/beacon.vue").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let document = provider
         .analyze(source, SyntaxLimits::default())
         .expect("Vue syntax");
@@ -417,7 +449,11 @@ fn component_embedded_omitted_declarations_retain_admission_count() {
 fn angular_empty_inline_template_retains_existing_typescript_facts() {
     let text = "import {Component} from '@angular/core'; @Component({template:''}) class Beacon {}";
     let path = ProjectPath::new("src/beacon.ts").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let host = TypeScriptDialect::TypeScript
         .provider()
         .analyze(source, SyntaxLimits::default())
@@ -436,7 +472,7 @@ fn angular_empty_inline_template_retains_existing_typescript_facts() {
     assert_eq!(combined.syntax_elements(), host.syntax_elements());
     assert_eq!(combined.symbols(), host.symbols());
     assert_eq!(combined.language(), host.language());
-    assert_eq!(combined.source_digest(), host.source_digest());
+    assert_eq!(combined.source_identity(), host.source_identity());
     assert_eq!(
         combined.facts().syntax_limits(),
         host.facts().syntax_limits()

@@ -637,7 +637,20 @@ impl HistoryAnalysis {
         let Ok(text) = String::from_utf8(bytes) else {
             return Ok(ParsedSide::unknown(parsed_bytes));
         };
-        let Ok(document) = provider.analyze(SyntaxSource { path, text: &text }, self.syntax) else {
+        let Ok(document) = provider.analyze(
+            SyntaxSource {
+                path,
+                text: &text,
+                identity: Some(
+                    rift_core::FileIdentity::Blob {
+                        id: blob.blob(),
+                        length: u64::try_from(text.len()).unwrap_or(u64::MAX),
+                    }
+                    .digest(),
+                ),
+            },
+            self.syntax,
+        ) else {
             return Ok(ParsedSide::unknown(parsed_bytes));
         };
         let mut shapes: BTreeMap<String, (&'static str, Vec<SymbolShape>)> = BTreeMap::new();

@@ -15,7 +15,7 @@ use rift_syntax::{
     StaticBindingKind, StaticFacts, SyntaxLimits, SyntaxProvider, SyntaxSource,
 };
 
-use super::{PackageAnalyzer, file_digest, rust_lsp_operators::checked_units};
+use super::{PackageAnalyzer, rust_lsp_operators::checked_units};
 use crate::ExactPackageLimits;
 
 /// A written occurrence with one independently identified original macro member.
@@ -223,8 +223,7 @@ fn macro_targets<'a>(
             {
                 return None;
             }
-            let digest = FileDigest::of(unit.source.as_bytes());
-            (file_digest(digest) == unit.content_digest).then_some((&unit.unit, (unit, digest)))
+            Some((&unit.unit, (unit, FileDigest::of(unit.source.as_bytes()))))
         })
         .collect::<BTreeMap<_, _>>();
     let mut targets = MacroTargets::new();
@@ -270,15 +269,14 @@ struct SourceShapes {
 
 impl SourceShapes {
     fn capture(path: &ProjectPath, unit: &PackageSourceUnit, limits: SyntaxLimits) -> Option<Self> {
-        let document = RustSyntaxProvider::default()
-            .analyze(
-                SyntaxSource {
-                    path,
-                    text: &unit.source,
-                },
-                limits,
-            )
-            .ok()?;
+        // A published unit's retained source may be cut at its bound, so it stands under no
+        // file identity.
+        let source = SyntaxSource {
+            path,
+            text: &unit.source,
+            identity: None,
+        };
+        let document = RustSyntaxProvider::default().analyze(source, limits).ok()?;
         let facts = document.facts().static_facts()?;
         let mut names = BTreeSet::new();
         let mut real_calls = BTreeSet::new();

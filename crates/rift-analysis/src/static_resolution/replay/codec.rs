@@ -147,9 +147,7 @@ impl Source {
     fn portable(&self) -> Option<[u8; DIGEST_BYTES]> {
         *self.portable.get_or_init(|| {
             let facts = self.facts.upgrade()?;
-            if self.content.digest()? != *facts.source_digest()? {
-                return None;
-            }
+            facts.source_identity()?;
             let syntax = FileDigest::of(&facts.encode().ok()?);
             let placement = self.placement.placement_digest()?;
             digest_json(&(
@@ -210,8 +208,8 @@ pub(super) fn restore(
             .targets
             .iter_mut()
             .all(|read| Arc::get_mut(read).is_some_and(|read| read.rebind(index)))
-        // The facts record the digest of the bytes they were parsed from.
-        || *document.facts.source_digest()? != entry.primary.source_digest
+        // The facts record the identity key of the source they were parsed from.
+        || *document.facts.source_identity()? != entry.primary.source_identity
         || entry.primary.analyzed_sources > 1
         || entry.primary.unresolved_sites > entry.budget
         || entry
@@ -498,7 +496,7 @@ pub(super) mod graph_read {
     }
 }
 
-pub(in crate::static_resolution) mod source_digest {
+pub(in crate::static_resolution) mod source_identity {
     use super::{DIGEST_BYTES, Deserialize, Deserializer, FileDigest, Serialize, Serializer};
 
     pub(in crate::static_resolution) fn serialize<S: Serializer>(

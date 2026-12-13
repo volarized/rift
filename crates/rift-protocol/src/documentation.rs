@@ -204,7 +204,8 @@ pub struct DocumentationSource {
     pub identity: DocumentationContentIdentity,
     /// Source revision supplied by the caller.
     pub revision: DocumentationDigest,
-    /// Digest of the content owner's exact bytes.
+    /// Identity key of the content owner's bytes: a workspace file's Git blob or stat key,
+    /// or the digest of a notebook cell's exact bytes.
     pub content_digest: DocumentationDigest,
     /// Ownership and generation facts supplied by the caller.
     pub origin: SymbolOrigin,

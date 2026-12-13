@@ -18,7 +18,7 @@ use rift_protocol::documentation::{
 use rift_protocol::read::{Language, SourceKind, SourceLocationKind};
 
 use super::DocumentationLimits;
-use super::identity::{canonical_digest, content_digest, is_digest};
+use super::identity::{canonical_digest, is_digest};
 use rift_error::{RiftError, errors};
 
 pub(super) fn slice<'a>(
@@ -321,15 +321,25 @@ fn syntax_matches_source(
     let Ok(source_path) = source_file_path(source) else {
         return false;
     };
-    let source_digest_matches = syntax
-        .source_digest()
-        .is_some_and(|digest| *digest == rift_core::FileDigest::of(text.as_bytes()));
     path == &source_path
         && source
             .language
             .as_ref()
             .is_none_or(|language| language == syntax.language())
-        && source_digest_matches
+        && syntax.parsed_from(rift_syntax::SyntaxSource {
+            path,
+            text,
+            identity: source_identity(source),
+        })
+}
+
+/// The identity key a source's recorded content digest names.
+#[cfg(feature = "collector")]
+pub(super) fn source_identity(source: &DocumentationSource) -> Option<rift_core::FileDigest> {
+    let bytes = data_encoding::HEXLOWER
+        .decode(source.content_digest.0.as_bytes())
+        .ok()?;
+    Some(rift_core::FileDigest::from_bytes(bytes.try_into().ok()?))
 }
 
 /// A validated source set sorted by canonical content identity.
@@ -443,16 +453,12 @@ fn validate_source(source: &DocumentationSource, text: &str) -> Result<(), RiftE
     validate_source_metadata(source)?;
     let size_accepted = text.len() <= DOCUMENTATION_SOURCE_BYTES_CEILING as usize;
     let length_matches = source.byte_length == text.len() as u64;
-    let digest_matches = source.content_digest == content_digest(text.as_bytes());
     match () {
         () if !size_accepted => errors::analysis::documentation_limit_exceeded()
             .field("source_bytes")
             .fail(),
         () if !length_matches => errors::analysis::documentation_range_invalid()
             .field("byte_length")
-            .fail(),
-        () if !digest_matches => errors::analysis::documentation_digest_mismatch()
-            .field("content_digest")
             .fail(),
         () => Ok(()),
     }
@@ -869,10 +875,7 @@ mod tests {
     }
 
     #[test]
-    fn test_source_refuses_digest_length_and_revision_mismatch() {
-        let mut record = source("README.md", "a");
-        record.content_digest = content_digest(b"b");
-        assert_eq!(violation(record, "a"), DocumentationViolation::Digest);
+    fn test_source_refuses_length_and_revision_mismatch() {
         let mut record = source("README.md", "a");
         record.byte_length = 2;
         assert_eq!(violation(record, "a"), DocumentationViolation::Range);

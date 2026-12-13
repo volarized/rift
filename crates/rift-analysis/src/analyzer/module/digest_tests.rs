@@ -21,7 +21,8 @@ fn anchors(text: &str, parsed: &str, captured: bool) -> BTreeMap<String, SymbolF
     let digest =
         SourceDigest::parse(&data_encoding::HEXLOWER.encode(&Sha256::digest(text.as_bytes())))
             .expect("complete digest");
-    let source = PackageSource::new(&path, text);
+    let source =
+        PackageSource::new(&path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()));
     let source = if captured {
         source
             .with_captured_source_unit(&unit, &origin, &original, &digest)
@@ -43,6 +44,7 @@ fn anchors(text: &str, parsed: &str, captured: bool) -> BTreeMap<String, SymbolF
             SyntaxSource {
                 path: &path,
                 text: parsed,
+                identity: Some(rift_core::FileDigest::of(parsed.as_bytes())),
             },
             limits,
         )

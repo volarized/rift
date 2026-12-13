@@ -966,6 +966,7 @@ fn the_first_syntax_flush_retires_earlier_revisions() -> TestResult {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(rift_core::FileDigest::of(source.as_bytes())),
             },
             limits,
         )?

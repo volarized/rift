@@ -602,10 +602,20 @@ impl TextSourceFile {
         &self.content
     }
 
-    /// Returns the digest of the bytes this file was indexed from.
+    /// Returns the identity key of the bytes this file was indexed from.
     #[must_use]
     pub const fn digest(&self) -> FileDigest {
         self.digest
+    }
+
+    /// Returns the file's source under its identity key.
+    #[must_use]
+    pub fn syntax_source(&self) -> SyntaxSource<'_> {
+        SyntaxSource {
+            path: &self.path,
+            text: &self.content,
+            identity: Some(self.digest),
+        }
     }
 
     /// Whether this file was executable when the catalog captured it.
@@ -1584,7 +1594,10 @@ impl IndexContents {
         let files = self
             .files
             .values()
-            .map(|file| rift_analysis::PackageSource::new(file.path(), file.source()))
+            .map(|file| {
+                rift_analysis::PackageSource::new(file.path(), file.source())
+                    .with_identity(file.digest())
+            })
             .collect::<Vec<_>>();
         let metadata = self
             .text_files
@@ -1600,11 +1613,10 @@ impl IndexContents {
             count_workspace_bytes(&mut bytes, file.content().len(), root, limits)?;
         }
         let mut paths = BTreeSet::new();
-        let manifests = files.iter().copied().chain(
-            metadata
-                .values()
-                .map(|file| rift_analysis::PackageSource::new(file.path(), file.content())),
-        );
+        let manifests = files.iter().copied().chain(metadata.values().map(|file| {
+            rift_analysis::PackageSource::new(file.path(), file.content())
+                .with_identity(file.digest())
+        }));
         // The entry paths of a package manifest come last: they fit the remaining bounds or
         // stay unobserved, which leaves the entry unresolved and never refuses the build.
         let npm_manifest =
@@ -1703,7 +1715,10 @@ impl IndexContents {
             .text_files
             .values()
             .chain(self.framework_sources.values())
-            .map(|file| rift_analysis::PackageSource::new(file.path(), file.content()))
+            .map(|file| {
+                rift_analysis::PackageSource::new(file.path(), file.content())
+                    .with_identity(file.digest())
+            })
             .collect::<Vec<_>>();
         let context = rift_analysis::FrameworkContext::resolve(
             &sources,
@@ -1768,8 +1783,8 @@ impl IndexContents {
                 .and_then(|index| index.raw_syntax.get(&path))
                 .map(|held| &held.syntax)
                 .filter(|facts| {
-                    facts.source_digest().is_some()
-                        && facts.source_digest() == file.syntax().source_digest()
+                    facts.source_identity().is_some()
+                        && facts.source_identity() == file.syntax().source_identity()
                         && facts.syntax_limits() == Some(limits)
                         && facts.language() == provider.language()
                 });
@@ -1789,7 +1804,7 @@ impl IndexContents {
                 continue;
             }
 
-            match framework_syntax(&context, &path, file.source(), &absolute, provider, limits) {
+            match framework_syntax(&context, file.syntax_source(), &absolute, provider, limits) {
                 Ok((document, warnings)) => {
                     let warnings = framework_warnings(&path, &warnings);
                     self.warnings.extend(warnings.iter().cloned());
@@ -1864,15 +1879,14 @@ impl IndexContents {
 
 fn framework_syntax(
     context: &rift_analysis::FrameworkContext,
-    path: &ProjectPath,
-    text: &str,
+    source: SyntaxSource<'_>,
     absolute: &Path,
     provider: &dyn SyntaxProvider,
     limits: SyntaxLimits,
 ) -> Result<(SyntaxDocument, Vec<rift_protocol::read::ReadWarning>), RiftError> {
-    let document = analyze_source(path, text, absolute, provider, limits)?;
+    let document = analyze_source(source, absolute, provider, limits)?;
     context
-        .apply_for_publication(SyntaxSource { path, text }, limits, document)
+        .apply_for_publication(source, limits, document)
         .map(|(document, warnings, _)| (document, warnings))
         .map_err(|error| {
             errors::index::workspace_syntax()
@@ -2951,14 +2965,20 @@ impl IndexContents {
         };
         let files = documents
             .iter()
-            .map(|file| rift_analysis::PackageSource::new(file.path(), file.source()))
+            .map(|file| {
+                rift_analysis::PackageSource::new(file.path(), file.source())
+                    .with_identity(file.digest())
+            })
             .collect::<Vec<_>>();
         let metadata = self
             .text_files
             .iter()
             .chain(&self.framework_sources)
             .filter(|(path, _)| !self.files.contains_key(*path))
-            .map(|(_, file)| rift_analysis::PackageSource::new(file.path(), file.content()))
+            .map(|(_, file)| {
+                rift_analysis::PackageSource::new(file.path(), file.content())
+                    .with_identity(file.digest())
+            })
             .collect::<Vec<_>>();
         rift_analysis::ModulePlacementInput::workspace(
             owner,
@@ -6506,41 +6526,35 @@ impl WorkspaceIndex {
                 IndexRead::Included(file) => file,
                 IndexRead::Skipped(warning) => return Ok(Some(IndexRead::Skipped(warning))),
             };
-        let (syntax, warnings) = match analyze_source(
+        let source = SyntaxSource {
             path,
-            text_file.content(),
-            &absolute,
-            provider,
-            self.limits.syntax(),
-        )
-        .and_then(|document| {
-            self.frameworks
-                .apply(
-                    SyntaxSource {
-                        path,
-                        text: text_file.content(),
-                    },
-                    self.limits.syntax(),
-                    document,
-                )
-                .map(|(document, warnings, _)| (document, warnings))
-                .map_err(|error| {
-                    errors::index::workspace_syntax()
-                        .path(&absolute)
-                        .cause(error)
-                        .error()
-                })
-        }) {
-            Ok(syntax) => syntax,
-            Err(error) => match left_out_file(error, path.clone()) {
-                Ok(Some(warning)) if warning.holds_text() => {
-                    return Ok(Some(IndexRead::held_unparsed(warning)));
-                }
-                Ok(Some(warning)) => return Ok(Some(IndexRead::left_out(warning))),
-                Ok(None) => unreachable!("recognized file refusal always names a warning"),
-                Err(error) => return error.fail(),
-            },
+            text: text_file.content(),
+            identity: Some(text_file.digest()),
         };
+        let (syntax, warnings) =
+            match analyze_source(source, &absolute, provider, self.limits.syntax()).and_then(
+                |document| {
+                    self.frameworks
+                        .apply(source, self.limits.syntax(), document)
+                        .map(|(document, warnings, _)| (document, warnings))
+                        .map_err(|error| {
+                            errors::index::workspace_syntax()
+                                .path(&absolute)
+                                .cause(error)
+                                .error()
+                        })
+                },
+            ) {
+                Ok(syntax) => syntax,
+                Err(error) => match left_out_file(error, path.clone()) {
+                    Ok(Some(warning)) if warning.holds_text() => {
+                        return Ok(Some(IndexRead::held_unparsed(warning)));
+                    }
+                    Ok(Some(warning)) => return Ok(Some(IndexRead::left_out(warning))),
+                    Ok(None) => unreachable!("recognized file refusal always names a warning"),
+                    Err(error) => return error.fail(),
+                },
+            };
         let document = syntax.clone();
         let file = IndexedFile::new(
             text_file.path().clone(),
@@ -6641,23 +6655,15 @@ impl WorkspaceIndex {
         let Some(ClassifiedPath::Source(provider)) = self.language.classifies(&absolute)? else {
             return errors::index::workspace_syntax().path(&absolute).fail();
         };
-        let syntax = analyze_source(
+        let source = SyntaxSource {
             path,
-            file.source(),
-            &absolute,
-            provider,
-            self.limits.syntax(),
-        )?;
+            text: file.source(),
+            identity: Some(file.digest()),
+        };
+        let syntax = analyze_source(source, &absolute, provider, self.limits.syntax())?;
         let (syntax, _, _) = self
             .frameworks
-            .apply(
-                SyntaxSource {
-                    path,
-                    text: file.source(),
-                },
-                self.limits.syntax(),
-                syntax,
-            )
+            .apply(source, self.limits.syntax(), syntax)
             .map_err(|error| {
                 errors::index::workspace_syntax()
                     .path(&absolute)
@@ -7113,7 +7119,10 @@ fn captured_project_semantics(
     };
     let files = documents
         .iter()
-        .map(|file| rift_analysis::PackageSource::new(file.path(), file.source()))
+        .map(|file| {
+            rift_analysis::PackageSource::new(file.path(), file.source())
+                .with_identity(file.digest())
+        })
         .collect::<Vec<_>>();
     let metadata = contents
         .text_files
@@ -7123,7 +7132,10 @@ fn captured_project_semantics(
         .collect::<BTreeMap<_, _>>();
     let metadata = metadata
         .values()
-        .map(|file| rift_analysis::PackageSource::new(file.path(), file.content()))
+        .map(|file| {
+            rift_analysis::PackageSource::new(file.path(), file.content())
+                .with_identity(file.digest())
+        })
         .collect::<Vec<_>>();
     let input = rift_analysis::ModulePlacementInput::workspace(
         owner,
@@ -9252,7 +9264,7 @@ pub(crate) fn indexed_file_from_catalog(
     provider: &dyn SyntaxProvider,
     limits: SyntaxLimits,
 ) -> Result<IndexedFile, RiftError> {
-    let syntax = analyze_source(file.path(), file.content(), context_path, provider, limits)?;
+    let syntax = analyze_source(file.syntax_source(), context_path, provider, limits)?;
     Ok(IndexedFile::new(
         file.path().clone(),
         Arc::clone(&file.content),
@@ -9263,14 +9275,13 @@ pub(crate) fn indexed_file_from_catalog(
 }
 
 fn analyze_source(
-    path: &ProjectPath,
-    source: &str,
+    source: SyntaxSource<'_>,
     context_path: &Path,
     provider: &dyn SyntaxProvider,
     limits: SyntaxLimits,
 ) -> Result<rift_syntax::SyntaxDocument, RiftError> {
     provider
-        .analyze(SyntaxSource { path, text: source }, limits)
+        .analyze(source, limits)
         .map(SyntaxDocument::without_package_bindings)
         .map_err(|error| {
             errors::index::workspace_syntax()
@@ -9317,14 +9328,17 @@ pub(crate) fn included_file(
             .fail();
     }
     let source = source_utf8(bytes, context_path)?;
+    let digest = FileDigest::of(source.as_bytes());
     let syntax = analyze_source(
-        &project_path,
-        &source,
+        SyntaxSource {
+            path: &project_path,
+            text: &source,
+            identity: Some(digest),
+        },
         context_path,
         provider,
         limits.syntax(),
     )?;
-    let digest = FileDigest::of(source.as_bytes());
     Ok(IndexedFile::new(
         project_path,
         Arc::new(source),
@@ -11759,6 +11773,36 @@ mod tests {
     }
 
     #[test]
+    fn test_rebuilt_after_one_edit_matches_a_cold_build_under_identity_keys() {
+        let directory = fixture();
+        let root = directory.path();
+        fs::write(root.join("src/other.rs"), "pub fn other() {}\n").expect("second source");
+        let index = indexed(root, &TextFileInclusion::default());
+        fs::write(root.join("src/lib.rs"), "pub struct Rift;\n").expect("edited source");
+        let changes = resolved(&index, root, &["src/lib.rs", "src/other.rs"]);
+        let incremental = index.rebuilt(&changes).expect("the rebuild must land");
+        let cold = indexed(root, &TextFileInclusion::default());
+        let facts = |index: &WorkspaceIndex| {
+            index
+                .files()
+                .map(|file| {
+                    assert_eq!(
+                        file.syntax().source_identity(),
+                        Some(&file.digest()),
+                        "facts stand under the file's identity key"
+                    );
+                    (
+                        file.path().clone(),
+                        file.syntax().language().clone(),
+                        file.syntax().symbols().to_vec(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(facts(&incremental), facts(&cold));
+    }
+
+    #[test]
     fn test_rebuilt_shares_every_file_the_change_set_does_not_name() {
         let directory = fixture();
         let root = directory.path();
@@ -12182,6 +12226,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: file.source(),
+                    identity: Some(rift_core::FileDigest::of(file.source().as_bytes())),
                 },
                 index.limits().syntax(),
             )

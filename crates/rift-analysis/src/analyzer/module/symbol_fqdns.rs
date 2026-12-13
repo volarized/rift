@@ -23,7 +23,9 @@ fn prepared_with_paths(
     let sources = paths
         .iter()
         .zip(files)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| {
+            PackageSource::new(path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
+        })
         .collect::<Vec<_>>();
     let metadata_paths = metadata
         .iter()
@@ -32,7 +34,9 @@ fn prepared_with_paths(
     let context = metadata_paths
         .iter()
         .zip(metadata)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| {
+            PackageSource::new(path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
+        })
         .collect::<Vec<_>>();
     let facts = sources
         .iter()
@@ -49,6 +53,7 @@ fn prepared_with_paths(
                     SyntaxSource {
                         path: source.path(),
                         text: source.text(),
+                        identity: Some(rift_core::FileDigest::of(source.text().as_bytes())),
                     },
                     SyntaxLimits::DEFAULT,
                 )
@@ -63,6 +68,7 @@ fn prepared_with_paths(
             path: source.path(),
             source: source.text(),
             syntax,
+            identity: rift_core::FileDigest::of(source.text().as_bytes()),
         })
         .collect::<Vec<_>>();
     let owner = SymbolNamespace::Local;

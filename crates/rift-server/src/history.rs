@@ -773,7 +773,20 @@ fn parse_blob(
         return Ok(None);
     };
     let document = provider
-        .analyze(SyntaxSource { path, text: &text }, syntax)
+        .analyze(
+            SyntaxSource {
+                path,
+                text: &text,
+                identity: Some(
+                    rift_core::FileIdentity::Blob {
+                        id: blob.blob(),
+                        length: u64::try_from(text.len()).unwrap_or(u64::MAX),
+                    }
+                    .digest(),
+                ),
+            },
+            syntax,
+        )
         .map(SyntaxDocument::without_package_bindings)
         .ok();
     Ok(document.map(|document| ParsedRevision { text, document }))

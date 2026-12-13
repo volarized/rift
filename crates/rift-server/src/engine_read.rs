@@ -2288,7 +2288,7 @@ pub fn captured_graph_references(
         let Some(file) = reads
             .index()
             .file(&path)
-            .filter(|file| file.syntax().source_digest() == Some(&usage.digest))
+            .filter(|file| file.syntax().source_identity() == Some(&usage.digest))
         else {
             complete = false;
             continue;

@@ -11,6 +11,7 @@ use rift_analysis::documentation::{
     DocumentationCollection, DocumentationDeclaration, DocumentationDeclarationDependencies,
     DocumentationInput, DocumentationLimits, DocumentationSourceSet, DocumentationSymbol,
     collect_documentation_incremental, content_chunk_identity, content_digest,
+    file_identity_digest,
 };
 use rift_core::ProjectPath as CoreProjectPath;
 use rift_error::{RiftError, errors};
@@ -659,7 +660,12 @@ fn append_notebook_inputs<'source>(
 ) -> Result<(), RiftError> {
     for cell in notebook.cells() {
         let identity = project_namespace(path, Some(cell.cell().clone()));
-        let source = source(&identity, cell, source_format, file.content());
+        let source = source(
+            &identity,
+            cell,
+            source_format,
+            file_identity_digest(file.digest()),
+        );
         check_next_source_count(
             path,
             collected.inputs.len(),
@@ -729,7 +735,12 @@ fn append_regular_input<'source>(
     ) {
         return Ok(());
     }
-    let source = source_text(&identity, text, source_format);
+    let source = source_text(
+        &identity,
+        text,
+        file_identity_digest(file.digest()),
+        source_format,
+    );
     let chunks = regular_chunks(path, text, collected.chunk_bytes_max);
     let mut input = match DocumentationInput::with_limits(source, text, &collected.limits)
         .and_then(|input| input.with_chunks(chunks))
@@ -802,7 +813,7 @@ fn decode_notebooks(
         selection.format(path.as_str()) == Some(DocumentationSourceFormat::Notebook)
     }) {
         let identity = project_namespace(path, None);
-        let digest = content_digest(file.content().as_bytes());
+        let digest = file_identity_digest(file.digest());
         if let Some(previous) = previous
             .and_then(|notebooks| notebooks.get(path))
             .filter(|notebook| notebook.digest == digest && notebook.limits == *limits)
@@ -901,7 +912,7 @@ fn append_attached_input<'source>(
     ) {
         return Ok(());
     }
-    let mut source = source_text(&identity, text, format);
+    let mut source = source_text(&identity, text, file_identity_digest(file.digest()), format);
     source.language = Some(file.syntax().language().clone());
     let chunks = regular_chunks(path, text, collected.chunk_bytes_max);
     let input = DocumentationInput::with_limits(source, text, &collected.limits)
@@ -1157,12 +1168,13 @@ fn checked_declaration<'a>(
     )
 }
 
+/// One whole workspace file as a documentation source, keyed by the file's identity.
 fn source_text(
     identity: &DocumentationContentIdentity,
     text: &str,
+    digest: DocumentationDigest,
     format: DocumentationSourceFormat,
 ) -> DocumentationSource {
-    let digest = content_digest(text.as_bytes());
     DocumentationSource {
         identity: identity.clone(),
         revision: digest.clone(),
@@ -1186,12 +1198,12 @@ fn source(
     identity: &DocumentationContentIdentity,
     cell: &NotebookCellContent,
     format: DocumentationSourceFormat,
-    notebook_text: &str,
+    notebook: DocumentationDigest,
 ) -> DocumentationSource {
     let digest = content_digest(cell.text().as_bytes());
     DocumentationSource {
         identity: identity.clone(),
-        revision: content_digest(notebook_text.as_bytes()),
+        revision: notebook,
         content_digest: digest,
         origin: project_origin(),
         format,

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::SymbolKind;
-use rift_syntax::{ByteRange, SyntaxLimits, SyntaxSource};
+use rift_syntax::{ByteRange, SyntaxLimits};
 
 use super::SelectedFile;
 use crate::ModulePlacementInput;
@@ -45,11 +45,6 @@ pub(super) fn invalid_declarations(
     // Retained facts release syntax elements. Validate only malformed captured files,
     // under the same bounds, including declarations with zero-width missing tokens.
     // The facts keep the answer, so a held file is parsed again once, not on every build.
-    file.syntax.invalid_declarations(
-        SyntaxSource {
-            path: file.path,
-            text: file.source,
-        },
-        limits,
-    )
+    file.syntax
+        .invalid_declarations(file.syntax_source(), limits)
 }

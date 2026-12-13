@@ -16,7 +16,7 @@ use rift_syntax::{
     registry::provider_for_language,
 };
 
-use super::{PackageAnalyzer, bound, digest_of, file_digest, line_of};
+use super::{PackageAnalyzer, bound, digest_of, line_of};
 use crate::{EnclosingDefinitions, ExactPackageLimits};
 
 /// One source-local declaration confirmed by a Rust language server.
@@ -187,7 +187,6 @@ fn matches_source(
     identity.source_owner() == Some(&publication.namespace.address_namespace())
         && identity.key().as_str() == file.path.as_str()
         && file.digest == FileDigest::of(unit.source.as_bytes())
-        && file_digest(file.digest) == unit.content_digest
 }
 
 struct Supplement<'a> {
@@ -257,6 +256,9 @@ impl<'a> Supplement<'a> {
             SyntaxSource {
                 path: file.path,
                 text: &unit.source,
+                // A published unit's retained source may be cut at its bound, so it stands
+                // under no file identity.
+                identity: None,
             },
             self.limits.syntax(),
         ) else {

@@ -17,7 +17,7 @@ use rift_syntax::{
     SyntaxDocument, SyntaxLimits, SyntaxProvider, SyntaxSource, SyntaxSymbol,
 };
 
-use super::{PackageAnalyzer, bound, digest_of, file_digest, line_of, line_starts};
+use super::{PackageAnalyzer, bound, digest_of, line_of, line_starts};
 use crate::ExactPackageLimits;
 
 mod associated_members;
@@ -518,8 +518,16 @@ impl<'source> ExpansionFiles<'source> {
     }
 }
 
+/// Parses macro expansions and published unit sources, which stand under no file identity.
 fn parse(path: &ProjectPath, source: &str, limits: SyntaxLimits) -> Option<SyntaxDocument> {
-    let document = parse_item_source(SyntaxSource { path, text: source }, limits)?;
+    let document = parse_item_source(
+        SyntaxSource {
+            path,
+            text: source,
+            identity: None,
+        },
+        limits,
+    )?;
     (!document.facts().has_errors()).then_some(document)
 }
 
@@ -736,6 +744,7 @@ fn candidates(
     let generated = SyntaxSource {
         path,
         text: expansion,
+        identity: None,
     };
     let Some(emitted) = parse_item_source(generated, limits) else {
         return BTreeMap::new();
@@ -895,7 +904,6 @@ fn same_source(
         && identity.source_owner() == Some(&publication.namespace.address_namespace())
         && identity.key().as_str() == path.as_str()
         && digest == FileDigest::of(unit.source.as_bytes())
-        && file_digest(digest) == unit.content_digest
 }
 
 struct Definition<'publication> {

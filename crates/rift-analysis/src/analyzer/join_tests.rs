@@ -43,7 +43,10 @@ fn named_commonjs_analysis(
             target,
             "exports.check = function () {};",
         ])
-        .map(|(path, source)| crate::PackageSource::new(path, source))
+        .map(|(path, source)| {
+            crate::PackageSource::new(path, source)
+                .with_identity(rift_core::FileDigest::of(source.as_bytes()))
+        })
         .collect::<Vec<_>>();
     let metadata_path = rift_core::ProjectPath::new("package.json").expect("metadata path");
     let metadata_source = if conflicting_subpath {

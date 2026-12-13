@@ -30,7 +30,9 @@ fn supplied_enriched_facts_are_refused_after_framework_context_is_removed() {
     .expect("package origin");
     let path = ProjectPath::new("view.html").expect("fixture path");
     let text = "<p class=\"md:beacon\">灯</p>";
-    let sources = [PackageSource::new(&path, text)];
+    let sources = [
+        PackageSource::new(&path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
+    ];
     let selections = [SyntaxFrameworkConfiguration {
         include: vec![PathPattern("view.html".to_owned())],
         angular: false,
@@ -39,7 +41,11 @@ fn supplied_enriched_facts_are_refused_after_framework_context_is_removed() {
     let context =
         FrameworkContext::resolve(&sources, &selections, SyntaxLimits::default(), &|| false)
             .expect("selected framework context");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let raw = ShippedLanguage::Html
         .definition()
         .syntax_provider()
@@ -100,11 +106,17 @@ fn supplied_angular_template_facts_are_refused_when_current_context_is_unresolve
     .expect("package origin");
     let path = ProjectPath::new("view.ts").expect("fixture path");
     let text = "import {Component} from '@angular/core'; @Component({template:'<script>const lamp = 1;</script>'}) class Beacon {}";
-    let sources = [PackageSource::new(&path, text)];
+    let sources = [
+        PackageSource::new(&path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
+    ];
     let limits = SyntaxLimits::default();
     let context = FrameworkContext::resolve(&sources, &[], limits, &|| false)
         .expect("owned component context");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let raw = ShippedLanguage::TypeScript
         .definition()
         .syntax_provider()
@@ -175,7 +187,7 @@ fn checked_facts(text: &str, limits: SyntaxLimits, facts: &SyntaxFacts) -> Synta
             macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
             scope: facts.scope().map(<[_]>::to_vec),
             static_facts: facts.static_facts().cloned(),
-            source_digest: *facts.source_digest().expect("source witness"),
+            source_identity: *facts.source_identity().expect("source witness"),
         },
     )
     .expect("checked facts retain origin")
@@ -208,7 +220,14 @@ fn raw_embedded_provider_facts_remain_reusable_after_checked_restoration() {
         let raw = shipped
             .definition()
             .syntax_provider()
-            .analyze(SyntaxSource { path: &path, text }, limits)
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                },
+                limits,
+            )
             .expect("raw embedded source");
         let restored = checked_facts(text, limits, raw.facts());
         assert_eq!(restored.origin(), SyntaxOrigin::Provider);
@@ -218,7 +237,8 @@ fn raw_embedded_provider_facts_remain_reusable_after_checked_restoration() {
                 .iter()
                 .any(|symbol| symbol.name == "lamp")
         );
-        let sources = [PackageSource::new(&path, text)];
+        let sources = [PackageSource::new(&path, text)
+            .with_identity(rift_core::FileDigest::of(text.as_bytes()))];
         let language = ShippedLanguage::TypeScript.language();
         let input = ExactPackageInput::new(
             &owner,

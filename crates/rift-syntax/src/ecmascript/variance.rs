@@ -243,7 +243,14 @@ mod tests {
             ("interface Kept<out> { value: out }", false, true),
         ] {
             let document = provider
-                .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+                .analyze(
+                    SyntaxSource {
+                        path: &path,
+                        text,
+                        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                    },
+                    SyntaxLimits::default(),
+                )
                 .expect("fixture capture");
             assert_eq!(document.has_errors(), raw_errors, "{text}");
             assert_eq!(

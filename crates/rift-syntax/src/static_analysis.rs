@@ -2680,6 +2680,7 @@ mod commonjs_argument_require_tests {
                     SyntaxSource {
                         path: &path,
                         text: source,
+                        identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                     },
                     limits,
                 )
@@ -2704,7 +2705,7 @@ mod commonjs_argument_require_tests {
             variance_errors_only: false,
             left_out_declarations: captured.left_out_declaration_count(),
             markdown_facts: None,
-            source_digest: rift_core::FileDigest::of(SOURCE.as_bytes()),
+            source_identity: rift_core::FileDigest::of(SOURCE.as_bytes()),
         };
         let whole =
             SyntaxFacts::from_parts(SOURCE, limits, parts).expect("checked JavaScript facts");
@@ -2761,6 +2762,7 @@ mod rust_local_read_tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
+                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                 },
                 limits,
             )
@@ -2818,6 +2820,7 @@ mod typescript_union_branch_tests {
                 SyntaxSource {
                     path: &path,
                     text: SOURCE,
+                    identity: Some(rift_core::FileDigest::of(SOURCE.as_bytes())),
                 },
                 limits,
             )
@@ -2892,6 +2895,7 @@ mod python_local_read_tests {
                 SyntaxSource {
                     path: &rift_core::ProjectPath::new("pick.py").expect("path"),
                     text: source,
+                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -2929,6 +2933,7 @@ mod python_local_read_tests {
                 SyntaxSource {
                     path: &rift_core::ProjectPath::new("pick.py").expect("path"),
                     text: source,
+                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -2962,6 +2967,7 @@ mod python_local_read_tests {
                 SyntaxSource {
                     path: &rift_core::ProjectPath::new("collect.py").expect("path"),
                     text: source,
+                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -3005,6 +3011,7 @@ mod python_local_read_tests {
                 SyntaxSource {
                     path: &rift_core::ProjectPath::new("run.py").expect("path"),
                     text: source,
+                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -3145,6 +3152,7 @@ mod javascript_dynamic_import_tests {
                     SyntaxSource {
                         path: &path,
                         text: &source,
+                        identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                     },
                     SyntaxLimits::default(),
                 )

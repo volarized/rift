@@ -66,6 +66,19 @@ pub(crate) struct StaticSource<'source> {
     pub(crate) replay_content: Option<&'source Arc<String>>,
     pub(crate) placement: &'source DocumentPlacement,
     pub(crate) replay_placement: Option<&'source Arc<DocumentPlacement>>,
+    /// Identity key of the file `source` is.
+    pub(crate) identity: rift_core::FileDigest,
+}
+
+impl<'source> StaticSource<'source> {
+    /// The file's source under its identity key.
+    pub(crate) const fn syntax_source(&self) -> rift_syntax::SyntaxSource<'source> {
+        rift_syntax::SyntaxSource {
+            path: self.path,
+            text: self.source,
+            identity: Some(self.identity),
+        }
+    }
 }
 
 /// A source occurrence and its established declaration target.
@@ -74,7 +87,7 @@ pub(crate) struct StaticOccurrence {
     pub(crate) binding: DeclarationBinding,
     pub(crate) target: NormalizedTarget,
     pub(crate) target_binding: Option<DeclarationBinding>,
-    pub(crate) source_digest: FileDigest,
+    pub(crate) source_identity: FileDigest,
     pub(crate) callee_range: ByteRange,
     pub(crate) role: ReferenceRole,
     pub(crate) edge_from: Option<rift_protocol::identity::SymbolFqdn>,
@@ -3706,7 +3719,7 @@ impl<'source> Index<'source> {
             target_revision: None,
             binding: DeclarationBinding::new(file.document.placement.unit().clone(), range),
             target,
-            source_digest: *file.document.facts.source_digest()?,
+            source_identity: *file.document.facts.source_identity()?,
             callee_range,
             role,
             edge_from: None,
@@ -3829,7 +3842,7 @@ impl<'source> Index<'source> {
             binding: DeclarationBinding::new(file.document.placement.unit().clone(), range),
             target: normalized,
             target_binding: Some(target_binding),
-            source_digest: *file.document.facts.source_digest()?,
+            source_identity: *file.document.facts.source_identity()?,
             callee_range,
             role,
             edge_from: None,
@@ -4056,7 +4069,7 @@ impl StaticResolution {
 fn admitted_facts<'source>(
     document: &'source StaticSource<'source>,
 ) -> Option<&'source StaticFacts> {
-    if document.facts.source_digest().is_none()
+    if document.facts.source_identity().is_none()
         || (document.facts.has_errors()
             && (document.facts.symbols().is_empty()
                 || !matches!(

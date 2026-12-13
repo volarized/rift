@@ -193,7 +193,11 @@ fn method_heads(
     limits: SyntaxLimits,
     generated: bool,
 ) -> Option<BTreeMap<String, Option<Method>>> {
-    let source = SyntaxSource { path, text };
+    let source = SyntaxSource {
+        path,
+        text,
+        identity: None,
+    };
     let document = parse_item_source(source, limits)?;
     let facts = document.facts();
     if !generated && facts.has_errors() {

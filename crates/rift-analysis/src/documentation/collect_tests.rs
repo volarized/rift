@@ -298,7 +298,14 @@ fn incremental_attached_comments_invalidate_when_syntax_facts_appear_or_disappea
     let text = "/// Compass documentation.\npub struct Compass;\n";
     let path = rift_core::ProjectPath::new("lib.rs").expect("source path");
     let syntax = RustSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("Rust syntax");
     let syntax_symbol = syntax
         .symbols()
@@ -353,7 +360,14 @@ fn incremental_attached_comments_reuse_facts_when_an_unattached_identity_changes
     let text = "/// Compass documentation.\npub struct Compass;\npub struct Needle;\n";
     let path = rift_core::ProjectPath::new("lib.rs").expect("source path");
     let syntax = RustSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("Rust syntax");
     let source = input("lib.rs", text)
         .with_syntax(&syntax)
@@ -420,6 +434,7 @@ fn reopening_source_inputs_keeps_exact_bytes_syntax_limits_and_partition() {
                 SyntaxSource {
                     path: &path,
                     text: &text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -867,7 +882,14 @@ fn supplied_markdown_syntax_produces_same_metadata_as_owned_parse() {
     let text = "# Notes\n\nOne paragraph.\n\n## Notes\nTwo.\n";
     let path = rift_core::ProjectPath::new("README.md").expect("path");
     let syntax = MarkdownSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("syntax");
     let sources = DocumentationSourceSet::new(vec![
         input("README.md", text)
@@ -888,7 +910,14 @@ fn supplied_markdown_syntax_keeps_selected_parser_bounds() {
     let text = "# Notes\n\nOne paragraph.\n\n## Notes\nTwo.\n";
     let path = rift_core::ProjectPath::new("README.md").expect("path");
     let syntax = MarkdownSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("syntax");
     let shared = input("README.md", text)
         .with_syntax(&syntax)
@@ -1175,6 +1204,7 @@ fn supplied_syntax_with_same_path_and_different_bytes_is_refused() {
             SyntaxSource {
                 path: &path,
                 text: other_text,
+                identity: Some(rift_core::FileDigest::of(other_text.as_bytes())),
             },
             SyntaxLimits::default(),
         )
@@ -1193,7 +1223,14 @@ fn attached_comment_blocks_keep_original_bytes_and_exact_symbol() {
     let text = "/// Answers one request.\npub fn serve() {}\n";
     let path = rift_core::ProjectPath::new("src/lib.rs").expect("path");
     let syntax = RustSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("Rust syntax");
     let symbol = &syntax.symbols()[0];
     let symbol_fqdn = canonical_symbol(
@@ -1248,6 +1285,7 @@ fn attached_comment_blocks_keep_each_source_declaration() {
             SyntaxSource {
                 path: &first_path,
                 text: first_text,
+                identity: Some(rift_core::FileDigest::of(first_text.as_bytes())),
             },
             SyntaxLimits::default(),
         )
@@ -1257,6 +1295,7 @@ fn attached_comment_blocks_keep_each_source_declaration() {
             SyntaxSource {
                 path: &second_path,
                 text: second_text,
+                identity: Some(rift_core::FileDigest::of(second_text.as_bytes())),
             },
             SyntaxLimits::default(),
         )
@@ -1335,7 +1374,14 @@ fn python_docstring_blocks_keep_exact_content_range_and_symbol() {
     let text = "def serve():\n    \"\"\"Answers one request.\"\"\"\n    return True\n";
     let path = rift_core::ProjectPath::new("src/app.py").expect("path");
     let syntax = PythonSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("Python syntax");
     let symbol = syntax
         .symbols()

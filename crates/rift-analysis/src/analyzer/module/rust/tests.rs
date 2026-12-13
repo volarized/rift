@@ -11,6 +11,31 @@ use crate::{ExactPackageInput, ExactPackageLimits, ModulePlacementInput, Package
 
 const MANIFEST: &str = "[package]\nname='crate-root'\nversion='1.0.0'\n";
 
+/// Rust facts parsed from `text` under the identity key of its bytes.
+fn keyed_facts(
+    path: &ProjectPath,
+    text: &str,
+    limits: rift_syntax::SyntaxLimits,
+) -> std::sync::Arc<rift_syntax::SyntaxFacts> {
+    let identity = Some(rift_core::FileDigest::of(text.as_bytes()));
+    RustSyntaxProvider::default()
+        .analyze(
+            SyntaxSource {
+                path,
+                text,
+                identity,
+            },
+            limits,
+        )
+        .expect("parsed Rust source")
+        .into_facts()
+}
+
+/// A selected source under the identity key of its bytes.
+fn keyed<'a>(path: &'a ProjectPath, text: &'a str) -> PackageSource<'a> {
+    PackageSource::new(path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
+}
+
 fn crate_owner() -> SymbolNamespace {
     SymbolNamespace::Package {
         manager: "cargo".to_owned(),
@@ -125,7 +150,7 @@ fn prepared_for_context(
     let files = paths
         .iter()
         .zip(selected)
-        .map(|(path, (_, source))| PackageSource::new(path, source))
+        .map(|(path, (_, source))| keyed(path, source))
         .collect::<Vec<_>>();
     let metadata_paths = metadata
         .iter()
@@ -134,7 +159,7 @@ fn prepared_for_context(
     let context = metadata_paths
         .iter()
         .zip(metadata)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| keyed(path, text))
         .collect::<Vec<_>>();
     let limits = ExactPackageLimits::new(21, 16 * 1024 * 1024);
     let input = match owner {
@@ -161,11 +186,7 @@ fn prepared_for_context(
         .iter()
         .map(|file| {
             let source = file.text();
-            let (path, text) = (file.path(), source);
-            let facts = RustSyntaxProvider::default()
-                .analyze(SyntaxSource { path, text }, input.syntax())
-                .expect("parsed Rust source")
-                .into_facts();
+            let facts = keyed_facts(file.path(), source, input.syntax());
             if qualified_name.is_none() && !restored_paths {
                 return (*facts).clone();
             }
@@ -194,7 +215,7 @@ fn prepared_for_context(
                     macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
                     scope: facts.scope().map(<[_]>::to_vec),
                     static_facts: facts.static_facts().cloned(),
-                    source_digest: rift_core::FileDigest::of(source.as_bytes()),
+                    source_identity: rift_core::FileDigest::of(source.as_bytes()),
                 },
             )
             .expect("checked captured syntax facts")
@@ -207,6 +228,7 @@ fn prepared_for_context(
             path: file.path(),
             source: file.text(),
             syntax,
+            identity: rift_core::FileDigest::of(file.text().as_bytes()),
         })
         .collect::<Vec<_>>();
     let units = paths
@@ -316,6 +338,7 @@ fn unicode_source_names_keep_distinct_identities_and_original_ranges() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(rift_core::FileDigest::of(source.as_bytes())),
             },
             ExactPackageLimits::new(20, 16 * 1024 * 1024).syntax(),
         )
@@ -1234,8 +1257,12 @@ fn selected_non_test_library_context_requires_original_owner_manifest_and_root()
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
     let root_path = ProjectPath::new("src/lib.rs").expect("library path");
     let missing_path = ProjectPath::new("src/missing.rs").expect("missing source path");
-    let files = [PackageSource::new(&root_path, "pub struct Example;\n")];
-    let metadata = [PackageSource::new(&manifest_path, MANIFEST)];
+    let files = [
+        PackageSource::new(&root_path, "pub struct Example;\n").with_identity(
+            rift_core::FileDigest::of("pub struct Example;\n".as_bytes()),
+        ),
+    ];
+    let metadata = [keyed(&manifest_path, MANIFEST)];
     let input = ExactPackageInput::new(
         &owner,
         &language,
@@ -1274,7 +1301,10 @@ fn selected_non_test_library_context_requires_original_owner_manifest_and_root()
                 PackageSource::new(
                     &manifest_path,
                     "[package]\nname='foreign'\nversion='1.0.0'\n"
-                ),
+                )
+                .with_identity(rift_core::FileDigest::of(
+                    "[package]\nname='foreign'\nversion='1.0.0'\n".as_bytes()
+                )),
                 files[0]
             )
             .is_err()
@@ -1285,6 +1315,7 @@ fn selected_non_test_library_context_requires_original_owner_manifest_and_root()
                 &owner,
                 metadata[0],
                 PackageSource::new(&missing_path, files[0].text())
+                    .with_identity(rift_core::FileDigest::of(files[0].text().as_bytes()))
             )
             .is_err()
     );
@@ -1293,7 +1324,9 @@ fn selected_non_test_library_context_requires_original_owner_manifest_and_root()
             .with_library(
                 &owner,
                 metadata[0],
-                PackageSource::new(&root_path, "pub struct Changed;\n")
+                PackageSource::new(&root_path, "pub struct Changed;\n").with_identity(
+                    rift_core::FileDigest::of("pub struct Changed;\n".as_bytes())
+                )
             )
             .is_err()
     );
@@ -1318,7 +1351,11 @@ fn selected_library_context_refuses_admitted_manifest_with_wrong_release_or_targ
     let language = rift_syntax::ShippedLanguage::Rust.language();
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
     let root_path = ProjectPath::new("src/lib.rs").expect("library path");
-    let files = [PackageSource::new(&root_path, "pub struct Example;\n")];
+    let files = [
+        PackageSource::new(&root_path, "pub struct Example;\n").with_identity(
+            rift_core::FileDigest::of("pub struct Example;\n".as_bytes()),
+        ),
+    ];
     for text in [
         "[package]\nname='foreign'\nversion='1.0.0'\n",
         "[package]\nname='crate-root'\nversion='2.0.0'\n",
@@ -1326,7 +1363,7 @@ fn selected_library_context_refuses_admitted_manifest_with_wrong_release_or_targ
         "[package]\nname='crate-root'\nversion='1.0.0'\nautolib=false\n",
         "[package",
     ] {
-        let metadata = [PackageSource::new(&manifest_path, text)];
+        let metadata = [keyed(&manifest_path, text)];
         let input = ExactPackageInput::new(
             &owner,
             &language,
@@ -1363,9 +1400,14 @@ fn selected_library_context_accepts_a_hyphenated_library_name() {
     let language = rift_syntax::ShippedLanguage::Rust.language();
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
     let root_path = ProjectPath::new("src/lib.rs").expect("library path");
-    let files = [PackageSource::new(&root_path, "pub struct Example;\n")];
+    let files = [
+        PackageSource::new(&root_path, "pub struct Example;\n").with_identity(
+            rift_core::FileDigest::of("pub struct Example;\n".as_bytes()),
+        ),
+    ];
     let manifest = format!("{MANIFEST}[lib]\nname='crate-root'\n");
-    let metadata = [PackageSource::new(&manifest_path, &manifest)];
+    let metadata = [PackageSource::new(&manifest_path, &manifest)
+        .with_identity(rift_core::FileDigest::of(manifest.as_bytes()))];
     let input = ExactPackageInput::new(
         &owner,
         &language,
@@ -2528,10 +2570,10 @@ fn local_alias_analysis(selected: &[(&str, &str)], manifest: &str) -> crate::Pac
     let files = paths
         .iter()
         .zip(selected)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| keyed(path, text))
         .collect::<Vec<_>>();
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = PackageSource::new(&manifest_path, manifest);
+    let metadata = keyed(&manifest_path, manifest);
     let context = [metadata];
     let root = files
         .iter()
@@ -2780,10 +2822,10 @@ fn external_alias_analysis(
     let files = paths
         .iter()
         .zip(selected)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| keyed(path, text))
         .collect::<Vec<_>>();
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = PackageSource::new(&manifest_path, manifest);
+    let metadata = keyed(&manifest_path, manifest);
     let context = [metadata];
     let root = files
         .iter()
@@ -2829,7 +2871,7 @@ fn external_alias_analysis(
         .zip(&target_units)
         .zip(&target_paths)
         .map(|((unit, source_unit), path)| {
-            PackageSource::new(path, &unit.source)
+            keyed(path, &unit.source)
                 .with_source_unit(source_unit, &target_origin)
                 .expect("original target source")
         })
@@ -2993,9 +3035,9 @@ fn relative_public_reexports_alias_the_child_module_item() {
 fn rust_public_reexports_keep_rust_identity_in_a_mixed_workspace() {
     let path = ProjectPath::new("src/lib.rs").expect("source path");
     let text = "mod shapes { pub struct Circle; }\npub use shapes::Circle as Round;\n";
-    let files = [PackageSource::new(&path, text)];
+    let files = [keyed(&path, text)];
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [PackageSource::new(&manifest_path, MANIFEST)];
+    let metadata = [keyed(&manifest_path, MANIFEST)];
     let owner = SymbolNamespace::Local;
     let language = rift_syntax::ShippedLanguage::Toml.language();
     let limits = rift_syntax::SyntaxLimits::default();
@@ -3009,13 +3051,21 @@ fn rust_public_reexports_keep_rust_identity_in_a_mixed_workspace() {
     )
     .expect("mixed workspace");
     let syntax = RustSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, limits)
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            limits,
+        )
         .expect("Rust syntax")
         .into_facts();
     let selected = [super::super::SelectedFile {
         path: &path,
         source: text,
         syntax: &syntax,
+        identity: rift_core::FileDigest::of(text.as_bytes()),
     }];
     let prepared = super::prepare(&input, &selected);
     assert_eq!(prepared.exports.len(), 1);
@@ -3033,9 +3083,9 @@ fn rust_public_reexports_keep_rust_identity_in_a_mixed_workspace() {
 fn public_reexports_resolve_only_one_public_declaration_per_target() {
     let path = ProjectPath::new("src/lib.rs").expect("source path");
     let text = "mod shapes { pub struct Circle; pub struct Square; struct Hidden; pub fn twice() {} pub fn twice() {} }\npub use shapes::Circle as Round;\npub use shapes::Square;\npub use shapes::Hidden;\npub use shapes::twice;\npub use shapes::Circle as Disc;\n";
-    let files = [PackageSource::new(&path, text)];
+    let files = [keyed(&path, text)];
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [PackageSource::new(&manifest_path, MANIFEST)];
+    let metadata = [keyed(&manifest_path, MANIFEST)];
     let owner = SymbolNamespace::Local;
     let language = rift_syntax::ShippedLanguage::Rust.language();
     let limits = rift_syntax::SyntaxLimits::default();
@@ -3049,13 +3099,21 @@ fn public_reexports_resolve_only_one_public_declaration_per_target() {
     )
     .expect("workspace");
     let syntax = RustSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, limits)
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            limits,
+        )
         .expect("Rust syntax")
         .into_facts();
     let selected = [super::super::SelectedFile {
         path: &path,
         source: text,
         syntax: &syntax,
+        identity: rift_core::FileDigest::of(text.as_bytes()),
     }];
     let prepared = super::prepare(&input, &selected);
     let exports = prepared
@@ -3377,10 +3435,10 @@ fn skipped_library_files_do_not_exempt_their_hidden_children() {
     let files = paths
         .iter()
         .zip(texts)
-        .map(|(path, text)| PackageSource::new(path, text))
+        .map(|(path, text)| keyed(path, text))
         .collect::<Vec<_>>();
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [PackageSource::new(&manifest, MANIFEST)];
+    let metadata = [keyed(&manifest, MANIFEST)];
     let owner = SymbolNamespace::Local;
     let language = rift_syntax::ShippedLanguage::Rust.language();
     let limits = rift_syntax::SyntaxLimits::default();
@@ -3407,6 +3465,9 @@ fn skipped_library_files_do_not_exempt_their_hidden_children() {
                         SyntaxSource {
                             path,
                             text: if index == 1 { syntax_source } else { text },
+                            identity: Some(rift_core::FileDigest::of(
+                                (if index == 1 { syntax_source } else { text }).as_bytes(),
+                            )),
                         },
                         limits,
                     )
@@ -3424,6 +3485,9 @@ fn skipped_library_files_do_not_exempt_their_hidden_children() {
                     path,
                     source: if index == 1 { selected_source } else { text },
                     syntax,
+                    identity: rift_core::FileDigest::of(
+                        (if index == 1 { selected_source } else { text }).as_bytes(),
+                    ),
                 },
             )
             .collect::<Vec<_>>();
@@ -3563,7 +3627,11 @@ fn library_modules_keep_identities_beside_parse_errors() {
 fn modules_inside_error_subtrees_are_not_followed() {
     let text = "pub mod a;\nfn broken() { mod hidden;\n";
     let path = ProjectPath::new("src/lib.rs").expect("source path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let provider = RustSyntaxProvider::default();
     let limits = rift_syntax::SyntaxLimits::default();
     let document = provider.analyze(source, limits).expect("captured syntax");
@@ -4585,22 +4653,36 @@ fn registry_conditional_chain_analysis(
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
     let language = rift_syntax::ShippedLanguage::Rust.language();
     let files = [
-        PackageSource::new(&lib, "#![doc = include_str!(\"engines.rs\")]\nmod engines;"),
-        PackageSource::new(&engines, &branch),
+        PackageSource::new(&lib, "#![doc = include_str!(\"engines.rs\")]\nmod engines;")
+            .with_identity(rift_core::FileDigest::of(
+                "#![doc = include_str!(\"engines.rs\")]\nmod engines;".as_bytes(),
+            )),
+        PackageSource::new(&engines, &branch)
+            .with_identity(rift_core::FileDigest::of(branch.as_bytes())),
         PackageSource::new(
             &chosen,
             "pub struct Chosen; fn caller() { target(); } fn target() {}",
-        ),
+        )
+        .with_identity(rift_core::FileDigest::of(
+            "pub struct Chosen; fn caller() { target(); } fn target() {}".as_bytes(),
+        )),
         PackageSource::new(
             &alternate,
             "pub struct Alternate; fn caller() { target(); } fn target() {}",
-        ),
+        )
+        .with_identity(rift_core::FileDigest::of(
+            "pub struct Alternate; fn caller() { target(); } fn target() {}".as_bytes(),
+        )),
         PackageSource::new(
             &fallback,
             "pub struct Fallback; fn caller() { target(); } fn target() {}",
-        ),
+        )
+        .with_identity(rift_core::FileDigest::of(
+            "pub struct Fallback; fn caller() { target(); } fn target() {}".as_bytes(),
+        )),
     ];
-    let metadata = PackageSource::new(&manifest_path, &manifest);
+    let metadata = PackageSource::new(&manifest_path, &manifest)
+        .with_identity(rift_core::FileDigest::of(manifest.as_bytes()));
     let context = [metadata];
     let flags = [r#"target_arch="aarch64""#];
     let mut input = ExactPackageInput::new(
@@ -5757,7 +5839,7 @@ fn guarded_manifest_publication(
     )
     .expect("fixture source origin");
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [PackageSource::new(&manifest, manifest_source)];
+    let metadata = [keyed(&manifest, manifest_source)];
     let language = rift_syntax::ShippedLanguage::Rust.language();
     let paths = files
         .iter()
@@ -5766,7 +5848,7 @@ fn guarded_manifest_publication(
     let sources = paths
         .iter()
         .zip(files)
-        .map(|(path, (_, source))| PackageSource::new(path, source))
+        .map(|(path, (_, source))| keyed(path, source))
         .collect::<Vec<_>>();
     let input = ExactPackageInput::new(
         &owner,
@@ -5975,7 +6057,11 @@ fn module_scope_tracks_nested_use_groups_and_relative_heads() {
     ";
     let syntax = RustSyntaxProvider::default()
         .analyze(
-            SyntaxSource { path: &path, text },
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
             rift_syntax::SyntaxLimits::default(),
         )
         .expect("Rust syntax")
@@ -5984,6 +6070,7 @@ fn module_scope_tracks_nested_use_groups_and_relative_heads() {
         path: &path,
         source: text,
         syntax: &syntax,
+        identity: rift_core::FileDigest::of(text.as_bytes()),
     };
     let anchors = anchors(&[("Cargo.toml", MANIFEST)], path.as_str(), text);
     let namespace = vec!["crate_root".to_owned()];

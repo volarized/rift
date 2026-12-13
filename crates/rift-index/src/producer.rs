@@ -130,6 +130,8 @@ impl<'publication> PublicationSyntax<'publication> {
                     SyntaxSource {
                         path: &path,
                         text: &record.source,
+                        // Located syntax is read once and never matched to a file.
+                        identity: None,
                     },
                     self.limits,
                 )

@@ -109,7 +109,7 @@ impl Occurrences {
         for (selected, group) in rows.iter_mut().zip(groups) {
             let mut held = Vec::with_capacity(group.len());
             for occurrence in group {
-                if occurrence.binding.unit() != unit || occurrence.source_digest != digest {
+                if occurrence.binding.unit() != unit || occurrence.source_identity != digest {
                     return None;
                 }
                 let ordinal = target_index(targets.len())?;
@@ -196,7 +196,7 @@ impl Occurrences {
         self.rows[0] = rows
             .iter()
             .map(|row| {
-                if row.binding.unit() != unit || row.source_digest != digest {
+                if row.binding.unit() != unit || row.source_identity != digest {
                     return None;
                 }
                 let key = TargetKey::new(&row.target, row.target_binding.as_ref());
@@ -226,7 +226,7 @@ impl Occurrences {
                     binding: DeclarationBinding::new(unit.clone(), row.source),
                     target: identity.clone(),
                     target_binding: binding.cloned(),
-                    source_digest: digest,
+                    source_identity: digest,
                     callee_range: row.callee,
                     role: row.role,
                     edge_from: row.edge_from.clone(),
@@ -337,7 +337,7 @@ mod tests {
                     binding: DeclarationBinding::new(unit.clone(), source_range),
                     target: identity.clone(),
                     target_binding,
-                    source_digest: digest,
+                    source_identity: digest,
                     callee_range: ByteRange { start: 0, end: 1 },
                     role: ReferenceRole::Call,
                     edge_from: None,

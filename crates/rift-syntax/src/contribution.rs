@@ -1628,6 +1628,9 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "pub struct Beacon; impl Beacon { pub fn run() {} }",
+                    identity: Some(rift_core::FileDigest::of(
+                        "pub struct Beacon; impl Beacon { pub fn run() {} }".as_bytes(),
+                    )),
                 },
                 SyntaxLimits::default(),
             )
@@ -1688,6 +1691,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "#[cfg(unix)]\nmod sys { pub fn open() {} }\n#[cfg(windows)]\nmod sys { pub fn open() {} }\n",
+                    identity: Some(rift_core::FileDigest::of("#[cfg(unix)]\nmod sys { pub fn open() {} }\n#[cfg(windows)]\nmod sys { pub fn open() {} }\n".as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -1734,7 +1738,14 @@ mod tests {
         let path = ProjectPath::new("src/facade.rs").expect("path");
         let text = "impl Task { pub fn start() {} }\npub use crate::task::{Job, Task};\nimpl Clone for Task { fn clone(&self) -> Self { Task } }\n";
         let document = provider
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("syntax document");
         let alias = |name: &str, module: &str| PlacedAlias {
             target_source: None,
@@ -1806,6 +1817,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "pub struct Beacon;",
+                    identity: Some(rift_core::FileDigest::of("pub struct Beacon;".as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -1831,6 +1843,9 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "/// Beacon docs.\npub fn beacon(value: u8) -> u8 { value }\n",
+                    identity: Some(rift_core::FileDigest::of(
+                        "/// Beacon docs.\npub fn beacon(value: u8) -> u8 { value }\n".as_bytes(),
+                    )),
                 },
                 SyntaxLimits::default(),
             )
@@ -1877,6 +1892,7 @@ mod tests {
         let source = SyntaxSource {
             path: &path,
             text: "",
+            identity: Some(rift_core::FileDigest::of("".as_bytes())),
         };
         let document = provider
             .analyze(source, SyntaxLimits::default())
@@ -1917,6 +1933,10 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "pub fn spawn() {}\npub struct Runtime; impl Runtime { pub fn new() {} }",
+                    identity: Some(rift_core::FileDigest::of(
+                        "pub fn spawn() {}\npub struct Runtime; impl Runtime { pub fn new() {} }"
+                            .as_bytes(),
+                    )),
                 },
                 SyntaxLimits::default(),
             )

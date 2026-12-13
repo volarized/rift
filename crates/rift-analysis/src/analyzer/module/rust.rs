@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use rift_core::{FileDigest, ProjectPath};
+use rift_core::ProjectPath;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::index::python_identifier_is_valid;
 use rift_protocol::read::Language;
@@ -172,7 +172,7 @@ impl ModuleWalk {
         &mut self,
         input: &ModulePlacementInput<'_>,
         inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-        originals: &BTreeMap<&str, &str>,
+        originals: &Originals<'_>,
         configurations: &configuration::Configurations<'_>,
         crate_preludes: &BTreeMap<String, rift_syntax::RustPreludeMacros>,
     ) -> bool {
@@ -336,7 +336,7 @@ fn selected_inventory<'a, 'source>(
 /// Selects only a file whose syntax still describes the captured original bytes.
 fn original_file<'a, 'source>(
     inventory: &BTreeMap<&str, &'a super::SelectedFile<'source>>,
-    originals: &BTreeMap<&str, &str>,
+    originals: &Originals<'_>,
     path: &str,
 ) -> Option<&'a super::SelectedFile<'source>> {
     inventory
@@ -781,7 +781,7 @@ impl PackageWalks {
         &mut self,
         input: &ModulePlacementInput<'_>,
         inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-        originals: &BTreeMap<&str, &str>,
+        originals: &Originals<'_>,
         assigned: &BTreeMap<String, Vec<String>>,
     ) -> std::collections::BTreeSet<String> {
         let exempt = target_paths(input, inventory, originals, assigned, self);
@@ -870,7 +870,7 @@ fn package_directories(
 fn target_paths(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-    originals: &BTreeMap<&str, &str>,
+    originals: &Originals<'_>,
     assigned: &BTreeMap<String, Vec<String>>,
     walks: &PackageWalks,
 ) -> std::collections::BTreeSet<String> {
@@ -1085,11 +1085,36 @@ fn library_root(
     Some((namespace, directory, library))
 }
 
-fn original_sources<'a>(input: &ModulePlacementInput<'a>) -> BTreeMap<&'a str, &'a str> {
+/// One input file's text and the identity key its syntax must carry.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Original<'a> {
+    pub(super) text: &'a str,
+    identity: rift_core::FileDigest,
+}
+
+impl Original<'_> {
+    /// Whether `file` is this input file, parsed under its identity key.
+    pub(super) fn holds(&self, file: &super::SelectedFile<'_>) -> bool {
+        self.text == file.source && file.identity == self.identity
+    }
+}
+
+/// Input files by path.
+pub(super) type Originals<'a> = BTreeMap<&'a str, Original<'a>>;
+
+fn original_sources<'a>(input: &ModulePlacementInput<'a>) -> Originals<'a> {
     input
         .files()
         .iter()
-        .map(|file| (file.path().as_str(), file.text()))
+        .map(|file| {
+            (
+                file.path().as_str(),
+                Original {
+                    text: file.text(),
+                    identity: input.source_identity(*file),
+                },
+            )
+        })
         .collect()
 }
 
@@ -1110,18 +1135,18 @@ fn selected_libraries(
     }
 }
 
-fn original_source_is_valid(
-    file: &super::SelectedFile<'_>,
-    originals: &BTreeMap<&str, &str>,
-) -> bool {
-    originals.get(file.path.as_str()).copied() == Some(file.source)
-        && source_is_valid(file.syntax, file.source)
+fn original_source_is_valid(file: &super::SelectedFile<'_>, originals: &Originals<'_>) -> bool {
+    originals
+        .get(file.path.as_str())
+        .is_some_and(|original| original.holds(file))
+        && source_is_valid(file)
 }
 
-fn source_is_valid(syntax: &SyntaxFacts, source: &str) -> bool {
-    syntax.language().name == "rust"
-        && syntax.language().dialect.is_none()
-        && syntax.source_digest() == Some(&FileDigest::of(source.as_bytes()))
+/// Whether `file` holds Rust facts parsed from it under its identity key.
+fn source_is_valid(file: &super::SelectedFile<'_>) -> bool {
+    file.syntax.language().name == "rust"
+        && file.syntax.language().dialect.is_none()
+        && file.syntax.parsed_from(file.syntax_source())
 }
 
 fn module_has_default_path(symbol: &rift_syntax::SyntaxSymbol) -> bool {
@@ -2367,6 +2392,7 @@ pub(super) fn module_source_paths(
                 path: document.path(),
                 source: document.source(),
                 syntax: document.syntax(),
+                identity: document.digest(),
             },
             directory,
             contains,

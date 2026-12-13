@@ -142,7 +142,7 @@ impl Sources {
             let file = parsed.get(source.path())?;
             Some(PackageSyntax::new(
                 PackageSyntaxIdentity {
-                    source_digest: file.digest(),
+                    source_identity: file.digest(),
                     language: file.syntax().language().clone(),
                     limits: self.limits.syntax(),
                     analyzer_digest: rift_analysis::analyzer_digest(),
@@ -162,8 +162,10 @@ impl Sources {
         let selected = BTreeSet::from([callee.path().clone()]);
         let root = self.root.as_ref().ok_or_else(coverage_failure)?.clone();
         loop {
-            self.input(&sources(&self.files), &context_sources(&self.context))?;
-            for (path, source) in &self.files {
+            let files = sources(&self.files);
+            let context = context_sources(&self.context);
+            let input = self.input(&files, &context)?;
+            for (file, (path, source)) in files.iter().zip(&self.files) {
                 if parsed.contains_key(path) {
                     continue;
                 }
@@ -171,22 +173,22 @@ impl Sources {
                     SyntaxSource {
                         path,
                         text: source.as_str(),
+                        identity: Some(input.source_identity(*file)),
                     },
                     self.limits.syntax(),
                 )?;
-                let digest = *document.source_digest().ok_or_else(coverage_failure)?;
+                let digest = *document.source_identity().ok_or_else(coverage_failure)?;
                 parsed.insert(
                     path.clone(),
                     IndexedFile::new(path.clone(), Arc::clone(source), digest, false, document),
                 );
             }
-            let files = sources(&self.files);
-            let context = context_sources(&self.context);
             let documents = parsed.values().collect::<Vec<_>>();
-            let requested = self
-                .input(&files, &context)?
-                .module_placement_input()
-                .module_source_paths(&documents, &|path| root.join(path).is_file(), &selected)?;
+            let requested = input.module_placement_input().module_source_paths(
+                &documents,
+                &|path| root.join(path).is_file(),
+                &selected,
+            )?;
             let missing = requested
                 .into_iter()
                 .filter(|path| !self.files.contains_key(path))

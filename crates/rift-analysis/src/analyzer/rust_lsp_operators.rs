@@ -14,7 +14,7 @@ use rift_protocol::read::{
 };
 use rift_syntax::RustQuery;
 
-use super::{PackageAnalyzer, file_digest};
+use super::PackageAnalyzer;
 use crate::{EnclosingDefinitions, ExactPackageLimits};
 
 const OPERATORS: &str = r#"
@@ -358,9 +358,6 @@ pub(super) fn checked_units<'a>(
                 return None;
             }
             let digest = FileDigest::of(unit.source.as_bytes());
-            if file_digest(digest) != unit.content_digest {
-                return None;
-            }
             let callables = declarations.remove(&unit.unit)?;
             Some((
                 unit.path.0.as_str(),

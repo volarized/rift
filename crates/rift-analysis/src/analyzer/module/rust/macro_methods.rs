@@ -7,7 +7,7 @@ use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
     ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustSymbolKind,
-    RustSyntaxProvider, SyntaxElement, SyntaxLimits, SyntaxProvider, SyntaxSource, SyntaxSymbol,
+    RustSyntaxProvider, SyntaxElement, SyntaxLimits, SyntaxProvider, SyntaxSymbol,
 };
 
 use super::super::{PreparedModule, SelectedFile};
@@ -167,13 +167,8 @@ fn collect(
     modules: &Modules<'_, '_>,
     limits: SyntaxLimits,
 ) -> Vec<(SyntaxSymbol, SymbolFqdn)> {
-    let Ok(document) = RustSyntaxProvider::default().analyze(
-        SyntaxSource {
-            path: file.path,
-            text: file.source,
-        },
-        limits,
-    ) else {
+    let source = file.syntax_source();
+    let Ok(document) = RustSyntaxProvider::default().analyze(source, limits) else {
         return Vec::new();
     };
     let rows = document.syntax_elements();

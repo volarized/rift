@@ -145,6 +145,7 @@ impl AnalyzedFile {
             replay_content: None,
             replay_placement: None,
             placement: &self.placement,
+            identity: self.file.digest(),
         }
     }
 
@@ -300,6 +301,7 @@ fn analyzed_file(
     let source = crate::PackageSyntaxSource::new(
         file,
         input.namespace(),
+        input.release_version(),
         input.language(),
         input.limits().syntax(),
     );
@@ -322,6 +324,7 @@ fn analyzed_file(
             rift_syntax::SyntaxSource {
                 path: file.path(),
                 text: file.text(),
+                identity: Some(source.identity().source_identity),
             },
             input.limits().syntax(),
             document,
@@ -335,7 +338,7 @@ fn analyzed_file(
     let parsed = IndexedFile::new_with_shared_syntax(
         file.path().clone(),
         file.text().to_owned().into(),
-        source.identity().source_digest,
+        source.identity().source_identity,
         false,
         facts,
     );
@@ -452,7 +455,7 @@ impl PackageAnalyzer {
             .files()
             .iter()
             .chain(input.context_sources())
-            .copied()
+            .map(|source| source.with_identity(input.source_identity(*source)))
             .collect::<Vec<_>>();
         let context = crate::FrameworkContext::resolve(
             &sources,
@@ -1293,6 +1296,7 @@ fn place_namespace(
             path: held.file.path(),
             source: held.file.source(),
             syntax: held.file.syntax(),
+            identity: held.file.digest(),
         })
         .collect::<Vec<_>>();
     let mut namespace = module::prepare(input, &selected);
@@ -1472,12 +1476,11 @@ fn place_rust_library_root(held: &mut AnalyzedFile, root: &SymbolFqdn) {
     let [name] = qualified_path.as_slice() else {
         return;
     };
-    let source = held.file.source();
     let Some(syntax) = held
         .file
         .syntax()
         .clone()
-        .with_rust_library_root(name, source)
+        .with_rust_library_root(name, held.file.syntax_source())
     else {
         return;
     };
@@ -1492,10 +1495,10 @@ fn place_rust_module_source(held: &mut AnalyzedFile, module: &SymbolFqdn) {
     let Some(name) = qualified_path.last() else {
         return;
     };
-    held.rust_module_source =
-        held.file
-            .syntax()
-            .rust_module_source(name, held.file.path(), held.file.source());
+    held.rust_module_source = held
+        .file
+        .syntax()
+        .rust_module_source(name, held.file.syntax_source());
 }
 
 /// Renders the canonical publication over the analyzed files.
@@ -2075,7 +2078,10 @@ fn package_file_input<'source>(
         cell: None,
     };
     let text = held.file.source();
-    let source = documentation_source(identity, text, origin, format, None, Vec::new());
+    let mut source = documentation_source(identity, text, origin, format, None, Vec::new());
+    let digest = crate::documentation::file_identity_digest(held.file.digest());
+    source.revision = digest.clone();
+    source.content_digest = digest;
     let mut input = DocumentationInput::with_limits(source, text, limits)?;
     if matches!(
         format,
@@ -2516,7 +2522,7 @@ impl Records {
                 continue;
             };
             let unit = occurrence.binding.unit().address();
-            if digests.get(occurrence.binding.unit()) != Some(&occurrence.source_digest) {
+            if digests.get(occurrence.binding.unit()) != Some(&occurrence.source_identity) {
                 continue;
             }
             let range = occurrence.callee_range;
@@ -3632,16 +3638,14 @@ fn parsed_file(
     package_language: &Language,
     syntax_limits: rift_syntax::SyntaxLimits,
 ) -> Result<IndexedFile, RiftError> {
+    let source =
+        crate::PackageSyntaxSource::new(file, package, "", package_language, syntax_limits);
     Ok(IndexedFile::new_with_shared_syntax(
         file.path().clone(),
         file.text().to_owned().into(),
-        crate::FileDigest::of(file.text().as_bytes()),
+        source.identity().source_identity,
         false,
-        std::sync::Arc::clone(
-            crate::PackageSyntaxSource::new(file, package, package_language, syntax_limits)
-                .parse()?
-                .facts(),
-        ),
+        std::sync::Arc::clone(source.parse()?.facts()),
     ))
 }
 
@@ -4755,29 +4759,20 @@ mod tests {
         });
         let files = vec![("pkg/a.py", source.as_str()), ("pkg/b.py", source.as_str())];
         let raised = rift_syntax::SyntaxLimits::new(8 << 20, 4_000_000, 512).expect("bounds");
-        let mut parsed: Option<crate::PackageSyntax> = None;
         let mut provider_calls = 0;
-        let mut reused_files = 0;
         let result = super::fixture::package_result_with_syntax(
             ShippedLanguage::Python,
             files,
             Some(raised),
             None,
             |source| {
-                if let Some(syntax) = &parsed {
-                    assert!(source.accepts(syntax));
-                    reused_files += 1;
-                    return Some(syntax.clone());
-                }
                 let syntax = source.parse().expect("fixture syntax");
                 assert_eq!(syntax.facts().symbols().len(), per_file + 1);
                 provider_calls += 1;
-                parsed = Some(syntax.clone());
                 Some(syntax)
             },
         );
-        assert_eq!(provider_calls, 1);
-        assert_eq!(reused_files, 1);
+        assert_eq!(provider_calls, 2);
         let Err(error) = result else {
             panic!("a package past the declaration bound must be refused");
         };

@@ -373,7 +373,7 @@ impl SyntaxProvider for YamlSyntaxProvider {
             symbols,
             tree.root_node().has_error(),
         )
-        .with_source_witness(source.text)
+        .with_source_witness(source)
         .with_syntax_limits(limits))
     }
 
@@ -442,6 +442,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -741,6 +742,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 limits,
             )

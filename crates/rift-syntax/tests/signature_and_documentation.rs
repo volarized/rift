@@ -123,6 +123,7 @@ fn analyze(provider: &dyn rift_syntax::SyntaxProvider, text: &str) -> SyntaxDocu
             SyntaxSource {
                 path: &path(),
                 text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
             },
             SyntaxLimits::default(),
         )

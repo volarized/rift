@@ -80,6 +80,12 @@ pub fn content_digest(bytes: &[u8]) -> DocumentationDigest {
     DocumentationDigest(full)
 }
 
+/// Spells one file's identity key as the digest its documentation source records.
+#[must_use]
+pub fn file_identity_digest(identity: rift_core::FileDigest) -> DocumentationDigest {
+    DocumentationDigest(data_encoding::HEXLOWER.encode(identity.as_bytes()))
+}
+
 pub(super) fn canonical_digest(value: &impl Serialize) -> Result<DocumentationDigest, RiftError> {
     let encoded = canonical_json(value).map_err(|error| {
         errors::analysis::documentation_encoding_failed()
