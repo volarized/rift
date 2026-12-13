@@ -11,7 +11,7 @@ use rift_protocol::{
         EdgesInclude, SymbolEdgesResult,
     },
     occurrence::{OccurrenceCandidate, StoredOccurrence},
-    read::{EdgeProvider, Pagination, TraversalDirection},
+    read::{EdgeProvider, Pagination, TextRange, TraversalDirection},
     symbol_read::{SymbolBinding, SymbolCandidatesParams, SymbolUnavailableReason},
 };
 use rift_provider::{CandidateOccurrences, OccurrenceSelection, SymbolCandidateIdentity};
@@ -135,14 +135,34 @@ fn encoded(value: &impl serde::Serialize) -> Result<Vec<u8>, SymbolUnavailableRe
 
 /// Adds the owned records of `candidate` as grouped edges: its selected records and the
 /// competing claims at their uses, each grouped by its own target. Ownerless uses establish no
-/// source contribution and stay out of edge reads. Records that link several ranges of one
-/// occurrence give one entry at the widest range.
+/// source contribution and stay out of edge reads. Every record at one physical occurrence
+/// gives its entry at the widest range any record links to that occurrence, so the claims of
+/// several providers at one use name one range.
 fn project(
     candidate: &CandidateOccurrences,
     direction: TraversalDirection,
     include: EdgesInclude,
     adjacency: &mut Adjacency,
 ) -> Result<(), SymbolUnavailableReason> {
+    let occurrence = |record: &StoredOccurrence| {
+        (
+            record.source.without_range().to_string(),
+            record.key.clone(),
+        )
+    };
+    let mut widest = BTreeMap::<_, TextRange>::new();
+    for record in &candidate.records {
+        if let Some(range) = record.source.range() {
+            widest
+                .entry(occurrence(record))
+                .and_modify(|kept| {
+                    if width(range) > width(kept) {
+                        kept.clone_from(range);
+                    }
+                })
+                .or_insert_with(|| range.clone());
+        }
+    }
     for record in &candidate.records {
         let Some(owner) = &record.owner else {
             continue;
@@ -179,10 +199,18 @@ fn project(
         if include.providers {
             edge.providers.insert(record.provider);
         }
-        let entry = entry(record, &owner.source);
+        let source = match widest.get(&occurrence(record)) {
+            Some(range) => record
+                .source
+                .with_range(range.clone())
+                .map_err(|_| SymbolUnavailableReason::CorruptPublication)?,
+            None => record.source.clone(),
+        };
+        let entry = entry(record, &source, &owner.source);
+        let (unit, occurrence) = occurrence(record);
         let key = (
-            record.source.without_range().to_string(),
-            record.key.clone(),
+            unit,
+            occurrence,
             encoded(&(
                 &entry.target_source,
                 &entry.target_binding,
@@ -191,26 +219,18 @@ fn project(
                 &entry.producer,
             ))?,
         );
-        let wider = |kept: &EdgeEntry| width(&entry) > width(kept);
-        match entries.get(&key) {
-            Some(kept) if !wider(kept) => {}
-            _ => {
-                entries.insert(key, entry);
-            }
-        }
+        entries.entry(key).or_insert(entry);
     }
     Ok(())
 }
 
-fn width(entry: &EdgeEntry) -> u64 {
-    entry
-        .range
-        .as_ref()
-        .map_or(0, |range| range.end.saturating_sub(range.start))
+const fn width(range: &TextRange) -> u64 {
+    range.end.saturating_sub(range.start)
 }
 
-fn entry(record: &StoredOccurrence, from: &SourceAddress) -> EdgeEntry {
-    let local = record.source.without_range() == from.without_range();
+/// The entry of `record` at `occurrence`, relative to the owner at `from`.
+fn entry(record: &StoredOccurrence, occurrence: &SourceAddress, from: &SourceAddress) -> EdgeEntry {
+    let local = occurrence.without_range() == from.without_range();
     let target = &record.target;
     let (range, source) = match &target.scope {
         Some(scope)
@@ -225,8 +245,8 @@ fn entry(record: &StoredOccurrence, from: &SourceAddress) -> EdgeEntry {
     };
     let facts = binding(&target.candidate.binding);
     EdgeEntry {
-        range: local.then(|| record.source.range().cloned()).flatten(),
-        source: (!local).then(|| record.source.clone()),
+        range: local.then(|| occurrence.range().cloned()).flatten(),
+        source: (!local).then(|| occurrence.clone()),
         derivation: record.derivation,
         confidence: record.confidence,
         target_source: target.source.clone(),

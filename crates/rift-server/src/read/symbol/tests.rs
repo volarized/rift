@@ -1175,6 +1175,71 @@ fn engine_claims_compare_with_static_uses_at_one_call_site() -> TestResult {
     Ok(())
 }
 
+/// A static call occurrence publishes one claim, with its most specific kind.
+#[test]
+fn a_static_call_publishes_one_claim_of_kind_calls() -> TestResult {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        read::{EdgeKind, EdgeProvider, TraversalDirection},
+        symbol_read::SymbolCandidatesParams,
+    };
+    use std::collections::BTreeSet;
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export function parse() {}\nexport function busy() { parse(); }\n",
+    )?;
+    let service = build(directory.path())?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let symbol: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
+        "fqdn": "rift://symbol/typescript/index#busy",
+        "source": context.source(),
+        "binding": {}
+    }))?;
+    let selection = rift_provider::OccurrenceSelection {
+        symbol: symbol.clone(),
+        direction: TraversalDirection::Out,
+        providers: BTreeSet::new(),
+        kinds: BTreeSet::new(),
+    };
+    let publication = service
+        .index
+        .occurrence_publication(
+            &context,
+            &symbol,
+            &[TraversalDirection::Out],
+            &rift_index::ProviderClaims::default(),
+        )
+        .map_err(|reason| format!("{reason:?}"))?;
+    let read = service
+        .occurrence_read(&publication, &context, &selection)?
+        .map_err(|reason| format!("{reason:?}"))?;
+    let candidate = &read.candidates[0];
+    let parse = candidate
+        .portable
+        .iter()
+        .filter(|portable| portable.target.candidate.owner.as_str().ends_with("#parse"))
+        .collect::<Vec<_>>();
+    assert_eq!(parse.len(), 1, "{parse:?}");
+    assert_eq!(parse[0].kind, EdgeKind::Calls);
+    let claims = parse[0]
+        .records
+        .iter()
+        .map(|index| &candidate.records[*index])
+        .filter(|row| row.provider == EdgeProvider::Static)
+        .map(|row| (row.key.clone(), row.kind.clone()))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(claims.len(), 1, "{claims:?}");
+    Ok(())
+}
+
 /// An incoming read keeps a competing claim at a use that reaches the selected candidate, as
 /// its own edge beside the selected one.
 #[test]

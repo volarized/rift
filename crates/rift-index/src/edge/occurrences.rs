@@ -88,6 +88,7 @@ impl crate::WorkspaceIndex {
                 .edges_max()
                 .min(PublicationLimits::default().contributions_per_provider_max()),
             records: Vec::new(),
+            units: Vec::new(),
             repeats: BTreeMap::new(),
             reached: BTreeMap::new(),
             contested: None,
@@ -120,7 +121,7 @@ impl crate::WorkspaceIndex {
         let mut coverage = claims.coverage.clone();
         coverage.insert(EdgeProvider::Static, publication.complete);
         OccurrencePublication::new(
-            publication.records,
+            most_specific(publication.records, &publication.units),
             coverage,
             context.clone(),
             self.occurrence_evidence()?,
@@ -281,6 +282,8 @@ struct Publication<'a> {
     revision: u64,
     limit: usize,
     records: Vec<StoredOccurrence>,
+    /// The unit holding each record, by record position.
+    units: Vec<SourceUnitId>,
     /// Static uses already published per authored expression, callee range and kind.
     repeats: BTreeMap<(Coordinate, String, EdgeKind), usize>,
     /// Keys of the uses reaching a selected candidate, by unit.
@@ -481,6 +484,7 @@ impl<'a> Publication<'a> {
                 .map(|(_, owner)| Some(*owner))
                 .collect()
         };
+        let first = self.records.len();
         for ((_, target), scope) in &found.targets {
             let scope = scope
                 .as_ref()
@@ -511,8 +515,52 @@ impl<'a> Publication<'a> {
                 }
             }
         }
+        debug_assert_eq!(self.units.len(), first);
+        self.units.resize(self.records.len(), found.unit.clone());
         Ok(())
     }
+}
+
+/// Keeps, for each provider, physical occurrence and target candidate, only the claims of the
+/// most specific kind: a call is published as `calls`, not also as the read or reference of
+/// its callee, and an import as `imports`, not also as a reference.
+fn most_specific(records: Vec<StoredOccurrence>, units: &[SourceUnitId]) -> Vec<StoredOccurrence> {
+    let group = |index: usize, row: &StoredOccurrence| {
+        (
+            units[index].clone(),
+            row.key.clone(),
+            row.provider,
+            row.target.candidate.clone(),
+        )
+    };
+    let mut ranks = BTreeMap::new();
+    for (index, row) in records.iter().enumerate() {
+        let rank = specificity(row);
+        ranks
+            .entry(group(index, row))
+            .and_modify(|best: &mut u8| *best = (*best).max(rank))
+            .or_insert(rank);
+    }
+    records
+        .into_iter()
+        .enumerate()
+        .filter(|(index, row)| ranks.get(&group(*index, row)) == Some(&specificity(row)))
+        .map(|(_, row)| row)
+        .collect()
+}
+
+/// How specific a claim's kind is: a reference names a use, a read or write names its access,
+/// and every other kind names the relation itself.
+fn specificity(row: &StoredOccurrence) -> u8 {
+    row.kinds
+        .iter()
+        .map(|kind| match kind {
+            EdgeKind::References => 0,
+            EdgeKind::Reads | EdgeKind::Writes => 1,
+            _ => 2,
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// The coordinate of a span in a workspace unit, absent for another source.
