@@ -1,21 +1,21 @@
-//! `search`'s bounded edge `traversal` lane: a breadth-first walk from one seed symbol
-//! across `EdgeStore`'s edges, merged into `search`'s hit set. Extracted from `search`
-//! so that module stays below its size bound.
+//! `search`'s bounded edge `traversal` lane: a reach from one seed symbol over the
+//! candidate-bound occurrence claims of the snapshot and the language engine claims of the
+//! read, merged into `search`'s hit set. Extracted from `search` so that module stays below its
+//! size bound.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use rift_error::errors;
-use rift_index::TraversalWalk;
-use rift_index::{
-    Edge as IndexedEdge, EdgeStore, IndexedFile, PathMatcher, SymbolMatch, WorkspaceIndex,
-};
-use rift_protocol::identity::SymbolFqdn;
+use rift_index::{IndexedFile, OccurrenceFlowEvidence, PathMatcher, SymbolMatch, WorkspaceIndex};
+use rift_protocol::identity::{SourceAddress, SourceTarget, SymbolFqdn};
 use rift_protocol::read::{
-    Edge, EdgeKind, GraphHop, HopDirection, MatchedField, ReadWarning, SEARCH_TRAVERSAL_DEPTH_MAX,
-    SEARCH_TRAVERSAL_DEPTH_MIN, SEARCH_TRAVERSAL_KINDS_MAX, SearchHit, SearchHitTarget,
-    SearchTraversal, TraversalDirection,
+    Edge, EdgeKind, Extensions, GraphHop, HopDirection, MatchedField, ReadWarning,
+    SEARCH_TRAVERSAL_DEPTH_MAX, SEARCH_TRAVERSAL_DEPTH_MIN, SEARCH_TRAVERSAL_KINDS_MAX, SearchHit,
+    SearchHitTarget, SearchTraversal, SourceUnitId, SourceUnitSpan, TraversalDirection,
 };
+use rift_protocol::symbol_read::SymbolUnavailableReason;
+use rift_provider::traversal::{self, FlowFilter, FlowReachLimits, ReachedStep};
 use rift_ranking::IdentifierMatchClass;
 use rift_syntax::SyntaxSymbol;
 
@@ -52,35 +52,33 @@ pub(crate) fn validate_traversal(traversal: &SearchTraversal) -> Result<(), Rift
 
 /// The capability a refused walk names: nothing this workspace holds can answer it.
 ///
-/// A walk follows the edge store's edges and the incoming references or outgoing
-/// calls a configured language engine resolves. With an empty store and no engine answer
-/// for the seed, the walk has no edge source at all, and a resend of the same request
+/// A walk follows the candidate-bound claims of the snapshot and the incoming references or
+/// outgoing calls a configured language engine resolves. With no claim reached and no engine
+/// answer for the seed, the walk has no edge source at all, and a resend of the same request
 /// changes nothing.
 pub(crate) const TRAVERSAL_CAPABILITY: &str = "edge traversal (no language engine serves the seed)";
 
-/// Most distinct symbols one traversal may visit beyond `seed`. `EdgeStore`'s
-/// adjacency lists are themselves sorted, so a walk that breaches this bound stops
-/// discovering new symbols and truncates the same way on every call over the same graph.
+/// Most distinct symbols one traversal may visit beyond `seed`. The reach expands claims in
+/// sorted order, so a walk that breaches this bound stops discovering new symbols and
+/// truncates the same way on every call over the same claims.
 pub(crate) const TRAVERSAL_SYMBOLS_MAX: usize = 10_000;
 
-/// What one traversal lane reports beside the hits it merged: the coverage the request asked
-/// for that no provider populates, and whether the walk stopped at its syntax element bound.
-#[derive(Debug, Default)]
+/// What one traversal lane reports beside the hits it merged: whether the reach stopped at
+/// its symbol bound.
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TraversalReport {
-    pub(crate) coverage_missing: Option<ReadWarning>,
     pub(crate) truncated: bool,
 }
 
-/// Fourth hit-collection lane: a bounded edge walk from `seed`, merged into
-/// `results` alongside whatever the lexical and ranked lanes already placed there. Runs after
-/// them so a symbol also reached by the walk absorbs it instead of duplicating it.
+/// Fourth hit-collection lane: a bounded reach from `seed`, merged into `results` alongside
+/// whatever the lexical and ranked lanes already placed there. Runs after them so a symbol also
+/// reached by the walk absorbs it instead of duplicating it.
 ///
 /// # Errors
 ///
-/// Returns `not_found` naming a seed that resolves to neither an edge-store syntax element nor
-/// a lexical declaration, and [`RiftError`] naming the engine capability when the seed
-/// resolves but neither the edge store nor a configured language engine can answer
-/// for it.
+/// Returns `not_found` naming a seed that selects no candidate and no lexical declaration, and
+/// [`RiftError`] naming the engine capability when the seed reaches nothing and no configured
+/// language engine answered for it.
 pub(crate) fn collect_traversal_hits(
     reads: &ReadService,
     matcher: Option<&PathMatcher>,
@@ -90,30 +88,22 @@ pub(crate) fn collect_traversal_hits(
     payloads: HitPayloads,
     results: &mut Vec<SearchHit>,
 ) -> Result<TraversalReport, RiftError> {
-    let store = reads.edges();
-    let walked_seed = resolve_traversal_seed(reads, seed)?;
+    let reached = reach_symbols(reads, seed, traversal, references, TRAVERSAL_SYMBOLS_MAX)?;
+    if !reached.seeded && resolve_graph_symbol(reads.index(), seed)?.is_none() {
+        return errors::server::read_not_found()
+            .path(seed.as_str().to_owned())
+            .fail();
+    }
     // A dropped engine contribution answers with its warning: no resend of the same
     // request clears the condition, so a refusal would only hide what the warning names.
-    let adjacent = match traversal.direction {
-        TraversalDirection::In => store.incoming(&walked_seed),
-        TraversalDirection::Out => store.outgoing(&walked_seed),
-    };
-    let indexed = adjacent
-        .iter()
-        .any(|edge| traversal.kinds.is_empty() || traversal.kinds.contains(&edge.kind()));
-    if !indexed && !references.resolved(seed) && references.analysis_unavailable().is_none() {
+    if reached.discovered.is_empty()
+        && !references.resolved(seed)
+        && references.analysis_unavailable().is_none()
+    {
         return errors::server::read_unsupported()
             .capability(TRAVERSAL_CAPABILITY)
             .fail();
     }
-    let coverage_missing = edge_coverage_missing(traversal);
-    let walk = walk_traversal_with_references(
-        store,
-        &walked_seed,
-        traversal,
-        TRAVERSAL_SYMBOLS_MAX,
-        references,
-    );
     let merge = WalkMerge {
         matcher,
         root,
@@ -121,10 +111,183 @@ pub(crate) fn collect_traversal_hits(
         payloads,
         references,
     };
-    merge_walk_hits(reads, walk.discovered, merge, results)?;
+    merge_walk_hits(reads, reached.discovered, merge, results)?;
     Ok(TraversalReport {
-        coverage_missing,
-        truncated: walk.truncated,
+        truncated: reached.truncated,
+    })
+}
+
+/// The symbols one reach found from a seed, each with the hops of its shortest path.
+#[derive(Debug, Default)]
+pub(crate) struct SymbolReach {
+    /// Reached symbols other than the seed, nearest first.
+    pub(crate) discovered: Vec<(SymbolFqdn, Vec<GraphHop>)>,
+    /// Whether the seed selected an admitted candidate.
+    pub(crate) seeded: bool,
+    /// Whether the symbol bound cut the reach.
+    pub(crate) truncated: bool,
+}
+
+/// Reaches the symbols within `traversal.depth` of `seed` over the candidate-bound claims of
+/// this snapshot and the language engine claims of `references`, in `traversal`'s direction and
+/// kinds. A symbol keeps its shortest path; the seed is never reported. An outgoing walk also
+/// ends at each package declaration an engine call names, which the local index holds no
+/// candidate for.
+///
+/// # Errors
+/// Returns a context failure and claims that cannot be read.
+pub(crate) fn reach_symbols(
+    reads: &ReadService,
+    seed: &SymbolFqdn,
+    traversal: &SearchTraversal,
+    references: &EngineReferences,
+    symbols_max: usize,
+) -> Result<SymbolReach, RiftError> {
+    let (_, context) = reads.local_scope()?;
+    let evidence = match OccurrenceFlowEvidence::new(reads.index(), &context) {
+        Ok(evidence) => evidence,
+        Err(SymbolUnavailableReason::NoResultsFound) => return Ok(SymbolReach::default()),
+        Err(reason) => return Err(reach_failure(reason)),
+    };
+    let mut evidence = evidence
+        .with_claims(&references.claims())
+        .map_err(reach_failure)?;
+    let starts = evidence.fqdn_visits(seed).map_err(reach_failure)?;
+    let seeded = !starts.is_empty();
+    let filter = FlowFilter {
+        direction: traversal.direction,
+        kinds: traversal.kinds.iter().copied().collect(),
+    };
+    let depth = usize::try_from(traversal.depth).unwrap_or(usize::MAX);
+    let limits = FlowReachLimits {
+        depth_max: depth,
+        visits_max: symbols_max.saturating_add(starts.len()),
+    };
+    let reach = traversal::reach(starts, &mut evidence, limits, &filter).map_err(reach_failure)?;
+    if !reach.covered || !reach.stopped.is_empty() {
+        rift_tracing::warn!(
+            component = "server",
+            operation = "search.traversal",
+            symbol = %seed,
+            stopped = reach.stopped.len(),
+            "the traversal met uses without claims or with competing claims"
+        );
+    }
+    let mut known = BTreeSet::from([seed.clone()]);
+    let mut discovered = Vec::new();
+    for found in reach.reached {
+        let owner = found.visit.candidate.owner.clone();
+        if known.insert(owner.clone()) {
+            let path = found
+                .path
+                .iter()
+                .map(|step| graph_hop(step, traversal.direction))
+                .collect();
+            discovered.push((owner, path));
+        }
+    }
+    if traversal.direction == TraversalDirection::Out {
+        package_ends(
+            seed,
+            (traversal, depth),
+            references,
+            &mut known,
+            &mut discovered,
+        );
+    }
+    Ok(SymbolReach {
+        discovered,
+        seeded,
+        truncated: reach.bounded,
+    })
+}
+
+/// Adds the package declarations an engine call from the seed or a reached symbol ends at,
+/// one hop past that symbol's path, within the depth.
+fn package_ends(
+    seed: &SymbolFqdn,
+    (traversal, depth): (&SearchTraversal, usize),
+    references: &EngineReferences,
+    known: &mut BTreeSet<SymbolFqdn>,
+    discovered: &mut Vec<(SymbolFqdn, Vec<GraphHop>)>,
+) {
+    let mut ends = vec![(seed.clone(), Vec::new())];
+    ends.extend(
+        discovered
+            .iter()
+            .filter(|(_, path)| path.len() < depth)
+            .cloned(),
+    );
+    for (from, path) in ends {
+        for hop in references.outgoing(&from) {
+            let kept = traversal.kinds.is_empty()
+                || hop
+                    .edge
+                    .kinds
+                    .iter()
+                    .any(|kind| traversal.kinds.contains(kind));
+            if kept
+                && references.package_declaration(&hop.edge.to).is_some()
+                && known.insert(hop.edge.to.clone())
+            {
+                let mut path = path.clone();
+                path.push(hop.clone());
+                discovered.push((hop.edge.to.clone(), path));
+            }
+        }
+    }
+}
+
+fn reach_failure(reason: SymbolUnavailableReason) -> RiftError {
+    errors::server::read_unavailable()
+        .operation("search traversal")
+        .detail(format!(
+            "the occurrence claims could not be read: {reason:?}"
+        ))
+        .error()
+}
+
+/// One traversal step's wire edge from the claims of the physical occurrence the reach
+/// followed: the edge keeps its natural orientation, and an incoming step follows it backward.
+fn graph_hop(step: &ReachedStep, direction: TraversalDirection) -> GraphHop {
+    let (from, to, direction) = match direction {
+        TraversalDirection::Out => (&step.from, &step.to, HopDirection::Out),
+        TraversalDirection::In => (&step.to, &step.from, HopDirection::In),
+    };
+    let first = &step.claims[0];
+    let providers = step
+        .claims
+        .iter()
+        .filter(|claim| claim.source == first.source && claim.key == first.key)
+        .map(|claim| claim.provider)
+        .collect();
+    GraphHop {
+        edge: Edge {
+            from: from.candidate.owner.clone(),
+            kind: step.kind.clone(),
+            kinds: first.kinds.clone(),
+            to: to.candidate.owner.clone(),
+            occurrence: unit_span(&first.source),
+            target_source: first.target.source.as_ref().and_then(unit_span),
+            target_revision: None,
+            providers,
+            derivation: first.derivation,
+            confidence: first.confidence,
+            producer: first.producer.clone(),
+            extensions: Extensions::default(),
+        },
+        direction,
+    }
+}
+
+/// The project unit span of a local source address with a range.
+fn unit_span(source: &SourceAddress) -> Option<SourceUnitSpan> {
+    let (SourceTarget::Path(path), Some(range)) = (source.target(), source.range()) else {
+        return None;
+    };
+    Some(SourceUnitSpan {
+        unit: SourceUnitId::project(path),
+        range: range.clone(),
     })
 }
 
@@ -167,7 +330,7 @@ pub(crate) fn merge_walk_hits(
             {
                 results.push(package_traversal_hit(declaration, path));
             }
-            // Any other graph syntax element with no lexical declaration in this snapshot: the store
+            // Any other reached symbol with no lexical declaration in this snapshot: its claim
             // outlived the file it was built from. Skipping it is the same choice
             // `merge_symbol_hit` makes for a ranked unit whose declaration is likewise gone.
             continue;
@@ -180,94 +343,12 @@ pub(crate) fn merge_walk_hits(
     Ok(())
 }
 
-/// Whether this snapshot can start a walk at `identity`: an edge-store syntax element, or a
-/// lexical declaration the store simply holds no edge for. A real, isolated declaration is
-/// walkable; its walk finds nothing.
-pub(crate) fn walkable(reads: &ReadService, identity: &SymbolFqdn) -> Result<bool, RiftError> {
-    let store = reads.edges();
-    Ok(!store.outgoing(identity).is_empty()
-        || !store.incoming(identity).is_empty()
-        || resolve_graph_symbol(reads.index(), identity)?.is_some())
-}
-
-/// The edge coverage `traversal` asks for that no lane populates: the requested
-/// kinds outside every lane's image.
-///
-/// Answers `None` when every requested kind has a lane: an empty answer then means the
-/// walk ran and the seed has no neighbor under the request.
-pub(crate) fn edge_coverage_missing(traversal: &SearchTraversal) -> Option<ReadWarning> {
-    edge_coverage_warning(unproducible_kinds(&traversal.kinds, traversal.direction))
-}
-
 /// The kind a language engine's hops carry in `direction`: an incoming hop is a
 /// reference the engine resolved, and an outgoing hop is a call its call hierarchy names.
 pub(crate) fn engine_kind(direction: TraversalDirection) -> EdgeKind {
     match direction {
         TraversalDirection::In => EdgeKind::References,
         TraversalDirection::Out => EdgeKind::Calls,
-    }
-}
-
-/// The edge kinds a lane populates for a walk in `direction`.
-///
-/// The language engine lane alone produces edges, [`engine_kind`] of the direction. No
-/// provider publishes a resolved reference into the index, so the store holds no edge of
-/// any other kind.
-pub(crate) fn produced_edge_kinds(direction: TraversalDirection) -> BTreeSet<EdgeKind> {
-    BTreeSet::from([engine_kind(direction)])
-}
-
-/// The requested kinds no lane populates, in the request's own order, deduplicated.
-///
-/// An empty `requested` list asks for every kind the walk can follow, so it names no gap.
-///
-/// `validate_traversal` refuses a list longer than `SEARCH_TRAVERSAL_KINDS_MAX` before this
-/// runs, which bounds both the scan and the deduplication it carries.
-pub(crate) fn unproducible_kinds(
-    requested: &[EdgeKind],
-    direction: TraversalDirection,
-) -> Vec<EdgeKind> {
-    let produced = produced_edge_kinds(direction);
-    let mut missing: Vec<EdgeKind> = Vec::new();
-    for kind in requested {
-        if !produced.contains(kind) && !missing.contains(kind) {
-            missing.push(*kind);
-        }
-    }
-    missing
-}
-
-/// The `edge_coverage_missing` warning naming the kinds no lane populates, or
-/// `None` when `kinds` names no gap.
-pub(crate) fn edge_coverage_warning(kinds: Vec<EdgeKind>) -> Option<ReadWarning> {
-    let detail = kind_gap_clause(&kinds)?;
-    Some(ReadWarning::EdgeCoverageMissing { kinds, detail })
-}
-
-/// The detail clause for a kind gap, naming each kind in its wire spelling.
-fn kind_gap_clause(kinds: &[EdgeKind]) -> Option<String> {
-    let named: Vec<String> = kinds.iter().map(|kind| kind.as_ref().to_owned()).collect();
-    let (subject, reference) = match named.len() {
-        0 => return None,
-        1 => ("kind", "it"),
-        _ => ("kinds", "them"),
-    };
-    Some(format!(
-        "no lane populates the requested {subject} {named}, so the walk followed no edge \
-         under {reference}",
-        named = named.join(", "),
-    ))
-}
-
-/// Resolves a traversal's `seed`, refusing `not_found` naming it when the identity exists
-/// neither as an edge-store syntax element nor as a lexical declaration.
-fn resolve_traversal_seed(reads: &ReadService, seed: &SymbolFqdn) -> Result<SymbolFqdn, RiftError> {
-    if walkable(reads, seed)? {
-        Ok(seed.clone())
-    } else {
-        errors::server::read_not_found()
-            .path(seed.as_str().to_owned())
-            .fail()
     }
 }
 
@@ -295,164 +376,6 @@ pub(crate) fn traversal_truncation_warning() -> ReadWarning {
              narrow kinds, lower depth, or start from a less-connected seed to walk \
              the rest"
         ),
-    }
-}
-
-/// Traversal under an explicit symbol cap for deterministic truncation tests.
-#[cfg(test)]
-fn walk_traversal_capped(
-    store: &EdgeStore,
-    seed: &SymbolFqdn,
-    traversal: &SearchTraversal,
-    symbols_max: usize,
-) -> TraversalWalk {
-    walk_traversal_with_references(
-        store,
-        seed,
-        traversal,
-        symbols_max,
-        &EngineReferences::default(),
-    )
-}
-
-/// Walks `store` breadth-first from `seed`, honoring `traversal`'s kind filter and depth
-/// bound. BFS visits each symbol at its shortest path first and never requeues a symbol
-/// already discovered, so every returned path is the shortest one `store` has to it.
-///
-/// The walk never reports `seed` itself, since `SearchTraversal.seed` states the seed is
-/// never a hit. One `symbols_max` budget covers the whole walk.
-pub(crate) fn walk_traversal_with_references(
-    store: &EdgeStore,
-    seed: &SymbolFqdn,
-    traversal: &SearchTraversal,
-    symbols_max: usize,
-    references: &EngineReferences,
-) -> TraversalWalk {
-    rift_index::walk_traversal_capped(seed, traversal, symbols_max, |current, direction| {
-        combined_edges(store, current, references, direction)
-            .into_iter()
-            .filter(|edge| edge.eligible(&traversal.kinds))
-            .filter_map(|edge| edge.next().map(|next| (next, edge.hop())))
-    })
-}
-
-enum TraversalEdge<'edge> {
-    Indexed(&'edge IndexedEdge, HopDirection),
-    Confirmed(&'edge IndexedEdge, Vec<&'edge GraphHop>),
-    Resolved(Vec<&'edge GraphHop>),
-}
-
-impl TraversalEdge<'_> {
-    fn eligible(&self, kinds: &[EdgeKind]) -> bool {
-        if kinds.is_empty() {
-            return true;
-        }
-        match self {
-            Self::Indexed(edge, _) | Self::Confirmed(edge, _) => kinds.contains(&edge.kind()),
-            Self::Resolved(hops) => hops[0].edge.kinds.iter().any(|kind| kinds.contains(kind)),
-        }
-    }
-
-    fn next(&self) -> Option<SymbolFqdn> {
-        match self {
-            Self::Indexed(edge, HopDirection::Out) => Some(edge.to().clone()),
-            Self::Indexed(edge, HopDirection::In) => Some(edge.from().clone()),
-            Self::Confirmed(edge, resolved) => match resolved[0].direction {
-                HopDirection::Out => Some(edge.to().clone()),
-                HopDirection::In => Some(edge.from().clone()),
-            },
-            Self::Resolved(hops) => {
-                let hop = hops[0];
-                let next = match hop.direction {
-                    HopDirection::Out => &hop.edge.to,
-                    HopDirection::In => &hop.edge.from,
-                };
-                SymbolFqdn::parse(next.as_str()).ok()
-            }
-        }
-    }
-
-    fn hop(&self) -> GraphHop {
-        let (mut hop, analyses) = match self {
-            Self::Indexed(edge, direction) => return graph_hop(edge, *direction),
-            Self::Confirmed(edge, analyses) => {
-                let mut hop = graph_hop(edge, analyses[0].direction);
-                hop.edge.derivation = analyses[0].edge.derivation;
-                (hop, analyses)
-            }
-            Self::Resolved(analyses) => ((*analyses[0]).clone(), analyses),
-        };
-        for analysis in analyses {
-            if hop.edge.identity() == analysis.edge.identity() {
-                hop.edge.providers.extend(&analysis.edge.providers);
-            }
-        }
-        hop
-    }
-}
-
-/// Borrows graph edges until the walk selects a new symbol, preserving indexed occurrences.
-///
-/// A walk follows the edges of `direction` at `current`: the store's own edges, and the
-/// hops a language engine resolved for this read, incoming references or outgoing calls.
-/// A store edge an engine also named is reported once, as the engine's confirmation of it.
-fn combined_edges<'edge>(
-    store: &'edge EdgeStore,
-    current: &SymbolFqdn,
-    references: &'edge EngineReferences,
-    direction: TraversalDirection,
-) -> Vec<TraversalEdge<'edge>> {
-    let (engine_hops, stored, hop_direction) = match direction {
-        TraversalDirection::In => (
-            references.incoming(current),
-            store.incoming(current),
-            HopDirection::In,
-        ),
-        TraversalDirection::Out => (
-            references.outgoing(current),
-            store.outgoing(current),
-            HopDirection::Out,
-        ),
-    };
-    let neighbor = |edge: &'edge Edge| match hop_direction {
-        HopDirection::In => edge.from.as_str(),
-        HopDirection::Out => edge.to.as_str(),
-    };
-    let mut resolved = BTreeMap::<_, Vec<_>>::new();
-    for hop in engine_hops {
-        resolved.entry(neighbor(&hop.edge)).or_default().push(hop);
-    }
-    let kind = engine_kind(direction);
-    let mut edges = Vec::new();
-    for edge in stored {
-        let stored_neighbor = match hop_direction {
-            HopDirection::In => edge.from(),
-            HopDirection::Out => edge.to(),
-        };
-        let confirmed = (edge.kind() == kind)
-            .then(|| resolved.remove(stored_neighbor.as_str()))
-            .flatten();
-        edges.push(match confirmed {
-            Some(hop) => TraversalEdge::Confirmed(edge, hop),
-            None => TraversalEdge::Indexed(edge, hop_direction),
-        });
-    }
-    let mut grouped = BTreeMap::<_, Vec<_>>::new();
-    for hop in resolved.into_values().flatten() {
-        grouped.entry(hop.edge.identity()).or_default().push(hop);
-    }
-    edges.extend(grouped.into_values().map(TraversalEdge::Resolved));
-    edges
-}
-
-/// Builds one traversal step's wire edge from the edge it followed. `EdgeStore`
-/// retains only a reference's portable kind, not the provider's original exact kind, so
-/// `kind` is the kind's own serde spelling: the binding lane's exact kind IS its portable
-/// kind spelling, the least invented value this lane can honestly report.
-fn graph_hop(edge: &IndexedEdge, direction: HopDirection) -> GraphHop {
-    GraphHop {
-        edge: edge.to_protocol().into(),
-        direction,
     }
 }
 
@@ -539,159 +462,25 @@ fn absorb_traversal_match(existing: &mut SearchHit, path: Vec<GraphHop>, distanc
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::error::Error;
     use std::fs;
-    use std::sync::Arc;
 
     use rift_core::{LanguageFileSelections, SourceVisibility};
-    use rift_index::{EdgeStore, WorkspaceIndexLimits};
+    use rift_index::WorkspaceIndexLimits;
     use rift_protocol::configuration::HistoryConfiguration;
     use rift_protocol::read::{
-        EdgeDerivation, EdgeKind, ExactKind, Extensions, MatchedField, ReadWarning,
-        SearchHitTarget, SearchParams, SearchResult, SearchTraversal, TraversalDirection,
-    };
-    use rift_provider::{
-        NormalizedGraph, Normalizer, ProviderPublication, PublicationLimits, PublicationSet,
+        EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, HopDirection, MatchedField,
+        ReadWarning, SearchHitTarget, SearchParams, SearchTraversal, TraversalDirection,
     };
     use serde_json::json;
     use tempfile::TempDir;
 
-    use super::{
-        Edge, EngineReferences, GraphHop, SymbolFqdn, TRAVERSAL_SYMBOLS_MAX, walk_traversal_capped,
-    };
+    use super::{Edge, EngineReferences, GraphHop, SymbolFqdn, TRAVERSAL_SYMBOLS_MAX};
     use crate::read::ReadService;
     use crate::search::StoreAnswer;
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
-    // -- `walk_traversal` fixture: a small synthetic edge graph, built through the
-    // same public Contribution/NormalizedGraph API `EdgeStore`'s own tests use, so
-    // the walk's direction, kind, depth, and shortest-path behavior is proven without
-    // depending on what a real syntax provider happens to classify a reference as.
-    //
-    //   root --calls--> branch_a --calls--> leaf
-    //   root --calls--> branch_b --calls--> leaf
-    //   root --imports--> helper
-
-    fn graph_provider(value: &str) -> rift_core::ProviderId {
-        rift_core::ProviderId::new(value).expect("fixture provider identity")
-    }
-
-    fn graph_source_unit(path: &str) -> rift_core::SourceUnitId {
-        rift_core::SourceUnitId::new(
-            rift_core::SourceResolverId::new("project").expect("fixture resolver identity"),
-            rift_core::SourcePath::new(path).expect("fixture source path"),
-        )
-        .expect("fixture source unit")
-    }
-
-    fn graph_binding(path: &str, start: u64, end: u64) -> rift_core::DeclarationBinding {
-        rift_core::DeclarationBinding::new(
-            graph_source_unit(path),
-            rift_core::SourceRange::new(start, end).expect("fixture range"),
-        )
-    }
-
-    fn graph_exact() -> rift_core::SourceApplicability {
-        rift_core::SourceApplicability::Exact {
-            source_revision: rift_core::SourceRevision::new(1).expect("fixture source revision"),
-            tree_revision: rift_core::TreeRevision::new(1).expect("fixture tree revision"),
-        }
-    }
-
-    fn graph_authored_origin() -> rift_core::ContributionOrigin {
-        rift_core::ContributionOrigin::new(
-            Some(rift_core::SourceLocation::Project { package: None }),
-            rift_core::SourceKind::Authored,
-        )
-        .expect("fixture origin")
-    }
-
-    /// One definition contribution: an established identity, anchored at `range` in
-    /// `lib.rs`.
-    fn graph_definition(
-        symbol: &str,
-        identity: &str,
-        range: (u64, u64),
-    ) -> rift_core::Contribution {
-        let facts = rift_core::PortableSymbolFacts::new(
-            rift_core::Language {
-                name: "rust".to_owned(),
-                dialect: None,
-            },
-            identity,
-            identity,
-            rift_core::ExactKind("function".to_owned()),
-        );
-        rift_core::Contribution::builder(
-            rift_core::ContributionKey::new(
-                graph_provider("syntax"),
-                rift_core::ProviderRevision::new(1).expect("fixture provider revision"),
-                rift_core::ProviderSymbolId::new(symbol).expect("fixture provider symbol"),
-            ),
-            graph_exact(),
-            facts,
-            graph_authored_origin(),
-        )
-        .source(graph_binding("lib.rs", range.0, range.1))
-        .identity_anchor(
-            rift_protocol::identity::SymbolFqdn::parse(identity).expect("fixture identity"),
-        )
-        .build()
-        .expect("fixture definition contribution")
-    }
-
-    /// One reference-only contribution: `occurrence` sits inside its enclosing definition's
-    /// range, so `walk_traversal_with_references`'s store carries the edge it produces.
-    fn graph_reference(
-        key_symbol: &str,
-        occurrence: rift_core::DeclarationBinding,
-        role: rift_core::ReferenceRole,
-        target: &str,
-    ) -> rift_core::Contribution {
-        let target = rift_core::ContributionReference::new(
-            graph_provider("syntax"),
-            rift_core::ProviderSymbolId::new(target).expect("fixture target symbol"),
-        );
-        let semantic = rift_core::SemanticReference::new(occurrence, role, vec![target])
-            .expect("fixture semantic reference");
-        rift_core::Contribution::fact_builder(
-            rift_core::ContributionKey::new(
-                graph_provider("syntax"),
-                rift_core::ProviderRevision::new(1).expect("fixture provider revision"),
-                rift_core::ProviderSymbolId::new(key_symbol).expect("fixture provider symbol"),
-            ),
-            graph_exact(),
-            graph_authored_origin(),
-        )
-        .references(vec![semantic])
-        .build()
-        .expect("fixture reference contribution")
-    }
-
-    fn graph_normalized(contributions: Vec<rift_core::Contribution>) -> NormalizedGraph {
-        let publication = ProviderPublication::new(
-            graph_provider("syntax"),
-            rift_core::ProviderRevision::new(1).expect("fixture provider revision"),
-            contributions,
-            PublicationLimits::default(),
-        )
-        .expect("fixture publication");
-        let publications = Arc::new(
-            PublicationSet::empty(PublicationLimits::default())
-                .replaced(publication)
-                .expect("fixture publication set"),
-        );
-        Normalizer::normalize(
-            rift_core::IndexRevision::new(1).expect("fixture index revision"),
-            rift_core::SourceRevision::new(1).expect("fixture source revision"),
-            rift_core::TreeRevision::new(1).expect("fixture tree revision"),
-            &publications,
-            None,
-        )
-        .expect("fixture normalized graph")
-    }
 
     pub(crate) fn graph_identity(name: &str) -> String {
         rift_protocol::identity::SymbolFqdn::new(
@@ -708,215 +497,6 @@ pub(crate) mod tests {
         .to_owned()
     }
 
-    fn graph_symbol_fqdn(text: &str) -> SymbolFqdn {
-        SymbolFqdn::parse(text).expect("fixture symbol FQDN")
-    }
-
-    /// `root` calls `branch_a` and `branch_b`, each of which calls `leaf`; `root` also
-    /// imports `helper` directly, so one hop from `root` mixes a `calls` pair with one
-    /// `imports` edge.
-    pub(crate) fn call_graph_store() -> EdgeStore {
-        let contributions = vec![
-            graph_definition("root", graph_identity("root").as_str(), (0, 40)),
-            graph_definition("branch_a", graph_identity("branch_a").as_str(), (40, 80)),
-            graph_definition("branch_b", graph_identity("branch_b").as_str(), (80, 120)),
-            graph_definition("leaf", graph_identity("leaf").as_str(), (120, 160)),
-            graph_definition("helper", graph_identity("helper").as_str(), (160, 200)),
-            graph_reference(
-                "root_calls_branch_a",
-                graph_binding("lib.rs", 5, 10),
-                rift_core::ReferenceRole::Call,
-                "branch_a",
-            ),
-            graph_reference(
-                "root_calls_branch_b",
-                graph_binding("lib.rs", 15, 20),
-                rift_core::ReferenceRole::Call,
-                "branch_b",
-            ),
-            graph_reference(
-                "root_imports_helper",
-                graph_binding("lib.rs", 25, 30),
-                rift_core::ReferenceRole::Import,
-                "helper",
-            ),
-            graph_reference(
-                "branch_a_calls_leaf",
-                graph_binding("lib.rs", 45, 50),
-                rift_core::ReferenceRole::Call,
-                "leaf",
-            ),
-            graph_reference(
-                "branch_b_calls_leaf",
-                graph_binding("lib.rs", 85, 90),
-                rift_core::ReferenceRole::Call,
-                "leaf",
-            ),
-        ];
-        EdgeStore::build(&graph_normalized(contributions))
-    }
-
-    /// A recursive declaration: `loop_fn` calls itself, so the walk meets its own seed.
-    fn recursive_store() -> EdgeStore {
-        let contributions = vec![
-            graph_definition("loop_fn", graph_identity("loop_fn").as_str(), (0, 40)),
-            graph_definition("caller", graph_identity("caller").as_str(), (40, 80)),
-            graph_reference(
-                "loop_fn_calls_loop_fn",
-                graph_binding("lib.rs", 5, 10),
-                rift_core::ReferenceRole::Call,
-                "loop_fn",
-            ),
-            graph_reference(
-                "caller_calls_loop_fn",
-                graph_binding("lib.rs", 45, 50),
-                rift_core::ReferenceRole::Call,
-                "loop_fn",
-            ),
-        ];
-        EdgeStore::build(&graph_normalized(contributions))
-    }
-
-    fn traversal_request(seed: &SymbolFqdn, depth: u64, kinds: Vec<EdgeKind>) -> SearchTraversal {
-        SearchTraversal {
-            seed: Some(
-                rift_protocol::identity::SymbolFqdn::parse(seed.as_str())
-                    .expect("canonical symbol FQDN"),
-            ),
-            direction: TraversalDirection::In,
-            kinds,
-            depth,
-            to: None,
-        }
-    }
-
-    #[test]
-    fn walk_traversal_incoming_walks_edges_backward_and_keeps_their_natural_orientation() {
-        let store = call_graph_store();
-        let leaf = graph_symbol_fqdn(graph_identity("leaf").as_str());
-        let request = traversal_request(&leaf, 1, vec![]);
-        let discovered =
-            walk_traversal_capped(&store, &leaf, &request, TRAVERSAL_SYMBOLS_MAX).discovered;
-        let reached: Vec<&str> = discovered.iter().map(|(id, _)| id.as_str()).collect();
-        assert_eq!(
-            reached,
-            [
-                graph_identity("branch_a").as_str(),
-                graph_identity("branch_b").as_str(),
-            ]
-        );
-        for (reached_id, path) in &discovered {
-            assert_eq!(path.len(), 1);
-            assert_eq!(path[0].direction, super::HopDirection::In);
-            // The edge's own `from`/`to` stay in their stored orientation: walking backward
-            // never swaps them.
-            assert_eq!(path[0].edge.from.as_str().to_owned(), reached_id.as_str());
-            assert_eq!(path[0].edge.to.as_str().to_owned(), leaf.as_str());
-        }
-    }
-
-    #[test]
-    fn walk_traversal_kind_filter_keeps_only_the_named_kinds() {
-        let store = call_graph_store();
-        let helper = graph_symbol_fqdn(graph_identity("helper").as_str());
-        let reached = |kinds: Vec<EdgeKind>| {
-            let request = traversal_request(&helper, 1, kinds);
-            walk_traversal_capped(&store, &helper, &request, TRAVERSAL_SYMBOLS_MAX)
-                .discovered
-                .into_iter()
-                .map(|(id, _)| id.as_str().to_owned())
-                .collect::<Vec<String>>()
-        };
-        assert_eq!(
-            reached(vec![EdgeKind::Imports]),
-            [graph_identity("root").as_str()],
-            "the one edge arriving at helper is an imports edge"
-        );
-        assert!(
-            reached(vec![EdgeKind::Calls]).is_empty(),
-            "a calls filter follows no imports edge"
-        );
-    }
-
-    /// `root` is two hops from `leaf` up either branch; the walk keeps it once, at its
-    /// shortest path, and `depth` 2 stops before a third hop could reach anything beyond it.
-    #[test]
-    fn walk_traversal_depth_bound_and_shortest_path_win_together() {
-        let store = call_graph_store();
-        let leaf = graph_symbol_fqdn(graph_identity("leaf").as_str());
-        let request = traversal_request(&leaf, 2, vec![]);
-        let discovered =
-            walk_traversal_capped(&store, &leaf, &request, TRAVERSAL_SYMBOLS_MAX).discovered;
-        let root_hits: Vec<_> = discovered
-            .iter()
-            .filter(|(id, _)| id.as_str() == graph_identity("root").as_str())
-            .collect();
-        assert_eq!(
-            root_hits.len(),
-            1,
-            "root is reachable via two branches but must appear once: {discovered:?}"
-        );
-        assert_eq!(root_hits[0].1.len(), 2, "root's shortest path is two hops");
-        assert_eq!(
-            discovered.len(),
-            3,
-            "branch_a, branch_b (depth 1) and root (depth 2), nothing past depth 2: \
-             {discovered:?}"
-        );
-    }
-
-    /// An explicit low cap truncates discovery deterministically, the way
-    /// `EdgeStore::build_capped` truncates edges: already-enqueued syntax elements still drain,
-    /// but no new syntax element is discovered once the budget is spent.
-    #[test]
-    fn walk_traversal_capped_stops_discovering_new_symbols_past_its_bound() {
-        let store = call_graph_store();
-        let leaf = graph_symbol_fqdn(graph_identity("leaf").as_str());
-        let request = traversal_request(&leaf, 2, vec![]);
-        let walk = walk_traversal_capped(&store, &leaf, &request, 2);
-        assert!(
-            walk.truncated,
-            "a walk stopped by its bound reports the truncation"
-        );
-        let discovered = walk.discovered;
-        assert_eq!(
-            discovered.len(),
-            2,
-            "a cap of 2 must discover exactly 2 new symbols: {discovered:?}"
-        );
-        let reached: Vec<&str> = discovered.iter().map(|(id, _)| id.as_str()).collect();
-        assert_eq!(
-            reached,
-            [
-                graph_identity("branch_a").as_str(),
-                graph_identity("branch_b").as_str(),
-            ],
-            "the store's own sorted order makes the first two discoveries deterministic"
-        );
-    }
-
-    /// A `traversal` request names one seed, and that seed is never a hit however the walk
-    /// reaches it - here through the incoming edge of its own outgoing neighbor.
-    #[test]
-    fn walk_traversal_named_seed_is_never_reported_however_the_walk_reaches_it() {
-        let store = recursive_store();
-        let loop_fn = graph_symbol_fqdn(graph_identity("loop_fn").as_str());
-        let request = traversal_request(&loop_fn, 2, vec![]);
-        let discovered =
-            walk_traversal_capped(&store, &loop_fn, &request, TRAVERSAL_SYMBOLS_MAX).discovered;
-
-        let reached: Vec<&str> = discovered.iter().map(|(id, _)| id.as_str()).collect();
-        assert_eq!(
-            reached,
-            [graph_identity("caller").as_str()],
-            "a declaration that calls itself still reaches its caller: {reached:?}"
-        );
-        assert!(
-            !reached.contains(&loop_fn.as_str()),
-            "the named seed stays out of its own walk: {reached:?}"
-        );
-    }
-
     #[test]
     fn traversal_truncation_warning_names_the_bound_it_hit() {
         let warning = super::traversal_truncation_warning();
@@ -928,124 +508,6 @@ pub(crate) mod tests {
             detail.contains(&TRAVERSAL_SYMBOLS_MAX.to_string()),
             "the detail names the bound: {detail}"
         );
-    }
-
-    /// An empty `kinds` list asks for every kind the walk can follow, and the one kind
-    /// the engine lane populates names no gap.
-    #[test]
-    fn unproducible_kinds_names_nothing_for_an_empty_or_fully_produced_list() {
-        assert!(super::unproducible_kinds(&[], TraversalDirection::In).is_empty());
-        assert!(
-            super::unproducible_kinds(&[EdgeKind::References], TraversalDirection::In).is_empty()
-        );
-    }
-
-    /// The engine lane resolves references incoming and calls outgoing, so every other
-    /// kind names a gap.
-    #[test]
-    fn produced_edge_kinds_hold_the_engine_kind_of_the_direction() {
-        assert_eq!(
-            super::produced_edge_kinds(TraversalDirection::In),
-            std::collections::BTreeSet::from([EdgeKind::References])
-        );
-        assert_eq!(
-            super::produced_edge_kinds(TraversalDirection::Out),
-            std::collections::BTreeSet::from([EdgeKind::Calls])
-        );
-        assert_eq!(
-            super::unproducible_kinds(
-                &[EdgeKind::References, EdgeKind::Calls],
-                TraversalDirection::Out
-            ),
-            [EdgeKind::References]
-        );
-    }
-
-    /// The gap lists exactly the requested kinds no lane populates, keeping the request's
-    /// own order, and never the produced ones beside them.
-    #[test]
-    fn unproducible_kinds_keeps_only_the_unproduced_ones_in_request_order() {
-        assert_eq!(
-            super::unproducible_kinds(
-                &[
-                    EdgeKind::Implements,
-                    EdgeKind::References,
-                    EdgeKind::Extends,
-                ],
-                TraversalDirection::In
-            ),
-            [EdgeKind::Implements, EdgeKind::Extends]
-        );
-        assert_eq!(
-            super::unproducible_kinds(
-                &[EdgeKind::Extends, EdgeKind::Implements,],
-                TraversalDirection::In
-            ),
-            [EdgeKind::Extends, EdgeKind::Implements]
-        );
-    }
-
-    /// A caller repeating one kind gets it named once: the warning reports the set that
-    /// has no provider, not the request's own repetition.
-    #[test]
-    fn unproducible_kinds_names_a_repeated_kind_once() {
-        assert_eq!(
-            super::unproducible_kinds(
-                &[
-                    EdgeKind::Implements,
-                    EdgeKind::Implements,
-                    EdgeKind::Extends,
-                    EdgeKind::Implements,
-                ],
-                TraversalDirection::In
-            ),
-            [EdgeKind::Implements, EdgeKind::Extends]
-        );
-    }
-
-    #[test]
-    fn edge_coverage_warning_is_absent_when_no_kind_names_a_gap() {
-        assert!(super::edge_coverage_warning(Vec::new()).is_none());
-    }
-
-    /// A kind gap names each unproduced kind in its wire spelling.
-    #[test]
-    fn edge_coverage_warning_names_every_unproduced_kind() {
-        let gap = vec![EdgeKind::Implements, EdgeKind::Extends];
-        assert_eq!(
-            super::edge_coverage_warning(gap.clone()),
-            Some(ReadWarning::EdgeCoverageMissing {
-                kinds: gap,
-                detail: "no lane populates the requested kinds implements, extends, so \
-                         the walk followed no edge under them"
-                    .to_owned(),
-            })
-        );
-    }
-
-    /// One unproduced kind names itself in the singular.
-    #[test]
-    fn edge_coverage_warning_names_one_unproduced_kind_in_the_singular() {
-        assert_eq!(
-            super::edge_coverage_warning(vec![EdgeKind::Implements]),
-            Some(ReadWarning::EdgeCoverageMissing {
-                kinds: vec![EdgeKind::Implements],
-                detail: "no lane populates the requested kind implements, so the walk \
-                         followed no edge under it"
-                    .to_owned(),
-            })
-        );
-    }
-
-    #[test]
-    fn walk_traversal_from_an_edgeless_seed_finds_nothing() {
-        let store = call_graph_store();
-        let root = graph_symbol_fqdn(graph_identity("root").as_str());
-        // `root` has outgoing edges, and nothing arrives at it.
-        let request = traversal_request(&root, 2, vec![]);
-        let discovered =
-            walk_traversal_capped(&store, &root, &request, TRAVERSAL_SYMBOLS_MAX).discovered;
-        assert!(discovered.is_empty(), "{discovered:?}");
     }
 
     // -- End-to-end `ReadService::search_with_references` coverage: capability refusal,
@@ -1356,20 +818,9 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// The one `edge_coverage_missing` warning `result` carries, or `None` when it
-    /// carries no warning at all or more than one.
-    fn coverage_warning(result: &SearchResult) -> Option<&ReadWarning> {
-        result
-            .warnings
-            .first()
-            .filter(|_| result.warnings.len() == 1)
-            .filter(|warning| matches!(warning, ReadWarning::EdgeCoverageMissing { .. }))
-    }
-
-    /// An empty answer over a produced kind stays bare, so the warning keeps naming an
-    /// absent lane alone.
+    /// A walk within its bounds answers with no warning.
     #[test]
-    fn search_traversal_over_a_produced_kind_carries_no_coverage_warning() -> TestResult {
+    fn search_traversal_within_its_bounds_carries_no_warning() -> TestResult {
         let (_directory, service, references) = live_reference_graph_fixture()?;
         let request = json!({
             "traversal": {
@@ -1384,35 +835,6 @@ pub(crate) mod tests {
             &references,
         )?;
         assert!(result.warnings.is_empty(), "{:#?}", result.warnings);
-        Ok(())
-    }
-
-    /// `implements` reaches no lane, so the walk could not have answered it. The produced
-    /// `references` beside it still answers, and the warning names the one gap.
-    #[test]
-    fn search_traversal_over_an_unproduced_kind_warns_edge_coverage_missing() -> TestResult {
-        let (_directory, service, references) = live_reference_graph_fixture()?;
-        let request = json!({
-            "traversal": {
-                "seed": graph_identity("leaf").as_str(),
-                "kinds": ["implements", "references"]
-            }
-        });
-        let params: SearchParams = serde_json::from_value(request)?;
-        let result = service.search_with_references(
-            &params,
-            &StoreAnswer::identifier_only(),
-            &references,
-        )?;
-        assert!(
-            coverage_warning(&result).is_some_and(|warning| matches!(
-                warning,
-                ReadWarning::EdgeCoverageMissing { kinds, .. }
-                    if *kinds == [EdgeKind::Implements]
-            )),
-            "{:#?}",
-            result.warnings
-        );
         Ok(())
     }
 
@@ -1495,83 +917,84 @@ pub(crate) mod tests {
             .expect_err("more kinds than EdgeKind has variants must be refused");
         assert_eq!(error.slug().as_str(), "rift.server.read_invalid");
     }
+    /// A call a language engine names at the same occurrence as the snapshot's own claim is
+    /// walked once in either direction: one hop at that occurrence, held by both providers.
     #[test]
-    fn confirmed_reference_preserves_indexed_occurrence_and_one_hit() {
-        let caller = graph_symbol_fqdn(graph_identity("caller").as_str());
-        let target = graph_symbol_fqdn(graph_identity("target").as_str());
-        let store = EdgeStore::build(&graph_normalized(vec![
-            graph_definition("caller", caller.as_str(), (0, 40)),
-            graph_definition("target", target.as_str(), (40, 80)),
-            graph_reference(
-                "caller_reference",
-                graph_binding("lib.rs", 5, 10),
-                rift_core::ReferenceRole::Unknown,
-                "target",
-            ),
-        ]));
-        let edge = &store.incoming(&target)[0];
-        let prior = super::graph_hop(edge, rift_protocol::read::HopDirection::In);
-        let mut confirmed = prior.clone();
-        confirmed.edge.occurrence = None;
-        let references = crate::EngineReferences::from_incoming(std::collections::BTreeMap::from(
-            [(target.clone(), vec![confirmed])],
-        ));
-        let request = traversal_request(&target, 1, vec![EdgeKind::References]);
-        let walk = super::walk_traversal_with_references(
-            &store,
-            &target,
-            &request,
-            TRAVERSAL_SYMBOLS_MAX,
-            &references,
-        );
-        assert_eq!(walk.discovered.len(), 1);
-        assert_eq!(walk.discovered[0].0, caller);
-        assert_eq!(walk.discovered[0].1[0], prior);
-        assert_eq!(
-            walk.discovered[0].1[0].edge.derivation,
-            rift_protocol::read::EdgeDerivation::Resolution
-        );
-    }
-
-    /// An indexed call an engine also names is walked once, forward, as the engine's
-    /// confirmation of the indexed edge.
-    #[test]
-    fn confirmed_call_preserves_indexed_occurrence_and_one_hit() {
-        let caller = graph_symbol_fqdn(graph_identity("caller").as_str());
-        let target = graph_symbol_fqdn(graph_identity("target").as_str());
-        let store = EdgeStore::build(&graph_normalized(vec![
-            graph_definition("caller", caller.as_str(), (0, 40)),
-            graph_definition("target", target.as_str(), (40, 80)),
-            graph_reference(
-                "caller_calls_target",
-                graph_binding("lib.rs", 5, 10),
-                rift_core::ReferenceRole::Call,
-                "target",
-            ),
-        ]));
-        let edge = &store.outgoing(&caller)[0];
-        let prior = super::graph_hop(edge, rift_protocol::read::HopDirection::Out);
-        let mut confirmed = prior.clone();
-        confirmed.edge.occurrence = None;
-        let references = crate::EngineReferences::from_outgoing(BTreeMap::from([(
-            caller.clone(),
-            vec![confirmed],
-        )]));
-        let mut request = traversal_request(&caller, 1, vec![EdgeKind::Calls]);
-        request.direction = TraversalDirection::Out;
-        let walk = super::walk_traversal_with_references(
-            &store,
-            &caller,
-            &request,
-            TRAVERSAL_SYMBOLS_MAX,
-            &references,
-        );
-        assert_eq!(walk.discovered.len(), 1);
-        assert_eq!(walk.discovered[0].0, target);
-        assert_eq!(walk.discovered[0].1[0], prior);
-        assert_eq!(
-            walk.discovered[0].1[0].edge.derivation,
-            rift_protocol::read::EdgeDerivation::Resolution
-        );
+    fn engine_claim_at_an_indexed_occurrence_joins_its_providers_on_one_hop() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        captured_cargo_root(&directory)?;
+        fs::write(
+            directory.path().join("lib.rs"),
+            "pub fn target() {}\npub fn caller() {\n    target();\n}\n",
+        )?;
+        let service = ReadService::build(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+            HistoryConfiguration::default(),
+        )?;
+        let caller = SymbolFqdn::parse(&graph_identity("caller"))?;
+        let target = SymbolFqdn::parse(&graph_identity("target"))?;
+        for (seed, reached, direction) in [
+            (&caller, &target, TraversalDirection::Out),
+            (&target, &caller, TraversalDirection::In),
+        ] {
+            let traversal = SearchTraversal {
+                seed: Some(seed.clone()),
+                direction,
+                kinds: vec![EdgeKind::Calls],
+                depth: 1,
+                to: None,
+            };
+            let indexed = super::reach_symbols(
+                &service,
+                seed,
+                &traversal,
+                &EngineReferences::default(),
+                TRAVERSAL_SYMBOLS_MAX,
+            )?;
+            let [(found, path)] = indexed.discovered.as_slice() else {
+                return Err(format!("{direction:?}: one reached symbol expected").into());
+            };
+            assert_eq!(found, reached, "{direction:?}");
+            let [prior] = path.as_slice() else {
+                return Err(format!("{direction:?}: one hop expected").into());
+            };
+            assert_eq!(
+                prior.edge.providers,
+                BTreeSet::from([EdgeProvider::Static]),
+                "{direction:?}"
+            );
+            let mut confirmed = prior.clone();
+            confirmed.edge.providers = BTreeSet::from([EdgeProvider::Lsp]);
+            confirmed.direction = HopDirection::Out;
+            let references = EngineReferences::from_outgoing(BTreeMap::from([(
+                caller.clone(),
+                vec![confirmed],
+            )]));
+            let joined = super::reach_symbols(
+                &service,
+                seed,
+                &traversal,
+                &references,
+                TRAVERSAL_SYMBOLS_MAX,
+            )?;
+            let [(found, path)] = joined.discovered.as_slice() else {
+                return Err(format!("{direction:?}: one joined symbol expected").into());
+            };
+            assert_eq!(found, reached, "{direction:?}");
+            let [hop] = path.as_slice() else {
+                return Err(format!("{direction:?}: one joined hop expected").into());
+            };
+            assert_eq!(hop.edge.occurrence, prior.edge.occurrence, "{direction:?}");
+            assert_eq!(hop.direction, prior.direction, "{direction:?}");
+            assert_eq!(
+                hop.edge.providers,
+                BTreeSet::from([EdgeProvider::Static, EdgeProvider::Lsp]),
+                "{direction:?}"
+            );
+        }
+        Ok(())
     }
 }

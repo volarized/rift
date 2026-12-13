@@ -216,9 +216,22 @@ impl<'index> OccurrenceFlowEvidence<'index> {
             let key = String::from(language.clone());
             self.members(&language)?;
             let members = &self.languages[&key].shared;
-            let Some(found) = members.claim_use(row, &self.context)? else {
+            let Some(mut found) = members.claim_use(row, &self.context)? else {
                 continue;
             };
+            // An engine names a call by its whole expression or by its callee: both are
+            // the one physical occurrence the static claim keys by its callee.
+            if let Some(callee) = self.rows.get(&found.unit.0).and_then(|rows| {
+                rows.iter().find_map(|row| match row {
+                    Row::Static(static_use) => static_use.callee.filter(|_| {
+                        static_use.source.range().start() == found.unit.1
+                            && static_use.source.range().end() == found.unit.2
+                    }),
+                    Row::Edge(_) => None,
+                })
+            }) {
+                found.key = format!("{}-{}", callee.start, callee.end);
+            }
             for target in &found.targets {
                 self.callers
                     .entry(members.coordinates[*target].0.clone())
@@ -308,6 +321,24 @@ impl<'index> OccurrenceFlowEvidence<'index> {
                 source: Some(contribution.source().uri.clone()),
                 scope: None,
             })
+            .collect())
+    }
+
+    /// The visits of every admitted contribution whose candidate owner is `fqdn`.
+    ///
+    /// # Errors
+    /// Refuses unreadable candidate metadata of the language of `fqdn`.
+    pub fn fqdn_visits(
+        &mut self,
+        fqdn: &rift_protocol::identity::SymbolFqdn,
+    ) -> Result<Vec<FlowVisit>, SymbolUnavailableReason> {
+        let language = fqdn.language();
+        let members = self.members(&language)?;
+        Ok(members
+            .shared
+            .owned_by(fqdn)
+            .iter()
+            .map(|position| members.visit(*position))
             .collect())
     }
 

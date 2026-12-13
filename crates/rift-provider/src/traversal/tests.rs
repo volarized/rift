@@ -9,8 +9,8 @@ use rift_protocol::{
 };
 
 use super::{
-    FlowEnd, FlowEvidence, FlowFilter, FlowVisit, FlowWalk, FlowWalkLimits, VisitClaims, WalkStep,
-    walk,
+    FlowEnd, FlowEvidence, FlowFilter, FlowReachLimits, FlowVisit, FlowWalk, FlowWalkLimits,
+    VisitClaims, WalkStep, reach, walk,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -274,6 +274,75 @@ fn an_incoming_walk_stops_where_providers_disagree_on_the_target() -> TestResult
     assert_eq!(found.stopped.len(), 1);
     assert_eq!(found.stopped[0].visit, label);
     assert_eq!(found.stopped[0].claims.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_specific_relation_subsumes_a_reference_to_its_target_at_one_occurrence() -> TestResult {
+    let button = visit("Button", "src/Button.tsx", 0, 200)?;
+    let label = visit("label", "src/label.ts", 0, 57)?;
+    let other = visit("other", "src/other.ts", 0, 40)?;
+    let reference = |target: &FlowVisit| {
+        claim(&button, (20, 31), target, EdgeProvider::Lsp).map(|mut record| {
+            record.kind = ExactKind("references".to_owned());
+            record.kinds = vec![EdgeKind::References];
+            record
+        })
+    };
+    let mut joined = Claims {
+        records: vec![call(&button, (20, 31), &label)?, reference(&label)?],
+        ..Claims::default()
+    };
+    let to_label = end(&[&label]);
+    let found = walk_with(
+        &mut joined,
+        &button,
+        &to_label,
+        LIMITS,
+        &FlowFilter::outgoing(),
+    )?;
+    assert!(found.stopped.is_empty());
+    let kinds: Vec<_> = found
+        .flows
+        .iter()
+        .map(|flow| flow[1].kind.clone())
+        .collect();
+    assert_eq!(kinds, [Some(ExactKind("calls".to_owned()))]);
+    let reached = reach(
+        vec![button.clone()],
+        &mut joined,
+        FlowReachLimits {
+            depth_max: 1,
+            visits_max: 8,
+        },
+        &FlowFilter::outgoing(),
+    )
+    .map_err(|reason| format!("{reason:?}"))?;
+    let [found] = reached.reached.as_slice() else {
+        return Err("one reached visit expected".into());
+    };
+    let providers: BTreeSet<_> = found.path[0]
+        .claims
+        .iter()
+        .map(|record| record.provider)
+        .collect();
+    assert_eq!(
+        providers,
+        BTreeSet::from([EdgeProvider::Static, EdgeProvider::Lsp])
+    );
+    let mut split = Claims {
+        records: vec![call(&button, (20, 31), &label)?, reference(&other)?],
+        ..Claims::default()
+    };
+    let stopped = walk_with(
+        &mut split,
+        &button,
+        &to_label,
+        LIMITS,
+        &FlowFilter::outgoing(),
+    )?;
+    assert!(stopped.flows.is_empty());
+    assert_eq!(stopped.stopped.len(), 1);
     Ok(())
 }
 
@@ -825,5 +894,83 @@ fn heuristic_claims_establish_no_step() -> TestResult {
     let found = run(&mut claims, &caller, &end(&[&leaf]), LIMITS)?;
     assert!(found.flows.is_empty());
     assert!(found.is_interrupted());
+    Ok(())
+}
+
+#[test]
+fn a_reach_keeps_each_visit_once_at_its_shortest_path_within_the_depth() -> TestResult {
+    let button = visit("Button", "src/Button.tsx", 0, 200)?;
+    let label = visit("label", "src/label.ts", 0, 57)?;
+    let format = visit("formatLabel", "src/label.ts", 59, 130)?;
+    let trim = visit("trim", "src/trim.ts", 0, 40)?;
+    let mut claims = Claims {
+        records: vec![
+            call(&button, (20, 31), &label)?,
+            call(&button, (40, 52), &format)?,
+            call(&label, (30, 49), &format)?,
+            call(&format, (70, 80), &trim)?,
+            call(&label, (10, 15), &button)?,
+        ],
+        ..Claims::default()
+    };
+    let limits = FlowReachLimits {
+        depth_max: 1,
+        visits_max: 64,
+    };
+    let near = reach(
+        vec![button.clone()],
+        &mut claims,
+        limits,
+        &FlowFilter::outgoing(),
+    )
+    .map_err(|reason| format!("{reason:?}"))?;
+    let names = |found: &super::FlowReach| -> Vec<(String, usize)> {
+        found
+            .reached
+            .iter()
+            .map(|visit| (visit.visit.candidate.member.clone(), visit.path.len()))
+            .collect()
+    };
+    assert_eq!(
+        names(&near),
+        vec![("label".to_owned(), 1), ("formatLabel".to_owned(), 1)],
+        "the start is never reported and the depth bound keeps trim out"
+    );
+    assert_eq!(
+        near.visited, 1,
+        "only visits nearer than the bound are read"
+    );
+    assert_eq!(near.reached[0].path[0].claims.len(), 1);
+    assert_eq!(near.reached[0].path[0].from, button);
+    let far = reach(
+        vec![button],
+        &mut claims,
+        FlowReachLimits {
+            depth_max: 2,
+            ..limits
+        },
+        &FlowFilter::outgoing(),
+    )
+    .map_err(|reason| format!("{reason:?}"))?;
+    assert_eq!(
+        names(&far),
+        vec![
+            ("label".to_owned(), 1),
+            ("formatLabel".to_owned(), 1),
+            ("trim".to_owned(), 2)
+        ]
+    );
+    let none = reach(
+        vec![label],
+        &mut claims,
+        FlowReachLimits {
+            depth_max: 0,
+            ..limits
+        },
+        &incoming(),
+    )
+    .map_err(|reason| format!("{reason:?}"))?;
+    assert!(none.reached.is_empty());
+    assert_eq!(none.visited, 0);
     Ok(())
 }

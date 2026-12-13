@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use lsp_types::{CallHierarchyOutgoingCall, Location, Position, Range, Uri};
 use rift_core::ProjectPath;
 use rift_error::errors;
-use rift_index::{EdgeStore, IndexedFile};
+use rift_index::IndexedFile;
 use rift_lsp::capabilities::PositionEncoding;
 use rift_lsp::position::LineIndex;
 use rift_lsp::session::EngineSession;
@@ -33,8 +33,7 @@ use crate::callee::{
 use crate::engine::{EnginePool, EngineSlot, EngineWalkDeadline, OutgoingAnswer, SessionFuture};
 use crate::read::{ReadService, RiftError, symbol_fqdn};
 use crate::traversal::{
-    TRAVERSAL_SYMBOLS_MAX, engine_kind, resolve_graph_symbol, validate_traversal,
-    walk_traversal_with_references,
+    TRAVERSAL_SYMBOLS_MAX, engine_kind, reach_symbols, resolve_graph_symbol, validate_traversal,
 };
 
 /// References and calls resolved from one published source revision.
@@ -124,15 +123,43 @@ impl EngineReferences {
         }
     }
 
+    /// The claims the engines made for this read, one row per providing engine at each
+    /// physical occurrence, for the occurrence publication a walk reads.
+    pub(crate) fn claims(&self) -> rift_index::ProviderClaims {
+        let rows = self
+            .incoming
+            .values()
+            .chain(self.outgoing.values())
+            .flatten()
+            .flat_map(|hop| {
+                let edge = &hop.edge;
+                edge.providers.iter().map(move |provider| StoredEdge {
+                    from: edge.from.clone(),
+                    kind: edge.kind.clone(),
+                    kinds: edge.kinds.clone(),
+                    to: edge.to.clone(),
+                    occurrence: edge.occurrence.clone(),
+                    target_source: edge.target_source.clone(),
+                    target_revision: edge.target_revision.clone(),
+                    provider: *provider,
+                    derivation: edge.derivation,
+                    confidence: edge.confidence,
+                    producer: edge.producer.clone(),
+                    extensions: edge.extensions.clone(),
+                })
+            })
+            .collect();
+        rift_index::ProviderClaims {
+            rows,
+            coverage: BTreeMap::new(),
+        }
+    }
+
     pub(crate) fn resolved(&self, symbol: &SymbolFqdn) -> bool {
         self.incoming
             .keys()
             .chain(self.outgoing.keys())
             .any(|identity| identity.as_str() == symbol.as_str())
-    }
-
-    pub(crate) fn incoming(&self, symbol: &SymbolFqdn) -> &[GraphHop] {
-        self.incoming.get(symbol).map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn outgoing(&self, symbol: &SymbolFqdn) -> &[GraphHop] {
@@ -235,13 +262,13 @@ pub fn uses_engine_references(
         return Ok(false);
     };
     validate_traversal(traversal)?;
-    reachable_reference_source(reads.edges(), seed, traversal, |identity| {
+    reachable_reference_source(reads, seed, traversal, |identity| {
         Ok(reference_source(reads, engines, identity)?.is_some())
     })
 }
 
 fn reachable_reference_source(
-    store: &EdgeStore,
+    reads: &ReadService,
     seed: &SymbolFqdn,
     traversal: &SearchTraversal,
     has_source: impl Fn(&SymbolFqdn) -> Result<bool, RiftError>,
@@ -254,13 +281,13 @@ fn reachable_reference_source(
     }
     let mut prior = traversal.clone();
     prior.depth -= 1;
-    let discovered = walk_traversal_with_references(
-        store,
+    let discovered = reach_symbols(
+        reads,
         seed,
         &prior,
-        TRAVERSAL_SYMBOLS_MAX,
         &EngineReferences::default(),
-    )
+        TRAVERSAL_SYMBOLS_MAX,
+    )?
     .discovered;
     for (identity, _) in discovered {
         if has_source(&identity)? {
@@ -401,17 +428,11 @@ pub async fn resolve_engine_references(
         }
         let mut step = traversal.clone();
         step.depth = depth + 1;
-        pending = walk_traversal_with_references(
-            reads.edges(),
-            seed,
-            &step,
-            TRAVERSAL_SYMBOLS_MAX,
-            &references,
-        )
-        .discovered
-        .into_iter()
-        .map(|(symbol, _)| symbol)
-        .collect();
+        pending = reach_symbols(reads, seed, &step, &references, TRAVERSAL_SYMBOLS_MAX)?
+            .discovered
+            .into_iter()
+            .map(|(symbol, _)| symbol)
+            .collect();
     }
     Ok(references)
 }
@@ -2880,27 +2901,32 @@ fn map_references(
             .detail(error.detail())
             .error()
     })?;
-    let mut callers = BTreeSet::new();
+    let mut uses = BTreeMap::new();
     for location in locations {
         let at = EngineLocation {
             uri: &location.uri,
             range: location.range,
             encoding: report.encoding,
         };
-        if let Some(caller) = reference_caller(reads, &root, at)?
+        if let Some((caller, occurrence)) = reference_caller(reads, &root, at)?
             && caller.as_str() != target.as_str()
         {
-            callers.insert(caller);
+            let key = (
+                occurrence.unit.as_str().to_owned(),
+                occurrence.range.start,
+                occurrence.range.end,
+            );
+            uses.entry(key).or_insert((caller, occurrence));
         }
     }
-    Ok(callers
-        .into_iter()
-        .map(|caller| GraphHop {
+    Ok(uses
+        .into_values()
+        .map(|(caller, occurrence)| GraphHop {
             edge: graph_edge(
                 &caller,
                 target.clone(),
                 EdgeKind::References,
-                None,
+                Some(occurrence),
                 provider,
             )
             .into(),
@@ -2918,13 +2944,14 @@ struct EngineLocation<'location> {
 }
 
 /// The declaration whose complete span, attached documentation included, holds one
-/// reference location: the caller an incoming hop names. `None` for a location outside the
-/// served tree or outside every declaration of its file.
+/// reference location, with the location's own span: the caller and occurrence an incoming
+/// hop names. `None` for a location outside the served tree or outside every declaration of
+/// its file.
 fn reference_caller(
     reads: &ReadService,
     root: &TreeRoot,
     at: EngineLocation<'_>,
-) -> Result<Option<SymbolFqdn>, RiftError> {
+) -> Result<Option<(SymbolFqdn, SourceUnitSpan)>, RiftError> {
     let relative = root.project_path(at.uri).or_else(|error| {
         if error.slug() == errors::lsp::uri_outside_root::SLUG {
             TreeRoot::new(reads.index().root())?.project_path(at.uri)
@@ -2937,7 +2964,14 @@ fn reference_caller(
         Err(error) if error.slug() == errors::lsp::uri_outside_root::SLUG => return Ok(None),
         Err(error) => return error.fail(),
     };
-    project_declaration(reads, &path, (at.range, at.encoding), "engine references")
+    Ok(
+        project_declaration_at(reads, &path, (at.range, at.encoding), "engine references")?.map(
+            |(caller, range)| {
+                let unit = crate::read::source_unit_id(&path);
+                (caller, SourceUnitSpan { unit, range })
+            },
+        ),
+    )
 }
 
 /// The declaration of the project file at `path` whose complete span, attached
@@ -2947,9 +2981,19 @@ fn reference_caller(
 fn project_declaration(
     reads: &ReadService,
     path: &ProjectPath,
-    (range, encoding): (Range, PositionEncoding),
+    selection: (Range, PositionEncoding),
     operation: &'static str,
 ) -> Result<Option<SymbolFqdn>, RiftError> {
+    Ok(project_declaration_at(reads, path, selection, operation)?.map(|(symbol, _)| symbol))
+}
+
+/// [`project_declaration`] with the byte range `range` spans in that file.
+fn project_declaration_at(
+    reads: &ReadService,
+    path: &ProjectPath,
+    (range, encoding): (Range, PositionEncoding),
+    operation: &'static str,
+) -> Result<Option<(SymbolFqdn, TextRange)>, RiftError> {
     let Some(file) = reads.index().file(path) else {
         return Ok(None);
     };
@@ -2973,7 +3017,10 @@ fn project_declaration(
     let Some(symbol) = file.enclosing_symbol(start, end) else {
         return Ok(None);
     };
-    symbol_fqdn(reads.index(), crate::search::declared(file, symbol))
+    Ok(
+        symbol_fqdn(reads.index(), crate::search::declared(file, symbol))?
+            .map(|declared| (declared, TextRange { start, end })),
+    )
 }
 
 /// Names an engine definition only when its range belongs to a declaration's name.
@@ -3206,23 +3253,23 @@ mod tests {
             );
             let engine =
                 EngineReferences::from_outgoing(BTreeMap::from([(caller_id.clone(), hops)]));
-            let walk = crate::traversal::walk_traversal_with_references(
-                store,
+            let reach = super::reach_symbols(
+                &reads,
                 &caller_id,
                 &traversal,
-                super::TRAVERSAL_SYMBOLS_MAX,
                 &engine,
-            );
-            assert_selected_call_providers(&walk, first, label, lsp);
+                super::TRAVERSAL_SYMBOLS_MAX,
+            )?;
+            assert_selected_call_providers(&reach.discovered, first, label, lsp);
         }
-        let walk = crate::traversal::walk_traversal_with_references(
-            store,
+        let reach = super::reach_symbols(
+            &reads,
             &caller_id,
             &traversal,
-            super::TRAVERSAL_SYMBOLS_MAX,
             &EngineReferences::default(),
-        );
-        assert_selected_call_providers(&walk, first, "no engine", false);
+            super::TRAVERSAL_SYMBOLS_MAX,
+        )?;
+        assert_selected_call_providers(&reach.discovered, first, "no engine", false);
         Ok(())
     }
 
@@ -3238,12 +3285,12 @@ mod tests {
     }
 
     fn assert_selected_call_providers(
-        walk: &rift_index::TraversalWalk,
+        discovered: &[(SymbolFqdn, Vec<rift_protocol::read::GraphHop>)],
         stored: &rift_index::Edge,
         label: &str,
         lsp: bool,
     ) {
-        let mut paths = walk.discovered.iter().filter(|(id, _)| id == stored.to());
+        let mut paths = discovered.iter().filter(|(id, _)| id == stored.to());
         let Some((_, path)) = paths.next() else {
             panic!("{label}: target expected")
         };
@@ -4200,13 +4247,24 @@ pub fn unlocated() {}
             full: true,
         };
         let edges = map_references(&reads, &target, report, directory.path(), EdgeProvider::Lsp)?;
-        assert_eq!(edges.len(), 1);
-        assert_eq!(edges[0].edge.from, symbol(&reads, "caller"));
-        assert_eq!(edges[0].edge.to, seed);
-        assert_eq!(
-            edges[0].edge.kinds,
-            vec![rift_protocol::read::EdgeKind::References]
-        );
+        let occurrences: Vec<_> = edges
+            .iter()
+            .map(|hop| {
+                hop.edge
+                    .occurrence
+                    .as_ref()
+                    .map(|span| (span.range.start, span.range.end))
+            })
+            .collect();
+        assert_eq!(occurrences, [Some((18, 24)), Some((28, 34))]);
+        for hop in &edges {
+            assert_eq!(hop.edge.from, symbol(&reads, "caller"));
+            assert_eq!(hop.edge.to, seed);
+            assert_eq!(
+                hop.edge.kinds,
+                vec![rift_protocol::read::EdgeKind::References]
+            );
+        }
         Ok(())
     }
 
@@ -4401,11 +4459,11 @@ pub fn unlocated() {}
         let seed = symbol(&reads, "beacon");
         let caller = symbol(&reads, "caller");
         assert_eq!(
-            references.incoming(&seed)[0].edge.from.as_str().to_owned(),
+            references.incoming[&seed][0].edge.from.as_str().to_owned(),
             caller.as_str()
         );
         assert_eq!(
-            references.incoming(&caller)[0].edge.from,
+            references.incoming[&caller][0].edge.from,
             symbol(&reads, "outer")
         );
         let answer =
@@ -4536,7 +4594,7 @@ done
             detail.contains("more incoming references than the"),
             "{detail}"
         );
-        assert!(references.incoming(&target).is_empty());
+        assert!(!references.incoming.contains_key(&target));
         Ok(())
     }
 
@@ -4834,33 +4892,34 @@ done
 
     #[test]
     fn depth_two_reaches_engine_configured_caller_of_unconfigured_seed() -> TestResult {
-        let store = crate::traversal::tests::call_graph_store();
-        let seed = rift_protocol::identity::SymbolFqdn::parse(
-            &crate::traversal::tests::graph_identity("leaf"),
+        let directory = tempfile::tempdir()?;
+        fs::write(
+            directory.path().join("lib.rs"),
+            "pub fn leaf() {}\npub fn branch() { leaf(); }\npub fn top() { branch(); }\n",
         )?;
-        let caller = rift_protocol::identity::SymbolFqdn::parse(
-            &crate::traversal::tests::graph_identity("branch_a"),
-        )?;
+        let reads = reads(directory.path())?;
+        let seed = SymbolFqdn::parse(symbol(&reads, "leaf").as_str())?;
+        let caller = SymbolFqdn::parse(symbol(&reads, "branch").as_str())?;
         let mut traversal = request(&seed).traversal.expect("traversal");
-        traversal.kinds.clear();
-        let selected = |identity: &rift_protocol::identity::SymbolFqdn| identity == &caller;
+        traversal.kinds = vec![rift_protocol::read::EdgeKind::Calls];
+        let selected = |identity: &SymbolFqdn| identity == &caller;
         assert!(!selected(&seed));
         assert!(!super::reachable_reference_source(
-            &store,
+            &reads,
             &seed,
             &traversal,
             |identity| Ok(selected(identity))
         )?);
         traversal.depth = 2;
         assert!(super::reachable_reference_source(
-            &store,
+            &reads,
             &seed,
             &traversal,
             |identity| Ok(selected(identity))
         )?);
-        traversal.kinds = vec![rift_protocol::read::EdgeKind::References];
+        traversal.kinds = vec![rift_protocol::read::EdgeKind::Implements];
         assert!(!super::reachable_reference_source(
-            &store,
+            &reads,
             &seed,
             &traversal,
             |identity| Ok(selected(identity))

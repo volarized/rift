@@ -211,6 +211,11 @@ impl OccurrenceMembers {
         self.members.get(coordinate).map_or(&[], Vec::as_slice)
     }
 
+    /// Positions of the contributions whose candidate owner is `fqdn`.
+    pub(crate) fn owned_by(&self, fqdn: &SymbolFqdn) -> &[usize] {
+        self.by_owner.get(fqdn).map_or(&[], Vec::as_slice)
+    }
+
     /// Positions of the innermost contributions that hold `coordinate`.
     pub(crate) fn owning(&self, (unit, start, end): &Coordinate) -> &[usize] {
         self.scopes
@@ -220,17 +225,19 @@ impl OccurrenceMembers {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// Positions of the owner a relation names, in the unit of `at`; the ones enclosing `at`
-    /// when any do.
+    /// Positions of the owner a relation names: the ones enclosing `at` when any do, else its
+    /// contributions in the unit of `at`, else all of them. A Rust module file names its module,
+    /// whose contribution is the `mod` declaration in the parent file.
     fn named(&self, owner: &SymbolFqdn, (unit, start, end): &Coordinate) -> Vec<usize> {
-        let local = self
-            .by_owner
-            .get(owner)
-            .into_iter()
-            .flatten()
+        let named = self.owned_by(owner);
+        let local = named
+            .iter()
             .filter(|position| &self.coordinates[**position].0 == unit)
             .copied()
             .collect::<Vec<_>>();
+        if local.is_empty() {
+            return named.to_vec();
+        }
         let enclosing = local
             .iter()
             .filter(|position| {

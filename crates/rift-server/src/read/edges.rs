@@ -38,6 +38,47 @@ struct Adjacency {
 }
 
 impl ReadService {
+    /// The revision this snapshot serves and the local source context of its candidate reads,
+    /// with the resolver observations of its dependency context.
+    ///
+    /// # Errors
+    /// Returns revision failures and a context its resolver observations cannot capture.
+    pub fn local_scope(
+        &self,
+    ) -> Result<(rift_protocol::revision::Revision, LocalContext), RiftError> {
+        use rift_protocol::{
+            identity::{SourceNamespace, SourceTarget},
+            revision::RevisionPoint,
+        };
+        let served = self.served_revision()?;
+        let mut address = SourceAddress::builder(
+            SourceNamespace::Local,
+            SourceTarget::Key("workspace".into()),
+        )
+        .selector("project", "local")
+        .selector("worktree", "local");
+        if let RevisionPoint::Commit(commit) = served.point() {
+            address = address.selector("revision", commit);
+        }
+        let inputs = self
+            .dependency_context()
+            .resolver_inputs()
+            .cloned()
+            .unwrap_or_default();
+        let context = LocalContext::capture(address.build()?, inputs).map_err(|reason| {
+            rift_error::errors::server::read_unavailable()
+                .operation("publication agreement")
+                .detail(format!(
+                    "selected publication unavailable: {:?}",
+                    reason.reason()
+                ))
+                .error()
+        })?;
+        Ok((served, context))
+    }
+}
+
+impl ReadService {
     /// Reads the edges of each selected candidate of `request` from the captured occurrences
     /// of every kind in this snapshot and the language engine `claims`, in `directions`, after context, candidate and source
     /// selection. A coverage gap is logged as an operator warning.

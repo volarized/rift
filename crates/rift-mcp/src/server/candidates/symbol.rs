@@ -165,42 +165,6 @@ fn source_revision(
         .transpose()
 }
 
-/// The revision this snapshot serves and the local source context of its candidate reads,
-/// with the resolver observations of its dependency context.
-pub(crate) fn local_scope(
-    reads: &rift_server::ReadService,
-) -> Result<
-    (
-        rift_protocol::revision::Revision,
-        rift_protocol::context::LocalContext,
-    ),
-    RiftError,
-> {
-    use rift_protocol::{
-        context::LocalContext,
-        identity::{SourceAddress, SourceNamespace, SourceTarget},
-        revision::RevisionPoint,
-    };
-    let served = reads.served_revision()?;
-    let mut address = SourceAddress::builder(
-        SourceNamespace::Local,
-        SourceTarget::Key("workspace".into()),
-    )
-    .selector("project", "local")
-    .selector("worktree", "local");
-    if let RevisionPoint::Commit(commit) = served.point() {
-        address = address.selector("revision", commit);
-    }
-    let inputs = reads
-        .dependency_context()
-        .resolver_inputs()
-        .cloned()
-        .unwrap_or_default();
-    let context = LocalContext::capture(address.build()?, inputs)
-        .map_err(crate::global::publication_failure)?;
-    Ok((served, context))
-}
-
 /// Normalizes the local source selector of one candidate request to this connection's
 /// context. A source pinned to another revision than the one served is a selection failure.
 fn select_source(
@@ -282,7 +246,7 @@ fn candidate_read(
     publication_ready: bool,
 ) -> Result<SymbolsResult, RiftError> {
     use rift_protocol::symbol_read::SymbolCandidatesResult;
-    let (served, context) = local_scope(reads)?;
+    let (served, context) = reads.local_scope()?;
     let symbols = params
         .fqdn
         .iter()
@@ -310,7 +274,7 @@ fn edge_read(
     claims: &rift_index::ProviderClaims,
 ) -> Result<EdgesResult, RiftError> {
     use rift_protocol::mcp_edges::SymbolEdgesResult;
-    let (served, context) = local_scope(reads)?;
+    let (served, context) = reads.local_scope()?;
     let directions = params.directions();
     let mut symbols = Vec::with_capacity(params.fqdn.as_slice().len());
     for fqdn in &params.fqdn {
@@ -341,7 +305,7 @@ fn flow_read(
     params: &FlowsToolParams,
     publication_ready: bool,
 ) -> Result<FlowsToolResult, RiftError> {
-    let (served, context) = local_scope(reads)?;
+    let (served, context) = reads.local_scope()?;
     let mut request = params.clone();
     for endpoint in [&mut request.from, &mut request.to] {
         let Some(source) = endpoint.source_mut() else {

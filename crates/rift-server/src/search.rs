@@ -607,7 +607,6 @@ impl ReadService {
         traversal: TraversalReport,
         results_max_reached: Option<usize>,
     ) -> Vec<ReadWarning> {
-        warnings.extend(traversal.coverage_missing);
         if traversal.truncated {
             warnings.push(traversal_truncation_warning());
         }

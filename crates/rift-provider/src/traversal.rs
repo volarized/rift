@@ -229,11 +229,12 @@ impl FlowWalk {
     }
 }
 
-/// One established hop from a visit.
+/// One established hop from a visit, with the admitted claims that establish it.
 #[derive(Clone, Debug)]
 struct Hop {
     kind: ExactKind,
     to: usize,
+    claims: Vec<StoredOccurrence>,
 }
 
 struct Node {
@@ -252,6 +253,42 @@ struct Reach {
 }
 
 impl Reach {
+    /// A reach holding the distinct `starts`, and their node indices in order.
+    fn from_starts(starts: Vec<FlowVisit>, visits_max: usize) -> (Self, Vec<usize>) {
+        let mut reach = Self {
+            covered: true,
+            ..Self::default()
+        };
+        let mut origins = Vec::new();
+        for start in starts {
+            if let Some(index) = reach.node(start, visits_max) {
+                origins.push(index);
+            }
+        }
+        origins.sort_unstable();
+        origins.dedup();
+        (reach, origins)
+    }
+
+    /// Reads the claims of the node at `index` once and records its hops.
+    fn expand(
+        &mut self,
+        index: usize,
+        evidence: &mut impl FlowEvidence,
+        filter: &FlowFilter,
+        visits_max: usize,
+    ) -> Result<(), SymbolUnavailableReason> {
+        let visit = self.nodes[index].visit.clone();
+        let claims = evidence.claims(&visit, filter.direction)?;
+        self.covered &= claims.complete;
+        let hops = match filter.direction {
+            TraversalDirection::Out => hops(&visit, claims, filter, self, visits_max),
+            TraversalDirection::In => callers(&visit, claims, filter, self, visits_max),
+        };
+        self.nodes[index].hops = hops;
+        Ok(())
+    }
+
     /// The node of `visit`, added when new. `None` when the visit bound is spent.
     fn node(&mut self, visit: FlowVisit, visits_max: usize) -> Option<usize> {
         let key = visit.key();
@@ -300,36 +337,15 @@ pub fn walk(
     limits: FlowWalkLimits,
     filter: &FlowFilter,
 ) -> Result<FlowWalk, SymbolUnavailableReason> {
-    let mut reach = Reach {
-        covered: true,
-        ..Reach::default()
-    };
-    let mut queue = VecDeque::new();
-    let mut origins = Vec::new();
-    for start in starts {
-        if let Some(index) = reach.node(start, limits.visits_max) {
-            origins.push(index);
-            queue.push_back(index);
-        }
-    }
-    origins.sort_unstable();
-    origins.dedup();
+    let (mut reach, origins) = Reach::from_starts(starts, limits.visits_max);
+    let mut queue = origins.iter().copied().collect::<VecDeque<_>>();
     let mut read = BTreeSet::new();
     while let Some(index) = queue.pop_front() {
         if !read.insert(index) {
             continue;
         }
-        let visit = reach.nodes[index].visit.clone();
-        let claims = evidence.claims(&visit, filter.direction)?;
-        reach.covered &= claims.complete;
-        let hops = match filter.direction {
-            TraversalDirection::Out => hops(&visit, claims, filter, &mut reach, limits.visits_max),
-            TraversalDirection::In => {
-                callers(&visit, claims, filter, &mut reach, limits.visits_max)
-            }
-        };
-        queue.extend(hops.iter().map(|hop| hop.to));
-        reach.nodes[index].hops = hops;
+        reach.expand(index, evidence, filter, limits.visits_max)?;
+        queue.extend(reach.nodes[index].hops.iter().map(|hop| hop.to));
     }
     let (flows, listed) = list_flows(&reach, &origins, end, limits);
     Ok(FlowWalk {
@@ -339,6 +355,134 @@ pub fn walk(
         covered: reach.covered,
         bounded: reach.bounded || !listed,
     })
+}
+
+/// Bounds of one reach.
+#[derive(Clone, Copy, Debug)]
+pub struct FlowReachLimits {
+    /// Most hops from a start to a reported visit.
+    pub depth_max: usize,
+    /// Most visits the reach holds.
+    pub visits_max: usize,
+}
+
+/// One hop of a reached path: the visits it joins in walk order, and the admitted claims it
+/// followed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReachedStep {
+    /// The visit the hop leaves.
+    pub from: FlowVisit,
+    /// The visit the hop arrives at.
+    pub to: FlowVisit,
+    /// Exact kind of the followed claims.
+    pub kind: ExactKind,
+    /// The admitted claims of the physical occurrence that establish the hop.
+    pub claims: Vec<StoredOccurrence>,
+}
+
+/// One visit a reach found, with the hops of its shortest path from a start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReachedVisit {
+    /// The reached visit.
+    pub visit: FlowVisit,
+    /// Hops from a start to `visit`, at least one.
+    pub path: Vec<ReachedStep>,
+}
+
+/// Visits reached from the starts within a depth, the branches stopped on the way, and what
+/// interrupted the reach.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlowReach {
+    /// Reached visits other than the starts, nearest first, then in discovery order.
+    pub reached: Vec<ReachedVisit>,
+    /// Stopped branches, at most [`FLOW_UNRESOLVED_MAX`].
+    pub stopped: Vec<StoppedOccurrence>,
+    /// Whether the evidence of every read visit covered each use in its direction.
+    pub covered: bool,
+    /// Whether the visit bound cut the reach.
+    pub bounded: bool,
+    /// Visits whose claims the reach read.
+    pub visited: usize,
+}
+
+/// Reaches every visit within `limits.depth_max` hops of `starts` over the claims `evidence`
+/// supplies that `filter` follows. Each reached visit keeps its shortest path; a start is never
+/// reported. Only visits nearer than the depth bound have their claims read.
+///
+/// # Errors
+/// Returns the typed cause when a reached visit's claims cannot be read.
+pub fn reach(
+    starts: Vec<FlowVisit>,
+    evidence: &mut impl FlowEvidence,
+    limits: FlowReachLimits,
+    filter: &FlowFilter,
+) -> Result<FlowReach, SymbolUnavailableReason> {
+    let (mut reach, origins) = Reach::from_starts(starts, limits.visits_max);
+    let mut depths = origins
+        .iter()
+        .map(|origin| (*origin, 0))
+        .collect::<BTreeMap<_, _>>();
+    let mut parents = BTreeMap::<usize, (usize, usize)>::new();
+    let mut found = Vec::new();
+    let mut queue = if limits.depth_max == 0 {
+        VecDeque::new()
+    } else {
+        origins.iter().copied().collect::<VecDeque<_>>()
+    };
+    let mut visited = 0;
+    while let Some(index) = queue.pop_front() {
+        visited += 1;
+        reach.expand(index, evidence, filter, limits.visits_max)?;
+        let next = depths[&index] + 1;
+        for (position, hop) in reach.nodes[index].hops.iter().enumerate() {
+            if depths.contains_key(&hop.to) {
+                continue;
+            }
+            depths.insert(hop.to, next);
+            parents.insert(hop.to, (index, position));
+            found.push(hop.to);
+            if next < limits.depth_max {
+                queue.push_back(hop.to);
+            }
+        }
+    }
+    let reached = found
+        .into_iter()
+        .map(|index| ReachedVisit {
+            visit: reach.nodes[index].visit.clone(),
+            path: reach.path_to(index, &parents),
+        })
+        .collect();
+    Ok(FlowReach {
+        reached,
+        stopped: reach.stopped,
+        covered: reach.covered,
+        bounded: reach.bounded,
+        visited,
+    })
+}
+
+impl Reach {
+    /// The hops from a start to the node at `index` along `parents`.
+    fn path_to(
+        &self,
+        mut index: usize,
+        parents: &BTreeMap<usize, (usize, usize)>,
+    ) -> Vec<ReachedStep> {
+        let mut path = Vec::new();
+        while let Some(&(parent, position)) = parents.get(&index) {
+            let hop = &self.nodes[parent].hops[position];
+            path.push(ReachedStep {
+                from: self.nodes[parent].visit.clone(),
+                to: self.nodes[index].visit.clone(),
+                kind: hop.kind.clone(),
+                claims: hop.claims.clone(),
+            });
+            index = parent;
+        }
+        path.reverse();
+        path
+    }
 }
 
 /// Whether `record` runs inside a recorded callable scope nested in `visit`, which only a
@@ -384,11 +528,24 @@ fn hops(
     });
     let mut hops = Vec::new();
     for claims in occurrences(owned).into_values() {
+        let claims = subsumed(claims);
         match established(&claims) {
             Some(targets) => {
                 for (kind, target) in targets {
+                    let key = target.key();
+                    let establishing = claims
+                        .iter()
+                        .filter(|claim| {
+                            admitted(claim) && claim.kind == kind && target_key(claim) == key
+                        })
+                        .cloned()
+                        .collect();
                     if let Some(to) = reach.node(target, visits_max) {
-                        hops.push(Hop { kind, to });
+                        hops.push(Hop {
+                            kind,
+                            to,
+                            claims: establishing,
+                        });
                     }
                 }
             }
@@ -416,6 +573,7 @@ fn callers(
         if !claims.iter().any(|record| visit.entered_by(record)) {
             continue;
         }
+        let claims = subsumed(claims);
         let Some(targets) = established(&claims) else {
             reach.stop(visit, claims);
             continue;
@@ -447,6 +605,7 @@ fn callers(
                 hops.push(Hop {
                     kind: record.kind.clone(),
                     to: from,
+                    claims: vec![record.clone()],
                 });
             }
         }
@@ -454,11 +613,26 @@ fn callers(
     sorted(hops)
 }
 
-/// Hops in visit order, each distinct hop once.
+/// Hops in visit order, each distinct hop once with every claim that establishes it.
 fn sorted(mut hops: Vec<Hop>) -> Vec<Hop> {
     hops.sort_by(|left, right| (left.to, &left.kind).cmp(&(right.to, &right.kind)));
-    hops.dedup_by(|left, right| left.to == right.to && left.kind == right.kind);
+    hops.dedup_by(|later, kept| {
+        let same = later.to == kept.to && later.kind == kept.kind;
+        if same {
+            kept.claims.append(&mut later.claims);
+        }
+        same
+    });
     hops
+}
+
+/// The visit key of the target `claim` names.
+fn target_key(claim: &StoredOccurrence) -> VisitKey {
+    (
+        claim.target.candidate.clone(),
+        claim.target.source.as_ref().map(ToString::to_string),
+        claim.target.scope.as_ref().map(ToString::to_string),
+    )
 }
 
 /// Whether `claim` establishes its relation: a resolved claim always, a syntax claim only for
@@ -479,12 +653,51 @@ fn admitted(claim: &StoredOccurrence) -> bool {
     }
 }
 
+/// The claims of one physical occurrence with each generic `references` claim folded into the
+/// specific relation another admitted claim names for the same target there.
+///
+/// `references` is the generic relation: a use that calls, imports or extends a target also
+/// references it. When one claim at an occurrence names a target with a specific kind, a
+/// `references` claim for that same target states no second step: it joins the specific
+/// relation, once per specific kind, and its provider establishes that step too. A
+/// `references` claim for a target no specific claim names keeps its own kind.
+fn subsumed(claims: Vec<StoredOccurrence>) -> Vec<StoredOccurrence> {
+    let generic = |claim: &StoredOccurrence| claim.kinds == [EdgeKind::References];
+    let mut specific = BTreeMap::<VisitKey, BTreeMap<ExactKind, Vec<EdgeKind>>>::new();
+    for claim in claims
+        .iter()
+        .filter(|claim| admitted(claim) && !generic(claim))
+    {
+        specific
+            .entry(target_key(claim))
+            .or_default()
+            .insert(claim.kind.clone(), claim.kinds.clone());
+    }
+    let mut folded = Vec::with_capacity(claims.len());
+    for claim in claims {
+        match specific
+            .get(&target_key(&claim))
+            .filter(|_| generic(&claim))
+        {
+            Some(kinds) => folded.extend(kinds.iter().map(|(kind, portable)| {
+                let mut joined = claim.clone();
+                joined.kind = kind.clone();
+                joined.kinds.clone_from(portable);
+                joined
+            })),
+            None => folded.push(claim),
+        }
+    }
+    folded
+}
+
 /// The established targets of one physical occurrence, or `None` when its branch stops.
 ///
-/// Only admitted claims establish a target. Each distinct symbol address agreeing providers
-/// name is an established dispatch target. The branch stops when no claim is admitted, when
-/// providers name different targets, or when one symbol address has several targets that
-/// differ in candidate, contribution or callable scope.
+/// Only admitted claims establish a target, after [`subsumed`] folded each generic
+/// `references` claim into the specific relation it repeats. Each distinct symbol address
+/// agreeing providers name is an established dispatch target. The branch stops when no claim
+/// is admitted, when providers name different targets, or when one symbol address has several
+/// targets that differ in candidate, contribution or callable scope.
 fn established(claims: &[StoredOccurrence]) -> Option<Vec<(ExactKind, FlowVisit)>> {
     let mut providers = BTreeMap::<EdgeProvider, BTreeSet<TargetKey>>::new();
     let mut targets = BTreeMap::<TargetKey, (ExactKind, FlowVisit)>::new();

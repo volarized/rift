@@ -12273,8 +12273,8 @@ pub(crate) mod tests {
         ));
         // Occurrence reads capture the new resolver observations, so a publication accepted
         // under the previous context no longer matches.
-        let (_, before) = crate::server::candidates::symbol::local_scope(&known.reads)?;
-        let (_, after) = crate::server::candidates::symbol::local_scope(&twin.reads)?;
+        let (_, before) = known.reads.local_scope()?;
+        let (_, after) = twin.reads.local_scope()?;
         assert!(before.inputs().inputs().next().is_some());
         assert_ne!(before.inputs(), after.inputs());
         Ok(())
