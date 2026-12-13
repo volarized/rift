@@ -172,7 +172,7 @@ fn publication() -> [(&'static str, Value); 3] {
             "Capabilities",
             json!({
                 "additionalProperties": true,
-                "description": "The bounds and features every read of the package API respects.",
+                "description": "The bounds and features every read of the global API respects.",
                 "properties": {
                     "supported_package_managers": {
                         "description": "Supported package managers.",
@@ -183,8 +183,8 @@ fn publication() -> [(&'static str, Value); 3] {
                             "maxLength": 128,
                         },
                         "type": "array",
-                        "minItems": 1,
-                        "maxItems": 3,
+                        "uniqueItems": true,
+                        "maxItems": 32,
                     },
                     "supported_features": {
                         "description": "Supported API features.",
@@ -195,7 +195,7 @@ fn publication() -> [(&'static str, Value); 3] {
                             "maxLength": 128,
                         },
                         "type": "array",
-                        "minItems": 1,
+                        "uniqueItems": true,
                         "maxItems": 32,
                     },
                     "analyzer_revision": {
@@ -219,7 +219,6 @@ fn publication() -> [(&'static str, Value); 3] {
                             "maxLength": 128,
                         },
                         "type": "array",
-                        "minItems": 1,
                         "maxItems": 32,
                     },
                     "bounds": { "$ref": "#/components/schemas/ReadBounds" },
@@ -800,7 +799,7 @@ fn headers() -> [(&'static str, Value); 6] {
             "ProblemDetails",
             json!({
                 "additionalProperties": true,
-                "description": "RFC 9457 problem details for an application error.",
+                "description": "One typed HTTP failure. After the readiness wait, code rift.server.read_unavailable reports indexing progress in detail.",
                 "properties": {
                     "type": {
                         "type": "string",
@@ -1106,10 +1105,10 @@ fn stats() -> [(&'static str, Value); 2] {
             "NamespaceStats",
             json!({
                 "additionalProperties": false,
-                "description": "The collected facts of one namespace: a package manager or a runtime.",
+                "description": "The collected facts of one catalog namespace.",
                 "properties": {
                     "namespace": {
-                        "description": "The namespace: a package manager such as `cargo`, or `stdlib`.",
+                        "description": "The catalog namespace, such as `git`, `cargo`, or `stdlib`.",
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 128,
@@ -1123,10 +1122,11 @@ fn stats() -> [(&'static str, Value); 2] {
                             "maxLength": 128,
                         },
                         "type": "array",
+                        "uniqueItems": true,
                         "maxItems": 32,
                     },
                     "packages": {
-                        "description": "Collected packages or runtimes.",
+                        "description": "Collected package, repository, or runtime owners.",
                         "type": "integer",
                         "format": "uint64",
                         "minimum": 0,

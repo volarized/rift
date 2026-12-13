@@ -63,6 +63,7 @@ use tokio::{net::TcpListener, sync::Mutex as AsyncMutex, task::JoinHandle};
 
 #[derive(Clone)]
 enum FixtureMode {
+    Catalog(serde_json::Value),
     Capabilities,
     CapabilitiesDelay(Duration),
     Redirect,
@@ -135,6 +136,7 @@ enum OperationFixture {
     Patterns,
     Declarations,
     Problem(StatusCode),
+    Readiness,
     AdditiveResponse,
 }
 
@@ -268,6 +270,7 @@ async fn fixture_handler(
         operation_response(&mode, &path, query.as_deref(), request_number, &body).await
     } else {
         match &state.mode {
+            FixtureMode::Catalog(value) => json_response(value, Some("max-age=60")),
             FixtureMode::Capabilities | FixtureMode::CapabilitiesDelay(_) => {
                 if let FixtureMode::CapabilitiesDelay(delay) = &state.mode {
                     tokio::time::sleep(*delay).await;
@@ -416,6 +419,21 @@ fn operation_answer(
 ) -> Response {
     if path.ends_with("/stats") {
         return operation_capabilities_response(mode);
+    }
+    if matches!(mode, OperationFixture::Readiness) {
+        let mut response = json_response(
+            &json!({
+                "type":"about:blank", "title":"Index unavailable", "status":503,
+                "code":"rift.server.read_unavailable", "detail":stats::INDEXING_PROGRESS
+            }),
+            None,
+        );
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/problem+json"),
+        );
+        return response;
     }
     if let OperationFixture::Problem(status) = mode {
         return problem_response(*status);
@@ -1624,10 +1642,7 @@ async fn operation_failure(
             .await
             .map(|read| read.value)
             .err(),
-        Endpoint::Edges => client
-            .edges_with_evidence(&edges::request())
-            .await
-            .err(),
+        Endpoint::Edges => client.edges_with_evidence(&edges::request()).await.err(),
         Endpoint::Flows => client
             .flows(
                 &serde_json::from_value(serde_json::json!({
@@ -3056,3 +3071,6 @@ async fn candidate_transport_preserves_public_unavailability_causes() {
             [rift_protocol::symbol_read::SymbolCandidatesResult::Unavailable { reason: actual, .. }] if *actual == reason));
     }
 }
+
+#[path = "tests/stats.rs"]
+mod stats;

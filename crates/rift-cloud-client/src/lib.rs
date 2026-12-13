@@ -121,6 +121,10 @@ const LABEL_CHARS_MAX: usize = 128;
 /// A capability feature a server advertises in `supported_features`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Feature {
+    /// `/v1/search` answers ranked declarations.
+    Search,
+    /// `/v1/symbols` reads candidate declarations.
+    Symbols,
     /// Search answers documentation blocks.
     DocumentationSearch,
     /// Symbol reads attach documentation.
@@ -141,6 +145,8 @@ impl Feature {
     /// The name `supported_features` lists.
     pub(crate) const fn name(self) -> &'static str {
         match self {
+            Self::Search => "search",
+            Self::Symbols => "symbols",
             Self::DocumentationSearch => "documentation_search",
             Self::SymbolDocumentation => "symbol_documentation",
             Self::Patterns => "patterns",
@@ -553,7 +559,7 @@ impl GlobalClient {
             )
             .await?;
         let response::Parsed { value, meta, .. } = response::stats(raw)?;
-        validate_capabilities(&value.capabilities)?;
+        validate_stats(&value)?;
         let ttl = bounded_capabilities_ttl(&self.inner.config, &meta);
         *self.inner.capabilities.write().await = Some(CachedCapabilities {
             value: value.capabilities.clone(),
@@ -854,11 +860,7 @@ impl GlobalClient {
                     response_bytes = response.body.len(),
                     "global response"
                 );
-                let exact_outcome = operation == contract::Endpoint::Symbols
-                    && response.status == StatusCode::SERVICE_UNAVAILABLE
-                    && is_media(&response.meta, "application/json");
-                if !exact_outcome
-                    && !terminal_search_outcome(operation, &response)
+                if !terminal_read_outcome(operation, &response)
                     && should_retry(response.status, attempt, attempts)
                 {
                     rift_tracing::debug!(
@@ -1073,41 +1075,56 @@ fn capabilities_bounds_valid(value: &Capabilities) -> bool {
         && bounds.page_limit_default <= bounds.page_limit_max
 }
 
-fn validate_capabilities(value: &Capabilities) -> Result<(), RiftError> {
-    if value.supported_package_managers.is_empty()
-        || value.supported_package_managers.len() > 3
-        || value
-            .supported_package_managers
+fn valid_labels(values: &[String]) -> bool {
+    values.len() <= 32
+        && values
             .iter()
-            .any(|manager| !within_characters(manager, LABEL_CHARS_MAX))
-    {
-        return Err(failure::response_invalid(
-            "validate_capabilities",
-            "supported_package_managers",
-            "field failed validation",
-            None,
-        ));
-    }
-    let required_features = ["search", "symbols"];
-    if value.supported_features.is_empty()
-        || value.supported_features.len() > 32
+            .all(|value| within_characters(value, LABEL_CHARS_MAX))
+        && values.iter().collect::<HashSet<_>>().len() == values.len()
+}
+
+fn validate_stats(value: &Stats) -> Result<(), RiftError> {
+    validate_capabilities(&value.capabilities)?;
+    if value.namespaces.len() > 32
         || value
-            .supported_features
-            .iter()
-            .any(|feature| !within_characters(feature, LABEL_CHARS_MAX))
-        || required_features.iter().any(|required| {
-            !value
-                .supported_features
-                .iter()
-                .any(|feature| feature == required)
+            .namespaces
+            .windows(2)
+            .any(|pair| pair[0].namespace >= pair[1].namespace)
+        || value.namespaces.iter().any(|entry| {
+            !within_characters(&entry.namespace, LABEL_CHARS_MAX)
+                || !valid_labels(&entry.features)
+                || entry
+                    .features
+                    .iter()
+                    .any(|feature| !value.capabilities.supported_features.contains(feature))
         })
     {
         return Err(failure::response_invalid(
-            "validate_capabilities",
-            "supported_features",
-            "field failed validation",
+            "stats",
+            "namespaces",
+            "catalog namespaces or features failed validation",
             None,
         ));
+    }
+    Ok(())
+}
+
+fn validate_capabilities(value: &Capabilities) -> Result<(), RiftError> {
+    for (field, values) in [
+        (
+            "supported_package_managers",
+            &value.supported_package_managers,
+        ),
+        ("supported_features", &value.supported_features),
+    ] {
+        if !valid_labels(values) {
+            return Err(failure::response_invalid(
+                "validate_capabilities",
+                field,
+                "field failed validation",
+                None,
+            ));
+        }
     }
     if !within_characters(&value.analyzer_revision, LABEL_CHARS_MAX)
         || !within_characters(&value.corpus_revision, LABEL_CHARS_MAX)
@@ -1143,13 +1160,14 @@ fn validate_capabilities(value: &Capabilities) -> Result<(), RiftError> {
         ));
     }
     let known_fields = ["name", "qualified_name", "documentation", "signature"];
-    if value.required_search_fields.len() != known_fields.len()
-        || known_fields.iter().any(|required| {
-            !value
-                .required_search_fields
-                .iter()
-                .any(|field| field == required)
-        })
+    if (supports_feature(value, Feature::Search) || !value.required_search_fields.is_empty())
+        && (value.required_search_fields.len() != known_fields.len()
+            || known_fields.iter().any(|required| {
+                !value
+                    .required_search_fields
+                    .iter()
+                    .any(|field| field == required)
+            }))
     {
         return Err(failure::response_invalid(
             "validate_capabilities",
@@ -1191,6 +1209,7 @@ fn validate_search_request_for_capabilities(
     limit: i64,
     capabilities: &Capabilities,
 ) -> Result<(), RiftError> {
+    require_feature(capabilities, Feature::Search)?;
     if let Some(context) = &request.context {
         context.validate_limit(capabilities.dependency_entries_max())?;
     }
@@ -2502,23 +2521,25 @@ fn is_media(meta: &ResponseMeta, expected: &str) -> bool {
         .and_then(|value| value.split(';').next())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
 }
-fn terminal_search_outcome(operation: contract::Endpoint, response: &RawResponse) -> bool {
-    if !matches!(
-        operation,
-        contract::Endpoint::Search | contract::Endpoint::Edges
-    ) || response.status != StatusCode::SERVICE_UNAVAILABLE
-    {
+fn terminal_read_outcome(operation: contract::Endpoint, response: &RawResponse) -> bool {
+    if response.status != StatusCode::SERVICE_UNAVAILABLE {
         return false;
     }
     if is_media(&response.meta, "application/json") {
-        return serde_json::from_slice::<rift_protocol::search_read::SearchUnavailable>(
-            &response.body,
-        )
-        .is_ok();
+        return operation == contract::Endpoint::Search
+            && serde_json::from_slice::<rift_protocol::search_read::SearchUnavailable>(
+                &response.body,
+            )
+            .is_ok();
     }
     is_media(&response.meta, "application/problem+json")
         && serde_json::from_slice::<ProblemDetails>(&response.body).is_ok_and(|problem| {
-            failure::unsupported_operation(operation.operation_id(), &response.meta, Some(&problem))
+            failure::readiness_problem(&problem)
+                || failure::unsupported_operation(
+                    operation.operation_id(),
+                    &response.meta,
+                    Some(&problem),
+                )
         })
 }
 

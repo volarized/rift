@@ -3675,7 +3675,7 @@ pub struct ReadBounds {
     #[serde(flatten)]
     pub additional_properties: std::collections::HashMap<String, serde_json::Value>,
 }
-/// The bounds and features every read of the package API respects.
+/// The bounds and features every read of the global API respects.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 pub struct Capabilities {
     /// Supported package managers.
@@ -3698,15 +3698,15 @@ pub struct Capabilities {
     #[serde(flatten)]
     pub additional_properties: std::collections::HashMap<String, serde_json::Value>,
 }
-/// The collected facts of one namespace: a package manager or a runtime.
+/// The collected facts of one catalog namespace.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct NamespaceStats {
-    /// The namespace: a package manager such as `cargo`, or `stdlib`.
+    /// The catalog namespace, such as `git`, `cargo`, or `stdlib`.
     pub namespace: String,
     /// The API features the namespace serves.
     pub features: Vec<String>,
-    /// Collected packages or runtimes.
+    /// Collected package, repository, or runtime owners.
     pub packages: u64,
     /// Collected symbols.
     pub symbols: u64,
@@ -3717,7 +3717,7 @@ pub struct NamespaceStats {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct Stats {
-    /// The bounds and features every read of the package API respects.
+    /// The bounds and features every read of the global API respects.
     pub capabilities: Capabilities,
     /// One entry per served namespace, in name order.
     pub namespaces: Vec<NamespaceStats>,
@@ -4053,7 +4053,7 @@ pub struct PackagePatternPage {
     #[serde(flatten)]
     pub additional_properties: std::collections::HashMap<String, serde_json::Value>,
 }
-/// RFC 9457 problem details for an application error.
+/// One typed HTTP failure. After the readiness wait, code rift.server.read_unavailable reports indexing progress in detail.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 pub struct ProblemDetails {
     #[serde(rename = "type")]

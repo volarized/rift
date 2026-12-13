@@ -46,6 +46,7 @@ impl GlobalClient {
         }
         validate_request(request)?;
         let capabilities = self.capabilities().await?;
+        crate::require_feature(&capabilities, Feature::Symbols)?;
         if request
             .include
             .contains(&SymbolSourceInclude::Documentation)
