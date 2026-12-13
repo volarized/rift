@@ -5207,10 +5207,13 @@ done
         let asked = rift_core::ProjectPath::new("lib.rs")?;
         let position = serde_json::from_value(json!({ "line": 0, "character": 0 }))?;
         let exchange = || {
-            slot.request(|session| {
-                let path = asked.clone();
-                Box::pin(async move { session.references(&path, position).await })
-            })
+            slot.request(
+                |session| {
+                    let path = asked.clone();
+                    Box::pin(async move { session.references(&path, position).await })
+                },
+                tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            )
         };
         exchange().await?;
         assert!(

@@ -391,11 +391,10 @@ mod tests {
 
     use rift_core::{
         Contribution, ContributionKey, ContributionOrigin, ContributionReference,
-        DeclarationBinding, ExactKind, IndexRevision, Language, PortableSymbolFacts,
-        ProjectPath as CoreProjectPath, ProviderId, ProviderRevision, ProviderSymbolId,
-        ReferenceRole, SemanticReference, SourceApplicability, SourceKind, SourceLocation,
-        SourcePath, SourceRange, SourceResolverId, SourceRevision, SourceUnitId, SourceVisibility,
-        TreeRevision,
+        DeclarationBinding, ExactKind, IndexRevision, Language, PortableSymbolFacts, ProviderId,
+        ProviderRevision, ProviderSymbolId, ReferenceRole, SemanticReference, SourceApplicability,
+        SourceKind, SourceLocation, SourcePath, SourceRange, SourceResolverId, SourceRevision,
+        SourceUnitId, SourceVisibility, TreeRevision,
     };
     use rift_index::WorkspaceIndexLimits;
     use rift_protocol::configuration::HistoryConfiguration;
