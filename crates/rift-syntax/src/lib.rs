@@ -23,7 +23,6 @@ mod python;
 pub mod registry;
 mod rust;
 mod static_analysis;
-mod tailwind;
 mod text;
 mod toml;
 mod typescript;
@@ -92,7 +91,5 @@ pub struct SyntaxLayer;
 
 mod restore;
 pub use restore::{MarkdownFactsParts, SyntaxFactsParts, SyntaxNames};
-
-pub use tailwind::{TailwindFacts, append_framework_symbols, tailwind_symbols};
 
 pub use document::rust_macros::tokens;

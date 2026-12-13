@@ -1175,37 +1175,25 @@ every other file still does. The server records each such file under
 `rift server logs --component index`, with the path and the bound it crossed. Raise that key to
 index the file.
 
-<VersionBadge version="v0.0.66" languages={["Angular", "Tailwind"]} />
+<VersionBadge version="v0.0.66" languages={["Angular"]} />
 
-Framework context is separate from language selection. Angular component imports establish
-ownership for literal inline and external templates. Tailwind requires a captured package
-version and applicable configuration or stylesheet evidence. An unresolved version or dynamic
-expression causes the server to log `framework_context_unresolved` with its source and framework.
-
-`providers.syntax.frameworks` supplies explicit context for selected paths:
+Angular component imports establish ownership for literal inline and external templates.
+`providers.syntax.frameworks` supplies explicit Angular context for selected paths:
 
 ```toml
 [[providers.syntax.frameworks]]
 include = ["src/components/**/*.html", "src/components/**/*.ts"]
 angular = true
-
-[[providers.syntax.frameworks]]
-include = ["src/styles/**/*.css", "src/views/**/*.vue", "src/views/**/*.svelte"]
-tailwind = "v4"
 ```
 
 The list defaults empty and holds at most 256 entries. Each `include` list holds at most 256
-patterns. An empty list selects no source. `angular` defaults `false`. `tailwind` is absent by
-default and accepts `"v3"` or `"v4"`. One entry can supply both frameworks. More than one entry
-matching a source leaves context unresolved and records warnings, so combined selections belong
-in one entry.
+patterns. An empty list selects no source. `angular` defaults `false`. More than one entry
+matching a source leaves context unresolved and records warnings.
 
-Explicit Tailwind selection supplies the supported major version without package or stylesheet
-evidence. Explicit Angular selection applies to matched HTML and templates owned by matched
-TypeScript components. It does not change the TypeScript class's parser identity. Paths outside
-selected or established context retain ordinary syntax. Static classes and supported CSS
-directives publish authored names. Dynamic expressions retain source ranges and warnings.
-Compiler resolution remains outside syntax analysis.
+Explicit Angular selection applies to matched HTML and templates owned by matched TypeScript
+components. It does not change the TypeScript class's parser identity. Paths outside selected
+or established context retain ordinary syntax. Tailwind references come from the selected-build
+[semantic collector](https://github.com/volarized/rift/tree/main/tools/semantic-collectors).
 
 Provider configuration does not set merge order or freshness. A provider rebuilding after a file
 change can serve its previous immutable revision. The server logs `stale_index` with the two

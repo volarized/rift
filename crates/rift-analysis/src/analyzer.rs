@@ -3720,9 +3720,9 @@ pub enum PackageLanguage {
     HtmlAngular,
     /// CSS selectors and properties are public declarations.
     Css,
-    /// Vue elements and script declarations are public unless marked private or protected.
+    /// Vue component sources with separate module and instance script scopes.
     Vue,
-    /// Svelte elements and script declarations are public unless marked private or protected.
+    /// Svelte component sources with separate module and instance script scopes.
     Svelte,
     /// C declarations are public.
     C,
@@ -3819,16 +3819,14 @@ impl PackageLanguage {
     fn is_public(self, symbol: &SyntaxSymbol, python: Option<&PythonExports<'_>>) -> bool {
         match self {
             Self::Rust => symbol.visibility.as_deref() == Some(RustKeyword::Pub.as_str()),
-            Self::Java | Self::Kotlin => is_exported(symbol),
+            Self::Java | Self::Kotlin | Self::Vue | Self::Svelte => is_exported(symbol),
             Self::Python | Self::Cython => python.is_some_and(|exports| exports.is_public(symbol)),
-            Self::TypeScript | Self::Vue | Self::Svelte => {
-                !symbol.visibility.as_deref().is_some_and(|visibility| {
-                    matches!(
-                        EcmaScriptKeyword::parse(visibility),
-                        Some(EcmaScriptKeyword::Private | EcmaScriptKeyword::Protected)
-                    )
-                })
-            }
+            Self::TypeScript => !symbol.visibility.as_deref().is_some_and(|visibility| {
+                matches!(
+                    EcmaScriptKeyword::parse(visibility),
+                    Some(EcmaScriptKeyword::Private | EcmaScriptKeyword::Protected)
+                )
+            }),
             Self::Html | Self::HtmlAngular | Self::Css | Self::C | Self::Cpp | Self::Jsonc => true,
         }
     }
@@ -3850,7 +3848,10 @@ impl ExportRule {
     /// The rule for files in `language`. Absent for a language with no export rule, whose
     /// every declaration is public.
     fn for_language(language: &Language) -> Option<Self> {
-        if shipped_language(language)? == ShippedLanguage::JavaScript {
+        if matches!(
+            shipped_language(language)?,
+            ShippedLanguage::JavaScript | ShippedLanguage::Vue | ShippedLanguage::Svelte
+        ) {
             return Some(Self::JavaScriptModule);
         }
         PackageLanguage::for_language(language).map(Self::Language)
@@ -5234,6 +5235,44 @@ class Service {
                     .map(|symbol| symbol.qualified_name.clone())
             })
             .collect()
+    }
+
+    #[test]
+    fn component_exports_keep_public_props_and_module_bindings() {
+        for (shipped, path, source, expected) in [
+            (
+                ShippedLanguage::Vue,
+                "Panel.vue",
+                "<script>export function label() {} const hidden = 1;</script><script setup>function label() {} const local = 2;</script>",
+                vec!["label"],
+            ),
+            (
+                ShippedLanguage::Svelte,
+                "Panel.svelte",
+                "<script module>export function label() {} const hidden = 1;</script><script>export function label() {} export let title = '灯'; const local = 2;</script>",
+                vec!["label", "<instance>.label", "<instance>.title"],
+            ),
+        ] {
+            let path = rift_core::ProjectPath::new(path).expect("component path");
+            let document = shipped
+                .definition()
+                .syntax_provider()
+                .analyze(
+                    rift_syntax::SyntaxSource {
+                        path: &path,
+                        text: source,
+                    },
+                    SyntaxLimits::default(),
+                )
+                .expect("component syntax");
+            let names = super::public_qualified_names(
+                document.language(),
+                path.as_str(),
+                source,
+                document.facts(),
+            );
+            assert_eq!(names, expected.into_iter().map(str::to_owned).collect());
+        }
     }
 
     #[test]

@@ -3012,19 +3012,17 @@ pub struct ReadWarning {
     pub resolver: Option<String>,
 }
 /// Frameworks whose syntax depends on package or component context.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
 pub enum SyntaxFramework {
     /// Angular templates owned by an imported `Component` decorator.
+    #[serde(rename = "angular")]
     #[default]
     Angular,
-    /// Tailwind directives and classes under a known major version.
-    Tailwind,
 }
 impl core::fmt::Display for SyntaxFramework {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Angular => write!(f, "angular"),
-            Self::Tailwind => write!(f, "tailwind"),
         }
     }
 }
@@ -3036,8 +3034,7 @@ impl<'de> serde::Deserialize<'de> for SyntaxFramework {
         let s = String::deserialize(deserializer)?;
         match s.to_ascii_lowercase().as_str() {
             "angular" => Ok(SyntaxFramework::Angular),
-            "tailwind" => Ok(SyntaxFramework::Tailwind),
-            _ => Err(serde::de::Error::unknown_variant(&s, &["angular", "tailwind"])),
+            _ => Err(serde::de::Error::unknown_variant(&s, &["angular"])),
         }
     }
 }

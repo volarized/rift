@@ -14,7 +14,7 @@ const PROGRAM_OPTIONS = {
   types: [],
 };
 
-function offsets(text) {
+export function offsets(text) {
   const bytes = new Uint32Array(text.length + 1);
   let unit = 0;
   let byte = 0;

@@ -5112,7 +5112,6 @@ impl WorkspaceIndex {
     }
 
     fn lexical_context(&self, path: &ProjectPath) -> FileDigest {
-        use rift_protocol::configuration::TailwindVersion;
         let mut hash = Sha256::new();
         hash.update([
             u8::from(self.files.contains_key(path)),
@@ -5120,15 +5119,7 @@ impl WorkspaceIndex {
             u8::from(self.notebooks.contains_key(path)),
         ]);
         if let Some(context) = self.frameworks.for_path(path) {
-            hash.update([
-                1,
-                u8::from(context.angular),
-                match context.tailwind {
-                    None => 0,
-                    Some(TailwindVersion::V3) => 3,
-                    Some(TailwindVersion::V4) => 4,
-                },
-            ]);
+            hash.update([1, u8::from(context.angular)]);
             for range in &context.templates {
                 hash.update(range.start.to_le_bytes());
                 hash.update(range.end.to_le_bytes());
@@ -20655,11 +20646,7 @@ mod framework_cache_tests {
     fn ordinary_edits_keep_framework_context_and_component_edits_replace_it() {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();
-        fs::write(
-            root.join("package.json"),
-            r#"{"dependencies":{"tailwindcss":"^3.4.0"}}"#,
-        )
-        .expect("manifest");
+        fs::write(root.join("package.json"), "{}").expect("manifest");
         let source = ProjectPath::new("component.ts").expect("source path");
         let template = ProjectPath::new("view.html").expect("template path");
         fs::write(root.join(source.as_str()), "export class Beacon {}").expect("source");
@@ -20671,12 +20658,6 @@ mod framework_cache_tests {
             &TextFileInclusion::default(),
         )
         .expect("index");
-        assert!(
-            first
-                .warnings
-                .iter()
-                .any(|warning| warning.path() == &source)
-        );
 
         let rebuild = |previous: &WorkspaceIndex, text: &str| {
             fs::write(root.join(source.as_str()), text).expect("save source");
@@ -20715,14 +20696,10 @@ mod framework_cache_tests {
     fn framework_facts_keep_raw_cache_alive_across_publications() {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();
-        std::fs::write(
-            root.join("package.json"),
-            r#"{"dependencies":{"tailwindcss":"3.4.0"}}"#,
-        )
-        .expect("manifest");
-        std::fs::write(root.join("tailwind.config.js"), "export default {};")
-            .expect("configuration");
-        std::fs::write(root.join("view.html"), "<div class=\"flex\"></div>").expect("source");
+        std::fs::write(root.join("package.json"), "{}").expect("manifest");
+        std::fs::write(root.join("component.ts"), "import {Component} from '@angular/core'; @Component({templateUrl:'./view.html'}) export class Beacon {}")
+            .expect("component");
+        std::fs::write(root.join("view.html"), "<div>{{title}}</div>").expect("source");
         let limits = WorkspaceIndexLimits::default();
         let cache = WorkspaceContentCache::default();
         let first = WorkspaceIndex::build_with_languages_cancellable_and_cache(
@@ -20743,15 +20720,13 @@ mod framework_cache_tests {
             provider,
         );
         let raw = raw.expect("raw facts remain alive after contextual facts replace file");
-        assert!(raw.symbols().iter().all(|symbol| symbol.kind != "utility"));
-        assert!(
-            first
-                .file(&path)
-                .expect("file")
-                .syntax()
-                .symbols()
-                .iter()
-                .any(|symbol| symbol.kind == "utility")
+        assert_eq!(
+            raw.language(),
+            &rift_syntax::ShippedLanguage::Html.language()
+        );
+        assert_eq!(
+            first.file(&path).expect("file").syntax().language(),
+            &rift_syntax::ShippedLanguage::HtmlAngular.language()
         );
         let notes = ProjectPath::new("NOTES.txt").expect("notes path");
         let source = "Project notes.";
@@ -20781,7 +20756,8 @@ mod framework_cache_tests {
             &raw,
             &retained.expect("next publication retains raw facts")
         ));
-        std::fs::write(root.join("package.json"), "{}").expect("remove evidence");
+        std::fs::write(root.join("component.ts"), "export class Beacon {}")
+            .expect("remove component ownership");
         let ordinary = second
             .rescanned(&SourceVisibility::default())
             .expect("ordinary rescan");

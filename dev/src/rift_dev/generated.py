@@ -98,6 +98,13 @@ def write_client(destination: Path) -> None:
         field, "pub include: Option<Vec<rift_protocol::source_bytes::SourceInclude>>,"
     )
 
+    # oas3-gen expands an enum with one variant into a string constant at the field.
+    # Keep the optional framework field typed by its declared enum.
+    framework = '#[default(Some("angular".to_string()))]\n    pub framework: Option<String>,'
+    if source.count(framework) != 1:
+        fail("generated warning must have one framework enum field")
+    source = source.replace(framework, "pub framework: Option<SyntaxFramework>,")
+
     destination.write_text(
         source.replace(f"//! Source: {source_contract}", f"//! Source: {OPENAPI}")
         .replace(
