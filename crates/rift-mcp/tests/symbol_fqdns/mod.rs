@@ -4,7 +4,6 @@ use crate::workspace_client;
 use crate::workspace_client::{
     TestResult, call_retrying_acceptance, captured_seed, served_workspace, tool_request,
 };
-use serde_json::json;
 
 #[tokio::test]
 async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {
@@ -56,24 +55,21 @@ async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {
     let (_directory, client, task) = served_workspace(&files, None).await?;
     for (path, source, name) in cases {
         let id = captured_seed(&client, name, path).await?;
-        let symbol =
-            call_retrying_acceptance(&client, tool_request("symbols", &json!({"fqdn": id})))
-                .await?;
-        let symbol = &symbol["symbols"][0];
-        assert_eq!(symbol["symbol"]["name"], name, "{symbol}");
-        assert_eq!(symbol["symbol"]["fqdn"], id, "{symbol}");
-        let contributions =
-            call_retrying_acceptance(&client, tool_request("symbols", &json!({"fqdn": id})))
-                .await?;
-        let contributions = &contributions["symbols"][0];
-        assert_eq!(contributions["symbol"]["fqdn"], id, "{contributions}");
-        assert_eq!(contributions["pagination"]["total"], 1, "{contributions}");
-        let declarations = contributions["declarations"]
-            .as_array()
-            .ok_or("declarations")?;
-        assert_eq!(declarations.len(), 1, "{contributions}");
+        let request = workspace_client::symbol_request(&id)?;
+        let read = call_retrying_acceptance(&client, tool_request("symbols", &request)).await?;
+        let symbol = &read["symbols"][0];
+        assert_eq!(symbol["fqdn"], request["fqdn"], "{symbol}");
+        assert_eq!(symbol["pagination"]["total"], 1, "{symbol}");
+        let candidate = &symbol["candidates"][0];
+        assert_eq!(candidate["symbol"]["name"], name, "{symbol}");
+        assert_eq!(candidate["symbol"]["fqdn"], request["fqdn"], "{symbol}");
+        assert_eq!(
+            candidate["sources"].as_array().map(Vec::len),
+            Some(1),
+            "{symbol}"
+        );
         let elements =
-            workspace_client::syntax_rows(&client, &id, contributions["revision"].as_str()).await?;
+            workspace_client::syntax_rows(&client, &id, read["revision"].as_str()).await?;
         assert!(
             elements.iter().any(|element| element["source"]["value"]
                 .as_str()

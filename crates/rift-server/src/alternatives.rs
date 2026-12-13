@@ -2,7 +2,7 @@
 
 use rapidfuzz::distance::levenshtein::{Args, BatchComparator};
 use rift_error::{RiftError, errors};
-use rift_index::{IndexedFile, WorkspaceIndex, WorkspaceIndexLimits, WorkspaceSymbolView};
+use rift_index::{IndexedFile, WorkspaceIndex, WorkspaceIndexLimits};
 use rift_protocol::read::{SYMBOL_ALTERNATIVES_MAX, SymbolFqdn};
 use rift_syntax::SyntaxSymbol;
 
@@ -114,75 +114,22 @@ pub(crate) fn symbols<'source>(
     )
 }
 
-/// Returns captured alternatives under the publication's original work policy.
-pub(crate) fn captured_symbols(
-    view: &WorkspaceSymbolView,
-    identity: &rift_protocol::identity::SymbolFqdn,
-) -> Result<Vec<SymbolFqdn>, RiftError> {
-    let limits = view.limits();
-    rank_from(
-        RankingSource::Captured(view, identity),
-        view.files(),
-        identity.qualified_path().last().map_or("", String::as_str),
-        Some(&identity.language()),
-        Work::new(
-            limits.symbol_alternatives_work_max(),
-            limits.symbol_alternatives_lowercase_work(),
-        ),
-    )
-}
-
-#[derive(Clone, Copy)]
-enum RankingSource<'index> {
-    Current(&'index WorkspaceIndex),
-    Captured(
-        &'index WorkspaceSymbolView,
-        &'index rift_protocol::identity::SymbolFqdn,
-    ),
-}
-
-impl RankingSource<'_> {
-    fn identity(
-        self,
-        file: &IndexedFile,
-        symbol: &SyntaxSymbol,
-        position: usize,
-    ) -> Result<Option<SymbolFqdn>, RiftError> {
-        match self {
-            Self::Current(index) => index
-                .assembled_symbol(crate::search::declared(file, symbol))?
-                .identity()
-                .map(|identity| SymbolFqdn::parse(identity.as_str()))
-                .transpose(),
-            Self::Captured(view, requested) => {
-                if !rift_protocol::read::symbol_name_is_public(&symbol.qualified_name) {
-                    return Ok(None);
-                }
-                let Some(key) = view.symbol_fqdn_at(file.path(), position) else {
-                    return Ok(None);
-                };
-                let identity = rift_protocol::identity::SymbolFqdn::parse(key.as_str())?;
-                Ok((identity.namespace() == requested.namespace()
-                    && identity.language() == requested.language())
-                .then_some(identity))
-            }
-        }
-    }
+/// The project identity a declaration establishes.
+fn identity(
+    index: &WorkspaceIndex,
+    file: &IndexedFile,
+    symbol: &SyntaxSymbol,
+) -> Result<Option<SymbolFqdn>, RiftError> {
+    index
+        .assembled_symbol(crate::search::declared(file, symbol))?
+        .identity()
+        .map(|identity| SymbolFqdn::parse(identity.as_str()))
+        .transpose()
 }
 
 /// Compares the complete selected set under the accepted work policy.
 fn rank<'source>(
     index: &WorkspaceIndex,
-    files: impl IntoIterator<Item = &'source IndexedFile>,
-    name: &str,
-    language: Option<&rift_protocol::read::Language>,
-    work: Work,
-) -> Result<Vec<SymbolFqdn>, RiftError> {
-    rank_from(RankingSource::Current(index), files, name, language, work)
-}
-
-fn rank_from<'source>(
-    source: RankingSource<'_>,
     files: impl IntoIterator<Item = &'source IndexedFile>,
     name: &str,
     language: Option<&rift_protocol::read::Language>,
@@ -195,7 +142,7 @@ fn rank_from<'source>(
     let mut nearest: Vec<Alternative<'_>> = Vec::with_capacity(SYMBOL_ALTERNATIVES_MAX + 1);
     for file in files {
         select_file(
-            source,
+            index,
             file,
             language,
             &mut work,
@@ -212,7 +159,7 @@ fn rank_from<'source>(
 
 /// Charges one file and its declarations before selecting its language and names.
 fn select_file<'source>(
-    source: RankingSource<'_>,
+    index: &WorkspaceIndex,
     file: &'source IndexedFile,
     language: Option<&rift_protocol::read::Language>,
     work: &mut Work,
@@ -223,12 +170,12 @@ fn select_file<'source>(
     work.claim(1)?;
     let selected = language
         .is_none_or(|language| crate::read::language_selects(language, file.syntax().language()));
-    for (position, symbol) in file.syntax().symbols().iter().enumerate() {
+    for symbol in file.syntax().symbols() {
         work.claim(1)?;
         if !selected {
             continue;
         }
-        let Some(identity) = source.identity(file, symbol, position)? else {
+        let Some(identity) = identity(index, file, symbol)? else {
             continue;
         };
         let cutoff = nearest
@@ -248,18 +195,6 @@ fn select_file<'source>(
             (symbol.qualified_name.len() as u128 + file.path().as_str().len() as u128 + 1)
                 * SYMBOL_ALTERNATIVES_MAX as u128;
         work.claim(ordering)?;
-        if matches!(source, RankingSource::Captured(..)) {
-            work.claim(candidate.identity.as_str().len() as u128 * nearest.len() as u128)?;
-            if let Some(position) = nearest
-                .iter()
-                .position(|other| other.identity == candidate.identity)
-            {
-                if nearest[position].order() <= candidate.order() {
-                    continue;
-                }
-                nearest.remove(position);
-            }
-        }
         let position = nearest
             .iter()
             .position(|other| candidate.order() < other.order())

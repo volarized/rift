@@ -57,6 +57,17 @@ const URI: &str = "rift://source?namespace=local&path=index.ts#0-12";
 
 #[test]
 fn source_state_pinning_preserves_context_and_refuses_conflicting_states() {
+    use rift_protocol::context::{LocalContext, ResolverInputs, SelectionUnavailable};
+    let at = |revision: &str| {
+        LocalContext::capture(
+            SourceAddress::parse(&format!(
+                "rift://source?namespace=local&project=demo&worktree=main&revision={revision}&path=index.ts"
+            ))
+            .expect("context address"),
+            ResolverInputs::default(),
+        )
+        .expect("captured commit")
+    };
     let revision = "a".repeat(40);
     let uri = "rift://source?namespace=local&project=demo&worktree=main&path=index.ts#0-12";
     let catalog = SymbolCandidateCatalog::new(
@@ -68,14 +79,20 @@ fn source_state_pinning_preserves_context_and_refuses_conflicting_states() {
         )],
         true,
     )
-    .at_local_revision(&revision)
+    .in_local_context(&at(&revision))
     .expect("selected commit");
     let selected = &catalog.contributions[0].source.uri;
     assert_eq!(selected.selector("project"), Some("demo"));
     assert_eq!(selected.selector("worktree"), Some("main"));
     assert_eq!(selected.selector("revision"), Some(revision.as_str()));
-    assert!(catalog.clone().at_local_revision(&"b".repeat(40)).is_err());
-    assert!(catalog.at_local_revision(&revision).is_ok());
+    assert_eq!(
+        catalog
+            .clone()
+            .in_local_context(&at(&"b".repeat(40)))
+            .expect_err("another commit"),
+        SelectionUnavailable::Conflicting
+    );
+    assert!(catalog.in_local_context(&at(&revision)).is_ok());
 }
 
 #[test]

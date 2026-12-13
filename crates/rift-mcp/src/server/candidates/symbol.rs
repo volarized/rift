@@ -495,23 +495,12 @@ fn candidate_read(
     publication_ready: bool,
 ) -> Result<SymbolsResult, RiftError> {
     use rift_protocol::{
-        context::{LocalContext, ResolverInputs},
-        identity::{SourceAddress, SourceNamespace, SourceTarget},
+        identity::{SourceAddress, SourceNamespace},
         revision::RevisionPoint,
         symbol_read::{SymbolCandidatesResult, SymbolUnavailableReason},
     };
     let served = reads.served_revision()?;
-    let mut address = SourceAddress::builder(
-        SourceNamespace::Local,
-        SourceTarget::Key("workspace".into()),
-    )
-    .selector("project", "local")
-    .selector("worktree", "local");
-    if let RevisionPoint::Commit(commit) = served.point() {
-        address = address.selector("revision", commit);
-    }
-    let context = LocalContext::capture(address.build()?, ResolverInputs::default())
-        .map_err(crate::global::publication_failure)?;
+    let context = reads.local_context()?;
     let symbols = params
         .fqdn
         .iter()
@@ -565,7 +554,7 @@ fn candidate_read(
                 }
                 request.source = Some(normalized.build()?);
             }
-            reads.symbol_candidates_in_context(&request, publication_ready, &context)
+            reads.symbol_candidates(&request, publication_ready, &context)
         })
         .collect::<Result<Vec<_>, RiftError>>()?;
     Ok(SymbolsResult {
