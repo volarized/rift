@@ -19,10 +19,8 @@ const SEPARATOR: &str = " | ";
 const HASH_CUT: usize = 8;
 /// Relative difference under which a score token states a score.
 const SCORE_TOLERANCE: f64 = 1e-6;
-/// Label of the history section of a complete history.
+/// Label of the history section.
 const HISTORY_LABEL: &str = "history:";
-/// Label of the history section of an incomplete history.
-const HISTORY_INCOMPLETE_LABEL: &str = "history (incomplete):";
 /// Line after the message of a cut commit.
 const MESSAGE_TRUNCATED_LINE: &str = "message truncated";
 /// Tail of the label of a cut path list.
@@ -663,22 +661,12 @@ fn symbol_hit(item: &Item<'_>, hit: &Value, at: &str) -> Result<(), String> {
     source_states(item, hit.get("source"), at)
 }
 
-/// Checks the history label, which says whether it is complete, and every edge.
+/// Checks the history label and every edge.
 fn history_states(item: &Item<'_>, history: &Value, at: &str) -> Result<(), String> {
-    let complete = history
-        .get("complete")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| format!("{at}.complete: must be a bool"))?;
-    let (label, other) = if complete {
-        (HISTORY_LABEL, HISTORY_INCOMPLETE_LABEL)
-    } else {
-        (HISTORY_INCOMPLETE_LABEL, HISTORY_LABEL)
-    };
-    require(
-        item.has_line(label) && !item.has_line(other),
-        &format!("{at}.complete"),
-        || format!("the section label must be `{label}` and not `{other}`"),
-    )?;
+    let label = HISTORY_LABEL;
+    require(item.has_line(label), at, || {
+        "history section is missing".to_owned()
+    })?;
     let lines = item.plain_lines();
     let entries: Vec<&str> = lines
         .iter()
@@ -699,7 +687,7 @@ fn history_states(item: &Item<'_>, history: &Value, at: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// Checks that an entry states the edge, and the cut commit and change of a commit edge or
+/// Checks that an entry states the edge, and the cut commit of a commit edge or
 /// the other symbol of a co-change.
 fn edge_states(entry: Option<&str>, edge: &Value, at: &str) -> Result<(), String> {
     let entry = entry.ok_or_else(|| format!("{at}: no entry line under the history label"))?;
@@ -710,7 +698,6 @@ fn edge_states(entry: Option<&str>, edge: &Value, at: &str) -> Result<(), String
         let commit = revision.rsplit('/').next().unwrap_or_default();
         wanted.push(("commit.revision", cut_hash(commit).to_owned()));
     }
-    wanted.extend(spaced("/change").map(|change| ("change", change)));
     wanted.extend(text_at(edge, "/symbol").map(|symbol| ("symbol", symbol.to_owned())));
     for (name, wanted) in wanted {
         require(
@@ -853,7 +840,7 @@ mod tests {
 \t\t\t\t}
 ";
 
-    /// A `symbols` answer with an incomplete history and a source.
+    /// A `symbols` answer with history and a source.
     fn symbol_answer() -> Value {
         json!({
             "hits": [{
@@ -864,11 +851,10 @@ mod tests {
                 "source": "pub fn a() {}",
                 "history": {
                     "symbol": "rift://symbol/local/~/rust/@file/src/a.rs#a",
-                    "complete": false,
+
                     "edges": [
                         {
                             "edge": "changed_in",
-                            "change": "signature_changed",
                             "commit": {
                                 "revision": "rift://revision/git/1f2080e5aa00000000000000000000000000000a",
                                 "path": "src/a.rs",
@@ -905,8 +891,8 @@ mod tests {
 \tsrc/a.rs:3
 \trift://symbol/local/~/rust/@file/src/a.rs#a
 
-\thistory (incomplete):
-\t\t2026-08-21 | 1f2080e5 | changed in | signature changed | Alice <alice@example.com>
+\thistory:
+\t\t2026-08-21 | 1f2080e5 | changed in | Alice <alice@example.com>
 \t\t\tReturn an error
 \t\t2026-08-17 | 2b000000 | introduced in | Alice <alice@example.com>
 \t\tco changes | rift://symbol/local/~/rust/@file/src/b.rs#b | 2 commits
@@ -1846,12 +1832,6 @@ mod tests {
 
     #[test]
     fn a_history_edge_without_its_entry_is_refused() -> Result<(), String> {
-        let text = edited(SYMBOL_TEXT, " | signature changed", " | signature_changed")?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(
-            failure.contains("$.hits[0].history.edges[0].change"),
-            "{failure}"
-        );
         let text = edited(SYMBOL_TEXT, "1f2080e5", "1f2080e")?;
         let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
         assert!(failure.contains("edges[0].commit.revision"), "{failure}");
@@ -1869,18 +1849,6 @@ mod tests {
         )?;
         let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
         assert!(failure.contains("edges[2]"), "{failure}");
-        Ok(())
-    }
-
-    #[test]
-    fn the_history_label_follows_the_complete_flag() -> Result<(), String> {
-        let text = edited(SYMBOL_TEXT, "history (incomplete):", "history:")?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("$.hits[0].history.complete"), "{failure}");
-        let complete = with(symbol_answer(), "/hits/0/history/complete", json!(true))?;
-        let failure = refused(Tool::SymbolLookup, SYMBOL_TEXT, &complete)?;
-        assert!(failure.contains("$.hits[0].history.complete"), "{failure}");
-        assert_eq!(text_states(Tool::SymbolLookup, &text, &complete), Ok(()));
         Ok(())
     }
 

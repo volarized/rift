@@ -705,7 +705,7 @@ pub(super) fn decode_retrieval_coverage(
         reason,
         None | Some(
             SymbolUnavailableReason::ReadFailed
-                | SymbolUnavailableReason::InsufficientCoverage
+                | SymbolUnavailableReason::NoResultsFound
                 | SymbolUnavailableReason::IndexPreparing
         )
     ) {
@@ -720,7 +720,7 @@ fn combine_retrieval_coverage(
 ) -> Option<SymbolUnavailableReason> {
     [
         SymbolUnavailableReason::ReadFailed,
-        SymbolUnavailableReason::InsufficientCoverage,
+        SymbolUnavailableReason::NoResultsFound,
         SymbolUnavailableReason::IndexPreparing,
     ]
     .into_iter()
@@ -923,7 +923,7 @@ mod tests {
         for reason in [
             None,
             Some(SymbolUnavailableReason::ReadFailed),
-            Some(SymbolUnavailableReason::InsufficientCoverage),
+            Some(SymbolUnavailableReason::NoResultsFound),
             Some(SymbolUnavailableReason::IndexPreparing),
         ] {
             let mut meta = rmcp::model::MetaObject::new();
@@ -941,21 +941,17 @@ mod tests {
 
     #[test]
     fn combined_retrieval_coverage_keeps_the_strongest_unavailability() {
-        use SymbolUnavailableReason::{IndexPreparing, InsufficientCoverage, ReadFailed};
+        use SymbolUnavailableReason::{IndexPreparing, NoResultsFound, ReadFailed};
 
         for (left, right, expected) in [
             (None, None, None),
             (None, Some(IndexPreparing), Some(IndexPreparing)),
             (
-                Some(InsufficientCoverage),
+                Some(NoResultsFound),
                 Some(IndexPreparing),
-                Some(InsufficientCoverage),
+                Some(NoResultsFound),
             ),
-            (
-                Some(ReadFailed),
-                Some(InsufficientCoverage),
-                Some(ReadFailed),
-            ),
+            (Some(ReadFailed), Some(NoResultsFound), Some(ReadFailed)),
         ] {
             assert_eq!(combine_retrieval_coverage(left, right), expected);
             assert_eq!(combine_retrieval_coverage(right, left), expected);

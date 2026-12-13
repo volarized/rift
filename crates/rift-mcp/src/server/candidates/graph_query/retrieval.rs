@@ -56,7 +56,7 @@ where
     let mut cuts = ProducerCuts::default();
     let mut bytes_left = limits.literal_bytes_max();
     for _ in 0..PRODUCER_PAGES_MAX {
-        let (result, observed) = read(request.clone()).await?;
+        let (result, observed) = Box::pin(read(request.clone())).await?;
         if !matches!(observed, PublicationAgreement::Unread)
             && let Err(reason) = publication.observe(observed.evidence())
         {
@@ -81,7 +81,7 @@ where
         let more = !one_page && next <= page.pagination.pages;
         if more && (page.view.is_none() || page.results.is_empty()) {
             return Ok(Err(unavailable(
-                SymbolUnavailableReason::InsufficientCoverage,
+                SymbolUnavailableReason::NoResultsFound,
                 page,
             )));
         }
@@ -347,7 +347,7 @@ pub(crate) fn retrieval_coverage_for<'warning>(
         }
     }
     if incomplete {
-        Some(SymbolUnavailableReason::InsufficientCoverage)
+        Some(SymbolUnavailableReason::NoResultsFound)
     } else {
         preparing.then_some(SymbolUnavailableReason::IndexPreparing)
     }
@@ -403,7 +403,7 @@ mod tests {
         );
         assert_eq!(
             retrieval_coverage(std::slice::from_ref(&preparing), false),
-            Some(SymbolUnavailableReason::InsufficientCoverage)
+            Some(SymbolUnavailableReason::NoResultsFound)
         );
         // D37: a producer bound is no missing fact, so preparation beside it stays
         // retryable, and preparation beside a missing fact still refuses.
@@ -419,7 +419,7 @@ mod tests {
         );
         assert_eq!(
             retrieval_coverage(&[preparing, ReadWarning::GlobalAccessDisabled], true),
-            Some(SymbolUnavailableReason::InsufficientCoverage)
+            Some(SymbolUnavailableReason::NoResultsFound)
         );
     }
 
@@ -481,7 +481,7 @@ mod tests {
                 ],
                 true,
             ),
-            Some(SymbolUnavailableReason::InsufficientCoverage),
+            Some(SymbolUnavailableReason::NoResultsFound),
             "an absent package still leaves its hits out"
         );
     }
@@ -675,10 +675,7 @@ mod publication_tests {
                 Some(("analyzer-v2", "corpus-v1")),
                 Some(SelectionUnavailable::Stale.reason()),
             ),
-            (
-                None,
-                Some(SelectionUnavailable::InsufficientCoverage.reason()),
-            ),
+            (None, Some(SelectionUnavailable::NoResultsFound.reason())),
         ] {
             let result = super::collect_retrieval(
                 serde_json::from_value(serde_json::json!({"pattern":"beacon"})).expect("selection"),
@@ -760,7 +757,7 @@ mod publication_tests {
             acquired.publication = PublicationAgreement::Read(None);
             assert_eq!(
                 accept_acquired_publications(&acquired, None, &[retrieved]),
-                Err(SelectionUnavailable::InsufficientCoverage)
+                Err(SelectionUnavailable::NoResultsFound)
             );
         }
     }

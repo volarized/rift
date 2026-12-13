@@ -108,13 +108,11 @@ pub(crate) const LANGUAGE_IDENTITY_BYTES_MAX: usize = LANGUAGE_WORD_BYTES_MAX * 
 // `search` so this module stays below its size bound; re-exporting them here keeps every
 // existing `rift_protocol::read::SearchParams`-style path resolving.
 pub use crate::search::{
-    CHANGE_BASE_FIELD, CHANGE_HEAD_FIELD, COMMIT_MESSAGE_BYTES_MAX, COMMIT_PATHS_MAX, ChangeHead,
-    ChangeTree, CommitHit, GraphHop, HopDirection, MatchedField, PathPattern, PathPatternViolation,
-    PathSelector, ResultOrder, SEARCH_CHANGE_HEAD_DEFAULT, SEARCH_CHANGE_PATHS_MAX,
-    SEARCH_PATTERN_CHARS_MAX, SEARCH_TRAVERSAL_DEPTH_DEFAULT, SEARCH_TRAVERSAL_DEPTH_MAX,
-    SEARCH_TRAVERSAL_DEPTH_MIN, SEARCH_TRAVERSAL_KINDS_MAX, SearchChange, SearchHit,
-    SearchHitTarget, SearchInclude, SearchParams, SearchParamsTarget, SearchResult,
-    SearchTraversal, SymbolChange, TraversalDirection,
+    COMMIT_MESSAGE_BYTES_MAX, COMMIT_PATHS_MAX, CommitHit, GraphHop, HopDirection, MatchedField,
+    PathPattern, PathPatternViolation, PathSelector, ResultOrder, SEARCH_PATTERN_CHARS_MAX,
+    SEARCH_TRAVERSAL_DEPTH_DEFAULT, SEARCH_TRAVERSAL_DEPTH_MAX, SEARCH_TRAVERSAL_DEPTH_MIN,
+    SEARCH_TRAVERSAL_KINDS_MAX, SearchHit, SearchHitTarget, SearchInclude, SearchParams,
+    SearchParamsTarget, SearchResult, SearchTraversal, TraversalDirection,
 };
 // Diagnostic-family models (`Diagnostic`, its context, and their neighbors) live in
 // `diagnostic` so this module stays below its size bound; re-exporting them here keeps every
@@ -504,8 +502,7 @@ fn default_symbol_lookup_params_page() -> u64 {
                                     "name": "Alice",
                                     "email": "alice@example.com"
                                 }
-                            },
-                            "change": "signature_changed"
+                            }
                         },
                         {
                             "edge": "introduced_in",
@@ -525,9 +522,7 @@ fn default_symbol_lookup_params_page() -> u64 {
                             "symbol": "rift://symbol/local/~/rust/app/config#Config",
                             "commits": 2
                         }
-                    ],
-                    "complete": true
-                }
+                    ]}
             }
         ],
         "pagination": {
@@ -2713,12 +2708,12 @@ pub enum SymbolKind {
 }
 
 /// Most declarations one commit may change and still count toward co-change edges. A commit
-/// changing more of them, such as a sweeping rename, counts toward none, and
-/// [`CoChangeTruncation::commits_past_bound`] counts it.
+/// changing more of them, such as a sweeping rename, counts toward none.
+/// The server records the bound in its operator logs.
 pub const CO_CHANGE_COMMIT_DECLARATIONS_MAX: usize = 256;
 
 /// Most `co_changes` edges one symbol history answers. The symbols changed in the most shared
-/// commits come first; [`CoChangeTruncation::symbols_past_bound`] counts the rest.
+/// commits come first; the server records the bound in its operator logs.
 pub const CO_CHANGE_SYMBOLS_MAX: usize = 32;
 
 /// One symbol's history as edges from the symbol to the points that touched it. A project
@@ -2737,15 +2732,6 @@ pub struct SymbolHistory {
     /// The commit edges newest first, then the `co_changes` edges, most shared commits
     /// first. A package or runtime symbol's release edges come newest release first.
     pub edges: Vec<HistoryEdge>,
-    /// Whether the history reached the repository's first commit, or for a package or
-    /// runtime symbol the oldest collected release of its namespace. `false` when the
-    /// `max_revisions` bound, a shallow clone's boundary, or the oldest selected release
-    /// ended it first, or while the history store has not yet analyzed the served
-    /// revision, so commits older than the listed ones may have touched the symbol.
-    pub complete: bool,
-    /// The co-change edges the co-change bounds left out. Absent when they left out none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub co_changes_truncated: Option<CoChangeTruncation>,
 }
 
 /// One edge from a symbol in its history. Every commit edge names the commit as a
@@ -2764,8 +2750,6 @@ pub enum HistoryEdge {
     ChangedIn {
         /// The commit and where the declaration lived in it.
         commit: HistoryCommit,
-        /// Which part of the declaration the commit changed.
-        change: HistoryChange,
     },
     /// The commit deleted the symbol's declaration.
     RemovedIn {
@@ -2800,8 +2784,6 @@ pub enum HistoryEdge {
     ChangedInRelease {
         /// The release, as a release revision of the symbol's namespace.
         revision: crate::revision::Revision,
-        /// Which part of the declaration the release changed.
-        change: HistoryChange,
     },
     /// The release deleted the symbol's declaration: the collected release before it
     /// declares the symbol, and this release does not.
@@ -2831,8 +2813,7 @@ impl HistoryEdge {
 impl SymbolHistory {
     /// Whether this history may answer for `requested`: it names that symbol, a project
     /// symbol's history carries no release edge, and a package or runtime symbol's history
-    /// carries only release edges naming releases of the symbol's namespace and no
-    /// `co_changes_truncated`.
+    /// carries only release edges naming releases of the symbol's namespace.
     #[must_use]
     pub fn is_valid_for(&self, requested: &SymbolFqdn) -> bool {
         let owner = requested.namespace();
@@ -2842,12 +2823,11 @@ impl SymbolHistory {
         if owner.is_local() {
             return self.edges.iter().all(|edge| edge.release().is_none());
         }
-        self.co_changes_truncated.is_none()
-            && self.edges.iter().all(|edge| {
-                edge.release().is_some_and(|revision| {
-                    revision.answers_for_symbol(requested) && revision.release_version().is_some()
-                })
+        self.edges.iter().all(|edge| {
+            edge.release().is_some_and(|revision| {
+                revision.answers_for_symbol(requested) && revision.release_version().is_some()
             })
+        })
     }
 }
 
@@ -2869,32 +2849,6 @@ pub struct HistoryCommit {
     pub summary: Option<String>,
     /// Who authored the commit, as the version control records it.
     pub author: CommitAuthor,
-}
-
-/// Which part of a declaration a `changed_in` commit or a `changed_in_release` release
-/// changed.
-#[derive(
-    Clone, Copy, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum HistoryChange {
-    /// The commit changed the declared interface.
-    SignatureChanged,
-    /// The commit changed the implementation without touching the signature.
-    BodyChanged,
-    /// The commit changed the annotations on the declaration.
-    DecoratorsChanged,
-}
-
-/// The co-change edges a symbol history left out, counted per bound.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct CoChangeTruncation {
-    /// Listed commits that changed too many declarations to count toward any co-change
-    /// edge.
-    pub commits_past_bound: u64,
-    /// Co-changed symbols past the most `co_changes` edges one history answers.
-    pub symbols_past_bound: u64,
 }
 
 pub use crate::identity::{
@@ -2951,26 +2905,6 @@ pub struct CommitAuthor {
     pub name: String,
     /// The author's email address.
     pub email: String,
-}
-
-/// What the revision did to the symbol.
-#[derive(
-    Clone, Copy, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum SymbolVersionKind {
-    /// The revision brought the symbol into existence.
-    Introduced,
-    /// The revision changed the implementation without touching the signature.
-    BodyChanged,
-    /// The revision changed the declared interface.
-    SignatureChanged,
-    /// The revision relocated the declaration to another path.
-    Moved,
-    /// The revision deleted the declaration.
-    Removed,
-    /// The revision changed the annotations on the declaration.
-    DecoratorsChanged,
 }
 
 /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts

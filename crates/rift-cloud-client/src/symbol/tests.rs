@@ -132,11 +132,11 @@ fn requested_history_names_releases_of_the_symbol_owner() {
     request.include.history = true;
     let with_history = |edges: Value| {
         let mut value = serde_json::to_value(found(Vec::new())).expect("found");
-        value["history"] = json!({"symbol": ID, "edges": edges, "complete": false});
+        value["history"] = json!({"symbol": ID, "edges": edges});
         serde_json::from_value::<ExactSymbolResult>(value).expect("found with history")
     };
     let releases = json!([
-        {"edge": "changed_in_release", "revision": RELEASE, "change": "body_changed"},
+        {"edge": "changed_in_release", "revision": RELEASE},
         {"edge": "introduced_in_release", "revision": "rift://revision/cargo/tokio@1.49.0"}
     ]);
     assert!(valid_result(&request, &with_history(releases.clone()), 100));

@@ -876,12 +876,10 @@ fn release_history(id: &str) -> Value {
         "edges": [
             {
                 "edge": "changed_in_release",
-                "revision": format!("rift://revision/{manager}/{name}@{version}"),
-                "change": "body_changed"
+                "revision": format!("rift://revision/{manager}/{name}@{version}")
             },
             {"edge": "introduced_in_release", "revision": INTRODUCING_RELEASE}
-        ],
-        "complete": true
+        ]
     })
 }
 

@@ -81,9 +81,6 @@ impl ExactFacts {
             revision: &self.revision,
         })?;
         if let Some(history) = &self.history {
-            if !history.complete {
-                return Err(coverage_failure());
-            }
             dataset.insert_history(history)?;
         }
         for syntax_element in &self.kinds {
@@ -146,9 +143,7 @@ impl RiftMcp {
         let Some((revision, registry)) =
             release.filter(|_| configuration.enabled && !query.names_local_graph())
         else {
-            return Ok(Err(unavailable(
-                SymbolUnavailableReason::InsufficientCoverage,
-            )));
+            return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
         };
         let id = SymbolFqdn::parse(id)?;
         let mut request = exact_request(&id, &revision, registry.clone());
@@ -241,7 +236,7 @@ impl RiftMcp {
                 )
             }) {
                 return Ok(Some(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::InsufficientCoverage,
+                    reason: SymbolUnavailableReason::NoResultsFound,
                     view: None,
                     warnings: page.warnings,
                 }));

@@ -3892,7 +3892,7 @@ pub fn unlocated() {}
                 "traversal at a revision",
             ),
             (
-                json!({"change": {"base": "baseline"}}),
+                json!({"change": {"from": {"revision": "baseline"}}}),
                 errors::server::read_unsupported::SLUG,
                 "capability",
                 crate::search::CHANGE_TRAVERSAL_CAPABILITY,

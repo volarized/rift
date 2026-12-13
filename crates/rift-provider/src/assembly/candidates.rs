@@ -324,13 +324,13 @@ impl SymbolCandidateCatalog {
             return Err(SymbolUnavailableReason::Selection);
         }
         if !self.complete {
-            return Err(SymbolUnavailableReason::InsufficientCoverage);
+            return Err(SymbolUnavailableReason::NoResultsFound);
         }
         if selected.values().any(|rows| {
             rows.split_first()
                 .is_some_and(|(first, rest)| rest.iter().any(|row| row.symbol != first.symbol))
         }) {
-            return Err(SymbolUnavailableReason::InsufficientCoverage);
+            return Err(SymbolUnavailableReason::NoResultsFound);
         }
         Ok(selected)
     }
@@ -377,7 +377,7 @@ fn project(
                 )
             });
         if selected.origin != source.origin {
-            return Err(SymbolUnavailableReason::InsufficientCoverage);
+            return Err(SymbolUnavailableReason::NoResultsFound);
         }
         if request.include.contains(&SymbolSourceInclude::Signatures) {
             append_unique(&mut selected.signatures, &source.signatures);

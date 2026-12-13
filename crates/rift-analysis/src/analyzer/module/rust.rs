@@ -70,6 +70,14 @@ pub(crate) fn chain_modules<'a>(
     modules
 }
 
+pub(super) fn manifest_path(directory: &str) -> String {
+    if directory.is_empty() {
+        "Cargo.toml".into()
+    } else {
+        format!("{directory}/Cargo.toml")
+    }
+}
+
 /// Establishes the selected library root from captured metadata once per inventory.
 pub(super) fn prepare(
     input: &ModulePlacementInput<'_>,
@@ -92,6 +100,7 @@ pub(super) fn prepare(
         routes: shared::Routes::default(),
         files: FileProducts::default(),
         declaring: BTreeMap::new(),
+        binding_dependents: BTreeMap::new(),
     };
     if !walk.run(
         input,
@@ -108,6 +117,7 @@ pub(super) fn prepare(
         routes,
         mut files,
         declaring,
+        mut binding_dependents,
         ..
     } = walk;
     let admitted = module_admission(&configurations, &inventory, &declaring, assigned.len());
@@ -128,7 +138,21 @@ pub(super) fn prepare(
         &shared_rust_modules,
         &mut files.anchors,
     );
+    for path in assigned.keys() {
+        if let Some(package) = walks.package(path) {
+            let manifest = if package.is_empty() {
+                "Cargo.toml".to_owned()
+            } else {
+                format!("{package}/Cargo.toml")
+            };
+            binding_dependents
+                .entry(manifest)
+                .or_default()
+                .insert(path.clone());
+        }
+    }
     let mut prepared = super::PreparedModule {
+        binding_dependents: std::sync::Arc::new(binding_dependents),
         outside_modules: walks.outside_modules(input, &inventory, &originals, &assigned),
         rust_crates: walks.charged(file_crates(&assigned, &shared_rust_modules)),
         anchors: files.anchors,
@@ -162,6 +186,7 @@ struct ModuleWalk {
     routes: shared::Routes,
     files: FileProducts,
     declaring: BTreeMap<String, Vec<(String, Declaring)>>,
+    binding_dependents: BTreeMap<String, std::collections::BTreeSet<String>>,
 }
 
 impl ModuleWalk {
@@ -240,6 +265,12 @@ impl ModuleWalk {
                     &mut self.files,
                 );
             });
+            for (child, ..) in &children {
+                self.binding_dependents
+                    .entry(path.clone())
+                    .or_default()
+                    .insert(child.clone());
+            }
             let queued = WalkSteps::time(&mut steps.queue, || {
                 queue_module_children(
                     input.namespace(),
@@ -2344,14 +2375,30 @@ pub(super) fn module_source_paths(
         .iter()
         .map(|(path, _)| path.as_str())
         .collect::<std::collections::BTreeSet<_>>();
+    let metadata_changed = input
+        .files()
+        .iter()
+        .chain(input.context_sources())
+        .any(|metadata| {
+            selected.contains(metadata.path())
+                && metadata.path().as_str().rsplit('/').next() == Some("Cargo.toml")
+        });
+    let mut affected = selected
+        .iter()
+        .map(|path| path.as_str().to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
     for (path, _) in &roots {
         let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
-        if reaches(path, directory) {
+        if reaches(path, directory) || metadata_changed {
             insert(path.clone())?;
         }
+        if metadata_changed {
+            affected.insert(path.clone());
+        }
     }
+    let mut dependents = BTreeMap::<String, Vec<String>>::new();
     for document in documents {
-        if document.syntax().language().name != "rust" {
+        if document.syntax().language() != &ShippedLanguage::Rust.language() {
             continue;
         }
         let path = document.path().as_str();
@@ -2377,9 +2424,22 @@ pub(super) fn module_source_paths(
                 .strip_suffix("/mod.rs")
                 .or_else(|| path.strip_suffix(".rs"))
                 .unwrap_or(&path);
+            dependents
+                .entry(document.path().as_str().to_owned())
+                .or_default()
+                .push(path.clone());
             if reaches(&path, directory) {
                 insert(path)?;
             }
+        }
+    }
+    let mut pending = affected.iter().cloned().collect::<Vec<_>>();
+    while let Some(parent) = pending.pop() {
+        for path in dependents.get(&parent).into_iter().flatten() {
+            if affected.insert(path.clone()) {
+                pending.push(path.clone());
+            }
+            insert(path.clone())?;
         }
     }
     Ok(paths)

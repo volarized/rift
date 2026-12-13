@@ -2,6 +2,17 @@
 
 Generated from the served tool surface.
 
+## change
+
+Compares two independently selected local repository states. Each side carries Source
+selectors. Results retain before and after identities and stored contribution bindings.
+The server records missing source evidence and comparison bounds in its operator logs.
+
+Parameters:
+
+- `from` - State before the change.
+- `to` - State after the change.
+
 ## edges
 
 Reads the known edges of one symbol by its canonical `fqdn`, or of each symbol of a list
@@ -52,10 +63,8 @@ and flows between them. Search supports queries in SPARQL language, and follows 
 In `SERVICE :search`, `:paths "src/**"` selects one include glob, equivalent to
 `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
 `exclude` lists for several globs.
-A query over the captured inventory answers from partly covered facts. A query whose
-answer needs every fact answers `unavailable` with `insufficient_coverage` when the
-selected coverage cannot establish that answer. A bound ends the answer with the rows
-it reached. The server records read warnings and bounds in its logs.
+A read that finds no answer reports `no_results_found`.
+The server records missing source evidence and bounds in its operator logs.
 
 Parameters:
 

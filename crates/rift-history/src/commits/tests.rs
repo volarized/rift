@@ -399,19 +399,14 @@ fn a_worktrees_file_refuses_live_heads_until_the_folder_can_be_listed() {
 }
 
 #[test]
-fn malformed_shallow_metadata_refuses_both_history_walks_until_removed() {
+fn malformed_shallow_metadata_refuses_the_commit_window_until_removed() {
     // Issue #535: malformed boundary metadata must not become a complete history answer.
     let directory = three_commits();
     let root = directory.path();
     let repository = Repository::open(root).expect("repository");
     let head = head_of(&repository);
     let expected_window = repository.first_parent_window(&head, 10).expect("window");
-    let expected_history = repository
-        .path_revisions(&head, "lib.rs", 10)
-        .expect("history");
     assert_eq!(expected_window.len(), 3);
-    assert_eq!(expected_history.revisions().len(), 2);
-    assert!(expected_history.is_complete());
     drop(repository);
     let path = root.join(".git/shallow");
     fs::write(&path, b"not-an-object-id\n").expect("malformed shallow metadata");
@@ -422,10 +417,6 @@ fn malformed_shallow_metadata_refuses_both_history_walks_until_removed() {
         .first_parent_window(&head, 10)
         .expect_err("invalid shallow boundary");
     assert_storage_refusal(&error, "read shallow file", detail);
-    let error = repository
-        .path_revisions(&head, "lib.rs", 10)
-        .expect_err("invalid shallow boundary");
-    assert_storage_refusal(&error, "read shallow file", detail);
     drop(repository);
 
     fs::remove_file(&path).expect("remove malformed shallow metadata");
@@ -433,12 +424,6 @@ fn malformed_shallow_metadata_refuses_both_history_walks_until_removed() {
     assert_eq!(
         restored.first_parent_window(&head, 10).expect("window"),
         expected_window
-    );
-    assert_eq!(
-        restored
-            .path_revisions(&head, "lib.rs", 10)
-            .expect("history"),
-        expected_history
     );
 }
 
@@ -576,7 +561,7 @@ fn a_file_a_symbolic_link_replaced_is_listed_with_the_files_blob_alone() {
         .changed_blobs(Some(&link), &file, &|_| true, 16)
         .expect("changes");
     let listed = repository
-        .changed_files(&file, &link, &|_| true, 16)
+        .changed_blobs(Some(&file), &link, &|_| true, 16)
         .expect("changes");
 
     assert_eq!(
@@ -585,7 +570,14 @@ fn a_file_a_symbolic_link_replaced_is_listed_with_the_files_blob_alone() {
         "the link holds no blob, so the file reads as deleted"
     );
     assert_eq!(sides(&restored), [("lib.rs", false, true)]);
-    assert_eq!(listed.paths(), ["lib.rs"]);
+    assert_eq!(
+        listed
+            .blobs()
+            .iter()
+            .map(crate::ChangedBlob::path)
+            .collect::<Vec<_>>(),
+        ["lib.rs"]
+    );
 }
 
 #[test]
@@ -612,9 +604,16 @@ fn changed_blobs_name_a_path_a_malformed_tree_holds_twice_once() {
     let lib = &changed.blobs()[0];
     assert!(lib.old_blob().is_some() && lib.new_blob().is_some());
     let files = repository
-        .changed_files(&head, &duplicated, &|_| true, 16)
+        .changed_blobs(Some(&head), &duplicated, &|_| true, 16)
         .expect("changes");
-    assert_eq!(files.paths(), ["lib.rs", "sub/moved.rs"]);
+    assert_eq!(
+        files
+            .blobs()
+            .iter()
+            .map(crate::ChangedBlob::path)
+            .collect::<Vec<_>>(),
+        ["lib.rs", "sub/moved.rs"]
+    );
 }
 
 #[test]

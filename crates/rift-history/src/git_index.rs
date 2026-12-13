@@ -135,11 +135,10 @@ impl GitIndexSnapshot {
         let stat = Stat::from_fs(&metadata).ok()?;
         let mut options = self.options;
         #[cfg(unix)]
-        if metadata.dev() == self.device {
-            // File and index timestamps use the same filesystem clock and precision.
-            // Retain its fractional tick instead of treating the whole second as racy.
+        if options.check_stat && metadata.dev() == self.device {
+            // File and index share a clock: retain nanoseconds for the racy test.
+            // Git's checkStat and trustctime policy still governs stat matching.
             options.use_nsec = true;
-            options.check_stat = true;
         }
         if !entry.stat.matches(&stat, options)
             || entry.stat.is_racy(self.index.timestamp(), options)

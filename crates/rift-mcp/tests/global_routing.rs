@@ -899,8 +899,7 @@ async fn a_package_symbol_history_names_the_releases_the_global_api_answers() ->
         json!([
             {
                 "edge": "changed_in_release",
-                "revision": "rift://revision/cargo/demo@1.0.0",
-                "change": "body_changed"
+                "revision": "rift://revision/cargo/demo@1.0.0"
             },
             {"edge": "introduced_in_release", "revision": global_api::INTRODUCING_RELEASE}
         ]),

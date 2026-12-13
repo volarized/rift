@@ -206,9 +206,7 @@ impl RiftProxy {
                 .iter()
                 .any(|service| service.flow_limit.is_some())
         {
-            return Ok(render(unavailable(
-                SymbolUnavailableReason::InsufficientCoverage,
-            )));
+            return Ok(render(unavailable(SymbolUnavailableReason::NoResultsFound)));
         }
         tokio::time::timeout_at(deadline, self.evaluate_retrieval(request, query, limits))
             .await

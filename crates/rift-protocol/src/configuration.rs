@@ -134,10 +134,6 @@ pub const HISTORY_TREE_ENTRIES_MAX: u64 = 5_000_000;
 pub const HISTORY_RELEASE_TAGS_DEFAULT: u64 = 65_536;
 /// Tags a release selection accepts, at most.
 pub const HISTORY_RELEASE_TAGS_MAX: u64 = 5_000_000;
-/// Deleted files a history commit pairs for moves when the key is absent.
-pub const HISTORY_MOVE_DELETIONS_DEFAULT: u64 = 1_000;
-/// Deleted files a history commit pairs for moves, at most.
-pub const HISTORY_MOVE_DELETIONS_MAX: u64 = 65_536;
 /// Commits one history store batch writes when `providers.history.batch_commits` is absent.
 pub const HISTORY_BATCH_COMMITS_DEFAULT: u64 = 25;
 /// Commits `providers.history.batch_commits` may allow, at most.
@@ -1338,11 +1334,6 @@ pub struct HistoryConfiguration {
     /// or match no release pattern. A larger tag set is refused.
     #[schemars(range(min = 1, max = 5_000_000))]
     pub release_tags: u64,
-    /// Deleted files one history commit pairs for declaration moves, after pure renames,
-    /// 1 to 65536. A commit past this bound keeps introduced declarations without pairing
-    /// moves. Raising the bound increases the work to find each moved declaration.
-    #[schemars(range(min = 1, max = 65_536))]
-    pub move_deletions: u64,
     /// Which revisions the history store analyzes.
     pub strategy: HistoryStrategy,
     /// Tag names or tag patterns naming the releases `selective` analyzes, such as `v1.*`,
@@ -1370,7 +1361,6 @@ impl Default for HistoryConfiguration {
             max_revisions: HISTORY_REVISIONS_DEFAULT,
             tree_entries: HISTORY_TREE_ENTRIES_DEFAULT,
             release_tags: HISTORY_RELEASE_TAGS_DEFAULT,
-            move_deletions: HISTORY_MOVE_DELETIONS_DEFAULT,
             strategy: HistoryStrategy::Everything,
             releases: Vec::new(),
             batch_commits: HISTORY_BATCH_COMMITS_DEFAULT,
@@ -1414,12 +1404,6 @@ impl HistoryConfiguration {
                 self.release_tags,
                 1,
                 HISTORY_RELEASE_TAGS_MAX,
-            ),
-            (
-                "providers.history.move_deletions",
-                self.move_deletions,
-                1,
-                HISTORY_MOVE_DELETIONS_MAX,
             ),
             (
                 "providers.history.releases",
@@ -4347,13 +4331,6 @@ mod tests {
                 HISTORY_RELEASE_TAGS_DEFAULT,
                 HISTORY_RELEASE_TAGS_MAX,
                 (|history, value| history.release_tags = value) as Setter,
-            ),
-            (
-                "move_deletions",
-                "providers.history.move_deletions",
-                HISTORY_MOVE_DELETIONS_DEFAULT,
-                HISTORY_MOVE_DELETIONS_MAX,
-                (|history, value| history.move_deletions = value) as Setter,
             ),
         ] {
             assert_eq!(properties[key]["default"], json!(default));

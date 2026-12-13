@@ -283,7 +283,7 @@ fn established_identity_without_presentation_cannot_prove_absence() {
     assert!(matches!(
         catalog.read(&request),
         SymbolCandidatesResult::Unavailable {
-            reason: rift_protocol::symbol_read::SymbolUnavailableReason::InsufficientCoverage,
+            reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
             ..
         }
     ));
@@ -508,7 +508,7 @@ fn incomplete_tsx_identity_coverage_refuses_semantic_typescript_absence() {
     assert!(matches!(
         result,
         SymbolCandidatesResult::Unavailable {
-            reason: rift_protocol::symbol_read::SymbolUnavailableReason::InsufficientCoverage,
+            reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
             ..
         }
     ));

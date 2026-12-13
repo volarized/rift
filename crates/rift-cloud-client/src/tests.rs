@@ -2518,7 +2518,7 @@ async fn source_declaration_batch_preserves_runtime_and_stub_owners_in_request_o
     .expect("position request");
     let value = serde_json::json!({"results":[
         {"outcome":"found","position":positions[0],"fqdn":"rift://symbol/python/pathlib#Path","kind":"class","target_source":"rift://source?namespace=stdlib&runtime=cpython&revision=3.12.9&path=Lib/pathlib.py#0-20"},
-        {"outcome":"unavailable","position":positions[1],"reason":"insufficient_coverage"}
+        {"outcome":"unavailable","position":positions[1],"reason":"no_results_found"}
     ],"warnings":[]});
     let (server, client) = operation_client(OperationFixture::SourceDeclarations(
         value.clone(),

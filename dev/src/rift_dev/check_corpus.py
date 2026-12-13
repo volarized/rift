@@ -1744,12 +1744,20 @@ class Corpus:
                     "symbol history " + json.dumps(evidence, sort_keys=True)[:4096],
                 )
                 require(
-                    history.get("complete") is False,
-                    "shallow history must report complete=false",
+                    isinstance(history.get("edges"), list),
+                    "shallow history must retain its captured timeline",
+                )
+                await observed(
+                    server,
+                    "history",
+                    lambda rows: any(
+                        row.operation == "history.read" and row.level == "WARN"
+                        for row in rows
+                    ),
                 )
                 no_failed_builds(await logged(server, "index"))
             self.stop(server)
-        self.record("shallow_history", complete=False, depth=1)
+        self.record("shallow_history", depth=1)
 
     async def source_bound(self) -> None:
         # https://github.com/volarized/rift/issues/495
@@ -1843,7 +1851,7 @@ class Corpus:
                 )
                 require(
                     answer.get("outcome") == "unavailable"
-                    and answer.get("reason") == "insufficient_coverage",
+                    and answer.get("reason") == "no_results_found",
                     "incomplete lexical ranking reported a complete answer",
                 )
                 anchor = "rift://symbol/local/~/rust/bun_bundler/defines#const_default_define_value/TEST"

@@ -66,6 +66,7 @@ pub struct WorkspaceSemantics {
     external_occurrence_order: Vec<usize>,
     outside_modules: std::collections::BTreeSet<rift_core::SourceUnitId>,
     rust_crates: std::collections::BTreeMap<rift_core::SourceUnitId, String>,
+    binding_dependents: Arc<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
     captured_sources: captured::AdmittedSources,
     rust_module_cache: Option<Arc<crate::analyzer::module::RustModuleCache>>,
     typescript_module_cache: Option<Arc<crate::analyzer::module::TypeScriptModuleCache>>,
@@ -218,6 +219,7 @@ impl PreparedSemantics {
             external_occurrence_order: Vec::new(),
             outside_modules: std::collections::BTreeSet::new(),
             rust_crates: std::collections::BTreeMap::new(),
+            binding_dependents: Arc::default(),
             captured_sources: captured::AdmittedSources::default(),
             rust_module_cache: None,
             typescript_module_cache: None,
@@ -664,6 +666,15 @@ impl WorkspaceSemantics {
         self.outside_modules.contains(unit)
     }
 
+    /// Physical sources whose module placement depends on the selected source.
+    pub fn binding_dependents(&self, path: &str) -> impl Iterator<Item = &str> {
+        self.binding_dependents
+            .get(path)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+    }
+
     /// The crate whose coverage the Rust `unit` counts toward, if one does: the crate whose
     /// library namespace alone reaches it, or for a file no library reaches, the library of
     /// the innermost package that contains it.
@@ -838,6 +849,7 @@ impl WorkspaceSemantics {
             external_occurrence_order: Vec::new(),
             outside_modules: std::collections::BTreeSet::new(),
             rust_crates: std::collections::BTreeMap::new(),
+            binding_dependents: Arc::default(),
             captured_sources: captured::AdmittedSources::default(),
             rust_module_cache: None,
             typescript_module_cache: None,
@@ -984,6 +996,9 @@ impl get_size2::GetSize for WorkspaceSemantics {
             get_size2::GetSize::get_heap_size_with_tracker(&self.rust_crates, tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
+        let (field, tracker) =
+            get_size2::GetSize::get_heap_size_with_tracker(&self.binding_dependents, tracker);
+        bytes = bytes.saturating_add(field);
         let (captured, tracker) = self.captured_sources.retained_size(tracker);
         bytes = bytes.saturating_add(captured);
         let (namespace, tracker) = match &self.rust_module_cache {

@@ -4424,7 +4424,6 @@ dependencies = [
  "rift-core",
  "rift-error",
  "serde_json",
- "sha2",
  "tempfile",
 ]
 
@@ -4439,6 +4438,7 @@ dependencies = [
  "rift-tracing",
  "rusqlite",
  "same-file",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

@@ -110,7 +110,7 @@ fn pins_conflict_before_catalog_selection_and_top_level_revision_requires_one_ow
     for (failure, reason) in [
         (
             SelectionUnavailable::Ambiguous,
-            SymbolUnavailableReason::InsufficientCoverage,
+            SymbolUnavailableReason::NoResultsFound,
         ),
         (
             SelectionUnavailable::Conflicting,
@@ -125,12 +125,12 @@ fn pins_conflict_before_catalog_selection_and_top_level_revision_requires_one_ow
             SymbolUnavailableReason::ViewContext,
         ),
         (
-            SelectionUnavailable::InsufficientCoverage,
-            SymbolUnavailableReason::InsufficientCoverage,
+            SelectionUnavailable::NoResultsFound,
+            SymbolUnavailableReason::NoResultsFound,
         ),
         (
             SelectionUnavailable::Bound,
-            SymbolUnavailableReason::InsufficientCoverage,
+            SymbolUnavailableReason::NoResultsFound,
         ),
     ] {
         assert_eq!(failure.reason(), reason);
@@ -201,7 +201,7 @@ fn discovery_keeps_compatible_artifacts_and_exact_addresses_select_the_artifact(
     assert_eq!(catalog[0].accept_source(&address), Ok(()));
     assert_eq!(
         GlobalContext::default().select_exact(&address, &catalog, &[]),
-        Err(SelectionUnavailable::InsufficientCoverage)
+        Err(SelectionUnavailable::NoResultsFound)
     );
     assert_eq!(
         GlobalContext::default().select_exact(&address, &catalog, &native),
@@ -349,7 +349,7 @@ fn publication_changes_and_missing_evidence_refuse_results_including_misses() {
     );
     assert_eq!(
         read.admit(&selected, None),
-        Err(SelectionUnavailable::InsufficientCoverage)
+        Err(SelectionUnavailable::NoResultsFound)
     );
     let changed = SelectedRelease::new(
         selected.owner().clone(),
@@ -366,7 +366,7 @@ fn publication_changes_and_missing_evidence_refuse_results_including_misses() {
     assert_eq!(missing.admit(&selected, None), Ok(()));
     assert_eq!(
         missing.admit(&selected, None),
-        Err(SelectionUnavailable::InsufficientCoverage)
+        Err(SelectionUnavailable::NoResultsFound)
     );
     assert!(PublicationEvidence::new("", "corpus").is_err());
     assert!(PublicationEvidence::new("analyzer", "bad\n").is_err());
@@ -386,13 +386,13 @@ fn publication_changes_and_missing_evidence_refuse_results_including_misses() {
     );
     assert_eq!(
         agreement.observe(None),
-        Err(SelectionUnavailable::InsufficientCoverage)
+        Err(SelectionUnavailable::NoResultsFound)
     );
     let mut missing = PublicationAgreement::default();
     missing.observe(None).expect("single operation");
     assert_eq!(
         missing.observe(Some(&evidence("v1"))),
-        Err(SelectionUnavailable::InsufficientCoverage)
+        Err(SelectionUnavailable::NoResultsFound)
     );
 }
 

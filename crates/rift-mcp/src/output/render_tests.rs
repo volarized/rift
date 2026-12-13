@@ -5,14 +5,14 @@ use rift_protocol::error::{
 use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
     CommitAuthor, DiagnosticContext, Documentation, DocumentationFormat, EdgeKind, ExactKind,
-    Extensions, HistoryChange, HistoryCommit, HistoryEdge, Language, PackageIdentity, Pagination,
-    ProjectPath, ReadWarning, RevisionId, Signature, SourceKind, SourceLocationKind, SourceUnitId,
-    Symbol, SymbolFqdn, SymbolHistory, SymbolKind, SymbolLookupHit, SymbolLookupResult,
-    SymbolOrigin, SymbolSyntaxPage, SymbolVersionKind, TextRange,
+    Extensions, HistoryCommit, HistoryEdge, Language, PackageIdentity, Pagination, ProjectPath,
+    ReadWarning, RevisionId, Signature, SourceKind, SourceLocationKind, SourceUnitId, Symbol,
+    SymbolFqdn, SymbolHistory, SymbolKind, SymbolLookupHit, SymbolLookupResult, SymbolOrigin,
+    SymbolSyntaxPage, TextRange,
 };
 use rift_protocol::revision::Revision;
 use rift_protocol::search::{
-    CommitHit, GraphHop, MatchedField, SearchHit, SearchHitTarget, SearchResult, SymbolChange,
+    CommitHit, GraphHop, MatchedField, SearchHit, SearchHitTarget, SearchResult,
 };
 use schemars::{JsonSchema, schema_for};
 use serde::Serialize;
@@ -1732,11 +1732,11 @@ fn a_symbol_writes_every_line_of_a_symbol_hit_at_its_further_line_indent() {
         unit: Some(source_unit("rift://source/cargo/serde/~/lib.rs")),
         line: Some(3),
         source: Some("struct Config {\n\n    a: u8,\n}".to_owned()),
-        change: Some(SymbolChange {
-            kind: SymbolVersionKind::Moved,
-            base_path: Some(project_path("old/lib.rs")),
-            head_path: Some(project_path("new/lib.rs")),
-        }),
+        change: Some(change_record(
+            rift_protocol::change::ChangeKind::Modified,
+            Some("old/lib.rs"),
+            Some("new/lib.rs"),
+        )),
         traversal_path: Some(vec![edge(
             "out",
             (RUN, "src/lib.rs/Config"),
@@ -1758,7 +1758,7 @@ fn a_symbol_writes_every_line_of_a_symbol_hit_at_its_further_line_indent() {
             "\t\t\tin rift://source/cargo/serde/~/lib.rs:3 | name | score 1.5 | dependency rift://revision/cargo/serde@1.0.0 | generated | deprecated | test | document local",
             "\t\t\tat rift://symbol/cargo/serde/~/rust/serde#Config",
             "\t\t\tSettings of a run.",
-            "\t\t\tmoved | old/lib.rs → new/lib.rs",
+            "\t\t\tmodified | rift://source?namespace=local&path=old/lib.rs | rift://source?namespace=local&path=new/lib.rs",
             "",
             "\t\t\tstruct Config {",
             "",
@@ -1890,13 +1890,36 @@ fn warnings_leave_the_edge_tree_text_unchanged() {
     );
 }
 
-fn changed(kind: SymbolVersionKind, base: Option<&str>, head: Option<&str>) -> SearchHit {
+fn change_record(
+    kind: rift_protocol::change::ChangeKind,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> rift_protocol::change::ContributionChange {
+    use rift_protocol::{
+        change::{ChangeIdentity, ContributionChange},
+        identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolAddress},
+    };
+    let identity = |path: &str| ChangeIdentity {
+        fqdn: Some(SymbolAddress::parse("rift://symbol/rust/app#A").expect("public address")),
+        source: SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path.to_owned()))
+            .build()
+            .expect("source"),
+        binding: None,
+    };
+    ContributionChange {
+        kind,
+        before: before.map(identity),
+        after: after.map(identity),
+    }
+}
+
+fn changed(
+    kind: rift_protocol::change::ChangeKind,
+    base: Option<&str>,
+    head: Option<&str>,
+) -> SearchHit {
     SearchHit {
-        change: Some(SymbolChange {
-            kind,
-            base_path: base.map(project_path),
-            head_path: head.map(project_path),
-        }),
+        change: Some(change_record(kind, base, head)),
         ..placed_symbol_hit(symbol(Some(A_ID), "A"))
     }
 }
@@ -1904,32 +1927,48 @@ fn changed(kind: SymbolVersionKind, base: Option<&str>, head: Option<&str>) -> S
 #[test]
 fn a_change_writes_its_kind_and_the_path_when_the_declaration_moved() {
     let hits = vec![
-        changed(SymbolVersionKind::Moved, Some("old/a.rs"), Some("new/a.rs")),
         changed(
-            SymbolVersionKind::SignatureChanged,
+            rift_protocol::change::ChangeKind::Modified,
+            Some("old/a.rs"),
+            Some("new/a.rs"),
+        ),
+        changed(
+            rift_protocol::change::ChangeKind::Modified,
             Some("a.rs"),
             Some("a.rs"),
         ),
-        changed(SymbolVersionKind::Introduced, None, Some("a.rs")),
-        changed(SymbolVersionKind::Removed, Some("gone/a.rs"), None),
-        changed(SymbolVersionKind::BodyChanged, None, None),
-        changed(SymbolVersionKind::Introduced, None, Some("new/a.rs")),
+        changed(rift_protocol::change::ChangeKind::Added, None, Some("a.rs")),
+        changed(
+            rift_protocol::change::ChangeKind::Removed,
+            Some("gone/a.rs"),
+            None,
+        ),
+        changed(rift_protocol::change::ChangeKind::Modified, None, None),
+        changed(
+            rift_protocol::change::ChangeKind::Added,
+            None,
+            Some("new/a.rs"),
+        ),
     ];
     let output = rendered(&only_page(hits));
     assert_no_trailing_space(&output);
     let changes: Vec<&str> = output
         .lines()
-        .filter(|line| line.starts_with("\t\t") && !line.contains(':'))
+        .filter(|line| {
+            ["\t\tmodified", "\t\tadded", "\t\tremoved"]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
         .collect();
     assert_eq!(
         changes,
         [
-            "\t\tmoved | old/a.rs → new/a.rs",
-            "\t\tsignature changed",
-            "\t\tintroduced",
-            "\t\tremoved | gone/a.rs",
-            "\t\tbody changed",
-            "\t\tintroduced | new/a.rs",
+            "\t\tmodified | rift://source?namespace=local&path=old/a.rs | rift://source?namespace=local&path=new/a.rs",
+            "\t\tmodified | rift://source?namespace=local&path=a.rs | rift://source?namespace=local&path=a.rs",
+            "\t\tadded | rift://source?namespace=local&path=a.rs",
+            "\t\tremoved | rift://source?namespace=local&path=gone/a.rs",
+            "\t\tmodified",
+            "\t\tadded | rift://source?namespace=local&path=new/a.rs",
         ]
     );
 }
@@ -1938,7 +1977,11 @@ fn a_change_writes_its_kind_and_the_path_when_the_declaration_moved() {
 fn source_follows_a_blank_line_after_the_last_fact_of_a_symbol_hit() {
     let hit = SearchHit {
         source: Some("struct A;".to_owned()),
-        ..changed(SymbolVersionKind::Moved, Some("old/a.rs"), Some("a.rs"))
+        ..changed(
+            rift_protocol::change::ChangeKind::Modified,
+            Some("old/a.rs"),
+            Some("a.rs"),
+        )
     };
     golden(
         &only_page(vec![hit]),
@@ -1947,7 +1990,7 @@ fn source_follows_a_blank_line_after_the_last_fact_of_a_symbol_hit() {
             "\tstruct A",
             "\ta.rs:1 | name",
             "\trift://symbol/local/~/rust/app/a#A",
-            "\tmoved | old/a.rs → a.rs",
+            "\tmodified | rift://source?namespace=local&path=old/a.rs | rift://source?namespace=local&path=a.rs",
             "",
             "\tstruct A;",
         ],
@@ -2434,10 +2477,7 @@ fn wire_names_are_the_serde_spellings_of_unit_variants() {
         Ok("name, signature, documentation, content, ranked, path, edge, change")
     );
     assert_eq!(wire_names::<MatchedField>(&[]).as_deref(), Ok(""));
-    assert_eq!(
-        spaced_name(&SymbolVersionKind::DecoratorsChanged).as_deref(),
-        Ok("decorators changed")
-    );
+    assert_eq!(spaced_name(&EdgeKind::HasType).as_deref(), Ok("has type"));
     assert_eq!(
         wire_name(&SourceLocationKind::Stdlib).as_deref(),
         Ok("stdlib")
@@ -2491,7 +2531,7 @@ fn the_owner_symbol_lookup_example_with_documentation_and_history() {
             "\tLoads the workspace configuration from `rift.toml`.",
             "",
             "\thistory:",
-            "\t\t2026-08-21 | 1f2080e4 | changed in | signature changed | Alice <alice@example.com>",
+            "\t\t2026-08-21 | 1f2080e4 | changed in | Alice <alice@example.com>",
             "\t\t\tReturn ConfigError from load_config",
             "\t\t2026-08-17 | 82590265 | introduced in | Alice <alice@example.com>",
             "\t\t\tAdd workspace configuration loading",
@@ -2748,7 +2788,7 @@ fn a_symbol_lookup_value_holding_a_delimiter_is_quoted_and_others_stay_bare() {
     let mut odd_time = history_commit("bbbbbbbb22", "a.rs", None);
     odd_time.timestamp = "day 1: noon".to_owned();
     let odd_time = HistoryEdge::IntroducedIn { commit: odd_time };
-    hit.history = Some(history(vec![moved, odd_time], true));
+    hit.history = Some(history(vec![moved, odd_time]));
     golden(
         &symbol_result(vec![hit], pagination(0, 1)),
         &[
@@ -2770,7 +2810,7 @@ fn a_symbol_lookup_value_holding_a_delimiter_is_quoted_and_others_stay_bare() {
 #[test]
 fn a_search_value_holding_a_delimiter_is_quoted_and_others_stay_bare() {
     let mut moved = changed(
-        SymbolVersionKind::Moved,
+        rift_protocol::change::ChangeKind::Modified,
         Some("old: a.rs"),
         Some("new | a.rs"),
     );
@@ -2794,7 +2834,7 @@ fn a_search_value_holding_a_delimiter_is_quoted_and_others_stay_bare() {
             "\t[1] struct A",
             "\t\t\"src/a | b.rs:1\" | name",
             "\t\trift://symbol/local/~/rust/app/a#A",
-            "\t\tmoved | \"old: a.rs\" → \"new | a.rs\"",
+            "\t\tmodified | rift://source?namespace=local&path=old:%20a.rs | rift://source?namespace=local&path=new%20%7C%20a.rs",
             "\t[2] struct A",
             "\t\tsrc/a:b|c.rs:1 | name",
             "\t\trift://symbol/local/~/rust/app/a#A",
@@ -2852,60 +2892,50 @@ fn history_commit(revision: &str, path: &str, summary: Option<&str>) -> HistoryC
     }
 }
 
-/// The commit edge `kind` names at one history commit; a `moved` declaration came from
-/// `old.rs`.
+/// Applies one commit-edge constructor to the selected history commit.
+fn introduced(commit: HistoryCommit) -> HistoryEdge {
+    HistoryEdge::IntroducedIn { commit }
+}
+fn removed(commit: HistoryCommit) -> HistoryEdge {
+    HistoryEdge::RemovedIn { commit }
+}
+fn renamed(commit: HistoryCommit) -> HistoryEdge {
+    HistoryEdge::RenamedFrom {
+        commit,
+        from: project_path("old.rs"),
+    }
+}
+fn modified(commit: HistoryCommit) -> HistoryEdge {
+    HistoryEdge::ChangedIn { commit }
+}
+
 fn version(
     revision: &str,
     path: &str,
-    kind: SymbolVersionKind,
+    edge: fn(HistoryCommit) -> HistoryEdge,
     summary: Option<&str>,
 ) -> HistoryEdge {
-    let commit = history_commit(revision, path, summary);
-    let changed = |change| HistoryEdge::ChangedIn {
-        commit: commit.clone(),
-        change,
-    };
-    match kind {
-        SymbolVersionKind::Introduced => HistoryEdge::IntroducedIn { commit },
-        SymbolVersionKind::Removed => HistoryEdge::RemovedIn { commit },
-        SymbolVersionKind::Moved => HistoryEdge::RenamedFrom {
-            commit,
-            from: project_path("old.rs"),
-        },
-        SymbolVersionKind::BodyChanged => changed(HistoryChange::BodyChanged),
-        SymbolVersionKind::SignatureChanged => changed(HistoryChange::SignatureChanged),
-        SymbolVersionKind::DecoratorsChanged => changed(HistoryChange::DecoratorsChanged),
-    }
+    edge(history_commit(revision, path, summary))
 }
 
-fn history(edges: Vec<HistoryEdge>, complete: bool) -> SymbolHistory {
+fn history(edges: Vec<HistoryEdge>) -> SymbolHistory {
     SymbolHistory {
         symbol: SymbolFqdn::parse(A_ID).expect("canonical symbol FQDN"),
         edges,
-        complete,
-        co_changes_truncated: None,
     }
 }
 
 #[test]
-fn history_lists_edges_and_marks_an_incomplete_history() {
-    let mut complete = symbol_hit();
-    complete.history = Some(history(
-        vec![
-            version(
-                "1f2080e49da12fee",
-                "a.rs",
-                SymbolVersionKind::BodyChanged,
-                Some("Fix\nit"),
-            ),
-            version("2b", "a.rs", SymbolVersionKind::Introduced, None),
-        ],
-        true,
-    ));
-    let mut incomplete = symbol_hit();
-    incomplete.history = Some(history(Vec::new(), false));
+fn history_lists_edges_and_renders_an_empty_history() {
+    let mut populated = symbol_hit();
+    populated.history = Some(history(vec![
+        version("1f2080e49da12fee", "a.rs", modified, Some("Fix\nit")),
+        version("2b", "a.rs", introduced, None),
+    ]));
+    let mut empty = symbol_hit();
+    empty.history = Some(history(Vec::new()));
     golden(
-        &symbol_result(vec![complete, incomplete], pagination(0, 1)),
+        &symbol_result(vec![populated, empty], pagination(0, 1)),
         &[
             "2 results",
             "\t[1] struct A",
@@ -2913,14 +2943,14 @@ fn history_lists_edges_and_marks_an_incomplete_history() {
             "\t\trift://symbol/local/~/rust/app/a#A",
             "",
             "\t\thistory:",
-            "\t\t\t2026-08-21 | 1f2080e4 | changed in | body changed | Alice <alice@example.com>",
+            "\t\t\t2026-08-21 | 1f2080e4 | changed in | Alice <alice@example.com>",
             "\t\t\t\tFix\\nit",
             "\t\t\t2026-08-21 | 2b000000 | introduced in | Alice <alice@example.com>",
             "\t[2] struct A",
             "\t\ta.rs:1",
             "\t\trift://symbol/local/~/rust/app/a#A",
             "",
-            "\t\thistory (incomplete):",
+            "\t\thistory:",
         ],
     );
 }
@@ -2932,53 +2962,17 @@ fn a_release_history_lists_each_release_version_with_its_edge() {
             .expect("a release revision")
     };
     let mut hit = symbol_hit();
-    hit.history = Some(history(
-        vec![
-            HistoryEdge::RemovedInRelease {
-                revision: release("2.0.0"),
-            },
-            HistoryEdge::ChangedInRelease {
-                revision: release("1.1.0"),
-                change: HistoryChange::SignatureChanged,
-            },
-            HistoryEdge::IntroducedInRelease {
-                revision: release("1.0.0"),
-            },
-        ],
-        false,
-    ));
-    golden(
-        &symbol_result(vec![hit], pagination(0, 1)),
-        &[
-            "1 result",
-            "\tstruct A",
-            "\ta.rs:1",
-            "\trift://symbol/local/~/rust/app/a#A",
-            "",
-            "\thistory (incomplete):",
-            "\t\t2.0.0 | removed in release",
-            "\t\t1.1.0 | changed in release | signature changed",
-            "\t\t1.0.0 | introduced in release",
-        ],
-    );
-}
-
-#[test]
-fn a_truncated_co_change_count_writes_one_line_after_the_edges() {
-    let mut hit = symbol_hit();
-    let mut truncated = history(
-        vec![HistoryEdge::CoChanges {
-            symbol: SymbolFqdn::parse("rift://symbol/local/~/rust/app/b#B")
-                .expect("canonical symbol FQDN"),
-            commits: 3,
-        }],
-        true,
-    );
-    truncated.co_changes_truncated = Some(rift_protocol::read::CoChangeTruncation {
-        commits_past_bound: 1,
-        symbols_past_bound: 4,
-    });
-    hit.history = Some(truncated);
+    hit.history = Some(history(vec![
+        HistoryEdge::RemovedInRelease {
+            revision: release("2.0.0"),
+        },
+        HistoryEdge::ChangedInRelease {
+            revision: release("1.1.0"),
+        },
+        HistoryEdge::IntroducedInRelease {
+            revision: release("1.0.0"),
+        },
+    ]));
     golden(
         &symbol_result(vec![hit], pagination(0, 1)),
         &[
@@ -2988,8 +2982,9 @@ fn a_truncated_co_change_count_writes_one_line_after_the_edges() {
             "\trift://symbol/local/~/rust/app/a#A",
             "",
             "\thistory:",
-            "\t\tco changes | rift://symbol/local/~/rust/app/b#B | 3 commits",
-            "\t\tco-changes truncated: 1 commits past bound, 4 symbols past bound",
+            "\t\t2.0.0 | removed in release",
+            "\t\t1.1.0 | changed in release",
+            "\t\t1.0.0 | introduced in release",
         ],
     );
 }
@@ -2997,25 +2992,14 @@ fn a_truncated_co_change_count_writes_one_line_after_the_edges() {
 #[test]
 fn a_commit_edge_names_its_path_only_when_it_differs_from_the_hit() {
     let mut hit = symbol_hit();
-    hit.history = Some(history(
-        vec![
-            version("aaaaaaaa11", "b/a.rs", SymbolVersionKind::Moved, None),
-            version("bbbbbbbb22", "a.rs", SymbolVersionKind::Introduced, None),
-        ],
-        true,
-    ));
+    hit.history = Some(history(vec![
+        version("aaaaaaaa11", "b/a.rs", renamed, None),
+        version("bbbbbbbb22", "a.rs", introduced, None),
+    ]));
     let mut dependency = symbol_hit();
     dependency.path = None;
     dependency.unit = Some(source_unit("rift://source/cargo/serde/~/lib.rs"));
-    dependency.history = Some(history(
-        vec![version(
-            "cccccccc33",
-            "a.rs",
-            SymbolVersionKind::Removed,
-            None,
-        )],
-        true,
-    ));
+    dependency.history = Some(history(vec![version("cccccccc33", "a.rs", removed, None)]));
     let output = rendered(&symbol_result(vec![hit, dependency], pagination(0, 1)));
     assert_no_trailing_space(&output);
     assert!(
@@ -3038,15 +3022,12 @@ fn sections_come_in_order_documentation_text_context_history() {
     let mut hit = symbol_hit();
     hit.symbol.documentation = vec![documentation_text("Text.")];
     hit.documentation = Some(context(&json!([reference(&guide, None)]), false));
-    hit.history = Some(history(
-        vec![version(
-            "1f2080e49d",
-            "a.rs",
-            SymbolVersionKind::Introduced,
-            None,
-        )],
-        true,
-    ));
+    hit.history = Some(history(vec![version(
+        "1f2080e49d",
+        "a.rs",
+        introduced,
+        None,
+    )]));
     let output = rendered(&symbol_result(vec![hit], pagination(0, 1)));
     assert_no_trailing_space(&output);
     assert_eq!(
@@ -3095,15 +3076,12 @@ fn several_symbol_lookup_hits_have_markers_and_indent() {
 fn control_characters_in_symbol_lookup_facts_are_escaped() {
     let mut hit = symbol_hit();
     hit.symbol = signed_symbol(Some(A_ID), "A", "fn a()\n\u{1b}");
-    hit.history = Some(history(
-        vec![version(
-            "1f2080e49d",
-            "a.rs",
-            SymbolVersionKind::Introduced,
-            Some("a\tb"),
-        )],
-        true,
-    ));
+    hit.history = Some(history(vec![version(
+        "1f2080e49d",
+        "a.rs",
+        introduced,
+        Some("a\tb"),
+    )]));
     let output = rendered(&symbol_result(vec![hit], pagination(0, 1)));
     assert!(output.contains("\n\tfn a()\\n\\u{1b}\n"), "{output}");
     assert!(output.contains("\n\t\t\ta\\tb\n"), "{output}");
@@ -3994,13 +3972,10 @@ fn a_preparing_read_without_counts_still_says_indexing_is_in_progress() {
 fn another_unavailable_reason_keeps_its_name_and_no_progress() {
     use rift_protocol::search_read::SearchUnavailable;
     use rift_protocol::symbol_read::SymbolUnavailableReason;
-    let reason = SymbolUnavailableReason::InsufficientCoverage;
+    let reason = SymbolUnavailableReason::NoResultsFound;
     let mut unavailable = unavailable_search(reason, vec![local_preparation(1, Some(2))]);
     unavailable.log_warnings();
-    assert_eq!(
-        rendered(&unavailable),
-        "unavailable | InsufficientCoverage\n"
-    );
+    assert_eq!(rendered(&unavailable), "unavailable | no_results_found\n");
     let SearchUnavailable::Unavailable { warnings, .. } = unavailable;
     assert!(
         warnings.is_empty(),

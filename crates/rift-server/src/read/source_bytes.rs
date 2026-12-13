@@ -15,8 +15,8 @@ impl ReadService {
     /// Reads a visible file range from saved files, stage 0 or a resolved commit.
     ///
     /// Syntax uses this publication only when it holds the same original file bytes.
-    /// Returned offsets refer to original bytes, before decoding. Project and profile
-    /// selection belongs to the serving router.
+    /// Returned offsets refer to original bytes, before decoding. Local project,
+    /// profile and worktree selection uses the same resolver as comparisons.
     ///
     /// # Errors
     /// Refuses unserved roots, fileless origins, hidden paths, symlinks, unavailable
@@ -45,7 +45,7 @@ impl ReadService {
                 end: source.whole_bytes().len() as u64,
             });
         let syntax = if request.include.contains(&SourceInclude::Syntax)
-            && self.index.root() == policy.source_root()
+            && self.index.root() == source.root()
             && self
                 .index
                 .file(&path)

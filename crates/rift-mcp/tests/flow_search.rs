@@ -492,7 +492,7 @@ async fn static_rust_reports_partial_coverage_for_an_inferred_receiver() -> Test
     let count = query_after_population(&client, &count).await?;
     assert_eq!(count["outcome"], "unavailable", "partial count: {count}");
     assert_eq!(
-        count["reason"], "insufficient_coverage",
+        count["reason"], "no_results_found",
         "partial count: {count}"
     );
     let tools = client.list_all_tools().await?;

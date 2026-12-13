@@ -1,6 +1,9 @@
 //! Local source state selection and original-byte slicing.
 
-use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use rift_error::{RiftError, errors};
 use rift_history::{GitSourceState, Repository};
@@ -11,6 +14,7 @@ use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
 #[derive(Debug)]
 pub(super) struct LocalSourceBytes {
     address: SourceAddress,
+    root: PathBuf,
     bytes: Arc<Vec<u8>>,
     range: std::ops::Range<usize>,
 }
@@ -20,6 +24,12 @@ impl LocalSourceBytes {
     #[must_use]
     pub(super) fn address(&self) -> &SourceAddress {
         &self.address
+    }
+
+    /// The accepted source root this selection resolved to.
+    #[must_use]
+    pub(super) fn root(&self) -> &Path {
+        &self.root
     }
 
     /// Original bytes of the complete file, before decoding.
@@ -41,20 +51,44 @@ pub(super) fn local_source_bytes(
     policy: &WorkspaceSourcePolicy,
     cache: &WorkspaceContentCache,
 ) -> Result<LocalSourceBytes, RiftError> {
-    let root = policy.source_root();
+    if address.namespace() != SourceNamespace::Local {
+        return Err(unavailable(address));
+    }
     let SourceTarget::Path(path) = address.target() else {
         return Err(unavailable(address));
     };
+    let selection = rift_protocol::change::LocalState {
+        project: address.selector("project").map(str::to_owned),
+        worktree: address.selector("worktree").map(str::to_owned),
+        profile: address.selector("profile").map(str::to_owned),
+        ..Default::default()
+    };
+    let selected;
+    let policy = if selection
+        .project
+        .as_deref()
+        .is_some_and(|project| project != "local")
+        || selection.profile.is_some()
+        || selection.worktree.as_deref().is_some_and(|worktree| {
+            worktree != "local" && Path::new(worktree) != policy.source_root()
+        }) {
+        let (root, configuration) = crate::local_source_root(policy.source_root(), &selection)?;
+        let relative = address
+            .selector("submodule")
+            .map_or_else(|| path.clone(), |child| format!("{child}/{path}"));
+        selected = WorkspaceSourcePolicy::for_source(
+            &root,
+            policy.source_limits(),
+            &rift_core::SourceVisibility::from(&configuration.source),
+            &rift_core::TextFileInclusion::from(&configuration),
+            &relative,
+        )?;
+        &selected
+    } else {
+        policy
+    };
+    let root = policy.source_root();
     let selected_root = root.to_str().ok_or_else(|| unavailable(address))?;
-    if address.selector("project").is_some()
-        || address.selector("profile").is_some()
-        || address.namespace() != SourceNamespace::Local
-        || address
-            .selector("worktree")
-            .is_some_and(|value| value != selected_root)
-    {
-        return Err(unavailable(address));
-    }
     let submodule = address.selector("submodule");
     let relative = submodule.map_or_else(|| path.clone(), |child| format!("{child}/{path}"));
     if !policy.visible(&root.join(&relative)) {
@@ -88,12 +122,22 @@ pub(super) fn local_source_bytes(
             (Arc::new(policy.source_bytes(&relative)?), None)
         }
     };
-    let address = resolved_address(address, selected_root, revision.as_deref())?;
-    LocalSourceBytes::new(address, bytes)
+    let worktree = address
+        .selector("worktree")
+        .filter(|value| *value != "local")
+        .map(std::fs::canonicalize)
+        .transpose()
+        .map_err(|_| unavailable(address))?;
+    let worktree = worktree
+        .as_deref()
+        .map_or(Some(selected_root), |path| path.to_str())
+        .ok_or_else(|| unavailable(address))?;
+    let address = resolved_address(address, worktree, revision.as_deref())?;
+    LocalSourceBytes::new(address, bytes, root.to_path_buf())
 }
 
 impl LocalSourceBytes {
-    fn new(address: SourceAddress, bytes: Arc<Vec<u8>>) -> Result<Self, RiftError> {
+    fn new(address: SourceAddress, bytes: Arc<Vec<u8>>, root: PathBuf) -> Result<Self, RiftError> {
         let range = match address.range() {
             Some(range) => {
                 let start = usize::try_from(range.start).map_err(|_| unavailable(&address))?;
@@ -110,6 +154,7 @@ impl LocalSourceBytes {
         }
         Ok(Self {
             address,
+            root,
             bytes,
             range,
         })
@@ -122,7 +167,7 @@ fn resolved_address(
     revision: Option<&str>,
 ) -> Result<SourceAddress, RiftError> {
     let mut builder = SourceAddress::builder(SourceNamespace::Local, address.target().clone());
-    for key in ["submodule", "cached"] {
+    for key in ["project", "profile", "submodule", "cached"] {
         if let Some(value) = address.selector(key) {
             builder = builder.selector(key, value);
         }

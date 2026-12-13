@@ -3327,7 +3327,7 @@ mod tests {
                     if pattern == "refused" {
                         let answer = rift_protocol::search_read::SearchReadResult::Unavailable(
                             rift_protocol::search_read::SearchUnavailable::Unavailable {
-                                reason: rift_protocol::symbol_read::SymbolUnavailableReason::InsufficientCoverage,
+                                reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
                                 view: None,
                                 warnings: vec![rift_protocol::read::ReadWarning::GlobalAccessDisabled],
                             },
@@ -4188,11 +4188,11 @@ mod tests {
         };
         assert_eq!(
             answer.structured_content,
-            Some(json!({"outcome": "unavailable", "reason": "insufficient_coverage"})),
+            Some(json!({"outcome": "unavailable", "reason": "no_results_found"})),
         );
         assert_eq!(
             answer.content[0].as_text().ok_or("text answer")?.text,
-            "unavailable | InsufficientCoverage\n",
+            "unavailable | no_results_found\n",
         );
         assert!(drain.queued_records().iter().any(|record| {
             record.message() == "read warning" && record.fields().contains("global_access_disabled")

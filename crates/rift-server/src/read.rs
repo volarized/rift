@@ -1566,7 +1566,7 @@ impl ReadService {
         let mut disagreements = Vec::new();
         for (matched, assembled) in window {
             let (mut hit, disagreement) =
-                Self::project_hit(&self.index, matched, assembled, timelines.as_mut())?;
+                Self::project_hit(matched, assembled, timelines.as_mut())?;
             disagreements.extend(disagreement);
             if include_documentation && let Some(symbol) = &hit.symbol.fqdn {
                 hit.documentation = Some(rift_index::documentation_context_with_budget(
@@ -1651,19 +1651,15 @@ impl ReadService {
     /// One name lookup hit from the project index, with the `symbol_disagreement`
     /// warning its assembly raised.
     fn project_hit(
-        index: &WorkspaceIndex,
         matched: SymbolMatch<'_>,
         assembled: (Symbol, Option<ReadWarning>),
         timelines: Option<&mut SymbolTimelines>,
     ) -> Result<(SymbolLookupHit, Option<ReadWarning>), RiftError> {
         let (symbol, disagreement) = assembled;
         let history = match (timelines, symbol.fqdn.as_ref()) {
-            (Some(timelines), Some(identity)) => Some(timelines.timeline(
-                index,
-                language_provider(matched.file.syntax().language()),
-                matched,
-                identity.clone(),
-            )?),
+            (Some(timelines), Some(identity)) => {
+                Some(timelines.timeline(matched, identity.clone())?)
+            }
             _ => None,
         };
         let (path, unit) = hit_location(symbol.origin.location, matched.file.path());
@@ -1693,7 +1689,6 @@ impl ReadService {
             self.index.root(),
             self.revision.as_ref(),
             &self.history,
-            self.index.limits().syntax(),
             self.stored_history.get(),
         )
     }
@@ -2057,7 +2052,7 @@ pub(crate) fn source_warnings(warnings: &[WorkspaceIndexWarning]) -> Vec<ReadWar
 }
 
 /// [`source_warnings`] for the files `warnings` selects.
-fn selected_source_warnings<'warning>(
+pub(crate) fn selected_source_warnings<'warning>(
     warnings: impl Iterator<Item = &'warning WorkspaceIndexWarning> + Clone,
 ) -> Vec<ReadWarning> {
     let framework = warnings
@@ -2371,7 +2366,7 @@ pub(crate) mod tests {
     fn structural_changes(root: &Path, path: &str, name: &str) -> TestResult {
         let older = revision_service(root, "HEAD~1")?;
         let newer = revision_service(root, "HEAD")?;
-        let state = |service: &ReadService| -> TestResult<crate::history::SymbolState> {
+        let state = |service: &ReadService| -> TestResult<String> {
             let path = rift_core::ProjectPath::new(path)?;
             let file = service
                 .index()
@@ -2393,20 +2388,13 @@ pub(crate) mod tests {
                     .map(rift_protocol::identity::SymbolFqdn::as_str),
                 Some(identity.as_str())
             );
-            Ok(crate::history::SymbolState::Present(vec![
-                crate::history::SymbolShape::from_source(file.source(), symbol),
-            ]))
+            Ok(file.source()[usize::try_from(symbol.item_range.start)?
+                ..usize::try_from(symbol.item_range.end)?]
+                .to_owned())
         };
         let older = state(&older)?;
         let newer = state(&newer)?;
-        assert_eq!(
-            crate::history::classify(&older, &newer),
-            Some(rift_protocol::read::SymbolVersionKind::BodyChanged)
-        );
-        assert_eq!(
-            crate::history::classify(&crate::history::SymbolState::Absent, &older),
-            Some(rift_protocol::read::SymbolVersionKind::Introduced)
-        );
+        assert_ne!(older, newer, "captured declaration contribution changed");
         Ok(())
     }
 
@@ -3207,7 +3195,7 @@ pub(crate) mod tests {
 
     /// One symbol changed four ways across four commits: introduced, body
     /// grown, signature widened, decorated. The timeline lists them newest
-    /// first with the classifier's kinds.
+    /// first with contribution change kinds.
     fn timeline_fixture() -> TestResult<TempDir> {
         let directory = tempfile::tempdir()?;
         rift_history::fixture::init(directory.path());
@@ -3236,16 +3224,26 @@ pub(crate) mod tests {
         Ok(directory)
     }
 
-    /// Each wire history edge as its `edge` tag, followed by its `change` when it has one.
+    /// Each wire history edge's effect tag.
     fn edge_labels(edges: &[serde_json::Value]) -> Vec<String> {
         edges
             .iter()
+            .map(|edge| edge["edge"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    fn co_change_facts(edges: &[serde_json::Value]) -> Vec<(String, u64)> {
+        edges
+            .iter()
+            .filter(|edge| edge["edge"] == "co_changes")
             .map(|edge| {
-                let tag = edge["edge"].as_str().unwrap_or_default();
-                match edge["change"].as_str() {
-                    Some(change) => format!("{tag} {change}"),
-                    None => tag.to_owned(),
-                }
+                (
+                    edge["symbol"]
+                        .as_str()
+                        .expect("co-change identity")
+                        .to_owned(),
+                    edge["commits"].as_u64().expect("co-change count"),
+                )
             })
             .collect()
     }
@@ -3260,6 +3258,7 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "beacon", "include": {"history": true}}))?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -3275,10 +3274,13 @@ pub(crate) mod tests {
         assert_eq!(
             kinds,
             [
-                "changed_in decorators_changed",
-                "changed_in signature_changed",
-                "changed_in body_changed",
-                "introduced_in"
+                "changed_in",
+                "changed_in",
+                "changed_in",
+                "introduced_in",
+                "co_changes",
+                "co_changes",
+                "co_changes"
             ]
         );
         let summaries: Vec<&str> = edges
@@ -3294,7 +3296,7 @@ pub(crate) mod tests {
                 "introduce beacon"
             ]
         );
-        for edge in edges {
+        for edge in edges.iter().filter(|edge| edge.get("commit").is_some()) {
             let commit = &edge["commit"];
             assert_eq!(commit["path"], json!("src/lib.rs"));
             assert_eq!(commit["timestamp"], json!("2026-01-01T00:00:00+00:00"));
@@ -3307,6 +3309,17 @@ pub(crate) mod tests {
                 "a commit edge names the full hex commit id as a git revision"
             );
         }
+        assert_eq!(
+            co_change_facts(edges),
+            [
+                (local_identity("toml", &["Cargo.toml", "package"]), 1),
+                (local_identity("toml", &["Cargo.toml", "package > name"]), 1),
+                (
+                    local_identity("toml", &["Cargo.toml", "package > version"]),
+                    1
+                )
+            ]
+        );
         Ok(())
     }
 
@@ -3315,6 +3328,7 @@ pub(crate) mod tests {
         let directory = timeline_fixture()?;
         rift_history::fixture::git(directory.path(), &["tag", "grown", "main~2"]);
         let service = revision_service(directory.path(), "grown")?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "beacon", "include": {"history": true}}))?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -3323,8 +3337,25 @@ pub(crate) mod tests {
             .ok_or("history must carry edges")?;
         assert_eq!(
             edge_labels(edges),
-            ["changed_in body_changed", "introduced_in"],
-            "the walk starts at the addressed commit, not the branch head"
+            [
+                "changed_in",
+                "introduced_in",
+                "co_changes",
+                "co_changes",
+                "co_changes"
+            ],
+            "the timeline starts at the addressed commit"
+        );
+        assert_eq!(
+            co_change_facts(edges),
+            [
+                (local_identity("toml", &["Cargo.toml", "package"]), 1),
+                (local_identity("toml", &["Cargo.toml", "package > name"]), 1),
+                (
+                    local_identity("toml", &["Cargo.toml", "package > version"]),
+                    1
+                )
+            ]
         );
         Ok(())
     }
@@ -3359,6 +3390,7 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "beacon", "include": {"history": true}}))?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -4414,6 +4446,7 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "lookup", "include": {"history": true}}))?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -4426,12 +4459,29 @@ pub(crate) mod tests {
             .as_array()
             .ok_or("history must carry edges")?;
         let kinds = edge_labels(edges);
-        assert_eq!(kinds, ["changed_in body_changed", "introduced_in"]);
+        assert_eq!(
+            kinds,
+            [
+                "changed_in",
+                "introduced_in",
+                "co_changes",
+                "co_changes",
+                "co_changes"
+            ]
+        );
         let summaries: Vec<&str> = edges
             .iter()
             .filter_map(|edge| edge["commit"]["summary"].as_str())
             .collect();
         assert_eq!(summaries, ["grow lookup body", "introduce lookup"]);
+        assert_eq!(
+            co_change_facts(edges),
+            [
+                (local_identity("json", &["package.json", "name"]), 1),
+                (local_identity("json", &["package.json", "types"]), 1),
+                (local_identity("json", &["package.json", "version"]), 1)
+            ]
+        );
         Ok(())
     }
 
@@ -4483,6 +4533,7 @@ pub(crate) mod tests {
         let history = HistoryConfiguration::default();
         let service =
             ReadService::build(directory.path(), limits, &visibility, &inclusion, history)?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let request = json!({"name": "Install", "include": {"history": true}});
         let params: SymbolLookupParams = serde_json::from_value(request)?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -4493,19 +4544,25 @@ pub(crate) mod tests {
         let edges = hit["history"]["edges"]
             .as_array()
             .ok_or("history edges required")?;
-        assert_eq!(
-            edge_labels(edges),
-            ["changed_in body_changed", "introduced_in"]
-        );
+        assert_eq!(edge_labels(edges), ["changed_in", "introduced_in"]);
         assert_eq!(hit["path"], json!("docs.md"));
         structural_changes(directory.path(), "docs.md", "Install")?;
         let repository = rift_history::Repository::open(directory.path())?;
         let start = repository.resolve("HEAD")?;
-        let revisions = repository.path_revisions(&start, "docs.md", 2)?;
-        let summaries = revisions
-            .revisions()
+        let summaries = repository
+            .first_parent_window(&start, 2)?
             .iter()
-            .filter_map(|revision| revision.summary())
+            .map(|commit| repository.commit_facts(commit.revision()))
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .map(|facts| {
+                facts
+                    .message()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
             .collect::<Vec<_>>();
         assert_eq!(summaries, ["grow install guide", "introduce install guide"]);
         Ok(())
@@ -4627,6 +4684,7 @@ pub(crate) mod tests {
         let history = HistoryConfiguration::default();
         let service =
             ReadService::build(directory.path(), limits, &visibility, &inclusion, history)?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let request = json!({"name": "server", "include": {"history": true}});
         let params: SymbolLookupParams = serde_json::from_value(request)?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -4639,17 +4697,31 @@ pub(crate) mod tests {
             .ok_or("history edges required")?;
         assert_eq!(
             edge_labels(edges),
-            ["changed_in body_changed", "introduced_in"]
+            ["changed_in", "introduced_in", "co_changes"]
         );
+        assert_eq!(
+            edges[2]["symbol"],
+            json!(local_identity("json", &["settings.json", "server > port"]))
+        );
+        assert_eq!(edges[2]["commits"], json!(2));
         assert_eq!(hit["path"], json!("settings.json"));
         structural_changes(directory.path(), "settings.json", "server")?;
         let repository = rift_history::Repository::open(directory.path())?;
         let start = repository.resolve("HEAD")?;
-        let revisions = repository.path_revisions(&start, "settings.json", 2)?;
-        let summaries = revisions
-            .revisions()
+        let summaries = repository
+            .first_parent_window(&start, 2)?
             .iter()
-            .filter_map(|revision| revision.summary())
+            .map(|commit| repository.commit_facts(commit.revision()))
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .map(|facts| {
+                facts
+                    .message()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
             .collect::<Vec<_>>();
         assert_eq!(summaries, ["grow settings", "introduce settings"]);
         Ok(())
@@ -4672,6 +4744,7 @@ pub(crate) mod tests {
         let history = HistoryConfiguration::default();
         let service =
             ReadService::build(directory.path(), limits, &visibility, &inclusion, history)?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let request = json!({"name": "retries", "include": {"history": true}});
         let params: SymbolLookupParams = serde_json::from_value(request)?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -4682,19 +4755,25 @@ pub(crate) mod tests {
         let edges = hit["history"]["edges"]
             .as_array()
             .ok_or("history edges required")?;
-        assert_eq!(
-            edge_labels(edges),
-            ["changed_in body_changed", "introduced_in"]
-        );
+        assert_eq!(edge_labels(edges), ["changed_in", "introduced_in"]);
         assert_eq!(hit["path"], json!("deploy.yml"));
         structural_changes(directory.path(), "deploy.yml", "retries")?;
         let repository = rift_history::Repository::open(directory.path())?;
         let start = repository.resolve("HEAD")?;
-        let revisions = repository.path_revisions(&start, "deploy.yml", 2)?;
-        let summaries = revisions
-            .revisions()
+        let summaries = repository
+            .first_parent_window(&start, 2)?
             .iter()
-            .filter_map(|revision| revision.summary())
+            .map(|commit| repository.commit_facts(commit.revision()))
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .map(|facts| {
+                facts
+                    .message()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
             .collect::<Vec<_>>();
         assert_eq!(summaries, ["grow deploy", "introduce deploy"]);
         Ok(())

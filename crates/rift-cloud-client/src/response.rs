@@ -215,7 +215,7 @@ mod tests {
         }
         assert_eq!(
             agreement.observe(None),
-            Err(SelectionUnavailable::InsufficientCoverage)
+            Err(SelectionUnavailable::NoResultsFound)
         );
     }
 
@@ -269,7 +269,7 @@ mod tests {
         assert!(answer.value.results.is_empty());
         assert_eq!(answer.evidence, Some(expected.clone()));
         let answer = source_bytes(published(json!({
-            "outcome":"unavailable", "reason":"insufficient_coverage"
+            "outcome":"unavailable", "reason":"no_results_found"
         })))
         .expect("source refusal");
         assert!(matches!(

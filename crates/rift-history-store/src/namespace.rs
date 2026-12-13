@@ -64,12 +64,45 @@ impl Namespace {
         Ok(scope)
     }
 
+    pub(crate) fn rebuild(self, db: &mut Connection, schema: &str) -> rusqlite::Result<()> {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if crate::database::current_schema(&tx, self)? {
+            return tx.commit();
+        }
+        let tables = if self.0.is_some() {
+            let prefix = self.sql("@");
+            tx.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND substr(name,1,length(?1))=?1 ORDER BY sql LIKE 'CREATE VIRTUAL TABLE%' DESC,name")?
+                .query_map([prefix], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            [
+                "commit_text",
+                "contribution_changes",
+                "changed_paths",
+                "commits",
+                "renamed_paths",
+                "moved_declarations",
+                "changed_declarations",
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        };
+        for table in tables {
+            tx.execute_batch(&format!(
+                "DROP TABLE IF EXISTS \"{}\"",
+                table.replace('"', "\"\"")
+            ))?;
+        }
+        tx.execute_batch(&self.sql(schema))?;
+        tx.commit()
+    }
+
     pub(crate) fn drop_released(db: &mut Connection, revision: &str) -> rusqlite::Result<()> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(scope) = Self::find(&tx, revision)? {
-            tx.execute_batch(&scope.sql("DROP TABLE @commit_text; DROP TABLE @changed_declarations;
-                DROP TABLE @moved_declarations; DROP TABLE @renamed_paths; DROP TABLE @changed_paths;
-                DROP TABLE @commits;"))?;
+            tx.execute_batch(&scope.sql(
+                "DROP TABLE @commit_text; DROP TABLE @contribution_changes; DROP TABLE @changed_paths; DROP TABLE @commits;",
+            ))?;
             tx.execute("DELETE FROM history_scopes WHERE revision=?1", [revision])?;
         }
         tx.commit()

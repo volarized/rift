@@ -66,107 +66,6 @@ impl TreeFile {
     }
 }
 
-/// One first-parent commit that changed a path's tree entry: the commit's
-/// recorded facts and the blob its tree holds at the path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PathRevision {
-    commit_id: String,
-    timestamp: String,
-    summary: Option<String>,
-    author_name: String,
-    author_email: String,
-    blob: Option<TreeFile>,
-}
-
-impl PathRevision {
-    /// The full lowercase hex commit id.
-    #[must_use]
-    pub fn commit_id(&self) -> &str {
-        &self.commit_id
-    }
-
-    /// The commit's committer time, an RFC 3339 date-time carrying the
-    /// recorded fixed offset.
-    #[must_use]
-    pub fn timestamp(&self) -> &str {
-        &self.timestamp
-    }
-
-    /// The commit message's summary line; `None` for an empty message.
-    #[must_use]
-    pub fn summary(&self) -> Option<&str> {
-        self.summary.as_deref()
-    }
-
-    /// The author's name, as committed.
-    #[must_use]
-    pub fn author_name(&self) -> &str {
-        &self.author_name
-    }
-
-    /// The author's email address, as committed.
-    #[must_use]
-    pub fn author_email(&self) -> &str {
-        &self.author_email
-    }
-
-    /// The blob the commit's tree holds at the path; `None` when the commit
-    /// removed the path.
-    #[must_use]
-    pub const fn blob(&self) -> Option<&TreeFile> {
-        self.blob.as_ref()
-    }
-}
-
-/// The first-parent commits that changed one path's tree entry, newest
-/// first, and whether the walk covered the path's whole history.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PathHistory {
-    revisions: Vec<PathRevision>,
-    complete: bool,
-}
-
-impl PathHistory {
-    /// The commits that changed the path's entry, newest first.
-    #[must_use]
-    pub fn revisions(&self) -> &[PathRevision] {
-        &self.revisions
-    }
-
-    /// Whether the walk examined the path's whole first-parent history.
-    /// `false` when the examination bound or a shallow clone's boundary
-    /// stopped the walk first, so touching commits older than the listed
-    /// ones may exist.
-    #[must_use]
-    pub const fn is_complete(&self) -> bool {
-        self.complete
-    }
-}
-
-/// The committed files two revisions hold differently, and whether the
-/// comparison listed all of them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangedFiles {
-    pub(crate) paths: Vec<String>,
-    pub(crate) truncated: bool,
-}
-
-impl ChangedFiles {
-    /// The workspace-relative paths the two revisions hold differently,
-    /// sorted and deduplicated.
-    #[must_use]
-    pub fn paths(&self) -> &[String] {
-        &self.paths
-    }
-
-    /// Whether the comparison stopped at its path bound. `true` means the
-    /// two revisions differ in paths this listing does not carry.
-    #[must_use]
-    pub const fn is_truncated(&self) -> bool {
-        self.truncated
-    }
-}
-
 /// The git repository that versions one workspace root.
 ///
 /// The workspace may sit below the repository's working-tree root; listings
@@ -427,67 +326,6 @@ impl Repository {
         Ok(object.detach().data)
     }
 
-    /// Lists the committed regular files `base` and `head` hold
-    /// differently, workspace-relative, passing `includes`, sorted and
-    /// deduplicated.
-    ///
-    /// The comparison is by blob object id alone, the same policy
-    /// `path_revisions` applies. gix's tree comparison "does not do rename
-    /// tracking" (`gix-diff-0.66.0/src/tree/function.rs:23`), so a file that
-    /// moved is one deletion beside one addition; pairing the two back up is
-    /// the caller's decision, taken over the declarations inside them.
-    /// A path that is a symbolic link or a submodule on both sides is never
-    /// listed; one that held a file on either side is, so a file replaced by
-    /// a link is listed as the file's deletion. A committed path whose bytes
-    /// are not UTF-8 names no readable file, so the comparison passes over it.
-    ///
-    /// The walk stops once `paths_max` paths pass `includes` and reports
-    /// itself truncated, so one comparison's work stays proportional to that
-    /// bound plus the tree breadth already queued when it was reached.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] for an unreadable object store or a tree
-    /// that cannot be decoded.
-    pub fn changed_files(
-        &self,
-        base: &ResolvedRevision,
-        head: &ResolvedRevision,
-        includes: &dyn Fn(&str) -> bool,
-        paths_max: usize,
-    ) -> Result<ChangedFiles, RiftError> {
-        let base_tree = self.commit_tree(base)?;
-        let head_tree = self.commit_tree(head)?;
-        let mut recorder = ChangedPathRecorder::new(self.prefix.as_bytes(), includes, paths_max);
-        let outcome = gix::diff::tree(
-            tree_entries(&base_tree),
-            tree_entries(&head_tree),
-            &mut gix::diff::tree::State::default(),
-            &self.inner,
-            &mut recorder,
-        );
-        // The delegate stops the walk by breaking, which gix reports as a
-        // cancelled comparison; the recorder's own flag says whether the
-        // break was this bound rather than a real failure.
-        match outcome {
-            Ok(()) => {}
-            Err(gix::diff::tree::Error::Cancelled) if recorder.truncated => {}
-            Err(error) => {
-                return errors::history::storage()
-                    .operation("compare commit trees")
-                    .detail(&error)
-                    .fail();
-            }
-        }
-        let truncated = recorder.truncated;
-        let paths = recorder
-            .into_changes()
-            .into_iter()
-            .map(|change| change.path)
-            .collect();
-        Ok(ChangedFiles { paths, truncated })
-    }
-
     /// The tree one resolved revision's commit points at.
     pub(crate) fn commit_tree(
         &self,
@@ -510,96 +348,6 @@ impl Repository {
             })
     }
 
-    /// Lists the first-parent commits from `revision` whose tree changed
-    /// `path`'s entry, newest first, examining at most `revisions_max`
-    /// commits - one commit read and one tree-entry read per examined
-    /// commit.
-    ///
-    /// The comparison is by blob object id alone: no diffing, no content
-    /// read. A non-blob entry at the path - a directory, a symbolic link,
-    /// a submodule - counts as absent, the same policy `tree_files`
-    /// applies. A walk whose examination bound is spent before the first
-    /// commit reports itself incomplete and lists the newest touching
-    /// commits only.
-    ///
-    /// A shallow clone holds no commit past the boundary its `shallow`
-    /// file records, so a commit listed there is walked as having no
-    /// parent and the walk reports itself incomplete at it. The set is read
-    /// once per walk: gix reads the whole file, one commit id per line, so
-    /// its size bounds the set, and each examined commit costs one scan of
-    /// it. A parent absent for any other reason fails the read.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when the object store or the `shallow`
-    /// file cannot be read.
-    pub fn path_revisions(
-        &self,
-        revision: &ResolvedRevision,
-        path: &str,
-        revisions_max: usize,
-    ) -> Result<PathHistory, RiftError> {
-        let repository_path = self.repository_path(path);
-        let shallow = self.inner.shallow_commits().map_err(|error| {
-            errors::history::storage()
-                .operation("read shallow file")
-                .detail(&error)
-                .error()
-        })?;
-        let mut commit = self.inner.find_commit(revision.commit).map_err(|error| {
-            errors::history::storage()
-                .operation("read commit")
-                .detail(&error)
-                .error()
-        })?;
-        let mut entry = blob_entry(&commit, &repository_path)?;
-        let mut revisions = Vec::new();
-        let mut complete = false;
-        for _ in 0..revisions_max {
-            let at_boundary = at_shallow_boundary(shallow.as_ref(), &commit);
-            let parent_id = if at_boundary {
-                None
-            } else {
-                commit.parent_ids().next().map(gix::Id::detach)
-            };
-            let (parent, parent_entry) = match parent_id {
-                Some(id) => {
-                    let parent = self.inner.find_commit(id).map_err(|error| {
-                        errors::history::storage()
-                            .operation("read commit")
-                            .detail(&error)
-                            .error()
-                    })?;
-                    let parent_entry = blob_entry(&parent, &repository_path)?;
-                    (Some(parent), parent_entry)
-                }
-                None => (None, None),
-            };
-            if entry != parent_entry {
-                revisions.push(path_revision(&commit, path, entry)?);
-            }
-            let Some(parent) = parent else {
-                complete = !at_boundary;
-                break;
-            };
-            commit = parent;
-            entry = parent_entry;
-        }
-        Ok(PathHistory {
-            revisions,
-            complete,
-        })
-    }
-
-    /// The repository-relative spelling of one workspace-relative path.
-    fn repository_path(&self, path: &str) -> String {
-        if self.prefix.is_empty() {
-            path.to_owned()
-        } else {
-            format!("{}/{path}", self.prefix)
-        }
-    }
-
     /// The workspace-relative form of one repository-relative path: `None`
     /// when the path lies outside the workspace, an error when its bytes
     /// inside the workspace are not UTF-8.
@@ -619,84 +367,6 @@ pub(crate) fn strip_workspace_prefix<'a>(filepath: &'a [u8], prefix: &[u8]) -> O
         return Some(filepath);
     }
     filepath.strip_prefix(prefix)?.strip_prefix(b"/")
-}
-
-/// The blob object id one commit's tree holds at `repository_path`; `None`
-/// for an absent path or a non-blob entry.
-fn blob_entry(
-    commit: &gix::Commit<'_>,
-    repository_path: &str,
-) -> Result<Option<BlobState>, RiftError> {
-    let tree = commit.tree().map_err(|error| {
-        errors::history::storage()
-            .operation("read commit tree")
-            .detail(&error)
-            .error()
-    })?;
-    let entry = tree
-        .lookup_entry_by_path(repository_path)
-        .map_err(|error| {
-            errors::history::storage()
-                .operation("read tree entry")
-                .detail(&error)
-                .error()
-        })?;
-    Ok(entry
-        .filter(|entry| entry.mode().is_blob())
-        .map(|entry| (entry.object_id(), entry.mode().is_executable())))
-}
-
-/// Whether `commit` sits on the clone's shallow boundary: listed in the
-/// `shallow` set, so the repository holds none of its parents. No set - the
-/// clone is not shallow - puts no commit on a boundary.
-fn at_shallow_boundary(shallow: Option<&gix::shallow::Commits>, commit: &gix::Commit<'_>) -> bool {
-    shallow.is_some_and(|set| set.contains(&commit.id))
-}
-
-/// One touching commit's recorded facts, with the blob its tree holds at
-/// the path.
-fn path_revision(
-    commit: &gix::Commit<'_>,
-    path: &str,
-    blob: Option<BlobState>,
-) -> Result<PathRevision, RiftError> {
-    let time = commit.time().map_err(|error| {
-        errors::history::storage()
-            .operation("read commit time")
-            .detail(&error)
-            .error()
-    })?;
-    let timestamp = time
-        .format(gix::date::time::format::ISO8601_STRICT)
-        .map_err(|error| {
-            errors::history::storage()
-                .operation("render commit time")
-                .detail(error)
-                .error()
-        })?;
-    let summary = commit
-        .message()
-        .map_err(|error| {
-            errors::history::storage()
-                .operation("read commit message")
-                .detail(error)
-                .error()
-        })?
-        .summary()
-        .to_string();
-    let (author_name, author_email) = commit_author(commit)?;
-    Ok(PathRevision {
-        commit_id: commit.id.to_string(),
-        timestamp,
-        summary: (!summary.is_empty()).then_some(summary),
-        author_name,
-        author_email,
-        blob: blob.map(|(blob, executable)| TreeFile {
-            executable,
-            path: path.to_owned(),
-            blob,
-        }),
-    })
 }
 
 /// The name and email address `commit`'s author line records, trimmed of the
@@ -1139,7 +809,7 @@ mod tests {
     /// The paths two revisions differ in: the added file, the modified one,
     /// and the removed one, with the untouched file left out.
     #[test]
-    fn test_changed_files_lists_additions_modifications_and_deletions() {
+    fn test_changed_blobs_lists_additions_modifications_and_deletions() {
         let directory = repository_fixture();
         let root = directory.path();
         fs::write(root.join("steady.rs"), "pub fn steady() {}\n").expect("source");
@@ -1156,30 +826,37 @@ mod tests {
         let base = repository.resolve("baseline").expect("base resolves");
         let head = repository.resolve("HEAD").expect("head resolves");
         let changed = repository
-            .changed_files(&base, &head, &include_all, 64)
+            .changed_blobs(Some(&base), &head, &include_all, 64)
             .expect("comparison");
 
-        assert_eq!(changed.paths(), ["gone.rs", "lib.rs", "nested/added.rs"]);
+        assert_eq!(
+            changed
+                .blobs()
+                .iter()
+                .map(crate::ChangedBlob::path)
+                .collect::<Vec<_>>(),
+            ["gone.rs", "lib.rs", "nested/added.rs"]
+        );
         assert!(!changed.is_truncated());
     }
 
     /// Two revisions holding one tree answer no changed path at all.
     #[test]
-    fn test_changed_files_lists_nothing_for_two_equal_trees() {
+    fn test_changed_blobs_lists_nothing_for_two_equal_trees() {
         let directory = repository_fixture();
         let repository = Repository::open(directory.path()).expect("repository");
         let head = repository.resolve("HEAD").expect("head resolves");
         let changed = repository
-            .changed_files(&head, &head, &include_all, 64)
+            .changed_blobs(Some(&head), &head, &include_all, 64)
             .expect("comparison");
-        assert!(changed.paths().is_empty());
+        assert!(changed.blobs().is_empty());
         assert!(!changed.is_truncated());
     }
 
     /// The path bound counts the paths that pass `includes`, and a
     /// comparison that reaches it answers what fit and says so.
     #[test]
-    fn test_changed_files_stops_at_the_path_bound_and_reports_truncation() {
+    fn test_changed_blobs_stops_at_the_path_bound_and_reports_truncation() {
         let directory = repository_fixture();
         let root = directory.path();
         git(root, &["tag", "baseline"]);
@@ -1193,17 +870,17 @@ mod tests {
         let base = repository.resolve("baseline").expect("base resolves");
         let head = repository.resolve("HEAD").expect("head resolves");
         let changed = repository
-            .changed_files(&base, &head, &include_all, 2)
+            .changed_blobs(Some(&base), &head, &include_all, 2)
             .expect("comparison");
 
-        assert_eq!(changed.paths().len(), 2);
+        assert_eq!(changed.blobs().len(), 2);
         assert!(changed.is_truncated());
     }
 
     /// The predicate drops paths before the budget is spent, so a pair
     /// differing only in excluded files answers empty and untruncated.
     #[test]
-    fn test_changed_files_applies_includes_before_the_path_bound() {
+    fn test_changed_blobs_applies_includes_before_the_path_bound() {
         let directory = repository_fixture();
         let root = directory.path();
         git(root, &["tag", "baseline"]);
@@ -1222,17 +899,17 @@ mod tests {
         let head = repository.resolve("HEAD").expect("head resolves");
         let outside_vendor = |path: &str| !path.starts_with("vendor/");
         let changed = repository
-            .changed_files(&base, &head, &outside_vendor, 2)
+            .changed_blobs(Some(&base), &head, &outside_vendor, 2)
             .expect("comparison");
 
-        assert!(changed.paths().is_empty());
+        assert!(changed.blobs().is_empty());
         assert!(!changed.is_truncated());
     }
 
     /// A workspace below the repository root lists changed paths relative to
     /// itself, and never a changed path outside it.
     #[test]
-    fn test_changed_files_relativizes_to_the_workspace_below_the_repository_root() {
+    fn test_changed_blobs_relativizes_to_the_workspace_below_the_repository_root() {
         let directory = repository_fixture();
         let root = directory.path();
         fs::create_dir_all(root.join("inner")).expect("directory");
@@ -1247,17 +924,24 @@ mod tests {
         let base = repository.resolve("baseline").expect("base resolves");
         let head = repository.resolve("HEAD").expect("head resolves");
         let changed = repository
-            .changed_files(&base, &head, &include_all, 64)
+            .changed_blobs(Some(&base), &head, &include_all, 64)
             .expect("comparison");
 
-        assert_eq!(changed.paths(), ["lib.rs"]);
+        assert_eq!(
+            changed
+                .blobs()
+                .iter()
+                .map(crate::ChangedBlob::path)
+                .collect::<Vec<_>>(),
+            ["lib.rs"]
+        );
     }
 
     /// A symbolic link is never a comparison's changed path, the same policy
     /// the tree listing applies.
     #[cfg(unix)]
     #[test]
-    fn test_changed_files_never_lists_a_symbolic_link() {
+    fn test_changed_blobs_never_lists_a_symbolic_link() {
         let directory = repository_fixture();
         let root = directory.path();
         git(root, &["tag", "baseline"]);
@@ -1268,16 +952,16 @@ mod tests {
         let base = repository.resolve("baseline").expect("base resolves");
         let head = repository.resolve("HEAD").expect("head resolves");
         let changed = repository
-            .changed_files(&base, &head, &include_all, 64)
+            .changed_blobs(Some(&base), &head, &include_all, 64)
             .expect("comparison");
 
-        assert!(changed.paths().is_empty());
+        assert!(changed.blobs().is_empty());
     }
 
     /// A commit whose tree names a subtree the object store does not hold fails
     /// the comparison rather than answering a partial listing.
     #[test]
-    fn test_changed_files_refuses_a_tree_the_object_store_cannot_read() {
+    fn test_changed_blobs_refuses_a_tree_the_object_store_cannot_read() {
         let directory = repository_fixture();
         let root = directory.path();
         crate::fixture::commit_missing_subtree(root, "refs/heads/broken");
@@ -1286,7 +970,7 @@ mod tests {
         let base = repository.resolve("main").expect("base resolves");
         let broken = repository.resolve("broken").expect("broken resolves");
         let error = repository
-            .changed_files(&base, &broken, &include_all, 64)
+            .changed_blobs(Some(&base), &broken, &include_all, 64)
             .expect_err("an unreadable tree must refuse");
 
         assert_eq!(error.slug(), errors::history::storage::SLUG);
@@ -1626,244 +1310,6 @@ mod tests {
         assert_eq!(error.slug(), errors::history::tree_too_large::SLUG);
     }
 
-    /// A workspace whose lib.rs changed in three commits, with one commit
-    /// in between touching only another file.
-    fn walked_fixture() -> tempfile::TempDir {
-        let directory = repository_fixture();
-        fs::write(directory.path().join("other.rs"), "pub fn other() {}\n").expect("source");
-        commit_all(directory.path(), "introduce other");
-        fs::write(
-            directory.path().join("lib.rs"),
-            "pub fn beacon() -> u8 { 7 }\n",
-        )
-        .expect("source");
-        commit_all(directory.path(), "widen beacon");
-        fs::write(
-            directory.path().join("lib.rs"),
-            "pub fn beacon() -> u8 { 9 }\n",
-        )
-        .expect("source");
-        commit_all(directory.path(), "raise beacon");
-        directory
-    }
-
-    #[test]
-    fn test_path_revisions_lists_touching_commits_newest_first() {
-        let directory = walked_fixture();
-        let repository = Repository::open(directory.path()).expect("repository");
-        let head = repository.resolve("HEAD").expect("head resolves");
-        let history = repository
-            .path_revisions(&head, "lib.rs", 100)
-            .expect("walk");
-        assert!(history.is_complete(), "four commits fit a bound of 100");
-        let summaries: Vec<Option<&str>> = history
-            .revisions()
-            .iter()
-            .map(PathRevision::summary)
-            .collect();
-        assert_eq!(
-            summaries,
-            [
-                Some("raise beacon"),
-                Some("widen beacon"),
-                Some("introduce beacon")
-            ],
-            "the commit touching only other.rs is not listed"
-        );
-        for revision in history.revisions() {
-            assert_eq!(
-                revision.commit_id().len(),
-                40,
-                "a commit id is the full hex spelling"
-            );
-            assert_eq!(revision.timestamp(), "2026-01-01T00:00:00+00:00");
-        }
-        let newest = history.revisions()[0].blob().expect("blob present");
-        assert_eq!(newest.path(), "lib.rs");
-        let bytes = repository.blob_bytes(newest, 4_096).expect("bytes");
-        assert_eq!(bytes, b"pub fn beacon() -> u8 { 9 }\n");
-        let oldest = history.revisions()[2].blob().expect("blob present");
-        assert_ne!(
-            newest.blob_id(),
-            oldest.blob_id(),
-            "each touching commit carries its own committed bytes"
-        );
-    }
-
-    #[test]
-    fn test_path_revisions_of_an_uncommitted_path_is_empty_and_complete() {
-        let directory = repository_fixture();
-        let repository = Repository::open(directory.path()).expect("repository");
-        let head = repository.resolve("HEAD").expect("head resolves");
-        let history = repository
-            .path_revisions(&head, "never.rs", 100)
-            .expect("walk");
-        assert_eq!(history.revisions(), []);
-        assert!(history.is_complete());
-    }
-
-    #[test]
-    fn test_path_revisions_bound_exactly_covering_history_is_complete() {
-        let directory = walked_fixture();
-        let repository = Repository::open(directory.path()).expect("repository");
-        let head = repository.resolve("HEAD").expect("head resolves");
-        let exact = repository.path_revisions(&head, "lib.rs", 4).expect("walk");
-        assert!(
-            exact.is_complete(),
-            "a bound equal to the commit count reaches the first commit"
-        );
-        assert_eq!(exact.revisions().len(), 3);
-    }
-
-    #[test]
-    fn test_path_revisions_one_under_the_history_stops_incomplete() {
-        let directory = walked_fixture();
-        let repository = Repository::open(directory.path()).expect("repository");
-        let head = repository.resolve("HEAD").expect("head resolves");
-        let truncated = repository.path_revisions(&head, "lib.rs", 3).expect("walk");
-        assert!(
-            !truncated.is_complete(),
-            "a bound under the commit count cannot prove the walk covered the history"
-        );
-        let summaries: Vec<Option<&str>> = truncated
-            .revisions()
-            .iter()
-            .map(PathRevision::summary)
-            .collect();
-        assert_eq!(
-            summaries,
-            [Some("raise beacon"), Some("widen beacon")],
-            "only the newest touching commits inside the bound are listed"
-        );
-    }
-
-    #[test]
-    fn test_path_revisions_zero_bound_examines_nothing() {
-        let directory = walked_fixture();
-        let repository = Repository::open(directory.path()).expect("repository");
-        let head = repository.resolve("HEAD").expect("head resolves");
-        let none = repository.path_revisions(&head, "lib.rs", 0).expect("walk");
-        assert_eq!(none.revisions(), []);
-        assert!(!none.is_complete());
-    }
-
-    #[test]
-    fn test_path_revisions_removed_path_carries_no_blob() {
-        let directory = repository_fixture();
-        git(directory.path(), &["rm", "-q", "lib.rs"]);
-        commit_all(directory.path(), "retire beacon");
-        let repository = Repository::open(directory.path()).expect("repository");
-        let head = repository.resolve("HEAD").expect("head resolves");
-        let history = repository
-            .path_revisions(&head, "lib.rs", 100)
-            .expect("walk");
-        assert_eq!(history.revisions().len(), 2);
-        assert!(
-            history.revisions()[0].blob().is_none(),
-            "the removing commit holds no blob at the path"
-        );
-        assert!(history.revisions()[1].blob().is_some());
-    }
-
-    #[test]
-    fn test_path_revisions_follows_first_parents_only() {
-        let directory = repository_fixture();
-        git(directory.path(), &["checkout", "-q", "-b", "side"]);
-        fs::write(
-            directory.path().join("lib.rs"),
-            "pub fn beacon() { /* side */ }\n",
-        )
-        .expect("source");
-        commit_all(directory.path(), "side edit");
-        git(directory.path(), &["checkout", "-q", "main"]);
-        git(
-            directory.path(),
-            &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
-        );
-        let repository = Repository::open(directory.path()).expect("repository");
-        let head = repository.resolve("main").expect("head resolves");
-        let history = repository
-            .path_revisions(&head, "lib.rs", 100)
-            .expect("walk");
-        let summaries: Vec<Option<&str>> = history
-            .revisions()
-            .iter()
-            .map(PathRevision::summary)
-            .collect();
-        assert_eq!(
-            summaries,
-            [Some("merge side"), Some("introduce beacon")],
-            "the merge commit changed the entry against its first parent; \
-             the side-branch commit stays invisible"
-        );
-        assert!(history.is_complete());
-    }
-
-    #[test]
-    fn test_path_revisions_summary_is_the_message_summary_line() {
-        let directory = repository_fixture();
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() { 0; }\n").expect("source");
-        commit_all(
-            directory.path(),
-            "summary line\n\nbody paragraph the summary never carries",
-        );
-        let repository = Repository::open(directory.path()).expect("repository");
-        let head = repository.resolve("HEAD").expect("head resolves");
-        let history = repository
-            .path_revisions(&head, "lib.rs", 100)
-            .expect("walk");
-        assert_eq!(history.revisions()[0].summary(), Some("summary line"));
-    }
-
-    #[test]
-    fn test_path_revisions_workspace_below_the_repository_root_uses_the_prefix() {
-        let directory = tempfile::tempdir().expect("temp dir");
-        init(directory.path());
-        let workspace = directory.path().join("packages/app");
-        fs::create_dir_all(&workspace).expect("workspace directory");
-        fs::write(workspace.join("lib.rs"), "pub fn nested() {}\n").expect("source");
-        commit_all(directory.path(), "introduce nested workspace");
-        let repository = Repository::open(&workspace).expect("repository");
-        let head = repository.resolve("HEAD").expect("head resolves");
-        let history = repository
-            .path_revisions(&head, "lib.rs", 100)
-            .expect("walk");
-        assert_eq!(history.revisions().len(), 1);
-        assert_eq!(
-            history.revisions()[0].blob().expect("blob present").path(),
-            "lib.rs",
-            "the workspace-relative spelling answers, not the repository one"
-        );
-    }
-
-    /// Three commits touching lib.rs, with `.git/shallow` naming the second
-    /// the way `git clone --depth` records the boundary; returns the first
-    /// commit's id, the one past that boundary.
-    fn shallow_fixture() -> (tempfile::TempDir, String) {
-        let directory = repository_fixture();
-        fs::write(
-            directory.path().join("lib.rs"),
-            "pub fn beacon() -> u8 { 7 }\n",
-        )
-        .expect("source");
-        commit_all(directory.path(), "widen beacon");
-        fs::write(
-            directory.path().join("lib.rs"),
-            "pub fn beacon() -> u8 { 9 }\n",
-        )
-        .expect("source");
-        commit_all(directory.path(), "raise beacon");
-        let repository = Repository::open(directory.path()).expect("repository");
-        let second = repository.resolve("HEAD~1").expect("second commit");
-        let first = repository.resolve("HEAD~2").expect("first commit");
-        fs::write(
-            directory.path().join(".git/shallow"),
-            format!("{}\n", second.commit_id()),
-        )
-        .expect("shallow file");
-        (directory, first.commit_id())
-    }
-
     /// The loose object file holding `commit_id`.
     fn loose_object(root: &Path, commit_id: &str) -> PathBuf {
         root.join(".git/objects")
@@ -1893,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn test_missing_commit_refuses_list_comparison_and_history_without_partial_results() {
+    fn test_missing_commit_refuses_listing_and_comparison() {
         // Issue #535: all commit readers retain the missing object's identity.
         let directory = repository_fixture();
         let root = directory.path();
@@ -1911,11 +1357,7 @@ mod tests {
             .expect_err("missing commit");
         assert_missing_object(&error, "read commit", &object_id);
         let error = repository
-            .changed_files(&head, &head, &include_all, 16)
-            .expect_err("missing commit");
-        assert_missing_object(&error, "read commit", &object_id);
-        let error = repository
-            .path_revisions(&head, "lib.rs", 16)
+            .changed_blobs(Some(&head), &head, &include_all, 16)
             .expect_err("missing commit");
         assert_missing_object(&error, "read commit", &object_id);
         drop(repository);
@@ -1931,21 +1373,15 @@ mod tests {
         );
         assert!(
             restored
-                .changed_files(&head, &head, &include_all, 16)
+                .changed_blobs(Some(&head), &head, &include_all, 16)
                 .expect("comparison")
-                .paths()
+                .blobs()
                 .is_empty()
-        );
-        assert!(
-            restored
-                .path_revisions(&head, "lib.rs", 16)
-                .expect("history")
-                .is_complete()
         );
     }
 
     #[test]
-    fn test_missing_root_tree_refuses_list_comparison_and_history() {
+    fn test_missing_root_tree_refuses_listing_and_comparison() {
         // Issue #535: a readable commit must not hide an absent root tree.
         let directory = repository_fixture();
         let root = directory.path();
@@ -1963,11 +1399,7 @@ mod tests {
             .expect_err("missing tree");
         assert_missing_object(&error, "read commit tree", &object_id);
         let error = repository
-            .changed_files(&head, &head, &include_all, 16)
-            .expect_err("missing tree");
-        assert_missing_object(&error, "read commit tree", &object_id);
-        let error = repository
-            .path_revisions(&head, "lib.rs", 16)
+            .changed_blobs(Some(&head), &head, &include_all, 16)
             .expect_err("missing tree");
         assert_missing_object(&error, "read commit tree", &object_id);
         drop(repository);
@@ -1980,12 +1412,6 @@ mod tests {
                 .expect("files")
                 .len(),
             1
-        );
-        assert!(
-            restored
-                .path_revisions(&head, "lib.rs", 16)
-                .expect("history")
-                .is_complete()
         );
     }
 
@@ -2026,8 +1452,8 @@ mod tests {
     }
 
     #[test]
-    fn test_missing_subtree_refuses_listing_and_path_history() {
-        // Issue #535: a missing nested tree refuses both traversal and path lookup.
+    fn test_missing_subtree_refuses_listing() {
+        // Issue #535: a missing nested tree refuses traversal.
         let directory = repository_fixture();
         let root = directory.path();
         crate::fixture::commit_missing_subtree(root, "refs/heads/broken");
@@ -2038,67 +1464,6 @@ mod tests {
             .tree_files(&broken, &include_all, 16)
             .expect_err("missing subtree");
         assert_missing_object(&error, "walk commit tree", object_id);
-        let error = repository
-            .path_revisions(&broken, "absent/lib.rs", 16)
-            .expect_err("missing subtree");
-        assert_missing_object(&error, "read tree entry", object_id);
-    }
-
-    #[test]
-    fn test_path_revisions_ends_incomplete_at_the_shallow_boundary() {
-        let (directory, _first) = shallow_fixture();
-        let repository = Repository::open(directory.path()).expect("repository");
-        let head = repository.resolve("HEAD").expect("head resolves");
-        let history = repository
-            .path_revisions(&head, "lib.rs", 100)
-            .expect("walk");
-        let summaries: Vec<Option<&str>> = history
-            .revisions()
-            .iter()
-            .map(PathRevision::summary)
-            .collect();
-        assert_eq!(
-            summaries,
-            [Some("raise beacon"), Some("widen beacon")],
-            "the commit the shallow file names is the last one examined"
-        );
-        assert!(
-            !history.is_complete(),
-            "a shallow boundary is not the path's first commit"
-        );
-    }
-
-    #[test]
-    fn test_path_revisions_never_reads_past_the_shallow_boundary() {
-        let (directory, first) = shallow_fixture();
-        fs::remove_file(loose_object(directory.path(), &first))
-            .expect("the first commit's object is a loose file");
-        let repository = Repository::open(directory.path()).expect("repository");
-        let head = repository.resolve("HEAD").expect("head resolves");
-        let history = repository
-            .path_revisions(&head, "lib.rs", 100)
-            .expect("the walk never asks for the boundary's parent");
-        assert_eq!(history.revisions().len(), 2);
-        assert!(!history.is_complete());
-    }
-
-    #[test]
-    fn test_path_revisions_refuses_a_missing_parent_outside_the_shallow_set() {
-        let (directory, first) = shallow_fixture();
-        fs::remove_file(directory.path().join(".git/shallow")).expect("shallow file");
-        fs::remove_file(loose_object(directory.path(), &first))
-            .expect("the first commit's object is a loose file");
-        let repository = Repository::open(directory.path()).expect("repository");
-        let head = repository.resolve("HEAD").expect("head resolves");
-        let error = repository
-            .path_revisions(&head, "lib.rs", 100)
-            .expect_err("a parent absent without a shallow boundary is a storage failure");
-        assert_eq!(error.slug(), errors::history::storage::SLUG);
-        assert!(
-            error
-                .context()
-                .any(|(key, value)| key == "operation" && value == "read commit")
-        );
     }
 
     #[test]

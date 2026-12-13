@@ -229,7 +229,7 @@ fn current_exact_symbol_falls_back_for_docs_continuations_and_unavailable_identi
     assert!(matches!(
         unavailable.exact_current_symbol(&params)?,
         ExactSymbolResult::Unavailable {
-            reason: SymbolUnavailableReason::InsufficientCoverage,
+            reason: SymbolUnavailableReason::NoResultsFound,
             ..
         }
     ));
@@ -367,7 +367,7 @@ fn a_miss_needs_complete_identity_coverage() -> TestResult {
             assert!(matches!(
                 result,
                 ExactSymbolResult::Unavailable {
-                    reason: SymbolUnavailableReason::InsufficientCoverage,
+                    reason: SymbolUnavailableReason::NoResultsFound,
                     ..
                 }
             ));
@@ -422,7 +422,7 @@ fn a_symbol_past_the_public_name_bound_answers_unavailable_with_its_warning() ->
     else {
         return Err(format!("a name past the bound is not served: {answer:?}").into());
     };
-    assert_eq!(reason, SymbolUnavailableReason::InsufficientCoverage);
+    assert_eq!(reason, SymbolUnavailableReason::NoResultsFound);
     assert!(
         warnings
             .iter()
@@ -468,7 +468,7 @@ fn rust_miss(service: &ReadService) -> TestResult<ExactSymbolResult> {
 }
 
 // Declarations in binary targets carry no identity; they used to mark Rust coverage
-// incomplete and turn every exact miss in such a package into `InsufficientCoverage`.
+// incomplete and turn every exact miss in such a package into `NoResultsFound`.
 #[test]
 fn a_rust_miss_beside_binary_targets_answers_missing_with_alternatives() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -499,7 +499,7 @@ fn a_rust_miss_with_a_library_file_that_failed_analysis_stays_unavailable() -> T
     assert!(matches!(
         rust_miss(&service)?,
         ExactSymbolResult::Unavailable {
-            reason: SymbolUnavailableReason::InsufficientCoverage,
+            reason: SymbolUnavailableReason::NoResultsFound,
             ..
         }
     ));
@@ -561,7 +561,7 @@ fn a_rust_miss_inside_the_broken_package_stays_unavailable() -> TestResult {
         ExactSymbolResult::Unavailable {
             fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/other#missing")?,
             revision: None,
-            reason: SymbolUnavailableReason::InsufficientCoverage,
+            reason: SymbolUnavailableReason::NoResultsFound,
             warnings: Vec::new(),
         }
     );
@@ -582,7 +582,7 @@ fn a_non_local_rust_miss_beside_a_broken_package_stays_unavailable() -> TestResu
         ExactSymbolResult::Unavailable {
             fqdn: SymbolFqdn::parse("rift://symbol/cargo/beacon/~/rust/beacon/config#load_confg")?,
             revision: None,
-            reason: SymbolUnavailableReason::InsufficientCoverage,
+            reason: SymbolUnavailableReason::NoResultsFound,
             warnings: Vec::new(),
         }
     );
@@ -607,7 +607,7 @@ fn a_broken_rust_file_under_no_manifest_keeps_every_rust_miss_unavailable() -> T
         ExactSymbolResult::Unavailable {
             fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/beacon/config#load_confg")?,
             revision: None,
-            reason: SymbolUnavailableReason::InsufficientCoverage,
+            reason: SymbolUnavailableReason::NoResultsFound,
             warnings: Vec::new(),
         }
     );
@@ -638,7 +638,7 @@ fn a_rust_miss_with_a_module_its_library_parent_hides_stays_unavailable() -> Tes
     assert!(matches!(
         rust_miss(&service)?,
         ExactSymbolResult::Unavailable {
-            reason: SymbolUnavailableReason::InsufficientCoverage,
+            reason: SymbolUnavailableReason::NoResultsFound,
             ..
         }
     ));
@@ -758,7 +758,7 @@ fn a_rust_miss_inside_an_open_package_stays_unavailable() -> TestResult {
         ExactSymbolResult::Unavailable {
             fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/other#missing")?,
             revision: None,
-            reason: SymbolUnavailableReason::InsufficientCoverage,
+            reason: SymbolUnavailableReason::NoResultsFound,
             warnings: Vec::new(),
         }
     );
@@ -784,7 +784,7 @@ fn an_unreached_file_under_no_package_with_an_open_walk_keeps_rust_misses_unavai
         ExactSymbolResult::Unavailable {
             fqdn: SymbolFqdn::parse(fqdn)?,
             revision: None,
-            reason: SymbolUnavailableReason::InsufficientCoverage,
+            reason: SymbolUnavailableReason::NoResultsFound,
             warnings: Vec::new(),
         }
     );
@@ -822,7 +822,7 @@ fn assert_insufficient(service: &ReadService, fqdn: &str) -> TestResult {
         ExactSymbolResult::Unavailable {
             fqdn: SymbolFqdn::parse(fqdn)?,
             revision: None,
-            reason: SymbolUnavailableReason::InsufficientCoverage,
+            reason: SymbolUnavailableReason::NoResultsFound,
             warnings: Vec::new(),
         }
     );

@@ -325,9 +325,7 @@ impl RiftMcp {
             Ok(Ok(exact)) => exact,
             Ok(Err(reason)) => return Ok(Err(reason)),
             Err(error) if lacks_coverage(&error) => {
-                return Ok(Err(unavailable(
-                    SymbolUnavailableReason::InsufficientCoverage,
-                )));
+                return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
             }
             Err(error) => return Err(read_failure(error)),
         };
@@ -342,9 +340,7 @@ impl RiftMcp {
             Err(reason) => return Ok(Err(reason)),
         };
         if !retrieved.is_empty() && !self.engine_tree_matches(&resolved.published).await? {
-            return Ok(Err(unavailable(
-                SymbolUnavailableReason::InsufficientCoverage,
-            )));
+            return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
         }
         if let Err(reason) = accept_acquired_publications(&acquired, exact.as_ref(), &retrieved) {
             return Ok(Err(unavailable(reason.reason())));
@@ -405,9 +401,7 @@ impl RiftMcp {
                 match acquired {
                     Ok(flows) => Some((limit, flows)),
                     Err(error) if lacks_coverage(&error) => {
-                        return Ok(Err(unavailable(
-                            SymbolUnavailableReason::InsufficientCoverage,
-                        )));
+                        return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
                     }
                     Err(error) => return Err(read_failure(error)),
                 }
@@ -456,9 +450,9 @@ impl RiftMcp {
             .map_err(|_| read_failure(deadline_failure(deadline.budget())))?;
         match result {
             Ok(acquired) => Ok(acquired),
-            Err(error) if lacks_coverage(&error) => Ok(Err(unavailable(
-                SymbolUnavailableReason::InsufficientCoverage,
-            ))),
+            Err(error) if lacks_coverage(&error) => {
+                Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)))
+            }
             Err(error) => Err(read_failure(error)),
         }
     }
@@ -807,7 +801,7 @@ impl AcquiredGraph {
             mut warnings,
         } = self;
         if !admits_acquired_edges(query, &acquired, &mut warnings) {
-            return Ok(insufficient_coverage(warnings).into());
+            return Ok(no_results_found(warnings).into());
         }
         let input = reads.local_search_view_input(true)?;
         let mut dataset = local_graph(query, limits, &reads, cancellation)?;
@@ -821,9 +815,7 @@ impl AcquiredGraph {
                 query.edge_reification(),
             ) {
                 if lacks_coverage(&error) {
-                    return Ok(
-                        query_unavailable(SymbolUnavailableReason::InsufficientCoverage).into(),
-                    );
+                    return Ok(query_unavailable(SymbolUnavailableReason::NoResultsFound).into());
                 }
                 return Err(error);
             }
@@ -857,30 +849,30 @@ impl AcquiredGraph {
         }
         let coverage = project_retrievals(query, &mut retrieved, &mut dataset, &mut warnings)?;
         if coverage == ProjectedRetrievals::Unavailable {
-            return Ok(insufficient_coverage(warnings).into());
+            return Ok(no_results_found(warnings).into());
         }
         let partial = exact.as_ref().is_some_and(exact::ExactFacts::is_partial)
             || acquired.leaves_facts_out()
             || coverage == ProjectedRetrievals::Partial
             || inventory == InventoryCoverage::Partial;
         if partial && !query.admits_partial_rows() && !query.admits_partial_witness() {
-            return Ok(insufficient_coverage(warnings).into());
+            return Ok(no_results_found(warnings).into());
         }
         if query.names_local_graph() {
             if selected.is_some() {
-                return Ok(query_unavailable(SymbolUnavailableReason::InsufficientCoverage).into());
+                return Ok(query_unavailable(SymbolUnavailableReason::NoResultsFound).into());
             }
             dataset.publish_local_graph()?;
         }
         let Some(answer) =
             evaluate_acquired_query(&dataset.build(), query, cancellation, &acquired)?
         else {
-            return Ok(insufficient_coverage(warnings).into());
+            return Ok(no_results_found(warnings).into());
         };
         // Over partial coverage an empty answer would claim an absence the missing facts may
         // contradict, so it refuses with the warnings that name what is missing.
         if partial && claims_absence(&answer) {
-            return Ok(insufficient_coverage(warnings).into());
+            return Ok(no_results_found(warnings).into());
         }
         let views = views.get().ok_or_else(retention_failure)?;
         let retention = QueryRetention {
@@ -1113,6 +1105,13 @@ fn lacks_coverage(error: &RiftError) -> bool {
 }
 
 fn unavailable(reason: SymbolUnavailableReason) -> SearchUnavailable {
+    if reason == SymbolUnavailableReason::NoResultsFound {
+        rift_tracing::warn!(
+            component = "read",
+            operation = "read.query",
+            "selected source evidence cannot establish the requested query"
+        );
+    }
     SearchUnavailable::Unavailable {
         reason,
         view: None,
@@ -1124,14 +1123,16 @@ fn query_unavailable(reason: SymbolUnavailableReason) -> QueryReadResult {
     QueryReadResult::Unavailable(unavailable(reason))
 }
 
-fn insufficient_coverage(warnings: Vec<ReadWarning>) -> QueryReadResult {
+fn no_results_found(warnings: Vec<ReadWarning>) -> QueryReadResult {
     QueryReadResult::Unavailable(coverage_unavailable(warnings))
 }
 
 fn coverage_unavailable(warnings: Vec<ReadWarning>) -> SearchUnavailable {
+    let SearchUnavailable::Unavailable { reason, view, .. } =
+        unavailable(SymbolUnavailableReason::NoResultsFound);
     SearchUnavailable::Unavailable {
-        reason: SymbolUnavailableReason::InsufficientCoverage,
-        view: None,
+        reason,
+        view,
         warnings,
     }
 }
@@ -1827,7 +1828,7 @@ mod tests {
                         ROOT => (A, 1_u64),
                         A => (B, 2),
                         B => (C, 3),
-                        _ => return json_response(&json!({"outcome":"unavailable","reason":"insufficient_coverage"})),
+                        _ => return json_response(&json!({"outcome":"unavailable","reason":"no_results_found"})),
                     };
                     let source = request["include"]["source"] == json!(true);
                     let (seed_symbol, seed_source) = graph_fixture_symbol(seed, source);
@@ -1881,7 +1882,7 @@ mod tests {
                         assert_eq!(request["view"], VIEW);
                         (PACKAGE_ENTRY, PACKAGE_OUTER, 3)
                     }
-                    _ => return json_response(&json!({"outcome":"unavailable","reason":"insufficient_coverage"})),
+                    _ => return json_response(&json!({"outcome":"unavailable","reason":"no_results_found"})),
                 };
                 let symbol = |id: &str| json!({
                     "symbol": {"fqdn":id,"registry":"pypi.org","name":id.split_once('#').expect("declaration").1,"language":"python",
@@ -2223,7 +2224,7 @@ mod tests {
                     warnings,
                     ..
                 }) if !witnesses => {
-                    assert_eq!(*reason, SymbolUnavailableReason::InsufficientCoverage);
+                    assert_eq!(*reason, SymbolUnavailableReason::NoResultsFound);
                     warnings
                 }
                 other => return Err(format!("unexpected query result: {other:?}").into()),
@@ -2305,7 +2306,7 @@ mod tests {
             matches!(
                 metadata,
                 QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::InsufficientCoverage,
+                    reason: SymbolUnavailableReason::NoResultsFound,
                     ..
                 })
             ),
@@ -2641,7 +2642,7 @@ pub fn beta() {}
             matches!(
                 unsupported,
                 QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::InsufficientCoverage,
+                    reason: SymbolUnavailableReason::NoResultsFound,
                     ..
                 })
             ),
@@ -2779,7 +2780,7 @@ pub fn beta() {}
                 matches!(
                     result,
                     QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                        reason: SymbolUnavailableReason::InsufficientCoverage,
+                        reason: SymbolUnavailableReason::NoResultsFound,
                         ..
                     })
                 ),
@@ -2849,7 +2850,7 @@ pub fn beta() {}
                 matches!(
                     result,
                     QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                        reason: SymbolUnavailableReason::InsufficientCoverage,
+                        reason: SymbolUnavailableReason::NoResultsFound,
                         ..
                     })
                 ),

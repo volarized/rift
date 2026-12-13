@@ -108,18 +108,24 @@ async fn travelled_history(
         .ok_or_else(|| "the requested history is present".into())
 }
 
-/// Asks until the history answers complete, as a caller does while the store lags.
-async fn complete_history(
+/// Waits for the fixture's two committed changes to reach the history store.
+async fn filled_history(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
 ) -> TestResult<Value> {
     let deadline = tokio::time::Instant::now() + FILL_WAIT_MAX;
     loop {
         let history = travelled_history(client).await?;
-        if history["complete"] == json!(true) {
+        if history["edges"].as_array().is_some_and(|edges| {
+            edges
+                .iter()
+                .filter(|edge| edge.get("commit").is_some())
+                .count()
+                == 2
+        }) {
             return Ok(history);
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(format!("the history never answered complete: {history}").into());
+            return Err(format!("the history never listed both fixture commits: {history}").into());
         }
         tokio::time::sleep(FILL_POLL).await;
     }
@@ -192,7 +198,7 @@ async fn a_symbol_history_answers_from_the_store_with_authors_across_a_move() ->
     moved_workspace(directory.path())?;
     let (client, _server_task) = served_root(directory.path()).await?;
 
-    let history = complete_history(&client).await?;
+    let history = filled_history(&client).await?;
 
     assert_history_queries(&client, &history).await?;
 
@@ -245,7 +251,7 @@ async fn a_second_worktree_reads_the_store_the_first_filled() -> TestResult {
     let root = directory.path();
     moved_workspace(root)?;
     let (first, _first_task) = served_root(root).await?;
-    complete_history(&first).await?;
+    filled_history(&first).await?;
     let others = tempfile::tempdir()?;
     let linked = others.path().join("linked");
     git(
@@ -264,11 +270,6 @@ async fn a_second_worktree_reads_the_store_the_first_filled() -> TestResult {
     let (second, _second_task) = served_root(&linked).await?;
     let history = travelled_history(&second).await?;
 
-    assert_eq!(
-        history["complete"],
-        json!(true),
-        "the store already holds every shared commit: {history}"
-    );
     let commits = history["edges"].as_array().map(|edges| {
         edges
             .iter()

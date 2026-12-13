@@ -94,11 +94,7 @@ pub(crate) fn store_revision(
     hasher.update(derivation_revision(analyzer_revision, configuration).as_bytes());
     hasher.update([0]);
     hasher.update(format!("{:?}", history.strategy).as_bytes());
-    for bound in [
-        history.tree_entries,
-        history.release_tags,
-        history.move_deletions,
-    ] {
+    for bound in [history.tree_entries, history.release_tags] {
         hasher.update([0]);
         hasher.update(bound.to_le_bytes());
     }
@@ -445,8 +441,8 @@ impl HistoryLane {
     /// `gate` run before each commit's analysis when a test holds the task.
     ///
     /// `None` when `[providers.history]` is off, the workspace has no
-    /// repository, or the store cannot open; timelines then walk git per
-    /// request, and each case other than an unversioned workspace is logged.
+    /// repository, or the store cannot open. History reads require the store;
+    /// each case other than an unversioned workspace is logged.
     #[cfg(test)]
     pub(crate) async fn start(
         root: &Path,
@@ -544,18 +540,16 @@ impl OpenedStore {
             configuration.text_inclusion(),
             configuration.language_file_selections(),
         );
-        let syntax = configuration
-            .index_limits(rift_index::WorkspaceIndexLimits::default())
-            .map(rift_index::WorkspaceIndexLimits::syntax);
+        let limits = configuration.index_limits(rift_index::WorkspaceIndexLimits::default());
         move || {
             let revision = revision
                 .map_err(|error| open_failed("history.open", &error))
                 .ok()?;
-            let syntax = syntax
+            let limits = limits
                 .map_err(|error| open_failed("history.open", &error))
                 .ok()?;
             let analysis =
-                HistoryAnalysis::open(&root, &history, (&policy.0, &policy.1, &policy.2), syntax)
+                HistoryAnalysis::open(&root, &history, (&policy.0, &policy.1, &policy.2), limits)
                     .map_err(|error| open_failed("history.open", &error))
                     .ok()?;
             let bounded: BoundedAnalysis = Arc::new(move |revisions| {
@@ -565,7 +559,7 @@ impl OpenedStore {
                     &root,
                     &history,
                     (&policy.0, &policy.1, &policy.2),
-                    syntax,
+                    limits,
                 )?
                 .with_selection_bound(usize::try_from(revisions).unwrap_or(usize::MAX)))
             });
@@ -576,7 +570,7 @@ impl OpenedStore {
                         component = "history",
                         operation = "history.open",
                         error = %error,
-                        "the history store could not open; symbol history walks git per request"
+                        "the history store could not open; symbol history is unavailable"
                     );
                 })
                 .ok()?;
@@ -622,7 +616,7 @@ fn open_failed(operation: &'static str, error: &RiftError) {
             component = "history",
             operation,
             error = %error,
-            "the history store could not open; symbol history walks git per request"
+            "the history store could not open; symbol history is unavailable"
         );
     }
 }
@@ -1237,7 +1231,6 @@ mod collection_tests {
         for (key, variable) in [
             ("tree_entries", "RIFT_PROVIDERS_HISTORY_TREE_ENTRIES"),
             ("release_tags", "RIFT_PROVIDERS_HISTORY_RELEASE_TAGS"),
-            ("move_deletions", "RIFT_PROVIDERS_HISTORY_MOVE_DELETIONS"),
         ] {
             let document = format!("[providers.history]\n{key} = 2\n");
             let accepted = accept_configuration::<WorkspaceConfiguration>(

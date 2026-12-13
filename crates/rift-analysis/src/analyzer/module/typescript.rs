@@ -35,6 +35,36 @@ pub(crate) use entry::{
 };
 pub(crate) use resolution::ResolutionModes;
 
+pub(super) fn manifest_path(directory: &str) -> String {
+    if directory.is_empty() {
+        PACKAGE_MANIFEST.into()
+    } else {
+        format!("{directory}/{PACKAGE_MANIFEST}")
+    }
+}
+
+pub(super) fn changed_metadata_paths(
+    input: &ModulePlacementInput<'_>,
+    selected: &BTreeSet<ProjectPath>,
+) -> BTreeSet<ProjectPath> {
+    if !selected
+        .iter()
+        .any(|path| path.as_str() == PACKAGE_MANIFEST)
+    {
+        return BTreeSet::new();
+    }
+    let Some(metadata) = captured_metadata(input) else {
+        return BTreeSet::new();
+    };
+    [
+        rift_syntax::ShippedLanguage::JavaScript,
+        rift_syntax::ShippedLanguage::TypeScript,
+    ]
+    .into_iter()
+    .filter_map(|language| entry_path(&metadata, &language.language().name))
+    .collect()
+}
+
 /// Establishes declarations in an entry module from captured owner and metadata.
 /// Conditional targets no static consumer selects and uncaptured module roots remain unresolved.
 pub(super) fn prepare(
@@ -118,6 +148,10 @@ fn prepare_with(
             if !selected_source_is_valid(&files, file) {
                 continue;
             }
+            Arc::make_mut(&mut prepared.binding_dependents)
+                .entry(PACKAGE_MANIFEST.into())
+                .or_default()
+                .insert(file.path.as_str().to_owned());
             prepare_file(input, file, module, &mut prepared);
         }
         prepare_ambient_modules(input, &files, selected, &mut prepared);

@@ -2,7 +2,7 @@
 //! repository so every worktree of it reads them without analyzing them again.
 //!
 //! The `[providers.history]` strategy selects commits. Each analyzed commit records
-//! its comparison base, changed paths, renames and declaration changes. In a Git
+//! its comparison base and captured contribution changes. In a Git
 //! repository each derivation has its own tables in the common `.rift/index` file.
 //! `history_scopes` maps a derivation to its table prefix. A folder permission refusal
 //! returns the typed history store folder error.
@@ -23,7 +23,7 @@ mod record;
 mod store;
 
 pub use database::{HeldCommit, StoreFiller, StoreReader, StoreReads, StoredCommit};
-pub use record::{ChangedPath, CommitRecord, DeclarationChange, MovedDeclaration, RenamedPath};
+pub use record::{CommitRecord, ContributionRecord};
 pub use store::{HistoryStore, STORE_FOLDER_NAME, StoreLocation, SweptRevisions};
 
 #[cfg(test)]

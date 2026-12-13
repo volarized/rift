@@ -5,8 +5,7 @@
 use crate::dependencies::RequestedPackage;
 use crate::read::{
     CommitAuthor, Edge, EdgeKind, Language, PAGE_DEFAULT, PAGE_LIMIT_MAX, Pagination, ProjectPath,
-    ReadWarning, RevisionId, SearchScope, SourceUnitId, Symbol, SymbolFqdn, SymbolVersionKind,
-    TextRange,
+    ReadWarning, RevisionId, SearchScope, SourceUnitId, Symbol, SymbolFqdn, TextRange,
 };
 use crate::schema;
 use schemars::JsonSchema;
@@ -240,7 +239,7 @@ pub struct SearchHit {
     /// base-side identity, path, range, and source - the head side no longer holds it. A
     /// change hit carries no `score`, since a comparison ranks nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub change: Option<SymbolChange>,
+    pub change: Option<crate::change::ContributionChange>,
     /// The newest retained revision whose tree held the declaration, present on a hit the served
     /// tree no longer holds. Such a hit ranks after every hit of the served tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -316,102 +315,6 @@ pub struct CommitHit {
 /// Most characters one search `pattern` may hold, the unit the schema's `maxLength`
 /// counts; the server refuses a longer one naming the field.
 pub const SEARCH_PATTERN_CHARS_MAX: usize = 1_024;
-
-/// The field path the server names when a comparison's base revision spelling breaks the
-/// contract [`RevisionId`] advertises.
-pub const CHANGE_BASE_FIELD: &str = "change.base";
-
-/// The field path the server names when a comparison's head revision spelling breaks that
-/// same contract.
-pub const CHANGE_HEAD_FIELD: &str = "change.head";
-
-/// Default `head` for a change comparison: the revision the workspace's version control
-/// currently has checked out.
-pub const SEARCH_CHANGE_HEAD_DEFAULT: &str = "HEAD";
-
-/// Most changed paths one comparison reads. A comparison that reaches it answers from the
-/// paths that fit and warns `change_truncated`.
-pub const SEARCH_CHANGE_PATHS_MAX: u64 = 512;
-
-/// Two sides to compare. The answer is the declarations the two sides hold differently:
-/// `base` is the committed revision compared from, `head` the revision or the working tree
-/// compared to.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-#[schemars(extend("examples" = [
-    {
-        "base": "main",
-        "head": "HEAD"
-    },
-    {
-        "base": "HEAD",
-        "head": {
-            "kind": "working_tree"
-        }
-    }
-]))]
-pub struct SearchChange {
-    /// The revision compared from - a branch, tag, or commit id as the workspace's version
-    /// control spells it.
-    pub base: RevisionId,
-    /// The side compared to: a revision spelled the same way, or the working tree.
-    /// Omitted, `HEAD`.
-    #[serde(default = "default_search_change_head")]
-    pub head: ChangeHead,
-}
-
-fn default_search_change_head() -> ChangeHead {
-    ChangeHead::Revision(RevisionId(SEARCH_CHANGE_HEAD_DEFAULT.to_owned()))
-}
-
-/// The side a comparison compares to: a committed revision, or the working tree with its
-/// uncommitted edits.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum ChangeHead {
-    /// A branch, tag, or commit id as the workspace's version control spells it.
-    Revision(RevisionId),
-    /// The working tree as the current index serves it: staged and unstaged edits, files
-    /// git does not track, and deleted files.
-    Tree(ChangeTree),
-}
-
-impl ChangeHead {
-    /// The revision this side names, or `None` for the working tree.
-    #[must_use]
-    pub const fn revision(&self) -> Option<&RevisionId> {
-        match self {
-            Self::Revision(revision) => Some(revision),
-            Self::Tree(_) => None,
-        }
-    }
-}
-
-/// A comparison side that names a tree rather than a revision, spelled
-/// `{"kind": "working_tree"}`: no revision spelling can collide with it.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ChangeTree {
-    /// The working tree, uncommitted edits included.
-    WorkingTree,
-}
-
-/// How one declaration differs between the two compared revisions, and where it lives on
-/// each side.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SymbolChange {
-    /// What the head revision did to the declaration.
-    pub kind: SymbolVersionKind,
-    /// Where the declaration lived at the base revision. Absent for a declaration the head
-    /// revision introduced.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_path: Option<ProjectPath>,
-    /// Where the declaration lives at the head revision. Absent for a declaration the head
-    /// revision removed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub head_path: Option<ProjectPath>,
-}
 
 /// Extra payload to attach to every hit. An omitted member is `false`. Every selected member
 /// costs response bytes per hit, so the caller requests only what it will read.
@@ -662,7 +565,7 @@ pub struct SearchParams {
     /// the two select different result sets; beside `traversal`, which no comparison
     /// serves; and beside a `scope` past `local`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub change: Option<SearchChange>,
+    pub change: Option<crate::change::ChangeParams>,
 }
 
 fn default_search_params_target() -> SearchParamsTarget {
@@ -944,11 +847,10 @@ pub enum TraversalDirection {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChangeHead, ChangeTree, PAGE_DEFAULT, PAGE_LIMIT_MAX, PathPattern, PathPatternViolation,
-        RevisionId, SEARCH_CHANGE_HEAD_DEFAULT, SEARCH_PATTERN_CHARS_MAX,
+        PAGE_DEFAULT, PAGE_LIMIT_MAX, PathPattern, PathPatternViolation, SEARCH_PATTERN_CHARS_MAX,
         SEARCH_TRAVERSAL_DEPTH_DEFAULT, SEARCH_TRAVERSAL_DEPTH_MAX, SEARCH_TRAVERSAL_DEPTH_MIN,
-        SEARCH_TRAVERSAL_KINDS_MAX, SearchChange, SearchHit, SearchParams, SearchScope,
-        SearchTraversal, TraversalDirection,
+        SEARCH_TRAVERSAL_KINDS_MAX, SearchHit, SearchParams, SearchScope, SearchTraversal,
+        TraversalDirection,
     };
     use serde_json::json;
 
@@ -1237,60 +1139,37 @@ mod tests {
         );
     }
 
-    /// `head` takes a `#[serde(default = ...)]` function compiled apart from the
-    /// schema; this pins the advertised default to the constant that function returns.
     #[test]
-    fn search_change_schema_head_default_equals_the_enforced_constant() {
-        let schema = serde_json::to_value(schemars::schema_for!(SearchChange)).expect("schema");
-        assert_eq!(
-            schema["properties"]["head"]["default"],
-            json!(SEARCH_CHANGE_HEAD_DEFAULT)
-        );
-    }
-
-    /// A `change` naming `base` alone compares it against `HEAD`.
-    #[test]
-    fn search_change_with_base_alone_compares_against_head() {
+    fn search_change_with_from_alone_compares_against_saved_files() {
         let params: SearchParams =
-            serde_json::from_value(json!({"change": {"base": "main"}})).expect("a change parses");
-        let change = params.change.expect("change must be present");
-        assert_eq!(change.base.0, "main");
-        assert_eq!(
-            change.head,
-            ChangeHead::Revision(RevisionId(SEARCH_CHANGE_HEAD_DEFAULT.to_owned()))
-        );
+            serde_json::from_value(json!({"change":{"from":{"revision":"main"}}}))
+                .expect("comparison");
+        let change = params.change.expect("selection");
+        assert_eq!(change.from.revision.as_deref(), Some("main"));
+        assert_eq!(change.to, crate::change::LocalState::default());
     }
 
-    /// A `head` object naming the working tree parses as the working-tree side, and a
-    /// string that spells the same words stays a revision.
     #[test]
-    fn search_change_head_names_the_working_tree_or_a_revision() {
-        let tree: SearchChange =
-            serde_json::from_value(json!({"base": "main", "head": {"kind": "working_tree"}}))
-                .expect("a working-tree head parses");
-        assert_eq!(tree.head, ChangeHead::Tree(ChangeTree::WorkingTree));
-        let branch: SearchChange =
-            serde_json::from_value(json!({"base": "main", "head": "working_tree"}))
-                .expect("a branch head parses");
-        assert_eq!(
-            branch.head.revision(),
-            Some(&RevisionId("working_tree".to_owned()))
-        );
-        let unknown: Result<SearchChange, _> =
-            serde_json::from_value(json!({"base": "main", "head": {"kind": "index"}}));
-        assert!(unknown.is_err(), "an unknown tree kind must fail");
+    fn search_change_selects_cached_saved_and_committed_states_independently() {
+        let selection: crate::change::ChangeParams = serde_json::from_value(
+            json!({"from":{"cached":true},"to":{"revision":"working_tree"}}),
+        )
+        .expect("independent states");
+        assert!(selection.from.cached);
+        assert_eq!(selection.to.revision.as_deref(), Some("working_tree"));
+        let conflicting = crate::change::LocalState {
+            cached: true,
+            revision: Some("HEAD".into()),
+            ..Default::default()
+        };
+        assert!(conflicting.source("lib.rs").is_err());
     }
 
-    /// `deny_unknown_fields` refuses a comparison naming a field this model never
-    /// served.
     #[test]
-    fn search_change_rejects_an_unknown_field() {
-        let result: Result<SearchChange, _> =
-            serde_json::from_value(json!({"base": "main", "worktree": true}));
-        assert!(
-            result.is_err(),
-            "an unknown comparison field must fail deserialization"
-        );
+    fn search_change_rejects_an_unknown_selector() {
+        let result: Result<crate::change::ChangeParams, _> =
+            serde_json::from_value(json!({"from":{"unknown":true}}));
+        assert!(result.is_err());
     }
 
     /// `deny_unknown_fields` refuses a request naming a field this model never served, such

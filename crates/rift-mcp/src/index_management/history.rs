@@ -222,9 +222,7 @@ fn analysis(
             &configuration.text_inclusion(),
             &configuration.language_file_selections(),
         ),
-        configuration
-            .index_limits(WorkspaceIndexLimits::default())?
-            .syntax(),
+        configuration.index_limits(WorkspaceIndexLimits::default())?,
     )
 }
 

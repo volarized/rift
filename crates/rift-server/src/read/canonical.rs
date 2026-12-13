@@ -162,12 +162,7 @@ impl LocalSymbolViewInput {
                 0,
                 reads.index.results_max(),
             )?;
-            let history = timelines.symbol_timeline(&reads.index, &bindings, id)?;
-            if !history.complete {
-                return errors::server::search_coverage_unavailable()
-                    .operation("graph history acquisition")
-                    .fail();
-            }
+            let history = timelines.symbol_timeline(&bindings, id)?;
             dataset.insert_history(&history)?;
         }
         check_graph_projection(cancellation, deadline)

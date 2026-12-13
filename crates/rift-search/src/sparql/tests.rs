@@ -1336,7 +1336,7 @@ fn history_queries_select_their_symbols_and_revision_facts() {
 #[test]
 fn history_projection_preserves_commit_and_release_events() {
     use rift_protocol::read::{
-        CommitAuthor, HistoryChange, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory,
+        CommitAuthor, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory,
     };
     use rift_protocol::revision::Revision;
 
@@ -1359,12 +1359,9 @@ fn history_projection_preserves_commit_and_release_events() {
             },
             HistoryEdge::ChangedIn {
                 commit: commit.clone(),
-                change: HistoryChange::BodyChanged,
             },
             HistoryEdge::RemovedIn { commit },
         ],
-        complete: true,
-        co_changes_truncated: None,
     };
     let released = SymbolHistory {
         symbol: symbol("rift://symbol/cargo/demo/~/rust/demo#main"),
@@ -1374,12 +1371,9 @@ fn history_projection_preserves_commit_and_release_events() {
             },
             HistoryEdge::ChangedInRelease {
                 revision: release.clone(),
-                change: HistoryChange::BodyChanged,
             },
             HistoryEdge::RemovedInRelease { revision: release },
         ],
-        complete: true,
-        co_changes_truncated: None,
     };
     let mut dataset = GraphDataset::builder(GraphLimits::default());
     dataset.insert_history(&history).expect("history projects");

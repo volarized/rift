@@ -83,6 +83,9 @@ impl RustModuleCache {
         let (modules, tracker) = prepared.rust_modules.get_heap_size_with_tracker(tracker);
         let (outside, tracker) = prepared.outside_modules.get_heap_size_with_tracker(tracker);
         let (crates, tracker) = prepared.rust_crates.get_heap_size_with_tracker(tracker);
+        let (bindings, tracker) = prepared
+            .binding_dependents
+            .get_heap_size_with_tracker(tracker);
         let (aliases, tracker) = prepared
             .alias_visibilities
             .get_heap_size_with_tracker(tracker);
@@ -109,9 +112,11 @@ impl RustModuleCache {
             }
         }
         (
-            [anchors, modules, outside, crates, aliases, exports]
-                .into_iter()
-                .fold(0, usize::saturating_add),
+            [
+                anchors, modules, outside, crates, bindings, aliases, exports,
+            ]
+            .into_iter()
+            .fold(0, usize::saturating_add),
             tracker,
         )
     }
@@ -177,6 +182,7 @@ fn prepare_rust(
         rust_modules: prepared.rust_modules.clone(),
         outside_modules: prepared.outside_modules.clone(),
         rust_crates: prepared.rust_crates.clone(),
+        binding_dependents: Arc::clone(&prepared.binding_dependents),
         alias_visibilities: prepared.alias_visibilities.clone(),
         exports: prepared.exports.clone(),
         unresolved_exports: prepared.unresolved_exports,

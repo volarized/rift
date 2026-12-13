@@ -58,9 +58,10 @@ impl ReadService {
         let mut catalog = match self.index.symbol_candidates(&request.fqdn) {
             Ok(catalog) => catalog,
             Err(error) if error.slug() == errors::server::read_unavailable::SLUG => {
+                rift_tracing::warn!(component = "read", operation = "read.symbol", error = %error, "selected source evidence cannot establish the requested candidates");
                 return Ok(SymbolCandidatesResult::unavailable(
                     request,
-                    SymbolUnavailableReason::InsufficientCoverage,
+                    SymbolUnavailableReason::NoResultsFound,
                 ));
             }
             Err(error) => return Err(error),
@@ -222,7 +223,7 @@ impl ReadService {
             if !covers_exact_identity(&index, key) {
                 return Ok(unavailable(
                     request,
-                    SymbolUnavailableReason::InsufficientCoverage,
+                    SymbolUnavailableReason::NoResultsFound,
                     warnings,
                 ));
             }
@@ -267,7 +268,7 @@ impl ReadService {
             ));
             return Ok(unavailable(
                 request,
-                SymbolUnavailableReason::InsufficientCoverage,
+                SymbolUnavailableReason::NoResultsFound,
                 warnings,
             ));
         }
@@ -275,7 +276,7 @@ impl ReadService {
             let Some(history) = self.exact_history(key)? else {
                 return Ok(unavailable(
                     request,
-                    SymbolUnavailableReason::InsufficientCoverage,
+                    SymbolUnavailableReason::NoResultsFound,
                     warnings,
                 ));
             };
@@ -317,9 +318,7 @@ impl ReadService {
             return Ok(None);
         }
         let mut timelines = self.symbol_timelines()?;
-        timelines
-            .symbol_timeline(&self.index, &bindings, id.clone())
-            .map(Some)
+        timelines.symbol_timeline(&bindings, id.clone()).map(Some)
     }
 }
 
@@ -409,6 +408,13 @@ fn unavailable(
     reason: SymbolUnavailableReason,
     warnings: Vec<ReadWarning>,
 ) -> ExactSymbolResult {
+    if reason == SymbolUnavailableReason::NoResultsFound {
+        rift_tracing::warn!(
+            component = "read",
+            operation = "read.symbol",
+            "selected source evidence cannot establish the requested symbol read"
+        );
+    }
     ExactSymbolResult::Unavailable {
         fqdn: request.fqdn.clone(),
         revision: None,

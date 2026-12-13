@@ -542,8 +542,8 @@ pub enum SymbolUnavailableReason {
     ReadFailed,
     /// The publication failed validation.
     CorruptPublication,
-    /// Accepted facts do not cover this exact selection.
-    InsufficientCoverage,
+    /// No selected result was found.
+    NoResultsFound,
     /// The requested captured view expired or was explicitly removed.
     ViewExpired,
     /// The captured view belongs to another workspace or scope mapping.
@@ -561,7 +561,7 @@ pub enum SymbolUnavailableReason {
     {
         "outcome": "unavailable",
         "fqdn": "rift://symbol/local/~/rust/app/parser#parse",
-        "reason": "insufficient_coverage"
+        "reason": "no_results_found"
     }
 ]))]
 pub enum ExactSymbolResult {

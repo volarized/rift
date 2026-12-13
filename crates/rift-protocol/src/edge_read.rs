@@ -465,7 +465,7 @@ pub struct EdgeSearchPage {
 /// A raw page or the existing typed unavailable outcome.
 /// An unsupported operation uses the declared `503 application/problem+json` response
 /// with the registered `rift.server.read_unsupported` value in `code`. Missing required
-/// facts use the typed unavailable outcome, including `insufficient_coverage`.
+/// facts use the typed unavailable outcome, including `no_results_found`.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum EdgeSearchResult {

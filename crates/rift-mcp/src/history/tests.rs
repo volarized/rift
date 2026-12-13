@@ -753,8 +753,7 @@ async fn an_unversioned_workspace_opens_no_store() -> TestResult {
 }
 
 /// The message a lane logs when its store does not open.
-const STORE_NOT_OPENED: &str =
-    "the history store could not open; symbol history walks git per request";
+const STORE_NOT_OPENED: &str = "the history store could not open; symbol history is unavailable";
 
 /// The message a failed fill step logs.
 const FILL_STOPPED: &str =
@@ -1076,6 +1075,7 @@ fn unselected_commit() -> CommitRecord {
         id: "0000000000000000000000000000000000000001".to_owned(),
         base: None,
         boundary: true,
+        complete: true,
         author: CommitAuthor {
             name: "Rift Fixture".to_owned(),
             email: "fixture@rift.invalid".to_owned(),
@@ -1084,9 +1084,7 @@ fn unselected_commit() -> CommitRecord {
         time: 1_767_225_600,
         message: "unselected\n".to_owned(),
         paths: Vec::new(),
-        renames: Vec::new(),
-        moves: Vec::new(),
-        declarations: Vec::new(),
+        contributions: Vec::new(),
     }
 }
 

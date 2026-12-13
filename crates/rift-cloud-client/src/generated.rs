@@ -21,6 +21,13 @@
 
 use serde::{Deserialize, Serialize};
 use validator::Validate;
+static REGEX_CHANGE_IDENTITY_FQDN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+{
+    regex::Regex::new(
+            "^rift://symbol/[a-z][a-z0-9._-]*(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*)?(?:#(?:[A-Za-z0-9._!$&'()*+,;=:@~/-]|%[0-9A-F]{2})*)?$",
+        )
+        .expect("invalid regex")
+});
 static REGEX_COMMIT_HIT_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 regex::Regex::new("^[A-Za-z0-9._/-]+(?:[~^][0-9]*)*$").expect("invalid regex"));
 static REGEX_DOCUMENTATION_BLOCK_IDENTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
@@ -1800,10 +1807,9 @@ pub struct SearchHit {
     /// present and equals its length.
     #[validate(range(min = 1, max = 2))]
     pub distance: Option<u64>,
-    /// How one declaration differs between the two compared revisions, and where it lives on
-    /// each side.
+    /// One shared contribution comparison record.
     #[validate(nested)]
-    pub change: Option<SymbolChange>,
+    pub change: Option<ContributionChange>,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
@@ -2465,8 +2471,7 @@ impl<'de> serde::Deserialize<'de> for HopDirection {
         }
     }
 }
-/// How one declaration differs between the two compared revisions, and where it lives on
-/// each side.
+/// One shared contribution comparison record.
 #[serde_with::skip_serializing_none]
 #[derive(
     Debug,
@@ -2478,97 +2483,90 @@ impl<'de> serde::Deserialize<'de> for HopDirection {
     oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
-pub struct SymbolChange {
-    /// What the revision did to the symbol.
-    pub kind: SymbolVersionKind,
-    /// One path below the workspace root, using forward slashes and UTF-8 in Unicode NFC - Rift
-    /// normalizes what it emits and what it accepts, and compares byte-for-byte. The empty path
-    /// names the root itself. Absolute paths, backslashes, control characters, empty segments,
-    /// and `.` or `..` segments are refused before the filesystem is touched. The limit is 1000
-    /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
-    /// fails the read that touches them with `content_unavailable`.
-    #[validate(
-        length(max = 1_000u64),
-        regex(path = "REGEX_DOCUMENTATION_LICENSE_FILE_PATH")
-    )]
-    pub base_path: Option<String>,
-    /// One path below the workspace root, using forward slashes and UTF-8 in Unicode NFC - Rift
-    /// normalizes what it emits and what it accepts, and compares byte-for-byte. The empty path
-    /// names the root itself. Absolute paths, backslashes, control characters, empty segments,
-    /// and `.` or `..` segments are refused before the filesystem is touched. The limit is 1000
-    /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
-    /// fails the read that touches them with `content_unavailable`.
-    #[validate(
-        length(max = 1_000u64),
-        regex(path = "REGEX_DOCUMENTATION_LICENSE_FILE_PATH")
-    )]
-    pub head_path: Option<String>,
+pub struct ContributionChange {
+    /// The established effect of the comparison on one contribution.
+    pub kind: ChangeKind,
+    /// One contribution's Source address, binding and optional public symbol address.
+    #[validate(nested)]
+    pub before: Option<ChangeIdentity>,
+    /// One contribution's Source address, binding and optional public symbol address.
+    #[validate(nested)]
+    pub after: Option<ChangeIdentity>,
 }
-/// What the revision did to the symbol.
+/// The established effect of the comparison on one contribution.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
-pub enum SymbolVersionKind {
-    /// The revision brought the symbol into existence.
-    #[serde(rename = "introduced")]
+pub enum ChangeKind {
+    /// Bytes, binding or source path changed.
+    #[serde(rename = "modified")]
     #[default]
-    Introduced,
-    /// The revision changed the implementation without touching the signature.
-    #[serde(rename = "body_changed")]
-    BodyChanged,
-    /// The revision changed the declared interface.
-    #[serde(rename = "signature_changed")]
-    SignatureChanged,
-    /// The revision relocated the declaration to another path.
-    #[serde(rename = "moved")]
-    Moved,
-    /// The revision deleted the declaration.
+    Modified,
+    /// This contribution was absent before.
+    #[serde(rename = "added")]
+    Added,
+    /// This contribution is absent after.
     #[serde(rename = "removed")]
     Removed,
-    /// The revision changed the annotations on the declaration.
-    #[serde(rename = "decorators_changed")]
-    DecoratorsChanged,
 }
-impl core::fmt::Display for SymbolVersionKind {
+impl core::fmt::Display for ChangeKind {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Introduced => write!(f, "introduced"),
-            Self::BodyChanged => write!(f, "body_changed"),
-            Self::SignatureChanged => write!(f, "signature_changed"),
-            Self::Moved => write!(f, "moved"),
+            Self::Modified => write!(f, "modified"),
+            Self::Added => write!(f, "added"),
             Self::Removed => write!(f, "removed"),
-            Self::DecoratorsChanged => write!(f, "decorators_changed"),
         }
     }
 }
-impl<'de> serde::Deserialize<'de> for SymbolVersionKind {
+impl<'de> serde::Deserialize<'de> for ChangeKind {
     fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
         match s.to_ascii_lowercase().as_str() {
-            "introduced" => Ok(SymbolVersionKind::Introduced),
-            "body_changed" => Ok(SymbolVersionKind::BodyChanged),
-            "signature_changed" => Ok(SymbolVersionKind::SignatureChanged),
-            "moved" => Ok(SymbolVersionKind::Moved),
-            "removed" => Ok(SymbolVersionKind::Removed),
-            "decorators_changed" => Ok(SymbolVersionKind::DecoratorsChanged),
+            "modified" => Ok(ChangeKind::Modified),
+            "added" => Ok(ChangeKind::Added),
+            "removed" => Ok(ChangeKind::Removed),
             _ => {
                 Err(
                     serde::de::Error::unknown_variant(
                         &s,
-                        &[
-                            "introduced",
-                            "body_changed",
-                            "signature_changed",
-                            "moved",
-                            "removed",
-                            "decorators_changed",
-                        ],
+                        &["modified", "added", "removed"],
                     ),
                 )
             }
         }
     }
+}
+/// One contribution's Source address, binding and optional public symbol address.
+#[serde_with::skip_serializing_none]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeIdentity {
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    #[validate(length(max = 8_192u64), regex(path = "REGEX_CHANGE_IDENTITY_FQDN"))]
+    pub fqdn: Option<String>,
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
+    pub source: String,
+    pub binding: Option<std::collections::HashMap<String, String>>,
+}
+/// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+pub type SymbolAddress = String;
+/// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+pub type SourceAddress = String;
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
+pub struct SymbolBinding {
+    /// Additional properties not defined in the schema.
+    #[serde(flatten)]
+    pub additional_properties: std::collections::HashMap<String, String>,
 }
 /// A bounded edge walk starting at one symbol.
 ///
@@ -2767,14 +2765,6 @@ pub struct SymbolHistory {
     /// The commit edges newest first, then the `co_changes` edges, most shared commits
     /// first. A package or runtime symbol's release edges come newest release first.
     pub edges: Vec<HistoryEdge>,
-    /// Whether the history reached the repository's first commit, or for a package or
-    /// runtime symbol the oldest collected release of its namespace. `false` when the
-    /// `max_revisions` bound, a shallow clone's boundary, or the oldest selected release
-    /// ended it first, or while the history store has not yet analyzed the served
-    /// revision, so commits older than the listed ones may have touched the symbol.
-    pub complete: bool,
-    /// The co-change edges a symbol history left out, counted per bound.
-    pub co_changes_truncated: Option<CoChangeTruncation>,
 }
 /// One edge from a symbol in its history. Every commit edge names the commit as a
 /// `rift://revision/git/<commit>` revision. Every release edge names the release as a
@@ -2815,6 +2805,13 @@ impl HistoryEdge {
             ..Default::default()
         })
     }
+    /// The commit changed the symbol's declaration in place.
+    pub fn object(commit: HistoryCommit) -> Self {
+        Self::Object(HistoryEdgeObject {
+            commit,
+            ..Default::default()
+        })
+    }
     /// The commit deleted the symbol's declaration.
     pub fn commit2(commit: HistoryCommit) -> Self {
         Self::HistoryCommit2(HistoryEdgeHistoryCommit2 {
@@ -2826,6 +2823,13 @@ impl HistoryEdge {
     /// the symbol's namespace that declares the symbol.
     pub fn revision(revision: String) -> Self {
         Self::Revision(HistoryEdgeRevision {
+            revision,
+            ..Default::default()
+        })
+    }
+    /// The release changed the symbol's declaration from the collected release before it.
+    pub fn object3(revision: String) -> Self {
+        Self::Object3(HistoryEdgeObject3 {
             revision,
             ..Default::default()
         })
@@ -2860,58 +2864,6 @@ pub struct HistoryCommit {
     /// The author one revision records, as committed: no `.mailmap` rewrites the name or the
     /// address.
     pub author: CommitAuthor,
-}
-/// Which part of a declaration a `changed_in` commit or a `changed_in_release` release
-/// changed.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
-pub enum HistoryChange {
-    /// The commit changed the declared interface.
-    #[default]
-    SignatureChanged,
-    /// The commit changed the implementation without touching the signature.
-    BodyChanged,
-    /// The commit changed the annotations on the declaration.
-    DecoratorsChanged,
-}
-impl core::fmt::Display for HistoryChange {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::SignatureChanged => write!(f, "signature_changed"),
-            Self::BodyChanged => write!(f, "body_changed"),
-            Self::DecoratorsChanged => write!(f, "decorators_changed"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for HistoryChange {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "signature_changed" => Ok(HistoryChange::SignatureChanged),
-            "body_changed" => Ok(HistoryChange::BodyChanged),
-            "decorators_changed" => Ok(HistoryChange::DecoratorsChanged),
-            _ => {
-                Err(
-                    serde::de::Error::unknown_variant(
-                        &s,
-                        &["signature_changed", "body_changed", "decorators_changed"],
-                    ),
-                )
-            }
-        }
-    }
-}
-/// The co-change edges a symbol history left out, counted per bound.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct CoChangeTruncation {
-    /// Listed commits that changed too many declarations to count toward any co-change
-    /// edge.
-    pub commits_past_bound: u64,
-    /// Co-changed symbols past the most `co_changes` edges one history answers.
-    pub symbols_past_bound: u64,
 }
 /// One warning attached to a read result. The answer stands; the warning carries evidence
 /// of a condition the caller weighs before relying on it.
@@ -3301,8 +3253,8 @@ pub enum SymbolUnavailableReason {
     ReadFailed,
     /// The publication failed validation.
     CorruptPublication,
-    /// Accepted facts do not cover this exact selection.
-    InsufficientCoverage,
+    /// No selected result was found.
+    NoResultsFound,
     /// The requested captured view expired or was explicitly removed.
     ViewExpired,
     /// The captured view belongs to another workspace or scope mapping.
@@ -3319,7 +3271,7 @@ impl core::fmt::Display for SymbolUnavailableReason {
             Self::IndexPreparing => write!(f, "index_preparing"),
             Self::ReadFailed => write!(f, "read_failed"),
             Self::CorruptPublication => write!(f, "corrupt_publication"),
-            Self::InsufficientCoverage => write!(f, "insufficient_coverage"),
+            Self::NoResultsFound => write!(f, "no_results_found"),
             Self::ViewExpired => write!(f, "view_expired"),
             Self::ViewContext => write!(f, "view_context"),
             Self::ResultBound => write!(f, "result_bound"),
@@ -3338,7 +3290,7 @@ impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
             "index_preparing" => Ok(SymbolUnavailableReason::IndexPreparing),
             "read_failed" => Ok(SymbolUnavailableReason::ReadFailed),
             "corrupt_publication" => Ok(SymbolUnavailableReason::CorruptPublication),
-            "insufficient_coverage" => Ok(SymbolUnavailableReason::InsufficientCoverage),
+            "no_results_found" => Ok(SymbolUnavailableReason::NoResultsFound),
             "view_expired" => Ok(SymbolUnavailableReason::ViewExpired),
             "view_context" => Ok(SymbolUnavailableReason::ViewContext),
             "result_bound" => Ok(SymbolUnavailableReason::ResultBound),
@@ -3352,7 +3304,7 @@ impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
                             "index_preparing",
                             "read_failed",
                             "corrupt_publication",
-                            "insufficient_coverage",
+                            "no_results_found",
                             "view_expired",
                             "view_context",
                             "result_bound",
@@ -3402,8 +3354,6 @@ pub enum SourceContent {
     /// Source bytes that do not form UTF-8.
     Address2(SourceContentSourceAddress2),
 }
-/// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-pub type SourceAddress = String;
 /// One grammar element in the selected file. Offsets refer to the full file.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
@@ -3668,8 +3618,6 @@ impl DeclarationPositionResult {
         })
     }
 }
-/// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-pub type SymbolAddress = String;
 /// Reads the paths of call edges that lead from one symbol to another at a selected revision.
 #[serde_with::skip_serializing_none]
 #[derive(
@@ -4856,7 +4804,7 @@ pub enum SearchPackagesResponse {
     ///default: Unknown response
     Unknown,
 }
-/// Reads one exact logical symbol, or each of a list of distinct symbols, obtained from discovery or another read. The answer holds one entry per requested address, in request order: `found`, `missing` when the completely searched release holds no such symbol, or `unavailable` with its reason. The caller selects each entry's declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `insufficient_coverage` when it cannot establish that history.
+/// Reads one exact logical symbol, or each of a list of distinct symbols, obtained from discovery or another read. The answer holds one entry per requested address, in request order: `found`, `missing` when the completely searched release holds no such symbol, or `unavailable` with its reason. The caller selects each entry's declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `no_results_found` when it cannot establish that history.
 #[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
 pub struct SymbolsRequest {
     /// Reads one exact logical symbol, or each of a list, obtained from discovery or another read.
@@ -5680,9 +5628,6 @@ pub struct HistoryEdgeObject {
     pub edge: String,
     /// One commit a history edge names, with where the symbol's declaration lived in it.
     pub commit: HistoryCommit,
-    /// Which part of a declaration a `changed_in` commit or a `changed_in_release` release
-    /// changed.
-    pub change: HistoryChange,
 }
 /// The commit deleted the symbol's declaration.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -5742,9 +5687,6 @@ pub struct HistoryEdgeObject3 {
     pub edge: String,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
-    /// Which part of a declaration a `changed_in` commit or a `changed_in_release` release
-    /// changed.
-    pub change: HistoryChange,
 }
 /// The release deleted the symbol's declaration: the collected release before it
 /// declares the symbol, and this release does not.
@@ -6160,9 +6102,8 @@ pub struct PackageSearchItemVariant2 {
     /// Number of edges in `traversal_path`. It is present exactly when `traversal_path` is
     /// present and equals its length.
     pub distance: Option<u64>,
-    /// How one declaration differs between the two compared revisions, and where it lives on
-    /// each side.
-    pub change: Option<SymbolChange>,
+    /// One shared contribution comparison record.
+    pub change: Option<ContributionChange>,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub last_revision: Option<String>,
 }

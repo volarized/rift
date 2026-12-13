@@ -603,7 +603,7 @@ class EditPendingTests(unittest.IsolatedAsyncioTestCase):
                     {
                         "fqdn": edit.symbol_address(SYMBOL),
                         "outcome": "unavailable",
-                        "reason": "insufficient_coverage"
+                        "reason": "no_results_found"
                         if name == "coverage"
                         else "index_preparing",
                     }

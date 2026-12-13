@@ -874,10 +874,10 @@ still holds the message the entry was indexed from.
 
 The history task runs on the runtime's blocking threads, outside the `[server] num_workers` pool.
 Its spans time each wait for an idle server (`history.idle_wait`), each
-batch (`history.batch`, `history.analyze`, `history.write`), each plan (`history.plan`), and the
-rename and move pairing (`history.renames`, `history.moves`). A comparison's spans time the
-changed-path listing and each side's index (`search.change_paths`, `search.change_base`,
-`search.change_head`).
+batch (`history.batch`, `history.analyze`, `history.write`), and each plan (`history.plan`).
+The shared comparison times state selection (`change.select`), selected-source reads
+(`change.read`), selected-source analysis (`change.index`), contribution extraction
+(`change.rows`), and contribution pairing (`change.compare`).
 
 ## Server logs
 

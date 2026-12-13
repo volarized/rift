@@ -422,7 +422,7 @@ impl<'input> ModulePlacementInput<'input> {
         self.syntax
     }
 
-    /// Returns captured Cargo targets and literal module paths needed by selected declarations.
+    /// Returns module sources and package entries needed by selected declarations.
     ///
     /// The supplied inventory contains paths from the same committed tree. Returned paths
     /// request source witnesses; they do not establish object identities.

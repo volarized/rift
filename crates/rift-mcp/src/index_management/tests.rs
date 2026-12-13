@@ -458,6 +458,19 @@ async fn a_locked_store_leaves_history_unfilled_until_the_next_sync() -> TestRes
     let repository = tempfile::tempdir()?;
     let root = repository.path();
     fixture(root)?;
+    // Fill symbol timelines before the source-history lock probe. Both fills share
+    // the database, and contribution analysis also reads its cached source facts.
+    let history_root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        super::history::sync(
+            &history_root,
+            &crate::validation::ConfigurationState::accept(&history_root),
+            SyncMode::Initial,
+            3,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+    })
+    .await??;
     let store =
         rift_index::WorkspaceContentCache::repository_database_path(root)?.ok_or("Git database")?;
     let history = |warnings: &[SyncWarning]| {

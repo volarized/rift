@@ -3,7 +3,7 @@
 //!
 //! Every read here is a plain object read: no checkout, no `git` subprocess,
 //! no filter driver. The walks follow first parents and stop at a shallow
-//! clone's boundary the way [`Repository::path_revisions`] does.
+//! clone's recorded boundary.
 
 use std::path::Path;
 
@@ -559,9 +559,8 @@ impl Repository {
     /// side holds. A `base` of `None` compares against the empty tree, so
     /// every file `head` holds is an addition.
     ///
-    /// The comparison is by blob object id alone and tracks no rename, as
-    /// [`Self::changed_files`] compares. The walk stops once `paths_max`
-    /// paths pass `includes` and reports itself truncated.
+    /// The comparison is by blob object id alone and tracks no rename. The walk
+    /// stops once `paths_max` paths pass `includes` and reports itself truncated.
     ///
     /// # Errors
     ///

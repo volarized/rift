@@ -184,6 +184,7 @@ pub struct PreparedProjectSemantics<'source> {
     admitted: Vec<SourceAdmission>,
     outside_modules: BTreeSet<rift_core::SourceUnitId>,
     rust_crates: BTreeMap<rift_core::SourceUnitId, String>,
+    binding_dependents: Arc<BTreeMap<String, BTreeSet<String>>>,
     rust_module_cache: Option<Arc<RustModuleCache>>,
     typescript_module_cache: Option<Arc<TypeScriptModuleCache>>,
     held_definitions: Option<(
@@ -314,6 +315,7 @@ impl PreparedProjectSemantics<'_> {
             prepared.build_with_external(edges_max, previous, None, static_inputs, artifacts)?;
         built.semantics.outside_modules = self.outside_modules;
         built.semantics.rust_crates = self.rust_crates;
+        built.semantics.binding_dependents = self.binding_dependents;
         built.semantics.rust_module_cache = self.rust_module_cache;
         built.semantics.typescript_module_cache = self.typescript_module_cache;
         if !resolve_static && admitted_all {
@@ -531,6 +533,7 @@ impl WorkspaceSemantics {
             admitted,
             outside_modules,
             rust_crates,
+            binding_dependents: namespace.binding_dependents,
             rust_module_cache,
             typescript_module_cache,
             held_definitions: previous.and_then(|prior| {

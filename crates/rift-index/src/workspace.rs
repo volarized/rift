@@ -2957,13 +2957,7 @@ impl IndexContents {
         self.text_files.len()
     }
 
-    pub(crate) fn retain_contribution_paths(
-        &mut self,
-        paths: &BTreeSet<ProjectPath>,
-        partial: bool,
-    ) {
-        self.files.retain(|path, _| paths.contains(path));
-        self.raw_syntax.retain(|path, _| paths.contains(path));
+    pub(crate) fn set_partial(&mut self, partial: bool) {
         self.partial = partial;
     }
 
@@ -6067,6 +6061,47 @@ impl WorkspaceIndex {
         self.declaration_facts(matched, &provider, &readable, &starts)
             .ok()?;
         Some((file, selected))
+    }
+
+    /// Module sources requested by placement of the selected captured declarations.
+    ///
+    /// # Errors
+    /// Returns an error when the resolver input or requested paths exceed analysis bounds.
+    pub fn selected_module_sources(
+        &self,
+        selected: &BTreeSet<ProjectPath>,
+        contains: &dyn Fn(&str) -> bool,
+    ) -> Result<BTreeSet<ProjectPath>, RiftError> {
+        let contents = IndexContents {
+            files: self.files.clone(),
+            text_files: self.text_files.clone(),
+            ..IndexContents::default()
+        };
+        contents.module_source_paths(&self.owner, self.limits, contains, selected)
+    }
+
+    /// Normalized records reached by declarations in one captured source file.
+    #[must_use]
+    pub fn file_contribution_records(&self, path: &ProjectPath) -> Vec<usize> {
+        let Some(file) = self.file(path) else {
+            return Vec::new();
+        };
+        let language = file.syntax().language().identity_segment();
+        file.syntax()
+            .symbols()
+            .iter()
+            .filter_map(|symbol| {
+                self.semantics
+                    .record_position(&symbol.provider_address(&language, path.as_str()))
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// Physical sources reached through stored module-placement dependencies.
+    pub fn binding_dependents(&self, path: &str) -> impl Iterator<Item = &str> {
+        self.semantics.binding_dependents(path)
     }
 
     /// Finds which declarations in one admitted file have canonical addresses.

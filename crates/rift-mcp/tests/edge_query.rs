@@ -1185,11 +1185,7 @@ async fn test_edge_rust_static_inventory_and_multiple_contributions_are_queryabl
         },
     )
     .await?;
-    assert_eq!(
-        absence["reason"],
-        json!("insufficient_coverage"),
-        "{absence}"
-    );
+    assert_eq!(absence["reason"], json!("no_results_found"), "{absence}");
     client.cancel().await?;
     task.await?;
     Ok(())

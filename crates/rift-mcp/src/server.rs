@@ -2278,6 +2278,44 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Submit))
     }
 
+    /// Compares two independently selected local repository states. Each side carries Source
+    /// selectors. Results retain before and after identities and stored contribution bindings.
+    /// The server records missing source evidence and comparison bounds in its operator logs.
+    #[tool]
+    async fn change(
+        &self,
+        Parameters(params): Parameters<rift_protocol::change::ChangeParams>,
+    ) -> Result<Json<rift_protocol::change::ChangeResult>, ToolFailure> {
+        let deadline = self.request_deadline().await;
+        let resolved = self
+            .published_for_revisions(wire::ErrorPhase::Read, deadline)
+            .await?;
+        resolved
+            .published
+            .configuration
+            .accepted_for_tool(wire::ErrorPhase::Read)?;
+        let saved = [&params.from, &params.to]
+            .iter()
+            .any(|side| side.revision.is_none() && !side.cached);
+        if saved && let Some(refusal) = &resolved.current_tree_refusal {
+            return refusal
+                .as_ref()
+                .mcp()
+                .tool_failure(wire::ErrorPhase::Read)
+                .fail();
+        }
+        let root = self.root.clone();
+        let current = Arc::clone(&resolved.published.reads);
+        let limits = current.workspace_limits();
+        self.blocking
+            .run("contribution comparison", move || {
+                rift_server::local_change(&root, &params, &current, limits)
+            })
+            .await
+            .map(Json)
+            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
+    }
+
     /// Reads independent candidates at each public `fqdn`, in request order. Full `binding`
     /// and `source` selection precedes grouping, result bounds and candidate paging.
     /// `include` requests source signatures or documentation, including fileless sources.
@@ -2330,10 +2368,8 @@ impl RiftMcp {
     /// `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
     /// `exclude` lists for several globs.
     ///
-    /// A query over the captured inventory answers from partly covered facts. A query whose
-    /// answer needs every fact answers `unavailable` with `insufficient_coverage` when the
-    /// selected coverage cannot establish that answer. A bound ends the answer with the rows
-    /// it reached. The server records read warnings and bounds in its logs.
+    /// A read that finds no answer reports `no_results_found`.
+    /// The server records missing source evidence and bounds in its operator logs.
     #[tool(name = "search")]
     async fn search_query(
         &self,
@@ -2486,7 +2522,7 @@ impl RiftMcp {
     async fn change_search(
         &self,
         params: SearchParams,
-        change: rift_protocol::read::SearchChange,
+        change: rift_protocol::change::ChangeParams,
     ) -> Result<Json<SearchResult>, ToolFailure> {
         let deadline = self.request_deadline().await;
         let resolved = self
@@ -2494,7 +2530,8 @@ impl RiftMcp {
             .await?;
         // A committed head reads no publication, so only the working tree answers for the
         // publication's lag or a Git workspace's refusal of it.
-        if matches!(change.head, rift_protocol::read::ChangeHead::Tree(_))
+        if ((change.from.revision.is_none() && !change.from.cached)
+            || (change.to.revision.is_none() && !change.to.cached))
             && let Some(refusal) = &resolved.current_tree_refusal
         {
             return refusal
@@ -2503,32 +2540,17 @@ impl RiftMcp {
                 .tool_failure(wire::ErrorPhase::Read)
                 .fail();
         }
-        let revision_read = self.revision_read(&resolved.published)?;
-        let RevisionRead {
-            root,
-            limits,
-            visibility,
-            text_inclusion,
-            languages,
-            history: _,
-        } = revision_read;
-        let stale = match &change.head {
-            rift_protocol::read::ChangeHead::Tree(_) => resolved.stale.clone(),
-            rift_protocol::read::ChangeHead::Revision(_) => None,
+        let RevisionRead { root, limits, .. } = self.revision_read(&resolved.published)?;
+        let stale = if change.to.revision.is_none() && !change.to.cached {
+            resolved.stale.clone()
+        } else {
+            None
         };
         let current = Arc::clone(&resolved.published.reads);
         let mut answer = self
             .blocking
             .run("revision comparison read", move || {
-                rift_server::search_change(
-                    &root,
-                    &params,
-                    &change,
-                    &current,
-                    limits,
-                    &visibility,
-                    (&text_inclusion, &languages),
-                )
+                rift_server::search_change(&root, &params, &change, &current, limits)
             })
             .await
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
@@ -2561,14 +2583,14 @@ impl RiftMcp {
     ) -> Result<(Json<SearchResult>, bool, PublicationAgreement), ToolFailure> {
         let (resolved, ranking, references, deadline) = self.current_search_inputs(&params).await?;
         let lexical_commit_pending = ranking.lexical_commit_pending;
-        self.route_current_tree_search(
+        Box::pin(self.route_current_tree_search(
             resolved,
             params,
             ranking.answer,
             ranking.warnings,
             references,
             deadline,
-        )
+        ))
         .await
         .map(|(answer, publication)| (answer, lexical_commit_pending, publication))
     }
@@ -7739,7 +7761,7 @@ done
                 .iter()
                 .map(|tool| tool.name.as_ref())
                 .collect::<Vec<_>>(),
-            ["edges", "feedback", "flows", "search", "symbols"]
+            ["change", "edges", "feedback", "flows", "search", "symbols"]
         );
         assert!(tools.iter().all(|tool| tool.output_schema.is_some()));
 
@@ -8632,7 +8654,7 @@ done
             let warnings = match result {
                 QueryReadResult::Results(answer) if whole_inventory => answer.warnings,
                 QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::InsufficientCoverage,
+                    reason: SymbolUnavailableReason::NoResultsFound,
                     warnings,
                     ..
                 }) if !whole_inventory => warnings,
@@ -8736,7 +8758,7 @@ done
                     result.warnings
                 }
                 QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::InsufficientCoverage,
+                    reason: SymbolUnavailableReason::NoResultsFound,
                     warnings,
                     ..
                 }) if !partial_rows => warnings,
@@ -9384,25 +9406,24 @@ done
         .map_err(|_| "a search waits on no fill")??
         .0;
 
-        assert!(
-            !lagging.complete,
-            "the store holds nothing while the task is held"
-        );
         assert!(lagging.edges.is_empty());
         assert!(!searched.results.is_empty(), "{searched:#?}");
 
         held.release();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let filled = loop {
-            let history = beacon_history(&server).await?;
-            if history.complete {
-                break history;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err("the store never caught up with the served commit".into());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
+        let filled =
+            loop {
+                let history = beacon_history(&server).await?;
+                if history.edges.iter().any(|edge| {
+                    matches!(edge, rift_protocol::read::HistoryEdge::IntroducedIn { .. })
+                }) {
+                    break history;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err("the store never caught up with the served commit".into());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
         let introductions = filled
             .edges
             .iter()
@@ -9705,7 +9726,7 @@ done
 
         // A Git workspace reads from the repository index, which never serves a known-old
         // snapshot as current: the read reports the recorded failure instead.
-        let request = json!({"change": {"base": "HEAD", "head": {"kind": "working_tree"}}});
+        let request = json!({"change": {"from": {"revision": "HEAD"}, "to": {}}});
         let working_tree: SearchParams = serde_json::from_value(request)?;
         let refusal = tokio::time::timeout(
             UNWAITED_READ_MAX,
@@ -9723,7 +9744,9 @@ done
         );
         assert!(refusal.contains("injected failure"), "{refusal}");
 
-        let committed: SearchParams = serde_json::from_value(json!({"change": {"base": "HEAD"}}))?;
+        let committed: SearchParams = serde_json::from_value(
+            json!({"change": {"from": {"revision": "HEAD"}, "to": {"revision": "HEAD"}}}),
+        )?;
         let answer = server.answered_search(Parameters(committed)).await?.0;
         assert!(
             stale_index_of(&answer.warnings).is_err(),

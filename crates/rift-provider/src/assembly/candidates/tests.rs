@@ -289,10 +289,7 @@ fn empty_inventory_distinguishes_coverage_failure_from_proven_absence() {
     assert!(candidates(SymbolCandidateCatalog::new(vec![], true).read(&request)).is_empty());
     assert_eq!(
         SymbolCandidateCatalog::new(vec![], false).read(&request),
-        SymbolCandidatesResult::unavailable(
-            &request,
-            SymbolUnavailableReason::InsufficientCoverage
-        )
+        SymbolCandidatesResult::unavailable(&request, SymbolUnavailableReason::NoResultsFound)
     );
 }
 #[test]

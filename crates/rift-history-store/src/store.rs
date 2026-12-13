@@ -149,7 +149,8 @@ pub struct HistoryStore {
 
 impl HistoryStore {
     /// Opens or creates the store and takes its live lock shared, which keeps
-    /// every sweep off its files while this handle lives.
+    /// every sweep off its files while this handle lives. Incompatible history tables
+    /// are rebuilt within their scope, preserving other derivations in the same file.
     ///
     /// # Errors
     ///

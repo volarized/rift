@@ -15,7 +15,6 @@ use rift_protocol::read::{
     COMMIT_MESSAGE_BYTES_MAX, COMMIT_PATHS_MAX, CommitHit, ReadWarning, SearchHitTarget,
     SearchParams, SearchResult,
 };
-use rift_syntax::SyntaxLimits;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -78,7 +77,7 @@ fn filled_store(
             &TextFileInclusion::default(),
             &LanguageFileSelections::default(),
         ),
-        SyntaxLimits::default(),
+        WorkspaceIndexLimits::default(),
     )
     .map_err(|error| error.to_string())?;
     let plan = analysis
@@ -377,7 +376,10 @@ fn a_commit_search_refuses_every_field_beside_query() -> TestResult {
             json!({"traversal": {"seed": crate::read::tests::local_identity("rust", &["beacon", "beacon"])}}),
             "traversal",
         ),
-        (json!({"change": {"base": "HEAD~1"}}), "change"),
+        (
+            json!({"change": {"from": {"revision": "HEAD~1"}}}),
+            "change",
+        ),
         (
             json!({"revision": "rift://revision/git/HEAD~1"}),
             "revision",
@@ -545,7 +547,7 @@ fn partly_filled(
             &TextFileInclusion::default(),
             &LanguageFileSelections::default(),
         ),
-        SyntaxLimits::default(),
+        WorkspaceIndexLimits::default(),
     )
     .map_err(|error| error.to_string())?;
     let plan = analysis

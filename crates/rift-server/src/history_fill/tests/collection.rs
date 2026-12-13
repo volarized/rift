@@ -1,8 +1,8 @@
 use super::*;
 use rift_core::acceptance::{ConfigurationEnvironment, accept_configuration};
 use rift_protocol::configuration::{
-    ConfigurationViolation, HISTORY_MOVE_DELETIONS_MAX, HISTORY_RELEASE_TAGS_MAX,
-    HISTORY_TREE_ENTRIES_MAX, WorkspaceConfiguration,
+    ConfigurationViolation, HISTORY_RELEASE_TAGS_MAX, HISTORY_TREE_ENTRIES_MAX,
+    WorkspaceConfiguration,
 };
 
 fn configured_history(
@@ -23,6 +23,11 @@ fn two_deleted_files() -> TestResult<tempfile::TempDir> {
     init(root);
     write(
         root,
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='1.0.0'\n[lib]\npath='from.rs'\n",
+    )?;
+    write(
+        root,
         "from.rs",
         "pub fn travelled() {\n    let x = 1;\n}\npub fn stays() {}\n",
     )?;
@@ -35,6 +40,11 @@ fn two_deleted_files() -> TestResult<tempfile::TempDir> {
         "to.rs",
         "pub fn travelled() {\n    let x = 1;\n}\npub fn arrived() {}\n",
     )?;
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='1.0.0'\n[lib]\npath='to.rs'\n",
+    )?;
     commit_all(root, "move travelled");
     Ok(directory)
 }
@@ -43,48 +53,23 @@ fn two_deleted_files() -> TestResult<tempfile::TempDir> {
 fn test_history_configuration_and_environment_apply_collection_bounds() -> TestResult {
     let directory = two_deleted_files()?;
     let root = directory.path();
-    let document = "[providers.history]\ntree_entries = 2\nrelease_tags = 2\nmove_deletions = 1\n";
+    let document = "[providers.history]\ntree_entries = 2\nrelease_tags = 2\n";
     let configured = configured_history(document, &ConfigurationEnvironment::default())?;
     let record = head_record(&analysis(root, &configured)?)?;
-    assert!(record.boundary);
-    assert!(record.paths.is_empty());
+    assert!(!record.boundary);
+    assert!(!record.complete);
+    assert!(record.contributions.is_empty());
 
     let environment = ConfigurationEnvironment::from_variables([
-        ("RIFT_PROVIDERS_HISTORY_TREE_ENTRIES", "3"),
+        ("RIFT_PROVIDERS_HISTORY_TREE_ENTRIES", "4"),
         ("RIFT_PROVIDERS_HISTORY_RELEASE_TAGS", "3"),
-        ("RIFT_PROVIDERS_HISTORY_MOVE_DELETIONS", "2"),
     ]);
     let raised = configured_history(document, &environment)?;
-    assert_eq!(raised.tree_entries, 3);
+    assert_eq!(raised.tree_entries, 4);
     assert_eq!(raised.release_tags, 3);
-    assert_eq!(raised.move_deletions, 2);
     let record = head_record(&analysis(root, &raised)?)?;
     assert!(!record.boundary);
-    assert_eq!(record.paths.len(), 3);
-    assert_eq!(record.moves.len(), 1);
-    assert!(
-        record
-            .declarations
-            .iter()
-            .any(|change| change.qualified_name == "travelled"
-                && change.change == SymbolVersionKind::Moved)
-    );
-
-    let tight_moves = HistoryConfiguration {
-        tree_entries: 3,
-        ..configured.clone()
-    };
-    let record = head_record(&analysis(root, &tight_moves)?)?;
-    assert!(!record.boundary);
-    assert!(record.moves.is_empty());
-    assert!(
-        record
-            .declarations
-            .iter()
-            .any(|change| change.qualified_name == "travelled"
-                && change.change == SymbolVersionKind::Introduced)
-    );
-
+    assert_eq!(record.contributions.len(), 6);
     git(root, &["tag", "v0.0.1", "HEAD~1"]);
     git(root, &["tag", "v0.0.2", "HEAD"]);
     git(root, &["tag", "v0.0.3", "HEAD^{tree}"]);
@@ -139,7 +124,7 @@ fn test_direct_revision_read_uses_history_tree_entry_bound() -> TestResult {
             .context()
             .any(|(key, value)| key == "entries_max" && value == "1")
     );
-    assert_eq!(read(2)?.index().files().count(), 2);
+    assert_eq!(read(3)?.index().files().count(), 3);
     Ok(())
 }
 
@@ -157,23 +142,18 @@ fn test_history_collection_builders_accept_edges_and_refuse_outside_bounds() -> 
             usize::try_from(HISTORY_RELEASE_TAGS_MAX)?,
             1,
         ),
-        (
-            "providers.history.move_deletions",
-            usize::try_from(HISTORY_MOVE_DELETIONS_MAX)?,
-            2,
-        ),
     ] {
         for value in [1, maximum] {
-            let mut bounds = [1; 3];
+            let mut bounds = [1; 2];
             bounds[position] = value;
             analysis(directory.path(), &HistoryConfiguration::default())?
-                .with_collection_bounds(bounds[0], bounds[1], bounds[2])?;
+                .with_collection_bounds(bounds[0], bounds[1])?;
         }
         for value in [0, maximum + 1] {
-            let mut bounds = [1; 3];
+            let mut bounds = [1; 2];
             bounds[position] = value;
             let refused = analysis(directory.path(), &HistoryConfiguration::default())?
-                .with_collection_bounds(bounds[0], bounds[1], bounds[2])
+                .with_collection_bounds(bounds[0], bounds[1])
                 .expect_err("unsupported bound");
             assert_eq!(
                 refused.slug(),
@@ -217,11 +197,6 @@ fn test_history_collection_environment_refuses_outside_supported_bounds() -> Tes
             "RIFT_PROVIDERS_HISTORY_RELEASE_TAGS",
             "5000001",
             "providers.history.release_tags",
-        ),
-        (
-            "RIFT_PROVIDERS_HISTORY_MOVE_DELETIONS",
-            "65537",
-            "providers.history.move_deletions",
         ),
     ] {
         let environment = ConfigurationEnvironment::from_variables([(variable, value)]);

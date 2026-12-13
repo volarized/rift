@@ -343,7 +343,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.cli.update_release_metadata_invalid",
                 "rift.cli.update_release_tag_invalid",
                 "rift.cli.update_version_invalid",
-                "rift.history.contribution_invalid",
                 "rift.index.lexical_document_location_unsupported",
                 "rift.index.lexical_duplicate_identity",
                 "rift.index.lexical_stored_kind_invalid",

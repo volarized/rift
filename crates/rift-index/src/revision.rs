@@ -31,6 +31,8 @@ pub(crate) struct RevisionFiles;
 type CommittedBytes<'read> =
     dyn FnMut(&TreeFile, usize) -> Result<Option<Vec<u8>>, RiftError> + 'read;
 
+type TreeLookup<'read> = dyn Fn(&str) -> Option<TreeFile> + 'read;
+
 const SEED_BATCH_FILES: usize = 32;
 
 mod generations;
@@ -304,7 +306,7 @@ impl WorkspaceIndex {
         )?;
         Self::from_git_files(
             (repository, owner),
-            &listed,
+            (&listed, None),
             limits,
             (text_inclusion, languages),
             selection,
@@ -320,7 +322,7 @@ impl WorkspaceIndex {
     pub fn at_source_selection(
         selected: &rift_history::GitSourceSelection,
         limits: WorkspaceIndexLimits,
-        visibility: &SourceVisibility,
+        (listed, visibility): (&[TreeFile], &SourceVisibility),
         (text_inclusion, languages): (
             &rift_core::TextFileInclusion,
             &rift_core::LanguageFileSelections,
@@ -330,13 +332,17 @@ impl WorkspaceIndex {
     ) -> Result<Self, RiftError> {
         let repository = selected.repository();
         let visible = RevisionPaths::build(repository.root(), visibility)?;
-        let listed = selected.files(
-            &|path| visible.includes(path),
-            limits.revision_tree_entries_max(),
-        )?;
         Self::from_git_files(
             (repository, rift_protocol::identity::SymbolNamespace::Local),
-            &listed,
+            (
+                listed,
+                Some(&|path| {
+                    visible
+                        .includes(path)
+                        .then(|| selected.entry(path).ok().flatten())
+                        .flatten()
+                }),
+            ),
             limits,
             (text_inclusion, languages),
             selection,
@@ -347,7 +353,7 @@ impl WorkspaceIndex {
 
     fn from_git_files(
         (repository, owner): (&Repository, rift_protocol::identity::SymbolNamespace),
-        listed: &[TreeFile],
+        (listed, lookup): (&[TreeFile], Option<&TreeLookup<'_>>),
         limits: WorkspaceIndexLimits,
         (text_inclusion, languages): (
             &rift_core::TextFileInclusion,
@@ -386,14 +392,24 @@ impl WorkspaceIndex {
             .iter()
             .map(ProjectPath::as_str)
             .collect::<std::collections::BTreeSet<_>>();
-        let mut pending = listed
+        let partial = lookup.is_some() || selected.len() < inventory.len();
+        let lookup = |path: &str| {
+            inventory
+                .get(path)
+                .map(|file| (*file).clone())
+                .or_else(|| lookup.and_then(|lookup| lookup(path)))
+        };
+        let mut pending = selected_names
             .iter()
-            .filter(|file| {
-                selected_names.contains(file.path())
-                    || file.path() == "Cargo.toml"
-                    || file.path().ends_with("/Cargo.toml")
-            })
+            .filter_map(|path| lookup(path))
             .collect::<Vec<_>>();
+        for path in &selected_names {
+            pending.extend(
+                rift_analysis::module_context_paths(path)
+                    .iter()
+                    .filter_map(|path| lookup(path)),
+            );
+        }
         let mut attempted = std::collections::BTreeSet::new();
         let mut catalog_bytes = 0_usize;
         let mut contents = IndexContents::default();
@@ -405,7 +421,7 @@ impl WorkspaceIndex {
                 hold_revision_file(
                     &mut contents,
                     (&mut catalog_bytes, 0),
-                    tree_file,
+                    &tree_file,
                     &language,
                     limits,
                     &cache,
@@ -421,20 +437,20 @@ impl WorkspaceIndex {
             let requested = contents.module_source_paths(
                 &owner,
                 limits,
-                &|path| inventory.contains_key(path),
+                &|path| lookup(path).is_some(),
                 &selected,
             )?;
             pending.extend(requested.iter().filter_map(|path| {
                 (!attempted.contains(path.as_str()))
-                    .then(|| inventory.get(path.as_str()).copied())
+                    .then(|| lookup(path.as_str()))
                     .flatten()
             }));
             if pending.is_empty() {
                 break;
             }
         }
-        // Resolver context stays in text_files, without publishing its unchanged declarations.
-        contents.retain_contribution_paths(&selected, selected.len() < inventory.len());
+        // Resolver context establishes the selected declarations; comparison filters its rows.
+        contents.set_partial(partial);
         Self::from_parts_with_owner(
             (root, owner),
             contents,

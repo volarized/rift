@@ -181,9 +181,7 @@ fn accept_publications(pools: &[SearchCandidatePool]) -> Result<(), RiftError> {
     let mut held = BTreeMap::new();
     for pool in pools.iter().filter(|pool| pool.backend == "global") {
         let evidence = pool.publication.as_ref().ok_or_else(|| {
-            super::publication_failure(
-                rift_protocol::context::SelectionUnavailable::InsufficientCoverage,
-            )
+            super::publication_failure(rift_protocol::context::SelectionUnavailable::NoResultsFound)
         })?;
         if let Some(previous) = held.insert(&pool.root, evidence) {
             previous

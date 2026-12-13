@@ -198,7 +198,7 @@ not enter global collection. Captured static calls and references answer first. 
 ### Changes and commits [#search-change]
 
 Revision comparisons use `SERVICE :search` with a `:change` JSON literal. Project the
-returned change record's kind and base and head paths. The comparison producer preserves
+returned change record's kind and before/after source identities. The comparison producer preserves
 its existing revision, history, and change bounds.
 
 <ReadExample name="changes" />
@@ -207,7 +207,7 @@ its existing revision, history, and change bounds.
 
 Use `:target "commit"` and `:query` inside the service. Commit records retain their message,
 author, timestamp, revision, and ordered paths. SPARQL chooses which fields to project.
-An incomplete history store cannot establish a complete answer.
+The server records missing history evidence and history bounds in its operator logs.
 
 <ReadExample name="commits" />
 
@@ -358,10 +358,8 @@ See [Index](/docs/developer/architecture#index) for local updates.
 RDF triples for a graph query. `page` and `max_results` select answer rows. `symbols`
 reads select candidates with the same pair at the reported revision.
 
-A query over the captured inventory answers from partly covered facts. An empty result, a false
-`ASK`, a count, a negation, or an `OPTIONAL` requires complete coverage. The server returns
-`outcome: "unavailable"` with `insufficient_coverage` when that coverage is missing. Run
-`rift server logs` to inspect missing facts or preparation still in progress.
+A read that finds no answer reports `no_results_found`. The server records missing source
+evidence and bounds in its operator logs. Run `rift server logs` to inspect those records.
 
 The proxy returns text by default. Start `rift mcp --output=all` for structured
 results and output schemas. The map then carries both compact text and JSON.

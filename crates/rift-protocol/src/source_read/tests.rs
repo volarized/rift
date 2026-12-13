@@ -160,7 +160,7 @@ fn position_results_keep_order_without_conflating_physical_and_logical_owner() {
     assert!(!result.is_valid_for(&request));
     result.results.swap(0, 1);
     result.warnings.push(SourceUnavailable::Unavailable {
-        reason: SymbolUnavailableReason::InsufficientCoverage,
+        reason: SymbolUnavailableReason::NoResultsFound,
     });
     assert!(
         !result.is_valid_for(&request),

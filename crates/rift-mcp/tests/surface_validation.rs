@@ -1066,7 +1066,7 @@ fn traversal_refusal_corpus(target: &str, seed: &str) -> Vec<(Value, InputSchema
             ErrorCode::InvalidRequest,
         ),
         (
-            json!({"query":"ASK {}", "change":{"base":"baseline","head":"HEAD"}}),
+            json!({"query":"ASK {}", "change":{"from": {"revision": "baseline"},"to": {"revision": "HEAD"}}}),
             InputSchema::Refuses,
             ErrorCode::InvalidRequest,
         ),
@@ -1547,8 +1547,8 @@ async fn a_revision_spelling_past_the_advertised_form_refuses_naming_the_field()
         ),
         (
             "search",
-            json!({ "change": { "base": "HEAD~1/lib.rs" } }),
-            "field change.base",
+            json!({ "change": { "from": {"revision": "HEAD", "cached": true} } }),
+            "field change.from",
         ),
     ];
     for (name, producer, field) in refused {
@@ -1591,7 +1591,10 @@ async fn search_commit_refusals_name_the_field() -> TestResult {
     let packages = json!([{ "manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0" }]);
     let refused = [
         (json!({ "pattern": "witness" }), "pattern"),
-        (json!({ "change": { "base": "baseline" } }), "change"),
+        (
+            json!({ "change": { "from": {"revision": "baseline"} } }),
+            "change",
+        ),
         (
             json!({ "revision": "rift://revision/git/main" }),
             "revision",

@@ -1,45 +1,23 @@
-//! Symbol history edges: what a symbol history answer and a query over the history axis
-//! read from the store's rows.
-//!
-//! A symbol's commit edges come from the declaration changes the store holds per commit,
-//! its `co_changes` edges from the other declarations the same commits changed, and the
-//! served tree's `uses` edges from its dependency context. The store keys a declaration
-//! change by the path and qualified name the commit itself held: which logical symbol a
-//! declaration belongs to depends on the module layout of the tree holding it, so the
-//! served tree binds those keys to its symbols when it reads them. Nothing here reads the
-//! store, the repository, or the clock.
+//! History edge composition and co-change tallies over captured contribution owners.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_error::RiftError;
 use rift_protocol::dependencies::PackageContextEntry;
 use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::{
-    CO_CHANGE_COMMIT_DECLARATIONS_MAX, CO_CHANGE_SYMBOLS_MAX, CoChangeTruncation, HistoryChange,
-    HistoryCommit, HistoryEdge, ProjectPath, SymbolFqdn, SymbolVersionKind,
+    CO_CHANGE_COMMIT_DECLARATIONS_MAX, CO_CHANGE_SYMBOLS_MAX, HistoryCommit, HistoryEdge,
+    SymbolFqdn,
 };
 use rift_protocol::revision::Revision;
 
-/// The commit edge one stored declaration change answers. A `moved` change answers
-/// `renamed_from` the path the declaration came from, and nothing when no such path is
-/// known.
-#[must_use]
-pub fn commit_edge(
-    change: SymbolVersionKind,
-    commit: HistoryCommit,
-    from: Option<ProjectPath>,
-) -> Option<HistoryEdge> {
-    let change = match change {
-        SymbolVersionKind::Introduced => return Some(HistoryEdge::IntroducedIn { commit }),
-        SymbolVersionKind::Removed => return Some(HistoryEdge::RemovedIn { commit }),
-        SymbolVersionKind::Moved => {
-            return from.map(|from| HistoryEdge::RenamedFrom { commit, from });
-        }
-        SymbolVersionKind::SignatureChanged => HistoryChange::SignatureChanged,
-        SymbolVersionKind::BodyChanged => HistoryChange::BodyChanged,
-        SymbolVersionKind::DecoratorsChanged => HistoryChange::DecoratorsChanged,
-    };
-    Some(HistoryEdge::ChangedIn { commit, change })
+/// The co-change edges a symbol history left out, counted per bound.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CoChangeTruncation {
+    /// Listed commits that changed too many declarations to count toward any co-change
+    /// edge.
+    pub commits_past_bound: u64,
+    /// Co-changed symbols past the most `co_changes` edges one history answers.
+    pub symbols_past_bound: u64,
 }
 
 /// The commit a commit edge names; `None` for a `co_changes` or release edge.
@@ -55,15 +33,6 @@ pub const fn edge_commit(edge: &HistoryEdge) -> Option<&HistoryCommit> {
         | HistoryEdge::ChangedInRelease { .. }
         | HistoryEdge::RemovedInRelease { .. } => None,
     }
-}
-
-/// One declaration a commit changed, keyed the way the store keys it.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct DeclarationKey {
-    /// The path the declaration lived at in the commit.
-    pub path: String,
-    /// The provider's qualified name for the declaration.
-    pub qualified_name: String,
 }
 
 /// The `co_changes` edges of one symbol, counted commit by commit.
@@ -91,37 +60,20 @@ impl CoChangeTally {
         }
     }
 
-    /// Counts one commit that changed the symbol and `changed`, the declarations the store
-    /// lists for it. `bound` resolves a declaration key to the served tree's symbol; a key
-    /// it binds to no symbol, or to this one, counts toward nothing. `changed` past
-    /// [`CO_CHANGE_COMMIT_DECLARATIONS_MAX`] entries counts the commit past the bound and
-    /// resolves no key, so the store reads one entry more than the bound to tell.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error `bound` returns.
-    pub fn count_commit(
-        &mut self,
-        changed: &[DeclarationKey],
-        bound: &mut dyn FnMut(&DeclarationKey) -> Result<Option<SymbolFqdn>, RiftError>,
-    ) -> Result<(), RiftError> {
+    /// Counts each captured partner once per commit, excluding sweeping commits.
+    pub fn count_commit(&mut self, changed: &[SymbolFqdn]) {
+        let changed = changed.iter().collect::<BTreeSet<_>>();
         if changed.len() > CO_CHANGE_COMMIT_DECLARATIONS_MAX {
             self.commits_past_bound = self.commits_past_bound.saturating_add(1);
-            return Ok(());
+            return;
         }
-        let mut partners = BTreeSet::new();
-        for key in changed {
-            if let Some(partner) = bound(key)?
-                && partner != self.symbol
-            {
-                partners.insert(partner);
-            }
-        }
-        for partner in partners {
-            let count = self.counts.entry(partner).or_default();
+        for partner in changed
+            .into_iter()
+            .filter(|partner| **partner != self.symbol)
+        {
+            let count = self.counts.entry(partner.clone()).or_default();
             *count = count.saturating_add(1);
         }
-        Ok(())
     }
 
     /// The `co_changes` edges, most shared commits first and then by symbol, and what the

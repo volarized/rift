@@ -99,11 +99,7 @@ async fn edge_inventories_refuse_absences_and_aggregates_beside_unestablished_ca
         else {
             return Err(format!("{query}: {result:?}").into());
         };
-        assert_eq!(
-            *reason,
-            SymbolUnavailableReason::InsufficientCoverage,
-            "{query}"
-        );
+        assert_eq!(*reason, SymbolUnavailableReason::NoResultsFound, "{query}");
         assert!(
             warnings.iter().any(|warning| matches!(warning,
             ReadWarning::EdgeCoverageMissing { detail, .. }

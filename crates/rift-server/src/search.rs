@@ -38,10 +38,9 @@ use rift_index::{
     TextSourceFile, WorkspaceIndex,
 };
 use rift_protocol::read::{
-    CHANGE_BASE_FIELD, CHANGE_HEAD_FIELD, MatchedField, PathPattern, PathSelector,
-    ProjectPath as WireProjectPath, ReadWarning, ResultOrder, RevisionId, SOURCE_WARNINGS_MAX,
-    SearchChange, SearchHit, SearchHitTarget, SearchParams, SearchParamsTarget, SearchResult,
-    SearchScope, SearchTraversal, Symbol, SymbolFqdn,
+    MatchedField, PathPattern, PathSelector, ProjectPath as WireProjectPath, ReadWarning,
+    ResultOrder, SOURCE_WARNINGS_MAX, SearchHit, SearchHitTarget, SearchParams, SearchParamsTarget,
+    SearchResult, SearchScope, SearchTraversal, Symbol, SymbolFqdn,
 };
 use rift_ranking::{
     DocumentIdentity, FileRowFrequencies, FusedCandidate, IdentifierMatchClass, IdentifierRanking,
@@ -1022,17 +1021,11 @@ fn validate_traversal_seed(
     Ok(())
 }
 
-/// Refuses a `change` beside a field that selects another result set or another tree, and
-/// a revision spelling that breaks the charset [`RevisionId`] advertises. A working-tree
-/// `head` names no revision, so it has no spelling to check.
-///
-/// The `change` block names both sides of the comparison itself, so `revision` has nothing
-/// left to address, and `query` selects a result set of its own. A `scope` past `local`
-/// follows the rule every revision-addressed read applies, since package facts are
-/// served for the current tree alone. A `traversal` is refused beside a comparison by
-/// [`validate_traversal_seed`], since no lane serves the walk from a comparison's changed
-/// declarations.
-fn validate_change(change: &SearchChange, params: &SearchParams) -> Result<(), RiftError> {
+/// Validates each side's Source selectors and rejects competing search selections.
+fn validate_change(
+    change: &rift_protocol::change::ChangeParams,
+    params: &SearchParams,
+) -> Result<(), RiftError> {
     if params.revision.is_some() {
         return errors::server::read_invalid()
             .field("change")
@@ -1051,17 +1044,14 @@ fn validate_change(change: &SearchChange, params: &SearchParams) -> Result<(), R
             .violation(CURRENT_TREE_ALONE)
             .fail();
     }
-    let sides = [
-        (CHANGE_BASE_FIELD, Some(&change.base)),
-        (CHANGE_HEAD_FIELD, change.head.revision()),
-    ];
-    for (field, revision) in sides {
-        if let Some(violation) = revision.and_then(RevisionId::violation) {
-            return errors::server::read_invalid()
+    for (field, state) in [("change.from", &change.from), ("change.to", &change.to)] {
+        state.source("selection").map_err(|error| {
+            errors::server::read_invalid()
                 .field(field)
-                .violation(violation.as_str())
-                .fail();
-        }
+                .violation("invalid_source")
+                .cause(error)
+                .error()
+        })?;
     }
     Ok(())
 }
@@ -3215,8 +3205,9 @@ impl Tower {
     #[test]
     fn search_on_a_captured_snapshot_refuses_a_change_comparison() -> TestResult {
         let (_directory, service) = fixture()?;
-        let params: SearchParams =
-            serde_json::from_value(json!({"change": {"base": "main", "head": "HEAD"}}))?;
+        let params: SearchParams = serde_json::from_value(
+            json!({"change": {"from": {"revision": "main"}, "to": {"revision": "HEAD"}}}),
+        )?;
 
         let error = service
             .search(&params, &StoreAnswer::identifier_only())
@@ -5110,8 +5101,8 @@ impl Tower {
     #[test]
     fn validate_search_refuses_a_traversal_riding_beside_a_comparison() {
         for change in [
-            json!({"base": "baseline"}),
-            json!({"base": "baseline", "head": {"kind": "working_tree"}}),
+            json!({"from": {"revision": "baseline"}}),
+            json!({"from": {"revision": "baseline"}, "to": {}}),
         ] {
             let params: SearchParams = serde_json::from_value(json!({
                 "change": change,
@@ -5163,7 +5154,7 @@ impl Tower {
                 "package facts are served for the current tree alone",
             ),
             (
-                json!({"change": {"base": "main"}, "packages": packages}),
+                json!({"change": {"from": {"revision": "main"}, "to": {"revision": "HEAD"}}, "packages": packages}),
                 "packages",
                 "the local scope reads the project alone",
             ),

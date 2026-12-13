@@ -12,14 +12,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rift_error::{RiftError, errors};
-use rift_protocol::read::{CommitAuthor, SymbolVersionKind};
+use rift_protocol::read::CommitAuthor;
 use rift_tracing::{Held, Histogram, ObservableUpDownCounter, Observation, ObservationGuard};
 use rusqlite::{
     CachedStatement, Connection, OptionalExtension as _, Transaction, TransactionBehavior, params,
 };
 use tokio::sync::{Mutex, MutexGuard};
 
-use crate::edges::DeclarationKey;
 use crate::namespace::Namespace;
 use crate::record::CommitRecord;
 
@@ -40,40 +39,22 @@ fn schema() -> String {
              author_email TEXT NOT NULL,
              committed_at TEXT NOT NULL,
              time INTEGER NOT NULL,
-             message TEXT NOT NULL
+             message TEXT NOT NULL,
+             complete INTEGER NOT NULL
          );
-         CREATE TABLE IF NOT EXISTS @changed_paths(
+         CREATE TABLE IF NOT EXISTS @changed_paths(commit_row INTEGER NOT NULL, path TEXT NOT NULL);
+         CREATE INDEX IF NOT EXISTS @changed_paths_commit ON @changed_paths(commit_row, path);
+         CREATE TABLE IF NOT EXISTS @contribution_changes(
              commit_row INTEGER NOT NULL,
-             path TEXT NOT NULL,
-             old_blob TEXT,
-             new_blob TEXT
+             position INTEGER NOT NULL,
+             owner TEXT,
+             path TEXT,
+             record TEXT NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS @changed_paths_commit ON @changed_paths(commit_row);
-         CREATE INDEX IF NOT EXISTS @changed_paths_path ON @changed_paths(path);
-         CREATE TABLE IF NOT EXISTS @renamed_paths(
-             commit_row INTEGER NOT NULL,
-             old_path TEXT NOT NULL,
-             new_path TEXT NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS @renamed_paths_commit ON @renamed_paths(commit_row, new_path);
-         CREATE TABLE IF NOT EXISTS @moved_declarations(
-             commit_row INTEGER NOT NULL,
-             new_path TEXT NOT NULL,
-             qualified_name TEXT NOT NULL,
-             old_path TEXT NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS @moved_declarations_commit
-             ON @moved_declarations(commit_row, new_path, qualified_name);
-         CREATE TABLE IF NOT EXISTS @changed_declarations(
-             commit_row INTEGER NOT NULL,
-             path TEXT NOT NULL,
-             qualified_name TEXT NOT NULL,
-             change TEXT NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS @changed_declarations_commit
-             ON @changed_declarations(commit_row, path, qualified_name);
-         CREATE INDEX IF NOT EXISTS @changed_declarations_name
-             ON @changed_declarations(qualified_name);
+         CREATE INDEX IF NOT EXISTS @contribution_changes_commit
+             ON @contribution_changes(commit_row, position);
+         CREATE INDEX IF NOT EXISTS @contribution_changes_owner
+             ON @contribution_changes(commit_row, owner, path, position);
          CREATE VIRTUAL TABLE IF NOT EXISTS @commit_text USING fts5(
              message, content='@commits', content_rowid='row', tokenize='{tokenizer}'
          );",
@@ -82,12 +63,7 @@ fn schema() -> String {
 }
 
 /// The tables whose rows belong to one commit row.
-const COMMIT_CHILD_TABLES: [&str; 4] = [
-    "changed_paths",
-    "renamed_paths",
-    "moved_declarations",
-    "changed_declarations",
-];
+const COMMIT_CHILD_TABLES: [&str; 2] = ["contribution_changes", "changed_paths"];
 
 /// Opens one connection to `database` in WAL mode, where a writer never
 /// blocks a reader. The open is one `db.client.operation.duration` point.
@@ -179,27 +155,89 @@ pub(crate) fn create_schema(
     revision: Option<&str>,
 ) -> Result<Namespace, RiftError> {
     let mut db = connect(database)?;
-    // A repository scope the file already registers is only read. Creating tables writes
-    // the file, so it runs inside the file's write turn, on the blocking thread every
-    // store open runs on.
-    if let Some(revision) = revision
-        && let Some(existing) = Namespace::find(&db, revision).map_err(|source| {
+    let existing = match revision {
+        Some(revision) => Namespace::find(&db, revision),
+        None => Ok(Some(Namespace::default())),
+    }
+    .map_err(|source| {
+        errors::history_store::database()
+            .operation("read history scopes")
+            .detail(source)
+            .error()
+    })?;
+    if let Some(scope) = existing
+        && current_schema(&db, scope).map_err(|source| {
             errors::history_store::database()
-                .operation("read history scopes")
+                .operation("read history tables")
                 .detail(source)
                 .error()
         })?
     {
-        return Ok(existing);
+        return Ok(scope);
     }
     let turn = rift_core::write_turn(database);
     let _turn = wait_for_turn(&turn);
+    if let Some(scope) = existing {
+        if current_schema(&db, scope).map_err(|source| {
+            errors::history_store::database()
+                .operation("read history tables")
+                .detail(source)
+                .error()
+        })? {
+            return Ok(scope);
+        }
+        scope.rebuild(&mut db, &schema()).map_err(|source| {
+            errors::history_store::database()
+                .operation("rebuild history tables")
+                .detail(source)
+                .error()
+        })?;
+        return Ok(scope);
+    }
     Namespace::create(&mut db, revision, &schema()).map_err(|source| {
         errors::history_store::database()
             .operation("create store tables")
             .detail(source)
             .error()
     })
+}
+
+pub(crate) fn current_schema(db: &Connection, scope: Namespace) -> rusqlite::Result<bool> {
+    for (table, expected) in [
+        (
+            "commits",
+            &[
+                "row",
+                "id",
+                "base",
+                "boundary",
+                "author_name",
+                "author_email",
+                "committed_at",
+                "time",
+                "message",
+                "complete",
+            ][..],
+        ),
+        ("changed_paths", &["commit_row", "path"][..]),
+        (
+            "contribution_changes",
+            &["commit_row", "position", "owner", "path", "record"][..],
+        ),
+    ] {
+        let actual = db
+            .prepare_cached("SELECT name FROM pragma_table_info(?1) ORDER BY cid")?
+            .query_map([scope.sql(&format!("@{table}"))], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if actual != expected {
+            return Ok(false);
+        }
+    }
+    Ok(scope
+        .prepare(db, "SELECT message FROM @commit_text LIMIT 0")
+        .is_ok())
 }
 
 pub(crate) fn drop_scope(database: &Path, revision: &str) -> Result<(), RiftError> {
@@ -704,7 +742,7 @@ fn write_commit(
     transaction
         .prepare(
             "INSERT INTO @commits(id, base, boundary, author_name, author_email, committed_at, \
-             time, message) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             time, message, complete) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .and_then(|mut statement| {
             statement.execute(params![
@@ -715,7 +753,8 @@ fn write_commit(
                 commit.author.email,
                 commit.committed_at,
                 commit.time,
-                commit.message
+                commit.message,
+                commit.complete
             ])
         })
         .map_err(|source| {
@@ -734,27 +773,10 @@ fn write_commit(
                 .detail(source)
                 .error()
         })?;
-    write_commit_paths_and_declarations(transaction, row, commit)?;
-    Ok(())
-}
-
-/// Writes path and declaration rows that belong to one commit row.
-fn write_commit_paths_and_declarations(
-    transaction: &CountedTransaction<'_>,
-    row: i64,
-    commit: &CommitRecord,
-) -> Result<(), RiftError> {
-    for changed in &commit.paths {
+    for path in &commit.paths {
         transaction
-            .prepare("INSERT INTO @changed_paths VALUES (?1, ?2, ?3, ?4)")
-            .and_then(|mut statement| {
-                statement.execute(params![
-                    row,
-                    changed.path,
-                    changed.old_blob,
-                    changed.new_blob
-                ])
-            })
+            .prepare("INSERT INTO @changed_paths VALUES (?1, ?2)")
+            .and_then(|mut statement| statement.execute(params![row, path]))
             .map_err(|source| {
                 errors::history_store::database()
                     .operation("write changed path")
@@ -762,52 +784,40 @@ fn write_commit_paths_and_declarations(
                     .error()
             })?;
     }
-    for renamed in &commit.renames {
+    for (position, change) in commit.contributions.iter().enumerate() {
+        let record = serde_json::to_string(change).map_err(|source| {
+            errors::history_store::database()
+                .operation("encode contribution change")
+                .detail(source)
+                .error()
+        })?;
         transaction
-            .prepare("INSERT INTO @renamed_paths VALUES (?1, ?2, ?3)")
-            .and_then(|mut statement| {
-                statement.execute(params![row, renamed.old_path, renamed.new_path])
-            })
-            .map_err(|source| {
-                errors::history_store::database()
-                    .operation("write renamed path")
-                    .detail(source)
-                    .error()
-            })?;
-    }
-    for moved in &commit.moves {
-        transaction
-            .prepare("INSERT INTO @moved_declarations VALUES (?1, ?2, ?3, ?4)")
+            .prepare("INSERT INTO @contribution_changes VALUES (?1, ?2, ?3, ?4, ?5)")
             .and_then(|mut statement| {
                 statement.execute(params![
                     row,
-                    moved.new_path,
-                    moved.qualified_name,
-                    moved.old_path
-                ])
-            })
-            .map_err(|source| {
-                errors::history_store::database()
-                    .operation("write moved declaration")
-                    .detail(source)
-                    .error()
-            })?;
-    }
-    for declaration in &commit.declarations {
-        let change = change_code(declaration.change);
-        transaction
-            .prepare("INSERT INTO @changed_declarations VALUES (?1, ?2, ?3, ?4)")
-            .and_then(|mut statement| {
-                statement.execute(params![
-                    row,
-                    declaration.path,
-                    declaration.qualified_name,
+                    i64::try_from(position).unwrap_or(i64::MAX),
                     change
+                        .after
+                        .as_ref()
+                        .or(change.before.as_ref())
+                        .map(ToString::to_string),
+                    change
+                        .change
+                        .after
+                        .as_ref()
+                        .or(change.change.before.as_ref())
+                        .and_then(|identity| match identity.source.target() {
+                            rift_protocol::identity::SourceTarget::Path(path) =>
+                                Some(path.as_str()),
+                            _ => None,
+                        }),
+                    record
                 ])
             })
             .map_err(|source| {
                 errors::history_store::database()
-                    .operation("write changed declaration")
+                    .operation("write contribution change")
                     .detail(source)
                     .error()
             })?;
@@ -852,20 +862,6 @@ fn delete_commit(transaction: &CountedTransaction<'_>, row: i64) -> Result<(), R
                 .error()
         })?;
     Ok(())
-}
-
-/// The stored spelling of a change: its wire spelling, which serde owns.
-fn change_code(change: SymbolVersionKind) -> String {
-    match serde_json::to_value(change) {
-        Ok(serde_json::Value::String(code)) => code,
-        other => unreachable!("a version kind serializes as a string: {other:?}"),
-    }
-}
-
-/// The change a stored spelling names; `None` for a spelling no variant
-/// carries.
-fn stored_change(code: String) -> Option<SymbolVersionKind> {
-    serde_json::from_value(serde_json::Value::String(code)).ok()
 }
 
 /// Opens read connections to one store file.
@@ -919,6 +915,8 @@ pub struct StoredCommit {
     pub base: Option<String>,
     /// Whether history past it is out of the store's reach.
     pub boundary: bool,
+    /// Whether the captured comparison covers every selected path.
+    pub complete: bool,
     /// The author the commit records.
     pub author: CommitAuthor,
     /// The committer time, an RFC 3339 date-time carrying the recorded
@@ -977,7 +975,7 @@ impl StoreReads {
                 .prepare(
                     &self.connection,
                     "SELECT row, id, base, boundary, author_name, author_email, committed_at, \
-                     message FROM @commits WHERE id = ?1",
+                     message, complete FROM @commits WHERE id = ?1",
                 )
                 .and_then(|mut statement| {
                     statement
@@ -993,6 +991,7 @@ impl StoreReads {
                                 },
                                 committed_at: row.get(6)?,
                                 message: row.get(7)?,
+                                complete: row.get(8)?,
                             })
                         })
                         .optional()
@@ -1006,174 +1005,117 @@ impl StoreReads {
         })
     }
 
-    /// How `commit` changed the declaration `qualified_name` at `path`, when
-    /// it changed it.
+    /// Captured contribution changes, in comparison order, up to `limit` records.
     ///
     /// # Errors
-    ///
-    /// Returns [`RiftError`] when `SQLite` refuses the read.
-    pub fn declaration_change(
+    /// Refuses unreadable rows and records that do not match the current schema.
+    pub fn contribution_changes(
         &self,
         commit: &StoredCommit,
+        limit: usize,
+    ) -> Result<Vec<crate::ContributionRecord>, RiftError> {
+        self.read_contribution_records(
+            "SELECT record FROM @contribution_changes WHERE commit_row=?1 ORDER BY position LIMIT ?2",
+            params![commit.row, i64::try_from(limit).unwrap_or(i64::MAX)],
+        )
+    }
+
+    /// Reads only the captured changes for one owner at one source path.
+    ///
+    /// # Errors
+    /// Refuses unreadable rows or invalid captured records.
+    pub fn contribution_changes_for(
+        &self,
+        commit: &StoredCommit,
+        owner: &rift_protocol::identity::SymbolFqdn,
         path: &str,
-        qualified_name: &str,
-    ) -> Result<Option<SymbolVersionKind>, RiftError> {
-        let code: Option<String> = timed(QUERY_OPERATION, || {
+    ) -> Result<Vec<crate::ContributionRecord>, RiftError> {
+        self.read_contribution_records(
+            "SELECT record FROM @contribution_changes WHERE commit_row=?1 AND owner=?2 AND path=?3 ORDER BY position",
+            params![commit.row, owner.to_string(), path],
+        )
+    }
+
+    /// Reads distinct established owners across a commit before applying the answer bound.
+    ///
+    /// # Errors
+    /// Refuses unreadable rows or invalid owner addresses.
+    pub fn changed_owners(
+        &self,
+        commit: &StoredCommit,
+        limit: usize,
+    ) -> Result<Vec<rift_protocol::identity::SymbolFqdn>, RiftError> {
+        let owners: Vec<String> = timed(QUERY_OPERATION, || {
+            self.scope.prepare(&self.connection,
+                "SELECT DISTINCT owner FROM @contribution_changes WHERE commit_row=?1 AND owner IS NOT NULL ORDER BY owner LIMIT ?2")
+                .and_then(|mut statement| statement.query_map(
+                    params![commit.row, i64::try_from(limit).unwrap_or(i64::MAX)], |row| row.get(0))?.collect())
+                .map_err(|source| errors::history_store::database()
+                    .operation("read changed owners").detail(source).error())
+        })?;
+        owners
+            .into_iter()
+            .map(|owner| rift_protocol::identity::SymbolFqdn::parse(&owner))
+            .collect()
+    }
+
+    fn read_contribution_records(
+        &self,
+        query: &str,
+        values: impl rusqlite::Params,
+    ) -> Result<Vec<crate::ContributionRecord>, RiftError> {
+        let records: Vec<String> = timed(QUERY_OPERATION, || {
             self.scope
-                .prepare(
-                    &self.connection,
-                    "SELECT change FROM @changed_declarations \
-                 WHERE commit_row = ?1 AND path = ?2 AND qualified_name = ?3",
-                )
-                .and_then(|mut statement| {
-                    statement
-                        .query_row(params![commit.row, path, qualified_name], |row| row.get(0))
-                        .optional()
-                })
+                .prepare(&self.connection, query)
+                .and_then(|mut statement| statement.query_map(values, |row| row.get(0))?.collect())
                 .map_err(|source| {
                     errors::history_store::database()
-                        .operation("read declaration change")
+                        .operation("read contribution changes")
                         .detail(source)
                         .error()
                 })
         })?;
-        Ok(code.and_then(stored_change))
-    }
-
-    /// The path `commit` moved the file now at `new_path` from, when it moved
-    /// it without changing its bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when `SQLite` refuses the read.
-    pub fn renamed_from(
-        &self,
-        commit: &StoredCommit,
-        new_path: &str,
-    ) -> Result<Option<String>, RiftError> {
-        timed(QUERY_OPERATION, || {
-            self.scope
-                .prepare(
-                    &self.connection,
-                    "SELECT old_path FROM @renamed_paths WHERE commit_row = ?1 AND new_path = ?2",
-                )
-                .and_then(|mut statement| {
-                    statement
-                        .query_row(params![commit.row, new_path], |row| row.get(0))
-                        .optional()
-                })
-                .map_err(|source| {
+        records
+            .into_iter()
+            .map(|record| {
+                serde_json::from_str(&record).map_err(|source| {
                     errors::history_store::database()
-                        .operation("read renamed path")
+                        .operation("decode contribution change")
                         .detail(source)
                         .error()
                 })
-        })
+            })
+            .collect()
     }
 
-    /// The path `commit` moved the declaration `qualified_name` now at `new_path`
-    /// from, when it moved it between files that were no pure rename.
+    /// Visible source paths changed by this commit, in path order.
     ///
     /// # Errors
-    ///
-    /// Returns [`RiftError`] when `SQLite` refuses the read.
-    pub fn moved_from(
-        &self,
-        commit: &StoredCommit,
-        new_path: &str,
-        qualified_name: &str,
-    ) -> Result<Option<String>, RiftError> {
-        timed(QUERY_OPERATION, || {
-            self.scope
-                .prepare(
-                    &self.connection,
-                    "SELECT old_path FROM @moved_declarations \
-                 WHERE commit_row = ?1 AND new_path = ?2 AND qualified_name = ?3",
-                )
-                .and_then(|mut statement| {
-                    statement
-                        .query_row(params![commit.row, new_path, qualified_name], |row| {
-                            row.get(0)
-                        })
-                        .optional()
-                })
-                .map_err(|source| {
-                    errors::history_store::database()
-                        .operation("read moved declaration")
-                        .detail(source)
-                        .error()
-                })
-        })
-    }
-
-    /// The declarations `commit` changed, in path and qualified-name order, at most
-    /// `limit` of them.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when `SQLite` refuses the read.
-    pub fn changed_declarations(
-        &self,
-        commit: &StoredCommit,
-        limit: usize,
-    ) -> Result<Vec<DeclarationKey>, RiftError> {
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        timed(QUERY_OPERATION, || {
-            self.scope
-                .prepare(
-                    &self.connection,
-                    "SELECT path, qualified_name FROM @changed_declarations WHERE commit_row = ?1 \
-                     ORDER BY path, qualified_name LIMIT ?2",
-                )
-                .and_then(|mut statement| {
-                    statement
-                        .query_map(params![commit.row, limit], |row| {
-                            Ok(DeclarationKey {
-                                path: row.get(0)?,
-                                qualified_name: row.get(1)?,
-                            })
-                        })?
-                        .collect()
-                })
-                .map_err(|source| {
-                    errors::history_store::database()
-                        .operation("read changed declarations")
-                        .detail(source)
-                        .error()
-                })
-        })
-    }
-
-    /// The paths `commit` changed against the commit it was compared with, in path
-    /// order, at most `limit` of them.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when `SQLite` refuses the read.
+    /// Refuses unreadable or malformed stored comparison records.
     pub fn changed_paths(
         &self,
         commit: &StoredCommit,
         limit: usize,
     ) -> Result<Vec<String>, RiftError> {
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        timed(QUERY_OPERATION, || {
-            self.scope
-                .prepare(
-                    &self.connection,
-                    "SELECT path FROM @changed_paths WHERE commit_row = ?1 ORDER BY path LIMIT ?2",
-                )
-                .and_then(|mut statement| {
-                    statement
-                        .query_map(params![commit.row, limit], |row| row.get(0))?
-                        .collect()
-                })
-                .map_err(|source| {
-                    errors::history_store::database()
-                        .operation("read changed paths")
-                        .detail(source)
-                        .error()
-                })
-        })
+        self.scope
+            .prepare(
+                &self.connection,
+                "SELECT path FROM @changed_paths WHERE commit_row=?1 ORDER BY path LIMIT ?2",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map(
+                        params![commit.row, i64::try_from(limit).unwrap_or(i64::MAX)],
+                        |row| row.get(0),
+                    )?
+                    .collect()
+            })
+            .map_err(|source| {
+                errors::history_store::database()
+                    .operation("read changed paths")
+                    .detail(source)
+                    .error()
+            })
     }
 
     /// The held commit no other held commit was compared with, newest first:
@@ -1254,6 +1196,7 @@ mod tests {
             id: id.to_owned(),
             base: None,
             boundary: false,
+            complete: true,
             author: CommitAuthor {
                 name: "Rift Fixture".to_owned(),
                 email: "fixture@rift.invalid".to_owned(),
@@ -1262,9 +1205,7 @@ mod tests {
             time: 0,
             message: "Bare commit".to_owned(),
             paths: Vec::new(),
-            renames: Vec::new(),
-            moves: Vec::new(),
-            declarations: Vec::new(),
+            contributions: Vec::new(),
         }
     }
 
@@ -1314,14 +1255,14 @@ mod tests {
         assert_eq!(counted(&written), (1, 3.0), "a held read and two inserts");
         assert_eq!(
             counted(&replaced),
-            (2, 12.0),
-            "a held read, six deletes, and two inserts more"
+            (2, 10.0),
+            "a held read, four deletes, and two inserts more"
         );
         assert_eq!(trimmed_count, 1);
         assert_eq!(
             counted(&trimmed),
-            (3, 19.0),
-            "a read of the held and six deletes more"
+            (3, 15.0),
+            "a read of the held and four deletes more"
         );
         assert_eq!(
             operations(&read, "connect"),

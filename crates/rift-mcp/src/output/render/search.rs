@@ -5,13 +5,10 @@
 use rift_protocol::documentation::DocumentationHit;
 use rift_protocol::read::{ProjectPath, SourceUnitId, Symbol, SymbolFqdn, TextRange};
 use rift_protocol::revision::Revision;
-use rift_protocol::search::{
-    CommitHit, GraphHop, MatchedField, SearchHit, SearchHitTarget, SymbolChange,
-};
+use rift_protocol::search::{CommitHit, GraphHop, MatchedField, SearchHit, SearchHitTarget};
 
 use super::facts::{
-    Facts, author_of, block_of, cut_hash, describe, location, moment_of, quoted_value, spaced_name,
-    wire_names,
+    Facts, author_of, block_of, cut_hash, describe, location, moment_of, spaced_name, wire_names,
 };
 use super::layout::{self, Lines, Page};
 use super::walk;
@@ -36,7 +33,7 @@ struct HitView<'a> {
     path: Option<&'a ProjectPath>,
     unit: Option<&'a SourceUnitId>,
     traversal_path: Option<&'a [GraphHop]>,
-    change: Option<&'a SymbolChange>,
+    change: Option<&'a rift_protocol::change::ContributionChange>,
     last_revision: Option<&'a Revision>,
 }
 
@@ -236,25 +233,14 @@ fn change_line(lines: &mut Lines<'_>, view: &HitView<'_>) -> Result<(), TextErro
     let Some(change) = view.change else {
         return Ok(());
     };
-    let SymbolChange {
-        kind,
-        base_path,
-        head_path,
-    } = change;
-    let moved = match (base_path, head_path) {
-        (Some(base), Some(head)) if base != head => Some(format!(
-            "{} → {}",
-            quoted_value(&base.0),
-            quoted_value(&head.0)
-        )),
-        (Some(_), Some(_)) | (None, None) => None,
-        (Some(only), None) | (None, Some(only)) => {
-            (Some(only) != view.path).then(|| quoted_value(&only.0).into_owned())
-        }
-    };
     let mut facts = Facts::default();
-    facts.push(&spaced_name(kind)?);
-    facts.push(&moved.unwrap_or_default());
+    facts.push(&spaced_name(&change.kind)?);
+    if let Some(before) = &change.before {
+        facts.push(&before.source.to_string());
+    }
+    if let Some(after) = &change.after {
+        facts.push(&after.source.to_string());
+    }
     lines.line(0, facts.as_str())
 }
 

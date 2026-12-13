@@ -50,7 +50,7 @@ impl PublicationEvidence {
                 && !value.chars().any(char::is_control)
         });
         if !valid {
-            return Err(SelectionUnavailable::InsufficientCoverage);
+            return Err(SelectionUnavailable::NoResultsFound);
         }
         Ok(Self {
             analyzer_revision: analyzer_revision.to_owned(),
@@ -123,7 +123,7 @@ impl ReadPublications {
                 .evidence
                 .as_ref()
                 .zip(evidence)
-                .ok_or(SelectionUnavailable::InsufficientCoverage)
+                .ok_or(SelectionUnavailable::NoResultsFound)
                 .and_then(|(held, evidence)| held.accept(evidence));
         }
         let bytes = serde_json::to_vec(&(
@@ -194,7 +194,7 @@ impl PublicationAgreement {
             Self::Read(held) => held
                 .as_ref()
                 .zip(evidence)
-                .ok_or(SelectionUnavailable::InsufficientCoverage)
+                .ok_or(SelectionUnavailable::NoResultsFound)
                 .and_then(|(held, next)| held.accept(next)),
         }
     }

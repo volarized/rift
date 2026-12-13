@@ -262,7 +262,10 @@ const JSON_FIELDS: [(&str, &str); 3] = [
         "packages",
         r#"[{"manager":"cargo","registry":"crates.io","name":"serde"}]"#,
     ),
-    ("change", r#"{"base":"main"}"#),
+    (
+        "change",
+        r#"{"from":{"revision":"main"},"to":{"revision":"HEAD"}}"#,
+    ),
 ];
 
 fn input(key: &str, object: &TermPattern) -> Result<Value, RiftError> {
