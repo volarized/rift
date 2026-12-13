@@ -378,10 +378,9 @@ See [Index](/docs/developer/architecture#index) for local updates.
 RDF triples for a graph query. `page` and `max_results` select answer rows. `symbols`
 reads select candidates with the same pair at the reported revision.
 
-A query over the captured inventory answers from partly covered facts. An empty result, a false
-`ASK`, a count, a negation, or an `OPTIONAL` requires complete coverage. The server returns
-`outcome: "unavailable"` with `insufficient_coverage` when that coverage is missing. Run
-`rift server logs` to inspect missing facts or preparation still in progress.
+A query answers from the facts the selected analyses established. The server logs a coverage
+gap as a warning and leaves it out of the answer. Run `rift server logs` to inspect missing
+facts or preparation still in progress.
 
 The proxy returns text by default. Start `rift mcp --output=all` for structured
 results and output schemas. The map then carries both compact text and JSON.

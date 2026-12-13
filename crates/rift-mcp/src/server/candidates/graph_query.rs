@@ -677,14 +677,6 @@ fn project_inventory(
 }
 
 /// Whether an answer claims an absence: no rows, no triples, or a false `ASK`.
-fn claims_absence(answer: &QueryAnswer) -> bool {
-    match answer {
-        QueryAnswer::Bindings { bindings, .. } => bindings.is_empty(),
-        QueryAnswer::Graph { triples } => triples.is_empty(),
-        QueryAnswer::Boolean { value } => !value,
-    }
-}
-
 fn constrain_provider_expiry<'view>(
     view: &mut CapturedView,
     providers: impl Iterator<Item = &'view CapturedView>,
@@ -725,9 +717,7 @@ impl AcquiredGraph {
             configuration,
             mut warnings,
         } = self;
-        if !admits_acquired_edges(query, &acquired, &mut warnings) {
-            return Ok(insufficient_coverage(warnings).into());
-        }
+        log_acquired_edge_gap(&acquired, &mut warnings);
         let input = reads.local_search_view_input(true)?;
         let mut dataset = local_graph(query, limits, &reads, cancellation)?;
         let mut inventory = InventoryCoverage::Complete;
@@ -778,8 +768,11 @@ impl AcquiredGraph {
         let partial = exact.as_ref().is_some_and(exact::ExactFacts::is_partial)
             || acquired.leaves_facts_out()
             || inventory == InventoryCoverage::Partial;
-        if partial && !query.admits_partial_rows() && !query.admits_partial_witness() {
-            return Ok(insufficient_coverage(warnings).into());
+        if partial {
+            rift_tracing::warn!(
+                component = "search",
+                "query answers from established facts while some selected facts are uncovered"
+            );
         }
         if query.names_local_graph() {
             if selected.is_some() {
@@ -787,16 +780,7 @@ impl AcquiredGraph {
             }
             dataset.publish_local_graph()?;
         }
-        let Some(answer) =
-            evaluate_acquired_query(&dataset.build(), query, cancellation, &acquired)?
-        else {
-            return Ok(insufficient_coverage(warnings).into());
-        };
-        // Over partial coverage an empty answer would claim an absence the missing facts may
-        // contradict, so it refuses with the warnings that name what is missing.
-        if partial && claims_absence(&answer) {
-            return Ok(insufficient_coverage(warnings).into());
-        }
+        let answer = evaluate_acquired_query(&dataset.build(), query, cancellation)?;
         let views = views.get().ok_or_else(retention_failure)?;
         let retention = QueryRetention {
             key,
@@ -812,19 +796,15 @@ impl AcquiredGraph {
     }
 }
 
-fn admits_acquired_edges(
-    query: &GraphQuery,
-    acquired: &AcquiredAdjacency,
-    warnings: &mut Vec<ReadWarning>,
-) -> bool {
+/// Logs an incomplete edge read as an operator warning.
+fn log_acquired_edge_gap(acquired: &AcquiredAdjacency, warnings: &mut Vec<ReadWarning>) {
     if !acquired.is_incomplete() {
-        return true;
+        return;
     }
     warnings.push(ReadWarning::EdgeCoverageMissing {
         kinds: Vec::new(),
         detail: "the selected edge read is incomplete, so edges outside its captured and engine coverage are missing from this answer".to_owned(),
     });
-    query.admits_partial_rows() || query.admits_partial_witness()
 }
 
 fn local_graph(
@@ -931,14 +911,10 @@ fn evaluate_acquired_query(
     dataset: &GraphDataset,
     query: &GraphQuery,
     cancellation: &QueryCancellation,
-    acquired: &AcquiredAdjacency,
-) -> Result<Option<QueryAnswer>, RiftError> {
+) -> Result<QueryAnswer, RiftError> {
     let mut answer: QueryAnswer = dataset.evaluate(query, cancellation)?.into();
     dataset.annotate_providers(&mut answer)?;
-    Ok((!acquired.is_incomplete()
-        || matches!(answer, QueryAnswer::Boolean { value: true })
-        || (query.admits_partial_rows() && !claims_absence(&answer)))
-    .then_some(answer))
+    Ok(answer)
 }
 
 /// Selects one fixed-size answer page within the accepted response byte bound.
@@ -1037,10 +1013,6 @@ fn unavailable(reason: SymbolUnavailableReason) -> SearchUnavailable {
 
 fn query_unavailable(reason: SymbolUnavailableReason) -> QueryReadResult {
     QueryReadResult::Unavailable(unavailable(reason))
-}
-
-fn insufficient_coverage(warnings: Vec<ReadWarning>) -> QueryReadResult {
-    QueryReadResult::Unavailable(coverage_unavailable(warnings))
 }
 
 fn coverage_unavailable(warnings: Vec<ReadWarning>) -> SearchUnavailable {

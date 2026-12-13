@@ -2333,10 +2333,9 @@ impl RiftMcp {
     /// `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
     /// `exclude` lists for several globs.
     ///
-    /// A query over the captured inventory answers from partly covered facts. A query whose
-    /// answer needs every fact answers `unavailable` with `insufficient_coverage` when the
-    /// selected coverage cannot establish that answer. A bound ends the answer with the rows
-    /// it reached. The server records read warnings and bounds in its logs.
+    /// A query answers from the facts the selected analyses established. A bound ends the
+    /// answer with the rows it reached. The server records coverage gaps, read warnings and
+    /// bounds in its logs.
     #[tool(name = "search")]
     async fn search_query(
         &self,
