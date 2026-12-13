@@ -399,7 +399,7 @@ impl LocalSymbolViewInput {
         cancellation: &rift_search::sparql::QueryCancellation,
         deadline: std::time::Instant,
     ) -> Result<InventoryCoverage, RiftError> {
-        use rift_protocol::read::SymbolSyntaxParams;
+        use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult};
         use rift_search::sparql::{RevisionIri, SymbolAddress};
 
         let coverage = self.project_symbols(selection.symbols, dataset, cancellation, deadline)?;
@@ -412,27 +412,55 @@ impl LocalSymbolViewInput {
             ) {
                 continue;
             }
-            let mut request = SymbolSyntaxParams::of(id.clone());
+            if !rift_analysis::PackageAnalyzer::has_public_address(id) {
+                continue;
+            }
+            let mut request = SymbolCandidatesParams {
+                fqdn: rift_analysis::PackageAnalyzer::owner_address(id)?,
+                revision: Some(reads.served_revision()?),
+                source: None,
+                binding: None,
+                include: BTreeSet::default(),
+                page: 1,
+                max_results: rift_protocol::read::MAX_RESULTS_DEFAULT,
+            };
+            let context = reads.local_context()?;
+            let revision = RevisionIri::parse(&reads.served_revision()?.to_string())?;
             loop {
                 check_graph_projection(cancellation, deadline)?;
-                let page = reads.symbol_syntax(&request)?;
-                let revision = RevisionIri::parse(&page.revision.to_string())?;
-                for syntax_element in page
-                    .declarations
+                let SymbolCandidatesResult::Candidates {
+                    candidates,
+                    pagination,
+                    ..
+                } = reads.symbol_candidates(&request, &context)?
+                else {
+                    return errors::server::read_unavailable()
+                        .operation("source syntax")
+                        .detail("selected symbol sources are unavailable")
+                        .fail();
+                };
+                let mut remaining = rift_protocol::read::SOURCE_READ_BYTES_MAX;
+                let sources = candidates
                     .into_iter()
-                    .flat_map(|declaration| declaration.syntax)
-                {
-                    dataset.insert_declared_syntax_element(
-                        id,
-                        &revision,
-                        &syntax_element,
-                        selection.source,
-                    )?;
+                    .flat_map(|candidate| candidate.sources)
+                    .map(|source| (source.uri.to_string(), source.uri))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+                    .into_values()
+                    .collect::<Vec<_>>();
+                for declaration in reads.selected_source_syntax(&sources, &mut remaining)? {
+                    check_graph_projection(cancellation, deadline)?;
+                    for syntax_element in declaration.syntax {
+                        dataset.insert_declared_syntax_element(
+                            id,
+                            &revision,
+                            &syntax_element,
+                            selection.source,
+                        )?;
+                    }
                 }
-                if request.page >= page.pagination.pages {
+                if request.page >= pagination.pages {
                     break;
                 }
-                request.revision = Some(page.revision);
                 request.page += 1;
             }
         }
