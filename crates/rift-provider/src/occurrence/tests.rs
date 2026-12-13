@@ -251,16 +251,17 @@ fn selected_contributions_do_not_expand_back_to_all_candidate_members() {
 }
 
 #[test]
-fn narrower_source_selection_requires_established_incoming_target_source() {
-    let publication = publication(vec![row(EdgeProvider::Static)]);
+fn a_source_selection_keeps_binding_only_incoming_entries_of_the_selected_candidate() {
+    let mut binding_only = row(EdgeProvider::Static);
+    binding_only.target.source = None;
+    let publication = publication(vec![binding_only]);
     let mut selected = request(TraversalDirection::In);
     selected.symbol.source = Some(source("src/caller.ts", 0, 100));
-    assert_eq!(
-        publication
-            .read(&catalog(), &context(), &evidence(), &selected)
-            .expect_err("unknown target source"),
-        SymbolUnavailableReason::InsufficientCoverage
-    );
+    let result = publication
+        .read(&catalog(), &context(), &evidence(), &selected)
+        .expect("binding-only incoming read");
+    assert_eq!(result.candidates[0].records.len(), 1);
+    assert!(result.candidates[0].records[0].target.source.is_none());
 }
 
 #[test]
@@ -542,4 +543,66 @@ fn scoped_kind_coverage_never_proves_other_absence() {
     let reads = read(&publication, &selected);
     assert!(!reads.complete);
     assert_eq!(reads.candidates[0].portable.len(), 1);
+}
+
+#[test]
+fn aggregate_bytes_bound_admission_and_every_retained_claim() {
+    let sized = |count: u64| {
+        (0..count)
+            .map(|index| {
+                let mut row = row(EdgeProvider::Static);
+                row.key = format!("call:{index}");
+                row.kind = ExactKind("k".repeat(OCCURRENCE_PUBLICATION_BYTES_MAX / 4));
+                row
+            })
+            .collect::<Vec<_>>()
+    };
+    let adapter = DirectFactAdapter::new(
+        ProviderId::new("syntax").expect("provider"),
+        ProviderRevision::new(7).expect("revision"),
+        PublicationCoverage::Workspace,
+        PublicationLimits::default(),
+    );
+    let admitted = adapter.publish_occurrences(
+        sized(4),
+        BTreeMap::from([(EdgeProvider::Static, true)]),
+        context(),
+        evidence(),
+    );
+    assert_eq!(admitted.err(), Some(SymbolUnavailableReason::ResultBound));
+    let publication = publication(sized(3));
+    let result = read(&publication, &request(TraversalDirection::Out));
+    assert_eq!(result.candidates[0].records.len(), 3);
+}
+
+#[test]
+fn a_resolver_input_change_refuses_the_publication() {
+    let publication = publication(Vec::new());
+    let observed = |identity: Option<u8>| {
+        LocalContext::capture(
+            context().source().clone(),
+            ResolverInputs::new(vec![rift_protocol::context::ResolverInput {
+                source: source("Cargo.lock", 0, 1).without_range(),
+                identity: identity.map(|byte| rift_protocol::file_identity::FileIdentity::Blob {
+                    id: rift_protocol::file_identity::GitBlobId::from_bytes([byte; 20]),
+                    length: 1,
+                }),
+            }])
+            .expect("inputs"),
+        )
+        .expect("context")
+    };
+    for changed in [observed(None), observed(Some(7))] {
+        assert_eq!(
+            publication
+                .read(
+                    &catalog(),
+                    &changed,
+                    &evidence(),
+                    &request(TraversalDirection::Out)
+                )
+                .expect_err("changed resolver input"),
+            SymbolUnavailableReason::Selection
+        );
+    }
 }

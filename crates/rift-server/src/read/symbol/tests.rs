@@ -1149,7 +1149,7 @@ fn admitted_occurrences_read_original_records_through_selected_index_candidates(
     let changed = build(directory.path())?;
     assert!(matches!(
         changed.occurrence_read(&publication, &context, &request, true)?,
-        Err(SymbolUnavailableReason::InsufficientCoverage)
+        Err(SymbolUnavailableReason::CorruptPublication)
     ));
     assert!(
         service
@@ -1246,7 +1246,7 @@ fn normal_static_publication_follows_local_edits_without_graph_reconstruction() 
     > {
         let publication = match service
             .index
-            .static_call_publication(&context, &request.symbol.fqdn)
+            .static_call_publication(&context, &request.symbol, &[request.direction])
         {
             Ok(publication) => publication,
             Err(reason) => return Ok(Err(reason)),
@@ -1306,5 +1306,68 @@ fn normal_static_publication_follows_local_edits_without_graph_reconstruction() 
     assert_eq!(empty.candidates.len(), 1);
     assert!(empty.candidates[0].records.is_empty());
     assert!(empty.candidates[0].portable.is_empty());
+    Ok(())
+}
+
+/// Publication bounds count only the calls a selected candidate owns or receives, so calls
+/// of a neighbour in the same file never refuse an empty adjacency.
+#[test]
+fn edge_bounds_follow_candidate_and_direction_selection() -> TestResult {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        mcp_edges::{EdgesInclude, SymbolEdgesResult},
+        read::TraversalDirection,
+        symbol_read::SymbolCandidatesParams,
+    };
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export function lonely() {}\nexport function first() {}\n\
+         export function busy() { first(); first(); first(); }\n",
+    )?;
+    let service = ReadService::build(
+        directory.path(),
+        WorkspaceIndexLimits::default().with_edges(2)?,
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+        HistoryConfiguration::default(),
+    )?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let read = |name: &str, direction| -> TestResult<SymbolEdgesResult> {
+        let request: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
+            "fqdn": format!("rift://symbol/typescript/index#{name}")
+        }))?;
+        Ok(service.symbol_edges_in_context(
+            &request,
+            &[direction],
+            EdgesInclude::default(),
+            true,
+            &context,
+        )?)
+    };
+    for direction in [TraversalDirection::In, TraversalDirection::Out] {
+        let SymbolEdgesResult::Candidates { candidates, .. } = read("lonely", direction)? else {
+            return Err(format!("lonely {direction:?} answers its candidate").into());
+        };
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| candidate.edges.is_empty())
+        );
+    }
+    assert!(matches!(
+        read("busy", TraversalDirection::Out)?,
+        SymbolEdgesResult::Unavailable {
+            reason: SymbolUnavailableReason::ResultBound,
+            ..
+        }
+    ));
     Ok(())
 }

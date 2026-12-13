@@ -52,7 +52,7 @@ fn static_calls(index: &WorkspaceIndex, symbol: &str) -> rift_provider::Occurren
         kinds: BTreeSet::from([EdgeKind::Calls]),
     };
     let publication = index
-        .static_call_publication(&context, &request.symbol.fqdn)
+        .static_call_publication(&context, &request.symbol, &[request.direction])
         .expect("publication");
     let catalog = index
         .symbol_candidates(&request.symbol.fqdn)

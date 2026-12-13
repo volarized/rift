@@ -544,6 +544,8 @@ pub enum SymbolUnavailableReason {
     CorruptPublication,
     /// Accepted facts do not cover this exact selection.
     InsufficientCoverage,
+    /// The read found nothing for this selection.
+    NoResultsFound,
     /// The requested captured view expired or was explicitly removed.
     ViewExpired,
     /// The captured view belongs to another workspace or scope mapping.

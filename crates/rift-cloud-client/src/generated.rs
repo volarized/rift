@@ -3303,6 +3303,8 @@ pub enum SymbolUnavailableReason {
     CorruptPublication,
     /// Accepted facts do not cover this exact selection.
     InsufficientCoverage,
+    /// The read found nothing for this selection.
+    NoResultsFound,
     /// The requested captured view expired or was explicitly removed.
     ViewExpired,
     /// The captured view belongs to another workspace or scope mapping.
@@ -3320,6 +3322,7 @@ impl core::fmt::Display for SymbolUnavailableReason {
             Self::ReadFailed => write!(f, "read_failed"),
             Self::CorruptPublication => write!(f, "corrupt_publication"),
             Self::InsufficientCoverage => write!(f, "insufficient_coverage"),
+            Self::NoResultsFound => write!(f, "no_results_found"),
             Self::ViewExpired => write!(f, "view_expired"),
             Self::ViewContext => write!(f, "view_context"),
             Self::ResultBound => write!(f, "result_bound"),
@@ -3339,6 +3342,7 @@ impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
             "read_failed" => Ok(SymbolUnavailableReason::ReadFailed),
             "corrupt_publication" => Ok(SymbolUnavailableReason::CorruptPublication),
             "insufficient_coverage" => Ok(SymbolUnavailableReason::InsufficientCoverage),
+            "no_results_found" => Ok(SymbolUnavailableReason::NoResultsFound),
             "view_expired" => Ok(SymbolUnavailableReason::ViewExpired),
             "view_context" => Ok(SymbolUnavailableReason::ViewContext),
             "result_bound" => Ok(SymbolUnavailableReason::ResultBound),
@@ -3353,6 +3357,7 @@ impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
                             "read_failed",
                             "corrupt_publication",
                             "insufficient_coverage",
+                            "no_results_found",
                             "view_expired",
                             "view_context",
                             "result_bound",

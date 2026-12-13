@@ -2043,6 +2043,14 @@ pub enum EdgeKind {
     Binds,
 }
 
+impl EdgeKind {
+    /// Every portable kind, in declaration order.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        <Self as strum::VariantArray>::VARIANTS
+    }
+}
+
 /// Longest revision spelling the wire accepts, in bytes; the accepted charset is ASCII, so
 /// the schema's `maxLength` counts the same units.
 pub const REVISION_ID_BYTES_MAX: usize = 128;

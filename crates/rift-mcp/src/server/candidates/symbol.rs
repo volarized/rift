@@ -207,8 +207,9 @@ fn source_revision(
         .transpose()
 }
 
-/// The revision this snapshot serves and the local source context of its candidate reads.
-fn local_scope(
+/// The revision this snapshot serves and the local source context of its candidate reads,
+/// with the resolver observations of its dependency context.
+pub(crate) fn local_scope(
     reads: &rift_server::ReadService,
 ) -> Result<
     (
@@ -218,7 +219,7 @@ fn local_scope(
     RiftError,
 > {
     use rift_protocol::{
-        context::{LocalContext, ResolverInputs},
+        context::LocalContext,
         identity::{SourceAddress, SourceNamespace, SourceTarget},
         revision::RevisionPoint,
     };
@@ -232,7 +233,12 @@ fn local_scope(
     if let RevisionPoint::Commit(commit) = served.point() {
         address = address.selector("revision", commit);
     }
-    let context = LocalContext::capture(address.build()?, ResolverInputs::default())
+    let inputs = reads
+        .dependency_context()
+        .resolver_inputs()
+        .cloned()
+        .unwrap_or_default();
+    let context = LocalContext::capture(address.build()?, inputs)
         .map_err(crate::global::publication_failure)?;
     Ok((served, context))
 }
@@ -334,28 +340,25 @@ fn edge_read(
     use rift_protocol::mcp_edges::SymbolEdgesResult;
     let (served, context) = local_scope(reads)?;
     let directions = params.directions();
-    let mut complete = true;
     let mut symbols = Vec::with_capacity(params.fqdn.as_slice().len());
     for fqdn in &params.fqdn {
         let request = params.candidate(fqdn);
-        let (answer, covered) =
-            match select_source(reads, &served, params.revision.as_ref(), request.clone())? {
-                Ok(request) => reads.symbol_edges_in_context(
-                    &request,
-                    &directions,
-                    params.include.unwrap_or_default(),
-                    publication_ready,
-                    &context,
-                )?,
-                Err(reason) => (SymbolEdgesResult::unavailable(&request, reason), false),
-            };
-        complete &= covered;
+        let answer = match select_source(reads, &served, params.revision.as_ref(), request.clone())?
+        {
+            Ok(request) => reads.symbol_edges_in_context(
+                &request,
+                &directions,
+                params.include.unwrap_or_default(),
+                publication_ready,
+                &context,
+            )?,
+            Err(reason) => SymbolEdgesResult::unavailable(&request, reason),
+        };
         symbols.push(answer);
     }
     Ok(EdgesResult {
         revision: served,
         symbols,
-        complete,
         warnings: Vec::new(),
     })
 }
@@ -586,10 +589,6 @@ mod tests {
         }));
         assert!(refused.is_err(), "the symbol read names no edges section");
         let answer = read_edges_of(&server, "known").await?;
-        assert!(
-            answer.complete,
-            "static analysis covers every call of the workspace"
-        );
         let candidate = only_candidate(&answer, "known")?;
         let helper = candidate
             .edges

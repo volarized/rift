@@ -160,11 +160,15 @@ impl OccurrencePublication {
         if records.len() > limits.contributions_per_provider_max() {
             return Err(SymbolUnavailableReason::ResultBound);
         }
+        let mut remaining = OCCURRENCE_PUBLICATION_BYTES_MAX;
         for row in &records {
             validate(row)?;
             if !coverage.contains_key(&row.provider) {
-                return Err(SymbolUnavailableReason::InsufficientCoverage);
+                return Err(SymbolUnavailableReason::CorruptPublication);
             }
+            let encoded = rift_protocol::message::encode_bounded(row, remaining)
+                .map_err(|_| SymbolUnavailableReason::ResultBound)?;
+            remaining -= encoded.len();
         }
         Ok(Self {
             records,
@@ -201,7 +205,7 @@ impl OccurrencePublication {
         }
         self.evidence
             .accept(evidence)
-            .map_err(|_| SymbolUnavailableReason::InsufficientCoverage)
+            .map_err(|_| SymbolUnavailableReason::CorruptPublication)
     }
 
     /// Selects exact candidate members before grouping, bounds and candidate paging.
@@ -291,20 +295,13 @@ impl OccurrencePublication {
             .iter()
             .map(|(identity, members)| (OccurrenceCandidate::from(*identity), (*identity, members)))
             .collect::<BTreeMap<_, _>>();
-        let mut claims = BTreeMap::<(String, String), BTreeMap<Vec<u8>, &StoredOccurrence>>::new();
         let mut remaining = OCCURRENCE_PUBLICATION_BYTES_MAX;
-        for row in self
-            .records
-            .iter()
-            .filter(|row| applicable_row(row, context, request))
-        {
-            let encoded =
-                rift_protocol::message::encode_bounded(row, OCCURRENCE_PUBLICATION_BYTES_MAX)
-                    .map_err(|_| SymbolUnavailableReason::ResultBound)?;
-            claims
-                .entry(physical_key(row, context)?)
-                .or_default()
-                .insert(encoded.clone(), row);
+        let applicable = || {
+            self.records
+                .iter()
+                .filter(|row| applicable_row(row, context, request))
+        };
+        for row in applicable() {
             let endpoint = match request.direction {
                 TraversalDirection::In => Some(&row.target.candidate),
                 TraversalDirection::Out => row.owner.as_ref().map(|owner| &owner.candidate),
@@ -312,36 +309,36 @@ impl OccurrencePublication {
             let Some((identity, members)) = endpoint.and_then(|key| members.get(key)) else {
                 continue;
             };
-            if request.direction == TraversalDirection::In
-                && request.symbol.source.is_some()
-                && row.target.source.is_none()
-            {
-                return Err(SymbolUnavailableReason::InsufficientCoverage);
-            }
             if selected_row(row, identity, members, request) {
                 retain_record(
                     rows.entry(OccurrenceCandidate::from(*identity))
                         .or_default(),
-                    &encoded,
                     row,
                     true,
                     &mut remaining,
                 )?;
             }
         }
-        for records in rows.values_mut() {
-            let mut selected = BTreeMap::<(String, String), BTreeSet<OccurrenceCandidate>>::new();
+        // Competing claims at a selected physical occurrence follow its selected records.
+        let mut physical = BTreeMap::<(String, String), BTreeMap<_, BTreeSet<_>>>::new();
+        for (candidate, records) in &rows {
             for (record, _) in records.values() {
-                selected
+                physical
                     .entry(physical_key(record, context)?)
+                    .or_default()
+                    .entry(candidate.clone())
                     .or_default()
                     .insert(record.target.candidate.clone());
             }
-            for (key, targets) in selected {
-                for (encoded, row) in &claims[&key] {
-                    if !targets.contains(&row.target.candidate) {
-                        retain_record(records, encoded, row, false, &mut remaining)?;
-                    }
+        }
+        for row in applicable() {
+            let Some(selected) = physical.get(&physical_key(row, context)?) else {
+                continue;
+            };
+            for (candidate, targets) in selected {
+                if !targets.contains(&row.target.candidate) {
+                    let records = rows.entry(candidate.clone()).or_default();
+                    retain_record(records, row, false, &mut remaining)?;
                 }
             }
         }
@@ -388,21 +385,23 @@ fn physical_key(
     ))
 }
 
+/// Retains `row` once under its encoded claim, charging the encoding before it is kept.
 fn retain_record(
     records: &mut OriginalRows,
-    key: &[u8],
     row: &StoredOccurrence,
     selected: bool,
     remaining: &mut usize,
 ) -> Result<(), SymbolUnavailableReason> {
-    if let Some((_, retained)) = records.get_mut(key) {
+    let key = rift_protocol::message::encode_bounded(row, OCCURRENCE_PUBLICATION_BYTES_MAX)
+        .map_err(|_| SymbolUnavailableReason::ResultBound)?;
+    if let Some((_, retained)) = records.get_mut(&key) {
         *retained |= selected;
         return Ok(());
     }
     *remaining = remaining
         .checked_sub(key.len())
         .ok_or(SymbolUnavailableReason::ResultBound)?;
-    records.insert(key.to_vec(), (row.clone(), selected));
+    records.insert(key, (row.clone(), selected));
     Ok(())
 }
 
