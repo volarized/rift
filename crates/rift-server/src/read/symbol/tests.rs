@@ -626,7 +626,7 @@ fn candidates_group_typescript_overloads_and_keep_source_metadata() -> TestResul
     else {
         return Err("established overload candidate".into());
     };
-    assert_eq!(pagination.total, 1);
+    assert_eq!(pagination.total, 3, "the page counts sources");
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].sources.len(), 3);
     assert!(

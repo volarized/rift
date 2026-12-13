@@ -3,7 +3,7 @@
 use rift_core::{ContributionReference, PortableSymbolFacts};
 use rift_protocol::{
     identity::{SourceAddress, SymbolAddress, SymbolFqdn},
-    read::{Pagination, SOURCE_READ_BYTES_MAX},
+    read::SOURCE_READ_BYTES_MAX,
     symbol_read::{
         CandidateSymbol, SYMBOL_MAX_RESULTS, SYMBOL_SOURCES_MAX, SymbolBinding, SymbolCandidate,
         SymbolCandidatesParams, SymbolCandidatesResult, SymbolSource, SymbolSourceInclude,
@@ -207,22 +207,13 @@ impl SymbolCandidateCatalog {
             return Err(SymbolUnavailableReason::ResultBound);
         }
         let selected = self.selected(request)?;
-        let pagination = Pagination::new(request.page, request.max_results, selected.len() as u64);
         let byte_limit = usize::try_from(SOURCE_READ_BYTES_MAX)
-            .map_err(|_| SymbolUnavailableReason::ResultBound)?;
-        let page_limit = usize::try_from(request.max_results)
             .map_err(|_| SymbolUnavailableReason::ResultBound)?;
         let candidates = selected
             .into_iter()
-            .skip(pagination.offset())
-            .take(page_limit)
             .map(|(identity, contributions)| project(identity, &contributions, request))
             .collect::<Result<Vec<_>, _>>()?;
-        let answer = SymbolCandidatesResult::Candidates {
-            fqdn: request.fqdn.clone(),
-            candidates,
-            pagination,
-        };
+        let answer = SymbolCandidatesResult::source_page(request, candidates);
         rift_protocol::message::encode_bounded(&answer, byte_limit)
             .map_err(|_| SymbolUnavailableReason::ResultBound)?;
         Ok(answer)
@@ -286,11 +277,16 @@ fn project(
     let documentation = request
         .include
         .contains(&SymbolSourceInclude::Documentation);
-    let mut sources = BTreeMap::<(String, String), SymbolSource>::new();
+    // Sources order by file, then by numeric range, so source pages follow the file.
+    let mut sources = BTreeMap::<(String, Option<(u64, u64)>, String), SymbolSource>::new();
     for contribution in contributions {
         let source = &contribution.source;
         let selected = sources
-            .entry((source.uri.to_string(), source.language.identity_segment()))
+            .entry((
+                source.uri.without_range().to_string(),
+                source.uri.range().map(|range| (range.start, range.end)),
+                source.language.identity_segment(),
+            ))
             .or_insert_with(|| SymbolSource {
                 uri: source.uri.clone(),
                 language: source.language.clone(),

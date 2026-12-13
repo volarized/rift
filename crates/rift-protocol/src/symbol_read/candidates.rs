@@ -115,11 +115,11 @@ pub struct SymbolCandidatesParams {
     /// Source metadata to include. Omitted requests addresses and language alone.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub include: BTreeSet<SymbolSourceInclude>,
-    /// Candidate count per page, at most 10,000.
+    /// Sources per page, at most 10,000.
     #[serde(default = "super::default_max_results")]
     #[schemars(range(min = 1_u64, max = SYMBOL_MAX_RESULTS))]
     pub max_results: u64,
-    /// One-based candidate page. Selection and bounds precede paging.
+    /// One-based source page. Selection and bounds precede paging.
     #[serde(default = "super::default_page")]
     #[schemars(range(min = 1_u64))]
     pub page: u64,
@@ -244,13 +244,13 @@ pub enum SymbolCandidatesResult {
         /// Independent candidates in deterministic order.
         #[schemars(length(max = SYMBOL_MAX_RESULTS))]
         candidates: Vec<SymbolCandidate>,
-        /// Candidate page and total after source and full binding selection.
+        /// Source page and source total after source and full binding selection.
         pagination: Pagination,
     },
 }
 
 impl SymbolCandidatesResult {
-    /// Checks the selected address, complete binding, source metadata and candidate page.
+    /// Checks the selected address, complete binding, source metadata and source page.
     #[must_use]
     pub fn is_valid_for_request(&self, request: &SymbolCandidatesParams) -> bool {
         match self {
@@ -265,7 +265,13 @@ impl SymbolCandidatesResult {
                     && (1..=SYMBOL_MAX_RESULTS).contains(&request.max_results)
                     && pagination
                         == &Pagination::new(request.page, request.max_results, pagination.total)
-                    && u64::try_from(candidates.len()).ok()
+                    && u64::try_from(
+                        candidates
+                            .iter()
+                            .map(|candidate| candidate.sources.len())
+                            .sum::<usize>(),
+                    )
+                    .ok()
                         == Some(
                             pagination
                                 .total
@@ -296,6 +302,46 @@ impl SymbolCandidatesResult {
                             })
                     })
             }
+        }
+    }
+
+    /// Pages the sources of `candidates`, in order, by the request's page and
+    /// `max_results`. A candidate whose sources span two pages appears on both with the
+    /// sources of each page; the total counts sources.
+    #[must_use]
+    pub fn source_page(request: &SymbolCandidatesParams, candidates: Vec<SymbolCandidate>) -> Self {
+        let total = candidates
+            .iter()
+            .map(|candidate| candidate.sources.len())
+            .sum::<usize>();
+        let pagination = Pagination::new(request.page, request.max_results, total as u64);
+        let mut skipped = pagination.offset();
+        let mut remaining = usize::try_from(request.max_results).unwrap_or(usize::MAX);
+        let mut page = Vec::new();
+        for mut candidate in candidates {
+            let count = candidate.sources.len();
+            if skipped >= count {
+                skipped -= count;
+                continue;
+            }
+            if remaining == 0 {
+                break;
+            }
+            let taken = (count - skipped).min(remaining);
+            candidate.sources = candidate
+                .sources
+                .into_iter()
+                .skip(skipped)
+                .take(taken)
+                .collect();
+            skipped = 0;
+            remaining -= taken;
+            page.push(candidate);
+        }
+        Self::Candidates {
+            fqdn: request.fqdn.clone(),
+            candidates: page,
+            pagination,
         }
     }
 
@@ -341,6 +387,60 @@ mod tests {
         let mixed = serde_json::json!({"fqdn":address,"candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0},"outcome":"unavailable","reason":"selection"});
         assert!(!validator.is_valid(&mixed));
         assert!(serde_json::from_value::<SymbolCandidatesResult>(mixed).is_err());
+    }
+
+    /// A candidate of `count` sources, each one byte of `path`.
+    fn candidate(name: &str, path: &str, count: u64) -> SymbolCandidate {
+        serde_json::from_value(serde_json::json!({
+            "symbol": {"fqdn": "rift://symbol/typescript/app#parse", "name": name, "kind": "function"},
+            "sources": (0..count).map(|start| serde_json::json!({
+                "uri": format!("rift://source?namespace=local&path={path}#{start}-{}", start + 1),
+                "language": "typescript",
+                "origin": {"source_kind": "authored"}
+            })).collect::<Vec<_>>()
+        }))
+        .expect("candidate")
+    }
+
+    #[test]
+    fn source_pages_continue_over_candidates_without_overlap() {
+        let mut request: SymbolCandidatesParams = serde_json::from_value(
+            serde_json::json!({"fqdn": "rift://symbol/typescript/app#parse", "max_results": 4}),
+        )
+        .expect("request");
+        let candidates = vec![
+            candidate("first", "a.ts", 3),
+            candidate("second", "b.ts", 3),
+        ];
+        let mut read = Vec::new();
+        for page in 1..=3 {
+            request.page = page;
+            let answer = SymbolCandidatesResult::source_page(&request, candidates.clone());
+            assert!(answer.is_valid_for_request(&request), "{answer:?}");
+            let SymbolCandidatesResult::Candidates {
+                candidates: paged,
+                pagination,
+                ..
+            } = answer
+            else {
+                panic!("source page");
+            };
+            assert_eq!(pagination, Pagination::new(page, 4, 6));
+            read.push(
+                paged
+                    .iter()
+                    .map(|candidate| (candidate.symbol.name.clone(), candidate.sources.len()))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(
+            read,
+            [
+                vec![("first".to_owned(), 3), ("second".to_owned(), 1)],
+                vec![("second".to_owned(), 2)],
+                Vec::new(),
+            ]
+        );
     }
 
     #[test]

@@ -376,8 +376,12 @@ fn typescript_enum_sources_and_namespace_keep_one_candidate_after_source_selecti
             panic!("enum candidate");
         };
         assert_eq!(candidates.len(), 1, "namespace={namespace}");
-        assert_eq!(pagination.total, 1);
         assert_eq!(candidates[0].sources.len(), if namespace { 3 } else { 2 });
+        assert_eq!(
+            pagination.total,
+            if namespace { 3 } else { 2 },
+            "the page counts sources"
+        );
         let rows = index_rows(&index, &request.fqdn);
         let identities = selected_identities(&rows, &request);
         assert_eq!(identities.len(), 1);
