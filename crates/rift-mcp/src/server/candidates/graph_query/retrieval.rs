@@ -333,12 +333,7 @@ pub(crate) fn retrieval_coverage_for<'warning>(
         if !incomplete_retrieval(warning) {
             continue;
         }
-        if current
-            && matches!(
-                warning,
-                ReadWarning::LocalIndexPreparing { .. } | ReadWarning::PatternIndexPreparing { .. }
-            )
-        {
+        if current && matches!(warning, ReadWarning::PatternIndexPreparing { .. }) {
             preparing = true;
         } else {
             incomplete = true;
@@ -373,7 +368,6 @@ fn incomplete_retrieval(warning: &ReadWarning) -> bool {
     matches!(
         warning,
         ReadWarning::StaleIndex { .. }
-            | ReadWarning::LocalIndexPreparing { .. }
             | ReadWarning::LexicalRankingUnavailable { .. }
             | ReadWarning::PatternIndexPreparing { .. }
             | ReadWarning::HistoryStoreFilling { .. }

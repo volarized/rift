@@ -63,16 +63,9 @@ impl ReadService {
     pub fn symbol_candidates(
         &self,
         request: &rift_protocol::symbol_read::SymbolCandidatesParams,
-        ready: bool,
         context: &rift_protocol::context::LocalContext,
     ) -> Result<rift_protocol::symbol_read::SymbolCandidatesResult, RiftError> {
         use rift_protocol::symbol_read::{SymbolCandidatesResult, SymbolUnavailableReason};
-        if !ready {
-            return Ok(SymbolCandidatesResult::unavailable(
-                request,
-                SymbolUnavailableReason::IndexPreparing,
-            ));
-        }
         self.accept_revision(request.revision.as_ref())?;
         let catalog = match self.index.symbol_candidates(&request.fqdn) {
             Ok(catalog) => catalog,

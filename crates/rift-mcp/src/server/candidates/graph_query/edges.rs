@@ -1208,9 +1208,7 @@ impl<'request> AdjacencyWalk<'request> {
             .server
             .blocking
             .run("local reverse caller seeds", move || {
-                capture
-                    .local_search_view_input(true)?
-                    .semantic_seeds(maximum)
+                capture.local_search_view_input()?.semantic_seeds(maximum)
             })
             .await?;
         let deadline = self.deadline.graph_walk_end(self.resolved.capture_elapsed);

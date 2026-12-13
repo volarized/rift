@@ -2950,12 +2950,6 @@ pub struct ReadWarning {
     /// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
     /// lowercase hex characters, and the serial moves on each publication that changes a file.
     pub captured_tree_revision: Option<String>,
-    /// Selected workspace files whose capture and analysis have finished.
-    pub prepared: Option<u64>,
-    /// Selected workspace files, once discovery has finished.
-    pub total: Option<u64>,
-    /// A duration: an integer magnitude with a required unit suffix `ms`, `s`, `m`, `h`, or `d`.
-    pub ready_in: Option<String>,
     /// Terms and quoted phrases the query was cut to: the server's bound on one
     /// parsed query.
     pub terms_max: Option<u64>,
@@ -2968,6 +2962,11 @@ pub struct ReadWarning {
     pub matches_per_file: Option<u64>,
     /// The files cut at the bound.
     pub files: Option<Vec<String>>,
+    /// Rows of stored file text the trigram index holds: one per file, or one per
+    /// chunk of a file split under `[search.text]`.
+    pub prepared: Option<u64>,
+    /// Rows of stored file text the store holds.
+    pub total: Option<u64>,
     /// The files past `max_chunk` the request's `paths` reach.
     pub skipped: Option<u64>,
     /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
@@ -3044,8 +3043,6 @@ impl<'de> serde::Deserialize<'de> for SyntaxFramework {
 /// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
 /// lowercase hex characters, and the serial moves on each publication that changes a file.
 pub type TreeRevision = String;
-/// A duration: an integer magnitude with a required unit suffix `ms`, `s`, `m`, `h`, or `d`.
-pub type Duration = String;
 /// Bounded classes a global API failure can carry in a read warning.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum GlobalFailureClass {

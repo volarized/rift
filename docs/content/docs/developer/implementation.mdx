@@ -586,10 +586,9 @@ is `context`. That context knows none of its inputs, so the next change to any f
 takes as input reads it again: a manifest or lockfile a resolver claims, or a standard library
 pin at the workspace root such as `rust-toolchain.toml` or `.python-version`.
 
-`search` and `symbols` use the declarations already prepared. The server logs
-[`local_index_preparing`](/docs/mcp#reads) until the selected local scope is
-complete, including for an exact read that already found a declaration. A syntax query returns unavailable
-while source preparation is incomplete.
+Every read waits for the initial preparation to publish the complete index, within
+`[server] readiness_timeout`. When the wait ends first, the read fails with `read_unavailable`
+and reports the indexing progress the CLI shows; no read answers from part of the sources.
 
 Static calls, references, and containment resolve across files. A publication of a part of the
 sources leaves that pass out: it holds no static edge and reports unavailable static call coverage

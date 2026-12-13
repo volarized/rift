@@ -26,12 +26,12 @@ impl RiftMcp {
                 .as_ref()
                 .and_then(rift_protocol::revision::Revision::git_revision);
             let answer = if git.is_some() {
-                self.read_at(git, move |reads| candidate_read(reads, &params, true))
+                self.read_at(git, move |reads| candidate_read(reads, &params))
                     .await?
             } else {
                 let deadline = self.request_deadline().await;
                 let resolved = self
-                    .published_or_preparing(super::wire::ErrorPhase::Read, deadline)
+                    .published_workspace(super::wire::ErrorPhase::Read, deadline)
                     .await?;
                 let resolved = self.with_known_dependency_context(resolved, deadline).await;
                 self.symbols_in_publication(&resolved, params).await?
@@ -46,11 +46,8 @@ impl RiftMcp {
         resolved: &super::super::ResolvedWorkspace,
         params: SymbolsParams,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
-        let ready = resolved.published.preparation.is_none();
-        self.current_tree_read(resolved, !resolved.verified_current, move |reads| {
-            candidate_read(reads, &params, ready)
-        })
-        .await
+        self.current_tree_read(resolved, move |reads| candidate_read(reads, &params))
+            .await
     }
 
     /// Reads the edges of each requested symbol from one selected revision, in request order,
@@ -492,7 +489,6 @@ fn source_revision(
 fn candidate_read(
     reads: &rift_server::ReadService,
     params: &SymbolsParams,
-    publication_ready: bool,
 ) -> Result<SymbolsResult, RiftError> {
     use rift_protocol::{
         identity::{SourceAddress, SourceNamespace},
@@ -554,7 +550,7 @@ fn candidate_read(
                 }
                 request.source = Some(normalized.build()?);
             }
-            reads.symbol_candidates(&request, publication_ready, &context)
+            reads.symbol_candidates(&request, &context)
         })
         .collect::<Result<Vec<_>, RiftError>>()?;
     Ok(SymbolsResult {
@@ -589,7 +585,7 @@ mod tests {
     use super::*;
     use crate::server::{BlockingExecutor, ResolvedWorkspace, StaleIndexReason, ToolFailure};
     use rift_index::{PathChanges, WorkspaceIndexLimits};
-    use rift_protocol::symbol_read::{SymbolCandidatesResult, SymbolUnavailableReason};
+    use rift_protocol::symbol_read::SymbolCandidatesResult;
     use serde_json::json;
     use std::future::{Future as _, poll_fn};
     use std::sync::Arc;
@@ -666,7 +662,6 @@ mod tests {
         let current = server
             .published_workspace(phase, server.request_deadline().await)
             .await?;
-        assert!(current.verified_current);
         assert!(current.stale.is_none());
         assert!(current.published.preparation.is_none());
         let params = request()?;
@@ -733,7 +728,6 @@ mod tests {
         };
         let stale =
             ResolvedWorkspace::stale(publication, &captured, None, &reason, phase, Duration::ZERO)?;
-        assert!(!stale.verified_current);
         assert!(stale.stale.is_none());
         std::fs::write(
             directory.path().join("index.ts"),
@@ -940,9 +934,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flows_during_preparation_refuse_with_missing_coverage() -> TestResult {
+    async fn flows_during_preparation_fail_once_the_readiness_timeout_ends() -> TestResult {
         let directory = tempfile::tempdir()?;
-        crate::server::hermetic_workspace(directory.path(), "")?;
+        crate::server::hermetic_workspace(
+            directory.path(),
+            "[server]\nreadiness_timeout = \"1s\"\n",
+        )?;
         std::fs::write(
             directory.path().join("index.ts"),
             "export function leaf() { return 1; }\nexport function caller() { return leaf(); }\n",
@@ -956,11 +953,11 @@ mod tests {
         assert_eq!(server.read_flows(params.clone()).await?.0.flows.len(), 1);
         server.publish_preparing_fixture().await?;
         let Err(ToolFailure::Registered(failure, _)) = server.read_flows(params).await else {
-            return Err("preparation must refuse an unready walk, never answer no flow".into());
+            return Err("preparation must fail the walk, never answer no flow".into());
         };
         assert_eq!(
             failure.registered().slug(),
-            errors::server::search_coverage_unavailable::SLUG
+            errors::server::read_unavailable::SLUG
         );
         Ok(())
     }
@@ -1002,16 +999,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preparing_exact_read_keeps_its_typed_response() -> TestResult {
+    async fn an_exact_read_during_preparation_fails_after_the_readiness_timeout() -> TestResult {
         let (_directory, assembled) = crate::server::tests::starting_fixture().await?;
-        let result = read_one(&assembled.server, request()?).await?;
-        assert!(matches!(
-            result,
-            SymbolCandidatesResult::Unavailable {
-                reason: SymbolUnavailableReason::IndexPreparing,
-                ..
-            }
-        ));
+        let Err(ToolFailure::Registered(failure, _)) =
+            read_one(&assembled.server, request()?).await
+        else {
+            return Err("a read during preparation fails once the readiness timeout ends".into());
+        };
+        assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
         Ok(())
     }
 

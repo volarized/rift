@@ -354,6 +354,11 @@ which details to include automatically with `include`:
 As the agents edit the codebase, rift watches the project files and updates the local index
 when they change, so the next read can use the new code.
 
+While the server builds its first index, a read waits for it for up to
+[`readiness_timeout`](/docs/developer/configuration#server), 10 seconds by default. If the index
+is still being built when that time ends, the read fails with the indexing progress, and the
+agent can send the same request again later.
+
 `search` also reaches collected package and runtime facts. `symbols` selects candidates through
 their public address, source and binding. Edits to project source update the local index.
 See [Index](/docs/developer/architecture#index) for local updates.
@@ -398,8 +403,8 @@ changes and the index serves another tree, the server refuses that read with
 </Accordion>
 <Accordion title="Errors" id="errors">
 
-Text starts with a short error heading and explains the failure. If indexing is in progress,
-the message says when to try again.
+Text starts with a short error heading and explains the failure. If the index is still being
+built, the message reports how far indexing has come.
 
 The [error registry](/docs/developer/errors) describes how failures travel and lists registered
 errors.

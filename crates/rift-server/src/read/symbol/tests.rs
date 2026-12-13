@@ -150,11 +150,11 @@ fn candidate_pages_after_edit_match_cold_pages_without_building_lexical_units() 
     for page in 1..=2 {
         params.page = page;
         cold_params.page = page;
-        let answer = edited.symbol_candidates(&params, true, &edited.local_context()?)?;
+        let answer = edited.symbol_candidates(&params, &edited.local_context()?)?;
         assert!(matches!(answer, SymbolCandidatesResult::Candidates { .. }));
         assert_eq!(
             answer,
-            cold.symbol_candidates(&cold_params, true, &cold.local_context()?)?
+            cold.symbol_candidates(&cold_params, &cold.local_context()?)?
         );
     }
     assert!(
@@ -182,7 +182,6 @@ fn a_tree_revision_the_service_no_longer_serves_refuses() -> TestResult {
     assert!(matches!(
         service.symbol_candidates(
             &open_candidates(Some(served.clone()))?,
-            true,
             &service.local_context()?
         )?,
         SymbolCandidatesResult::Candidates { .. }
@@ -196,7 +195,6 @@ fn a_tree_revision_the_service_no_longer_serves_refuses() -> TestResult {
     let refused = service
         .symbol_candidates(
             &open_candidates(Some(other.clone()))?,
-            true,
             &service.local_context()?,
         )
         .expect_err("another tree is not served");
@@ -624,7 +622,7 @@ fn candidates_group_typescript_overloads_and_keep_source_metadata() -> TestResul
         candidates,
         pagination,
         ..
-    } = service.symbol_candidates(&request, true, &service.local_context()?)?
+    } = service.symbol_candidates(&request, &service.local_context()?)?
     else {
         return Err("established overload candidate".into());
     };
@@ -649,7 +647,7 @@ fn candidates_group_typescript_overloads_and_keep_source_metadata() -> TestResul
     let SymbolCandidatesResult::Candidates {
         candidates: selected,
         ..
-    } = service.symbol_candidates(&request, true, &service.local_context()?)?
+    } = service.symbol_candidates(&request, &service.local_context()?)?
     else {
         return Err("source-selected overload candidate".into());
     };
@@ -673,7 +671,7 @@ fn candidates_keep_extensionless_addresses_independent_and_distinguish_absence()
     let mut request: SymbolCandidatesParams =
         serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/typescript/index#open"}))?;
     let SymbolCandidatesResult::Candidates { candidates, .. } =
-        service.symbol_candidates(&request, true, &service.local_context()?)?
+        service.symbol_candidates(&request, &service.local_context()?)?
     else {
         return Err("independent candidates".into());
     };
@@ -689,15 +687,8 @@ fn candidates_keep_extensionless_addresses_independent_and_distinguish_absence()
     request.fqdn =
         rift_protocol::identity::SymbolAddress::parse("rift://symbol/typescript/index#absent")?;
     assert!(
-        matches!(service.symbol_candidates(&request, true, &service.local_context()?)?,SymbolCandidatesResult::Candidates {candidates,..} if candidates.is_empty())
+        matches!(service.symbol_candidates(&request, &service.local_context()?)?,SymbolCandidatesResult::Candidates {candidates,..} if candidates.is_empty())
     );
-    assert!(matches!(
-        service.symbol_candidates(&request, false, &service.local_context()?)?,
-        SymbolCandidatesResult::Unavailable {
-            reason: SymbolUnavailableReason::IndexPreparing,
-            ..
-        }
-    ));
     Ok(())
 }
 
@@ -714,7 +705,7 @@ fn candidates_merge_interfaces_with_functions_but_keep_aliases_independent() -> 
             serde_json::json!({"fqdn":format!("rift://symbol/typescript/index#{name}")}),
         )?;
         let SymbolCandidatesResult::Candidates { candidates, .. } =
-            service.symbol_candidates(&request, true, &service.local_context()?)?
+            service.symbol_candidates(&request, &service.local_context()?)?
         else {
             return Err("established TypeScript candidates".into());
         };
@@ -736,7 +727,7 @@ fn candidates_merge_typescript_namespaces_and_keep_independent_values() -> TestR
             serde_json::json!({"fqdn":format!("rift://symbol/typescript/index#{name}")}),
         )?;
         let SymbolCandidatesResult::Candidates { candidates, .. } =
-            service.symbol_candidates(&request, true, &service.local_context()?)?
+            service.symbol_candidates(&request, &service.local_context()?)?
         else {
             return Err("TypeScript candidates".into());
         };

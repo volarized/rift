@@ -161,23 +161,19 @@ fn validate_candidate_query(params: &SearchParams) -> Result<(), ToolFailure> {
     Ok(())
 }
 
+/// The refusal of a search that needs a ready ranking while the lexical commit of its tree
+/// is still pending.
 fn preparing_candidates(
     resolved: &super::ResolvedWorkspace,
     warnings: &[ReadWarning],
     lexical_commit_pending: bool,
 ) -> Option<rift_protocol::search_read::SearchUnavailable> {
-    let warning = resolved
-        .published
-        .preparation
-        .as_ref()
-        .and_then(crate::validation::LocalIndexPreparation::warning);
-    if warning.is_none() && !lexical_commit_pending {
+    if !lexical_commit_pending {
         return None;
     }
     let mut answer_warnings = warnings.to_vec();
     answer_warnings.extend(resolved.stale.clone());
     answer_warnings.extend(resolved.context_pending.clone());
-    answer_warnings.extend(warning);
     Some(rift_protocol::search_read::SearchUnavailable::Unavailable {
         reason: rift_protocol::symbol_read::SymbolUnavailableReason::IndexPreparing,
         view: None,
@@ -335,7 +331,6 @@ impl RiftMcp {
     async fn current_captured_read<Answer>(
         &self,
         resolved: &super::ResolvedWorkspace,
-        include_local_preparation: bool,
         operation: impl FnOnce(
             &rift_server::ReadService,
             Vec<ReadWarning>,
@@ -357,15 +352,6 @@ impl RiftMcp {
         let mut warnings = Vec::new();
         warnings.extend(resolved.stale.clone());
         warnings.extend(resolved.context_pending.clone());
-        if include_local_preparation {
-            warnings.extend(
-                resolved
-                    .published
-                    .preparation
-                    .as_ref()
-                    .and_then(crate::validation::LocalIndexPreparation::warning),
-            );
-        }
         self.blocking
             .run("current workspace read", move || {
                 operation(&reads, warnings)
@@ -464,12 +450,11 @@ impl RiftMcp {
         }
         let answer = ranking.answer;
         let warnings = ranking.warnings;
-        let ready = resolved.published.preparation.is_none();
         let params = requested.params.clone();
         let (mut inputs, material) = self
-            .current_captured_read(&resolved, true, move |reads, capture_warnings| {
+            .current_captured_read(&resolved, move |reads, capture_warnings| {
                 let (mut inputs, material) =
-                    reads.search_candidate_view_input(&params, &answer, &references, ready)?;
+                    reads.search_candidate_view_input(&params, &answer, &references)?;
                 inputs.warnings.extend(capture_warnings.iter().cloned());
                 let material = material.with_warnings(capture_warnings)?;
                 Ok((inputs, material))
@@ -1194,51 +1179,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preparing_retries_allocate_no_candidates_then_capture_ready() -> TestResult {
+    async fn a_read_during_preparation_allocates_no_candidates_then_captures_ready() -> TestResult {
         let (_directory, assembled) = super::super::tests::starting_fixture().await?;
-        for attempt in 0..30 {
-            let answer = assembled
+        let refused = assembled
+            .server
+            .search_candidates_request(request()?)
+            .await
+            .expect_err("a read during preparation waits out the readiness timeout");
+        let super::ToolFailure::Registered(failure, _) = refused else {
+            return Err("the readiness refusal is registered".into());
+        };
+        assert_eq!(
+            failure.slug(),
+            super::errors::server::read_unavailable::SLUG
+        );
+        assert!(
+            assembled
                 .server
-                .search_candidates_request(request()?)
-                .await?;
-            let value = serde_json::to_value(&answer)?;
-            assert_eq!(value["outcome"], "unavailable");
-            assert_eq!(value["reason"], "index_preparing");
-            assert!(value.get("view").is_none());
-            assert!(value.get("results").is_none());
-            let warnings = value["warnings"].as_array().ok_or("candidate warnings")?;
-            assert!(
-                warnings
-                    .iter()
-                    .any(|warning| warning["code"] == "local_index_preparing")
-            );
-            assert!(
-                warnings
-                    .iter()
-                    .any(|warning| warning["code"] == "lexical_ranking_unavailable")
-            );
-            if attempt == 0 {
-                let params = serde_json::from_value(serde_json::json!({
-                    "query": "beacon", "scope": "local", "target": "symbol"
-                }))?;
-                let direct = assembled
-                    .server
-                    .graph_search(params, false)
-                    .await
-                    .map_err(|failure| format!("{failure:?}"))?
-                    .0;
-                assert_eq!(serde_json::to_value(direct)?, value);
-            }
-            assert!(
-                assembled
-                    .server
-                    .candidate_responses
-                    .bytes
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_empty()
-            );
-        }
+                .candidate_responses
+                .bytes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
         let initial = crate::validation::discover_initial_workspace(&assembled.context)
             .await?
             .ok_or("initial discovery was cancelled")?;

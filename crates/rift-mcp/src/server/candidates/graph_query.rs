@@ -85,16 +85,13 @@ impl RiftMcp {
         }
         let deadline = self.request_deadline().await;
         let resolved = self
-            .published_or_preparing(super::super::wire::ErrorPhase::Read, deadline)
+            .published_workspace(super::super::wire::ErrorPhase::Read, deadline)
             .await?;
         let resolved = self.with_known_dependency_context(resolved, deadline).await;
         resolved
             .published
             .configuration
             .accepted_for_tool(super::super::wire::ErrorPhase::Read)?;
-        if resolved.published.preparation.is_some() {
-            return Err(read_failure(edges::coverage_failure()));
-        }
         let reads = &resolved.published.reads;
         reads
             .accept_revision(params.revision.as_ref())
@@ -143,21 +140,9 @@ impl RiftMcp {
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
         .map_err(read_failure)?;
-        let resolved = match self
+        let resolved = self
             .published_workspace(super::super::wire::ErrorPhase::Read, deadline)
-            .await
-        {
-            Ok(resolved) => resolved,
-            Err(failure) => {
-                if let Some(preparing) = self.preparing_refusal(&failure).await
-                    && let Some(preparation) = &preparing.published.preparation
-                {
-                    let unavailable = QueryReadResult::Unavailable(preparation.unavailable());
-                    return Ok(Json(unavailable.into()));
-                }
-                return Err(failure);
-            }
-        };
+            .await?;
         let resolved = self.with_known_dependency_context(resolved, deadline).await;
         let Some(revision) = selected_query_revision(&resolved, &query, params.revision.as_ref())
             .map_err(read_failure)?
@@ -276,9 +261,6 @@ impl RiftMcp {
         deadline: RequestDeadline,
         requested_revision: Option<&rift_protocol::revision::Revision>,
     ) -> Result<Result<AcquiredGraph, SearchUnavailable>, ToolFailure> {
-        if let Some(preparation) = &resolved.published.preparation {
-            return Ok(Err(preparation.unavailable()));
-        }
         let mut selected = query.adjacency_selection();
         let local_semantics = if selected.is_none() || query.names_local_graph() {
             query.semantic_inventory()
@@ -801,7 +783,7 @@ impl AcquiredGraph {
         if !admits_acquired_edges(query, &acquired, &mut warnings) {
             return Ok(no_results_found(warnings).into());
         }
-        let input = reads.local_search_view_input(true)?;
+        let input = reads.local_search_view_input()?;
         let mut dataset = local_graph(query, limits, &reads, cancellation)?;
         let mut inventory = InventoryCoverage::Complete;
         if let Some(selected) = &selected {

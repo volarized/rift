@@ -53,7 +53,7 @@ async fn edge_inventories_keep_identified_pairs_beside_unestablished_captures() 
             answer.warnings
         );
     }
-    let input = published.reads.local_search_view_input(true)?;
+    let input = published.reads.local_search_view_input()?;
     assert!(!input.semantic_seeds(100)?.is_empty());
     assert!(input.semantic_seeds(1).is_err(), "seed bounds still apply");
     let (seeds, coverage) = input.inventory_seeds()?;

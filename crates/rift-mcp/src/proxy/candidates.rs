@@ -751,20 +751,16 @@ fn validate_preparing_response(
         view,
         warnings,
     } = answer;
+    let ranking_pending = require_ready_ranking
+        && warnings.iter().any(|warning| {
+            matches!(
+                warning,
+                rift_protocol::read::ReadWarning::LexicalRankingUnavailable { .. }
+            )
+        });
     if *reason != SymbolUnavailableReason::IndexPreparing
         || view.is_some()
-        || !warnings.is_empty()
-            && !warnings.iter().any(|warning| {
-                matches!(
-                    warning,
-                    rift_protocol::read::ReadWarning::LocalIndexPreparing { prepared, total, .. }
-                        if total.is_none_or(|total| *prepared < total)
-                ) || require_ready_ranking
-                    && matches!(
-                        warning,
-                        rift_protocol::read::ReadWarning::LexicalRankingUnavailable { .. }
-                    )
-            })
+        || !warnings.is_empty() && !ranking_pending
     {
         return Err(invalid("view", "captured search selector is unavailable"));
     }
@@ -969,13 +965,14 @@ mod tests {
             "outcome": "unavailable",
             "reason": "index_preparing",
             "warnings": [{
-                "code": "local_index_preparing", "prepared": 0,
-                "detail": "selected local files are still being prepared"
+                "code": "lexical_ranking_unavailable",
+                "detail": "the lexical index is still committing"
             }]
         });
         let answer: rift_protocol::search_read::SearchUnavailable =
             serde_json::from_value(valid.clone()).expect("existing preparing outcome");
-        validate_preparing_response(&answer, false).expect("warning matches preparing reason");
+        validate_preparing_response(&answer, true).expect("strict ranked producer");
+        assert!(validate_preparing_response(&answer, false).is_err());
         for field in ["results", "root", "unexpected"] {
             let mut invalid = valid.clone();
             invalid[field] = json!([]);
@@ -985,32 +982,17 @@ mod tests {
         wrong_reason["reason"] = json!("read_failed");
         let wrong_reason =
             &serde_json::from_value(wrong_reason).expect("existing read-failed outcome");
-        assert!(validate_preparing_response(wrong_reason, false).is_err());
+        assert!(validate_preparing_response(wrong_reason, true).is_err());
         let mut no_warning = valid.clone();
         no_warning["warnings"] = json!([]);
         let no_warning = serde_json::from_value(no_warning).expect("existing empty warnings");
         validate_preparing_response(&no_warning, false)
             .expect("typed outcome needs no diagnostics");
-        let mut complete_warning = valid.clone();
-        complete_warning["warnings"][0]["total"] = json!(0);
-        let complete_warning =
-            &serde_json::from_value(complete_warning).expect("existing complete progress fields");
-        assert!(validate_preparing_response(complete_warning, false).is_err());
-        let mut other_warning = valid.clone();
-        other_warning["warnings"][0]["code"] = json!("lexical_ranking_unavailable");
-        other_warning["warnings"][0]
-            .as_object_mut()
-            .expect("existing warning object")
-            .remove("prepared");
-        let other_warning =
-            &serde_json::from_value(other_warning).expect("existing lexical warning");
-        assert!(validate_preparing_response(other_warning, false).is_err());
-        validate_preparing_response(other_warning, true).expect("strict ranked producer");
         let mut with_view = valid;
         with_view["view"] =
             serde_json::to_value(captured().pools[0].view.clone()).expect("existing captured view");
         let with_view = serde_json::from_value(with_view).expect("existing selected view");
-        assert!(validate_preparing_response(&with_view, false).is_err());
+        assert!(validate_preparing_response(&with_view, true).is_err());
     }
 
     fn pool(backend: &str, root: &str, key: &str, expiry: &str) -> SearchCandidatePool {
