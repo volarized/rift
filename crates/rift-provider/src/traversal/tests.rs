@@ -1,0 +1,544 @@
+use std::collections::BTreeMap;
+
+use rift_protocol::{
+    identity::{SourceAddress, SymbolAddress, SymbolFqdn},
+    occurrence::{OccurrenceCandidate, OccurrenceOwner, OccurrenceTarget, StoredOccurrence},
+    read::{EdgeDerivation, EdgeKind, EdgeProvider, ExactKind},
+    symbol_read::{SymbolBinding, SymbolUnavailableReason},
+};
+
+use super::{
+    FlowEnd, FlowEvidence, FlowVisit, FlowWalk, FlowWalkLimits, VisitClaims, WalkStep, walk,
+};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const LIMITS: FlowWalkLimits = FlowWalkLimits {
+    steps_max: 9,
+    flows_max: 8,
+    visits_max: 64,
+    extensions_max: 1024,
+};
+
+fn source(path: &str, start: u64, end: u64) -> Result<SourceAddress, rift_error::RiftError> {
+    SourceAddress::parse(&format!(
+        "rift://source?namespace=local&project=local&worktree=local&path={path}#{start}-{end}"
+    ))
+}
+
+fn candidate(
+    name: &str,
+    binding: &[(&str, &str)],
+) -> Result<OccurrenceCandidate, Box<dyn std::error::Error>> {
+    let facts = binding
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect::<BTreeMap<_, _>>();
+    Ok(OccurrenceCandidate {
+        owner: SymbolFqdn::parse(&format!("rift://symbol/local/~/typescript/app#{name}"))?,
+        binding: SymbolBinding::new(facts)?,
+        provider: "syntax".to_owned(),
+        member: name.to_owned(),
+    })
+}
+
+/// The visit of `name` at its contribution `path` bytes `start..end`.
+fn visit(
+    name: &str,
+    path: &str,
+    start: u64,
+    end: u64,
+) -> Result<FlowVisit, Box<dyn std::error::Error>> {
+    bound_visit(name, &[], path, start, end)
+}
+
+fn bound_visit(
+    name: &str,
+    binding: &[(&str, &str)],
+    path: &str,
+    start: u64,
+    end: u64,
+) -> Result<FlowVisit, Box<dyn std::error::Error>> {
+    Ok(FlowVisit {
+        candidate: candidate(name, binding)?,
+        symbol: SymbolAddress::parse(&format!("rift://symbol/typescript/app#{name}"))?,
+        source: Some(source(path, start, end)?),
+        scope: None,
+    })
+}
+
+/// A resolved `calls` claim by `provider` at bytes `at` inside `owner`, reaching `target`.
+fn claim(
+    owner: &FlowVisit,
+    at: (u64, u64),
+    target: &FlowVisit,
+    provider: EdgeProvider,
+) -> Result<StoredOccurrence, Box<dyn std::error::Error>> {
+    let owner_source = owner.source.clone().ok_or("owner without source")?;
+    Ok(StoredOccurrence {
+        source: owner_source.with_range(rift_protocol::read::TextRange {
+            start: at.0,
+            end: at.1,
+        })?,
+        key: format!("use:{}", at.0),
+        owner: Some(OccurrenceOwner {
+            candidate: owner.candidate.clone(),
+            symbol: owner.symbol.clone(),
+            provider: owner.candidate.provider.clone(),
+            member: owner.candidate.member.clone(),
+            source: owner_source,
+        }),
+        target: OccurrenceTarget {
+            candidate: target.candidate.clone(),
+            symbol: target.symbol.clone(),
+            source: target.source.clone(),
+            scope: target.scope.clone(),
+        },
+        kind: ExactKind("calls".to_owned()),
+        kinds: vec![EdgeKind::Calls],
+        provider,
+        provider_revision: 1,
+        producer: None,
+        derivation: EdgeDerivation::Resolution,
+        confidence: None,
+    })
+}
+
+fn call(
+    owner: &FlowVisit,
+    at: (u64, u64),
+    target: &FlowVisit,
+) -> Result<StoredOccurrence, Box<dyn std::error::Error>> {
+    claim(owner, at, target, EdgeProvider::Static)
+}
+
+/// Claims served from memory; records every visit the walk asked about.
+#[derive(Default)]
+struct Claims {
+    records: Vec<StoredOccurrence>,
+    gaps: Vec<FlowVisit>,
+    asked: Vec<FlowVisit>,
+}
+
+impl FlowEvidence for Claims {
+    fn claims(&mut self, visit: &FlowVisit) -> Result<VisitClaims, SymbolUnavailableReason> {
+        self.asked.push(visit.clone());
+        Ok(VisitClaims {
+            records: self
+                .records
+                .iter()
+                .filter(|record| {
+                    record.owner.as_ref().map(|owner| &owner.candidate) == Some(&visit.candidate)
+                })
+                .cloned()
+                .collect(),
+            complete: !self.gaps.contains(visit),
+        })
+    }
+}
+
+fn end(visits: &[&FlowVisit]) -> FlowEnd {
+    FlowEnd {
+        candidates: visits.iter().map(|visit| visit.candidate.clone()).collect(),
+        source: None,
+    }
+}
+
+fn symbols(walk: &FlowWalk) -> Vec<Vec<String>> {
+    walk.flows
+        .iter()
+        .map(|flow| {
+            flow.iter()
+                .map(|step| step.visit.candidate.member.clone())
+                .collect()
+        })
+        .collect()
+}
+
+fn run(
+    claims: &mut Claims,
+    from: &FlowVisit,
+    to: &FlowEnd,
+    limits: FlowWalkLimits,
+) -> Result<FlowWalk, String> {
+    walk(vec![from.clone()], to, claims, limits).map_err(|reason| format!("{reason:?}"))
+}
+
+#[test]
+fn a_flow_records_each_step_and_the_exact_kind_that_reached_it() -> TestResult {
+    let button = visit("Button", "src/Button.tsx", 37, 127)?;
+    let label = visit("label", "src/label.ts", 0, 57)?;
+    let format = visit("formatLabel", "src/label.ts", 59, 130)?;
+    let mut claims = Claims {
+        records: vec![
+            call(&button, (107, 114), &label)?,
+            call(&label, (30, 49), &format)?,
+        ],
+        ..Claims::default()
+    };
+    let found = run(&mut claims, &button, &end(&[&format]), LIMITS)?;
+    assert!(found.complete);
+    assert_eq!(
+        found.flows,
+        vec![vec![
+            WalkStep {
+                visit: button,
+                kind: None
+            },
+            WalkStep {
+                visit: label,
+                kind: Some(ExactKind("calls".to_owned()))
+            },
+            WalkStep {
+                visit: format,
+                kind: Some(ExactKind("calls".to_owned()))
+            },
+        ]]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_recursive_symbol_returns_to_itself_and_the_walk_ends() -> TestResult {
+    let walker = visit("walk", "src/walk.ts", 0, 80)?;
+    let helper = visit("helper", "src/walk.ts", 90, 140)?;
+    let mut claims = Claims {
+        records: vec![
+            call(&walker, (20, 26), &walker)?,
+            call(&walker, (40, 48), &helper)?,
+            call(&helper, (100, 106), &walker)?,
+        ],
+        ..Claims::default()
+    };
+    let found = run(&mut claims, &walker, &end(&[&walker]), LIMITS)?;
+    assert!(found.complete);
+    assert_eq!(
+        symbols(&found),
+        vec![
+            vec!["walk".to_owned(), "walk".to_owned()],
+            vec!["walk".to_owned(), "helper".to_owned(), "walk".to_owned()]
+        ]
+    );
+    assert_eq!(
+        claims.asked.len(),
+        2,
+        "each reached visit is read once: {:?}",
+        claims.asked
+    );
+    Ok(())
+}
+
+#[test]
+fn an_exact_source_start_walks_only_that_contribution() -> TestResult {
+    let first = visit("parse", "src/parse.ts", 0, 50)?;
+    let second = visit("parse", "src/parse.ts", 60, 120)?;
+    let left = visit("left", "src/left.ts", 0, 20)?;
+    let right = visit("right", "src/right.ts", 0, 20)?;
+    let mut claims = Claims {
+        records: vec![
+            call(&first, (10, 15), &left)?,
+            call(&second, (70, 75), &right)?,
+        ],
+        ..Claims::default()
+    };
+    let to_right = run(&mut claims, &first, &end(&[&right]), LIMITS)?;
+    assert!(to_right.flows.is_empty());
+    assert!(to_right.complete, "a complete empty walk proves no flow");
+    let to_left = run(&mut claims, &first, &end(&[&left]), LIMITS)?;
+    assert_eq!(
+        symbols(&to_left),
+        vec![vec!["parse".to_owned(), "left".to_owned()]]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_exact_source_end_filters_established_paths() -> TestResult {
+    let caller = visit("main", "src/main.ts", 0, 90)?;
+    let first = visit("parse", "src/parse.ts", 0, 50)?;
+    let second = visit("parse", "src/parse.ts", 60, 120)?;
+    let mut claims = Claims {
+        records: vec![call(&caller, (10, 15), &first)?],
+        ..Claims::default()
+    };
+    let exact = FlowEnd {
+        source: second.source.clone(),
+        ..end(&[&second])
+    };
+    let found = run(&mut claims, &caller, &exact, LIMITS)?;
+    assert!(found.flows.is_empty());
+    assert!(found.complete);
+    let exact = FlowEnd {
+        source: first.source.clone(),
+        ..end(&[&first])
+    };
+    assert_eq!(run(&mut claims, &caller, &exact, LIMITS)?.flows.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn an_alias_step_keeps_its_exact_kind() -> TestResult {
+    let caller = visit("main", "src/main.ts", 0, 90)?;
+    let alias = visit("read", "src/index.ts", 0, 30)?;
+    let target = visit("read_impl", "src/read.ts", 0, 40)?;
+    let mut aliased = call(&alias, (5, 9), &target)?;
+    aliased.kind = ExactKind("aliases".to_owned());
+    aliased.kinds = vec![EdgeKind::Aliases];
+    let mut claims = Claims {
+        records: vec![call(&caller, (10, 14), &alias)?, aliased],
+        ..Claims::default()
+    };
+    let found = run(&mut claims, &caller, &end(&[&target]), LIMITS)?;
+    let kinds = found.flows[0]
+        .iter()
+        .map(|step| step.kind.as_ref().map(|kind| kind.0.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        vec![None, Some("calls".to_owned()), Some("aliases".to_owned())]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_closure_call_enters_only_the_closure_scope() -> TestResult {
+    let button = visit("Button", "src/Button.tsx", 0, 200)?;
+    let make = visit("makeLabel", "src/label.ts", 0, 100)?;
+    let closure = FlowVisit {
+        scope: Some(source("src/label.ts", 41, 70)?),
+        ..make.clone()
+    };
+    let label = visit("label", "src/label.ts", 110, 160)?;
+    let other = visit("other", "src/label.ts", 170, 190)?;
+    let mut claims = Claims {
+        records: vec![
+            call(&button, (20, 31), &make)?,
+            call(&button, (40, 52), &closure)?,
+            call(&make, (55, 62), &label)?,
+            call(&make, (80, 87), &other)?,
+        ],
+        ..Claims::default()
+    };
+    let to_label = run(&mut claims, &button, &end(&[&label]), LIMITS)?;
+    assert_eq!(
+        to_label.flows.len(),
+        2,
+        "the body and the closure both reach label"
+    );
+    assert!(to_label.flows.iter().any(|flow| flow[1].visit == closure));
+    let closure_end = FlowEnd {
+        source: closure.scope.clone(),
+        ..end(&[&make])
+    };
+    let into = run(&mut claims, &button, &closure_end, LIMITS)?;
+    assert_eq!(into.flows.len(), 1);
+    assert_eq!(into.flows[0][1].visit.scope, closure.scope);
+    let through_closure_to_other = run(&mut claims, &closure, &end(&[&other]), LIMITS)?;
+    assert!(
+        through_closure_to_other.flows.is_empty(),
+        "the closure scope does not hold other()"
+    );
+    assert!(through_closure_to_other.complete);
+    Ok(())
+}
+
+#[test]
+fn a_generator_resume_enters_the_body_its_call_created() -> TestResult {
+    let consumer = visit("consume", "src/consume.ts", 0, 100)?;
+    let generator = visit("items", "src/items.ts", 0, 80)?;
+    let body = FlowVisit {
+        scope: Some(source("src/items.ts", 20, 80)?),
+        ..generator.clone()
+    };
+    let fetch = visit("fetch", "src/fetch.ts", 0, 30)?;
+    let mut resume = call(&consumer, (40, 51), &body)?;
+    resume.kind = ExactKind("resumes".to_owned());
+    resume.kinds = Vec::new();
+    let mut claims = Claims {
+        records: vec![
+            call(&consumer, (10, 17), &generator)?,
+            resume,
+            call(&generator, (30, 37), &fetch)?,
+        ],
+        ..Claims::default()
+    };
+    let found = run(&mut claims, &consumer, &end(&[&fetch]), LIMITS)?;
+    assert!(found.complete);
+    assert!(
+        found
+            .flows
+            .iter()
+            .any(|flow| flow[1].kind == Some(ExactKind("resumes".to_owned()))),
+        "{:?}",
+        found.flows
+    );
+    Ok(())
+}
+
+#[test]
+fn a_parameter_call_follows_only_its_established_argument_binding() -> TestResult {
+    let caller = visit("main", "src/main.ts", 0, 90)?;
+    let apply = visit("apply", "src/apply.ts", 0, 40)?;
+    let label = visit("label", "src/label.ts", 0, 20)?;
+    let mut claims = Claims {
+        records: vec![
+            call(&caller, (10, 22), &apply)?,
+            call(&apply, (20, 23), &label)?,
+        ],
+        ..Claims::default()
+    };
+    let bound = run(&mut claims, &caller, &end(&[&label]), LIMITS)?;
+    assert_eq!(
+        symbols(&bound),
+        vec![vec![
+            "main".to_owned(),
+            "apply".to_owned(),
+            "label".to_owned()
+        ]]
+    );
+    let mut observed = call(&apply, (20, 23), &label)?;
+    observed.derivation = EdgeDerivation::Syntax;
+    claims.records[1] = observed;
+    let unbound = run(&mut claims, &caller, &end(&[&label]), LIMITS)?;
+    assert!(
+        unbound.flows.is_empty(),
+        "a syntax observation establishes no step"
+    );
+    assert!(!unbound.complete);
+    assert_eq!(unbound.stopped.len(), 1);
+    assert_eq!(unbound.stopped[0].visit, apply);
+    Ok(())
+}
+
+#[test]
+fn competing_provider_claims_stop_the_branch_without_reachability() -> TestResult {
+    let button = visit("Button", "src/Button.tsx", 0, 200)?;
+    let static_label = visit("label", "src/label.ts", 0, 57)?;
+    let lsp_label = visit("label", "src/label.tsx", 0, 57)?;
+    let mut claims = Claims {
+        records: vec![
+            claim(&button, (107, 114), &static_label, EdgeProvider::Static)?,
+            claim(&button, (107, 114), &lsp_label, EdgeProvider::Lsp)?,
+        ],
+        ..Claims::default()
+    };
+    let found = run(&mut claims, &button, &end(&[&static_label]), LIMITS)?;
+    assert!(found.flows.is_empty());
+    assert!(!found.complete);
+    assert_eq!(found.stopped.len(), 1);
+    assert_eq!(
+        found.stopped[0].claims.len(),
+        2,
+        "both competing claims are kept"
+    );
+    Ok(())
+}
+
+#[test]
+fn competing_bindings_of_one_address_stop_the_branch() -> TestResult {
+    let caller = visit("main", "src/main.ts", 0, 90)?;
+    let first = bound_visit("load", &[("python", "3.12")], "src/load.py", 0, 30)?;
+    let second = bound_visit("load", &[("python", "3.13")], "src/load.py", 0, 30)?;
+    let mut claims = Claims {
+        records: vec![
+            call(&caller, (10, 14), &first)?,
+            call(&caller, (10, 14), &second)?,
+        ],
+        ..Claims::default()
+    };
+    let found = run(&mut claims, &caller, &end(&[&first, &second]), LIMITS)?;
+    assert!(found.flows.is_empty());
+    assert!(!found.complete);
+    assert_eq!(found.stopped[0].claims.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn each_established_dispatch_target_supplies_a_branch() -> TestResult {
+    let caller = visit("speak_all", "src/main.rs", 0, 90)?;
+    let dog = visit("Dog.speak", "src/dog.rs", 0, 30)?;
+    let cat = visit("Cat.speak", "src/cat.rs", 0, 30)?;
+    let mut claims = Claims {
+        records: vec![
+            call(&caller, (10, 21), &dog)?,
+            call(&caller, (10, 21), &cat)?,
+        ],
+        ..Claims::default()
+    };
+    let found = run(&mut claims, &caller, &end(&[&dog, &cat]), LIMITS)?;
+    assert!(found.complete);
+    assert_eq!(found.flows.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn an_uncovered_visit_leaves_an_empty_walk_incomplete() -> TestResult {
+    let caller = visit("main", "src/main.ts", 0, 90)?;
+    let leaf = visit("leaf", "src/leaf.ts", 0, 20)?;
+    let mut claims = Claims {
+        gaps: vec![caller.clone()],
+        ..Claims::default()
+    };
+    let found = run(&mut claims, &caller, &end(&[&leaf]), LIMITS)?;
+    assert!(found.flows.is_empty());
+    assert!(!found.complete);
+    Ok(())
+}
+
+#[test]
+fn a_spent_visit_bound_interrupts_the_walk() -> TestResult {
+    let chain = [
+        visit("a", "src/chain.ts", 0, 50)?,
+        visit("b", "src/chain.ts", 100, 150)?,
+        visit("c", "src/chain.ts", 200, 250)?,
+        visit("d", "src/chain.ts", 300, 350)?,
+    ];
+    let records = vec![
+        call(&chain[0], (10, 15), &chain[1])?,
+        call(&chain[1], (110, 115), &chain[2])?,
+        call(&chain[2], (210, 215), &chain[3])?,
+    ];
+    let mut claims = Claims {
+        records,
+        ..Claims::default()
+    };
+    let to_last = end(&[&chain[3]]);
+    let full = run(&mut claims, &chain[0], &to_last, LIMITS)?;
+    assert_eq!(full.flows.len(), 1);
+    assert!(full.complete);
+    let visits = FlowWalkLimits {
+        visits_max: 2,
+        ..LIMITS
+    };
+    let interrupted = run(&mut claims, &chain[0], &to_last, visits)?;
+    assert!(interrupted.flows.is_empty());
+    assert!(!interrupted.complete, "an interrupted walk proves nothing");
+    let steps = FlowWalkLimits {
+        steps_max: 3,
+        ..LIMITS
+    };
+    let cut = run(&mut claims, &chain[0], &to_last, steps)?;
+    assert!(cut.flows.is_empty());
+    assert!(
+        !cut.complete,
+        "a step bound that cut a path leaves the walk incomplete"
+    );
+    Ok(())
+}
+
+#[test]
+fn heuristic_claims_establish_no_step() -> TestResult {
+    let caller = visit("main", "src/main.ts", 0, 90)?;
+    let leaf = visit("leaf", "src/leaf.ts", 0, 20)?;
+    let mut guessed = call(&caller, (10, 14), &leaf)?;
+    guessed.derivation = EdgeDerivation::Heuristic;
+    guessed.confidence = Some(0.9);
+    let mut claims = Claims {
+        records: vec![guessed],
+        ..Claims::default()
+    };
+    let found = run(&mut claims, &caller, &end(&[&leaf]), LIMITS)?;
+    assert!(found.flows.is_empty());
+    assert!(!found.complete);
+    Ok(())
+}
