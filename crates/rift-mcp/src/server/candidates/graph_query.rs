@@ -9,7 +9,7 @@ use rift_error::{RiftError, errors};
 use rift_protocol::query::{
     QueryAnswer, QueryConfiguration, QueryParams, QueryReadResult, QueryResult,
 };
-use rift_protocol::read::{Pagination, ReadWarning, SearchResult};
+use rift_protocol::read::{Pagination, ReadWarning, SearchHitTarget, SearchResult};
 use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::{CapturedView, SymbolUnavailableReason};
 use rift_search::sparql::{
@@ -263,7 +263,7 @@ impl RiftMcp {
         };
         let retrieved = match tokio::time::timeout_at(
             deadline.at(),
-            Box::pin(self.prepare_retrievals(&resolved, query, limits, deadline)),
+            Box::pin(self.prepare_retrievals(&resolved, query, limits)),
         )
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))??
@@ -309,40 +309,20 @@ impl RiftMcp {
         resolved: &super::super::ResolvedWorkspace,
         query: &GraphQuery,
         limits: GraphLimits,
-        deadline: RequestDeadline,
     ) -> Result<Result<Vec<AcquiredRetrieval>, SearchUnavailable>, ToolFailure> {
-        use edges::FlowAcquisition;
-
         let mut retrieved = Vec::new();
-        let mut acquisition = FlowAcquisition::new(self, resolved, limits, deadline);
         for selection in query.retrieval_requests() {
             let (result, publication) =
                 match Box::pin(self.query_retrieval(selection, limits)).await? {
                     Ok(result) => result,
                     Err(reason) => return Ok(Err(reason)),
                 };
-            let flows = if let Some(limit) = selection.flow_limit {
-                let ranked = result.as_ref();
-                let ranked_rows = ranked.results.len();
-                let flow_acquisition = &mut acquisition;
-                let acquired = rift_tracing::traced!(
-                    component = "search",
-                    operation = "search.flows.acquire",
-                    ranked_rows = ranked_rows,
-                    async move { Box::pin(flow_acquisition.acquire(ranked)).await }
-                )
-                .await;
-                match acquired {
-                    Ok(flows) => Some((limit, flows)),
-                    Err(error) if lacks_coverage(&error) => {
-                        return Ok(Err(unavailable(
-                            SymbolUnavailableReason::InsufficientCoverage,
-                        )));
-                    }
-                    Err(error) => return Err(read_failure(error)),
-                }
-            } else {
-                None
+            let flows = match selection.flow_limit {
+                Some(limit) => match Box::pin(self.ranked_flows(resolved, &result, limit)).await? {
+                    Ok(flows) => Some(flows),
+                    Err(reason) => return Ok(Err(unavailable(reason))),
+                },
+                None => None,
             };
             retrieved.push(AcquiredRetrieval {
                 result,
@@ -350,8 +330,43 @@ impl RiftMcp {
                 publication,
             });
         }
-        acquisition.validate().await.map_err(read_failure)?;
         Ok(Ok(retrieved))
+    }
+
+    /// Walks forward from the ranked symbols of one flow retrieval over the served snapshot.
+    async fn ranked_flows(
+        &self,
+        resolved: &super::super::ResolvedWorkspace,
+        ranked: &SearchResult,
+        limit: usize,
+    ) -> Result<Result<rift_search::sparql::QueryFlows, SymbolUnavailableReason>, ToolFailure> {
+        let mut seeds = Vec::new();
+        for hit in &ranked.results {
+            if let SearchHitTarget::Symbol { symbol } = &hit.hit
+                && let (Some(owner), Some(score)) = (&symbol.fqdn, hit.score)
+                && score.is_finite()
+                && score >= 0.0
+            {
+                seeds.push((owner.clone(), score));
+            }
+        }
+        if seeds.len() > rift_search::sparql::FLOW_SEEDS_MAX {
+            rift_tracing::warn!(
+                component = "search",
+                ranked = seeds.len(),
+                seeds = rift_search::sparql::FLOW_SEEDS_MAX,
+                "ranked flow walk admits only the strongest ranked symbols"
+            );
+            seeds.truncate(rift_search::sparql::FLOW_SEEDS_MAX);
+        }
+        let reads = Arc::clone(&resolved.published.reads);
+        self.blocking
+            .run("ranked flow walk", move || {
+                let (_, context) = super::symbol::local_scope(&reads)?;
+                Ok(reads.ranked_flows_in_context(&seeds, limit, &context))
+            })
+            .await
+            .map_err(read_failure)
     }
     async fn prepare_edges(
         &self,
@@ -458,7 +473,7 @@ struct AcquiredGraph {
 
 struct AcquiredRetrieval {
     result: Box<SearchResult>,
-    flows: Option<(usize, edges::AcquiredFlows)>,
+    flows: Option<rift_search::sparql::QueryFlows>,
     publication: rift_protocol::context::PublicationAgreement,
 }
 
@@ -471,49 +486,25 @@ fn accept_acquired_publications(
     let mut agreement = PublicationAgreement::default();
     let observations = std::iter::once(&acquired.publication)
         .chain(exact.map(|exact| &exact.publication))
-        .chain(retrieved.iter().flat_map(|retrieved| {
-            std::iter::once(&retrieved.publication).chain(
-                retrieved
-                    .flows
-                    .as_ref()
-                    .map(|(_, flows)| &flows.publication),
-            )
-        }));
+        .chain(retrieved.iter().map(|retrieved| &retrieved.publication));
     for observation in observations {
         agreement.join(observation)?;
     }
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProjectedRetrievals {
-    Complete,
-    Partial,
-    Unavailable,
-}
-
 fn project_retrievals(
     query: &GraphQuery,
-    retrieved: &mut [AcquiredRetrieval],
+    retrieved: &[AcquiredRetrieval],
     dataset: &mut rift_search::sparql::GraphDatasetBuilder,
-    warnings: &mut Vec<ReadWarning>,
-) -> Result<ProjectedRetrievals, RiftError> {
-    let mut coverage = ProjectedRetrievals::Complete;
+) -> Result<(), RiftError> {
     for (selection, entry) in query.retrieval_requests().iter().zip(retrieved) {
-        let Some((limit, flows)) = entry.flows.take() else {
-            dataset.insert_retrieval(selection, &entry.result)?;
-            continue;
-        };
-        let (flows, partial) = flows.finish(limit, warnings);
-        if partial {
-            if flows.paths.is_empty() || !query.admits_partial_rows() {
-                return Ok(ProjectedRetrievals::Unavailable);
-            }
-            coverage = ProjectedRetrievals::Partial;
+        match &entry.flows {
+            Some(flows) => dataset.insert_flows(selection, flows)?,
+            None => dataset.insert_retrieval(selection, &entry.result)?,
         }
-        dataset.insert_flows(selection, &flows)?;
     }
-    Ok(coverage)
+    Ok(())
 }
 
 fn project_local_endpoints(
@@ -730,7 +721,7 @@ impl AcquiredGraph {
             local_semantics,
             acquired,
             exact,
-            mut retrieved,
+            retrieved,
             configuration,
             mut warnings,
         } = self;
@@ -783,13 +774,9 @@ impl AcquiredGraph {
                 extend_warnings(&mut warnings, input.warnings()?);
             }
         }
-        let coverage = project_retrievals(query, &mut retrieved, &mut dataset, &mut warnings)?;
-        if coverage == ProjectedRetrievals::Unavailable {
-            return Ok(insufficient_coverage(warnings).into());
-        }
+        project_retrievals(query, &retrieved, &mut dataset)?;
         let partial = exact.as_ref().is_some_and(exact::ExactFacts::is_partial)
             || acquired.leaves_facts_out()
-            || coverage == ProjectedRetrievals::Partial
             || inventory == InventoryCoverage::Partial;
         if partial && !query.admits_partial_rows() && !query.admits_partial_witness() {
             return Ok(insufficient_coverage(warnings).into());

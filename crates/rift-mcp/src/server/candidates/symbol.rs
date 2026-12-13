@@ -155,7 +155,7 @@ fn source_revision(
 }
 
 /// The revision this snapshot serves and the local source context of its candidate reads.
-fn local_scope(
+pub(super) fn local_scope(
     reads: &rift_server::ReadService,
 ) -> Result<
     (

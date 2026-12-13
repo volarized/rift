@@ -141,6 +141,7 @@ fn end(visits: &[&FlowVisit]) -> FlowEnd {
     FlowEnd {
         candidates: visits.iter().map(|visit| visit.candidate.clone()).collect(),
         source: None,
+        leaves: false,
     }
 }
 
@@ -194,6 +195,32 @@ fn a_flow_records_each_step_and_the_exact_kind_that_reached_it() -> TestResult {
                 kind: Some(ExactKind("calls".to_owned()))
             },
         ]]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_leaf_end_lists_each_chain_to_its_last_established_step() -> TestResult {
+    let entry = visit("entry", "src/app.ts", 0, 40)?;
+    let left = visit("left", "src/app.ts", 41, 80)?;
+    let right = visit("right", "src/app.ts", 81, 120)?;
+    let finish = visit("finish", "src/app.ts", 121, 160)?;
+    let mut claims = Claims {
+        records: vec![
+            call(&entry, (10, 16), &left)?,
+            call(&entry, (20, 27), &right)?,
+            call(&left, (50, 58), &finish)?,
+        ],
+        ..Claims::default()
+    };
+    let leaves = FlowEnd {
+        leaves: true,
+        ..FlowEnd::default()
+    };
+    let found = run(&mut claims, &entry, &leaves, LIMITS)?;
+    assert_eq!(
+        symbols(&found),
+        vec![vec!["entry", "right"], vec!["entry", "left", "finish"]]
     );
     Ok(())
 }

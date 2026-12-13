@@ -104,6 +104,8 @@ pub struct FlowEnd {
     pub candidates: BTreeSet<OccurrenceCandidate>,
     /// Exact contribution or callable scope the end selects.
     pub source: Option<SourceAddress>,
+    /// Whether a flow also ends at a visit with no established hop, the last step of its chain.
+    pub leaves: bool,
 }
 
 impl FlowEnd {
@@ -116,6 +118,11 @@ impl FlowEnd {
                 || (visit.scope.is_none() && visit.source.as_ref() == Some(source))
         });
         candidate && source
+    }
+
+    /// Whether a flow reaching `node` ends there.
+    fn ends_at(&self, node: &Node) -> bool {
+        self.accepts(&node.visit) || (self.leaves && node.hops.is_empty())
     }
 }
 
@@ -426,7 +433,7 @@ impl Listing<'_> {
         let last = partial.nodes[partial.nodes.len() - 1];
         for hop in &self.reach.nodes[last].hops {
             let extended = partial.extended(hop);
-            if self.end.accepts(&self.reach.nodes[hop.to].visit) {
+            if self.end.ends_at(&self.reach.nodes[hop.to]) {
                 found.push(extended.steps(self.reach));
                 continue;
             }
@@ -486,7 +493,7 @@ fn reaching_end(reach: &Reach, end: &FlowEnd) -> BTreeSet<usize> {
         .nodes
         .iter()
         .enumerate()
-        .filter(|(_, node)| end.accepts(&node.visit))
+        .filter(|(_, node)| end.ends_at(node))
         .map(|(index, _)| index)
         .collect::<VecDeque<_>>();
     while let Some(index) = queue.pop_front() {

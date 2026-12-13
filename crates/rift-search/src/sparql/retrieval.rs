@@ -12,7 +12,11 @@ use spargebra::algebra::QueryExpression;
 use spargebra::term::{NamedNodePattern, TermPattern};
 
 use super::VOCABULARY_NAMESPACE;
-use crate::flow::FLOW_RANKED_ROWS_MAX;
+
+/// Most ranked symbols one flow service walks from.
+pub const FLOW_SEEDS_MAX: usize = 12;
+/// One ranked row more than the seeds a walk admits, so a cut is observable.
+const FLOW_RANKED_ROWS_MAX: u64 = FLOW_SEEDS_MAX as u64 + 1;
 
 const SEARCH_SERVICE: &str = "urn:rift:vocabulary:search";
 const FLOWS_SERVICE: &str = "urn:rift:vocabulary:flows";

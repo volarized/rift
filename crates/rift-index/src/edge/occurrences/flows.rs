@@ -235,6 +235,25 @@ impl<'index> StaticFlowEvidence<'index> {
             .collect())
     }
 
+    /// The visits of every contribution of the candidates `owner` names in this context, the
+    /// starts of a walk from a ranked symbol.
+    ///
+    /// # Errors
+    /// Returns the typed cause when the owner's language members cannot be read.
+    pub fn owner_visits(
+        &mut self,
+        owner: &rift_protocol::identity::SymbolFqdn,
+    ) -> Result<Vec<FlowVisit>, SymbolUnavailableReason> {
+        let members = self.members(&owner.language())?;
+        Ok(members
+            .candidates
+            .iter()
+            .filter(|(candidate, _)| &candidate.owner == owner)
+            .flat_map(|(_, positions)| positions.iter())
+            .map(|position| members.visit(*position, None))
+            .collect())
+    }
+
     /// The visits a source endpoint selects: the contributions at exactly that source, or the
     /// innermost contributions holding it as a callable scope.
     ///

@@ -26,11 +26,9 @@ use super::super::super::{RequestDeadline, ResolvedWorkspace, RiftMcp};
 use super::exact::exact_request;
 use super::installed::{InstalledAnalyses, InstalledTarget};
 
-mod flows;
 mod inventory;
 mod precision;
 mod targets;
-pub(super) use flows::{AcquiredFlows, FlowAcquisition};
 pub(crate) use inventory::EngineInventoryCache;
 use inventory::InventoryRead;
 use precision::TargetAmbiguity;

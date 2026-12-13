@@ -1,34 +1,58 @@
-//! RDF projection of acquired paths of call edges and their call sites.
+//! RDF projection of flows walked from ranked symbols and the call sites that reached each step.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
 
 use oxrdf::{BlankNode, Literal, NamedNode, Triple, vocab::rdf};
 use rift_error::RiftError;
 use rift_protocol::edge_read::QueryOccurrence;
-use rift_protocol::read::{EdgeKind, SourceUnitId, SourceUnitSpan, SymbolFqdn, TextRange};
+use rift_protocol::read::{EdgeKind, EdgeProvider, SourceUnitId, SourceUnitSpan, SymbolFqdn};
 
 use super::{GraphDatasetBuilder, GraphFact, TripleWriter, content_blank_node};
-use crate::flow::{FlowPath, FlowResult};
 use crate::sparql::{
     RetrievalSelection, VOCABULARY_NAMESPACE, VocabularyProperty, retrieval::FLOW_CLASS,
 };
 
-/// The source unit and half-open byte offsets of one call site, when established.
+/// One physical use that reached a flow step, with the portable kind it established.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct FlowCallSite {
-    /// Kind of the edge this site establishes.
+    /// Portable kind the use established.
     pub kind: EdgeKind,
-    /// Physical source unit and half-open byte range, when established.
-    pub occurrence: Option<(SourceUnitId, u64, u64)>,
-    /// Analyses that established this call at this occurrence.
-    pub providers: std::collections::BTreeSet<rift_protocol::read::EdgeProvider>,
+    /// Physical source unit and half-open byte range of the use.
+    pub unit: SourceUnitId,
+    /// First byte of the use.
+    pub start: u64,
+    /// Byte after the use.
+    pub end: u64,
+    /// Analyses that established the use.
+    pub providers: BTreeSet<EdgeProvider>,
 }
 
-/// Paths of call edges and original call sites from one ranked retrieval.
-pub type QueryFlows = FlowResult<Arc<SymbolFqdn>, FlowCallSite>;
+/// One step of a flow: the candidate it stands at and the uses that reached it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueryFlowStep {
+    /// Owner-qualified identity of the step's candidate.
+    pub symbol: SymbolFqdn,
+    /// Candidate, contribution and callable scope of the step. Flows through different
+    /// candidates of one symbol stay distinct.
+    pub visit: String,
+    /// Uses in the previous step that reached this one. Empty on the first step.
+    pub sites: Vec<FlowCallSite>,
+}
+
+/// A flow walked from ranked symbols, scored by the ranked symbols it passes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueryFlow {
+    /// Steps from the ranked start to the last established step.
+    pub steps: Vec<QueryFlowStep>,
+    /// The strongest ranked score on the flow plus a quarter of the second distinct one.
+    pub score: f64,
+}
+
+/// The flows one ranked retrieval selects, strongest first.
+pub type QueryFlows = Vec<QueryFlow>;
 
 impl GraphDatasetBuilder {
-    /// Projects complete flow records into their service's named graph.
+    /// Projects walked flows into their service's named graph.
     ///
     /// # Errors
     /// Refuses invalid endpoint identities or a projection past the dataset bounds.
@@ -37,79 +61,76 @@ impl GraphDatasetBuilder {
         selection: &RetrievalSelection,
         flows: &QueryFlows,
     ) -> Result<(), RiftError> {
-        for path in &flows.paths {
+        for flow in flows {
             let mut writer = TripleWriter::default();
-            write_path(&mut writer, flows, path)?;
+            write_flow(&mut writer, flow)?;
             self.insert_triples(writer.0, (&selection.graph).into())?;
         }
         Ok(())
     }
 }
 
-fn write_path(
-    writer: &mut TripleWriter,
-    flows: &QueryFlows,
-    path: &FlowPath<Arc<SymbolFqdn>>,
-) -> Result<(), RiftError> {
+fn write_flow(writer: &mut TripleWriter, flow: &QueryFlow) -> Result<(), RiftError> {
     let parts: Vec<_> = std::iter::once("flow")
-        .chain(path.steps.iter().map(|symbol| symbol.as_str()))
+        .chain(flow.steps.iter().map(|step| step.visit.as_str()))
         .collect();
-    let flow = content_blank_node(&parts);
+    let node = content_blank_node(&parts);
     writer.0.extend([
-        Triple::new(flow.clone(), rdf::TYPE, term(FLOW_CLASS)),
-        Triple::new(flow.clone(), term("score"), Literal::from(path.score)),
+        Triple::new(node.clone(), rdf::TYPE, term(FLOW_CLASS)),
+        Triple::new(node.clone(), term("score"), Literal::from(flow.score)),
     ]);
     let mut previous = None;
-    for (index, symbol) in (0_u64..).zip(&path.steps) {
-        let step = content_blank_node(&[flow.as_str(), &index.to_string()]);
-        let value = writer.symbol(symbol)?;
+    for (index, step) in (0_u64..).zip(&flow.steps) {
+        let step_node = content_blank_node(&[node.as_str(), &index.to_string()]);
+        let value = writer.symbol(&step.symbol)?;
         writer.0.extend([
-            Triple::new(flow.clone(), term("steps"), step.clone()),
+            Triple::new(node.clone(), term("steps"), step_node.clone()),
             Triple::new(
-                step.clone(),
+                step_node.clone(),
                 VocabularyProperty::Index.iri(),
                 Literal::from(index),
             ),
-            Triple::new(step.clone(), term("value"), value),
+            Triple::new(step_node.clone(), term("value"), value),
         ]);
         if let Some(caller) = previous {
-            write_sites(writer, &step, flows, caller, symbol)?;
+            write_sites(writer, &step_node, caller, step)?;
         }
-        previous = Some(symbol);
+        previous = Some(&step.symbol);
     }
     Ok(())
 }
 
 fn write_sites(
     writer: &mut TripleWriter,
-    step: &BlankNode,
-    flows: &QueryFlows,
-    caller: &Arc<SymbolFqdn>,
-    target: &Arc<SymbolFqdn>,
+    node: &BlankNode,
+    caller: &SymbolFqdn,
+    step: &QueryFlowStep,
 ) -> Result<(), RiftError> {
-    let sites = flows.evidence(Arc::clone(caller), Arc::clone(target));
-    for site in sites.into_iter().flatten() {
+    for site in &step.sites {
         for provider in &site.providers {
             writer.0.push(Triple::new(
-                step.clone(),
+                node.clone(),
                 term("provider"),
                 Literal::from(provider.as_ref()),
             ));
         }
-        let Some((unit, start, end)) = &site.occurrence else {
-            continue;
-        };
-        let key = format!("{} {} {} {}", target.as_str(), unit.as_str(), start, end);
+        let key = format!(
+            "{} {} {} {}",
+            step.symbol.as_str(),
+            site.unit.as_str(),
+            site.start,
+            site.end
+        );
         let occurrence = QueryOccurrence {
             target_source: None,
             target_revision: None,
-            target: target.as_ref().clone(),
-            enclosing: Some(caller.as_ref().clone()),
+            target: step.symbol.clone(),
+            enclosing: Some(caller.clone()),
             source: SourceUnitSpan {
-                unit: unit.clone(),
-                range: TextRange {
-                    start: *start,
-                    end: *end,
+                unit: site.unit.clone(),
+                range: rift_protocol::read::TextRange {
+                    start: site.start,
+                    end: site.end,
                 },
             },
             kind: site.kind,
@@ -120,10 +141,10 @@ fn write_sites(
             source: None,
         }
         .write_triples(writer)?;
-        let site = content_blank_node(&["occurrence", &key]);
+        let evidence = content_blank_node(&["occurrence", &key]);
         writer
             .0
-            .push(Triple::new(step.clone(), term("evidence"), site));
+            .push(Triple::new(node.clone(), term("evidence"), evidence));
     }
     Ok(())
 }

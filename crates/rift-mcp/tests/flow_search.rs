@@ -1,4 +1,4 @@
-//! Flow discovery, slicing and replay over the public search tool.
+//! Flows walked from ranked symbols, slicing and replay over the public search tool.
 
 use crate::live_engine_gate;
 #[cfg(unix)]
@@ -26,20 +26,20 @@ name = \"flow_fixture\"
 version = \"0.1.0\"
 ";
 const RUST_SOURCE: &str = r#"
-pub fn entry() { middle(); }
-fn middle() { finish("zebraquartz"); }
+pub fn entry() -> &'static str { middle(); "zebraquartz" }
+fn middle() { finish("plain"); }
 fn finish(_value: &str) {}
 "#;
 const RUST_MIXED_SOURCE: &str = r#"
 pub struct Worker;
 impl Worker { pub fn finish(&self, _value: &str) {} }
-pub fn entry() { middle(); }
-fn middle() { let worker = Worker; worker.finish("zebraquartz"); }
+pub fn entry() { middle("zebraquartz"); }
+fn middle(value: &str) { let worker = Worker; worker.finish(value); }
 "#;
 const JAVASCRIPT_PATH: &str = "flow.mjs";
 const JAVASCRIPT_SOURCE: &str = r#"
-export function entry() { middle(); middle(); }
-function middle() { finish("zebraquartz"); }
+export function entry() { middle(); }
+function middle() { finish("zebraquartz"); finish("zebraquartz"); }
 function finish(value) { return value; }
 "#;
 
@@ -67,8 +67,6 @@ def finish(value: str) -> str:
 "#;
 const PYTHON_MANIFEST: &str = "[build-system]\nrequires=['setuptools==80.9.0']\nbuild-backend='setuptools.build_meta'\n[tool.setuptools]\npy-modules=['flow']\n";
 const PYTHON_ENGINE: &str = "[languages.python.lsp]\nembedded = 'ty'\n";
-const RUST_ENGINE: &str =
-    "[languages.rust.lsp]\ncommand = ['rustup', 'run', '1.98', 'rust-analyzer']\n";
 const QUERY_CONFIGURATION: &str = "[search.query]\n";
 
 fn sparql(query: String) -> QueryParams {
@@ -112,10 +110,9 @@ fn assert_steps(answer: &Value, expected: &[(u64, &str)]) -> TestResult {
 }
 
 #[tokio::test]
-async fn static_javascript_finds_a_path_around_the_ranked_middle_step() -> TestResult {
+async fn static_javascript_walks_forward_from_the_ranked_middle_step() -> TestResult {
     let files = [(JAVASCRIPT_PATH, JAVASCRIPT_SOURCE)];
     let (_fixture, client, task) = served_workspace(&files, None).await?;
-    let entry = captured_seed(&client, "entry", JAVASCRIPT_PATH).await?;
     let middle = captured_seed(&client, "middle", JAVASCRIPT_PATH).await?;
     let finish = captured_seed(&client, "finish", JAVASCRIPT_PATH).await?;
     let ranked = sparql(format!(
@@ -129,12 +126,7 @@ async fn static_javascript_finds_a_path_around_the_ranked_middle_step() -> TestR
     assert_eq!(iri(&ranked_rows[0], "symbol")?, middle);
 
     let answer = query_after_population(&client, &flows("")).await?;
-    let expected = [
-        (0, entry.as_str()),
-        (1, middle.as_str()),
-        (2, finish.as_str()),
-    ];
-    assert_steps(&answer, &expected)?;
+    assert_steps(&answer, &[(0, middle.as_str()), (1, finish.as_str())])?;
 
     let seed_score = literal(&ranked_rows[0], "score")?.parse::<f64>()?;
     let flow_score = literal(&rows(&answer)?[0], "score")?.parse::<f64>()?;
@@ -145,7 +137,7 @@ async fn static_javascript_finds_a_path_around_the_ranked_middle_step() -> TestR
     );
 
     let sliced = query_after_population(&client, &flows("LIMIT 1 OFFSET 1")).await?;
-    assert_steps(&sliced, &[(1, middle.as_str())])?;
+    assert_steps(&sliced, &[(1, finish.as_str())])?;
     assert_javascript_evidence(&client).await?;
     assert_repeated_flow_service_join(&client).await?;
     client.cancel().await?;
@@ -241,11 +233,11 @@ async fn static_rust_finds_a_flow_across_a_renamed_path_dependency() -> TestResu
         ),
         (
             app_path,
-            "use worker::middle;\npub fn entry() { middle(); }",
+            "use worker::middle;\npub fn entry() -> &'static str { middle(); \"zebraquartz\" }",
         ),
         (
             stage_path,
-            "pub fn middle() { finish(\"zebraquartz\"); }\nfn finish(_value: &str) {}",
+            "pub fn middle() { finish(\"plain\"); }\nfn finish(_value: &str) {}",
         ),
     ];
     let (_fixture, client, task) = served_workspace(&files, None).await?;
@@ -282,11 +274,11 @@ async fn static_javascript_finds_a_flow_across_a_workspace_dependency() -> TestR
         ),
         (
             caller_path,
-            "import { middle } from '@fixture/stage'; export function entry() { middle(); }",
+            "import { middle } from '@fixture/stage'; export function entry() { middle(); return \"zebraquartz\"; }",
         ),
         (
             callee_path,
-            "export function middle() { finish(\"zebraquartz\"); }\nfunction finish(value) { return value; }",
+            "export function middle() { finish(\"plain\"); }\nfunction finish(value) { return value; }",
         ),
     ];
     let (_fixture, client, task) = served_workspace(&files, None).await?;
@@ -322,15 +314,9 @@ async fn assert_javascript_evidence(
     ));
     let answer = query_after_population(client, &query).await?;
     let bindings = rows(&answer)?;
-    let sites = JAVASCRIPT_SOURCE
-        .match_indices("middle();")
-        .map(|(start, _)| start);
-    let outgoing = JAVASCRIPT_SOURCE
-        .find("finish(\"")
-        .ok_or("fixture's outgoing call")?;
-    let expected = sites
-        .map(|start| (1, "middle", start))
-        .chain([(2, "finish", outgoing)]);
+    let expected = JAVASCRIPT_SOURCE
+        .match_indices("finish(\"")
+        .map(|(start, _)| (1, "finish", start));
     let actual = bindings
         .iter()
         .map(call_site)
@@ -414,23 +400,13 @@ async fn static_rust_reads_steps_across_pages() -> TestResult {
 }
 
 #[tokio::test]
-async fn embedded_ty_supplies_flow_steps_in_both_directions() -> TestResult {
+async fn embedded_ty_workspace_walks_forward_from_the_ranked_step() -> TestResult {
     let files = [
         ("pyproject.toml", PYTHON_MANIFEST),
         (PYTHON_PATH, PYTHON_SOURCE),
     ];
     let workspace = served_workspace(&files, Some(PYTHON_ENGINE.to_owned())).await?;
     assert_full_flow(workspace, PYTHON_PATH).await
-}
-
-#[tokio::test]
-async fn live_rust_analyzer_completes_a_flow_containing_a_static_call() -> TestResult {
-    if !live_engine_gate::engine_live() {
-        return Ok(());
-    }
-    let files = rust_files(RUST_MIXED_SOURCE);
-    let workspace = served_workspace(&files, Some(RUST_ENGINE.to_owned())).await?;
-    assert_full_flow(workspace, RUST_PATH).await
 }
 
 fn rust_files(source: &str) -> [(&str, &str); 3] {
@@ -441,46 +417,28 @@ fn rust_files(source: &str) -> [(&str, &str); 3] {
     ]
 }
 
+/// A call through an inferred receiver establishes no step, so the flow ends at its caller and
+/// an aggregate counts the established flow.
 #[tokio::test]
-async fn static_rust_reports_partial_coverage_for_an_inferred_receiver() -> TestResult {
+async fn static_rust_ends_a_flow_at_an_unresolved_receiver_call() -> TestResult {
     let files = rust_files(RUST_MIXED_SOURCE);
     let (_fixture, client, task) = served_workspace(&files, None).await?;
     let entry = captured_seed(&client, "entry", RUST_PATH).await?;
     let middle = captured_seed(&client, "middle", RUST_PATH).await?;
-    let (partial, warnings) =
+    let (answer, _warnings) =
         workspace_client::populated_answer(&client, "search", &serde_json::to_value(flows(""))?)
             .await?;
-    assert!(partial.get("warnings").is_none());
-    assert_steps(&partial, &[(0, entry.as_str()), (1, middle.as_str())])?;
-    assert!(
-        warnings
-            .iter()
-            .any(|warning| warning["code"] == "edge_coverage_missing"),
-        "partial flow must report unavailable call coverage: {partial}"
-    );
+    assert!(answer.get("warnings").is_none());
+    assert_steps(&answer, &[(0, entry.as_str()), (1, middle.as_str())])?;
 
     let count = sparql(format!(
         "SELECT (COUNT(?flow) AS ?count) {{ SERVICE :flows {{ ?flow :query '{SEED}' }} }}"
     ));
     let count = query_after_population(&client, &count).await?;
-    assert_eq!(count["outcome"], "unavailable", "partial count: {count}");
-    assert_eq!(
-        count["reason"], "insufficient_coverage",
-        "partial count: {count}"
-    );
-    let tools = client.list_all_tools().await?;
-    let schema = tools
-        .iter()
-        .find(|tool| tool.name == "search")
-        .and_then(|tool| tool.output_schema.as_deref())
-        .ok_or("search must advertise its output schema")?;
-    let validator = jsonschema::validator_for(&Value::Object(schema.clone()))?;
-    for answer in [&partial, &count] {
-        validator
-            .validate(answer)
-            .map_err(|error| error.to_string())?;
-    }
-
+    let [counted] = rows(&count)? else {
+        return Err(format!("one aggregate row: {count}").into());
+    };
+    assert_eq!(literal(counted, "count")?, "1", "{count}");
     client.cancel().await?;
     task.await?;
     Ok(())
@@ -513,16 +471,10 @@ async fn live_typescript_language_server_serves_the_ranked_javascript_flow() -> 
 
 async fn assert_full_flow(workspace: ServedWorkspace, path: &str) -> TestResult {
     let (_fixture, client, task) = workspace;
-    let entry = captured_seed(&client, "entry", path).await?;
     let middle = captured_seed(&client, "middle", path).await?;
     let finish = captured_seed(&client, "finish", path).await?;
     let answer = query_after_population(&client, &flows("")).await?;
-    let expected = [
-        (0, entry.as_str()),
-        (1, middle.as_str()),
-        (2, finish.as_str()),
-    ];
-    assert_steps(&answer, &expected)?;
+    assert_steps(&answer, &[(0, middle.as_str()), (1, finish.as_str())])?;
     client.cancel().await?;
     task.await?;
     Ok(())

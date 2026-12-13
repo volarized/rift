@@ -341,8 +341,10 @@ its claims are listed under `unresolved` as edges. An endpoint that selects noth
 `unavailable` with its reason. A coverage gap, a stopped branch, or a walk bound is logged as
 `edge_coverage_missing` or `traversal_truncated`.
 
-`SERVICE :flows` runs the same walk inside [`search`](#tool-search), seeded with symbols matched
-by ranked text. The caller supplies a constant string in `:query` and may supply an integer
+`SERVICE :flows` runs the same walk inside [`search`](#tool-search), starting at symbols matched
+by ranked text and following established steps to the last step of each chain. A flow scores its
+strongest matched symbol plus a quarter of the second; a flow that repeats the tail of another is
+left out. The caller supplies a constant string in `:query` and may supply an integer
 `:max_results` from 1 to 32, whose default is 5. The service applies it to whole flows, so an
 outer `LIMIT` or `OFFSET` counts rows and can split a flow's steps. `:steps` links a flow to its
 steps, each with a zero-based `:index` and a `:value` naming the symbol. The destination step of a
