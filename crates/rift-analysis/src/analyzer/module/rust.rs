@@ -1085,7 +1085,7 @@ fn library_root(
     Some((namespace, directory, library))
 }
 
-/// One input file's text and the identity key its syntax must carry.
+/// One input file's text and identity key.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Original<'a> {
     pub(super) text: &'a str,
@@ -1093,9 +1093,9 @@ pub(super) struct Original<'a> {
 }
 
 impl Original<'_> {
-    /// Whether `file` is this input file, parsed under its identity key.
+    /// Whether `file` is this input file: the same identity key.
     pub(super) fn holds(&self, file: &super::SelectedFile<'_>) -> bool {
-        self.text == file.source && file.identity == self.identity
+        file.identity == self.identity
     }
 }
 

@@ -397,7 +397,9 @@ fn finish_context(
                 file.path.as_str().to_owned(),
                 captured
                     .get(file.path.as_str())
-                    .filter(|source| roots_accepted && source.text() == file.source)
+                    .filter(|source| {
+                        roots_accepted && input.source_identity(**source) == file.identity
+                    })
                     .map_or_else(BTreeMap::new, |source| {
                         identity_anchors_with_roots(
                             input,
