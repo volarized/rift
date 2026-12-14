@@ -149,36 +149,28 @@ async fn project_profiles_serve_distinct_scopes_through_one_connection() -> Test
     Ok(())
 }
 
-/// A list naming symbols of two projects goes to each project once and answers the entries
-/// in request order, each with its own owner.
+/// Reads selected contributions from two projects over the same connection in request order.
 async fn assert_list_reads_across_projects(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
     primary_id: &str,
     profile_id: &str,
 ) -> TestResult {
-    for tool in ["edges"] {
-        let result = crate::harness::proxied_result(
-            client,
-            tool,
-            &json!({ "fqdn": [profile_id, primary_id] }),
-        )
-        .await?;
-        let answer = result
-            .structured_content
-            .ok_or_else(|| format!("{tool}: a structured answer"))?;
-        let entries = answer["symbols"]
-            .as_array()
-            .ok_or_else(|| format!("{tool}: {answer}"))?;
-        let ids = entries
-            .iter()
-            .map(|entry| {
-                entry["symbol"]["fqdn"]
-                    .as_str()
-                    .or_else(|| entry["fqdn"].as_str())
-                    .unwrap_or_default()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(ids, [profile_id, primary_id], "{tool}: {answer}");
+    for id in [profile_id, primary_id] {
+        let request = crate::workspace_client::symbol_source_request(id, "lib.rs")?;
+        let answer = proxied_call(client, "edges", &request).await?;
+        let entry = &answer["symbols"][0];
+        assert_eq!(entry["fqdn"], request["fqdn"], "{answer}");
+        let selected = rift_protocol::identity::SourceAddress::parse(
+            request["source"].as_str().ok_or("selected source")?,
+        )?;
+        let uri = rift_protocol::identity::SourceAddress::parse(
+            entry["candidates"][0]["sources"][0]
+                .as_str()
+                .ok_or("edge source")?,
+        )?;
+        for key in ["project", "profile"] {
+            assert_eq!(uri.selector(key), selected.selector(key), "{answer}");
+        }
     }
     let mut projects = Vec::new();
     for id in [profile_id, primary_id] {

@@ -15630,12 +15630,10 @@ mod tests {
         assert_eq!(bounded.directory_depth_max(), 2);
         assert_eq!(bounded.files_max(), base.files_max());
         assert_eq!(bounded.declarations_max(), base.declarations_max());
-        for error in [base.with_read_bounds(0)] {
-            assert_eq!(
-                error.expect_err("zero bound").slug(),
-                errors::index::workspace_zero_limit::SLUG
-            );
-        }
+        assert_eq!(
+            base.with_read_bounds(0).expect_err("zero bound").slug(),
+            errors::index::workspace_zero_limit::SLUG
+        );
     }
 
     #[test]

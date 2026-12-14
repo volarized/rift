@@ -1655,9 +1655,8 @@ async fn operation_failure(
         Endpoint::Flows => client
             .flows(
                 &serde_json::from_value(serde_json::json!({
-                    "from": "rift://symbol/cargo/demo/~/rust/demo#entry",
-                    "to": "rift://symbol/cargo/demo/~/rust/demo#helper",
-                    "registry": "crates.io",
+                    "from": {"fqdn":"rift://symbol/rust/demo#entry","source":"rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs"},
+                    "to": {"fqdn":"rift://symbol/rust/demo#helper","source":"rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs"},
                     "revision": "rift://revision/cargo/demo@1.0.0"
                 }))
                 .expect("flows request"),

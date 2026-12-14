@@ -839,7 +839,7 @@ mod tests {
         for (raw, cause) in [
             ("[telemetry]\nmisspelled = false\n", "not a documented key"),
             (
-                "[search]\nresults = false\n",
+                "[server]\nport = false\n",
                 "wrong type: expected integer, found boolean",
             ),
             (

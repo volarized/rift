@@ -825,8 +825,8 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsResult>();
     let _ = generator.subschema_for::<rift_protocol::context::PublicationEvidence>();
 
-    let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsParams>();
-    let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsResult>();
+    let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsToolParams>();
+    let _ = generator.subschema_for::<rift_protocol::mcp_flows::FlowsToolResult>();
     let _ = generator.subschema_for::<rift_protocol::mcp_edges::EdgesParams>();
     let _ = generator.subschema_for::<rift_protocol::mcp_edges::EdgesResult>();
     let _ = generator.subschema_for::<rift_protocol::edge_read::EdgeFeature>();
@@ -859,7 +859,7 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let mut requests = vec![
         "SymbolsParams".to_owned(),
         "EdgesParams".to_owned(),
-        "FlowsParams".to_owned(),
+        "FlowsToolParams".to_owned(),
         "ReadSourceParams".to_owned(),
         "FindDeclarationsParams".to_owned(),
     ];

@@ -3179,7 +3179,6 @@ mod tests {
     ) -> Result<Vec<ScoredRow>, Box<dyn std::error::Error>> {
         let rows = toasty::sql::query(lexical_search_sql(false))
             .bind(expression.to_owned())
-            .bind(100_i64)
             .column_types(lexical_search_column_types())
             .exec(executor)
             .await?;

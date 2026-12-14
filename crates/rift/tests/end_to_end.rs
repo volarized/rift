@@ -185,14 +185,30 @@ const DECLARATION_READS: &[(&str, &str, Option<&str>)] = &[
         "property",
         Some("javascript/@file/main.js#Widget"),
     ),
-    ("javascript/@file/main.js#major", "variable", None),
-    ("javascript/@file/main.js#mi", "variable", None),
+    (
+        "javascript/@file/main.js#major",
+        "variable",
+        Some("javascript/@file/main.js"),
+    ),
+    (
+        "javascript/@file/main.js#mi",
+        "variable",
+        Some("javascript/@file/main.js"),
+    ),
     ("python/pkg", "module", None),
     ("python/pkg#Model", "export", None),
-    ("python/pkg/models#A", "variable", None),
-    ("python/pkg/models#B", "variable", None),
-    ("python/pkg/models#Pair", "type_alias", None),
-    ("python/pkg/models#FLAG", "variable", None),
+    ("python/pkg/models#A", "variable", Some("python/pkg/models")),
+    ("python/pkg/models#B", "variable", Some("python/pkg/models")),
+    (
+        "python/pkg/models#Pair",
+        "type_alias",
+        Some("python/pkg/models"),
+    ),
+    (
+        "python/pkg/models#FLAG",
+        "variable",
+        Some("python/pkg/models"),
+    ),
     (
         "python/pkg/models#Model/save",
         "method",
@@ -272,10 +288,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         .current_dir(root)
         .output()?;
     let probed = String::from_utf8(probed.stdout)?;
-    let version = probed
-        .split_whitespace()
-        .nth(1)
-        .ok_or("`rustc --version` prints a version")?;
+    let version = probed.split_whitespace().nth(1).ok_or("rustc version")?;
     let rust = map["packages"]
         .as_array()
         .ok_or("the map lists packages")?
@@ -288,23 +301,37 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
     );
     for &(path, kind, container) in DECLARATION_READS {
         let id = format!("rift://symbol/local/~/{path}");
-        let answer = proxied_call(
+        let source_path = match path {
+            value if value.starts_with("rust/") => "lib.rs",
+            value if value.starts_with("javascript/") => "main.js",
+            "python/pkg" | "python/pkg#Model" => "pkg/__init__.py",
+            _ => "pkg/models.py",
+        };
+        let request = crate::workspace_client::symbol_source_request(&id, source_path)?;
+        let answer = proxied_call(&client, "symbols", &request).await?;
+        let candidate = &answer["candidates"][0];
+        assert_eq!(candidate["symbol"]["fqdn"], request["fqdn"], "{answer}");
+        assert_eq!(candidate["symbol"]["kind"], kind, "{answer}");
+        let expected = container.map(|path| format!("rift://symbol/local/~/{path}"));
+        let enclosing = proxied_call(
             &client,
-            "symbols",
-            &json!({"fqdn":id, "page":1, "max_results":10}),
+            "search",
+            &json!({"query":format!("SELECT ?container {{ ?container :contains <{id}> }}")}),
         )
         .await?;
-        assert_eq!(answer["symbol"]["fqdn"], id, "{answer}");
-        assert_eq!(answer["symbol"]["kind"], kind, "{answer}");
-        let expected = container.map(|path| format!("rift://symbol/local/~/{path}"));
+        let rows = crate::workspace_client::query::rows(&enclosing)?;
+        let actual = rows
+            .iter()
+            .map(|row| crate::workspace_client::query::iri(row, "container"))
+            .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(
-            answer["symbol"]["container"].as_str(),
-            expected.as_deref(),
-            "{answer}"
+            actual,
+            expected.iter().map(String::as_str).collect::<Vec<_>>(),
+            "{enclosing}"
         );
         if kind != "export" {
             assert_eq!(
-                answer["declarations"].as_array().map(Vec::len),
+                candidate["sources"].as_array().map(Vec::len),
                 Some(1),
                 "{answer}"
             );
@@ -323,15 +350,20 @@ async fn declaration_pages(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
 ) -> TestResult {
     let id = "rift://symbol/local/~/rust/rift_live_fixture#Point/x";
-    let request = json!({"fqdn":id, "page":1, "max_results":1});
-    let symbol = proxied_call(client, "symbols", &request).await?;
+    let mut request = crate::workspace_client::symbol_source_request(id, "lib.rs")?;
+    request["max_results"] = json!(1);
+    let symbol = harness::proxied_result(client, "symbols", &request)
+        .await?
+        .structured_content
+        .ok_or("symbol candidate result")?;
+    let selected = &symbol["symbols"][0];
     let revision = symbol["revision"].as_str().ok_or("symbol revision")?;
     assert_eq!(
-        symbol["pagination"],
+        selected["pagination"],
         json!({"page":1,"pages":1,"max_results":1,"total":1})
     );
     assert!(
-        symbol["symbol"]["kinds"]
+        selected["candidates"][0]["symbol"]["kinds"]
             .as_array()
             .ok_or("symbol kinds")?
             .contains(&json!("member"))
@@ -339,9 +371,9 @@ async fn declaration_pages(
     let query = format!(
         "SELECT ?kind {{ ?element a :SyntaxElement; :of <{id}>; :index 0; :kind ?kind }} ORDER BY ?kind"
     );
-    let request = json!({"query":query,"revision":revision,"page":1,"max_results":1});
-    let syntax = proxied_call(client, "search", &request).await?;
-    assert_eq!(syntax["pagination"], symbol["pagination"]);
+    let syntax_request = json!({"query":query,"revision":revision,"page":1,"max_results":1});
+    let syntax = proxied_call(client, "search", &syntax_request).await?;
+    assert_eq!(syntax["pagination"], selected["pagination"]);
     assert_eq!(syntax["revision"], revision);
     let rows = crate::workspace_client::query::rows(&syntax)?;
     assert_eq!(rows.len(), 1);
@@ -352,8 +384,12 @@ async fn declaration_pages(
     for (tool, request, field) in [
         (
             "symbols",
-            json!({"fqdn":id,"revision":revision,"page":2,"max_results":1}),
-            "declarations",
+            {
+                request["revision"] = json!(revision);
+                request["page"] = json!(2);
+                request
+            },
+            "candidates",
         ),
         (
             "search",
@@ -361,15 +397,23 @@ async fn declaration_pages(
             "bindings",
         ),
     ] {
-        let answer = proxied_call(client, tool, &request).await?;
-        let rows = if tool == "search" {
-            &answer["answer"][field]
+        let answer = harness::proxied_result(client, tool, &request)
+            .await?
+            .structured_content
+            .ok_or("paged structured result")?;
+        let selected = if tool == "symbols" {
+            &answer["symbols"][0]
         } else {
-            &answer[field]
+            &answer
+        };
+        let rows = if tool == "search" {
+            &selected["answer"][field]
+        } else {
+            &selected[field]
         };
         assert_eq!(rows, &json!([]), "{answer}");
         assert_eq!(
-            answer["pagination"],
+            selected["pagination"],
             json!({"page":2,"pages":1,"max_results":1,"total":1})
         );
         assert_eq!(answer["revision"], revision);

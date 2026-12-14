@@ -698,13 +698,13 @@ fn history_reads_rows_retained_commits_hold_and_the_served_tree_does_not() -> Te
     let retired = read.search_history(&ParsedQuery::parse("retired")?, QueryPhase::Broad, None)?;
     assert_eq!(retired[0].generation(), c1.id);
     assert_eq!(read.history_text(&retired[0])?.as_deref(), Some("b1 text"));
-    // The limit is applied after one row stands for each identity.
+    // Every distinct retained identity survives collection.
     let both = read.search_history(
         &ParsedQuery::parse("signal retired")?,
         QueryPhase::Broad,
         None,
     )?;
-    assert_eq!(both.len(), 1);
+    assert_eq!(both.len(), 2);
     // A second snapshot of the same generation answers the same rows on its own connection.
     let second = read.second()?.expect("the store holds the generation");
     assert_eq!(history(&second, "retired")?, history(&read, "retired")?);

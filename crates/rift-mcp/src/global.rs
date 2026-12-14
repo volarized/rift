@@ -412,29 +412,11 @@ pub(crate) async fn callee_declarations(
     callees: &[PackageCallee],
     _served: &[WirePackageIdentity],
 ) -> Result<CalleeDeclarations, RiftError> {
-    let mut requests = u64::try_from(
-        declaration_requests(callees)
-            .len()
-            .saturating_add(callees.len()),
-    )
-    .unwrap_or(u64::MAX);
-    callee_declarations_bounded(client, callees, &mut requests).await
-}
-
-/// Names every position the accepted HTTP request budget can verify; other positions stay unnamed.
-pub(crate) async fn callee_declarations_bounded(
-    client: &GlobalClient,
-    callees: &[PackageCallee],
-    requests: &mut u64,
-) -> Result<CalleeDeclarations, RiftError> {
     use rift_protocol::source_read::DeclarationPositionResult;
     let mut named = HashMap::new();
     let mut verified = HashMap::new();
     let mut publication = rift_protocol::context::PublicationAgreement::default();
     for request in declaration_requests(callees) {
-        if !claim_declaration_request(requests) {
-            break;
-        }
         let answer = client.find_declarations_with_evidence(&request).await?;
         publication
             .observe(&answer.evidence)
@@ -485,7 +467,6 @@ pub(crate) async fn callee_declarations_bounded(
                 &position,
                 &id,
                 &mut verified,
-                requests,
                 &mut publication,
             )
             .await?
@@ -573,7 +554,6 @@ async fn captured_callee_source(
     position: &rift_protocol::source_read::SourcePosition,
     id: &SymbolFqdn,
     verified: &mut HashMap<String, bool>,
-    requests: &mut u64,
     publication: &mut rift_protocol::context::PublicationAgreement,
 ) -> Result<bool, RiftError> {
     let Some(selected) = released_source_lookup(&position.unit) else {
@@ -618,9 +598,6 @@ async fn captured_callee_source(
         request
             .include
             .insert(rift_protocol::source_bytes::SourceInclude::Syntax);
-        if !claim_declaration_request(requests) {
-            return Ok(false);
-        }
         let answer = client.read_source_with_evidence(&request).await?;
         publication
             .observe(&answer.evidence)
@@ -635,14 +612,6 @@ async fn captured_callee_source(
         return Ok(matched);
     }
     Ok(true)
-}
-
-fn claim_declaration_request(requests: &mut u64) -> bool {
-    let Some(remaining) = requests.checked_sub(1) else {
-        return false;
-    };
-    *requests = remaining;
-    true
 }
 
 /// Verifies exact runtime bytes and declaration metadata at the selected source address.

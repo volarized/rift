@@ -1111,18 +1111,11 @@ fn call_chain(functions: usize) -> TestResult<String> {
     Ok(source)
 }
 
-/// D37 (#715): a transitive walk past the graph acquisition request budget answers the
-/// callees it acquired and pages them instead of refusing. One edge read per function on
-/// the chain: a chain the budget covers answers whole, and one past it answers the
-/// acquired prefix, `LIMIT` and `COUNT` included, with no warning for the budget.
+/// Every callee reaches the graph before display paging, LIMIT and COUNT apply.
 #[tokio::test]
-async fn a_walk_past_the_request_budget_answers_the_acquired_part() -> TestResult {
-    const REQUESTS_MAX: usize = 64;
-    for (functions, acquired) in [
-        (REQUESTS_MAX, REQUESTS_MAX - 1),
-        (REQUESTS_MAX + 1, REQUESTS_MAX),
-        (REQUESTS_MAX + 16, REQUESTS_MAX),
-    ] {
+async fn a_walk_pages_every_collected_callee() -> TestResult {
+    for functions in [64_usize, 65, 80] {
+        let acquired = functions - 1;
         let source = call_chain(functions)?;
         let (_directory, client, _server_task) = served_workspace(
             &[("pyproject.toml", METADATA), ("graph.py", &source)],
@@ -1146,7 +1139,6 @@ async fn a_walk_past_the_request_budget_answers_the_acquired_part() -> TestResul
             "functions={functions}: {walk}"
         );
         assert_eq!(walk["pagination"]["pages"], json!(acquired.div_ceil(10)));
-        assert!(walk.get("warnings").is_none(), "{walk}");
         let limited = statement_page(
             &client,
             &format!("SELECT DISTINCT ?t {{ <{entry}> :calls+ ?t }} LIMIT 5"),

@@ -296,21 +296,6 @@ fn documentation_pages_refuse_foreign_packages_and_invalid_metadata() {
     refuses_search(symbol, "target");
 }
 
-#[test]
-fn documentation_excerpt_bound_covers_total_page() {
-    let maximum = rift_protocol::documentation::DOCUMENTATION_EXCERPT_BYTES_MAX as usize;
-    let bytes = maximum / 2 + 1;
-    let mut value = page();
-    value["items"][0]["hit"]["documentation"]["block"]["range"]["end"] = json!(bytes);
-    value["items"][0]["hit"]["documentation"]["source"]["byte_length"] = json!(bytes);
-    value["items"][0]["range"]["end"] = json!(bytes);
-    value["items"][0]["source"] = json!("x".repeat(bytes));
-    let mut second = value["items"][0].clone();
-    second["hit"]["documentation"]["block"]["identity"] = json!("6".repeat(64));
-    value["items"].as_array_mut().expect("items").push(second);
-    refuses_search(value, "source");
-}
-
 #[tokio::test]
 async fn symbol_documentation_requires_requested_metadata() {
     let (_, value) = stored_pages();

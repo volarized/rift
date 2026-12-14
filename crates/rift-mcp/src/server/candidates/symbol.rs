@@ -5,7 +5,9 @@ use super::read_failure;
 use crate::output::Json;
 use rift_error::{RiftError, errors};
 use rift_index::ProviderClaims;
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+#[cfg(test)]
+use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult};
 use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsToolParams, FlowsToolResult};
 use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
@@ -200,24 +202,11 @@ impl RiftMcp {
             ));
         }
         self.under_one_deadline(Box::pin(async {
-            use rift_protocol::mcp_flows::{
-                CandidateFlow, CandidateFlowStep, FlowsParams,
-            };
-            if let (Some((from, registry, revision)), Some((to, other_registry, other_revision))) = (remote_endpoint(&params.from).map_err(read_failure)?, remote_endpoint(&params.to).map_err(read_failure)?) {
-                if registry != other_registry || revision != other_revision || params.revision.as_ref().is_some_and(|requested| Some(requested) != revision.as_ref()) {
-                    return Err(read_failure(errors::server::read_invalid().field("to").violation("a flow selects one registry and revision").error()));
-                }
-                let mut remote = FlowsParams { from, to, registry, revision: params.revision.clone().or(revision), max_results: params.max_results };
-                if remote.from.namespace() != remote.to.namespace() || params.cursor.is_some() {
-                    return Err(read_failure(
-                        errors::server::read_invalid()
-                            .field("to")
-                            .violation(
-                                "a global flow joins symbols of one owner without a local cursor",
-                            )
-                            .error(),
-                    ));
-                }
+            if [&params.from, &params.to].iter().any(|endpoint| {
+                endpoint.source().is_some_and(|source| {
+                    source.namespace() != rift_protocol::identity::SourceNamespace::Local
+                })
+            }) {
                 let deadline = self.request_deadline().await;
                 let resolved = self
                     .published_workspace(super::wire::ErrorPhase::Read, deadline)
@@ -228,34 +217,22 @@ impl RiftMcp {
                     .configuration
                     .accepted_for_tool(super::wire::ErrorPhase::Read)?;
                 let configuration = resolved.published.configuration.global_configuration();
-                select_package_release(
-                    &configuration.registries,
-                    resolved.published.reads.dependency_context(),
-                    &remote.from.namespace(),
-                    &mut remote.registry,
-                    &mut remote.revision,
-                )
-                .map_err(read_failure)?;
                 let client =
                     within_deadline(deadline, "flows", self.global.client(&configuration)).await?;
-                let mut answer = within_deadline(deadline, "flows", client.flows(&remote)).await?;
-                answer.warnings.extend(resolved.context_pending.clone());
-                let flows = answer.flows.into_iter().map(|flow| {
-                    let steps = flow.steps.into_iter().map(|step| Ok(CandidateFlowStep {
-                        symbol: rift_protocol::identity::SymbolAddress::new(&step.symbol.language(), &step.symbol.path())?,
-                        kind: step.kind.map(|kind| rift_protocol::read::ExactKind(kind.as_ref().to_owned())), source: None, binding: None,
-                    })).collect::<Result<Vec<_>, RiftError>>()?;
-                    Ok(CandidateFlow { steps })
-                }).collect::<Result<Vec<_>, RiftError>>().map_err(read_failure)?;
-                return Ok(Json(FlowsToolResult::Flows {
-                    from: params.from,
-                    to: params.to,
-                    revision: answer.revision,
-                    flows,
-                    next_cursor: None,
-                    unresolved: Vec::new(),
-                    warnings: answer.warnings,
-                }));
+                let client = client
+                    .with_read_context(
+                        crate::global::importer_context(
+                            resolved.published.reads.dependency_context(),
+                        )
+                        .map_err(read_failure)?,
+                    )
+                    .map_err(read_failure)?;
+                let mut answer = within_deadline(deadline, "flows", client.flows(&params)).await?;
+                answer
+                    .warnings_mut()
+                    .extend(resolved.context_pending.clone());
+                answer.echo(&params);
+                return Ok(Json(answer));
             }
             if params.revision.is_none() {
                 let from = source_revision(params.from.source()).map_err(read_failure)?;
@@ -268,7 +245,9 @@ impl RiftMcp {
                 .and_then(rift_protocol::revision::Revision::git_revision);
             if git.is_some() {
                 return self
-                    .read_at(git, move |reads| flow_read(reads, &params, &ProviderClaims::default()))
+                    .read_at(git, move |reads| {
+                        flow_read(reads, &params, &ProviderClaims::default())
+                    })
                     .await;
             }
             let deadline = self.request_deadline().await;
@@ -276,70 +255,15 @@ impl RiftMcp {
                 .published_workspace(super::wire::ErrorPhase::Read, deadline)
                 .await?;
             let resolved = self.with_known_dependency_context(resolved, deadline).await;
-            let claims = self.flow_provider_claims(&resolved, &params, deadline.at()).await.map_err(read_failure)?;
+            let claims = self
+                .flow_provider_claims(&resolved, &params, deadline.at())
+                .await
+                .map_err(read_failure)?;
             self.current_tree_read(&resolved, move |reads| flow_read(reads, &params, &claims))
                 .await
         }))
         .await
     }
-}
-
-type RemoteEndpoint = (
-    SymbolFqdn,
-    Option<rift_protocol::identity::Registry>,
-    Option<rift_protocol::revision::Revision>,
-);
-
-/// Resolves an explicitly selected package or runtime source to its internal owner.
-fn remote_endpoint(
-    endpoint: &rift_protocol::mcp_flows::FlowEndpoint,
-) -> Result<Option<RemoteEndpoint>, RiftError> {
-    use rift_protocol::{identity::SourceNamespace, mcp_flows::FlowEndpoint};
-    let FlowEndpoint::Selection(selection) = endpoint else {
-        return Ok(None);
-    };
-    let Some(source) = selection.source.as_ref() else {
-        return Ok(None);
-    };
-    let owner = match source.namespace() {
-        SourceNamespace::Cargo
-        | SourceNamespace::Npm
-        | SourceNamespace::Pypi
-        | SourceNamespace::Maven => SymbolNamespace::Package {
-            manager: source.namespace().as_str().to_owned(),
-            registry: source.selector("registry").unwrap_or_default().to_owned(),
-            name: source.selector("package").unwrap_or_default().to_owned(),
-        },
-        SourceNamespace::Stdlib => SymbolNamespace::Runtime {
-            runtime: source.selector("runtime").unwrap_or_default().to_owned(),
-        },
-        _ => return Ok(None),
-    };
-    if selection.binding.is_some() {
-        return errors::server::read_invalid()
-            .field("binding")
-            .violation("a global flow selects its owner and revision through the source")
-            .fail();
-    }
-    let identity = SymbolFqdn::new(owner, &selection.fqdn.language(), &selection.fqdn.path())?;
-    let namespace = match identity.namespace() {
-        SymbolNamespace::Package { manager, name, .. } => format!("{manager}/{name}"),
-        SymbolNamespace::Runtime { runtime } => format!("stdlib/{runtime}"),
-        _ => unreachable!(),
-    };
-    let revision = source
-        .selector("revision")
-        .map(|revision| {
-            rift_protocol::revision::Revision::parse(&format!(
-                "rift://revision/{namespace}@{revision}"
-            ))
-        })
-        .transpose()?;
-    let registry = source
-        .selector("registry")
-        .map(rift_protocol::identity::Registry::parse)
-        .transpose()?;
-    Ok(Some((identity, registry, revision)))
 }
 
 fn select_package_release(
@@ -625,25 +549,6 @@ mod tests {
     use std::time::Duration;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-    #[test]
-    fn global_flow_endpoints_select_the_source_owner_and_release() -> TestResult {
-        let endpoint = serde_json::from_value(json!({
-            "fqdn": "rift://symbol/rust/demo#parse",
-            "source": "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&artifact=demo.crate&path=src/lib.rs"
-        }))?;
-        let (symbol, registry, revision) = remote_endpoint(&endpoint)?.ok_or("package endpoint")?;
-        assert_eq!(
-            symbol.as_str(),
-            "rift://symbol/cargo/demo/~/rust/demo#parse"
-        );
-        assert_eq!(registry.ok_or("registry")?.as_str(), "crates.io");
-        assert_eq!(
-            revision.ok_or("release")?.to_string(),
-            "rift://revision/cargo/demo@1.0.0"
-        );
-        Ok(())
-    }
 
     #[test]
     fn exact_reads_use_the_configured_registry_when_unselected() -> TestResult {

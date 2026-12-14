@@ -45,7 +45,6 @@ pub(super) async fn acquire(
     revision: &Revision,
     source: bool,
     agreement: &mut PublicationAgreement,
-    remaining: &mut rift_cloud_client::edges::EdgeReadLimits,
 ) -> Result<RemotePage, RiftError> {
     let direction = step.direction;
     let kind = step.kind;
@@ -53,13 +52,51 @@ pub(super) async fn acquire(
         .iter()
         .map(rift_analysis::PackageAnalyzer::owner_address)
         .collect::<Result<Vec<_>, _>>()?;
-    let request: EdgesParams = serde_json::from_value(serde_json::json!({"fqdn":addresses,"revision":revision,"direction":direction,"include":{"providers":true},"max_results":10000})).map_err(|_|coverage_failure())?;
-    let answer = client.edges_with_evidence(&request).await?;
+    let max_results = client.capabilities().await?.bounds.page_limit_max;
+    let request: EdgesParams = serde_json::from_value(serde_json::json!({"fqdn":addresses,"revision":revision,"direction":direction,"include":{"providers":true},"max_results":max_results})).map_err(|_|coverage_failure())?;
+    let mut answer = client.edges_with_evidence(&request).await?;
     agreement
         .observe(&answer.evidence)
         .map_err(|_| coverage_failure())?;
+    for result in &mut answer.value.symbols {
+        let SymbolEdgesResult::Candidates {
+            fqdn,
+            candidates,
+            pagination,
+            next_cursor,
+        } = result
+        else {
+            return Err(coverage_failure());
+        };
+        let mut selected = request.clone();
+        selected.fqdn = SymbolAddresses::new(vec![fqdn.clone()]).map_err(|_| coverage_failure())?;
+        loop {
+            if let Some(cursor) = next_cursor.take() {
+                selected.edge_cursor = Some(cursor);
+            } else if selected.page < pagination.pages {
+                selected.page += 1;
+                selected.edge_cursor = None;
+            } else {
+                break;
+            }
+            let more = client.edges_with_evidence(&selected).await?;
+            agreement
+                .observe(&more.evidence)
+                .map_err(|_| coverage_failure())?;
+            let Some(SymbolEdgesResult::Candidates {
+                candidates: found,
+                next_cursor: cursor,
+                ..
+            }) = more.value.symbols.into_iter().next()
+            else {
+                return Err(coverage_failure());
+            };
+            candidates.extend(found);
+            *next_cursor = cursor;
+        }
+    }
     let wanted = wanted_addresses(&answer.value, addresses.into_iter().collect())?;
-    let candidates = metadata(client, wanted, agreement, remaining).await?;
+    let candidates = metadata(client, wanted, agreement).await?;
     let mut page = RemotePage {
         groups: Vec::new(),
         symbols: Vec::new(),
@@ -95,7 +132,7 @@ pub(super) async fn acquire(
         }
         page.groups.push(group);
     }
-    enrich(client, candidates, source, agreement, remaining, &mut page).await?;
+    enrich(client, candidates, source, agreement, &mut page).await?;
     Ok(page)
 }
 
@@ -104,17 +141,9 @@ fn wanted_addresses(
     mut wanted: BTreeSet<rift_protocol::identity::SymbolAddress>,
 ) -> Result<BTreeSet<rift_protocol::identity::SymbolAddress>, RiftError> {
     for result in &result.symbols {
-        let SymbolEdgesResult::Candidates {
-            candidates,
-            pagination,
-            ..
-        } = result
-        else {
+        let SymbolEdgesResult::Candidates { candidates, .. } = result else {
             return Err(coverage_failure());
         };
-        if pagination.total != candidates.len() as u64 {
-            return Err(coverage_failure());
-        }
         for edge in candidates.iter().flat_map(|candidate| &candidate.edges) {
             wanted.insert(edge.to.clone());
             wanted.extend(edge.from_symbol.clone());
@@ -127,40 +156,29 @@ async fn metadata(
     client: &GlobalClient,
     wanted: BTreeSet<rift_protocol::identity::SymbolAddress>,
     agreement: &mut PublicationAgreement,
-    remaining: &mut rift_cloud_client::edges::EdgeReadLimits,
 ) -> Result<BTreeMap<rift_protocol::identity::SymbolAddress, Vec<SymbolCandidate>>, RiftError> {
     let mut candidates = BTreeMap::new();
-    for addresses in wanted
-        .into_iter()
-        .collect::<Vec<_>>()
-        .chunks(rift_protocol::symbol_read::SYMBOL_FQDNS_MAX)
-    {
+    for address in wanted {
         let params = SymbolsParams {
-            fqdn: SymbolAddresses::new(addresses.to_vec()).map_err(|_| coverage_failure())?,
+            fqdn: SymbolAddresses::new(vec![address]).map_err(|_| coverage_failure())?,
             revision: None,
             source: None,
             binding: None,
             include: BTreeSet::new(),
             page: 1,
-            max_results: 10000,
+            max_results: u64::try_from(client.capabilities().await?.bounds.page_limit_max)
+                .map_err(|_| coverage_failure())?,
         };
-        claim(remaining)?;
-        let metadata = client.symbols_with_evidence(&params).await?;
-        agreement
-            .observe(&metadata.evidence)
-            .map_err(|_| coverage_failure())?;
-        for result in metadata.value.symbols {
+        let metadata = super::candidate_pages(client, &params, agreement).await?;
+        for result in metadata.symbols {
             let SymbolCandidatesResult::Candidates {
                 fqdn,
                 candidates: found,
-                pagination,
+                ..
             } = result
             else {
                 return Err(coverage_failure());
             };
-            if pagination.total != found.len() as u64 {
-                return Err(coverage_failure());
-            }
             candidates.insert(fqdn, found);
         }
     }
@@ -259,7 +277,6 @@ async fn enrich(
     candidates: BTreeMap<rift_protocol::identity::SymbolAddress, Vec<SymbolCandidate>>,
     source: bool,
     agreement: &mut PublicationAgreement,
-    remaining: &mut rift_cloud_client::edges::EdgeReadLimits,
     page: &mut RemotePage,
 ) -> Result<(), RiftError> {
     let mut files = BTreeMap::new();
@@ -279,7 +296,6 @@ async fn enrich(
                 if let std::collections::btree_map::Entry::Vacant(slot) =
                     files.entry(physical.clone())
                 {
-                    claim(remaining)?;
                     let read = client
                         .read_source_with_evidence(
                             &rift_protocol::source_bytes::ReadSourceParams::bytes(uri),
@@ -371,10 +387,116 @@ fn revision(source: &SourceAddress) -> Result<Revision, RiftError> {
     )
 }
 
-fn claim(remaining: &mut rift_cloud_client::edges::EdgeReadLimits) -> Result<(), RiftError> {
-    remaining.requests_max = remaining
-        .requests_max
-        .checked_sub(1)
-        .ok_or_else(coverage_failure)?;
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::super::super::tests::{
+        graph_adjacency_capability, graph_capabilities, graph_edges, graph_metadata, json_response,
+    };
+    use super::*;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn acquisition_reads_every_edge_cursor_and_source_page_at_one_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let captured = Arc::clone(&seen);
+        let source_pages = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let source_pages_seen = Arc::clone(&source_pages);
+        let app = axum::Router::new()
+            .route(
+                "/v1/stats",
+                axum::routing::get(|| async {
+                    let mut stats = graph_capabilities(
+                        &["cargo"],
+                        &[graph_adjacency_capability("out", &["calls"])],
+                    );
+                    stats["capabilities"]["bounds"]["page_limit_max"] = json!(1);
+                    stats["capabilities"]["bounds"]["page_limit_default"] = json!(1);
+                    json_response(&stats)
+                }),
+            )
+            .route(
+                "/v1/edges",
+                axum::routing::post(move |bytes: axum::body::Bytes| {
+                    let captured = Arc::clone(&captured);
+                    async move {
+                        let request: Value = serde_json::from_slice(&bytes).expect("edge request");
+                        let page = request["page"].as_u64().unwrap_or(1);
+                        let cursor = request["edge_cursor"]
+                            .as_str()
+                            .map_or(0, |cursor| cursor.parse::<u64>().expect("cursor"));
+                        let mut answer = graph_edges(&request, false);
+                        answer["symbols"][0]["pagination"] =
+                            json!({"page":page,"pages":2,"max_results":1,"total":2});
+                        let start = 10 + if page == 1 { cursor } else { 65 };
+                        answer["symbols"][0]["candidates"][0]["edges"][0]["entries"][0]["range"] =
+                            json!({"start":start,"end":start+1});
+                        if page == 1 && cursor < 64 {
+                            answer["symbols"][0]["next_cursor"] = json!((cursor + 1).to_string());
+                        }
+                        captured.lock().await.push(request);
+                        json_response(&answer)
+                    }
+                }),
+            )
+            .route(
+                "/v1/symbols",
+                axum::routing::post(move |bytes: axum::body::Bytes| {
+                    let source_pages_seen = Arc::clone(&source_pages_seen);
+                    async move {
+                        source_pages_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let request: Value =
+                            serde_json::from_slice(&bytes).expect("metadata request");
+                        let page = request["page"].as_u64().unwrap_or(1);
+                        let mut answer = graph_metadata(&request);
+                        answer["symbols"][0]["pagination"] =
+                            json!({"page":page,"pages":2,"max_results":1,"total":2});
+                        if page == 2 {
+                            let uri = answer["symbols"][0]["candidates"][0]["sources"][0]["uri"]
+                                .as_str()
+                                .expect("source")
+                                .replace("path=src/", "path=other/");
+                            answer["symbols"][0]["candidates"][0]["sources"][0]["uri"] = json!(uri);
+                        }
+                        json_response(&answer)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = listener.local_addr()?;
+        let service = tokio::spawn(async move {
+            axum::serve(listener, axum::Router::new().nest("/api", app)).await
+        });
+        let client = GlobalClient::new(rift_cloud_client::Config {
+            endpoint: format!("http://{endpoint}/api"),
+            ..Default::default()
+        })?;
+        let root = SymbolFqdn::parse("rift://symbol/cargo/demo/~/rust/demo#root")?;
+        let mut agreement = PublicationAgreement::default();
+        let page = acquire(
+            &client,
+            &[root],
+            AdjacencyStep {
+                direction: TraversalDirection::Out,
+                kind: rift_protocol::read::EdgeKind::Calls,
+            },
+            &Revision::parse("rift://revision/cargo/demo@1.0.0")?,
+            false,
+            &mut agreement,
+        )
+        .await?;
+        assert_eq!(page.groups[0].edges.len(), 66);
+        assert_eq!(page.groups[0].occurrences.len(), 66);
+        assert_eq!(page.symbols.len(), 2);
+        assert_eq!(source_pages.load(std::sync::atomic::Ordering::SeqCst), 4);
+        let seen = seen.lock().await;
+        assert_eq!(seen.len(), 66);
+        assert_eq!(
+            seen.last().and_then(|request| request["page"].as_u64()),
+            Some(2)
+        );
+        service.abort();
+        Ok(())
+    }
 }

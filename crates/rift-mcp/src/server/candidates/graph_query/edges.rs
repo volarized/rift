@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use rift_cloud_client::edges::EdgeReadLimits;
 use rift_error::{RiftError, errors};
 use rift_protocol::edge_read::QueryOccurrence;
 
@@ -35,8 +34,6 @@ pub(super) use flows::{AcquiredFlows, FlowAcquisition};
 pub(crate) use inventory::EngineInventoryCache;
 use inventory::InventoryRead;
 use precision::TargetAmbiguity;
-
-const REQUESTS_MAX: u64 = 64;
 
 struct RemoteRevision {
     registry: Option<Registry>,
@@ -581,7 +578,7 @@ impl RiftMcp {
         let mut frontier = BTreeSet::from([selected.seed.clone()]);
         let mut visited = BTreeSet::new();
         let mut depth = 0u32;
-        'walk: while !frontier.is_empty() && selected.depth.is_none_or(|maximum| depth < maximum) {
+        while !frontier.is_empty() && selected.depth.is_none_or(|maximum| depth < maximum) {
             walk.step = selected.step(depth);
             let mut remote_seeds = Vec::new();
             for seed in std::mem::take(&mut frontier) {
@@ -595,10 +592,7 @@ impl RiftMcp {
                         && walk.acquired.installed.contains_key(&seed))
                 {
                     let mut reached = BTreeSet::new();
-                    let step = walk.local_step(&seed, &mut reached).await;
-                    if walk.spent(step)? {
-                        break 'walk;
-                    }
+                    walk.local_step(&seed, &mut reached).await?;
                     if selected.has_distinct_steps() {
                         walk.neighbors
                             .insert(key, reached.iter().cloned().collect());
@@ -631,9 +625,6 @@ impl RiftMcp {
             }
             if !remote_seeds.is_empty() {
                 let remote = walk.remote_steps(&remote_seeds, &mut frontier).await;
-                if walk.reached.is_some() {
-                    break 'walk;
-                }
                 if let Some(unavailable) = remote? {
                     return Ok(Err(unavailable));
                 }
@@ -642,9 +633,6 @@ impl RiftMcp {
                 frontier.retain(|seed| !visited.contains(seed));
             }
             depth = depth.checked_add(1).ok_or_else(coverage_failure)?;
-        }
-        if let Some(budget) = walk.reached {
-            budget.record();
         }
         if walk.local.is_some()
             && !self
@@ -672,10 +660,6 @@ struct AdjacencyWalk<'request> {
     step: AdjacencyStep,
     deadline: RequestDeadline,
     configuration: rift_protocol::configuration::GlobalConfiguration,
-    remaining: EdgeReadLimits,
-    /// The acquisition budget the walk spent, once one is: the walk then stops and the
-    /// acquired facts stand.
-    reached: Option<AcquisitionBudget>,
     acquired: AcquiredAdjacency,
     remote: Option<RemoteSelection>,
     local: Option<(
@@ -690,16 +674,6 @@ struct AdjacencyWalk<'request> {
 }
 
 impl<'request> AdjacencyWalk<'request> {
-    /// Whether `step` ended because the walk spent an acquisition budget, which stops the
-    /// walk with the facts it acquired; any other failure of the step is returned.
-    fn spent(&self, step: Result<(), RiftError>) -> Result<bool, RiftError> {
-        match step {
-            Ok(()) => Ok(false),
-            Err(_) if self.reached.is_some() => Ok(true),
-            Err(error) => Err(error),
-        }
-    }
-
     fn new(
         server: &'request RiftMcp,
         resolved: &'request ResolvedWorkspace,
@@ -714,10 +688,6 @@ impl<'request> AdjacencyWalk<'request> {
             step,
             deadline,
             configuration: resolved.published.configuration.global_configuration(),
-            remaining: EdgeReadLimits {
-                requests_max: REQUESTS_MAX,
-            },
-            reached: None,
             acquired: AcquiredAdjacency::default(),
             remote: None,
             local: None,
@@ -755,7 +725,6 @@ impl<'request> AdjacencyWalk<'request> {
         frontier: &mut BTreeSet<SymbolFqdn>,
     ) -> Result<(), RiftError> {
         self.ensure_local().await?;
-        claim_request(&mut self.remaining, &mut self.reached)?;
         let direction = self.step.direction;
         match (direction, self.step.kind) {
             (TraversalDirection::In, EdgeKind::References) => {
@@ -1149,18 +1118,18 @@ impl<'request> AdjacencyWalk<'request> {
         self.ensure_local().await?;
         let reads = &self.resolved.published.reads;
         let capture = Arc::clone(reads);
-        let maximum = usize::try_from(self.remaining.requests_max).unwrap_or(usize::MAX);
         let seeds = self
             .server
             .blocking
             .run("local reverse caller seeds", move || {
-                capture.local_search_view_input()?.semantic_seeds(maximum)
+                capture
+                    .local_search_view_input()?
+                    .semantic_seeds(usize::MAX)
             })
             .await?;
         let deadline = self.deadline.graph_walk_end(self.resolved.capture_elapsed);
         let mut callers = BTreeMap::<SymbolFqdn, BTreeSet<SymbolFqdn>>::new();
         for seed in seeds {
-            claim_request(&mut self.remaining, &mut self.reached)?;
             let (engines, roots) = self.local.as_ref().ok_or_else(coverage_failure)?;
             let mut calls = Box::pin(rift_server::graph_calls(
                 reads,
@@ -1300,7 +1269,6 @@ impl<'request> AdjacencyWalk<'request> {
                 self.acquired
                     .remote_revision(&SymbolFqdn::parse(seed.as_str())?)?;
             }
-            claim_request(&mut self.remaining, &mut self.reached)?;
             let page = tokio::time::timeout_at(
                 self.deadline.at(),
                 remote::acquire(
@@ -1312,7 +1280,6 @@ impl<'request> AdjacencyWalk<'request> {
                     )?,
                     needs_source,
                     &mut self.acquired.publication,
-                    &mut self.remaining,
                 ),
             )
             .await
@@ -1399,54 +1366,6 @@ fn endpoint<'edge>(
         TraversalDirection::Out => to,
         TraversalDirection::In => from,
     }
-}
-
-/// An acquisition budget one graph walk spent before it reached every edge it selects.
-///
-/// Reaching one is a steady state of the walk, not a missing fact: the walk stops, the facts
-/// it acquired stand, the answer is evaluated and paged over them, and the walk writes the
-/// budget to the log once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AcquisitionBudget {
-    /// The walk claimed [`REQUESTS_MAX`] edge reads.
-    Requests,
-}
-
-impl AcquisitionBudget {
-    /// The name and value of the budget, as the log record carries them.
-    const fn bound(self) -> (&'static str, u64) {
-        match self {
-            Self::Requests => ("requests_max", REQUESTS_MAX),
-        }
-    }
-
-    /// Writes the one record naming the budget the walk spent.
-    fn record(self) {
-        let (bound, value) = self.bound();
-        rift_tracing::warn!(
-            component = "search",
-            operation = "search.graph.acquire",
-            bound = bound,
-            value = value,
-            "a graph walk reached its acquisition budget; the answer holds the acquired facts"
-        );
-    }
-}
-
-/// Claims one edge read, or records that the walk spent its request budget.
-///
-/// The error only unwinds the step that asked; the walk reads `reached` to tell a spent
-/// budget, which stops it with every fact it acquired, from a missing fact, which refuses.
-fn claim_request(
-    limits: &mut EdgeReadLimits,
-    reached: &mut Option<AcquisitionBudget>,
-) -> Result<(), RiftError> {
-    let Some(left) = limits.requests_max.checked_sub(1) else {
-        *reached = Some(AcquisitionBudget::Requests);
-        return Err(coverage_failure());
-    };
-    limits.requests_max = left;
-    Ok(())
 }
 
 struct RemoteSelection {
@@ -1584,11 +1503,8 @@ fn occurrence_key(occurrence: &QueryOccurrence) -> String {
 }
 
 #[cfg(test)]
-mod budget_tests {
-    use super::{
-        AcquiredAdjacency, AcquisitionBudget, EdgeReadLimits, REQUESTS_MAX, SymbolFqdn,
-        claim_request, exact_domain,
-    };
+mod tests {
+    use super::{AcquiredAdjacency, SymbolFqdn, exact_domain};
 
     #[test]
     fn remote_adjacency_refuses_a_symbol_address_shared_by_two_registries() {
@@ -1633,63 +1549,5 @@ mod budget_tests {
             ..AcquiredAdjacency::default()
         };
         assert!(acquired.remote_revision(&symbol).is_err());
-    }
-
-    fn budget() -> EdgeReadLimits {
-        EdgeReadLimits {
-            requests_max: REQUESTS_MAX,
-        }
-    }
-
-    /// D37 (#715): the request budget at its edges. Every claim up to `REQUESTS_MAX` is
-    /// admitted; the one past it records the spent budget for the walk to stop on, rather
-    /// than leaving a refusal the walk cannot tell from a missing fact.
-    #[test]
-    fn reaching_request_budget_keeps_acquisition_available() {
-        let mut limits = budget();
-        let mut reached = None;
-        for claimed in 1..=REQUESTS_MAX {
-            assert!(
-                claim_request(&mut limits, &mut reached).is_ok(),
-                "claim {claimed} of {REQUESTS_MAX}"
-            );
-            assert_eq!(reached, None, "claim {claimed}");
-        }
-        assert_eq!(limits.requests_max, 0);
-        assert!(claim_request(&mut limits, &mut reached).is_err());
-        assert_eq!(reached, Some(AcquisitionBudget::Requests));
-        assert_eq!(limits.requests_max, 0, "a refused claim spends nothing");
-    }
-
-    /// The walk writes one warning record naming the budget it spent and its value.
-    #[test]
-    fn a_spent_budget_writes_one_record_with_its_value() {
-        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
-            .capture("warn")
-            .install()
-            .expect("recorder");
-        AcquisitionBudget::Requests.record();
-        let records: Vec<(String, u64)> = drain
-            .queued_records()
-            .into_iter()
-            .filter(|record| {
-                record
-                    .message()
-                    .starts_with("a graph walk reached its acquisition budget")
-            })
-            .map(|record| {
-                assert_eq!(record.level(), "warn", "{record:?}");
-                let fields: serde_json::Value =
-                    serde_json::from_str(record.fields()).expect("fields");
-                (
-                    fields["bound"].as_str().expect("bound").to_owned(),
-                    fields["value"]
-                        .as_u64()
-                        .or_else(|| fields["value"].as_str().and_then(|text| text.parse().ok()))
-                        .expect("value"),
-                )
-            })
-            .collect();
-        assert_eq!(records, [("requests_max".to_owned(), REQUESTS_MAX)]);
     }
 }

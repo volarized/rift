@@ -31,8 +31,6 @@ const CHUNK_BYTES_MAX: u64 = 1_024;
 /// A compiled-size bound far above every pattern this suite runs.
 const SIZE_LIMIT: usize = 1 << 20;
 
-/// A row bound far above every selection this suite makes.
-
 /// The case classes `regex-syntax` 0.8.11 builds for `(?i)`: every character's simple case
 /// folding orbit holding more than one member, as the text-search evaluation counted them.
 const CASE_CLASSES: usize = 1_454;

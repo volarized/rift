@@ -4,9 +4,7 @@ use crate::{
 };
 use rift_error::RiftError;
 use rift_protocol::{
-    identity::{Registry, SymbolFqdn, SymbolNamespace},
     mcp_symbol::{SymbolsParams, SymbolsResult},
-    revision::Revision,
     symbol_read::SymbolSourceInclude,
 };
 
@@ -162,28 +160,6 @@ fn validate_request(request: &SymbolsParams) -> Result<(), RiftError> {
         ));
     }
     Ok(())
-}
-
-/// Admits a package or runtime address with its optional registry and release selectors.
-pub(crate) fn validate_release_selector(
-    id: &SymbolFqdn,
-    id_field: &'static str,
-    registry: Option<&Registry>,
-    revision: Option<&Revision>,
-) -> Result<SymbolFqdn, RiftError> {
-    let invalid =
-        |field| failure::request_invalid("validate_request", field, "field failed validation");
-    let identity = SymbolFqdn::parse(id.as_str())?;
-    match identity.namespace() {
-        SymbolNamespace::Package { .. } => {}
-        SymbolNamespace::Runtime { .. } if registry.is_none() => {}
-        SymbolNamespace::Runtime { .. } => return Err(invalid("registry")),
-        _ => return Err(invalid(id_field)),
-    }
-    if revision.is_some_and(|revision| !revision.answers_for_symbol(&identity)) {
-        return Err(invalid("revision"));
-    }
-    Ok(identity)
 }
 
 #[cfg(test)]

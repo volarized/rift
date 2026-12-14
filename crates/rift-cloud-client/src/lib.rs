@@ -1590,25 +1590,20 @@ fn validate_search_page(
         .collect();
     let selection = (!packages.is_empty()).then_some(&packages);
     let mut seen = HashSet::new();
-    let mut documentation_bytes = 0;
     for hit in &page.items {
         validate_canonical_search_hit(request, capabilities, hit, selection, source_bytes_max)?;
         if matches!(
             hit.hit,
             rift_protocol::read::SearchHitTarget::Documentation { .. }
-        ) {
-            if !documentation_requested
-                || !supports_feature(capabilities, Feature::DocumentationSearch)
-            {
-                return Err(failure::response_invalid(
-                    "validate_search_page",
-                    "documentation",
-                    "field failed validation",
-                    None,
-                ));
-            }
-            documentation_bytes += hit.source.as_ref().map_or(0, String::len);
-            validate_documentation_bytes(documentation_bytes)?;
+        ) && (!documentation_requested
+            || !supports_feature(capabilities, Feature::DocumentationSearch))
+        {
+            return Err(failure::response_invalid(
+                "validate_search_page",
+                "documentation",
+                "field failed validation",
+                None,
+            ));
         }
         if !seen.insert(search_hit_identity(hit)?) {
             return Err(failure::response_invalid(
@@ -1720,18 +1715,6 @@ fn validate_canonical_search_hit(
         return Err(failure::response_invalid(
             "validate_search_page",
             "traversal_path",
-            "field failed validation",
-            None,
-        ));
-    }
-    Ok(())
-}
-
-fn validate_documentation_bytes(bytes: usize) -> Result<(), RiftError> {
-    if bytes > rift_protocol::documentation::DOCUMENTATION_EXCERPT_BYTES_MAX as usize {
-        return Err(failure::response_invalid(
-            "validate_documentation_bytes",
-            "source",
             "field failed validation",
             None,
         ));

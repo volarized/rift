@@ -1605,7 +1605,7 @@ mod tests {
     const B: &str = "rift://symbol/cargo/dependency/~/rust/dependency#b";
     const C: &str = "rift://symbol/cargo/dependency/~/rust/dependency#c";
 
-    fn json_response(value: &Value) -> impl axum::response::IntoResponse + use<> {
+    pub(super) fn json_response(value: &Value) -> impl axum::response::IntoResponse + use<> {
         let mut value = value.clone();
         if (value.get("symbols").is_some()
             || value.get("results").is_some()
@@ -1624,7 +1624,7 @@ mod tests {
     }
 
     /// The stats answer carrying graph capabilities.
-    fn graph_capabilities(managers: &[&str], edges: &[Value]) -> Value {
+    pub(super) fn graph_capabilities(managers: &[&str], edges: &[Value]) -> Value {
         json!({
             "namespaces": [], "capabilities": {
             "supported_package_managers": managers,
@@ -1645,7 +1645,7 @@ mod tests {
         })
     }
 
-    fn graph_adjacency_capability(direction: &str, kinds: &[&str]) -> Value {
+    pub(super) fn graph_adjacency_capability(direction: &str, kinds: &[&str]) -> Value {
         json!({
             "direction": direction, "kinds": kinds, "bounds": {
                 "max_ids": 8, "max_kinds": 4, "max_edges": 100,
@@ -1711,7 +1711,7 @@ mod tests {
         )
     }
 
-    fn graph_metadata(request: &Value) -> Value {
+    pub(super) fn graph_metadata(request: &Value) -> Value {
         let addresses = request["fqdn"]
             .as_array()
             .cloned()
@@ -1723,7 +1723,7 @@ mod tests {
         json!({"revision":request.get("revision").cloned().unwrap_or(json!("rift://revision/cargo/demo@1.0.0")),"symbols":symbols})
     }
 
-    fn graph_edges(request: &Value, incoming: bool) -> Value {
+    pub(super) fn graph_edges(request: &Value, incoming: bool) -> Value {
         let addresses = request["fqdn"]
             .as_array()
             .cloned()

@@ -5,13 +5,6 @@ use rift_protocol::edge_read::{EdgeBounds, EdgeFeature};
 
 use crate::{GlobalClient, contract, failure, response};
 
-/// Accepted operation bounds supplied by the shared query acquisition owner.
-#[derive(Clone, Copy, Debug)]
-pub struct EdgeReadLimits {
-    /// Most HTTP pages acquired for this batch.
-    pub requests_max: u64,
-}
-
 impl GlobalClient {
     /// Reads the exact direction and kinds supported by the advertised reader.
     ///

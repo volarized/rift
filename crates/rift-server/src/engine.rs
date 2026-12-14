@@ -2965,18 +2965,19 @@ done
     }
 
     /// An exchange that is no walk ends at the retry table's 8th attempt,
-    /// 9.75 s of waits in, while the engine reads analyzing until its 9th
-    /// request: an engine whose load outlasts the retry table answers such a
+    /// 9.75 s of waits in, after startup and one warm-up request. The engine reads
+    /// analyzing until its 10th request: its load outlasts the retry table, so it answers such a
     /// request with an analyzing error, inside the default 10 s
     /// `readiness_timeout`.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_analyzing_engine_spends_the_retry_table_before_the_readiness_timeout() {
         let directory = tempfile::tempdir().expect("workspace");
-        let pool = analyzing_slot(directory.path(), 9);
+        let pool = analyzing_slot(directory.path(), 10);
         let slot = pool
             .engine_by_key(&LspProcessKey::named("rust"))
             .expect("slot");
+        start_engine(&slot).await;
         let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let started = Instant::now();
         let failure = slot

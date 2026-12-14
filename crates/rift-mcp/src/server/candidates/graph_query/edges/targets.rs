@@ -10,8 +10,7 @@ use rift_search::sparql::RevisionIri;
 use rift_server::{CalleePackage, PackageCallee};
 
 use super::{
-    AdjacencyWalk, candidate_pages, candidate_request, candidate_symbol, claim_request,
-    coverage_failure,
+    AdjacencyWalk, candidate_pages, candidate_request, candidate_symbol, coverage_failure,
 };
 
 #[derive(Clone)]
@@ -79,10 +78,6 @@ impl AdjacencyWalk<'_> {
             installed
         } else {
             let installed = if self.configuration.enabled {
-                if self.remaining.requests_max == 0 {
-                    return Ok(vec![None; callees.len()]);
-                }
-                claim_request(&mut self.remaining, &mut self.reached)?;
                 let client = self.server.global.client(&self.configuration).await?;
                 let capabilities = client.capabilities().await?;
                 !capabilities
@@ -113,12 +108,7 @@ impl AdjacencyWalk<'_> {
         let client = client.with_read_context(crate::global::importer_context(
             self.resolved.published.reads.dependency_context(),
         )?)?;
-        let declarations = crate::global::callee_declarations_bounded(
-            &client,
-            callees,
-            &mut self.remaining.requests_max,
-        )
-        .await?;
+        let declarations = crate::global::callee_declarations(&client, callees, &[]).await?;
         self.acquired
             .publication
             .join(&declarations.publication)
@@ -153,11 +143,6 @@ impl AdjacencyWalk<'_> {
                 continue;
             }
             if (lookup_details || type_target(kind)) && held.is_none() {
-                if self.remaining.requests_max == 0 {
-                    named.push(None);
-                    continue;
-                }
-                claim_request(&mut self.remaining, &mut self.reached)?;
                 let answer = candidate_pages(
                     &client,
                     &candidate_request(&declaration.id, &declaration.revision, registry)?,

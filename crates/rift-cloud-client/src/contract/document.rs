@@ -407,21 +407,20 @@ fn edges() -> Value {
 
 fn flows() -> Value {
     json!({
-        "summary": "Read the flows between two package symbols.",
-        "description": "Returns the paths of call edges that lead from `from` to `to`, two symbols of one package or runtime owner, in the release `revision` names. Each flow lists its steps in call order, `from` first and `to` last, each step after the first with the `kind` of the edge that reaches it; flows come shortest first.",
+        "summary": "Read flows between selected endpoints.",
+        "description": "Returns paths of edges between the symbol or source endpoints selected by `from` and `to` in one importer context. Source and binding selectors identify candidate contributions; `cursor` continues the same read. Each flow lists its steps in call order, `from` first and `to` last, each step after the first with the `kind` of the edge that reaches it; flows come shortest first.",
         "requestBody": {
             "description": "The pair of symbols and the release to read.",
             "required": true,
             "content": {
                 "application/json": {
-                    "schema": { "$ref": "#/components/schemas/FlowsParams" },
+                    "schema": { "$ref": "#/components/schemas/FlowsToolParams" },
                     "examples": {
                         "pair": {
                             "summary": "Flows between two package symbols",
                             "value": {
-                                "from": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode",
-                                "to": "rift://symbol/pypi/idna/~/python/idna/core#encode",
-                                "registry": "pypi.org",
+                                "from": {"fqdn": "rift://symbol/python/idna/codec#Codec/encode", "source": "rift://source?namespace=pypi&registry=pypi.org&package=idna&revision=3.12&path=idna/codec.py"},
+                                "to": {"fqdn": "rift://symbol/python/idna/core#encode", "source": "rift://source?namespace=pypi&registry=pypi.org&package=idna&revision=3.12&path=idna/core.py"},
                                 "revision": "rift://revision/pypi/idna@3.12",
                             },
                         },
@@ -434,17 +433,17 @@ fn flows() -> Value {
                 "description": "The flows between the pair.",
                 "content": {
                     "application/json": {
-                        "schema": { "$ref": "#/components/schemas/FlowsResult" },
+                        "schema": { "$ref": "#/components/schemas/FlowsToolResult" },
                         "examples": {
                             "pair": {
                                 "summary": "One flow",
                                 "value": {
-                                    "from": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode",
-                                    "to": "rift://symbol/pypi/idna/~/python/idna/core#encode",
+                                    "from": {"fqdn": "rift://symbol/python/idna/codec#Codec/encode", "source": "rift://source?namespace=pypi&registry=pypi.org&package=idna&revision=3.12&path=idna/codec.py"},
+                                    "to": {"fqdn": "rift://symbol/python/idna/core#encode", "source": "rift://source?namespace=pypi&registry=pypi.org&package=idna&revision=3.12&path=idna/core.py"},
                                     "revision": "rift://revision/pypi/idna@3.12",
                                     "flows": [{"steps": [
-                                        {"symbol": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode"},
-                                        {"symbol": "rift://symbol/pypi/idna/~/python/idna/core#encode", "kind": "calls"},
+                                        {"symbol": "rift://symbol/python/idna/codec#Codec/encode"},
+                                        {"symbol": "rift://symbol/python/idna/core#encode", "kind": "calls"},
                                     ]}],
                                 },
                             },

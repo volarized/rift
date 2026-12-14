@@ -535,14 +535,16 @@ fn decode_generated_response_example(reference: &str, mut value: Value) -> TestR
             )?;
             assert!(result.is_valid_for_request(&request));
         }
-        "#/components/schemas/FlowsResult" => {
-            let result = serde_json::from_value::<rift_protocol::mcp_flows::FlowsResult>(value)?;
-            let request = rift_protocol::mcp_flows::FlowsParams {
-                from: result.from.clone(),
-                to: result.to.clone(),
-                registry: None,
-                revision: Some(result.revision.clone()),
+        "#/components/schemas/FlowsToolResult" => {
+            let result =
+                serde_json::from_value::<rift_protocol::mcp_flows::FlowsToolResult>(value)?;
+            let (from, to) = result.endpoints();
+            let request = rift_protocol::mcp_flows::FlowsToolParams {
+                from: from.clone(),
+                to: to.clone(),
+                revision: None,
                 max_results: rift_protocol::mcp_flows::FLOWS_MAX_RESULTS,
+                cursor: None,
             };
             assert!(result.is_valid_for_request(&request));
         }
@@ -583,7 +585,7 @@ fn decode_generated_response_example(reference: &str, mut value: Value) -> TestR
         }
         "#/components/schemas/PackageSearchRequest"
         | "#/components/schemas/EdgesParams"
-        | "#/components/schemas/FlowsParams"
+        | "#/components/schemas/FlowsToolParams"
         | "#/components/schemas/PackagePatternRequest"
         | "#/components/schemas/SymbolsParams"
         | "#/components/schemas/ReadSourceParams"
