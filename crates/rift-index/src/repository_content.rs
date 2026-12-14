@@ -10,15 +10,13 @@ use rift_core::FileDigest;
 use rift_error::RiftError;
 use rift_syntax::{SYNTAX_FACTS_BYTES_MAX, SyntaxFacts, SyntaxLimits, SyntaxProvider};
 use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension as _, Transaction, TransactionBehavior,
-    params,
+    Connection, OpenFlags, OptionalExtension as _, Transaction, TransactionBehavior, params,
 };
 use sha2::{Digest as _, Sha256};
 
 use crate::DatabaseName;
 
 const BATCH_FILES: usize = 8;
-const STORE_BYTES_MAX: i64 = 8 * 1024 * 1024 * 1024;
 const WAL_BYTES_TARGET: i64 = 64 * 1024 * 1024;
 pub(crate) const WRITE_WAIT: Duration = Duration::from_millis(50);
 // Concurrent openers of one fresh file, the history store and the workspace database among
@@ -301,7 +299,7 @@ impl RepositoryContent {
             }
             Ok(())
         };
-        write().map_err(|source| write_error(&self.path, "write syntax facts", source))
+        write().map_err(|source| storage_error(&self.path, "write syntax facts", source))
     }
 
     pub(crate) fn compact(
@@ -392,56 +390,6 @@ fn retire(tx: &Transaction<'_>, analyzer: &AnalyzerDigest) -> rusqlite::Result<(
     crate::repository_generation::retire(tx, analyzer.as_str())
 }
 
-/// Maps a failed write of the store at `path`. SQLite reports both a full file system and
-/// the `max_page_count` cap as `SQLITE_FULL`; when the file system still holds room for the
-/// file to reach `STORE_BYTES_MAX`, the cap refused the write.
-pub(crate) fn write_error(
-    path: &Path,
-    operation: &'static str,
-    error: rusqlite::Error,
-) -> RiftError {
-    write_error_under(path, operation, error, STORE_BYTES_MAX.unsigned_abs())
-}
-
-fn write_error_under(
-    path: &Path,
-    operation: &'static str,
-    error: rusqlite::Error,
-    bytes_max: u64,
-) -> RiftError {
-    if error.sqlite_error_code() == Some(ErrorCode::DiskFull)
-        && let Some(bytes) = stored_bytes(path)
-        && path
-            .parent()
-            .and_then(|directory| fs4::available_space(directory).ok())
-            .is_some_and(|free| free >= bytes_max.saturating_sub(bytes))
-    {
-        return rift_error::errors::index::repository_size_limit()
-            .path(path)
-            .maximum(bytes_max)
-            .observed(bytes)
-            .source(std::io::Error::other(format!("{operation}: {error}")))
-            .error();
-    }
-    storage_error(path, operation, error)
-}
-
-/// Committed size of the store at `path`, in bytes.
-fn stored_bytes(path: &Path) -> Option<u64> {
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .ok()?;
-    let pages: i64 = db
-        .pragma_query_value(None, "page_count", |row| row.get(0))
-        .ok()?;
-    let page_size: i64 = db
-        .pragma_query_value(None, "page_size", |row| row.get(0))
-        .ok()?;
-    u64::try_from(pages.checked_mul(page_size)?).ok()
-}
-
 /// `PRAGMA auto_vacuum` value of a file that records the page back-pointers incremental
 /// vacuum needs.
 const AUTO_VACUUM_INCREMENTAL: i64 = 2;
@@ -520,7 +468,6 @@ pub(crate) fn open_connection(path: &Path, create: bool) -> rusqlite::Result<Con
     }
     connection.busy_timeout(wait)?;
     let page_size: i64 = connection.pragma_query_value(None, "page_size", |row| row.get(0))?;
-    connection.pragma_update(None, "max_page_count", STORE_BYTES_MAX / page_size)?;
     connection.pragma_update(None, "foreign_keys", true)?;
     connection.pragma_update(None, "synchronous", "NORMAL")?;
     // Keep typical edit transactions below the automatic checkpoint threshold.
@@ -552,46 +499,6 @@ mod tests {
     use rift_syntax::SyntaxSource;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    #[test]
-    fn a_write_past_the_page_cap_names_the_size_limit() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        // The store refuses a path through a symbolic link, such as the macOS temporary directory.
-        let path = directory.path().canonicalize()?.join("index");
-        let db = open_connection(&path, true)?;
-        assert_eq!(STORE_BYTES_MAX, 8 << 30, "the store caps at 8 GiB");
-        db.execute_batch("CREATE TABLE rows(bytes BLOB)")?;
-        let page_size: i64 = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
-        let pages: i64 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
-        db.pragma_update(None, "max_page_count", pages + 4)?;
-        let write = || db.execute("INSERT INTO rows VALUES(zeroblob(?1))", [page_size * 16]);
-
-        let error = write().expect_err("the cap refuses the write");
-        assert_eq!(error.sqlite_error_code(), Some(ErrorCode::DiskFull));
-        let maximum = u64::try_from((pages + 4) * page_size)?;
-        let refusal = write_error_under(&path, "write rows", error, maximum);
-        assert_eq!(
-            refusal.slug(),
-            rift_error::errors::index::repository_size_limit::SLUG,
-            "{refusal:?}"
-        );
-        assert!(
-            refusal
-                .context()
-                .any(|(key, value)| key == "maximum" && value == maximum.to_string()),
-            "{refusal:?}"
-        );
-
-        // No file system holds a file that reaches this limit, so the space ran out first.
-        let error = write().expect_err("the cap refuses the write");
-        let refusal = write_error_under(&path, "write rows", error, u64::MAX);
-        assert_eq!(
-            refusal.slug(),
-            rift_error::errors::index::database_failed::SLUG,
-            "{refusal:?}"
-        );
-        Ok(())
-    }
 
     // The store opens with `SQLITE_OPEN_NOFOLLOW`, so each test names its database through
     // the canonical temporary directory: on macOS that directory sits behind a link.

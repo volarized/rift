@@ -21,7 +21,7 @@ use rift_protocol::error::ErrorData;
 use rift_protocol::read::SymbolLookupResult;
 use rift_protocol::search::SearchResult;
 
-use super::text::{OUTPUT_TEXT_BYTES_MAX, TextError, TextWriter};
+use super::text::{TextError, TextWriter};
 use super::warnings::{record_documentation, record_warnings};
 use layout::Page;
 
@@ -62,15 +62,15 @@ impl Render for rift_protocol::feedback::FeedbackResult {
     }
 }
 
-/// Renders `answer` as text under the output byte limit.
+/// Renders `answer` as text.
 ///
 /// # Errors
 ///
-/// Returns the first failure of the writer. Overflow of the byte limit yields no text.
+/// Returns the first failure of the renderer; a failure yields no text.
 pub(crate) fn text_of<T: Render + ?Sized>(answer: &T) -> Result<String, TextError> {
-    let mut out = TextWriter::new(OUTPUT_TEXT_BYTES_MAX);
+    let mut out = TextWriter::new();
     answer.render(&mut out)?;
-    out.finish()
+    Ok(out.finish())
 }
 
 impl Render for SearchResult {

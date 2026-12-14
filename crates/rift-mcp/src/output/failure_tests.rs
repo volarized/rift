@@ -9,7 +9,6 @@ use serde_json::json;
 
 use super::ToolFailure;
 use crate::failure::{McpErrorExt as _, McpFailure, RIFT_ERROR_CODE, WireFailure as _};
-use crate::output::text::OUTPUT_TEXT_BYTES_MAX;
 
 fn limit_failure() -> WireErrorData {
     WireErrorData {
@@ -147,27 +146,6 @@ fn a_registered_failure_keeps_its_causes_flat() {
         "{text}"
     );
     assert_eq!(lines.len(), 4, "{text}");
-}
-
-#[test]
-fn a_registered_failure_whose_text_overflows_stays_its_json_rpc_error() {
-    let message = "x".repeat(OUTPUT_TEXT_BYTES_MAX);
-    let failure = || {
-        RiftError::new(
-            ErrorSlug::new("rift.ranking.query_empty"),
-            &message,
-            "",
-            Vec::new(),
-        )
-    };
-    let expected = McpFailure::new(failure()).tool_error(ErrorPhase::Read);
-    let Err(passed) = McpFailure::new(failure())
-        .tool_failure(ErrorPhase::Read)
-        .into_call_tool_result()
-    else {
-        panic!("a text past the limit stays an error");
-    };
-    assert_eq!(passed, expected);
 }
 
 #[test]

@@ -7,7 +7,7 @@ use serde::ser::Error as _;
 use serde::{Serialize, Serializer};
 
 use super::render::{Render, text_of};
-use super::text::{OutputOverflow, TextError, TextWriter};
+use super::text::{TextError, TextWriter};
 use super::{AnswerFault, Json, answer_error, resource_text};
 use crate::failure::{McpErrorExt as _, WireFailure as _};
 
@@ -150,18 +150,6 @@ fn query_diagnostics_are_logged_and_absent_from_both_representations() {
 }
 
 #[test]
-fn overflow_is_limit_exceeded_with_retry_never_and_names_the_limit() {
-    let overflow = TextError::Overflow(OutputOverflow { limit: 64 });
-    let result = failure_of(RefusedText(overflow));
-    assert_eq!(
-        text_of_failure(&result),
-        "error - limit exceeded\nanswer text exceeds its accepted limit of 64 \
-         bytes; narrow the request or lower `limit`, then resend the request\n",
-        "the writer does not know the required size, so no limit line or causes"
-    );
-}
-
-#[test]
 fn another_render_failure_is_internal_error_with_the_writer_error_as_cause() {
     let result = failure_of(RefusedText(TextError::Unsupported("bytes")));
     assert_eq!(
@@ -202,16 +190,6 @@ fn the_error_text_is_the_rendering_of_the_registered_error_as_wire_data_with_its
 }
 
 #[test]
-fn overflow_wire_data_carries_no_limit_record() {
-    let fault = AnswerFault::Text(TextError::Overflow(OutputOverflow { limit: 64 }));
-    let wire = answer_error(fault).mcp().wire_error(ErrorPhase::Read);
-    assert_eq!(wire.code, ErrorCode::LimitExceeded);
-    assert_eq!(wire.retry, RetryDirective::Never);
-    assert_eq!(wire.limit, None, "the required size is unknown");
-    assert!(wire.causes.is_empty());
-}
-
-#[test]
 fn a_resource_text_is_the_rendering_of_the_answer() {
     let answer = search_answer();
     let expected = text_of(&answer).expect("answer renders");
@@ -220,9 +198,9 @@ fn a_resource_text_is_the_rendering_of_the_answer() {
 
 #[test]
 fn a_refused_resource_text_is_the_registered_failure_as_a_json_rpc_error() {
-    let overflow = TextError::Overflow(OutputOverflow { limit: 64 });
-    let error = resource_text(&RefusedText(overflow.clone())).expect_err("the text is refused");
-    let expected = answer_error(AnswerFault::Text(overflow))
+    let unsupported = TextError::Unsupported("bytes");
+    let error = resource_text(&RefusedText(unsupported.clone())).expect_err("the text is refused");
+    let expected = answer_error(AnswerFault::Text(unsupported))
         .mcp()
         .tool_error(ErrorPhase::Read);
     assert_eq!(error, expected);
@@ -230,7 +208,7 @@ fn a_refused_resource_text_is_the_registered_failure_as_a_json_rpc_error() {
     let data: WireErrorData =
         serde_json::from_value(error.data.expect("the error carries wire data"))
             .expect("the data is the typed wire error");
-    assert_eq!(data.code, ErrorCode::LimitExceeded);
+    assert_eq!(data.code, ErrorCode::InternalError);
     assert_eq!(data.phase, ErrorPhase::Read);
 }
 

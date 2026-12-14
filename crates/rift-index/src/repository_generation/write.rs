@@ -8,7 +8,7 @@ use super::{
     GenerationChange, GenerationFile, GenerationHead, HistoryGap, PublishResult, RepositoryView,
     UnfilledVersion,
 };
-use crate::repository_content::{open_connection, storage_error, write_error};
+use crate::repository_content::{open_connection, storage_error};
 
 struct File<'a> {
     source: Option<FileDigest>,
@@ -513,7 +513,7 @@ impl RepositoryView {
                 Ok(refusal) => *refusal,
                 Err(cause) => storage_error(&self.store.path, operation, cause),
             },
-            error => write_error(&self.store.path, operation, error),
+            error => storage_error(&self.store.path, operation, error),
         })
     }
 

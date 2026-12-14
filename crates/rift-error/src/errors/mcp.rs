@@ -17,14 +17,6 @@ error_namespace! {
         },
     }
 
-    answer_text_limit {
-        message = "answer text exceeds its accepted limit of {limit} bytes",
-        action = "narrow the request or lower `limit`, then resend the request",
-        fields = {
-            limit: required(unsigned),
-        },
-    }
-
     arguments_not_object {
         message = "tool call arguments are not a JSON object",
         action = "send tool call arguments as a JSON object and resend the request",
