@@ -8,153 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::identity::SymbolAddress;
 use crate::read::{MAX_RESULTS_DEFAULT, PAGE_DEFAULT};
 use crate::revision::Revision;
-use crate::symbol_read::{self, SYMBOL_MAX_RESULTS};
-
-/// One symbol FQDN or a list of distinct symbol FQDNs, at most [`symbol_read::SYMBOL_FQDNS_MAX`]. A single FQDN
-/// and a one-element list name the same request; it serializes as the single FQDN.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SymbolAddresses(Vec<SymbolAddress>);
-
-impl SymbolAddresses {
-    /// Selects one symbol.
-    #[must_use]
-    pub fn one(fqdn: SymbolAddress) -> Self {
-        Self(vec![fqdn])
-    }
-
-    /// Selects every FQDN of `fqdns`, in order.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [`symbol_read::SymbolFqdnsViolation`] `fqdns` breaks.
-    pub fn new(fqdns: Vec<SymbolAddress>) -> Result<Self, symbol_read::SymbolFqdnsViolation> {
-        if fqdns.is_empty() {
-            return Err(symbol_read::SymbolFqdnsViolation::Empty);
-        }
-        if fqdns.len() > symbol_read::SYMBOL_FQDNS_MAX {
-            return Err(symbol_read::SymbolFqdnsViolation::TooMany);
-        }
-        let distinct = fqdns.iter().collect::<std::collections::BTreeSet<_>>();
-        if distinct.len() != fqdns.len() {
-            return Err(symbol_read::SymbolFqdnsViolation::Repeated);
-        }
-        Ok(Self(fqdns))
-    }
-
-    /// The selected FQDNs in request order.
-    #[must_use]
-    pub fn as_slice(&self) -> &[SymbolAddress] {
-        &self.0
-    }
-
-    /// The selected FQDNs in request order.
-    pub fn iter(&self) -> std::slice::Iter<'_, SymbolAddress> {
-        self.0.iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a SymbolAddresses {
-    type Item = &'a SymbolAddress;
-    type IntoIter = std::slice::Iter<'a, SymbolAddress>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
-    }
-}
-
-impl Serialize for SymbolAddresses {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0.as_slice() {
-            [one] => one.serialize(serializer),
-            many => many.serialize(serializer),
-        }
-    }
-}
-
-/// One canonical symbol FQDN inside a list.
-struct ListedSymbolAddress(SymbolAddress);
-
-impl<'de> Deserialize<'de> for ListedSymbolAddress {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl serde::de::Visitor<'_> for Visitor {
-            type Value = ListedSymbolAddress;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a symbol FQDN")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, fqdn: &str) -> Result<ListedSymbolAddress, E> {
-                SymbolAddress::parse(fqdn)
-                    .map(ListedSymbolAddress)
-                    .map_err(E::custom)
-            }
-        }
-        deserializer.deserialize_str(Visitor)
-    }
-}
-
-impl<'de> Deserialize<'de> for SymbolAddresses {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = SymbolAddresses;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a symbol FQDN or a list of distinct symbol FQDNs")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, fqdn: &str) -> Result<SymbolAddresses, E> {
-                SymbolAddress::parse(fqdn)
-                    .map(SymbolAddresses::one)
-                    .map_err(E::custom)
-            }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut listed: A,
-            ) -> Result<SymbolAddresses, A::Error> {
-                let mut fqdns = Vec::new();
-                while let Some(ListedSymbolAddress(fqdn)) = listed.next_element()? {
-                    if fqdns.len() == symbol_read::SYMBOL_FQDNS_MAX {
-                        return Err(serde::de::Error::custom(
-                            symbol_read::SymbolFqdnsViolation::TooMany,
-                        ));
-                    }
-                    fqdns.push(fqdn);
-                }
-                SymbolAddresses::new(fqdns).map_err(serde::de::Error::custom)
-            }
-        }
-        deserializer.deserialize_any(Visitor)
-    }
-}
-
-impl JsonSchema for SymbolAddresses {
-    fn inline_schema() -> bool {
-        true
-    }
-
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        "SymbolAddresses".into()
-    }
-
-    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        let fqdn = generator.subschema_for::<SymbolAddress>();
-        schemars::json_schema!({
-            "oneOf": [
-                fqdn,
-                {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": symbol_read::SYMBOL_FQDNS_MAX,
-                    "uniqueItems": true,
-                    "items": fqdn
-                }
-            ]
-        })
-    }
-}
+use crate::symbol_read::{self, SYMBOL_MAX_RESULTS, SymbolAddresses};
 
 /// Reads independent candidates for each public symbol address in request order.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -225,7 +79,7 @@ impl SymbolsParams {
 #[schemars(extend("examples" = [
     {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","candidates":[{"symbol":{"fqdn":"rift://symbol/typescript/app/parser#parse","name":"parse","kind":"function"},"sources":[{"uri":"rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-24","language":"typescript","origin":{"location":"project","source_kind":"authored"}}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]},
     {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#absent","candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]},
-    {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","outcome":"unavailable","reason":"insufficient_coverage"}]}
+    {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","outcome":"unavailable","reason":"no_results_found"}]}
 ]))]
 pub struct SymbolsResult {
     /// Publication shared by every candidate and absence in this result.
@@ -367,7 +221,7 @@ mod tests {
         let request = request();
         for value in [
             json!({"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":request.fqdn,"candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]}),
-            json!({"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":request.fqdn,"outcome":"unavailable","reason":"insufficient_coverage"}]}),
+            json!({"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":request.fqdn,"outcome":"unavailable","reason":"no_results_found"}]}),
         ] {
             let result: SymbolsResult =
                 serde_json::from_value(value.clone()).expect("typed result");

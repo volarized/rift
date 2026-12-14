@@ -28,7 +28,6 @@ impl ReadService {
     pub fn flows_in_context(
         &self,
         request: &FlowsToolParams,
-        ready: bool,
         context: &LocalContext,
     ) -> Result<FlowsToolResult, RiftError> {
         let served = self.served_revision()?;
@@ -39,9 +38,6 @@ impl ReadService {
                 reason,
             ))
         };
-        if !ready {
-            return unavailable(SymbolUnavailableReason::IndexPreparing);
-        }
         self.accept_revision(request.revision.as_ref())?;
         if let rift_protocol::revision::RevisionPoint::Commit(commit) = served.point()
             && context.source().selector("revision") != Some(commit)
@@ -232,7 +228,7 @@ fn unresolved_edges(stopped: &StoppedOccurrence) -> Vec<CandidateEdge> {
                 providers: BTreeSet::from([claim.provider]),
                 kind: claim.kind.clone(),
                 kinds: claim.kinds.clone(),
-                entries: vec![super::edges::entry(claim, &owner.source)],
+                entries: vec![super::edges::entry(claim, &claim.source, &owner.source)],
             })
         })
         .collect()

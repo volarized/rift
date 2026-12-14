@@ -234,7 +234,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
             }
             for target in &found.targets {
                 self.callers
-                    .entry(members.coordinates[*target].0.clone())
+                    .entry(members.coordinates[target.0].0.clone())
                     .or_default()
                     .insert(found.unit.0.clone());
             }
@@ -272,9 +272,14 @@ impl<'index> OccurrenceFlowEvidence<'index> {
         }
         let members = &self.languages[language].shared;
         let mut uses = Vec::new();
+        let mut repeats = BTreeMap::new();
         for row in self.rows.get(unit).map_or(&[][..], Vec::as_slice) {
             match row {
-                Row::Static(row) => uses.push(members.static_use(row, &self.context)?),
+                Row::Static(row) => {
+                    let mut found = members.static_use(row, &self.context)?;
+                    super::number_use(&mut found, row.kind, &mut repeats);
+                    uses.push(found);
+                }
                 Row::Edge(edge) => {
                     uses.extend(members.edge_use(edge, &self.syntax, &self.context)?);
                 }
@@ -292,6 +297,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
                 .records
                 .extend(members.records(found, self.provider_revision));
         }
+        claims.records = super::most_specific(claims.records);
         self.units.insert(key, claims);
         Ok(())
     }

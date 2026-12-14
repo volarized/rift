@@ -57,6 +57,17 @@ const URI: &str = "rift://source?namespace=local&path=index.ts#0-12";
 
 #[test]
 fn source_state_pinning_preserves_context_and_refuses_conflicting_states() {
+    use rift_protocol::context::{LocalContext, ResolverInputs, SelectionUnavailable};
+    let at = |revision: &str| {
+        LocalContext::capture(
+            SourceAddress::parse(&format!(
+                "rift://source?namespace=local&project=demo&worktree=main&revision={revision}&path=index.ts"
+            ))
+            .expect("context address"),
+            ResolverInputs::default(),
+        )
+        .expect("captured commit")
+    };
     let revision = "a".repeat(40);
     let uri = "rift://source?namespace=local&project=demo&worktree=main&path=index.ts#0-12";
     let catalog = SymbolCandidateCatalog::new(
@@ -68,14 +79,20 @@ fn source_state_pinning_preserves_context_and_refuses_conflicting_states() {
         )],
         true,
     )
-    .at_local_revision(&revision)
+    .in_local_context(&at(&revision))
     .expect("selected commit");
     let selected = &catalog.contributions[0].source.uri;
     assert_eq!(selected.selector("project"), Some("demo"));
     assert_eq!(selected.selector("worktree"), Some("main"));
     assert_eq!(selected.selector("revision"), Some(revision.as_str()));
-    assert!(catalog.clone().at_local_revision(&"b".repeat(40)).is_err());
-    assert!(catalog.at_local_revision(&revision).is_ok());
+    assert_eq!(
+        catalog
+            .clone()
+            .in_local_context(&at(&"b".repeat(40)))
+            .expect_err("another commit"),
+        SelectionUnavailable::Conflicting
+    );
+    assert!(catalog.in_local_context(&at(&revision)).is_ok());
 }
 
 #[test]
@@ -139,14 +156,19 @@ fn metadata_byte_bound_preserves_locator_inventory_and_allows_omitted_sections()
             ..
         }
     ));
-    assert_eq!(catalog.contributions().count(), 1);
+    assert_eq!(catalog.contributions.len(), 1);
     assert_eq!(
-        catalog
-            .identities(&request)
+        identities(&catalog, &request)
             .expect("locator identity")
             .len(),
         1
     );
+}
+fn identities<'catalog>(
+    catalog: &'catalog SymbolCandidateCatalog,
+    request: &SymbolCandidatesParams,
+) -> Result<Vec<&'catalog SymbolCandidateIdentity>, SymbolUnavailableReason> {
+    Ok(catalog.selected(request)?.into_keys().collect())
 }
 fn candidates(answer: SymbolCandidatesResult) -> Vec<SymbolCandidate> {
     let SymbolCandidatesResult::Candidates { candidates, .. } = answer else {
@@ -211,7 +233,7 @@ fn identical_addresses_and_bytes_keep_full_bindings_and_internal_owners() {
     assert_eq!(candidates(catalog.read(&request)).len(), 3);
     request.source = Some(SourceAddress::parse(URI).expect("source"));
     request.binding = Some(left.binding.clone());
-    assert_eq!(catalog.identities(&request), Ok(vec![&left]));
+    assert_eq!(identities(&catalog, &request), Ok(vec![&left]));
     assert_eq!(candidates(catalog.read(&request)).len(), 1);
     request.binding = Some(
         SymbolBinding::new(BTreeMap::from([("module".into(), "reader".into())])).expect("partial"),
@@ -240,7 +262,7 @@ fn source_plus_binding_is_checked_before_bounds_and_paging() {
         catalog.read(&request),
         SymbolCandidatesResult::unavailable(&request, SymbolUnavailableReason::ResultBound)
     );
-    assert_eq!(catalog.contributions().count(), SYMBOL_SOURCES_MAX + 1);
+    assert_eq!(catalog.contributions.len(), SYMBOL_SOURCES_MAX + 1);
     request.source = Some(
         SourceAddress::parse("rift://source?namespace=local&path=f10000.ts#0-12").expect("source"),
     );
@@ -289,11 +311,25 @@ fn empty_inventory_distinguishes_coverage_failure_from_proven_absence() {
     assert!(candidates(SymbolCandidateCatalog::new(vec![], true).read(&request)).is_empty());
     assert_eq!(
         SymbolCandidateCatalog::new(vec![], false).read(&request),
-        SymbolCandidatesResult::unavailable(
-            &request,
-            SymbolUnavailableReason::InsufficientCoverage
-        )
+        SymbolCandidatesResult::unavailable(&request, SymbolUnavailableReason::NoResultsFound)
     );
+}
+#[test]
+fn found_candidates_answer_under_incomplete_coverage() {
+    let catalog = SymbolCandidateCatalog::new(
+        vec![source(
+            identity(OWNER, "open", &[]),
+            URI,
+            "typescript",
+            "open()",
+        )],
+        false,
+    );
+    let request = request();
+    let answer = catalog.read(&request);
+    assert!(answer.is_valid_for_request(&request), "{answer:?}");
+    assert!(!catalog.is_complete());
+    assert_eq!(candidates(answer).len(), 1);
 }
 #[test]
 fn fileless_metadata_keeps_original_origin_without_requiring_bytes() {
@@ -348,7 +384,7 @@ fn java_overloads_and_jpms_modules_keep_separate_candidate_identities() {
     request.fqdn =
         SymbolAddress::parse("rift://symbol/java/com/acme#Parser/parse").expect("address");
     assert_eq!(candidates(catalog.read(&request)).len(), 3);
-    let identities = catalog.identities(&request).expect("graph identities");
+    let identities = identities(&catalog, &request).expect("graph identities");
     assert_ne!(identities[0], identities[1]);
     assert_ne!(identities[1], identities[2]);
 }

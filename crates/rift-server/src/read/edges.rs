@@ -7,11 +7,11 @@ use rift_protocol::{
     context::LocalContext,
     identity::SourceAddress,
     mcp_edges::{
-        CANDIDATE_EDGES_MAX, CandidateEdge, CandidateEdges, EdgeEntry, EdgeTargetBinding,
-        EdgesInclude, SymbolEdgesResult,
+        CandidateEdge, CandidateEdges, EdgeEntry, EdgeTargetBinding, EdgesInclude,
+        SymbolEdgesResult,
     },
     occurrence::{OccurrenceCandidate, StoredOccurrence},
-    read::{EdgeKind, EdgeProvider, Pagination, TraversalDirection},
+    read::{EdgeProvider, Pagination, TextRange, TraversalDirection},
     symbol_read::{SymbolBinding, SymbolCandidatesParams, SymbolUnavailableReason},
 };
 use rift_provider::{CandidateOccurrences, OccurrenceSelection, SymbolCandidateIdentity};
@@ -38,47 +38,6 @@ struct Adjacency {
 }
 
 impl ReadService {
-    /// The revision this snapshot serves and the local source context of its candidate reads,
-    /// with the resolver observations of its dependency context.
-    ///
-    /// # Errors
-    /// Returns revision failures and a context its resolver observations cannot capture.
-    pub fn local_scope(
-        &self,
-    ) -> Result<(rift_protocol::revision::Revision, LocalContext), RiftError> {
-        use rift_protocol::{
-            identity::{SourceNamespace, SourceTarget},
-            revision::RevisionPoint,
-        };
-        let served = self.served_revision()?;
-        let mut address = SourceAddress::builder(
-            SourceNamespace::Local,
-            SourceTarget::Key("workspace".into()),
-        )
-        .selector("project", "local")
-        .selector("worktree", "local");
-        if let RevisionPoint::Commit(commit) = served.point() {
-            address = address.selector("revision", commit);
-        }
-        let inputs = self
-            .dependency_context()
-            .resolver_inputs()
-            .cloned()
-            .unwrap_or_default();
-        let context = LocalContext::capture(address.build()?, inputs).map_err(|reason| {
-            rift_error::errors::server::read_unavailable()
-                .operation("publication agreement")
-                .detail(format!(
-                    "selected publication unavailable: {:?}",
-                    reason.reason()
-                ))
-                .error()
-        })?;
-        Ok((served, context))
-    }
-}
-
-impl ReadService {
     /// Reads the edges of each selected candidate of `request` from the captured occurrences
     /// of every kind in this snapshot and the language engine `claims`, in `directions`, after context, candidate and source
     /// selection. A coverage gap is logged as an operator warning.
@@ -90,7 +49,6 @@ impl ReadService {
         request: &SymbolCandidatesParams,
         directions: &[TraversalDirection],
         include: EdgesInclude,
-        ready: bool,
         context: &LocalContext,
         claims: &rift_index::ProviderClaims,
     ) -> Result<SymbolEdgesResult, RiftError> {
@@ -103,29 +61,15 @@ impl ReadService {
             Err(reason) => return unavailable(reason),
         };
         let mut pagination: Option<Pagination> = None;
-        let uncovered = EdgeKind::all()
-            .iter()
-            .filter(|kind| !publication.kinds().is_empty() && !publication.kinds().contains(kind))
-            .map(AsRef::as_ref)
-            .collect::<Vec<&str>>();
-        if !uncovered.is_empty() {
-            rift_tracing::warn!(
-                component = "server",
-                operation = "read.edges",
-                symbol = %request.fqdn,
-                kinds = ?uncovered,
-                "no occurrence provider covers these edge kinds"
-            );
-        }
         let mut candidates = BTreeMap::<SymbolCandidateIdentity, Adjacency>::new();
         for direction in directions {
             let selection = OccurrenceSelection {
                 symbol: request.clone(),
                 direction: *direction,
                 providers: std::collections::BTreeSet::new(),
-                kinds: publication.kinds().clone(),
+                kinds: std::collections::BTreeSet::new(),
             };
-            let read = match self.occurrence_read(&publication, context, &selection, ready)? {
+            let read = match self.occurrence_read(&publication, context, &selection)? {
                 Ok(read) => read,
                 Err(reason) => return unavailable(reason),
             };
@@ -185,24 +129,40 @@ fn binding(binding: &SymbolBinding) -> Option<SymbolBinding> {
 }
 
 fn encoded(value: &impl serde::Serialize) -> Result<Vec<u8>, SymbolUnavailableReason> {
-    rift_protocol::message::encode_bounded(value, rift_provider::OCCURRENCE_PUBLICATION_BYTES_MAX)
-        .map_err(|_| SymbolUnavailableReason::ResultBound)
+    serde_json::to_vec(value).map_err(|_| SymbolUnavailableReason::CorruptPublication)
 }
 
-/// Adds the selected owned records of `candidate` as grouped edges. Ownerless uses establish no
-/// source contribution and stay out of edge reads. Records that link several ranges of one
-/// occurrence give one entry at the widest range.
+/// Adds the owned records of `candidate` as grouped edges: its selected records and the
+/// competing claims at their uses, each grouped by its own target. Ownerless uses establish no
+/// source contribution and stay out of edge reads. Every record at one physical occurrence
+/// gives its entry at the widest range any record links to that occurrence, so the claims of
+/// several providers at one use name one range.
 fn project(
     candidate: &CandidateOccurrences,
     direction: TraversalDirection,
     include: EdgesInclude,
     adjacency: &mut Adjacency,
 ) -> Result<(), SymbolUnavailableReason> {
-    for record in candidate
-        .selected
-        .iter()
-        .filter_map(|index| candidate.records.get(*index))
-    {
+    let occurrence = |record: &StoredOccurrence| {
+        (
+            record.source.without_range().to_string(),
+            record.key.clone(),
+        )
+    };
+    let mut widest = BTreeMap::<_, TextRange>::new();
+    for record in &candidate.records {
+        if let Some(range) = record.source.range() {
+            widest
+                .entry(occurrence(record))
+                .and_modify(|kept| {
+                    if width(range) > width(kept) {
+                        kept.clone_from(range);
+                    }
+                })
+                .or_insert_with(|| range.clone());
+        }
+    }
+    for record in &candidate.records {
         let Some(owner) = &record.owner else {
             continue;
         };
@@ -215,9 +175,6 @@ fn project(
             record.kind.0.clone(),
             encoded(&record.kinds)?,
         );
-        if !adjacency.edges.contains_key(&key) && adjacency.edges.len() >= CANDIDATE_EDGES_MAX {
-            return Err(SymbolUnavailableReason::ResultBound);
-        }
         let (edge, entries) = adjacency.edges.entry(key).or_insert_with(|| {
             (
                 CandidateEdge {
@@ -238,10 +195,18 @@ fn project(
         if include.providers {
             edge.providers.insert(record.provider);
         }
-        let entry = entry(record, &owner.source);
+        let source = match widest.get(&occurrence(record)) {
+            Some(range) => record
+                .source
+                .with_range(range.clone())
+                .map_err(|_| SymbolUnavailableReason::CorruptPublication)?,
+            None => record.source.clone(),
+        };
+        let entry = entry(record, &source, &owner.source);
+        let (unit, occurrence) = occurrence(record);
         let key = (
-            record.source.without_range().to_string(),
-            record.key.clone(),
+            unit,
+            occurrence,
             encoded(&(
                 &entry.target_source,
                 &entry.target_binding,
@@ -250,27 +215,22 @@ fn project(
                 &entry.producer,
             ))?,
         );
-        let wider = |kept: &EdgeEntry| width(&entry) > width(kept);
-        match entries.get(&key) {
-            Some(kept) if !wider(kept) => {}
-            _ => {
-                entries.insert(key, entry);
-            }
-        }
+        entries.entry(key).or_insert(entry);
     }
     Ok(())
 }
 
-fn width(entry: &EdgeEntry) -> u64 {
-    entry
-        .range
-        .as_ref()
-        .map_or(0, |range| range.end.saturating_sub(range.start))
+const fn width(range: &TextRange) -> u64 {
+    range.end.saturating_sub(range.start)
 }
 
-/// The wire entry of one physical occurrence whose edge starts at `from`.
-pub(super) fn entry(record: &StoredOccurrence, from: &SourceAddress) -> EdgeEntry {
-    let local = record.source.without_range() == from.without_range();
+/// The entry of `record` at `occurrence`, relative to the owner at `from`.
+pub(super) fn entry(
+    record: &StoredOccurrence,
+    occurrence: &SourceAddress,
+    from: &SourceAddress,
+) -> EdgeEntry {
+    let local = occurrence.without_range() == from.without_range();
     let target = &record.target;
     let (range, source) = match &target.scope {
         Some(scope)
@@ -285,8 +245,8 @@ pub(super) fn entry(record: &StoredOccurrence, from: &SourceAddress) -> EdgeEntr
     };
     let facts = binding(&target.candidate.binding);
     EdgeEntry {
-        range: local.then(|| record.source.range().cloned()).flatten(),
-        source: (!local).then(|| record.source.clone()),
+        range: local.then(|| occurrence.range().cloned()).flatten(),
+        source: (!local).then(|| occurrence.clone()),
         derivation: record.derivation,
         confidence: record.confidence,
         target_source: target.source.clone(),

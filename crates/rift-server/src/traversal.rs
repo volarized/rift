@@ -129,7 +129,7 @@ pub(crate) fn reach_symbols(
     traversal: &SearchTraversal,
     references: &EngineReferences,
 ) -> Result<SymbolReach, RiftError> {
-    let (_, context) = reads.local_scope()?;
+    let context = reads.local_context()?;
     let evidence = match OccurrenceFlowEvidence::new(reads.index(), &context) {
         Ok(evidence) => evidence,
         Err(SymbolUnavailableReason::NoResultsFound) => return Ok(SymbolReach::default()),

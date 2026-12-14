@@ -209,8 +209,7 @@ pub struct FlowWalk {
 }
 
 impl FlowWalk {
-    /// Whether a coverage gap or stopped branch can change `flows`. A walk that is not
-    /// interrupted and found no flow proves that no flow exists.
+    /// Whether a coverage gap or stopped branch can change `flows`.
     #[must_use]
     pub fn is_interrupted(&self) -> bool {
         !self.covered || !self.stopped.is_empty()

@@ -1053,10 +1053,8 @@ impl<'source> WalkCallSites<'source> {
 
 mod call_evidence;
 mod heritage_edges;
-mod type_uses;
+
 use call_evidence::CapturedCalls;
-pub use heritage_edges::{graph_heritage_edges, graph_heritage_inventory};
-pub use type_uses::graph_type_uses;
 
 /// Calls established for one selected local declaration.
 #[derive(Clone, Debug, Default)]
@@ -2548,88 +2546,6 @@ impl<'a> ReferenceMapping<'a> {
     }
 }
 
-/// Reads outgoing reference edges by resolving the local target inventory.
-///
-/// # Errors
-/// Refuses incomplete sources or engine failure.
-///
-/// # Cancel safety
-/// Dropping the future cancels the current engine exchange and publishes no retained answer.
-pub async fn outgoing_reference_edges(
-    reads: &ReadService,
-    engines: &EnginePool,
-    seed: &SymbolFqdn,
-    deadline: Instant,
-) -> Result<GraphReferences, RiftError> {
-    let adjacent = reads.edges().outgoing(seed);
-    let captured = adjacent
-        .iter()
-        .filter(|edge| {
-            matches!(
-                edge.kind(),
-                EdgeKind::Calls
-                    | EdgeKind::References
-                    | EdgeKind::Imports
-                    | EdgeKind::Aliases
-                    | EdgeKind::Reads
-                    | EdgeKind::Writes
-                    | EdgeKind::HasType
-            )
-        })
-        .map(|edge| QueryOccurrence {
-            target_source: edge.target_source().map(Into::into),
-            target_revision: edge.target_revision().cloned(),
-            target: edge.to().clone(),
-            enclosing: Some(seed.clone()),
-            source: SourceUnitSpan {
-                unit: SourceUnitId(edge.occurrence().unit().to_string()),
-                range: TextRange {
-                    start: edge.occurrence().range().start(),
-                    end: edge.occurrence().range().end(),
-                },
-            },
-            kind: EdgeKind::References,
-        })
-        .collect::<Vec<_>>();
-    let mut answer = GraphReferences {
-        edges: reference_edges(&captured, EdgeProvider::Static),
-        occurrences: captured,
-        complete: true,
-        edge_warnings: Vec::new(),
-    };
-    let language = seed.language();
-    if engines.engine_for(&language).is_none() {
-        answer.complete = reads.edges().is_complete();
-        return Ok(answer);
-    }
-    let seeds = edge_reference_targets(reads, &language)?;
-    let mut admitted: BTreeSet<_> = answer.edges.iter().map(reference_edge_key).collect();
-    for target in seeds {
-        let incoming = Box::pin(graph_references(reads, engines, &target, true, deadline)).await?;
-        answer.complete &= incoming.complete;
-        for warning in incoming.edge_warnings {
-            if !answer.edge_warnings.contains(&warning) {
-                answer.edge_warnings.push(warning);
-            }
-        }
-        for edge in incoming.edges {
-            if edge.from == *seed && admitted.insert(reference_edge_key(&edge)) {
-                answer.edges.push(edge);
-            }
-        }
-        let outgoing = incoming
-            .occurrences
-            .into_iter()
-            .filter(|occurrence| occurrence.enclosing.as_ref() == Some(seed))
-            .collect();
-        answer.occurrences = merge_reference_occurrences(answer.occurrences, outgoing);
-        if !incoming.complete {
-            break;
-        }
-    }
-    Ok(answer)
-}
-
 fn edge_declarations<'read>(
     reads: &'read ReadService,
     identity: &SymbolFqdn,
@@ -2663,36 +2579,6 @@ fn all_edge_declarations<'read>(
     Ok(declarations)
 }
 
-fn edge_reference_targets(
-    reads: &ReadService,
-    language: &Language,
-) -> Result<BTreeSet<SymbolFqdn>, RiftError> {
-    if !reads.index().symbol_view()?.objects_complete() {
-        return Err(graph_reference_coverage());
-    }
-    let mut targets = BTreeSet::new();
-    for file in reads
-        .index()
-        .files()
-        .filter(|file| file.syntax().language().name == language.name)
-    {
-        for declaration in file
-            .syntax()
-            .symbols()
-            .iter()
-            .filter(|declaration| declaration.name_range.is_some())
-        {
-            let Some(target) =
-                symbol_fqdn(reads.index(), crate::search::declared(file, declaration))?
-            else {
-                continue;
-            };
-            targets.insert(target);
-        }
-    }
-    Ok(targets)
-}
-
 fn edge_enclosing_symbol(
     reads: &ReadService,
     file: &IndexedFile,
@@ -2722,21 +2608,6 @@ fn reference_edges(occurrences: &[QueryOccurrence], provider: EdgeProvider) -> V
             Some(edge)
         })
         .collect()
-}
-
-/// One reference edge's target, physical occurrence, and analysis.
-fn reference_edge_key(edge: &StoredEdge) -> (SymbolFqdn, Option<(String, u64, u64)>, EdgeProvider) {
-    (
-        edge.to.clone(),
-        edge.occurrence.as_ref().map(|span| {
-            (
-                span.unit.as_str().to_owned(),
-                span.range.start,
-                span.range.end,
-            )
-        }),
-        edge.provider,
-    )
 }
 
 fn graph_reference_coverage() -> RiftError {
@@ -3157,7 +3028,7 @@ mod tests {
     }
 
     #[test]
-    fn reference_targets_keep_identities_beside_a_variance_parse_error() -> TestResult {
+    fn declarations_keep_identities_beside_a_variance_parse_error() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(
             directory.path().join("package.json"),
@@ -3179,9 +3050,9 @@ mod tests {
         )?;
         let language = rift_protocol::read::Language::from_identity_segment("typescript")?;
         assert!(!reads.index().identity_coverage_complete(&language)?);
-        let targets = super::edge_reference_targets(&reads, &language)?;
-        assert!(targets.contains(&symbol(&reads, "caller")));
-        assert!(targets.contains(&symbol(&reads, "target")));
+        for name in ["caller", "target"] {
+            assert!(!super::all_edge_declarations(&reads, &symbol(&reads, name))?.is_empty());
+        }
         assert!(reads.static_edges_complete()?);
         assert!(reads.edge_identity_warning().is_some());
         Ok(())

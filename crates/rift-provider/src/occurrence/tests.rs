@@ -1,5 +1,5 @@
 use super::*;
-use crate::{DirectFactAdapter, PublicationCoverage};
+use crate::{DirectFactAdapter, PublicationCoverage, PublicationLimits};
 use rift_core::{
     ContributionOrigin, PortableSymbolFacts, ProviderRevision, SourceKind, SourceLocation,
 };
@@ -406,7 +406,6 @@ fn publication_preserves_producer_revision_and_refuses_invalid_claims() {
             BTreeMap::from([(EdgeProvider::Lsp, true)]),
             context(),
             evidence(),
-            PublicationLimits::default()
         )
         .expect_err("zero revision"),
         SymbolUnavailableReason::CorruptPublication
@@ -419,7 +418,6 @@ fn publication_preserves_producer_revision_and_refuses_invalid_claims() {
             BTreeMap::from([(EdgeProvider::Static, true)]),
             context(),
             evidence(),
-            PublicationLimits::default()
         )
         .expect_err("invalid member"),
         SymbolUnavailableReason::CorruptPublication
@@ -439,6 +437,26 @@ fn candidate_selection_retains_competing_target_claims_for_the_same_use() {
     assert_eq!(result.candidates[0].selected.len(), 1);
     assert!(result.candidates[0].records.contains(&other));
     assert_eq!(result.candidates[0].portable.len(), 2);
+}
+
+#[test]
+fn a_source_selected_read_keeps_a_claim_reaching_another_member_of_its_candidate() {
+    let first = contribution("caller", "src/a.ts");
+    let second = contribution("caller-b", "src/b.ts");
+    let catalog = SymbolCandidateCatalog::new(vec![first.clone(), second.clone()], true);
+    let mut reaching_a = row(EdgeProvider::Static);
+    reaching_a.target.source = Some(first.source().uri.clone());
+    let mut reaching_b = row(EdgeProvider::Lsp);
+    reaching_b.target.source = Some(second.source().uri.clone());
+    let publication = publication(vec![reaching_a, reaching_b.clone()]);
+    let mut selected = request(TraversalDirection::In);
+    selected.symbol.source = Some(first.source().uri.clone());
+    let result = publication
+        .read(&catalog, &context(), &evidence(), &selected)
+        .expect("source-selected read");
+    assert_eq!(result.candidates[0].selected.len(), 1);
+    assert_eq!(result.candidates[0].records.len(), 2);
+    assert!(result.candidates[0].records.contains(&reaching_b));
 }
 
 #[test]
@@ -470,8 +488,8 @@ fn agreeing_provider_members_and_implicit_context_share_one_portable_use() {
 }
 
 #[test]
-fn provider_filter_applies_before_competing_target_bound() {
-    let rows = (0..=OCCURRENCE_TARGETS_MAX)
+fn a_read_keeps_every_competing_target_and_filters_providers() {
+    let rows = (0..300)
         .map(|index| {
             let mut row = row(if index == 0 {
                 EdgeProvider::Static
@@ -485,10 +503,8 @@ fn provider_filter_applies_before_competing_target_bound() {
     let publication = publication(rows);
     let mut selected = request(TraversalDirection::Out);
     assert_eq!(
-        publication
-            .read(&catalog(), &context(), &evidence(), &selected)
-            .expect_err("target bound"),
-        SymbolUnavailableReason::ResultBound
+        read(&publication, &selected).candidates[0].records.len(),
+        300
     );
     selected.providers.insert(EdgeProvider::Static);
     let result = read(&publication, &selected);
@@ -519,60 +535,6 @@ fn agreeing_providers_count_one_use_and_disputes_stay_separate() {
             if disputed { 3 } else { 1 }
         );
     }
-}
-
-#[test]
-fn scoped_kind_coverage_never_proves_other_absence() {
-    let publication = OccurrencePublication::new_for_kinds(
-        vec![row(EdgeProvider::Static)],
-        BTreeMap::from([(EdgeProvider::Static, true)]),
-        context(),
-        evidence(),
-        PublicationLimits::default(),
-        BTreeSet::from([EdgeKind::Calls]),
-    )
-    .expect("scoped publication");
-    assert_eq!(publication.kinds(), &BTreeSet::from([EdgeKind::Calls]));
-    let mut selected = request(TraversalDirection::Out);
-    assert!(!read(&publication, &selected).complete);
-    selected.kinds.insert(EdgeKind::Calls);
-    let calls = read(&publication, &selected);
-    assert!(calls.complete);
-    assert_eq!(calls.candidates[0].portable.len(), 1);
-    selected.kinds.insert(EdgeKind::Reads);
-    let reads = read(&publication, &selected);
-    assert!(!reads.complete);
-    assert_eq!(reads.candidates[0].portable.len(), 1);
-}
-
-#[test]
-fn aggregate_bytes_bound_admission_and_every_retained_claim() {
-    let sized = |count: u64| {
-        (0..count)
-            .map(|index| {
-                let mut row = row(EdgeProvider::Static);
-                row.key = format!("call:{index}");
-                row.kind = ExactKind("k".repeat(OCCURRENCE_PUBLICATION_BYTES_MAX / 4));
-                row
-            })
-            .collect::<Vec<_>>()
-    };
-    let adapter = DirectFactAdapter::new(
-        ProviderId::new("syntax").expect("provider"),
-        ProviderRevision::new(7).expect("revision"),
-        PublicationCoverage::Workspace,
-        PublicationLimits::default(),
-    );
-    let admitted = adapter.publish_occurrences(
-        sized(4),
-        BTreeMap::from([(EdgeProvider::Static, true)]),
-        context(),
-        evidence(),
-    );
-    assert_eq!(admitted.err(), Some(SymbolUnavailableReason::ResultBound));
-    let publication = publication(sized(3));
-    let result = read(&publication, &request(TraversalDirection::Out));
-    assert_eq!(result.candidates[0].records.len(), 3);
 }
 
 #[test]

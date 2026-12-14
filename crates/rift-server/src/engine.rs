@@ -2782,7 +2782,7 @@ done
     }
 
     /// The default retry table spends 8 attempts over 9.75 s of waits; a walk
-    /// under the 30 s `readiness_timeout` keeps asking at `delay_limit` and
+    /// under a 30 s `readiness_timeout` keeps asking at `delay_limit` and
     /// makes 18 attempts, the last at 29.75 s.
     #[test]
     fn walk_wait_follows_the_retry_table_up_to_the_deadline() {
@@ -2967,7 +2967,7 @@ done
     /// An exchange that is no walk ends at the retry table's 8th attempt,
     /// 9.75 s of waits in, while the engine reads analyzing until its 9th
     /// request: an engine whose load outlasts the retry table answers such a
-    /// request with an analyzing error, inside the default 30 s
+    /// request with an analyzing error, inside the default 10 s
     /// `readiness_timeout`.
     #[cfg(unix)]
     #[tokio::test]

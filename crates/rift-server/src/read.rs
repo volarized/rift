@@ -40,6 +40,7 @@ mod symbol;
 pub use canonical::{
     InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, RetainedViewLimits,
 };
+pub use symbol::SymbolPresence;
 
 /// Inputs for one cancellable current-tree read-service build.
 pub struct ReadServiceBuild<'a> {
@@ -1690,7 +1691,7 @@ impl ReadService {
     /// Returns [`RiftError`] when `[providers.history]` is disabled, the
     /// workspace's version control cannot serve a start, or the attached
     /// store cannot be read.
-    fn symbol_timelines(&self) -> Result<SymbolTimelines, RiftError> {
+    pub(crate) fn symbol_timelines(&self) -> Result<SymbolTimelines, RiftError> {
         SymbolTimelines::open(
             self.index.root(),
             self.revision.as_ref(),

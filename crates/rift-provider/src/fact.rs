@@ -243,7 +243,7 @@ impl DirectFactAdapter {
     /// Publishes original occurrence claims without requiring an owning contribution.
     ///
     /// # Errors
-    /// Refuses non-workspace coverage, a mismatched provider revision, invalid evidence or publication bounds.
+    /// Refuses non-workspace coverage, a mismatched provider revision or invalid evidence.
     pub fn publish_occurrences(
         &self,
         rows: Vec<rift_protocol::occurrence::StoredOccurrence>,
@@ -261,7 +261,7 @@ impl DirectFactAdapter {
         {
             return Err(rift_protocol::symbol_read::SymbolUnavailableReason::CorruptPublication);
         }
-        crate::OccurrencePublication::new(rows, coverage, context, evidence, self.limits)
+        crate::OccurrencePublication::new(rows, coverage, context, evidence)
     }
 }
 

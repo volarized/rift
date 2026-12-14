@@ -6,20 +6,17 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{SourceAddress, SymbolAddress};
-use crate::mcp_symbol::SymbolAddresses;
 use crate::producer::FactProducer;
 use crate::read::{
     EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, MAX_RESULTS_DEFAULT, PAGE_DEFAULT,
     Pagination, ReadWarning, TextRange, TraversalDirection,
 };
 use crate::revision::Revision;
+use crate::symbol_read::SymbolAddresses;
 use crate::symbol_read::{
     SYMBOL_FQDNS_MAX, SYMBOL_MAX_RESULTS, SymbolBinding, SymbolCandidatesParams,
     SymbolUnavailableReason,
 };
-
-/// Most edges one candidate lists.
-pub const CANDIDATE_EDGES_MAX: usize = 10_000;
 
 /// Optional projections of an edge read. An omitted member is `false`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -178,7 +175,6 @@ pub struct CandidateEdges {
     /// Selected contributions of the candidate.
     pub sources: Vec<SourceAddress>,
     /// Edges of the selected directions. Empty adjacency keeps its candidate.
-    #[schemars(length(max = CANDIDATE_EDGES_MAX))]
     pub edges: Vec<CandidateEdge>,
 }
 
@@ -253,16 +249,11 @@ impl SymbolEdgesResult {
                                 .sources
                                 .iter()
                                 .all(|source| request.accepts_retained_source(source))
-                            && candidate.edges.len() <= CANDIDATE_EDGES_MAX
                             && candidate.edges.iter().all(|edge| {
                                 edge.kind.is_valid()
                                     && !edge.entries.is_empty()
                                     && directions.iter().any(|direction| {
-                                        edge.leaves_or_reaches(
-                                            *direction,
-                                            &request.fqdn,
-                                            &candidate.sources,
-                                        )
+                                        candidate.holds(edge, *direction, &request.fqdn)
                                     })
                             })
                     })
@@ -271,20 +262,63 @@ impl SymbolEdgesResult {
     }
 }
 
-impl CandidateEdge {
-    /// Whether this edge leaves one of `sources` (outgoing) or reaches `fqdn` (incoming).
-    fn leaves_or_reaches(
+impl CandidateEdges {
+    /// Whether `edge` leaves one of this candidate's sources (outgoing), or reaches the
+    /// candidate at `fqdn` (incoming). Each incoming entry names this candidate's target
+    /// evidence, or is a competing claim at a use another entry of this answer reaches the
+    /// candidate at.
+    fn holds(
         &self,
+        edge: &CandidateEdge,
         direction: TraversalDirection,
         fqdn: &SymbolAddress,
-        sources: &[SourceAddress],
     ) -> bool {
         match direction {
-            TraversalDirection::Out => sources
+            TraversalDirection::Out => self
+                .sources
                 .iter()
-                .any(|source| SymbolCandidatesParams::accepts_selected_source(source, &self.from)),
-            TraversalDirection::In => &self.to == fqdn && self.from_symbol.is_some(),
+                .any(|source| SymbolCandidatesParams::accepts_selected_source(source, &edge.from)),
+            TraversalDirection::In => {
+                edge.from_symbol.is_some()
+                    && edge.entries.iter().all(|entry| {
+                        (&edge.to == fqdn && self.targets(entry))
+                            || self.disputes(&edge.from, entry, fqdn)
+                    })
+            }
         }
+    }
+
+    /// Whether `entry` names this candidate's target evidence: one of its sources, or only
+    /// resolver facts of its binding.
+    fn targets(&self, entry: &EdgeEntry) -> bool {
+        let facts = entry
+            .target_binding
+            .as_ref()
+            .and_then(|binding| binding.facts.as_ref());
+        match (&entry.target_source, facts) {
+            (Some(target), _) => self
+                .sources
+                .iter()
+                .any(|source| SymbolCandidatesParams::accepts_selected_source(source, target)),
+            (None, Some(facts)) => self.binding.as_ref() == Some(facts),
+            (None, None) => true,
+        }
+    }
+
+    /// Whether another incoming entry from the same file reaches this candidate at the use of
+    /// `entry`.
+    fn disputes(&self, from: &SourceAddress, entry: &EdgeEntry, fqdn: &SymbolAddress) -> bool {
+        self.edges
+            .iter()
+            .filter(|edge| {
+                &edge.to == fqdn
+                    && edge.from_symbol.is_some()
+                    && edge.from.without_range() == from.without_range()
+            })
+            .flat_map(|edge| &edge.entries)
+            .any(|other| {
+                other.range == entry.range && other.source == entry.source && self.targets(other)
+            })
     }
 }
 
@@ -419,6 +453,52 @@ mod tests {
         });
         assert!(answer(reaching.clone(), 1)?.is_valid_for_request(&candidate, &incoming));
         assert!(!answer(reaching, 1)?.is_valid_for_request(&candidate, &out));
+        Ok(())
+    }
+
+    #[test]
+    fn incoming_entries_name_the_selected_target_or_dispute_its_use()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reaching = |target: &str, facts: Option<serde_json::Value>| {
+            let mut entry = json!({
+                "range": {"start": 5, "end": 10}, "derivation": "resolution",
+                "target_source": target
+            });
+            if let Some(facts) = facts {
+                entry["target_binding"] = json!({"facts": facts});
+            }
+            json!({
+                "from": "rift://source?namespace=local&path=main.ts#0-20",
+                "from_symbol": "rift://symbol/typescript/app#main",
+                "to": ID,
+                "kind": "calls", "kinds": ["calls"],
+                "entries": [entry]
+            })
+        };
+        let answer = |edges: Vec<serde_json::Value>| {
+            serde_json::from_value::<SymbolEdgesResult>(json!({
+                "fqdn": ID,
+                "candidates": [{
+                    "sources": ["rift://source?namespace=local&path=parser.ts#0-48"],
+                    "edges": edges
+                }],
+                "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
+            }))
+        };
+        let request: EdgesParams = serde_json::from_value(json!({"fqdn": ID, "direction": "in"}))?;
+        let candidate = request.candidate(&request.fqdn.as_slice()[0]);
+        let incoming = [TraversalDirection::In];
+        let selected = reaching("rift://source?namespace=local&path=parser.ts#0-48", None);
+        let other = reaching("rift://source?namespace=local&path=other.ts#0-48", None);
+        assert!(answer(vec![selected.clone()])?.is_valid_for_request(&candidate, &incoming));
+        assert!(!answer(vec![other.clone()])?.is_valid_for_request(&candidate, &incoming));
+        assert!(answer(vec![selected, other])?.is_valid_for_request(&candidate, &incoming));
+        let mut binding_only = reaching("", Some(json!({"module": "other"})));
+        binding_only["entries"][0]
+            .as_object_mut()
+            .ok_or("entry")?
+            .remove("target_source");
+        assert!(!answer(vec![binding_only])?.is_valid_for_request(&candidate, &incoming));
         Ok(())
     }
 }

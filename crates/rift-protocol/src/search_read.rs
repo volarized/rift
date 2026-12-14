@@ -30,7 +30,7 @@ pub enum SearchUnavailable {
 #[schemars(extend("examples" = [
     {
         "outcome": "unavailable",
-        "reason": "insufficient_coverage"
+        "reason": "no_results_found"
     }
 ]))]
 pub enum SearchReadResult {
