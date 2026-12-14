@@ -115,9 +115,10 @@ async fn selected_git_resources_pin_commits_and_never_read_saved_replacements() 
     init(root);
     std::fs::write(root.join("file"), "committed\r\n")?;
     commit_all(root, "initial bytes");
-    let harness = unsupervised_server(root).await?;
+    let server =
+        super::RiftMcp::build_settled(root, super::WorkspaceIndexLimits::default()).await?;
     let (a, b) = tokio::io::duplex(64 * 1024);
-    let (client, server) = tokio::join!(().serve(a), harness.server.clone().serve(b));
+    let (client, server) = tokio::join!(().serve(a), server.serve(b));
     let client = client?;
     let server = server?;
     std::fs::write(root.join("file"), "staged\r\n")?;
