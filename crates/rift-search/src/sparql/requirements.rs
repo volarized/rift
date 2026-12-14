@@ -921,9 +921,15 @@ fn is_symbol_class(pattern: &TriplePattern) -> bool {
 }
 
 pub(super) fn history_property(pattern: &TriplePattern) -> bool {
+    if let (NamedNodePattern::NamedNode(predicate), TermPattern::Triple(reified)) =
+        (&pattern.predicate, &pattern.object)
+        && *predicate == rdf::REIFIES
+    {
+        return history_property(reified);
+    }
     matches!(
         property(pattern),
-        Some("introducedIn" | "changedIn" | "removedIn")
+        Some("introducedIn" | "changedIn" | "removedIn" | "coChanges" | "commitCount")
     )
 }
 

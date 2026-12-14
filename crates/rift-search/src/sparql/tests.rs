@@ -1334,6 +1334,18 @@ fn history_queries_select_their_symbols_and_revision_facts() {
     )
     .expect("mixed facts parse");
     assert_eq!(query.history_selection(), None);
+    let text = format!("SELECT ?other {{ <{id}> :coChanges ?other }}");
+    let query = GraphQuery::parse(&text, &limits).expect("co-change query parses");
+    assert_eq!(
+        query.history_selection(),
+        Some(SymbolSelection::Identified(id))
+    );
+    let query = GraphQuery::parse(
+        "SELECT ?other ?count { ?symbol :name 'beacon'; :coChanges ?other {| :commitCount ?count |} }",
+        &limits,
+    )
+    .expect("annotated co-change query parses");
+    assert_eq!(query.history_selection(), Some(SymbolSelection::All));
 }
 
 #[test]
@@ -1364,6 +1376,10 @@ fn history_projection_preserves_commit_and_release_events() {
                 commit: commit.clone(),
             },
             HistoryEdge::RemovedIn { commit },
+            HistoryEdge::CoChanges {
+                symbol: symbol(PARSE),
+                commits: 2,
+            },
         ],
     };
     let released = SymbolHistory {
@@ -1393,6 +1409,13 @@ fn history_projection_preserves_commit_and_release_events() {
     assert_eq!(
         rows(&dataset, "SELECT ?revision { ?revision a :Commit }"),
         vec![vec![COMMIT]]
+    );
+    assert_eq!(
+        rows(
+            &dataset,
+            "SELECT ?symbol ?other ?count { ?symbol :coChanges ?other {| :commitCount ?count |} }"
+        ),
+        vec![vec![MAIN.to_owned(), PARSE.to_owned(), "2".to_owned()]]
     );
 }
 

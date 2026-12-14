@@ -301,7 +301,8 @@ pub struct GraphDatasetBuilder {
 }
 
 impl GraphDatasetBuilder {
-    /// Adds the commit and release events from an acquired symbol history.
+    /// Adds the commit and release events and the co-changed symbols from an acquired symbol
+    /// history.
     ///
     /// # Errors
     /// Returns an identity or graph admission refusal.
@@ -323,7 +324,15 @@ impl GraphDatasetBuilder {
                 }
                 HistoryEdge::ChangedInRelease { revision, .. } => (HistoryEvent::Changed, revision),
                 HistoryEdge::RemovedInRelease { revision } => (HistoryEvent::Removed, revision),
-                HistoryEdge::RenamedFrom { .. } | HistoryEdge::CoChanges { .. } => continue,
+                HistoryEdge::CoChanges { symbol, commits } => {
+                    self.insert(GraphFact::CoChange {
+                        symbol: &history.symbol,
+                        other: symbol,
+                        commit_count: *commits,
+                    })?;
+                    continue;
+                }
+                HistoryEdge::RenamedFrom { .. } => continue,
             };
             self.insert(GraphFact::History {
                 symbol: &history.symbol,
