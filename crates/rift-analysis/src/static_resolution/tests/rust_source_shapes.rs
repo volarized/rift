@@ -994,3 +994,36 @@ fn rust_cloned_and_function_field_values_keep_only_a_known_owner() {
     // A called call names no field whose function type states the returned owner.
     assert!(call(&result, source, "picked.render()").is_empty());
 }
+
+#[test]
+fn rust_calls_select_the_function_in_the_value_namespace_beside_a_type_alias() {
+    let source = "pub type Beacon = u32;\n\
+                  #[allow(non_snake_case)]\n\
+                  pub fn Beacon() -> Beacon { 7 }\n\
+                  pub fn run() -> Beacon { Beacon() }\n";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "Beacon()"),
+        [format!("{ROOT}#Beacon")]
+    );
+    assert_eq!(
+        called_declarations(&result, source, "Beacon()"),
+        ["pub fn Beacon() -> Beacon { 7 }"]
+    );
+}
+
+#[test]
+fn rust_calls_through_a_renamed_import_select_the_imported_function() {
+    let source = "mod inner { pub fn helper() -> u8 { 1 } }\n\
+                  use inner::helper as renamed;\n\
+                  pub fn run() -> u8 { renamed() }\n";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "renamed()"),
+        [format!("{ROOT}/inner#helper")]
+    );
+    assert_eq!(
+        called_declarations(&result, source, "renamed()"),
+        ["pub fn helper() -> u8 { 1 }"]
+    );
+}
