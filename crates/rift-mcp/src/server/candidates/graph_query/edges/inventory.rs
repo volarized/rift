@@ -17,10 +17,6 @@ use super::{
 mod cache;
 pub(crate) use cache::EngineInventoryCache;
 
-/// Why the captured facts answer alone when the engine answers part of the inventory.
-const ENGINE_ANSWER_INCOMPLETE: &str = "the language engine could not answer for the whole \
-     inventory, so it answers from the captured static facts alone";
-
 /// The declarations a whole-inventory read walks and the facts it reads for each.
 #[derive(Clone, Copy)]
 struct InventorySelection<'seeds> {
@@ -51,8 +47,6 @@ pub(super) struct InventoryRead {
     pub(super) warnings: Vec<ReadWarning>,
     pub(super) partial: bool,
     pub(super) records: usize,
-    /// Every engine observation was a readiness refusal and the capture supplied all facts.
-    pub(super) captured_readiness_only: bool,
     missing: MissingKinds,
     reference_pairs: BTreeSet<(SymbolFqdn, SymbolFqdn)>,
 }
@@ -242,10 +236,8 @@ fn captured_inventory(
 impl RiftMcp {
     /// Acquires the calls, references and usages a whole-inventory query reads.
     ///
-    /// The captured static facts answer first. Configured engines read every established
-    /// declaration in file groups, bounded by the source configuration, worker count,
-    /// pending requests, dataset capacity, and request deadline. A failed group keeps the
-    /// captured facts and earlier engine answers, and reports the missing analysis.
+    /// Configured engines read every established declaration in file groups. Acquisition
+    /// and validation must finish within the request's readiness deadline.
     pub(in crate::server::candidates::graph_query) async fn acquire_semantic_inventory(
         &self,
         resolved: &ResolvedWorkspace,
@@ -280,15 +272,6 @@ impl RiftMcp {
             })
             .await?;
         acquired.partial |= coverage == rift_server::InventoryCoverage::Partial;
-        let mut served = BTreeMap::new();
-        for seed in &seeds {
-            let language = seed.language();
-            if engines.engine_for(&language).is_some() {
-                served
-                    .entry(language.identity_segment())
-                    .or_insert_with(|| language.clone());
-            }
-        }
         let workers = resolved
             .published
             .configuration
@@ -310,24 +293,12 @@ impl RiftMcp {
                 records_max: GraphLimits::default().triples_max(),
             },
         };
-        let engine = if served.is_empty() {
-            Err(ENGINE_ANSWER_INCOMPLETE)
-        } else if resolved.stale.is_some() {
-            Err(
-                "the published index lags the captured tree, so the inventory answers from \
-                 the captured static facts alone",
-            )
-        } else {
-            self.inventory_within_budget(resolved, &engines, &inventory, deadline)
-                .await?
-        };
-        let read = match engine {
-            Ok(engine) => engine,
-            Err(detail) => {
-                self.captured_fallback(reads, &inventory, served, detail)
-                    .await?
-            }
-        };
+        if resolved.stale.is_some() {
+            return Err(self.readiness_error(deadline).await);
+        }
+        let read = self
+            .inventory_within_budget(resolved, &engines, &inventory, deadline)
+            .await?;
         acquired.admit_inventory(&read)?;
         // Physical usages come from the reference inventory. Stream captured facts as
         // well only when the query also selects their relations or original records.
@@ -339,75 +310,30 @@ impl RiftMcp {
         Ok(acquired)
     }
 
-    async fn captured_fallback(
-        &self,
-        reads: &Arc<rift_server::ReadService>,
-        inventory: &InventorySelection<'_>,
-        served: BTreeMap<String, rift_protocol::read::Language>,
-        detail: &str,
-    ) -> Result<Arc<InventoryRead>, RiftError> {
-        let capture = Arc::clone(reads);
-        let seeds = inventory.seeds.to_vec();
-        let selection = inventory.facts;
-        let mut captured = self
-            .blocking
-            .run("captured edge inventory", move || {
-                captured_inventory(
-                    &capture,
-                    &InventorySelection {
-                        seeds: &seeds,
-                        facts: selection,
-                    },
-                )
-            })
-            .await?;
-        for language in served.into_values() {
-            captured.partial = true;
-            captured
-                .warnings
-                .push(ReadWarning::EngineAnalysisUnavailable {
-                    language: Some(language),
-                    detail: detail.to_owned(),
-                });
-        }
-        Ok(Arc::new(captured))
-    }
-
-    /// The engine's inventory, or the detail of why the captured facts answer alone.
-    ///
-    /// The walk's end bounds the engine's own answers. Mapping them, naming their targets,
-    /// and revalidating the tree come after it, and their cost is unknown until they run, so
-    /// the whole acquisition ends while the graph can still be evaluated from the captured
-    /// facts.
+    /// Acquires and validates inventory before the request's readiness deadline.
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future abandons the acquisition, as its own deadline does, and retains
-    /// no inventory.
+    /// Dropping the future abandons acquisition and retains no inventory.
     async fn inventory_within_budget(
         &self,
         resolved: &ResolvedWorkspace,
         engines: &Arc<rift_server::EnginePool>,
         inventory: &InventorySelection<'_>,
         deadline: RequestDeadline,
-    ) -> Result<Result<Arc<InventoryRead>, &'static str>, RiftError> {
+    ) -> Result<Arc<InventoryRead>, RiftError> {
         let end = deadline.graph_walk_end(resolved.capture_elapsed);
         let acquired = tokio::time::timeout_at(
-            deadline.graph_acquisition_end(),
+            deadline.at(),
             Box::pin(self.engine_inventory(resolved, engines, inventory, end)),
         )
         .await;
         match acquired {
-            Ok(Ok(engine)) => Ok(Ok(engine)),
-            Ok(Err(error)) if super::super::lacks_coverage(&error) => {
-                Ok(Err(ENGINE_ANSWER_INCOMPLETE))
+            Ok(Err(error)) if error.slug() == rift_error::errors::lsp::engine_analyzing::SLUG => {
+                Err(self.readiness_error(deadline).await)
             }
-            Ok(Err(error)) => Err(error),
-            Err(_elapsed) => Ok(Err(
-                "`[server] readiness_timeout` was spent before the language engine's answer was \
-                 checked against the captured tree, so the inventory answers from the captured \
-                 static facts alone",
-            )),
+            Ok(result) => result,
+            Err(_elapsed) => Err(self.readiness_error(deadline).await),
         }
     }
 
@@ -426,11 +352,6 @@ impl RiftMcp {
         let read = self
             .read_engine_inventory(resolved, engines, inventory, end)
             .await?;
-        // The request already accepted this publication. Every engine file refused
-        // readiness, so there are no live facts or new source positions to validate.
-        if read.captured_readiness_only {
-            return Ok(Arc::new(read));
-        }
         if !self
             .engine_tree_matches(&resolved.published)
             .await
@@ -489,16 +410,7 @@ impl RiftMcp {
             let sources = sources.clone();
             async move {
                 let cutoff = rift_server::EngineWalkDeadline::AdmitBefore(end);
-                let answer = tokio::time::timeout_at(
-                    end + crate::server::ENGINE_READ_GRACE,
-                    file.read(engines, (selection, &sources), cutoff),
-                )
-                .await
-                .map_err(|_| {
-                    rift_error::errors::lsp::engine_analyzing()
-                        .attempts(0_u64)
-                        .error()
-                })??;
+                let answer = file.read(engines, (selection, &sources), cutoff).await?;
                 let Some(answer) = answer else {
                     return Ok(None);
                 };
@@ -525,18 +437,16 @@ impl RiftMcp {
         while let Some(answer) = requests.next().await {
             coverage.admit(&mut read, answer)?;
         }
-        read.captured_readiness_only = coverage.finish(&mut read);
-        if !read.captured_readiness_only {
-            self.name_inventory_targets(
-                resolved,
-                engines,
-                roots.clone(),
-                &mut read,
-                end,
-                selection.occurrences.is_some(),
-            )
-            .await?;
-        }
+        coverage.finish(&mut read);
+        self.name_inventory_targets(
+            resolved,
+            engines,
+            roots.clone(),
+            &mut read,
+            end,
+            selection.occurrences.is_some(),
+        )
+        .await?;
         read.report_missing();
         Ok(read)
     }
@@ -711,18 +621,9 @@ impl RiftMcp {
 #[derive(Default)]
 struct EngineCoverage {
     occurrences: bool,
-    file_observations: FileObservations,
     seen_calls: BTreeSet<SymbolFqdn>,
     calls: BTreeMap<SymbolFqdn, bool>,
     references: BTreeMap<SymbolFqdn, bool>,
-}
-
-#[derive(Default, PartialEq, Eq)]
-enum FileObservations {
-    #[default]
-    None,
-    OnlyReadinessRefusals,
-    Other,
 }
 
 impl EngineCoverage {
@@ -731,17 +632,6 @@ impl EngineCoverage {
         read: &mut InventoryRead,
         answer: Result<Option<rift_server::EngineInventory>, RiftError>,
     ) -> Result<(), RiftError> {
-        match (&self.file_observations, &answer) {
-            // A file with no engine adds no observation. A ready engine returns a
-            // report even when it found no facts.
-            (_, Ok(None)) => {}
-            (FileObservations::None | FileObservations::OnlyReadinessRefusals, Err(error))
-                if error.slug() == rift_error::errors::lsp::engine_analyzing::SLUG =>
-            {
-                self.file_observations = FileObservations::OnlyReadinessRefusals;
-            }
-            _ => self.file_observations = FileObservations::Other,
-        }
         match answer {
             Ok(Some(answer)) => {
                 read.partial |= answer.warnings.iter().any(|warning| {
@@ -785,24 +675,25 @@ impl EngineCoverage {
                 }
             }
             Ok(None) => {}
-            Err(error) if error.slug() == rift_error::errors::server::read_unavailable::SLUG => {
+            Err(error)
+                if error.slug() == rift_error::errors::server::read_unavailable::SLUG
+                    || error.slug() == rift_error::errors::lsp::engine_analyzing::SLUG =>
+            {
                 return Err(error);
             }
             Err(error) => {
                 read.partial = true;
                 read.extend_warnings([ReadWarning::EngineAnalysisUnavailable {
                     language: None,
-                    detail: if error.slug() == rift_error::errors::lsp::engine_analyzing::SLUG {
-                        format!("the language engine was still analyzing when `[server] readiness_timeout` was spent, so this inventory carries none of its edges from that file: {}", error.detail())
-                    } else { error.detail() },
+                    detail: error.detail(),
                 }]);
             }
         }
         Ok(())
     }
 
-    /// Completes coverage and returns whether only the accepted capture supplies facts.
-    fn finish(self, read: &mut InventoryRead) -> bool {
+    /// Records which declarations supplied their selected facts.
+    fn finish(self, read: &mut InventoryRead) {
         for (seed, complete) in self.calls {
             if complete {
                 read.missing.calls.remove(&seed);
@@ -813,9 +704,6 @@ impl EngineCoverage {
                 read.missing.references.remove(&seed);
             }
         }
-        self.file_observations == FileObservations::OnlyReadinessRefusals
-            && read.packages.is_empty()
-            && read.calls.values().all(|calls| calls.packages.is_empty())
     }
 }
 

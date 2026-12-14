@@ -431,9 +431,14 @@ impl RiftMcp {
                 Err(edges::coverage_failure())
             }
         };
-        let result = tokio::time::timeout_at(deadline.at(), Box::pin(acquire))
-            .await
-            .map_err(|_| read_failure(deadline_failure(deadline.budget())))?;
+        let result = match tokio::time::timeout_at(deadline.at(), Box::pin(acquire)).await {
+            Ok(result) => result,
+            Err(_elapsed) => {
+                return Err(self
+                    .readiness_failure(super::super::wire::ErrorPhase::Read, deadline)
+                    .await);
+            }
+        };
         match result {
             Ok(acquired) => Ok(acquired),
             Err(error) if lacks_coverage(&error) => {

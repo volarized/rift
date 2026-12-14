@@ -1423,17 +1423,6 @@ impl RequestDeadline {
             .saturating_add(evaluation);
         self.at - reserve.min(self.budget)
     }
-
-    /// The instant a graph query stops acquiring engine facts and evaluates the captured
-    /// ones.
-    ///
-    /// [`RequestDeadline::graph_walk_end`] ends the engine's own waits. Mapping an answer,
-    /// naming its package targets, and revalidating the tree follow those waits and take as
-    /// long as the workspace and the worker pool make them, so this instant holds the
-    /// evaluation share of the budget for the graph evaluation itself.
-    fn graph_acquisition_end(self) -> tokio::time::Instant {
-        self.at - self.budget / WALK_BUDGET_RESERVE_DIVISOR
-    }
 }
 
 /// Why one read of the full-text store produced no ranking.
@@ -3713,6 +3702,13 @@ impl RiftMcp {
         phase: wire::ErrorPhase,
         deadline: RequestDeadline,
     ) -> ToolFailure {
+        self.readiness_error(deadline)
+            .await
+            .mcp()
+            .tool_failure(phase)
+    }
+
+    async fn readiness_error(&self, deadline: RequestDeadline) -> RiftError {
         tokio::time::sleep_until(deadline.at()).await;
         let detail = self.readiness_stall(deadline.waited()).await;
         rift_tracing::warn!(
@@ -3725,8 +3721,7 @@ impl RiftMcp {
         errors::server::read_unavailable()
             .operation("current workspace read")
             .detail(detail)
-            .mcp()
-            .tool_failure(phase)
+            .error()
     }
 
     /// What the elapsed wait was waiting for, in the words an operator can act
@@ -8420,76 +8415,6 @@ while IFS= read -r header; do
 done
 "#;
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn graph_engine_wait_cut_keeps_captured_calls_and_typed_usage_warning() -> TestResult {
-        use rift_protocol::query::{QueryLanguage, QueryParams, QueryReadResult};
-        use rift_protocol::read::ReadWarning;
-        use rift_protocol::search_read::SearchUnavailable;
-        use rift_protocol::symbol_read::SymbolUnavailableReason;
-
-        let engine = tempfile::tempdir()?;
-        let script = engine.path().join("engine.sh");
-        let analyzing = ANALYZING_ENGINE.replace(
-            r#"referencesProvider\":true"#,
-            r#"referencesProvider\":true,\"callHierarchyProvider\":true"#,
-        );
-        fs::write(&script, analyzing)?;
-        let directory = tempfile::tempdir()?;
-        fs::write(
-            directory.path().join("lib.rs"),
-            "pub struct Worker;\npub fn beacon() {}\npub fn caller() { beacon(); }\n",
-        )?;
-        captured_rust_traversal_metadata(directory.path())?;
-        super::hermetic_workspace(
-            directory.path(),
-            &format!(
-                "[server]\nreadiness_timeout = '1s'\n[languages.rust.lsp]\ncommand = ['sh', {}]\n",
-                serde_json::to_string(&script)?
-            ),
-        )?;
-        let assembled = unsupervised_server(directory.path()).await?;
-        let server = &assembled.server;
-        let published = Arc::clone(&server.published.read().await.current);
-        let worker = captured_traversal_seed(&published.reads, "Worker")?;
-        let root = directory.path().canonicalize()?;
-        server.force_capture_after(Duration::from_millis(180), move |current| {
-            captured_tree(&root, current)
-        });
-        for (whole_inventory, query) in [
-            (true, "SELECT ?s ?t { ?s :calls ?t }".to_owned()),
-            (
-                false,
-                format!("SELECT ?usage {{ <{worker}> :usages ?usage }}"),
-            ),
-        ] {
-            let result = server
-                .graph_query(QueryParams {
-                    language: QueryLanguage::Sparql,
-                    query,
-                    ..Default::default()
-                })
-                .await
-                .map_err(|failure| format!("{failure:?}"))?
-                .0
-                .result;
-            let warnings = match result {
-                QueryReadResult::Results(answer) if whole_inventory => answer.warnings,
-                QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::NoResultsFound,
-                    warnings,
-                    ..
-                }) if !whole_inventory => warnings,
-                result => return Err(format!("unexpected graph result: {result:?}").into()),
-            };
-            assert!(warnings.iter().any(|warning| matches!(warning,
-                ReadWarning::EngineAnalysisUnavailable { detail, .. }
-                    if detail.contains("readiness_timeout"))));
-        }
-        server.engine_pool().await.shutdown().await;
-        Ok(())
-    }
-
     /// Gives the first capture its normal answer and makes a second capture outlast any
     /// budget these cases set.
     #[cfg(unix)]
@@ -8507,93 +8432,6 @@ done
                 Some((Arc::new(deferred), Duration::from_secs(60)));
             captured_tree(&root, current)
         });
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn inventory_readiness_refusal_keeps_calls_at_the_accepted_revision() -> TestResult {
-        use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
-        use rift_protocol::read::ReadWarning;
-        use rift_protocol::search_read::SearchUnavailable;
-        use rift_protocol::symbol_read::SymbolUnavailableReason;
-
-        let calls = "SELECT ?s ?t { ?s :calls ?t }";
-        for (explicit, query, partial_rows) in [
-            (false, calls, true),
-            (true, calls, true),
-            (false, "ASK { ?s :calls ?t . FILTER(?s = ?t) }", false),
-            (false, "SELECT (COUNT(?s) AS ?n) { ?s :calls ?t }", false),
-        ] {
-            let engine = tempfile::tempdir()?;
-            let script = engine.path().join("engine.sh");
-            let analyzing = ANALYZING_ENGINE.replace("referencesProvider", "callHierarchyProvider");
-            // The requested publication is already accepted when the engine starts.
-            fs::write(
-                &script,
-                format!("printf '%s\\n' 'pub fn later() {{}}' > \"$1\"\n{analyzing}"),
-            )?;
-            let directory = tempfile::tempdir()?;
-            let source = directory.path().join("lib.rs");
-            fs::write(
-                &source,
-                "pub fn beacon() {}\npub fn caller() { beacon(); }\n",
-            )?;
-            captured_rust_traversal_metadata(directory.path())?;
-            super::hermetic_workspace(
-                directory.path(),
-                &format!(
-                    concat!(
-                        "[server]\nreadiness_timeout = '1s'\n",
-                        "[languages.rust.lsp]\ncommand = ['sh', {}, {}]\n",
-                    ),
-                    serde_json::to_string(&script)?,
-                    serde_json::to_string(&source)?,
-                ),
-            )?;
-            let assembled = unsupervised_server(directory.path()).await?;
-            let server = &assembled.server;
-            let published = Arc::clone(&server.published.read().await.current);
-            let revision = published.reads.served_revision()?;
-            let from = captured_traversal_seed(&published.reads, "caller")?;
-            let to = captured_traversal_seed(&published.reads, "beacon")?;
-            delay_inventory_revalidation(server, directory.path().canonicalize()?);
-            let result = server
-                .graph_query(QueryParams {
-                    query: query.to_owned(),
-                    revision: explicit.then(|| revision.clone()),
-                    ..Default::default()
-                })
-                .await
-                .map_err(|failure| format!("{failure:?}"))?
-                .0
-                .result;
-            assert_eq!(fs::read_to_string(&source)?, "pub fn later() {}\n");
-            let warnings = match result {
-                QueryReadResult::Results(result) if partial_rows => {
-                    assert_eq!(result.revision.as_ref(), Some(&revision));
-                    assert!(
-                        matches!(&result.answer, QueryAnswer::Bindings { bindings, .. }
-                            if bindings.len() == 1
-                                && bindings[0].get("s") == Some(&RdfTerm::Iri { value: from })
-                                && bindings[0].get("t") == Some(&RdfTerm::Iri { value: to }))
-                    );
-                    result.warnings
-                }
-                QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::NoResultsFound,
-                    warnings,
-                    ..
-                }) if !partial_rows => warnings,
-                result => return Err(format!("unexpected graph result: {result:?}").into()),
-            };
-            assert!(warnings.iter().any(|warning| matches!(
-                warning,
-                ReadWarning::EngineAnalysisUnavailable { detail, .. }
-                    if detail.contains("readiness_timeout")
-            )));
-            server.engine_pool().await.shutdown().await;
-        }
-        Ok(())
     }
 
     /// A `sh` engine serving call hierarchy over `lib.rs` that reads ready at once: the
@@ -8622,14 +8460,10 @@ while IFS= read -r header; do
 done
 "#;
 
-    /// A graph query whose tree check outlasts the budget after its engine answered still
-    /// answers inside it, from the captured calls: the engine's facts cannot be served
-    /// unchecked, and the request does not wait for that check up to its own deadline.
     #[cfg(unix)]
     #[tokio::test]
-    async fn inventory_revalidation_past_the_budget_answers_the_captured_calls() -> TestResult {
-        use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
-        use rift_protocol::read::ReadWarning;
+    async fn inventory_revalidation_past_the_deadline_fails_with_progress() -> TestResult {
+        use rift_protocol::query::{QueryParams, QueryReadResult};
 
         let engine = tempfile::tempdir()?;
         let script = engine.path().join("engine.sh");
@@ -8653,8 +8487,6 @@ done
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
         let published = Arc::clone(&server.published.read().await.current);
-        let from = captured_traversal_seed(&published.reads, "caller")?;
-        let to = captured_traversal_seed(&published.reads, "beacon")?;
         let calls = || QueryParams {
             query: "SELECT ?s ?t { ?s :calls ?t }".to_owned(),
             ..Default::default()
@@ -8671,41 +8503,22 @@ done
             return Err("the warming query must answer rows".into());
         };
         assert!(
-            !warm
-                .warnings
-                .iter()
-                .any(|warning| matches!(warning, ReadWarning::EngineAnalysisUnavailable { .. })),
-            "the engine answers the warming query: {:?}",
-            warm.warnings
+            matches!(warm.answer, rift_protocol::query::QueryAnswer::Bindings { bindings, .. } if bindings.len() == 1)
         );
         published.engine_inventory.clear().await;
         delay_inventory_revalidation(server, directory.path().canonicalize()?);
-        let result = server
-            .graph_query(calls())
-            .await
-            .map_err(|failure| format!("the query must answer inside its budget: {failure:?}"))?
-            .0
-            .result;
-        let QueryReadResult::Results(result) = result else {
-            return Err(format!("unexpected graph result: {result:?}").into());
+        let Err(crate::output::ToolFailure::Registered(failure, _)) =
+            server.graph_query(calls()).await
+        else {
+            return Err("inventory validation must finish before the readiness deadline".into());
         };
-        assert!(
-            matches!(&result.answer, QueryAnswer::Bindings { bindings, .. }
-                if bindings.len() == 1
-                    && bindings[0].get("s") == Some(&RdfTerm::Iri { value: from })
-                    && bindings[0].get("t") == Some(&RdfTerm::Iri { value: to })),
-            "{:?}",
-            result.answer
-        );
-        assert!(
-            result.warnings.iter().any(|warning| matches!(
-                warning,
-                ReadWarning::EngineAnalysisUnavailable { language: Some(_), detail }
-                    if detail.contains("checked against the captured tree")
-            )),
-            "{:?}",
-            result.warnings
-        );
+        let failure = failure.registered();
+        assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
+        let progress = server
+            .index_status()
+            .await
+            .progress_text(|count| count.to_string());
+        assert!(failure.detail().contains(&progress), "{failure}");
         server.engine_pool().await.shutdown().await;
         Ok(())
     }
