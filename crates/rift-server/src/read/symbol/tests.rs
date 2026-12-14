@@ -1034,20 +1034,28 @@ fn edges_follow_candidate_and_direction_selection_over_every_use() -> TestResult
         ResolverInputs::default(),
     )
     .map_err(|error| format!("{error:?}"))?;
-    let read = |name: &str, direction| -> TestResult<SymbolEdgesResult> {
+    let read = |name: &str,
+                direction,
+                max_results,
+                cursor: Option<&str>|
+     -> TestResult<SymbolEdgesResult> {
         let request: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
-            "fqdn": format!("rift://symbol/typescript/index#{name}")
+            "fqdn": format!("rift://symbol/typescript/index#{name}"), "max_results": max_results
         }))?;
-        Ok(service.symbol_edges_in_context(
+        let answer = service.symbol_edges_in_context(
             &request,
             &[direction],
             EdgesInclude::default(),
+            cursor,
             &context,
             &rift_index::ProviderClaims::default(),
-        )?)
+        )?;
+        assert!(answer.is_valid_for_request(&request, &[direction]));
+        Ok(answer)
     };
     for direction in [TraversalDirection::In, TraversalDirection::Out] {
-        let SymbolEdgesResult::Candidates { candidates, .. } = read("lonely", direction)? else {
+        let SymbolEdgesResult::Candidates { candidates, .. } = read("lonely", direction, 10, None)?
+        else {
             return Err(format!("lonely {direction:?} answers its candidate").into());
         };
         assert!(
@@ -1056,16 +1064,69 @@ fn edges_follow_candidate_and_direction_selection_over_every_use() -> TestResult
                 .all(|candidate| candidate.edges.is_empty())
         );
     }
-    let SymbolEdgesResult::Candidates { candidates, .. } = read("busy", TraversalDirection::Out)?
-    else {
+    let outgoing = TraversalDirection::Out;
+    let SymbolEdgesResult::Candidates { candidates, .. } = read("busy", outgoing, 10, None)? else {
         return Err("busy answers its candidate".into());
     };
-    let calls = candidates[0]
-        .edges
-        .iter()
-        .map(|edge| (edge.kind.0.as_str(), edge.entries.len()))
-        .collect::<Vec<_>>();
-    assert_eq!(calls, [("calls", 3)]);
+    assert_eq!(candidates[0].edges.len(), 1);
+    assert_eq!(candidates[0].edges[0].kind.0, "calls");
+    let full = &candidates[0].edges[0].entries;
+    assert_eq!(full.len(), 3);
+    let mut cursor = None;
+    let mut first_cursor = None;
+    let mut entries = Vec::new();
+    for (index, expected) in full.iter().enumerate() {
+        let SymbolEdgesResult::Candidates {
+            candidates,
+            next_cursor,
+            ..
+        } = read("busy", outgoing, 1, cursor.as_deref())?
+        else {
+            return Err("busy edge page".into());
+        };
+        let page = &candidates[0].edges[0].entries;
+        assert_eq!(page.as_slice(), std::slice::from_ref(expected));
+        assert!(!entries.contains(expected));
+        entries.extend_from_slice(page);
+        assert_eq!(next_cursor.is_some(), index < 2);
+        first_cursor.get_or_insert_with(|| next_cursor.clone());
+        cursor = next_cursor;
+    }
+    assert_eq!(&entries, full);
+    let first_cursor = first_cursor.flatten().ok_or("next cursor")?;
+    reject_edge_cursors(&first_cursor, |limit, cursor| {
+        read("busy", outgoing, limit, cursor)
+    })?;
+    Ok(())
+}
+
+/// Invalid encodings, positions and changed selections cannot continue an edge page.
+fn reject_edge_cursors(
+    first_cursor: &str,
+    read: impl Fn(u64, Option<&str>) -> TestResult<rift_protocol::mcp_edges::SymbolEdgesResult>,
+) -> TestResult {
+    use rift_protocol::mcp_edges::SymbolEdgesResult;
+    let mut invalid = vec![
+        String::new(),
+        "not-a-cursor".to_owned(),
+        data_encoding::BASE64URL_NOPAD.encode(b"[]"),
+    ];
+    let bytes = data_encoding::BASE64URL_NOPAD.decode(first_cursor.as_bytes())?;
+    let mut invalid_offset: serde_json::Value = serde_json::from_slice(&bytes)?;
+    for offset in [3, 4] {
+        invalid_offset[2] = serde_json::json!(offset);
+        invalid.push(data_encoding::BASE64URL_NOPAD.encode(&serde_json::to_vec(&invalid_offset)?));
+    }
+    for cursor in invalid {
+        assert!(matches!(
+            read(1, Some(&cursor))?,
+            SymbolEdgesResult::Unavailable { .. }
+        ));
+    }
+    assert!(matches!(
+        read(2, Some(first_cursor))?,
+        SymbolEdgesResult::Unavailable { .. }
+    ));
     Ok(())
 }
 
@@ -1253,7 +1314,7 @@ fn incoming_edges_keep_competing_claims_at_a_selected_use() -> TestResult {
     std::fs::write(
         directory.path().join("index.ts"),
         "export function first() {}\nexport function second() {}\n\
-         export function busy() { first(); }\n",
+         export function busy() { first(); first(); }\n",
     )?;
     let service = build(directory.path())?;
     let context = LocalContext::capture(
@@ -1264,17 +1325,13 @@ fn incoming_edges_keep_competing_claims_at_a_selected_use() -> TestResult {
     )
     .map_err(|error| format!("{error:?}"))?;
     let request: SymbolCandidatesParams = serde_json::from_value(
-        serde_json::json!({"fqdn": "rift://symbol/typescript/index#first"}),
+        serde_json::json!({"fqdn": "rift://symbol/typescript/index#first", "max_results": 1}),
     )?;
     let incoming = [TraversalDirection::In];
+    let empty = rift_index::ProviderClaims::default();
     let publication = service
         .index
-        .occurrence_publication(
-            &context,
-            &request,
-            &incoming,
-            &rift_index::ProviderClaims::default(),
-        )
+        .occurrence_publication(&context, &request, &incoming, &empty)
         .map_err(|reason| format!("{reason:?}"))?;
     let selection = rift_provider::OccurrenceSelection {
         symbol: request.clone(),
@@ -1285,35 +1342,32 @@ fn incoming_edges_keep_competing_claims_at_a_selected_use() -> TestResult {
     let static_only = service
         .occurrence_read(&publication, &context, &selection)?
         .map_err(|reason| format!("{reason:?}"))?;
-    let call = static_only.candidates[0]
-        .records
-        .first()
-        .ok_or("static call")?;
-    let owner = call
-        .owner
-        .as_ref()
-        .ok_or("call owner")?
-        .candidate
-        .owner
-        .clone();
+    let call = &static_only.candidates[0].records[0];
+    let owner = &call.owner.as_ref().ok_or("call owner")?.candidate.owner;
     let first = call.target.candidate.owner.as_str();
     let second = SymbolFqdn::parse(&first.replace("#first", "#second"))?;
     let claims = rift_index::ProviderClaims {
-        rows: vec![engine_call(&owner, second, &call.key)?],
+        rows: vec![engine_call(owner, second, &call.key)?],
         coverage: BTreeMap::from([(EdgeProvider::Engine, true)]),
     };
-    let answer = service.symbol_edges_in_context(
-        &request,
-        &incoming,
-        EdgesInclude::default(),
-        &context,
-        &claims,
-    )?;
-    assert!(
-        answer.is_valid_for_request(&request, &incoming),
-        "{answer:#?}"
-    );
-    let SymbolEdgesResult::Candidates { candidates, .. } = answer else {
+    let read = |cursor: Option<&str>| -> TestResult<SymbolEdgesResult> {
+        let answer = service.symbol_edges_in_context(
+            &request,
+            &incoming,
+            EdgesInclude::default(),
+            cursor,
+            &context,
+            &claims,
+        )?;
+        assert!(answer.is_valid_for_request(&request, &incoming));
+        Ok(answer)
+    };
+    let SymbolEdgesResult::Candidates {
+        candidates,
+        next_cursor,
+        ..
+    } = read(None)?
+    else {
         return Err("incoming candidates".into());
     };
     let targets = candidates[0]
@@ -1323,6 +1377,27 @@ fn incoming_edges_keep_competing_claims_at_a_selected_use() -> TestResult {
         .filter_map(|edge| edge.to.as_str().rsplit_once('#').map(|(_, name)| name))
         .collect::<Vec<_>>();
     assert_eq!(targets, ["first", "second"], "{candidates:#?}");
+    let entries = candidates[0]
+        .edges
+        .iter()
+        .flat_map(|edge| &edge.entries)
+        .collect::<Vec<_>>();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].range, entries[1].range);
+    assert!(next_cursor.is_some());
+    let SymbolEdgesResult::Candidates {
+        candidates,
+        next_cursor,
+        ..
+    } = read(next_cursor.as_deref())?
+    else {
+        return Err("incoming next page".into());
+    };
+    assert!(next_cursor.is_none());
+    assert_eq!(candidates[0].edges.len(), 1);
+    assert_eq!(candidates[0].edges[0].entries.len(), 1);
+    assert_ne!(candidates[0].edges[0].entries[0].range, entries[0].range);
+
     Ok(())
 }
 

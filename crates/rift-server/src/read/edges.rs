@@ -49,6 +49,7 @@ impl ReadService {
         request: &SymbolCandidatesParams,
         directions: &[TraversalDirection],
         include: EdgesInclude,
+        edge_cursor: Option<&str>,
         context: &LocalContext,
         claims: &rift_index::ProviderClaims,
     ) -> Result<SymbolEdgesResult, RiftError> {
@@ -98,7 +99,7 @@ impl ReadService {
         let Some(pagination) = pagination else {
             return unavailable(SymbolUnavailableReason::Selection);
         };
-        let candidates = candidates
+        let mut candidates: Vec<_> = candidates
             .into_iter()
             .map(|(identity, adjacency)| CandidateEdges {
                 binding: binding(identity.binding()),
@@ -116,11 +117,100 @@ impl ReadService {
                     .collect(),
             })
             .collect();
+        let mut selection = request.clone();
+        selection.revision = Some(self.served_revision()?);
+        let next_cursor = match page(&mut candidates, &selection, directions, edge_cursor) {
+            Ok(cursor) => cursor,
+            Err(reason) => return unavailable(reason),
+        };
         Ok(SymbolEdgesResult::Candidates {
             fqdn: request.fqdn.clone(),
             candidates,
             pagination,
+            next_cursor,
         })
+    }
+}
+
+/// Pages entries in candidate, edge and range order, keeping every claim at one physical
+/// occurrence together, including claims grouped under a different target or provider.
+fn page(
+    candidates: &mut [CandidateEdges],
+    request: &SymbolCandidatesParams,
+    directions: &[TraversalDirection],
+    cursor: Option<&str>,
+) -> Result<Option<String>, SymbolUnavailableReason> {
+    let invalid = || SymbolUnavailableReason::Selection;
+    let start = match cursor {
+        None => 0,
+        Some(cursor) => {
+            let bytes = data_encoding::BASE64URL_NOPAD
+                .decode(cursor.as_bytes())
+                .map_err(|_| invalid())?;
+            let (selection, selected_directions, offset): (
+                SymbolCandidatesParams,
+                Vec<TraversalDirection>,
+                u64,
+            ) = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            if &selection != request || selected_directions != directions {
+                return Err(invalid());
+            }
+            usize::try_from(offset).map_err(|_| invalid())?
+        }
+    };
+    let mut occurrences = BTreeMap::new();
+    let mut counts = Vec::<u64>::new();
+    let occurrence = |candidate, from: &SourceAddress, entry: &EdgeEntry| {
+        (
+            candidate,
+            from.without_range().to_string(),
+            entry.range.as_ref().map(|range| (range.start, range.end)),
+            entry.source.as_ref().map(ToString::to_string),
+        )
+    };
+    for (candidate, adjacency) in candidates.iter().enumerate() {
+        for edge in &adjacency.edges {
+            for entry in &edge.entries {
+                let next = counts.len();
+                let position = *occurrences
+                    .entry(occurrence(candidate, &edge.from, entry))
+                    .or_insert_with(|| {
+                        counts.push(0);
+                        next
+                    });
+                counts[position] = counts[position].saturating_add(1);
+            }
+        }
+    }
+    if start > counts.len() || (cursor.is_some() && start == counts.len()) {
+        return Err(invalid());
+    }
+    let mut end = start;
+    let mut entries = 0_u64;
+    for count in &counts[start..] {
+        if end > start && entries.saturating_add(*count) > request.max_results {
+            break;
+        }
+        entries = entries.saturating_add(*count);
+        end += 1;
+    }
+    for (candidate, adjacency) in candidates.iter_mut().enumerate() {
+        for edge in &mut adjacency.edges {
+            edge.entries.retain(|entry| {
+                let key = occurrence(candidate, &edge.from, entry);
+                occurrences
+                    .get(&key)
+                    .is_some_and(|position| (start..end).contains(position))
+            });
+        }
+        adjacency.edges.retain(|edge| !edge.entries.is_empty());
+    }
+    if end == counts.len() {
+        Ok(None)
+    } else {
+        let offset = u64::try_from(end).map_err(|_| invalid())?;
+        let bytes = encoded(&(request, directions, offset))?;
+        Ok(Some(data_encoding::BASE64URL_NOPAD.encode(&bytes)))
     }
 }
 

@@ -315,6 +315,7 @@ fn edge_read(
                 &request,
                 &directions,
                 params.include.unwrap_or_default(),
+                params.edge_cursor.as_deref(),
                 &context,
                 claims,
             )?,
