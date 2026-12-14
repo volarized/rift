@@ -9,9 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::{RiftError, errors};
-use rift_protocol::index::{
-    PACKAGE_SYMBOLS_CEILING, PackageOccurrence, PackagePublication, StoredEdge,
-};
+use rift_protocol::index::{PackageOccurrence, PackagePublication, StoredEdge};
 use rift_protocol::producer::{
     FactCoverage, FactKind, FactProducer, ProducerEdge, ProducerFacts, ProducerOccurrence,
 };
@@ -23,10 +21,6 @@ use crate::located_syntax_element::{LocatedSyntax, SyntaxAddress};
 mod extractor;
 
 pub use extractor::{ExtractionInput, FactExtractor, accept_extracted_facts};
-
-/// Edges and occurrences one [`accept_producer_facts`] call adds, together: the
-/// declaration ceiling a publication supports.
-pub const PRODUCER_FACTS_MAX: u32 = PACKAGE_SYMBOLS_CEILING;
 
 /// One source unit parsed for resolution, with the address of each of its declarations.
 struct ParsedUnit<'publication> {
@@ -183,8 +177,7 @@ impl<'publication> PublicationSyntax<'publication> {
 /// [`PackagePublication::validate_facts`] before it is returned.
 ///
 /// # Errors
-/// Returns `producer_fact_invalid` for more than [`PRODUCER_FACTS_MAX`] facts, a language
-/// the publication has no coverage for, a fact of a kind `facts.kinds` does not name, a kind
+/// Returns `producer_fact_invalid` for a language the publication has no coverage for, a fact of a kind `facts.kinds` does not name, a kind
 /// already covered by this producer, an edge naming neither `from` nor `occurrence`,
 /// or one naming only an `occurrence` outside every declaration; `producer_range_unresolved`
 /// for a range that resolves to no syntax element.
@@ -259,10 +252,6 @@ fn admit_counts(
     edges: usize,
     occurrences: usize,
 ) -> Result<(), RiftError> {
-    let bound = usize::try_from(PRODUCER_FACTS_MAX).unwrap_or(usize::MAX);
-    if edges.saturating_add(occurrences) > bound {
-        return Err(invalid("facts", "length"));
-    }
     let uncovered = (edges > 0 && !kinds.contains(&FactKind::Edges))
         || (occurrences > 0 && !kinds.contains(&FactKind::Occurrences));
     if uncovered {

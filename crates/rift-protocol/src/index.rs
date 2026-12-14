@@ -15,10 +15,7 @@ use serde::{Deserialize, Serialize};
 
 mod artifact;
 mod record_form;
-pub use artifact::{
-    PACKAGE_ARTIFACT_BYTES_MAX, PACKAGE_ARTIFACT_TAGS_MAX, PackageArtifact, WheelTag,
-    python_identifier_is_valid,
-};
+pub use artifact::{PackageArtifact, WheelTag, python_identifier_is_valid};
 pub use record_form::{
     NamespaceSymbolPath, PackageDeclarationRecord, PackageDocumentRecord, PackageEdgeRecord,
     PackageObjectRecord, PackageOccurrenceRecord, PackageRecordCounts, PackageRecordFile,

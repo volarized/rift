@@ -44,7 +44,7 @@ pub use lexical::{
 };
 pub use located_syntax_element::{LocatedSyntax, SyntaxAddress, whole_range};
 pub use producer::{
-    ExtractionInput, FactExtractor, PRODUCER_FACTS_MAX, PublicationSyntax, accept_extracted_facts,
+    ExtractionInput, FactExtractor, PublicationSyntax, accept_extracted_facts,
     accept_producer_facts,
 };
 pub use revision::{HistoryFill, RevisionPaths};
