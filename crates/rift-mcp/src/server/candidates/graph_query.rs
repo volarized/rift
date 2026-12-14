@@ -1874,6 +1874,10 @@ mod tests {
             "{witness:?}"
         );
 
+        // One server owns a workspace's store: the first ends before the second opens it,
+        // or its rebuild of the new files would stamp the store the second one reads.
+        server.validation.cancellation.cancel();
+        drop(server);
         std::fs::create_dir(root.join("invalid-directory"))?;
         std::fs::write(
             root.join("invalid-directory/unestablished.py"),

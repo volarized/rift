@@ -4729,12 +4729,8 @@ impl WorkspaceIndex {
     ) -> Result<bool, RiftError> {
         use crate::repository_generation::PublishResult;
 
-        let cache = if self.content_cache.has_repository() {
-            self.content_cache.clone()
-        } else {
-            self.content_cache.for_workspace(&self.root)?
-        };
-        let Some(view) = cache.repository_view(&self.owner, policy)? else {
+        self.content_cache.attach_repository(&self.root)?;
+        let Some(view) = self.content_cache.repository_view(&self.owner, policy)? else {
             return Ok(false);
         };
         let repository = rift_history::Repository::open(&self.root)?;

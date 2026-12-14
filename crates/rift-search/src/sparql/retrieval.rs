@@ -6,7 +6,9 @@ use oxrdf::{
 };
 use rift_error::{RiftError, errors};
 use rift_protocol::query::RetrievalInclude;
-use rift_protocol::read::{SearchInclude, SearchParams, SearchParamsTarget, SearchScope};
+use rift_protocol::read::{
+    PAGE_LIMIT_MAX, SearchInclude, SearchParams, SearchParamsTarget, SearchScope,
+};
 use serde_json::{Map, Value};
 use spargebra::algebra::QueryExpression;
 use spargebra::term::{NamedNodePattern, TermPattern};
@@ -249,6 +251,9 @@ fn decode_request(
     };
     let mut request: SearchParams = serde_json::from_value(Value::Object(fields))
         .map_err(|error| invalid(&error.to_string()))?;
+    if !flows {
+        accept_page_inputs(&request)?;
+    }
     if request.registry.is_some() {
         if flows || (scope_choice == ScopeChoice::Service && request.scope.is_project()) {
             return Err(invalid("registry requires package search"));
@@ -258,6 +263,27 @@ fn decode_request(
     }
     request.include = include.map_or(inferred, SearchInclude::from);
     Ok((request, scope_choice))
+}
+
+/// Refuses the caller's `max_results` and `page` outside their schema ranges before the
+/// retrieval reads every producer page.
+fn accept_page_inputs(request: &SearchParams) -> Result<(), RiftError> {
+    if let Some(limit) = request
+        .max_results
+        .filter(|limit| !(1..=PAGE_LIMIT_MAX).contains(limit))
+    {
+        return errors::server::read_invalid()
+            .field("max_results")
+            .violation(format!("expected 1..={PAGE_LIMIT_MAX}, received {limit}"))
+            .fail();
+    }
+    if request.page == 0 {
+        return errors::server::read_invalid()
+            .field("page")
+            .violation("expected a 1-based page, received 0")
+            .fail();
+    }
+    Ok(())
 }
 
 /// Inputs that carry a structured value, written as an `rdf:JSON` literal, each with the
@@ -390,6 +416,21 @@ mod tests {
                 errors::search::query_syntax_invalid::SLUG,
                 "{input}"
             );
+        }
+    }
+
+    #[test]
+    fn search_service_refuses_page_inputs_outside_their_ranges() {
+        let limits = GraphLimits::default();
+        for (input, field) in [
+            (":max_results 0", "max_results"),
+            (":max_results 10001", "max_results"),
+            (":page 0", "page"),
+        ] {
+            let query = format!("SELECT ?hit {{ SERVICE :search {{ ?hit :query 'a'; {input} }} }}");
+            let error = GraphQuery::parse(&query, &limits).expect_err(input);
+            assert_eq!(error.slug(), errors::server::read_invalid::SLUG, "{input}");
+            assert!(error.to_string().contains(field), "{input}: {error}");
         }
     }
 

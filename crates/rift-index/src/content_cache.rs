@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 
 use rift_core::FileDigest;
 use rift_error::{RiftError, errors};
@@ -57,8 +57,9 @@ pub struct WorkspaceContentCache {
     entry_count: Arc<AtomicU64>,
     _entry_count_reading: Option<Arc<rift_tracing::ObservationGuard>>,
     repositories: Arc<Mutex<HashMap<PathBuf, Weak<RepositoryContent>>>>,
-    repository: Option<Arc<RepositoryContent>>,
-    generation_location: Option<Arc<crate::repository_generation::Location>>,
+    /// Set at most once and shared by every clone, so a repository created after the
+    /// server started is attached by one publication and read by every later one.
+    repository: Arc<OnceLock<AttachedRepository>>,
     replay: Option<crate::repository_generation::RepositoryView>,
 }
 
@@ -82,16 +83,26 @@ impl Default for WorkspaceContentCache {
             entry_count,
             _entry_count_reading: entry_count_reading,
             repositories: Arc::default(),
-            repository: None,
-            generation_location: None,
+            repository: Arc::default(),
             replay: None,
         }
     }
 }
 
+/// The Git repository a cache writes provider facts and generations into.
+#[derive(Debug)]
+struct AttachedRepository {
+    content: Arc<RepositoryContent>,
+    location: Arc<crate::repository_generation::Location>,
+}
+
 impl WorkspaceContentCache {
     pub(crate) fn has_repository(&self) -> bool {
-        self.repository.is_some()
+        self.repository.get().is_some()
+    }
+
+    fn content(&self) -> Option<&Arc<RepositoryContent>> {
+        self.repository.get().map(|attached| &attached.content)
     }
 
     /// Attaches the Git repository that contains `root`. Linked worktrees share one path.
@@ -99,32 +110,44 @@ impl WorkspaceContentCache {
     /// # Errors
     /// Returns repository discovery or database errors. An unversioned root uses memory only.
     pub fn for_workspace(&self, root: &Path) -> Result<Self, RiftError> {
+        Ok(Self {
+            repository: Arc::new(
+                self.discover(root)?
+                    .map_or_else(OnceLock::new, OnceLock::from),
+            ),
+            replay: None,
+            ..self.clone()
+        })
+    }
+
+    /// Attaches the Git repository that contains `root` when this cache holds none, for
+    /// every clone of it. A cache that holds one discovers nothing.
+    ///
+    /// # Errors
+    /// Returns repository discovery or database errors.
+    pub(crate) fn attach_repository(&self, root: &Path) -> Result<(), RiftError> {
+        if self.repository.get().is_none()
+            && let Some(attached) = self.discover(root)?
+        {
+            let _ = self.repository.set(attached);
+        }
+        Ok(())
+    }
+
+    /// The Git repository that contains `root`, or none for an unversioned root.
+    fn discover(&self, root: &Path) -> Result<Option<AttachedRepository>, RiftError> {
         let repository = match rift_history::Repository::open(root) {
             Ok(repository) => repository,
-            Err(error) if error.slug() == errors::history::unversioned::SLUG => {
-                return Ok(Self {
-                    repository: None,
-                    generation_location: None,
-                    replay: None,
-                    ..self.clone()
-                });
-            }
+            Err(error) if error.slug() == errors::history::unversioned::SLUG => return Ok(None),
             Err(error) => return Err(error),
         };
-        let mut cache = Self {
-            repository: None,
-            replay: None,
-            generation_location: Some(Arc::new(crate::repository_generation::Location::new(
-                &repository,
-            ))),
-            ..self.clone()
-        };
+        let location = Arc::new(crate::repository_generation::Location::new(&repository));
         let path = RepositoryContent::path(repository.common_directory());
         let mut repositories = self
             .repositories
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let cached = if let Some(cached) = repositories.get(&path).and_then(Weak::upgrade) {
+        let content = if let Some(cached) = repositories.get(&path).and_then(Weak::upgrade) {
             cached
         } else {
             let cached = Arc::new(RepositoryContent::open(path.clone())?);
@@ -132,12 +155,11 @@ impl WorkspaceContentCache {
             repositories.insert(path, Arc::downgrade(&cached));
             cached
         };
-        cache.repository = Some(cached);
-        Ok(cache)
+        Ok(Some(AttachedRepository { content, location }))
     }
 
     pub(crate) fn has_repository_location(&self) -> bool {
-        self.generation_location.is_some()
+        self.has_repository()
     }
 
     /// Opens this checkout's generation view for a local owner and index policy.
@@ -150,12 +172,11 @@ impl WorkspaceContentCache {
         policy: &str,
     ) -> Result<Option<crate::repository_generation::RepositoryView>, RiftError> {
         self.repository
-            .as_ref()
-            .zip(self.generation_location.as_ref())
-            .map(|(store, location)| {
+            .get()
+            .map(|attached| {
                 crate::repository_generation::RepositoryView::open(
-                    Arc::clone(store),
-                    location,
+                    Arc::clone(&attached.content),
+                    &attached.location,
                     owner,
                     policy,
                 )
@@ -193,14 +214,13 @@ impl WorkspaceContentCache {
     /// # Errors
     /// Returns a database error when the pending records cannot be written.
     pub fn flush_repository(&self) -> Result<(), RiftError> {
-        self.repository
-            .as_ref()
+        self.content()
             .map_or(Ok(()), |repository| repository.flush())
     }
 
     /// Schedules a repository write after an in-memory publication.
     pub fn schedule_repository_flush(&self) {
-        if let Some(repository) = &self.repository {
+        if let Some(repository) = self.content() {
             repository.schedule_flush();
         }
     }
@@ -254,8 +274,7 @@ impl WorkspaceContentCache {
         context: (SyntaxLimits, u8),
         provider: &dyn SyntaxProvider,
     ) -> Option<Arc<SyntaxFacts>> {
-        self.repository
-            .as_ref()
+        self.content()
             .filter(|_| is_registered_provider(provider))?
             .restore(digest, source, context, provider)
     }
@@ -269,7 +288,7 @@ impl WorkspaceContentCache {
         entries_max: usize,
         reused: bool,
     ) {
-        if let Some(repository) = &self.repository
+        if let Some(repository) = self.content()
             && is_registered_provider(provider)
         {
             repository.remember(digest, context, provider, facts, entries_max, reused);
