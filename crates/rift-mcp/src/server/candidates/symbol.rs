@@ -10,6 +10,7 @@ use rift_protocol::read::SymbolInclude;
 use rift_protocol::symbol_read::{ExactSymbolResult, ExactSymbolsParams, SymbolUnavailableReason};
 
 mod projections;
+mod release;
 
 impl RiftMcp {
     /// Reads selected candidates from one accepted local publication.
@@ -18,6 +19,16 @@ impl RiftMcp {
         mut params: SymbolsParams,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
         self.under_one_deadline(Box::pin(async {
+            let owner = params
+                .source
+                .as_ref()
+                .map(release::release_owner)
+                .transpose()
+                .map_err(read_failure)?
+                .flatten();
+            if let Some(owner) = owner {
+                return Box::pin(self.release_symbols(&owner, params)).await;
+            }
             if params.revision.is_none() {
                 params.revision = source_revision(params.source.as_ref()).map_err(read_failure)?;
             }
@@ -39,6 +50,71 @@ impl RiftMcp {
             Ok(answer)
         }))
         .await
+    }
+
+    /// Reads the candidates of package or runtime symbols from the one release the request's
+    /// source selects, with one exact read in that release's publication.
+    async fn release_symbols(
+        &self,
+        owner: &rift_protocol::identity::SymbolAddressNamespace,
+        params: SymbolsParams,
+    ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
+        let Some(source) = params.source.as_ref() else {
+            return Err(unavailable_release());
+        };
+        let (mut registry, mut revision) =
+            release::source_release(owner, source, params.revision.as_ref())
+                .map_err(read_failure)?;
+        let deadline = self.request_deadline().await;
+        let resolved = self
+            .published_workspace(super::wire::ErrorPhase::Read, deadline)
+            .await?;
+        let resolved = self.with_known_dependency_context(resolved, deadline).await;
+        resolved
+            .published
+            .configuration
+            .accepted_for_tool(super::wire::ErrorPhase::Read)?;
+        let configuration = resolved.published.configuration.global_configuration();
+        select_package_release(
+            &configuration.registries,
+            resolved.published.reads.dependency_context(),
+            owner,
+            &mut registry,
+            &mut revision,
+        )
+        .map_err(read_failure)?;
+        let exact = release::exact_request(
+            params.fqdn.as_slice(),
+            owner,
+            source,
+            registry,
+            revision.clone(),
+        )
+        .map_err(read_failure)?;
+        let client =
+            within_deadline(deadline, "symbols", self.global.client(&configuration)).await?;
+        let answer =
+            within_deadline(deadline, "symbols", client.symbols_with_evidence(&exact)).await?;
+        let revision = answer
+            .value
+            .symbols
+            .iter()
+            .find_map(ExactSymbolResult::revision)
+            .cloned()
+            .or(revision)
+            .ok_or_else(unavailable_release)?;
+        let symbols = params
+            .fqdn
+            .iter()
+            .zip(answer.value.symbols)
+            .map(|(address, exact)| release::candidates(&params.candidate(address), exact))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(read_failure)?;
+        Ok(Json(SymbolsResult {
+            revision,
+            symbols,
+            warnings: resolved.context_pending.clone().into_iter().collect(),
+        }))
     }
 
     async fn symbols_in_publication(
@@ -558,6 +634,16 @@ fn candidate_read(
         symbols,
         warnings: Vec::new(),
     })
+}
+
+/// The refusal of a release read that established no release.
+fn unavailable_release() -> super::ToolFailure {
+    read_failure(
+        errors::server::read_unavailable()
+            .operation("select release")
+            .detail("the read established no release")
+            .error(),
+    )
 }
 
 /// Awaits one global API read within the request's remaining time, refusing
