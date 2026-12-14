@@ -226,6 +226,10 @@ The answer holds one entry per address, in request order. Each entry contains in
 candidates. TypeScript overloads and merged declarations contribute sources to one candidate;
 independent declarations remain separate.
 
+`symbols` answers declarations of programming languages, which have public symbol addresses.
+Markdown headings and JSON, YAML, and TOML keys belong to their file and have no symbol
+address; find them with [`search`](#tool-search).
+
 <ReadExample name="local-symbol" />
 
 Use `include: ["signatures", "documentation"]` to request authored metadata. Each source keeps
@@ -256,8 +260,10 @@ candidate's sources. Several independent candidates can share one address, such 
 
 <ReadExample name="multi-declaration-next" />
 
-A completed selection with no candidates proves absence. An unavailable entry carries the
-requested `fqdn` and a typed `reason`, including insufficient coverage or a refused selection.
+A completed selection with no candidates proves absence and answers an empty list. When the
+server cannot prove absence and finds no candidate, the entry is unavailable with
+`no_results_found`; candidates that are found always answer. An unavailable entry carries the
+requested `fqdn` and a typed `reason`, such as `no_results_found` or a refused selection.
 A conflicting source and binding cannot establish absence.
 The result's `revision` names the publication shared by candidates and proven absence.
 
@@ -347,6 +353,11 @@ which details to include automatically with `include`:
 As the agents edit the codebase, rift watches the project files and updates the local index
 when they change, so the next read can use the new code.
 
+While the server builds its first index, a read waits for it for up to
+[`readiness_timeout`](/docs/developer/configuration#server), 10 seconds by default. If the index
+is still being built when that time ends, the read fails with the indexing progress, and the
+agent can send the same request again later.
+
 `search` also reaches collected package and runtime facts. `symbols` selects candidates through
 their public address, source and binding. Edits to project source update the local index.
 See [Index](/docs/developer/architecture#index) for local updates.
@@ -390,8 +401,8 @@ changes and the index serves another tree, the server refuses that read with
 </Accordion>
 <Accordion title="Errors" id="errors">
 
-Text starts with a short error heading and explains the failure. If indexing is in progress,
-the message says when to try again.
+Text starts with a short error heading and explains the failure. If the index is still being
+built, the message reports how far indexing has come.
 
 The [error registry](/docs/developer/errors) describes how failures travel and lists registered
 errors.

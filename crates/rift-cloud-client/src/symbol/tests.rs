@@ -215,7 +215,11 @@ fn exact_response_refuses_hit_pages() {
     };
     let response = crate::RawResponse {
         status: reqwest::StatusCode::OK,
-        body: serde_json::to_vec(&json!({"items": [], "warnings": []})).expect("body"),
+        body: serde_json::to_vec(&json!({
+            "items": [], "warnings": [],
+            "analyzer_revision": "analyzer-v1", "corpus_revision": "corpus-v1"
+        }))
+        .expect("body"),
         meta,
     };
     let error = crate::response::exact_symbols(response)
@@ -229,7 +233,7 @@ fn exact_response_refuses_hit_pages() {
 
 #[test]
 fn exact_response_answers_every_outcome_in_one_list() {
-    let listed = json!({"symbols": [
+    let listed = json!({"analyzer_revision": "analyzer-v1", "corpus_revision": "corpus-v1", "symbols": [
         serde_json::to_value(found(Vec::new())).expect("found"),
         {"outcome":"missing","symbol_not_found":{"fqdn":ID,"alternatives":[]},"revision":RELEASE,"origin":{"kind":"registry","endpoint":"crates.io"}},
         {"outcome":"unavailable","fqdn":ID,"reason":"exact_release"}

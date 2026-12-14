@@ -2,8 +2,7 @@
 
 use rift_protocol::symbol_read::SymbolUnavailableReason;
 
-pub(crate) const INDEXING_MESSAGE: &str =
-    "Indexing in progress, please try again in several seconds.";
+const INDEXING_MESSAGE: &str = "Indexing in progress, please try again in several seconds.";
 
 /// The opening line of an unavailable answer.
 pub(super) fn line(reason: SymbolUnavailableReason) -> String {

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use rift_protocol::context::{CONTEXT_SELECTIONS_MAX, ResolverInput, ResolverInputs};
-use rift_protocol::identity::{SourceAddress, SourceDigest, SourceNamespace, SourceTarget};
+use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
 use rift_protocol::read::ProjectPath;
 
 use crate::{FileObservation, StaticInputs};
@@ -58,18 +58,15 @@ impl<'input> ObservedInputs<'input> {
             self.complete = false;
             return;
         };
-        let digest = match observed {
+        let identity = match observed {
             FileObservation::Absent => None,
-            FileObservation::Bytes(bytes) => {
-                let content = rift_core::FileDigest::of(bytes);
-                SourceDigest::parse(&data_encoding::HEXLOWER.encode(content.as_bytes())).ok()
-            }
+            FileObservation::Bytes { identity, .. } => Some(*identity),
             FileObservation::OverBound { .. } => {
                 self.complete = false;
                 return;
             }
         };
-        let observation = ResolverInput { source, digest };
+        let observation = ResolverInput { source, identity };
         let key = observation.source.to_string();
         if self
             .observations
@@ -130,13 +127,17 @@ mod tests {
         assert!(before.depends_on(&ProjectPath("Cargo.lock".into())));
         let before_inputs = before.resolver_inputs().expect("bounded observations");
         assert!(before_inputs.inputs().any(|input| input.source.selector("revision").is_none()
-            && matches!(input.source.target(), SourceTarget::Path(path) if path == "Cargo.lock") && input.digest.is_none()));
+            && matches!(input.source.target(), SourceTarget::Path(path) if path == "Cargo.lock") && input.identity.is_none()));
         let after = resolve(Some(
             "version=4\n[[package]]\nname='serde'\nversion='1.0.228'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n",
         ));
         assert!(before.invalidates_occurrence(&after, Some(before_inputs)));
         assert!(before.invalidates_occurrence(&after, None));
         assert!(!before.invalidates_occurrence(&before, None));
+        assert!(
+            !before.invalidates_occurrence(&resolve(None), Some(before_inputs)),
+            "an input read again under the same identity keeps the occurrence"
+        );
         assert!(
             DependencyContext::default()
                 .invalidates_occurrence(&DependencyContext::default(), None)

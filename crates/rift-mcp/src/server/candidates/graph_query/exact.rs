@@ -33,7 +33,7 @@ impl ExactFacts {
     fn capture(
         revision: &Revision,
         source: bool,
-        evidence: Option<&rift_protocol::context::PublicationEvidence>,
+        evidence: &rift_protocol::context::PublicationEvidence,
     ) -> Result<Self, RiftError> {
         let mut publication = rift_protocol::context::PublicationAgreement::default();
         publication
@@ -141,7 +141,7 @@ impl RiftMcp {
         let mut request = exact_request(&id, &revision, registry.clone());
         request.include.history = query.history_selection().is_some();
         if contributions.is_some() {
-            request.max_results = rift_protocol::read::SYNTAX_MAX_RESULTS;
+            request.max_results = rift_protocol::symbol_read::SYMBOL_MAX_RESULTS;
         }
         let answer = self.global.exact_symbol(&configuration, &request).await?;
         if answer
@@ -154,7 +154,7 @@ impl RiftMcp {
         let mut result = ExactFacts::capture(
             &revision,
             contributions.is_some_and(|selected| selected.source),
-            answer.evidence.as_ref(),
+            &answer.evidence,
         )?;
         let syntax_selection = contributions.is_some().then(|| answer.value.clone());
         match answer.value {
@@ -209,7 +209,7 @@ impl RiftMcp {
     ) -> Result<Option<SearchUnavailable>, RiftError> {
         let id = request.fqdn.clone();
         let revision = request.revision.clone().ok_or_else(coverage_failure)?;
-        request.max_results = rift_protocol::read::SYNTAX_MAX_RESULTS;
+        request.max_results = rift_protocol::symbol_read::SYMBOL_MAX_RESULTS;
         let client = self.global.client(configuration).await?;
         loop {
             let ExactSymbolResult::Found {
@@ -257,7 +257,7 @@ impl RiftMcp {
             }
             request.page += 1;
             let answer = client.symbol_with_evidence(&request).await?;
-            if let Err(reason) = result.publication.observe(answer.evidence.as_ref()) {
+            if let Err(reason) = result.publication.observe(&answer.evidence) {
                 return Ok(Some(unavailable(reason.reason())));
             }
             selected = answer.value;

@@ -2,8 +2,9 @@ use super::*;
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::HistoryConfiguration;
-use rift_protocol::read::{SymbolFqdn, SymbolInclude};
+use rift_protocol::read::SymbolFqdn;
 use rift_protocol::revision::Revision;
+use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -56,65 +57,18 @@ fn open_identity(service: &ReadService) -> TestResult<SymbolFqdn> {
     Ok(SymbolFqdn::parse(&(identity)).expect("canonical symbol FQDN"))
 }
 
-fn request(id: SymbolFqdn) -> ExactSymbolParams {
-    ExactSymbolParams {
-        fqdn: id,
-        registry: None,
-        include: SymbolInclude {
-            documentation: true,
-            ..SymbolInclude::default()
-        },
-        revision: None,
-        max_results: 1,
-        page: 1,
-    }
+fn presence(service: &ReadService, fqdn: &str) -> TestResult<SymbolPresence> {
+    Ok(service.symbol_presence(&SymbolFqdn::parse(fqdn)?, None)?)
 }
 
-#[test]
-fn current_singleton_reads_its_revision_without_initializing_the_directory() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("index.ts");
-    std::fs::write(&path, "export function known(x: number) { return x; }\n")?;
-    let held = build(directory.path())?;
-    let id = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#known")?;
-    let key = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
-    let mut params = request(id);
-    params.include = SymbolInclude::default();
-
-    let first = held.exact_current_symbol(&params)?;
-    assert!(matches!(first, ExactSymbolResult::Found { .. }));
-    assert!(held.index.exact_relative_singleton(&key).is_some());
-    assert_eq!(first, held.exact_symbol(&params, true)?);
-    assert!(held.index.exact_relative_singleton(&key).is_none());
-    assert_eq!(first, held.exact_current_symbol(&params)?);
-
-    std::fs::write(&path, "\nexport function known(x: number) { return x; }\n")?;
-    let cold = build(directory.path())?;
-    let changes =
-        rift_index::PathChanges::between(&held.workspace_digests(), &cold.workspace_digests());
-    let current = held.rebuilt(&changes)?;
-    let fresh = current.exact_current_symbol(&params)?;
-    assert_ne!(first, fresh);
-    assert_eq!(
-        unrevised(&fresh),
-        unrevised(&cold.exact_symbol(&params, true)?)
-    );
-    assert!(current.index.exact_relative_singleton(&key).is_some());
-    assert_eq!(first, held.exact_current_symbol(&params)?);
-
-    params.revision = Some(held.served_revision()?);
-    assert_eq!(
-        current
-            .exact_current_symbol(&params)
-            .expect_err("the old tree is not served")
-            .slug(),
-        errors::server::read_revision_unserved::SLUG
-    );
-    assert!(current.index.exact_relative_singleton(&key).is_some());
-    params.revision = Some(current.served_revision()?);
-    assert_eq!(fresh, current.exact_current_symbol(&params)?);
-    assert!(current.index.exact_relative_singleton(&key).is_none());
-    Ok(())
+fn open_candidates(revision: Option<Revision>) -> TestResult<SymbolCandidatesParams> {
+    let mut request: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
+        "fqdn": "rift://symbol/javascript/beacon#open",
+        "include": ["signatures", "documentation"],
+        "max_results": 1,
+    }))?;
+    request.revision = revision;
+    Ok(request)
 }
 
 #[test]
@@ -131,109 +85,27 @@ fn file_declarations_match_the_full_declaration_directory() -> TestResult {
     "#;
     std::fs::write(&path, source)?;
     let reads = build(directory.path())?;
-    let property = rift_protocol::identity::SymbolFqdn::parse(
-        "rift://symbol/local/~/typescript/@file/index.ts#recursive",
-    )?;
-    assert!(
-        reads
-            .index
-            .normalized_graph()
-            .records()
-            .iter()
-            .any(|record| {
-                record.identity() == Some(&property) && record.contributions().len() == 2
-            })
-    );
-    let file = rift_core::ProjectPath::new("index.ts")?;
-    let agree = |reads: &ReadService| -> TestResult {
-        let established = reads
-            .index
-            .file_declarations_established(&file)
-            .ok_or("a file its graph records decide")?;
-        let directory = (0..established.len())
-            .map(|position| Ok(reads.index.symbol_fqdn_at(&file, position)?.is_some()))
-            .collect::<Result<Vec<_>, RiftError>>()?;
-        assert_eq!(established, directory);
-        assert!(established.contains(&true));
-        Ok(())
-    };
-    agree(&reads)?;
+    let id = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#known")?;
+    let direct = crate::read::syntax_test::read(&reads, &id, 1, 1, None)?;
+    let pinned = crate::read::syntax_test::read(&reads, &id, 1, 1, Some(reads.served_revision()?))?;
+    assert_eq!(direct, pinned);
 
     std::fs::write(&path, source.replace("return 1", "return 2"))?;
     let cold = build(directory.path())?;
     let changes =
         rift_index::PathChanges::between(&reads.workspace_digests(), &cold.workspace_digests());
-    agree(&reads.rebuilt(&changes)?)?;
-    agree(&cold)?;
+    let current = reads.rebuilt(&changes)?;
+    let fresh = crate::read::syntax_test::read(&current, &id, 1, 1, None)?;
+    assert_ne!(fresh, direct);
+    let rebuilt = crate::read::syntax_test::read(&cold, &id, 1, 1, Some(cold.served_revision()?))?;
+    assert_eq!(unrevised(&fresh), unrevised(&rebuilt));
     Ok(())
 }
 
 #[test]
-fn current_exact_symbol_falls_back_for_docs_continuations_and_unavailable_identity() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    std::fs::write(
-        directory.path().join("index.ts"),
-        "export function known() { return 1; }\n",
-    )?;
-    std::fs::write(directory.path().join("unavailable.ts"), b"\0binary")?;
-    std::fs::write(
-        directory.path().join("guide.md"),
-        "Use [known](rift://symbol/local/~/typescript/@file/index.ts#known).\n",
-    )?;
-    let id = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#known")?;
-    let key = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
-
-    let with_docs = build(directory.path())?;
-    let mut params = request(id.clone());
-    let result = with_docs.exact_current_symbol(&params)?;
-    let ExactSymbolResult::Found {
-        documentation: Some(documentation),
-        ..
-    } = &result
-    else {
-        return Err("documentation must reach the ordinary owner".into());
-    };
-    assert_eq!(documentation.references.len(), 1);
-    assert_eq!(result, with_docs.exact_symbol(&params, true)?);
-    assert!(with_docs.index.exact_relative_singleton(&key).is_none());
-
-    let mcp = build(directory.path())?;
-    assert_eq!(
-        unrevised(&mcp.exact_symbol_in_publication(&params, true, true)?),
-        unrevised(&result)
-    );
-    assert!(mcp.index.exact_relative_singleton(&key).is_some());
-
-    let continued = build(directory.path())?;
-    params.include = SymbolInclude::default();
-    params.page = 2;
-    let result = continued.exact_current_symbol(&params)?;
-    let ExactSymbolResult::Found { declarations, .. } = &result else {
-        return Err("an established empty continuation is still found".into());
-    };
-    assert!(declarations.is_empty());
-    assert_eq!(result, continued.exact_symbol(&params, true)?);
-    assert!(continued.index.exact_relative_singleton(&key).is_none());
-
-    let unavailable = build(directory.path())?;
-    params.fqdn =
-        SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/unavailable.ts#unknown")?;
-    params.page = 1;
-    assert!(matches!(
-        unavailable.exact_current_symbol(&params)?,
-        ExactSymbolResult::Unavailable {
-            reason: SymbolUnavailableReason::NoResultsFound,
-            ..
-        }
-    ));
-    Ok(())
-}
-
-#[test]
-fn exact_hit_after_edit_matches_cold_pages_without_building_lexical_units() -> TestResult {
+fn candidate_pages_after_edit_match_cold_pages_without_building_lexical_units() -> TestResult {
     let directory = tempfile::tempdir()?;
     let previous = service(directory.path(), true)?;
-    let mut params = request(open_identity(&previous)?);
     std::fs::write(
         directory.path().join("index.d.ts"),
         OVERLOADS.replace("First overload", "Edited overload"),
@@ -243,20 +115,19 @@ fn exact_hit_after_edit_matches_cold_pages_without_building_lexical_units() -> T
         rift_index::PathChanges::between(&previous.workspace_digests(), &cold.workspace_digests());
     assert_eq!(changes.len(), 1);
     let edited = previous.rebuilt(&changes)?;
-    let mut cold_params = params.clone();
-    params.revision = Some(edited.served_revision()?);
-    cold_params.revision = Some(cold.served_revision()?);
+    let mut params = open_candidates(Some(edited.served_revision()?))?;
+    let mut cold_params = open_candidates(Some(cold.served_revision()?))?;
     let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
         .capture("trace")
         .install()?;
-    for page in 1..=4 {
+    for page in 1..=2 {
         params.page = page;
         cold_params.page = page;
-        let answer = edited.exact_symbol(&params, true)?;
-        assert!(matches!(answer, ExactSymbolResult::Found { .. }));
+        let answer = edited.symbol_candidates(&params, &edited.local_context()?)?;
+        assert!(matches!(answer, SymbolCandidatesResult::Candidates { .. }));
         assert_eq!(
-            unrevised(&answer),
-            unrevised(&cold.exact_symbol(&cold_params, true)?)
+            answer,
+            cold.symbol_candidates(&cold_params, &cold.local_context()?)?
         );
     }
     assert!(
@@ -277,69 +148,32 @@ fn exact_hit_after_edit_matches_cold_pages_without_building_lexical_units() -> T
 }
 
 #[test]
-fn declaration_pages_continue_at_the_revision_they_were_read_at() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let service = service(directory.path(), true)?;
-    let id = open_identity(&service)?;
-    let served = service.served_revision()?;
-    let mut params = request(id.clone());
-    let mut starts = Vec::new();
-    for page in 1..=4 {
-        params.page = page;
-        params.revision = Some(served.clone());
-        let ExactSymbolResult::Found {
-            symbol,
-            revision,
-            declarations,
-            pagination,
-            documentation,
-            ..
-        } = service.exact_symbol(&params, true)?
-        else {
-            return Err("an established symbol is found".into());
-        };
-        assert_eq!(revision, served);
-        assert_eq!(symbol.signatures.len(), 3);
-        assert_eq!(pagination, rift_protocol::read::Pagination::new(page, 1, 3));
-        assert_eq!(declarations.len(), usize::from(page <= 3));
-        assert!(documentation.is_some());
-        starts.extend(
-            declarations
-                .iter()
-                .map(|declaration| (declaration.path.clone(), declaration.range.start)),
-        );
-    }
-    starts.sort();
-    starts.dedup();
-    assert_eq!(starts.len(), 3, "each page answers another declaration");
-
-    let mut first = request(id);
-    first.revision = Some(served);
-    std::fs::write(
-        directory.path().join("index.d.ts"),
-        OVERLOADS.replace("First", "1st"),
-    )?;
-    let moved = build(directory.path())?;
-    let refused = moved
-        .exact_symbol(&first, true)
-        .expect_err("another tree refuses");
-    assert_eq!(refused.slug(), errors::server::read_revision_unserved::SLUG);
-    Ok(())
-}
-
-#[test]
 fn a_tree_revision_the_service_no_longer_serves_refuses() -> TestResult {
     let directory = tempfile::tempdir()?;
     let service = service(directory.path(), true)?;
-    let mut params = request(open_identity(&service)?);
-    params.revision = Some(service.served_revision()?);
+    let served = service.served_revision()?;
     assert!(matches!(
-        service.exact_symbol(&params, true)?,
-        ExactSymbolResult::Found { .. }
+        service.symbol_candidates(
+            &open_candidates(Some(served.clone()))?,
+            &service.local_context()?
+        )?,
+        SymbolCandidatesResult::Candidates { .. }
     ));
-    params.revision = Some(Revision::tree("0000000000000000.1")?);
+    let id = open_identity(&service)?;
+    assert_eq!(
+        service.symbol_presence(&id, Some(&served))?,
+        SymbolPresence::Found(served)
+    );
+    let other = Revision::tree("0000000000000000.1")?;
     let refused = service
-        .exact_symbol(&params, true)
+        .symbol_candidates(
+            &open_candidates(Some(other.clone()))?,
+            &service.local_context()?,
+        )
+        .expect_err("another tree is not served");
+    assert_eq!(refused.slug(), errors::server::read_revision_unserved::SLUG);
+    let refused = service
+        .symbol_presence(&id, Some(&other))
         .expect_err("another tree is not served");
     assert_eq!(refused.slug(), errors::server::read_revision_unserved::SLUG);
     Ok(())
@@ -350,43 +184,22 @@ fn a_miss_needs_complete_identity_coverage() -> TestResult {
     for metadata in [true, false] {
         let directory = tempfile::tempdir()?;
         let service = service(directory.path(), metadata)?;
-        let params = request(SymbolFqdn::parse(
-            "rift://symbol/local/~/javascript/beacon#missing",
-        )?);
-        let result = service.exact_symbol(&params, true)?;
+        let result = presence(&service, "rift://symbol/local/~/javascript/beacon#missing")?;
         if metadata {
-            assert!(matches!(result, ExactSymbolResult::Missing { .. }));
+            assert!(matches!(result, SymbolPresence::Missing(_)));
         } else {
-            assert!(matches!(
-                result,
-                ExactSymbolResult::Unavailable {
-                    reason: SymbolUnavailableReason::NoResultsFound,
-                    ..
-                }
-            ));
+            assert_eq!(result, insufficient());
         }
     }
     Ok(())
 }
 
-#[test]
-fn an_unready_publication_answers_index_preparing() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let service = service(directory.path(), true)?;
-    let params = request(open_identity(&service)?);
-    assert!(matches!(
-        service.exact_symbol(&params, false)?,
-        ExactSymbolResult::Unavailable {
-            reason: SymbolUnavailableReason::IndexPreparing,
-            revision: None,
-            ..
-        }
-    ));
-    Ok(())
+fn insufficient() -> SymbolPresence {
+    SymbolPresence::Unavailable(SymbolUnavailableReason::NoResultsFound)
 }
 
 #[test]
-fn a_symbol_past_the_public_name_bound_answers_unavailable_with_its_warning() -> TestResult {
+fn a_symbol_past_the_public_name_bound_answers_unavailable() -> TestResult {
     let directory = tempfile::tempdir()?;
     let name = "x".repeat(rift_protocol::read::SYMBOL_NAME_CHARACTERS_MAX + 1);
     std::fs::write(
@@ -405,23 +218,7 @@ fn a_symbol_past_the_public_name_bound_answers_unavailable_with_its_warning() ->
         .ok_or("the long declaration has an established identity")?
         .as_str()
         .to_owned();
-    let answer = service.exact_symbol(
-        &request(SymbolFqdn::parse(&(identity)).expect("canonical symbol FQDN")),
-        true,
-    )?;
-    let ExactSymbolResult::Unavailable {
-        reason, warnings, ..
-    } = answer
-    else {
-        return Err(format!("a name past the bound is not served: {answer:?}").into());
-    };
-    assert_eq!(reason, SymbolUnavailableReason::NoResultsFound);
-    assert!(
-        warnings
-            .iter()
-            .any(|warning| matches!(warning, ReadWarning::ObjectUnavailable { .. })),
-        "{warnings:?}"
-    );
+    assert_eq!(presence(&service, &identity)?, insufficient());
     Ok(())
 }
 
@@ -453,33 +250,24 @@ fn rust_package(directory: &std::path::Path, library: &str) -> TestResult {
     Ok(())
 }
 
-fn rust_miss(service: &ReadService) -> TestResult<ExactSymbolResult> {
-    let params = request(SymbolFqdn::parse(
+fn rust_miss(service: &ReadService) -> TestResult<SymbolPresence> {
+    presence(
+        service,
         "rift://symbol/local/~/rust/beacon/config#load_confg",
-    )?);
-    Ok(service.exact_symbol(&params, true)?)
+    )
 }
 
-// Declarations in binary targets carry no identity; they used to mark Rust coverage
-// incomplete and turn every exact miss in such a package into `NoResultsFound`.
+// Declarations in binary targets carry no identity; an exact miss in such a package
+// still answers missing.
 #[test]
-fn a_rust_miss_beside_binary_targets_answers_missing_with_alternatives() -> TestResult {
+fn a_rust_miss_beside_binary_targets_answers_missing() -> TestResult {
     let directory = tempfile::tempdir()?;
     rust_package(directory.path(), "pub mod config;\n")?;
     let service = build(directory.path())?;
-    let ExactSymbolResult::Missing {
-        symbol_not_found, ..
-    } = rust_miss(&service)?
-    else {
-        return Err("an absent library identity is a definite miss".into());
-    };
+    let result = rust_miss(&service)?;
     assert!(
-        symbol_not_found
-            .alternatives
-            .iter()
-            .any(|alternative| alternative.fqdn.as_str()
-                == "rift://symbol/local/~/rust/beacon/config#load_config"),
-        "{symbol_not_found:?}"
+        matches!(result, SymbolPresence::Missing(_)),
+        "an absent library identity is a definite miss: {result:?}"
     );
     Ok(())
 }
@@ -489,13 +277,7 @@ fn a_rust_miss_with_a_library_file_that_failed_analysis_stays_unavailable() -> T
     let directory = tempfile::tempdir()?;
     rust_package(directory.path(), "pub mod config;\npub fn broken( {}\n")?;
     let service = build(directory.path())?;
-    assert!(matches!(
-        rust_miss(&service)?,
-        ExactSymbolResult::Unavailable {
-            reason: SymbolUnavailableReason::NoResultsFound,
-            ..
-        }
-    ));
+    assert_eq!(rust_miss(&service)?, insufficient());
     Ok(())
 }
 
@@ -519,22 +301,9 @@ fn a_rust_miss_beside_a_broken_package_answers_missing() -> TestResult {
     rust_package_beside_a_broken_package(directory.path())?;
     let service = build(directory.path())?;
     let result = rust_miss(&service)?;
-    let ExactSymbolResult::Missing {
-        symbol_not_found, ..
-    } = result
-    else {
-        return Err(format!("a miss in a whole package is definite: {result:?}").into());
-    };
-    assert_eq!(
-        symbol_not_found
-            .alternatives
-            .iter()
-            .map(|alternative| alternative.fqdn.as_str())
-            .collect::<Vec<_>>(),
-        vec![
-            "rift://symbol/local/~/rust/beacon/config#load_config",
-            "rift://symbol/local/~/rust/beacon/config",
-        ]
+    assert!(
+        matches!(result, SymbolPresence::Missing(_)),
+        "a miss in a whole package is definite: {result:?}"
     );
     Ok(())
 }
@@ -545,18 +314,9 @@ fn a_rust_miss_inside_the_broken_package_stays_unavailable() -> TestResult {
     let directory = tempfile::tempdir()?;
     rust_package_beside_a_broken_package(directory.path())?;
     let service = build(directory.path())?;
-    let params = request(SymbolFqdn::parse(
-        "rift://symbol/local/~/rust/other#missing",
-    )?);
-    let result = service.exact_symbol(&params, true)?;
     assert_eq!(
-        result,
-        ExactSymbolResult::Unavailable {
-            fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/other#missing")?,
-            revision: None,
-            reason: SymbolUnavailableReason::NoResultsFound,
-            warnings: Vec::new(),
-        }
+        presence(&service, "rift://symbol/local/~/rust/other#missing")?,
+        insufficient()
     );
     Ok(())
 }
@@ -566,18 +326,12 @@ fn a_non_local_rust_miss_beside_a_broken_package_stays_unavailable() -> TestResu
     let directory = tempfile::tempdir()?;
     rust_package_beside_a_broken_package(directory.path())?;
     let service = build(directory.path())?;
-    let params = request(SymbolFqdn::parse(
-        "rift://symbol/cargo/beacon/~/rust/beacon/config#load_confg",
-    )?);
-    let result = service.exact_symbol(&params, true)?;
     assert_eq!(
-        result,
-        ExactSymbolResult::Unavailable {
-            fqdn: SymbolFqdn::parse("rift://symbol/cargo/beacon/~/rust/beacon/config#load_confg")?,
-            revision: None,
-            reason: SymbolUnavailableReason::NoResultsFound,
-            warnings: Vec::new(),
-        }
+        presence(
+            &service,
+            "rift://symbol/cargo/beacon/~/rust/beacon/config#load_confg"
+        )?,
+        insufficient()
     );
     Ok(())
 }
@@ -594,16 +348,7 @@ fn a_broken_rust_file_under_no_manifest_keeps_every_rust_miss_unavailable() -> T
         "pub fn broken( {}\n",
     )?;
     let service = build(directory.path())?;
-    let result = rust_miss(&service)?;
-    assert_eq!(
-        result,
-        ExactSymbolResult::Unavailable {
-            fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/beacon/config#load_confg")?,
-            revision: None,
-            reason: SymbolUnavailableReason::NoResultsFound,
-            warnings: Vec::new(),
-        }
-    );
+    assert_eq!(rust_miss(&service)?, insufficient());
     Ok(())
 }
 
@@ -628,18 +373,12 @@ fn a_rust_miss_with_a_module_its_library_parent_hides_stays_unavailable() -> Tes
         "pub fn hidden() {}\n",
     )?;
     let service = build(directory.path())?;
-    assert!(matches!(
-        rust_miss(&service)?,
-        ExactSymbolResult::Unavailable {
-            reason: SymbolUnavailableReason::NoResultsFound,
-            ..
-        }
-    ));
+    assert_eq!(rust_miss(&service)?, insufficient());
     Ok(())
 }
 
 #[test]
-fn a_rust_file_no_target_reaches_leaves_a_definite_miss_with_alternatives() -> TestResult {
+fn a_rust_file_no_target_reaches_leaves_a_definite_miss() -> TestResult {
     let directory = tempfile::tempdir()?;
     rust_package(directory.path(), "pub mod config;\n")?;
     std::fs::write(
@@ -647,19 +386,10 @@ fn a_rust_file_no_target_reaches_leaves_a_definite_miss_with_alternatives() -> T
         "pub fn unreached() {}\n",
     )?;
     let service = build(directory.path())?;
-    let ExactSymbolResult::Missing {
-        symbol_not_found, ..
-    } = rust_miss(&service)?
-    else {
-        return Err("an unreached Rust file leaves a definite library miss".into());
-    };
+    let result = rust_miss(&service)?;
     assert!(
-        symbol_not_found
-            .alternatives
-            .iter()
-            .any(|alternative| alternative.fqdn.as_str()
-                == "rift://symbol/local/~/rust/beacon/config#load_config"),
-        "{symbol_not_found:?}"
+        matches!(result, SymbolPresence::Missing(_)),
+        "an unreached Rust file leaves a definite library miss: {result:?}"
     );
     Ok(())
 }
@@ -675,17 +405,14 @@ fn a_module_a_library_and_a_binary_share_keeps_its_library_identity() -> TestRes
         "mod cli;\nmod config;\n\nfn main() {}\n",
     )?;
     let service = build(directory.path())?;
-    let params = request(SymbolFqdn::parse(
-        "rift://symbol/local/~/rust/beacon/config#load_config",
-    )?);
     assert!(matches!(
-        service.exact_symbol(&params, true)?,
-        ExactSymbolResult::Found { .. }
+        presence(
+            &service,
+            "rift://symbol/local/~/rust/beacon/config#load_config"
+        )?,
+        SymbolPresence::Found(_)
     ));
-    assert!(matches!(
-        rust_miss(&service)?,
-        ExactSymbolResult::Missing { .. }
-    ));
+    assert!(matches!(rust_miss(&service)?, SymbolPresence::Missing(_)));
     Ok(())
 }
 
@@ -718,21 +445,10 @@ fn a_rust_miss_beside_an_open_package_answers_missing() -> TestResult {
     let directory = tempfile::tempdir()?;
     rust_package_beside_an_open_package(directory.path())?;
     let service = build(directory.path())?;
-    let params = request(SymbolFqdn::parse("rift://symbol/local/~/rust/beacon#main")?);
-    let result = service.exact_symbol(&params, true)?;
-    let ExactSymbolResult::Missing {
-        symbol_not_found, ..
-    } = result
-    else {
-        return Err(format!("a miss in a closed package is definite: {result:?}").into());
-    };
+    let result = presence(&service, "rift://symbol/local/~/rust/beacon#main")?;
     assert!(
-        symbol_not_found
-            .alternatives
-            .iter()
-            .any(|alternative| alternative.fqdn.as_str()
-                == "rift://symbol/local/~/rust/beacon/config#load_config"),
-        "{symbol_not_found:?}"
+        matches!(result, SymbolPresence::Missing(_)),
+        "a miss in a closed package is definite: {result:?}"
     );
     Ok(())
 }
@@ -743,17 +459,9 @@ fn a_rust_miss_inside_an_open_package_stays_unavailable() -> TestResult {
     let directory = tempfile::tempdir()?;
     rust_package_beside_an_open_package(directory.path())?;
     let service = build(directory.path())?;
-    let params = request(SymbolFqdn::parse(
-        "rift://symbol/local/~/rust/other#missing",
-    )?);
     assert_eq!(
-        service.exact_symbol(&params, true)?,
-        ExactSymbolResult::Unavailable {
-            fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/other#missing")?,
-            revision: None,
-            reason: SymbolUnavailableReason::NoResultsFound,
-            warnings: Vec::new(),
-        }
+        presence(&service, "rift://symbol/local/~/rust/other#missing")?,
+        insufficient()
     );
     Ok(())
 }
@@ -771,15 +479,9 @@ fn an_unreached_file_under_no_package_with_an_open_walk_keeps_rust_misses_unavai
         "pub fn answer() -> u8 { 42 }\n",
     )?;
     let service = build(directory.path())?;
-    let fqdn = "rift://symbol/local/~/rust/beacon#main";
     assert_eq!(
-        service.exact_symbol(&request(SymbolFqdn::parse(fqdn)?), true)?,
-        ExactSymbolResult::Unavailable {
-            fqdn: SymbolFqdn::parse(fqdn)?,
-            revision: None,
-            reason: SymbolUnavailableReason::NoResultsFound,
-            warnings: Vec::new(),
-        }
+        presence(&service, "rift://symbol/local/~/rust/beacon#main")?,
+        insufficient()
     );
     Ok(())
 }
@@ -810,15 +512,7 @@ fn rust_package_beside_unwalked_libraries(directory: &std::path::Path) -> TestRe
 }
 
 fn assert_insufficient(service: &ReadService, fqdn: &str) -> TestResult {
-    assert_eq!(
-        service.exact_symbol(&request(SymbolFqdn::parse(fqdn)?), true)?,
-        ExactSymbolResult::Unavailable {
-            fqdn: SymbolFqdn::parse(fqdn)?,
-            revision: None,
-            reason: SymbolUnavailableReason::NoResultsFound,
-            warnings: Vec::new(),
-        }
-    );
+    assert_eq!(presence(service, fqdn)?, insufficient());
     Ok(())
 }
 
@@ -830,10 +524,9 @@ fn a_rust_miss_in_a_library_name_two_packages_share_stays_unavailable() -> TestR
     rust_package_beside_unwalked_libraries(directory.path())?;
     let service = build(directory.path())?;
     assert_insufficient(&service, "rift://symbol/local/~/rust/dup#present")?;
-    let params = request(SymbolFqdn::parse("rift://symbol/local/~/rust/beacon#main")?);
-    let result = service.exact_symbol(&params, true)?;
+    let result = presence(&service, "rift://symbol/local/~/rust/beacon#main")?;
     assert!(
-        matches!(result, ExactSymbolResult::Missing { .. }),
+        matches!(result, SymbolPresence::Missing(_)),
         "a miss in a walked closed package is definite: {result:?}"
     );
     Ok(())
@@ -879,12 +572,9 @@ fn a_rust_miss_in_a_package_whose_inferred_library_root_is_ignored_stays_unavail
     let service = build(directory.path())?;
     assert_insufficient(&service, "rift://symbol/local/~/rust/hidden/item#absent")?;
     assert_insufficient(&service, "rift://symbol/local/~/rust/hidden#absent")?;
-    let params = request(SymbolFqdn::parse(
-        "rift://symbol/local/~/rust/binary#absent",
-    )?);
-    let result = service.exact_symbol(&params, true)?;
+    let result = presence(&service, "rift://symbol/local/~/rust/binary#absent")?;
     assert!(
-        matches!(result, ExactSymbolResult::Missing { .. }),
+        matches!(result, SymbolPresence::Missing(_)),
         "a binary-only package stays closed: {result:?}"
     );
     Ok(())
@@ -892,7 +582,6 @@ fn a_rust_miss_in_a_package_whose_inferred_library_root_is_ignored_stays_unavail
 
 #[test]
 fn candidates_group_typescript_overloads_and_keep_source_metadata() -> TestResult {
-    use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult};
     let directory = tempfile::tempdir()?;
     std::fs::write(
         directory.path().join("index.ts"),
@@ -906,11 +595,11 @@ fn candidates_group_typescript_overloads_and_keep_source_metadata() -> TestResul
         candidates,
         pagination,
         ..
-    } = service.symbol_candidates(&request, true)?
+    } = service.symbol_candidates(&request, &service.local_context()?)?
     else {
         return Err("established overload candidate".into());
     };
-    assert_eq!(pagination.total, 1);
+    assert_eq!(pagination.total, 3, "the page counts sources");
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].sources.len(), 3);
     assert!(
@@ -931,7 +620,7 @@ fn candidates_group_typescript_overloads_and_keep_source_metadata() -> TestResul
     let SymbolCandidatesResult::Candidates {
         candidates: selected,
         ..
-    } = service.symbol_candidates(&request, true)?
+    } = service.symbol_candidates(&request, &service.local_context()?)?
     else {
         return Err("source-selected overload candidate".into());
     };
@@ -942,7 +631,6 @@ fn candidates_group_typescript_overloads_and_keep_source_metadata() -> TestResul
 
 #[test]
 fn candidates_keep_extensionless_addresses_independent_and_distinguish_absence() -> TestResult {
-    use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult};
     let directory = tempfile::tempdir()?;
     std::fs::write(
         directory.path().join("index.ts"),
@@ -956,7 +644,7 @@ fn candidates_keep_extensionless_addresses_independent_and_distinguish_absence()
     let mut request: SymbolCandidatesParams =
         serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/typescript/index#open"}))?;
     let SymbolCandidatesResult::Candidates { candidates, .. } =
-        service.symbol_candidates(&request, true)?
+        service.symbol_candidates(&request, &service.local_context()?)?
     else {
         return Err("independent candidates".into());
     };
@@ -972,21 +660,13 @@ fn candidates_keep_extensionless_addresses_independent_and_distinguish_absence()
     request.fqdn =
         rift_protocol::identity::SymbolAddress::parse("rift://symbol/typescript/index#absent")?;
     assert!(
-        matches!(service.symbol_candidates(&request,true)?,SymbolCandidatesResult::Candidates {candidates,..} if candidates.is_empty())
+        matches!(service.symbol_candidates(&request, &service.local_context()?)?,SymbolCandidatesResult::Candidates {candidates,..} if candidates.is_empty())
     );
-    assert!(matches!(
-        service.symbol_candidates(&request, false)?,
-        SymbolCandidatesResult::Unavailable {
-            reason: SymbolUnavailableReason::IndexPreparing,
-            ..
-        }
-    ));
     Ok(())
 }
 
 #[test]
 fn candidates_merge_interfaces_with_functions_but_keep_aliases_independent() -> TestResult {
-    use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult};
     let directory = tempfile::tempdir()?;
     std::fs::write(
         directory.path().join("index.ts"),
@@ -998,7 +678,7 @@ fn candidates_merge_interfaces_with_functions_but_keep_aliases_independent() -> 
             serde_json::json!({"fqdn":format!("rift://symbol/typescript/index#{name}")}),
         )?;
         let SymbolCandidatesResult::Candidates { candidates, .. } =
-            service.symbol_candidates(&request, true)?
+            service.symbol_candidates(&request, &service.local_context()?)?
         else {
             return Err("established TypeScript candidates".into());
         };
@@ -1009,7 +689,6 @@ fn candidates_merge_interfaces_with_functions_but_keep_aliases_independent() -> 
 
 #[test]
 fn candidates_merge_typescript_namespaces_and_keep_independent_values() -> TestResult {
-    use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult};
     let directory = tempfile::tempdir()?;
     std::fs::write(
         directory.path().join("index.ts"),
@@ -1021,11 +700,169 @@ fn candidates_merge_typescript_namespaces_and_keep_independent_values() -> TestR
             serde_json::json!({"fqdn":format!("rift://symbol/typescript/index#{name}")}),
         )?;
         let SymbolCandidatesResult::Candidates { candidates, .. } =
-            service.symbol_candidates(&request, true)?
+            service.symbol_candidates(&request, &service.local_context()?)?
         else {
             return Err("TypeScript candidates".into());
         };
         assert_eq!(candidates.len(), expected, "{name}");
+    }
+    Ok(())
+}
+
+/// A service over the Git state `selection` names in `root`.
+fn state_service(
+    root: &std::path::Path,
+    selection: &crate::SourceStateSelection,
+) -> TestResult<ReadService> {
+    Ok(ReadService::at_source_state(
+        (root, rift_protocol::identity::SymbolNamespace::Local),
+        selection,
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        (
+            &TextFileInclusion::default(),
+            &rift_core::LanguageFileSelections::default(),
+        ),
+        HistoryConfiguration::default(),
+        rift_index::WorkspaceContentCache::default(),
+    )?)
+}
+
+/// The sources of every candidate `service` answers for `address` in its own context,
+/// read again with each source selected; empty when it answers none.
+fn state_sources(service: &ReadService, address: &str) -> TestResult<Vec<String>> {
+    let context = service.local_context()?;
+    let request: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({ "fqdn": address }))?;
+    let SymbolCandidatesResult::Candidates { candidates, .. } =
+        service.symbol_candidates(&request, &context)?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut sources = Vec::new();
+    for source in candidates.iter().flat_map(|candidate| &candidate.sources) {
+        let mut selected = request.clone();
+        selected.source = Some(source.uri.clone());
+        let SymbolCandidatesResult::Candidates { candidates, .. } =
+            service.symbol_candidates(&selected, &context)?
+        else {
+            return Err(format!("{} does not select its own candidate", source.uri).into());
+        };
+        assert_eq!(candidates.len(), 1, "{}", source.uri);
+        sources.push(source.uri.without_range().to_string());
+    }
+    Ok(sources)
+}
+
+fn selection(
+    revision: Option<&str>,
+    cached: bool,
+    submodule: Option<&str>,
+) -> crate::SourceStateSelection {
+    crate::SourceStateSelection {
+        revision: revision.map(|revision| rift_protocol::read::RevisionId(revision.to_owned())),
+        cached,
+        submodule: submodule.map(str::to_owned),
+    }
+}
+
+#[test]
+fn the_index_state_serves_staged_declarations_under_the_cached_selector() -> TestResult {
+    use rift_history::fixture::{commit_all, git, init};
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    init(root);
+    rust_package(root, "pub fn committed() {}\n")?;
+    commit_all(root, "committed");
+    let library = root.join("src/lib.rs");
+    std::fs::write(&library, "pub fn committed() {}\npub fn staged() {}\n")?;
+    git(root, &["add", "src/lib.rs"]);
+    std::fs::write(
+        &library,
+        "pub fn committed() {}\npub fn staged() {}\npub fn working() {}\n",
+    )?;
+    let cached = state_service(root, &selection(None, true, None))?;
+    assert_eq!(
+        state_sources(&cached, "rift://symbol/rust/beacon#staged")?,
+        ["rift://source?namespace=local&project=local&worktree=local&cached=true&path=src/lib.rs"]
+    );
+    assert_eq!(
+        state_sources(&cached, "rift://symbol/rust/beacon#working")?,
+        Vec::<String>::new()
+    );
+    let committed = state_service(root, &selection(Some("HEAD"), false, None))?;
+    assert_eq!(
+        state_sources(&committed, "rift://symbol/rust/beacon#staged")?,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        state_sources(&committed, "rift://symbol/rust/beacon#committed")?.len(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn a_submodule_serves_the_child_commit_its_state_records() -> TestResult {
+    use rift_history::fixture::{commit_all, git, init};
+    let origin = tempfile::tempdir()?;
+    init(origin.path());
+    std::fs::create_dir_all(origin.path().join("src"))?;
+    std::fs::write(
+        origin.path().join("Cargo.toml"),
+        "[package]\nname = 'child'\nversion = '0.1.0'\nedition = '2024'\n",
+    )?;
+    std::fs::write(origin.path().join("src/lib.rs"), "pub fn recorded() {}\n")?;
+    commit_all(origin.path(), "child initial");
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    init(root);
+    let origin_path = origin.path().to_str().ok_or("fixture path")?;
+    git(
+        root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            origin_path,
+            "modules/child",
+        ],
+    );
+    commit_all(root, "parent initial");
+    let child = root.join("modules/child");
+    std::fs::write(
+        child.join("src/lib.rs"),
+        "pub fn recorded() {}\npub fn checked_out() {}\n",
+    )?;
+    commit_all(&child, "child next");
+    let submodule = Some("modules/child");
+    let checkout = state_service(root, &selection(None, false, submodule))?;
+    assert_eq!(
+        state_sources(&checkout, "rift://symbol/rust/child#checked_out")?,
+        [
+            "rift://source?namespace=local&project=local&worktree=local&submodule=modules/child&path=src/lib.rs"
+        ]
+    );
+    let recorded = state_service(root, &selection(Some("HEAD"), false, submodule))?;
+    assert_eq!(
+        state_sources(&recorded, "rift://symbol/rust/child#checked_out")?,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        state_sources(&recorded, "rift://symbol/rust/child#recorded")?.len(),
+        1
+    );
+    assert!(
+        recorded
+            .local_context()?
+            .source()
+            .selector("revision")
+            .is_some(),
+        "the parent's commit names the recorded state"
+    );
+    for missing in ["modules", "absent"] {
+        assert!(state_service(root, &selection(None, false, Some(missing))).is_err());
     }
     Ok(())
 }

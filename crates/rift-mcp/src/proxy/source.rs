@@ -43,17 +43,7 @@ impl RiftProxy {
         &self,
         address: &SourceAddress,
     ) -> Result<&Self, ErrorData> {
-        let project = address
-            .selector("project")
-            .filter(|value| *value != "local");
-        let key = match (project, address.selector("profile")) {
-            (Some(project), Some(profile)) => {
-                Some(super::identity::project_profile_key(project, profile))
-            }
-            (Some(project), None) => Some(project.to_owned()),
-            (None, Some(profile)) => Some(super::identity::profile_key(profile)),
-            (None, None) => None,
-        };
+        let key = source_key(address);
         let selected = match key {
             Some(ref key) => self
                 .backends
@@ -142,6 +132,22 @@ impl RiftProxy {
             *uri = source_address(&resolved, Some(&address))?.to_string();
         }
         Ok(ReadResourceResponse::Complete(result))
+    }
+}
+
+/// The registration key the project and profile selectors of `address` name, absent for
+/// the primary project.
+pub(in crate::proxy) fn source_key(address: &SourceAddress) -> Option<String> {
+    let project = address
+        .selector("project")
+        .filter(|value| *value != "local");
+    match (project, address.selector("profile")) {
+        (Some(project), Some(profile)) => {
+            Some(super::identity::project_profile_key(project, profile))
+        }
+        (Some(project), None) => Some(project.to_owned()),
+        (None, Some(profile)) => Some(super::identity::profile_key(profile)),
+        (None, None) => None,
     }
 }
 

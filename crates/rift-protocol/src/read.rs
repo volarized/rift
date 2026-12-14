@@ -4,7 +4,6 @@
 //! the server accepts and returns, and the MCP server derives its advertised
 //! request and response schemas from these definitions.
 
-use crate::configuration::Duration;
 use crate::dependencies::RequestedPackage;
 use crate::schema;
 use schemars::{JsonSchema, Schema};
@@ -741,17 +740,13 @@ impl Language {
 pub struct SyntaxRegion {
     /// Which part of the syntax element this is.
     pub role: RegionRole,
-    /// Offsets into the file, on the same scale as `SyntaxElement.range`.
+    /// Offsets into the file, on the same scale as `SourceSyntaxElement.range`.
     pub range: TextRange,
 }
 
-/// Most bytes in one source read.
+/// Most source bytes returned by one source read.
 pub const SOURCE_READ_BYTES_MAX: u64 = 1_048_576;
 
-/// Most declarations one syntax acquisition reads per exact symbol page.
-pub const SYNTAX_DECLARATIONS_MAX: usize = 100;
-/// `max_results` of one exact symbol page read for syntax.
-pub const SYNTAX_MAX_RESULTS: u64 = SYNTAX_DECLARATIONS_MAX as u64;
 fn default_max_results() -> u64 {
     MAX_RESULTS_DEFAULT
 }
@@ -1140,23 +1135,6 @@ pub enum ReadWarning {
     /// project files; package and runtime facts selected by that context are missing
     /// until a later read finds it.
     DependencyContextPending,
-    /// The local index is still preparing selected workspace files. The answer covers only
-    /// files whose capture and analysis have finished; `total` is absent until discovery ends.
-    LocalIndexPreparing {
-        /// Selected workspace files whose capture and analysis have finished.
-        #[schemars(range(min = 0_u64, max = 9_007_199_254_740_991_u64))]
-        prepared: u64,
-        /// Selected workspace files, once discovery has finished.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[schemars(range(min = 0_u64, max = 9_007_199_254_740_991_u64))]
-        total: Option<u64>,
-        /// Estimated wait before local preparation finishes. No estimate is available yet.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        ready_in: Option<Duration>,
-        /// Why the local index is preparing - prose for a reader; nothing keys on it.
-        #[schemars(length(max = 4096))]
-        detail: String,
-    },
     /// The query requires a local symbol inventory that the server does not offer.
     /// Use `SERVICE :search` to select package facts.
     LocalSymbolInventoryUnavailable,
@@ -2096,7 +2074,7 @@ impl SourceUnitSpan {
     }
 }
 
-/// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
+/// Readable Symbol assembled from normalized Contributions. Source structure lives in `SourceSyntaxElement`
 /// and is connected through Edge.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[schemars(transform = schema::declare_symbol_empty_defaults)]
@@ -3660,24 +3638,6 @@ mod tests {
             "prepared": 12_000,
             "total": 17_500,
             "detail": "12000 of 17500 rows of file text are in the trigram index",
-        });
-        assert_eq!(serde_json::to_value(&warning).expect("serialize"), wire);
-        let parsed: ReadWarning = serde_json::from_value(wire).expect("deserialize");
-        assert_eq!(parsed, warning);
-    }
-
-    #[test]
-    fn the_local_index_preparation_warning_omits_unknown_progress() {
-        let warning = ReadWarning::LocalIndexPreparing {
-            prepared: 0,
-            total: None,
-            ready_in: None,
-            detail: "selected local files are still being prepared".to_owned(),
-        };
-        let wire = json!({
-            "code": "local_index_preparing",
-            "prepared": 0,
-            "detail": "selected local files are still being prepared",
         });
         assert_eq!(serde_json::to_value(&warning).expect("serialize"), wire);
         let parsed: ReadWarning = serde_json::from_value(wire).expect("deserialize");

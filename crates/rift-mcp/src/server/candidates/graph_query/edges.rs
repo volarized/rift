@@ -1208,9 +1208,7 @@ impl<'request> AdjacencyWalk<'request> {
             .server
             .blocking
             .run("local reverse caller seeds", move || {
-                capture
-                    .local_search_view_input(true)?
-                    .semantic_seeds(maximum)
+                capture.local_search_view_input()?.semantic_seeds(maximum)
             })
             .await?;
         let deadline = self.deadline.graph_walk_end(self.resolved.capture_elapsed);
@@ -1376,7 +1374,7 @@ impl<'request> AdjacencyWalk<'request> {
                 &page.corpus_revision,
             )
             .map_err(crate::global::publication_failure)?;
-            if let Err(reason) = self.acquired.publication.observe(Some(&evidence)) {
+            if let Err(reason) = self.acquired.publication.observe(&evidence) {
                 return Ok(Some(super::unavailable(reason.reason())));
             }
             if self

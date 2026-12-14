@@ -85,14 +85,11 @@ impl GetSize for SymbolDeclarations {
         bytes = bytes.saturating_add(part);
         let (part, tracker) = map(&self.canonical, tracker);
         bytes = bytes.saturating_add(part);
-        let (part, tracker) = map(&self.contribution_order, tracker);
-        bytes = bytes.saturating_add(part);
         let (part, tracker) = map(&self.provider, tracker);
         bytes = bytes.saturating_add(part);
         let (part, tracker) = map(&self.objects, tracker);
         bytes = bytes.saturating_add(part);
-        let (part, mut tracker) = map(&self.facts, tracker);
-        bytes = bytes.saturating_add(part);
+        let mut tracker = tracker;
         bytes = bytes.saturating_add(rift_protocol::btree_material_bytes::<
             SymbolFqdn,
             Result<ReadableSymbol, rift_error::RiftError>,

@@ -81,7 +81,7 @@ struct SelectionKey {
 struct SelectedPublication {
     artifact_digest: Option<SourceDigest>,
     inputs: super::ResolverInputs,
-    evidence: Option<PublicationEvidence>,
+    evidence: PublicationEvidence,
 }
 
 /// Publication evidence retained for every release and artifact selected by one read.
@@ -98,11 +98,11 @@ impl ReadPublications {
     /// release and artifact require equal resolver inputs and covering publication evidence.
     ///
     /// # Errors
-    /// Refuses missing agreement, changed inputs or publications, and excessive retained state.
+    /// Refuses changed inputs or publications, and excessive retained state.
     pub fn admit(
         &mut self,
         selected: &SelectedRelease,
-        evidence: Option<&PublicationEvidence>,
+        evidence: &PublicationEvidence,
     ) -> Result<(), SelectionUnavailable> {
         let artifact = selected
             .artifact()
@@ -119,22 +119,17 @@ impl ReadPublications {
             if held.artifact_digest != digest || &held.inputs != selected.inputs() {
                 return Err(SelectionUnavailable::Stale);
             }
-            return held
-                .evidence
-                .as_ref()
-                .zip(evidence)
-                .ok_or(SelectionUnavailable::NoResultsFound)
-                .and_then(|(held, evidence)| held.accept(evidence));
+            return held.evidence.accept(evidence);
         }
         let bytes = serde_json::to_vec(&(
             selected.owner(),
             selected.revision(),
             selected.artifact(),
-            selected.inputs(),
             evidence,
         ))
         .map_err(|_| SelectionUnavailable::Bound)?
-        .len();
+        .len()
+        .saturating_add(selected.inputs().bytes());
         let total = self.bytes.saturating_add(bytes);
         if self.selections.len() >= CONTEXT_SELECTIONS_MAX || total > CONTEXT_BYTES_MAX {
             return Err(SelectionUnavailable::Bound);
@@ -144,7 +139,7 @@ impl ReadPublications {
             SelectedPublication {
                 artifact_digest: digest,
                 inputs: selected.inputs().clone(),
-                evidence: evidence.cloned(),
+                evidence: evidence.clone(),
             },
         );
         self.bytes = total;
@@ -157,8 +152,8 @@ impl ReadPublications {
 pub struct PublicationRead<T> {
     /// Value returned by the operation, including missing or unavailable outcomes.
     pub value: T,
-    /// Covering evidence supplied by that operation, absent when the peer supplies none.
-    pub evidence: Option<PublicationEvidence>,
+    /// Covering evidence supplied by that operation.
+    pub evidence: PublicationEvidence,
 }
 
 /// Agreement across operations covered by one corpus revision.
@@ -173,30 +168,33 @@ pub enum PublicationAgreement {
     /// No operation has been observed.
     #[default]
     Unread,
-    /// The first operation's evidence, absent when that peer supplied none.
-    Read(Option<PublicationEvidence>),
+    /// The first operation's evidence.
+    Read(PublicationEvidence),
 }
 
 impl PublicationAgreement {
     /// Checks the next operation before using its answer, including a miss.
     ///
     /// # Errors
-    /// Refuses missing agreement or a changed covering publication.
-    pub fn observe(
-        &mut self,
-        evidence: Option<&PublicationEvidence>,
-    ) -> Result<(), SelectionUnavailable> {
+    /// Refuses a changed covering publication.
+    pub fn observe(&mut self, evidence: &PublicationEvidence) -> Result<(), SelectionUnavailable> {
         match self {
             Self::Unread => {
-                *self = Self::Read(evidence.cloned());
+                *self = Self::Read(evidence.clone());
                 Ok(())
             }
-            Self::Read(held) => held
-                .as_ref()
-                .zip(evidence)
-                .ok_or(SelectionUnavailable::NoResultsFound)
-                .and_then(|(held, next)| held.accept(next)),
+            Self::Read(held) => held.accept(evidence),
         }
+    }
+
+    /// Checks the evidence another agreement holds, when it read any operation.
+    ///
+    /// # Errors
+    /// Refuses a changed covering publication.
+    pub fn join(&mut self, other: &Self) -> Result<(), SelectionUnavailable> {
+        other
+            .evidence()
+            .map_or(Ok(()), |evidence| self.observe(evidence))
     }
 
     /// Covering evidence supplied by the first observed operation.
@@ -204,7 +202,7 @@ impl PublicationAgreement {
     pub const fn evidence(&self) -> Option<&PublicationEvidence> {
         match self {
             Self::Unread => None,
-            Self::Read(evidence) => evidence.as_ref(),
+            Self::Read(evidence) => Some(evidence),
         }
     }
 }

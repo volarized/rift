@@ -517,7 +517,7 @@ pub(crate) async fn callee_declarations_bounded(
         }
         let answer = client.find_declarations_with_evidence(&request).await?;
         publication
-            .observe(answer.evidence.as_ref())
+            .observe(&answer.evidence)
             .map_err(publication_failure)?;
         let encoding = match request.position_encoding {
             rift_protocol::source_read::PositionEncoding::Utf8 => {
@@ -688,7 +688,7 @@ async fn captured_callee_source(
         }
         let answer = client.read_source_with_evidence(&request).await?;
         publication
-            .observe(answer.evidence.as_ref())
+            .observe(&answer.evidence)
             .map_err(publication_failure)?;
         let matched = match answer.value {
             rift_protocol::source_bytes::ReadSourceResult::Read(read) => {
@@ -1910,7 +1910,7 @@ fn failure_state(error: &RiftError) -> RouteState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::borrow::Cow;
     use std::error::Error as _;
     use std::sync::{Arc, Mutex};
@@ -1927,7 +1927,7 @@ mod tests {
     use rift_tracing::{ScopedRecorder, SeriesValue};
 
     /// A `/v1/context` answer: `resolution` with the capabilities every read respects.
-    fn context_answer(mut resolution: serde_json::Value) -> serde_json::Value {
+    pub(crate) fn context_answer(mut resolution: serde_json::Value) -> serde_json::Value {
         resolution["bounds"] = serde_json::json!({
             "supported_package_managers": ["cargo", "npm"],
             "edge_features": [],
@@ -2782,8 +2782,12 @@ mod tests {
         ) -> rift_dependency::FileObservation {
             self.0.iter().find(|(held, _)| held == path).map_or(
                 rift_dependency::FileObservation::Absent,
-                |(_, content)| {
-                    rift_dependency::FileObservation::Bytes(content.clone().into_bytes())
+                |(_, content)| rift_dependency::FileObservation::Bytes {
+                    bytes: content.clone().into_bytes(),
+                    identity: rift_core::FileIdentity::Blob {
+                        id: rift_core::GitBlobId::from_bytes([1; 20]),
+                        length: content.len() as u64,
+                    },
                 },
             )
         }
@@ -3628,7 +3632,7 @@ pub(crate) async fn selected_sources(
         request.include.insert(SourceInclude::Syntax);
         let answer = client.read_source_with_evidence(&request).await?;
         publication
-            .observe(answer.evidence.as_ref())
+            .observe(&answer.evidence)
             .map_err(publication_failure)?;
         let ReadSourceResult::Read(read) = answer.value else {
             return errors::server::search_coverage_unavailable()

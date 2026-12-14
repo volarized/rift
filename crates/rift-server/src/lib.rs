@@ -39,8 +39,8 @@ pub use history_fill::{
 };
 pub use read::{
     DependencyContextState, InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, ReadService,
-    ReadServiceBuild, RetainedViewLimits, accept_page, accepted_limit, accepted_max_results,
-    wire_digest,
+    ReadServiceBuild, RetainedViewLimits, SourceStateSelection, SymbolPresence, accept_page,
+    accepted_limit, accepted_max_results, wire_digest,
 };
 pub use recommendations::{
     LspRecommendation, LspRecommendationBatch, LspRecommendationInputs, LspRecommendationStatus,

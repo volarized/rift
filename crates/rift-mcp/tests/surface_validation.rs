@@ -42,7 +42,9 @@ async fn release_symbol(fixture: &surface_corpus::SurfaceFixture) -> TestResult<
         "fqdn": crate::global_api::collected_identity(crate::global_api::SymbolFixture::Valid, "helper_beacon"),
         "registry":"crates.io", "include":{"history":true,"documentation":true}
     }))?;
-    Ok(serde_json::to_value(client.symbol(&request).await?)?)
+    Ok(serde_json::to_value(
+        client.symbol_with_evidence(&request).await?.value,
+    )?)
 }
 
 fn arguments(value: &Value) -> TestResult<serde_json::Map<String, Value>> {
@@ -203,7 +205,7 @@ fn exact_reads_require_the_fqdn_field() {
             accepted
         );
         assert_eq!(
-            serde_json::from_value::<EdgesParams>(request).is_ok(),
+            serde_json::from_value::<EdgesParams>(request.clone()).is_ok(),
             accepted
         );
     }
@@ -1435,7 +1437,8 @@ async fn a_commit_search_hit_validates_against_the_served_output_schema() -> Tes
 /// followed by a path - refuses `invalid_request` naming the field that carried it.
 /// Every read reports the revision it answered at: a git reference answers at the commit
 /// it resolves to, a reported tree revision pins a later read, and a tree the index no
-/// longer serves refuses `resource_not_found` naming the tree it serves.
+/// longer serves refuses `resource_not_found` naming the tree it serves. A `cached=true`
+/// source reads the index state and answers sources that read back the same bytes.
 #[tokio::test]
 async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
     let (_directory, client, server_task) = served_fixture().await?;
@@ -1485,6 +1488,36 @@ async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
         structured_answer(&client, "symbols", &source_only).await?,
         committed
     );
+    let cached =
+        json!({"fqdn":address,"source":"rift://source?namespace=local&cached=true&path=lib.rs"});
+    let staged = structured_answer(&client, "symbols", &cached).await?;
+    let staged_source = rift_protocol::identity::SourceAddress::parse(
+        staged["symbols"][0]["candidates"][0]["sources"][0]["uri"]
+            .as_str()
+            .ok_or("index source")?,
+    )?;
+    assert_eq!(staged_source.selector("cached"), Some("true"), "{staged:#}");
+    assert_eq!(
+        staged_source.range(),
+        uri.range(),
+        "the index holds the committed bytes"
+    );
+    let mut texts = Vec::new();
+    for source in [&staged_source, &uri] {
+        let resource = client
+            .read_resource(rmcp::model::ReadResourceRequestParams::new(
+                source.to_string(),
+            ))
+            .await?;
+        let [rmcp::model::ResourceContents::TextResourceContents { text, .. }] =
+            resource.contents.as_slice()
+        else {
+            return Err(format!("text bytes at {source}").into());
+        };
+        texts.push(text.clone());
+    }
+    assert!(texts[0].contains("beacon_one"), "{}", texts[0]);
+    assert_eq!(texts[0], texts[1]);
     let moved = json!({ "fqdn": address, "revision": "rift://revision/tree/0000000000000000.1".to_owned() });
     let refused = workspace_client::failed_call(
         client

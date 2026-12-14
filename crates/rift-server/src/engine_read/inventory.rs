@@ -1209,7 +1209,7 @@ mod tests {
             .index()
             .file(&ProjectPath::new("graph.ts")?)
             .ok_or("file")?;
-        let (seeds, _) = reads.local_search_view_input(true)?.inventory_seeds()?;
+        let (seeds, _) = reads.local_search_view_input()?.inventory_seeds()?;
         let caller = seeds
             .into_iter()
             .find(|seed| seed.as_str().ends_with("#caller"))
@@ -1237,7 +1237,7 @@ mod tests {
         )?;
         let path = ProjectPath::new("graph.ts")?;
         let file = reads.index().file(&path).ok_or("file")?;
-        let (seeds, _) = reads.local_search_view_input(true)?.inventory_seeds()?;
+        let (seeds, _) = reads.local_search_view_input()?.inventory_seeds()?;
         let caller = seeds
             .iter()
             .find(|seed| seed.as_str().ends_with("#caller"))
@@ -1303,7 +1303,7 @@ mod tests {
         )?;
         let path = ProjectPath::new("lib.rs")?;
         let file = reads.index().file(&path).ok_or("file")?;
-        let (seeds, _) = reads.local_search_view_input(true)?.inventory_seeds()?;
+        let (seeds, _) = reads.local_search_view_input()?.inventory_seeds()?;
         let caller = seeds
             .into_iter()
             .find(|seed| seed.as_str().ends_with("#caller"))
@@ -1409,7 +1409,7 @@ mod tests {
             &TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
-        let (seeds, _) = reads.local_search_view_input(true)?.inventory_seeds()?;
+        let (seeds, _) = reads.local_search_view_input()?.inventory_seeds()?;
         let parent = seeds
             .iter()
             .find(|seed| seed.as_str().ends_with("#Parent"))
@@ -1471,7 +1471,7 @@ mod tests {
             &TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
-        let (seeds, _) = reads.local_search_view_input(true)?.inventory_seeds()?;
+        let (seeds, _) = reads.local_search_view_input()?.inventory_seeds()?;
         let seed = |name: &str| {
             seeds
                 .iter()

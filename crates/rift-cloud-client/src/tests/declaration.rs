@@ -46,9 +46,9 @@ fn decoded(value: Value) -> FindDeclarationsResult {
 async fn test_fixture_declarations_answer_each_position_once() {
     let (server, client) = operation_client(OperationFixture::Declarations).await;
     let answer = client
-        .find_declarations(&declaration_request())
+        .find_declarations_with_evidence(&declaration_request())
         .await
-        .unwrap_or_else(|error| panic!("declarations: {error:?}"));
+        .map_or_else(|error| panic!("declarations: {error:?}"), |read| read.value);
     assert!(matches!(&answer.results[..], [
         DeclarationPositionResult::Found { position, fqdn: id, kind, target_source, .. },
         DeclarationPositionResult::Missing { position: missing }
@@ -79,8 +79,9 @@ async fn test_fixture_declarations_require_the_advertised_capability() {
     let (server, client) = operation_client(OperationFixture::Valid).await;
     assert_registered_field(
         &client
-            .find_declarations(&declaration_request())
+            .find_declarations_with_evidence(&declaration_request())
             .await
+            .map(|read| read.value)
             .expect_err("feature refusal"),
         "rift.client.configuration_invalid",
         "feature",
@@ -97,8 +98,9 @@ async fn test_fixture_declarations_require_the_advertised_capability() {
     .expect("disabled client");
     assert_registered_field(
         &client
-            .find_declarations(&declaration_request())
+            .find_declarations_with_evidence(&declaration_request())
             .await
+            .map(|read| read.value)
             .expect_err("disabled client refusal"),
         "rift.client.configuration_invalid",
         "enabled",
@@ -111,8 +113,9 @@ async fn test_fixture_declaration_refusal_marks_the_endpoint_unavailable() {
     let mut request = declaration_request();
     request.positions.truncate(1);
     let error = client
-        .find_declarations(&request)
+        .find_declarations_with_evidence(&request)
         .await
+        .map(|read| read.value)
         .expect_err("position answer refusal");
     assert_registered_field(&error, "rift.client.response_invalid", "body");
     assert!(
@@ -121,8 +124,9 @@ async fn test_fixture_declaration_refusal_marks_the_endpoint_unavailable() {
             .any(|(key, value)| key == "status" && value == "200")
     );
     let cached = client
-        .find_declarations(&declaration_request())
+        .find_declarations_with_evidence(&declaration_request())
         .await
+        .map(|read| read.value)
         .expect_err("recorded refusal");
     assert_eq!(
         cached.to_string(),
@@ -149,7 +153,11 @@ async fn test_declaration_requests_refuse_positions_before_transport() {
             _ => unreachable!(),
         }
         assert_registered_field(
-            &client.find_declarations(&request).await.expect_err(field),
+            &client
+                .find_declarations_with_evidence(&request)
+                .await
+                .map(|read| read.value)
+                .expect_err(field),
             "rift.client.request_invalid",
             "positions",
         );
@@ -192,8 +200,9 @@ async fn test_declaration_requests_stay_within_the_advertised_package_bound() {
         .expect("distinct registry origin");
     assert_registered_field(
         &client
-            .find_declarations(&request)
+            .find_declarations_with_evidence(&request)
             .await
+            .map(|read| read.value)
             .expect_err("owner bound refusal"),
         "rift.client.request_invalid",
         "positions",
@@ -250,8 +259,9 @@ async fn test_declaration_responses_carry_a_well_formed_kind_exactly_beside_a_de
         let (_server, client) =
             operation_client(OperationFixture::SourceDeclarations(value, StatusCode::OK)).await;
         let error = client
-            .find_declarations(&declaration_request())
+            .find_declarations_with_evidence(&declaration_request())
             .await
+            .map(|read| read.value)
             .expect_err("declaration answer refusal");
         assert_registered_field(&error, "rift.client.response_invalid", "body");
         assert!(
@@ -280,12 +290,10 @@ async fn position_misses_retain_the_evidence_of_the_operation_that_read_them() {
     ));
     assert_eq!(
         first.evidence,
-        Some(PublicationEvidence::new("analyzer-v1", "corpus-v1").expect("first publication"))
+        PublicationEvidence::new("analyzer-v1", "corpus-v1").expect("first publication")
     );
     let mut agreement = PublicationAgreement::default();
-    agreement
-        .observe(first.evidence.as_ref())
-        .expect("first read");
+    agreement.observe(&first.evidence).expect("first read");
     let mut changed = declaration_response_json();
     changed["analyzer_revision"] = json!("analyzer-v1");
     changed["corpus_revision"] = json!("corpus-v2");
@@ -299,7 +307,7 @@ async fn position_misses_retain_the_evidence_of_the_operation_that_read_them() {
         .await
         .expect("changed publication");
     assert_eq!(
-        agreement.observe(changed.evidence.as_ref()),
+        agreement.observe(&changed.evidence),
         Err(SelectionUnavailable::Stale)
     );
     assert_eq!(

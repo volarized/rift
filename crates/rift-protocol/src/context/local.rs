@@ -1,26 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
-
-use crate::identity::{SourceAddress, SourceDigest, SourceNamespace};
+use crate::file_identity::FileIdentity;
+use crate::identity::{SourceAddress, SourceNamespace};
 
 use super::{CONTEXT_SELECTIONS_MAX, SelectionUnavailable};
 
 /// One resolver observation, including a lookup that found no readable input.
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolverInput {
     /// Address of the input under the selected context.
     pub source: SourceAddress,
-    /// Complete content digest, absent for a missing input.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub digest: Option<SourceDigest>,
+    /// The Git blob or stat record the reader observed, absent for a missing input.
+    pub identity: Option<FileIdentity>,
 }
 
 /// Bounded resolver observations used to invalidate resolved and failed occurrences.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "Vec<ResolverInput>", into = "Vec<ResolverInput>")]
-pub struct ResolverInputs(BTreeMap<String, ResolverInput>);
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResolverInputs {
+    inputs: BTreeMap<String, ResolverInput>,
+    bytes: usize,
+}
 
 impl ResolverInputs {
     /// Retains each input once and refuses inconsistent observations of the same address.
@@ -32,11 +31,11 @@ impl ResolverInputs {
             return Err(SelectionUnavailable::Bound);
         }
         let mut result = BTreeMap::new();
-        let mut bytes = 0_usize;
+        let (mut scanned, mut bytes) = (0_usize, 0_usize);
         for input in inputs {
             let key = input.source.to_string();
-            bytes = bytes.saturating_add(key.len());
-            if bytes > super::publication::CONTEXT_BYTES_MAX {
+            scanned = scanned.saturating_add(key.len());
+            if scanned > super::publication::CONTEXT_BYTES_MAX {
                 return Err(SelectionUnavailable::Bound);
             }
             if let Some(held) = result.get(&key) {
@@ -44,24 +43,34 @@ impl ResolverInputs {
                     return Err(SelectionUnavailable::Stale);
                 }
             } else {
+                bytes += key.len();
                 result.insert(key, input);
             }
         }
-        Ok(Self(result))
+        Ok(Self {
+            inputs: result,
+            bytes,
+        })
     }
 
     /// Observations in canonical address order.
     pub fn inputs(&self) -> impl Iterator<Item = &ResolverInput> {
-        self.0.values()
+        self.inputs.values()
+    }
+
+    /// Address bytes the observations retain.
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
     }
 
     /// Input addresses whose observations changed, appeared or disappeared.
     #[must_use]
     pub fn changes<'input>(&'input self, next: &'input Self) -> BTreeSet<&'input str> {
-        self.0
+        self.inputs
             .keys()
-            .chain(next.0.keys())
-            .filter(|key| self.0.get(*key) != next.0.get(*key))
+            .chain(next.inputs.keys())
+            .filter(|key| self.inputs.get(*key) != next.inputs.get(*key))
             .map(String::as_str)
             .collect()
     }
@@ -74,24 +83,16 @@ impl ResolverInputs {
     pub fn invalidates(&self, next: &Self, occurrence: Option<&Self>) -> bool {
         match occurrence {
             None => self != next,
-            Some(occurrence) => occurrence
-                .0
-                .keys()
-                .any(|key| !self.0.contains_key(key) || self.0.get(key) != next.0.get(key)),
+            Some(occurrence) => occurrence.inputs.keys().any(|key| {
+                !self.inputs.contains_key(key) || self.inputs.get(key) != next.inputs.get(key)
+            }),
         }
-    }
-}
-
-impl TryFrom<Vec<ResolverInput>> for ResolverInputs {
-    type Error = &'static str;
-    fn try_from(inputs: Vec<ResolverInput>) -> Result<Self, Self::Error> {
-        Self::new(inputs).map_err(|_| "resolver inputs require bounded, consistent observations")
     }
 }
 
 impl From<ResolverInputs> for Vec<ResolverInput> {
     fn from(inputs: ResolverInputs) -> Self {
-        inputs.0.into_values().collect()
+        inputs.inputs.into_values().collect()
     }
 }
 

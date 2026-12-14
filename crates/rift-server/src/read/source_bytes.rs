@@ -29,13 +29,7 @@ impl ReadService {
     ) -> Result<ReadSourceResult, RiftError> {
         let source = local::local_source_bytes(&request.uri, policy, cache)?;
         let file = source.address().without_range();
-        let SourceTarget::Path(path) = file.target() else {
-            unreachable!("local bytes require a file path")
-        };
-        let relative = file
-            .selector("submodule")
-            .map_or_else(|| path.clone(), |child| format!("{child}/{path}"));
-        let path = rift_core::ProjectPath::new(relative)?;
+        let path = publication_path(&file)?;
         let range = source
             .address()
             .range()
@@ -108,13 +102,10 @@ impl ReadService {
         let Some(document) = self.index.syntax(path)? else {
             return Ok(None);
         };
-        let established = match self.index.file_declarations_established(path) {
-            Some(established) if established.len() == document.symbols().len() => established,
-            _ => (0..document.symbols().len())
-                .map(|position| Ok(self.index.symbol_fqdn_at(path, position)?.is_some()))
-                .collect::<Result<Vec<_>, RiftError>>()?,
-        };
-        let places = document.syntax_element_places(|position, _| established[position]);
+        let addresses = (0..document.symbols().len())
+            .map(|position| self.index.symbol_fqdn_at(path, position))
+            .collect::<Result<Vec<_>, _>>()?;
+        let places = document.syntax_element_places(|position, _| addresses[position].is_some());
         let mut selected = Vec::new();
         let mut indexes = std::collections::BTreeSet::new();
         for (index, element) in document.syntax_elements().iter().enumerate() {
@@ -146,6 +137,26 @@ impl ReadService {
         }
         Ok(Some(selected))
     }
+}
+
+/// The project path of a local file source: its path under its `submodule` selector.
+///
+/// # Errors
+/// Refuses a source outside the local namespace or without a file path.
+pub(crate) fn publication_path(
+    source: &SourceAddress,
+) -> Result<rift_core::ProjectPath, RiftError> {
+    let (SourceNamespace::Local, SourceTarget::Path(path)) = (source.namespace(), source.target())
+    else {
+        return errors::server::search_coverage_unavailable()
+            .operation("source syntax")
+            .fail();
+    };
+    rift_core::ProjectPath::new(
+        source
+            .selector("submodule")
+            .map_or_else(|| path.clone(), |child| format!("{child}/{path}")),
+    )
 }
 
 fn source_content(uri: SourceAddress, bytes: &[u8]) -> SourceContent {

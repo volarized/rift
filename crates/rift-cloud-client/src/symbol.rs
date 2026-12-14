@@ -14,55 +14,13 @@ use crate::{
 };
 
 impl GlobalClient {
-    /// Reads one canonical package or runtime symbol, or each of a list, in its exact release
-    /// and serving view, with one `/v1/symbols` request.
+    /// Reads canonical package or runtime symbols in their exact release and serving view,
+    /// with one `/v1/symbols` request, the documentation the API advertises, and the
+    /// operation's publication evidence.
     ///
     /// # Errors
-    ///
     /// Returns [`RiftError`] when the request or answer breaks the contract, or the endpoint
     /// is unavailable.
-    pub async fn symbols(
-        &self,
-        request: &ExactSymbolsParams,
-    ) -> Result<ExactSymbolsResult, RiftError> {
-        self.read_symbols(request, true)
-            .await
-            .map(|read| read.value)
-    }
-
-    /// Reads one canonical package or runtime symbol: [`Self::symbols`] for a list of one.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same request, response, and transport failures as [`Self::symbols`].
-    pub async fn symbol(
-        &self,
-        request: &ExactSymbolParams,
-    ) -> Result<ExactSymbolResult, RiftError> {
-        let answer = self.symbols(&request.clone().into()).await?;
-        answer.symbols.into_iter().next().ok_or_else(|| {
-            failure::response_invalid("symbols", "symbols", "field failed validation", None)
-        })
-    }
-
-    /// Reads the symbols with their requested documentation when the API advertises it.
-    ///
-    /// # Errors
-    /// Returns the same request, response, and transport failures as [`Self::symbols`].
-    pub async fn symbols_with_available_documentation(
-        &self,
-        request: &ExactSymbolsParams,
-    ) -> Result<ExactSymbolsResult, RiftError> {
-        self.read_symbols(request, false)
-            .await
-            .map(|read| read.value)
-    }
-
-    /// Reads a symbol list with operation evidence and available documentation.
-    ///
-    /// # Errors
-    /// Returns the request, response and transport failures of
-    /// [`Self::symbols_with_available_documentation`].
     ///
     /// # Cancel safety
     /// Cancellation drops the request without changing the selected publication.
@@ -73,10 +31,12 @@ impl GlobalClient {
         self.read_symbols(request, false).await
     }
 
-    /// Reads one symbol with the publication evidence returned by its locator operation.
+    /// Reads one canonical symbol with its requested documentation and the publication
+    /// evidence returned by its locator operation.
     ///
     /// # Errors
-    /// Returns the request, response and transport failures of [`Self::symbol`].
+    /// Returns the request, response and transport failures of
+    /// [`Self::symbols_with_evidence`], and a response violation for an empty answer.
     ///
     /// # Cancel safety
     /// Cancellation drops the request without changing the selected publication.

@@ -22,9 +22,6 @@ pub use configuration::{
     configuration_violation_error, is_absolute_program,
 };
 pub use digest::FileDigest;
-#[cfg(unix)]
-pub use file_identity::UnixStatus;
-pub use file_identity::{FileIdentity, FileStat, GitBlobId};
 pub use identity::{
     CompositionId, CompositionRevision, IndexRevision, ProviderId, ProviderRevision,
     ProviderSymbolId, SourceResolverId, SourceRevision, SourceUnitId, TreeRevision, WorkspaceId,
@@ -33,6 +30,9 @@ pub use identity::{
 pub use limits::{BudgetExhausted, LoopBudget};
 pub use name::is_canonical_ascii_name;
 pub use path::{PathKind, PathViolation, ProjectPath, SourcePath};
+#[cfg(unix)]
+pub use rift_protocol::file_identity::UnixStatus;
+pub use rift_protocol::file_identity::{FileIdentity, FileStat, GitBlobId};
 pub use rift_protocol::identity::{Registry, ReleaseOrigin};
 pub use rift_protocol::revision::Revision;
 pub use semantic::{

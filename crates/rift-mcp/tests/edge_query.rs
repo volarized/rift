@@ -942,13 +942,20 @@ async fn test_python_rebindings_share_the_existing_symbol_contributions() -> Tes
             json!({"result":"boolean", "value":true}),
             "{answer}"
         );
-        let request = workspace_client::tool_request("symbols", &json!({"fqdn": expected}));
-        let contributions = workspace_client::call_retrying_acceptance(&client, request).await?;
-        let contributions = &contributions["symbols"][0];
+        let request =
+            workspace_client::tool_request("symbols", &workspace_client::symbol_request(expected)?);
+        let read = workspace_client::call_retrying_acceptance(&client, request).await?;
+        let candidates = read["symbols"][0]["candidates"]
+            .as_array()
+            .ok_or("symbol candidates")?;
         assert_eq!(
-            contributions["pagination"]["total"],
-            json!(2),
-            "{contributions}"
+            candidates
+                .iter()
+                .filter_map(|candidate| candidate["sources"].as_array())
+                .map(Vec::len)
+                .sum::<usize>(),
+            2,
+            "{read}"
         );
     }
     let params = QueryParams {
@@ -1074,22 +1081,25 @@ async fn test_python_declarations_include_locals_empty_modules_and_project_files
     assert_eq!(answer["answer"], json!({"result":"boolean", "value":true}));
     let request = workspace_client::tool_request(
         "symbols",
-        &json!({"fqdn": "rift://symbol/local/~/python/pkg/empty"}),
+        &workspace_client::symbol_request("rift://symbol/local/~/python/pkg/empty")?,
     );
-    let contributions = workspace_client::call_retrying_acceptance(&client, request).await?;
-    let contributions = &contributions["symbols"][0];
+    let read = workspace_client::call_retrying_acceptance(&client, request).await?;
+    let read = &read["symbols"][0];
+    assert_eq!(read["pagination"]["total"], json!(1), "{read}");
+    let source = rift_protocol::identity::SourceAddress::parse(
+        read["candidates"][0]["sources"][0]["uri"]
+            .as_str()
+            .ok_or("candidate source")?,
+    )?;
     assert_eq!(
-        contributions["pagination"]["total"],
-        json!(1),
-        "{contributions}"
+        source.target(),
+        &rift_protocol::identity::SourceTarget::Path("pkg/empty.py".into()),
+        "{read}"
     );
     assert_eq!(
-        contributions["declarations"][0]["source"]["text"],
-        json!("")
-    );
-    assert_eq!(
-        contributions["declarations"][0]["source"]["span"],
-        json!({"unit":"rift://source?namespace=local&path=pkg/empty.py","range":{"start":0,"end":0}})
+        source.range().map(|range| (range.start, range.end)),
+        Some((0, 0)),
+        "{read}"
     );
     client.cancel().await?;
     task.await?;

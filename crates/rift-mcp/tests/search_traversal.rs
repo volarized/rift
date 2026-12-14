@@ -2065,31 +2065,35 @@ fn callee_hit(structured: &Value, name: &str) -> TestResult<Value> {
         .ok_or_else(|| format!("{name} must be a hit: {structured}").into())
 }
 
+/// Follows the dependency hit `hit` through `symbols` with its public address and the
+/// collected source of the release it names: one candidate, `greet`'s exact source, and
+/// its bytes.
 async fn read_dependency_hit(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     hit: &Value,
 ) -> TestResult {
-    let symbol = call_retrying_acceptance(
+    let (manager, name, version) = global_api::GREETING;
+    let package = rift_protocol::identity::SourceAddress::parse(&format!(
+        "rift://source?namespace={manager}&registry=pypi.org&package={name}&revision={version}&path=greeting/core.py"
+    ))?;
+    let declaration = "def greet(name: str) -> str:\n    return name";
+    let id = hit["hit"]["symbol"]["fqdn"]
+        .as_str()
+        .ok_or("hit identity")?;
+    let candidate = workspace_client::follow_release_symbol(
         client,
-        tool_request("symbols", &json!({"fqdn":hit["hit"]["symbol"]["fqdn"]})),
+        id,
+        &package,
+        &package,
+        0..declaration.len() as u64,
+        declaration,
     )
     .await?;
-    let symbol = &symbol["symbols"][0];
-    assert!(symbol.get("outcome").is_none(), "{symbol}");
+    assert_eq!(candidate["symbol"]["name"], "greet", "{candidate}");
+    assert_eq!(candidate["symbol"]["kind"], "function", "{candidate}");
     assert_eq!(
-        symbol["symbol"]["fqdn"], hit["hit"]["symbol"]["fqdn"],
-        "{symbol}"
-    );
-    let declaration = &symbol["declarations"][0];
-    assert_eq!(declaration["unit"], hit["unit"], "{symbol}");
-    assert_eq!(declaration["range"]["start"], 0, "{symbol}");
-    assert_eq!(
-        declaration["source"],
-        json!({
-            "span": {"unit": declaration["unit"], "range": declaration["range"]},
-            "text": "def greet(name: str) -> str:\n    return name",
-        }),
-        "{symbol}"
+        candidate["sources"][0]["origin"]["package"], hit["hit"]["symbol"]["origin"]["package"],
+        "{candidate}"
     );
     Ok(())
 }

@@ -11,12 +11,10 @@ use rift_protocol::identity::{Registry, SymbolNamespace};
 use rift_protocol::mcp_edges::{SYMBOL_EDGES_MAX, SymbolEdge, SymbolEdges};
 use rift_protocol::read::{
     ExactKind, PackageIdentity, RuntimeIdentity, SOURCE_READ_BYTES_MAX, SourceUnitSpan, SymbolFqdn,
-    SymbolInclude, TraversalDirection,
+    TraversalDirection,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
-use rift_protocol::symbol_read::{
-    CapturedViewId, ExactSymbolParams, ExactSymbolResult, SymbolFqdns,
-};
+use rift_protocol::symbol_read::{CapturedViewId, SymbolFqdns};
 use rift_server::ReadService;
 
 use super::{super::ToolFailure, within_deadline};
@@ -29,35 +27,24 @@ pub(super) fn project_symbol_edges(
     id: &SymbolFqdn,
     revision: Option<&Revision>,
 ) -> Result<SymbolEdges, RiftError> {
-    let exact = ExactSymbolParams {
-        fqdn: id.clone(),
-        registry: None,
-        include: SymbolInclude::default(),
-        revision: revision.cloned(),
-        page: 1,
-        max_results: 1,
-    };
-    Ok(match reads.exact_symbol(&exact, true)? {
-        ExactSymbolResult::Found { revision, .. } => SymbolEdges::Found {
+    use rift_server::SymbolPresence;
+    Ok(match reads.symbol_presence(id, revision)? {
+        SymbolPresence::Found(revision) => SymbolEdges::Found {
             fqdn: id.clone(),
             revision,
             origin: None,
             edges: project_edges(reads, id),
             warnings: Vec::new(),
         },
-        ExactSymbolResult::Missing {
-            revision, origin, ..
-        } => SymbolEdges::Missing {
+        SymbolPresence::Missing(revision) => SymbolEdges::Missing {
             fqdn: id.clone(),
             revision,
-            origin,
+            origin: None,
             warnings: Vec::new(),
         },
-        ExactSymbolResult::Unavailable {
-            revision, reason, ..
-        } => SymbolEdges::Unavailable {
+        SymbolPresence::Unavailable(reason) => SymbolEdges::Unavailable {
             fqdn: id.clone(),
-            revision,
+            revision: None,
             reason,
             warnings: Vec::new(),
         },
@@ -174,16 +161,13 @@ fn edge_endpoints(edges: BTreeSet<EdgeEndpoint<'_>>) -> Vec<SymbolEdge> {
 pub(super) struct ReleaseRead<'read> {
     pub(super) client: &'read GlobalClient,
     pub(super) deadline: RequestDeadline,
-    pub(super) publication: Option<&'read rift_protocol::context::PublicationEvidence>,
+    pub(super) publication: &'read rift_protocol::context::PublicationEvidence,
 }
 
 impl ReleaseRead<'_> {
-    fn accept(
-        self,
-        next: Option<&rift_protocol::context::PublicationEvidence>,
-    ) -> Result<(), ToolFailure> {
-        rift_protocol::context::PublicationAgreement::Read(self.publication.cloned())
-            .observe(next)
+    fn accept(self, next: &rift_protocol::context::PublicationEvidence) -> Result<(), ToolFailure> {
+        self.publication
+            .accept(next)
             .map_err(crate::global::publication_failure)
             .map_err(super::read_failure)
     }
@@ -364,7 +348,7 @@ async fn release_edges(
             if let Err(error) = evidence
                 .map_err(crate::global::publication_failure)
                 .map_err(super::read_failure)
-                .and_then(|evidence| read.accept(Some(&evidence)))
+                .and_then(|evidence| read.accept(&evidence))
             {
                 section_warning("edges", &format!("{error:?}"));
                 return None;

@@ -57,6 +57,17 @@ const URI: &str = "rift://source?namespace=local&path=index.ts#0-12";
 
 #[test]
 fn source_state_pinning_preserves_context_and_refuses_conflicting_states() {
+    use rift_protocol::context::{LocalContext, ResolverInputs, SelectionUnavailable};
+    let at = |revision: &str| {
+        LocalContext::capture(
+            SourceAddress::parse(&format!(
+                "rift://source?namespace=local&project=demo&worktree=main&revision={revision}&path=index.ts"
+            ))
+            .expect("context address"),
+            ResolverInputs::default(),
+        )
+        .expect("captured commit")
+    };
     let revision = "a".repeat(40);
     let uri = "rift://source?namespace=local&project=demo&worktree=main&path=index.ts#0-12";
     let catalog = SymbolCandidateCatalog::new(
@@ -68,14 +79,20 @@ fn source_state_pinning_preserves_context_and_refuses_conflicting_states() {
         )],
         true,
     )
-    .at_local_revision(&revision)
+    .in_local_context(&at(&revision))
     .expect("selected commit");
     let selected = &catalog.contributions[0].source.uri;
     assert_eq!(selected.selector("project"), Some("demo"));
     assert_eq!(selected.selector("worktree"), Some("main"));
     assert_eq!(selected.selector("revision"), Some(revision.as_str()));
-    assert!(catalog.clone().at_local_revision(&"b".repeat(40)).is_err());
-    assert!(catalog.at_local_revision(&revision).is_ok());
+    assert_eq!(
+        catalog
+            .clone()
+            .in_local_context(&at(&"b".repeat(40)))
+            .expect_err("another commit"),
+        SelectionUnavailable::Conflicting
+    );
+    assert!(catalog.in_local_context(&at(&revision)).is_ok());
 }
 
 #[test]
@@ -124,29 +141,23 @@ fn captured_local_context_qualifies_sources_before_full_binding_selection() {
 }
 
 #[test]
-fn metadata_byte_bound_preserves_locator_inventory_and_allows_omitted_sections() {
+fn metadata_reads_keep_full_documentation_and_omit_unrequested_sections() {
+    let text = "x".repeat(1 << 21);
     let mut row = source(identity(OWNER, "open", &[]), URI, "typescript", "open()");
-    row.source.documentation[0].text =
-        "x".repeat(usize::try_from(SOURCE_READ_BYTES_MAX).expect("source byte bound"));
+    row.source.documentation[0].text.clone_from(&text);
     let catalog = SymbolCandidateCatalog::new(vec![row], true);
     let mut request = request();
-    assert_eq!(candidates(catalog.read(&request)).len(), 1);
+    let omitted = candidates(catalog.read(&request));
+    assert!(omitted[0].sources[0].documentation.is_empty());
     request.include.insert(SymbolSourceInclude::Documentation);
-    assert!(matches!(
-        catalog.read(&request),
-        SymbolCandidatesResult::Unavailable {
-            reason: SymbolUnavailableReason::ResultBound,
-            ..
-        }
-    ));
-    assert_eq!(catalog.contributions().count(), 1);
-    assert_eq!(
-        catalog
-            .identities(&request)
-            .expect("locator identity")
-            .len(),
-        1
-    );
+    let read = candidates(catalog.read(&request));
+    assert_eq!(read[0].sources[0].documentation[0].text, text);
+}
+fn identities<'catalog>(
+    catalog: &'catalog SymbolCandidateCatalog,
+    request: &SymbolCandidatesParams,
+) -> Result<Vec<&'catalog SymbolCandidateIdentity>, SymbolUnavailableReason> {
+    Ok(catalog.selected(request)?.into_keys().collect())
 }
 fn candidates(answer: SymbolCandidatesResult) -> Vec<SymbolCandidate> {
     let SymbolCandidatesResult::Candidates { candidates, .. } = answer else {
@@ -211,7 +222,7 @@ fn identical_addresses_and_bytes_keep_full_bindings_and_internal_owners() {
     assert_eq!(candidates(catalog.read(&request)).len(), 3);
     request.source = Some(SourceAddress::parse(URI).expect("source"));
     request.binding = Some(left.binding.clone());
-    assert_eq!(catalog.identities(&request), Ok(vec![&left]));
+    assert_eq!(identities(&catalog, &request), Ok(vec![&left]));
     assert_eq!(candidates(catalog.read(&request)).len(), 1);
     request.binding = Some(
         SymbolBinding::new(BTreeMap::from([("module".into(), "reader".into())])).expect("partial"),
@@ -222,39 +233,43 @@ fn identical_addresses_and_bytes_keep_full_bindings_and_internal_owners() {
     );
 }
 #[test]
-fn source_plus_binding_is_checked_before_bounds_and_paging() {
-    let mut entries = Vec::new();
-    for ordinal in 0..=SYMBOL_SOURCES_MAX {
-        let uri = format!("rift://source?namespace=local&path=f{ordinal}.ts#0-12");
-        entries.push(source(
-            identity(OWNER, &format!("open{ordinal}"), &[]),
-            &uri,
-            "typescript",
-            "open()",
-        ));
-    }
+fn full_source_inventory_pages_without_a_count_bound() {
+    const SOURCES: u64 = 10_001;
+    let entries = (0..SOURCES)
+        .map(|ordinal| {
+            let uri = format!("rift://source?namespace=local&path=f{ordinal:05}.ts#0-12");
+            source(
+                identity(OWNER, &format!("open{ordinal:05}"), &[]),
+                &uri,
+                "typescript",
+                "open()",
+            )
+        })
+        .collect();
     let catalog = SymbolCandidateCatalog::new(entries, true);
     let mut request = request();
     request.max_results = 1;
-    assert_eq!(
-        catalog.read(&request),
-        SymbolCandidatesResult::unavailable(&request, SymbolUnavailableReason::ResultBound)
-    );
-    assert_eq!(catalog.contributions().count(), SYMBOL_SOURCES_MAX + 1);
+    for (page, path) in [(1, "f00000.ts"), (SOURCES, "f10000.ts")] {
+        request.page = page;
+        let SymbolCandidatesResult::Candidates {
+            candidates,
+            pagination,
+            ..
+        } = catalog.read(&request)
+        else {
+            panic!("page {page}")
+        };
+        assert_eq!(pagination.total, SOURCES);
+        assert_eq!(candidates.len(), 1);
+        assert!(candidates[0].sources[0].uri.to_string().contains(path));
+    }
+    request.page = 1;
     request.source = Some(
         SourceAddress::parse("rift://source?namespace=local&path=f10000.ts#0-12").expect("source"),
     );
-    assert_eq!(candidates(catalog.read(&request)).len(), 1);
-    request.page = 2;
-    let SymbolCandidatesResult::Candidates {
-        candidates,
-        pagination,
-        ..
-    } = catalog.read(&request)
-    else {
-        panic!("second page")
+    let SymbolCandidatesResult::Candidates { pagination, .. } = catalog.read(&request) else {
+        panic!("selected source")
     };
-    assert!(candidates.is_empty());
     assert_eq!(pagination.total, 1);
 }
 #[test]
@@ -291,6 +306,23 @@ fn empty_inventory_distinguishes_coverage_failure_from_proven_absence() {
         SymbolCandidateCatalog::new(vec![], false).read(&request),
         SymbolCandidatesResult::unavailable(&request, SymbolUnavailableReason::NoResultsFound)
     );
+}
+#[test]
+fn found_candidates_answer_under_incomplete_coverage() {
+    let catalog = SymbolCandidateCatalog::new(
+        vec![source(
+            identity(OWNER, "open", &[]),
+            URI,
+            "typescript",
+            "open()",
+        )],
+        false,
+    );
+    let request = request();
+    let answer = catalog.read(&request);
+    assert!(answer.is_valid_for_request(&request), "{answer:?}");
+    assert!(!catalog.is_complete());
+    assert_eq!(candidates(answer).len(), 1);
 }
 #[test]
 fn fileless_metadata_keeps_original_origin_without_requiring_bytes() {
@@ -345,7 +377,7 @@ fn java_overloads_and_jpms_modules_keep_separate_candidate_identities() {
     request.fqdn =
         SymbolAddress::parse("rift://symbol/java/com/acme#Parser/parse").expect("address");
     assert_eq!(candidates(catalog.read(&request)).len(), 3);
-    let identities = catalog.identities(&request).expect("graph identities");
+    let identities = identities(&catalog, &request).expect("graph identities");
     assert_ne!(identities[0], identities[1]);
     assert_ne!(identities[1], identities[2]);
 }
@@ -382,37 +414,93 @@ fn invalid_pages_and_source_selectors_are_typed_refusals() {
 }
 
 #[test]
-fn unselected_sources_do_not_spend_candidate_bound() {
-    let outside = source(
-        identity(OWNER, "outside", &[]),
-        "rift://source?namespace=local&path=outside.ts#0-12",
-        "typescript",
-        "open()",
-    );
-    let inside = source(identity(OWNER, "inside", &[]), URI, "typescript", "open()");
-    let rows = std::iter::repeat_n(outside, SYMBOL_SOURCES_MAX + 1)
-        .chain([inside])
+fn projection_builds_only_requested_page_candidates_and_sources() {
+    let rows = (0..5)
+        .flat_map(|candidate| {
+            (0..3).map(move |part| {
+                source(
+                    identity(OWNER, &format!("open{candidate}"), &[]),
+                    &format!(
+                        "rift://source?namespace=local&path=f{candidate}.ts#{}-{}",
+                        part * 12,
+                        (part + 1) * 12
+                    ),
+                    "typescript",
+                    "open()",
+                )
+            })
+        })
         .collect();
     let catalog = SymbolCandidateCatalog::new(rows, true);
-    assert!(matches!(
-        catalog.read(&request()),
-        SymbolCandidatesResult::Unavailable {
-            reason: SymbolUnavailableReason::ResultBound,
+    let mut request = request();
+    request.max_results = 4;
+    request.include.insert(SymbolSourceInclude::Documentation);
+    for (page, expected_candidates, expected_sources) in
+        [(1, 2, 4), (2, 2, 4), (4, 1, 3), (5, 0, 0)]
+    {
+        request.page = page;
+        let mut projected = (0, 0);
+        let answer = catalog
+            .read_selected(&request, |identity, sources, request| {
+                projected.0 += 1;
+                projected.1 += sources.len();
+                project(identity, sources, request)
+            })
+            .expect("selected page");
+        assert_eq!(projected, (expected_candidates, expected_sources));
+        let SymbolCandidatesResult::Candidates {
+            candidates,
+            pagination,
             ..
-        }
-    ));
-    let mut selected = request();
-    selected.source = Some(SourceAddress::parse(URI).expect("selected source"));
+        } = answer
+        else {
+            panic!("candidate page")
+        };
+        assert_eq!(pagination.total, 15);
+        assert_eq!(candidates.len(), expected_candidates);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.sources.len())
+                .sum::<usize>(),
+            expected_sources
+        );
+        assert!(
+            candidates
+                .iter()
+                .flat_map(|candidate| &candidate.sources)
+                .all(|source| source.documentation[0].text == "open()")
+        );
+    }
+}
+
+#[test]
+fn paged_duplicate_sources_merge_all_metadata() {
+    let group = identity(OWNER, "open", &[]);
+    let catalog = SymbolCandidateCatalog::new(
+        vec![
+            source(group.clone(), URI, "typescript", "open(string)"),
+            source(group, URI, "typescript", "open(number)"),
+        ],
+        true,
+    );
+    let mut request = request();
+    request.max_results = 1;
+    request.include.extend([
+        SymbolSourceInclude::Signatures,
+        SymbolSourceInclude::Documentation,
+    ]);
+    let answer = catalog.read(&request);
     let SymbolCandidatesResult::Candidates {
         candidates,
         pagination,
         ..
-    } = catalog.read(&selected)
+    } = answer
     else {
-        panic!("one selected source remains within the bound");
+        panic!("candidate page")
     };
     assert_eq!(pagination.total, 1);
-    assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].sources.len(), 1);
-    assert_eq!(candidates[0].sources[0].uri.to_string(), URI);
+    assert_eq!(candidates[0].sources[0].signatures.len(), 2);
+    assert_eq!(candidates[0].sources[0].documentation.len(), 2);
 }

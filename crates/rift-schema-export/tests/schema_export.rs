@@ -905,20 +905,15 @@ fn every_include_and_exclude_list_is_a_typed_enum() {
     );
 }
 
-/// Package selectors advertise exactly the supported registry endpoints and admit null.
+/// `edges` package selectors advertise exactly the supported registry endpoints and admit
+/// null.
 #[test]
-fn symbols_and_edges_registry_is_a_known_enum() {
+fn edges_registry_is_a_known_enum() {
     for tool in rift_mcp::schema::tool_listing()
         .into_iter()
-        .filter(|tool| matches!(tool.name.as_ref(), "symbols" | "edges"))
+        .filter(|tool| tool.name == "edges")
     {
         let schema = Value::Object(tool.input_schema.as_ref().clone());
-        if tool.name == "symbols" {
-            assert!(schema["properties"].get("registry").is_none());
-            assert!(schema["properties"].get("source").is_some());
-            assert!(schema["properties"].get("binding").is_some());
-            continue;
-        }
         let registry = dereference(&schema["properties"]["registry"], &schema);
         let variants = registry["anyOf"]
             .as_array()

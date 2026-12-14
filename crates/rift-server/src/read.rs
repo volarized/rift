@@ -36,6 +36,7 @@ mod symbol;
 pub use canonical::{
     InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, RetainedViewLimits,
 };
+pub use symbol::SymbolPresence;
 
 /// Inputs for one cancellable current-tree read-service build.
 pub struct ReadServiceBuild<'a> {
@@ -93,6 +94,9 @@ pub struct ReadService {
     revisions: CapturedRevisions,
     /// The resolved commit this service serves, or null for the current tree.
     revision: Option<RevisionId>,
+    /// The submodule and index selectors of the Git state this service serves; both empty
+    /// for the current tree and for a workspace commit.
+    source_state: SourceStateSelectors,
     /// The accepted `[providers.history]` table: whether symbol history is
     /// served from this snapshot, and how far its walks may reach.
     history: HistoryConfiguration,
@@ -287,6 +291,7 @@ impl ReadService {
                 index: Arc::new(index),
                 revisions,
                 revision: None,
+                source_state: SourceStateSelectors::default(),
                 history,
                 source_policy: Some(Arc::new(source_policy)),
                 context: Arc::new(DependencyContext::default()),
@@ -315,6 +320,7 @@ impl ReadService {
             index: Arc::new(index),
             revisions,
             revision: None,
+            source_state: SourceStateSelectors::default(),
             history,
             source_policy,
             context,
@@ -340,6 +346,7 @@ impl ReadService {
             index: Arc::clone(&self.index),
             revisions: self.revisions.clone(),
             revision: self.revision.clone(),
+            source_state: self.source_state.clone(),
             history: self.history.clone(),
             source_policy: self.source_policy.clone(),
             context,
@@ -701,6 +708,7 @@ impl ReadService {
                 index: Arc::new(index),
                 revisions,
                 revision: self.revision.clone(),
+                source_state: self.source_state.clone(),
                 history: self.history.clone(),
                 source_policy: Some(Arc::new(source_policy)),
                 context,
@@ -764,6 +772,7 @@ impl ReadService {
                 index: Arc::new(index),
                 revisions,
                 revision: self.revision.clone(),
+                source_state: self.source_state.clone(),
                 history: self.history.clone(),
                 source_policy: self.source_policy.clone(),
                 context,
@@ -1018,20 +1027,114 @@ impl ReadService {
         history: HistoryConfiguration,
         cache: WorkspaceContentCache,
     ) -> Result<Self, RiftError> {
-        rift_index::validate_project_owner(&owner)?;
-        if let Some(violation) = rev.violation() {
-            return errors::server::read_invalid()
-                .field("revision")
-                .violation(violation.as_str())
-                .fail();
-        }
-        let repository = Repository::open(root)?;
-        let resolved = repository.resolve(&rev.0)?;
-        let index = WorkspaceIndex::at_revision_with_owner_and_cache(
-            (&repository, owner),
-            &resolved,
+        Self::at_source_state(
+            (root, owner),
+            &SourceStateSelection {
+                revision: Some(rev.clone()),
+                cached: false,
+                submodule: None,
+            },
             limits,
             visibility,
+            (text_inclusion, languages),
+            history,
+            cache,
+        )
+    }
+
+    /// Builds the snapshot of the Git state one local source address selects: a commit
+    /// or the index's unconflicted entries, inside the child checkout a submodule names.
+    ///
+    /// Files are named by the blobs their entries record and read from the object store,
+    /// so no working-tree file is read and no content is hashed. Inside a submodule the
+    /// state is the child commit the parent records in the selected commit or index, or,
+    /// with neither selected, the commit the child checkout has checked out. Child files
+    /// pass the workspace's `[source]` policy at their parent path. The service serves the
+    /// workspace commit when one is selected, else the tree it built.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid owner or revision, an unavailable submodule, or a
+    /// state that cannot be indexed within bounds.
+    pub fn at_source_state(
+        (root, owner): (&Path, rift_protocol::identity::SymbolNamespace),
+        selection: &SourceStateSelection,
+        limits: WorkspaceIndexLimits,
+        visibility: &SourceVisibility,
+        (text_inclusion, languages): (&TextFileInclusion, &LanguageFileSelections),
+        history: HistoryConfiguration,
+        cache: WorkspaceContentCache,
+    ) -> Result<Self, RiftError> {
+        rift_index::validate_project_owner(&owner)?;
+        let repository = Repository::open(root)?;
+        let submodule = selection.submodule.as_deref();
+        let (state, revision) = match &selection.revision {
+            None if !selection.cached => {
+                let Some(child) = submodule else {
+                    return errors::server::read_invalid()
+                        .field("source")
+                        .violation("a source state selects a revision, the index or a submodule")
+                        .fail();
+                };
+                let visible = rift_index::RevisionPaths::build(root, visibility)?.below(child)?;
+                let (repository, state) = repository.child_checkout(child)?;
+                return Self::in_source_state(
+                    (&repository, owner),
+                    (&state, None, selection),
+                    (&visible, limits, text_inclusion, languages),
+                    history,
+                    cache,
+                );
+            }
+            Some(rev) => {
+                if let Some(violation) = rev.violation() {
+                    return errors::server::read_invalid()
+                        .field("revision")
+                        .violation(violation.as_str())
+                        .fail();
+                }
+                let resolved = repository.resolve(&rev.0)?;
+                let commit = RevisionId(resolved.commit_id());
+                (rift_history::GitSourceState::Commit(resolved), Some(commit))
+            }
+            None => (rift_history::GitSourceState::Index, None),
+        };
+        let mut visible = rift_index::RevisionPaths::build(root, visibility)?;
+        if let Some(child) = submodule {
+            visible = visible.below(child)?;
+        }
+        let (repository, state) = repository.selected_state(state, submodule)?;
+        Self::in_source_state(
+            (&repository, owner),
+            (&state, revision, selection),
+            (&visible, limits, text_inclusion, languages),
+            history,
+            cache,
+        )
+    }
+
+    /// Builds the snapshot of `state` in `repository`, the workspace's or a child's,
+    /// holding the files `visible` keeps.
+    fn in_source_state(
+        (repository, owner): (&Repository, rift_protocol::identity::SymbolNamespace),
+        (state, revision, selection): (
+            &rift_history::GitSourceState,
+            Option<RevisionId>,
+            &SourceStateSelection,
+        ),
+        (visible, limits, text_inclusion, languages): (
+            &rift_index::RevisionPaths,
+            WorkspaceIndexLimits,
+            &TextFileInclusion,
+            &LanguageFileSelections,
+        ),
+        history: HistoryConfiguration,
+        cache: WorkspaceContentCache,
+    ) -> Result<Self, RiftError> {
+        let index = WorkspaceIndex::at_revision_with_owner_and_cache(
+            (repository, owner),
+            state,
+            limits,
+            visible,
             (text_inclusion, languages),
             &|_| true,
             &mut |file, bytes_max| repository.blob_bytes(file, bytes_max).map(Some),
@@ -1041,7 +1144,11 @@ impl ReadService {
         Ok(Self {
             index: Arc::new(index),
             revisions,
-            revision: Some(RevisionId(resolved.commit_id())),
+            source_state: SourceStateSelectors {
+                submodule: selection.submodule.clone(),
+                cached: selection.cached,
+            },
+            revision,
             history,
             source_policy: None,
             context: Arc::new(DependencyContext::default()),
@@ -1623,7 +1730,7 @@ impl ReadService {
     /// Returns [`RiftError`] when `[providers.history]` is disabled, the
     /// workspace's version control cannot serve a start, or the attached
     /// store cannot be read.
-    fn symbol_timelines(&self) -> Result<SymbolTimelines, RiftError> {
+    pub(crate) fn symbol_timelines(&self) -> Result<SymbolTimelines, RiftError> {
         SymbolTimelines::open(
             self.index.root(),
             self.revision.as_ref(),
@@ -2185,6 +2292,26 @@ fn path_library(source_policy: &WorkspaceSourcePolicy, path: &str) -> Option<Sta
 /// a service built here observes them equal; `CapturedRevisions::warnings`
 /// guards the comparison all the same, so an index resolved apart from its
 /// capture cannot lag silently.
+/// The Git state one local source address selects with its `revision`, `cached` and
+/// `submodule` selectors.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceStateSelection {
+    /// The workspace commit the state is read at, resolved by the workspace's repository.
+    pub revision: Option<RevisionId>,
+    /// Whether the workspace index's unconflicted entries are read, as `cached=true`
+    /// selects; excludes `revision`.
+    pub cached: bool,
+    /// The child checkout below the workspace root whose recorded commit is read.
+    pub submodule: Option<String>,
+}
+
+/// The submodule and index selectors a snapshot's local source context carries.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct SourceStateSelectors {
+    submodule: Option<String>,
+    cached: bool,
+}
+
 fn captured_revisions(index: &WorkspaceIndex) -> CapturedRevisions {
     let digest = index.tree_revision();
     CapturedRevisions {
@@ -2393,7 +2520,12 @@ pub(crate) mod tests {
             }
             fn read_file(&mut self, path: &std::path::Path, _: u64) -> FileObservation {
                 if path.file_name().is_some_and(|name| name == "package.json") {
-                    FileObservation::Bytes(br#"{"name":"beacon","version":"1.0.0"}"#.to_vec())
+                    let bytes = br#"{"name":"beacon","version":"1.0.0"}"#.to_vec();
+                    let identity = rift_core::FileIdentity::Blob {
+                        id: rift_core::GitBlobId::from_bytes([1; 20]),
+                        length: bytes.len() as u64,
+                    };
+                    FileObservation::Bytes { bytes, identity }
                 } else {
                     FileObservation::Absent
                 }
@@ -5941,3 +6073,6 @@ pub(crate) mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod syntax_test;

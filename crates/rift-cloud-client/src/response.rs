@@ -7,11 +7,15 @@ use crate::{
     contract, failure,
 };
 
-pub(crate) struct Parsed<T> {
+/// One decoded answer, with the publication evidence a published operation returns beside
+/// it, or `()` for an operation that reports none.
+pub(crate) struct Parsed<T, E = ()> {
     pub(crate) value: T,
     pub(crate) meta: ResponseMeta,
-    pub(crate) evidence: Option<rift_protocol::context::PublicationEvidence>,
+    pub(crate) evidence: E,
 }
+
+type Published<T> = Parsed<T, rift_protocol::context::PublicationEvidence>;
 
 pub(crate) fn stats(response: RawResponse) -> Result<Parsed<Stats>, RiftError> {
     exact_response(
@@ -42,13 +46,13 @@ pub(crate) fn search(response: RawResponse) -> Result<Parsed<PackageSearchPage>,
 
 pub(crate) fn exact_symbols(
     response: RawResponse,
-) -> Result<Parsed<rift_protocol::symbol_read::ExactSymbolsResult>, RiftError> {
+) -> Result<Published<rift_protocol::symbol_read::ExactSymbolsResult>, RiftError> {
     published_response(response, contract::Endpoint::Symbols.operation_id())
 }
 
 pub(crate) fn source_declarations(
     response: RawResponse,
-) -> Result<Parsed<rift_protocol::source_read::FindDeclarationsResult>, RiftError> {
+) -> Result<Published<rift_protocol::source_read::FindDeclarationsResult>, RiftError> {
     published_response(response, contract::Endpoint::Sources.operation_id())
 }
 
@@ -80,7 +84,7 @@ pub(crate) fn exact_response<T: serde::de::DeserializeOwned>(
         return Ok(Parsed {
             value,
             meta,
-            evidence: None,
+            evidence: (),
         });
     }
     if status == reqwest::StatusCode::OK {
@@ -122,25 +126,27 @@ pub(crate) fn patterns(response: RawResponse) -> Result<Parsed<PackagePatternPag
 
 pub(crate) fn source_bytes(
     response: RawResponse,
-) -> Result<Parsed<rift_protocol::source_bytes::ReadSourceResult>, RiftError> {
+) -> Result<Published<rift_protocol::source_bytes::ReadSourceResult>, RiftError> {
     published_response(response, contract::Endpoint::Sources.operation_id())
 }
 
+/// The covering evidence a locator, source or position answer carries beside its value,
+/// removed from `wire` so the value decodes alone. Search and adjacency models carry their
+/// revision fields in their own types.
 fn publication_evidence(
     wire: &mut serde_json::Value,
     operation: &'static str,
     status: u16,
-) -> Result<Option<rift_protocol::context::PublicationEvidence>, RiftError> {
+) -> Result<rift_protocol::context::PublicationEvidence, RiftError> {
     use rift_protocol::context::PublicationEvidence;
-    let Some(fields) = wire.as_object_mut() else {
-        return Ok(None);
-    };
-    // Search and adjacency models retain their own required revision fields. Locator,
-    // source and position results can supply the same covering evidence beside their value.
-    let analyzer = fields.get("analyzer_revision");
-    let corpus = fields.get("corpus_revision");
+    let fields = wire.as_object_mut();
+    let analyzer = fields
+        .as_ref()
+        .and_then(|fields| fields.get("analyzer_revision"));
+    let corpus = fields
+        .as_ref()
+        .and_then(|fields| fields.get("corpus_revision"));
     let evidence = match (analyzer, corpus) {
-        (None, None) => return Ok(None),
         (Some(serde_json::Value::String(analyzer)), Some(serde_json::Value::String(corpus))) => {
             PublicationEvidence::new(analyzer, corpus).map_err(|_| {
                 failure::response_invalid(
@@ -160,15 +166,17 @@ fn publication_evidence(
             ));
         }
     };
-    fields.remove("analyzer_revision");
-    fields.remove("corpus_revision");
-    Ok(Some(evidence))
+    if let Some(fields) = wire.as_object_mut() {
+        fields.remove("analyzer_revision");
+        fields.remove("corpus_revision");
+    }
+    Ok(evidence)
 }
 
 fn published_response<T: serde::de::DeserializeOwned>(
     response: RawResponse,
     operation: &'static str,
-) -> Result<Parsed<T>, RiftError> {
+) -> Result<Published<T>, RiftError> {
     let mut parsed = exact_response::<serde_json::Value>(response, operation, &[200], |_, _| true)?;
     let evidence = publication_evidence(&mut parsed.value, operation, parsed.meta.status)?;
     let value = serde_json::from_value(parsed.value).map_err(|error| {
@@ -206,17 +214,12 @@ mod tests {
                     "analyzer_revision": "analyzer-v1", "corpus_revision": corpus,
                     (field): []
                 });
-                let evidence = publication_evidence(&mut wire, "symbols", 200)
-                    .expect("operation evidence")
-                    .expect("present evidence");
-                assert_eq!(agreement.observe(Some(&evidence)), expected);
+                let evidence =
+                    publication_evidence(&mut wire, "symbols", 200).expect("operation evidence");
+                assert_eq!(agreement.observe(&evidence), expected);
                 assert_eq!(wire, json!({ (field): [] }));
             }
         }
-        assert_eq!(
-            agreement.observe(None),
-            Err(SelectionUnavailable::NoResultsFound)
-        );
     }
 
     #[test]
@@ -227,15 +230,11 @@ mod tests {
             json!({"analyzer_revision":"", "corpus_revision":"corpus-v1"}),
             json!({"analyzer_revision":null, "corpus_revision":"corpus-v1"}),
             json!({"analyzer_revision":"analyzer-v1", "corpus_revision":4}),
+            json!({"symbols": []}),
+            json!([]),
         ] {
             assert!(publication_evidence(&mut wire, "sources", 200).is_err());
         }
-        let mut old_peer = json!({"symbols": []});
-        assert_eq!(
-            publication_evidence(&mut old_peer, "symbols", 200).expect("old peer"),
-            None
-        );
-        assert_eq!(old_peer, json!({"symbols": []}));
     }
     fn published(value: serde_json::Value) -> RawResponse {
         let mut value = value;
@@ -264,10 +263,10 @@ mod tests {
             .expect("publication");
         let answer = exact_symbols(published(json!({"symbols":[]}))).expect("locator miss");
         assert!(answer.value.symbols.is_empty());
-        assert_eq!(answer.evidence, Some(expected.clone()));
+        assert_eq!(answer.evidence, expected);
         let answer = source_declarations(published(json!({"results":[]}))).expect("position miss");
         assert!(answer.value.results.is_empty());
-        assert_eq!(answer.evidence, Some(expected.clone()));
+        assert_eq!(answer.evidence, expected);
         let answer = source_bytes(published(json!({
             "outcome":"unavailable", "reason":"no_results_found"
         })))
@@ -276,6 +275,6 @@ mod tests {
             answer.value,
             rift_protocol::source_bytes::ReadSourceResult::Unavailable(_)
         ));
-        assert_eq!(answer.evidence, Some(expected));
+        assert_eq!(answer.evidence, expected);
     }
 }

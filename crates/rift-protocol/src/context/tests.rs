@@ -1,4 +1,5 @@
 use super::*;
+use crate::file_identity::{FileIdentity, GitBlobId};
 use crate::identity::{Registry, SourceAddress, SourceDigest};
 use crate::index::{PackageArtifact, WheelTag};
 use crate::symbol_read::SymbolUnavailableReason;
@@ -15,11 +16,14 @@ fn digest(character: char) -> SourceDigest {
     SourceDigest::parse(&character.to_string().repeat(64)).expect("complete digest")
 }
 
-fn inputs(path: &str, content: Option<char>) -> ResolverInputs {
+fn inputs(path: &str, blob: Option<u8>) -> ResolverInputs {
     ResolverInputs::new(vec![ResolverInput {
         source: SourceAddress::parse(&format!("rift://source?namespace=local&path={path}"))
             .expect("input address"),
-        digest: content.map(digest),
+        identity: blob.map(|byte| FileIdentity::Blob {
+            id: GitBlobId::from_bytes([byte; 20]),
+            length: 1,
+        }),
     }])
     .expect("observed inputs")
 }
@@ -153,10 +157,7 @@ fn importer_bindings_can_select_two_versions_but_owner_pins_still_apply() {
         .expect("second importer");
     let mut publications = ReadPublications::default();
     for selected in first.into_iter().chain(second) {
-        assert_eq!(
-            publications.admit(selected, Some(&evidence("corpus-v1"))),
-            Ok(())
-        );
+        assert_eq!(publications.admit(selected, &evidence("corpus-v1")), Ok(()));
     }
     let pinned = GlobalContext::new(vec![
         ContextPin::new(dependency.clone(), Some("1.0.0".into())).expect("pin"),
@@ -243,10 +244,10 @@ fn discovery_keeps_compatible_artifacts_and_exact_addresses_select_the_artifact(
 fn local_context_checks_every_explicit_selector_without_reading_bytes() {
     let commit = "a".repeat(40);
     let selected = SourceAddress::parse(&format!("rift://source?namespace=local&project=api&worktree=main&submodule=vendor/core&revision={commit}&profile=server&path=lib.rs")).expect("resolved local address");
-    let context = LocalContext::capture(selected.clone(), inputs("Cargo.lock", Some('a')))
+    let context = LocalContext::capture(selected.clone(), inputs("Cargo.lock", Some(1)))
         .expect("local context");
     assert_eq!(context.source(), &selected);
-    assert_eq!(context.inputs(), &inputs("Cargo.lock", Some('a')));
+    assert_eq!(context.inputs(), &inputs("Cargo.lock", Some(1)));
     assert_eq!(
         context.accept_source(
             &SourceAddress::parse("rift://source?namespace=local&path=other.rs")
@@ -294,7 +295,7 @@ fn local_context_checks_every_explicit_selector_without_reading_bytes() {
 #[test]
 fn changed_missing_inputs_invalidate_failed_and_resolved_occurrences() {
     let absent = inputs("missing.ts", None);
-    let present = inputs("missing.ts", Some('a'));
+    let present = inputs("missing.ts", Some(1));
     assert_eq!(absent.changes(&present).len(), 1);
     assert!(absent.invalidates(&present, Some(&absent)));
     assert!(absent.invalidates(&present, None));
@@ -312,8 +313,8 @@ fn changed_missing_inputs_invalidate_failed_and_resolved_occurrences() {
         .expect("complete occurrence inputs")
     };
     assert!(!with_unrelated(&absent).invalidates(&with_unrelated(&present), Some(&unrelated)));
-    let first = inputs("glob.ts", Some('a'));
-    let next = inputs("glob.ts", Some('b'));
+    let first = inputs("glob.ts", Some(1));
+    let next = inputs("glob.ts", Some(2));
     assert!(first.invalidates(&next, Some(&first)));
     let mut inconsistent = Vec::<ResolverInput>::from(first.clone());
     inconsistent.extend(Vec::<ResolverInput>::from(next));
@@ -321,52 +322,32 @@ fn changed_missing_inputs_invalidate_failed_and_resolved_occurrences() {
         ResolverInputs::new(inconsistent),
         Err(SelectionUnavailable::Stale)
     );
-    let encoded = serde_json::to_value(&absent).expect("resolver observations");
-    assert_eq!(
-        serde_json::from_value::<ResolverInputs>(encoded).expect("observed absence round trip"),
-        absent
-    );
-    assert!(
-        serde_json::from_value::<ResolverInputs>(
-            serde_json::json!([{"source":"rift://source?namespace=local&path=x","digest":"bad"}])
-        )
-        .is_err()
-    );
+    assert!(absent.inputs().all(|input| input.identity.is_none()));
 }
 
 #[test]
 fn publication_changes_and_missing_evidence_refuse_results_including_misses() {
     let selected = release(owner("pypi.org"), "1.0.0");
     let mut read = ReadPublications::default();
-    assert_eq!(read.admit(&selected, Some(&evidence("corpus-v1"))), Ok(()));
+    assert_eq!(read.admit(&selected, &evidence("corpus-v1")), Ok(()));
     // Retrieval, locator, adjacency, source and position misses use the same admission.
     for _ in ["retrieval", "locator", "adjacency", "source", "position"] {
-        assert_eq!(read.admit(&selected, Some(&evidence("corpus-v1"))), Ok(()));
+        assert_eq!(read.admit(&selected, &evidence("corpus-v1")), Ok(()));
     }
     assert_eq!(
-        read.admit(&selected, Some(&evidence("corpus-v2"))),
+        read.admit(&selected, &evidence("corpus-v2")),
         Err(SelectionUnavailable::Stale)
-    );
-    assert_eq!(
-        read.admit(&selected, None),
-        Err(SelectionUnavailable::NoResultsFound)
     );
     let changed = SelectedRelease::new(
         selected.owner().clone(),
         selected.revision().into(),
         None,
-        inputs("lock", Some('b')),
+        inputs("lock", Some(2)),
     )
     .expect("changed resolver inputs");
     assert_eq!(
-        read.admit(&changed, Some(&evidence("corpus-v1"))),
+        read.admit(&changed, &evidence("corpus-v1")),
         Err(SelectionUnavailable::Stale)
-    );
-    let mut missing = ReadPublications::default();
-    assert_eq!(missing.admit(&selected, None), Ok(()));
-    assert_eq!(
-        missing.admit(&selected, None),
-        Err(SelectionUnavailable::NoResultsFound)
     );
     assert!(PublicationEvidence::new("", "corpus").is_err());
     assert!(PublicationEvidence::new("analyzer", "bad\n").is_err());
@@ -378,21 +359,21 @@ fn publication_changes_and_missing_evidence_refuse_results_including_misses() {
     );
     let mut agreement = PublicationAgreement::default();
     assert!(agreement.evidence().is_none());
-    assert_eq!(agreement.observe(Some(&evidence("v1"))), Ok(()));
-    assert_eq!(agreement.observe(Some(&evidence("v1"))), Ok(()));
+    assert_eq!(agreement.observe(&evidence("v1")), Ok(()));
+    assert_eq!(agreement.observe(&evidence("v1")), Ok(()));
     assert_eq!(
-        agreement.observe(Some(&evidence("v2"))),
+        agreement.observe(&evidence("v2")),
         Err(SelectionUnavailable::Stale)
     );
-    assert_eq!(
-        agreement.observe(None),
-        Err(SelectionUnavailable::NoResultsFound)
-    );
-    let mut missing = PublicationAgreement::default();
-    missing.observe(None).expect("single operation");
-    assert_eq!(
-        missing.observe(Some(&evidence("v1"))),
-        Err(SelectionUnavailable::NoResultsFound)
+    let mut joined = PublicationAgreement::default();
+    assert_eq!(joined.join(&PublicationAgreement::Unread), Ok(()));
+    assert_eq!(joined.join(&agreement), Ok(()));
+    assert_eq!(joined.evidence(), Some(&evidence("v1")));
+    assert!(
+        serde_json::from_value::<PublicationAgreement>(
+            serde_json::json!({"state":"read","evidence":null})
+        )
+        .is_err()
     );
 }
 
@@ -429,9 +410,9 @@ fn repository_endpoints_require_full_commits_and_keep_cross_owner_states_separat
         Err(SelectionUnavailable::Conflicting)
     );
     let mut read = ReadPublications::default();
-    read.admit(&selected, Some(&evidence("git-corpus")))
+    read.admit(&selected, &evidence("git-corpus"))
         .expect("repository publication");
-    read.admit(&runtime, Some(&evidence("runtime-corpus")))
+    read.admit(&runtime, &evidence("runtime-corpus"))
         .expect("separate owner publication");
 }
 
@@ -497,10 +478,10 @@ fn changing_bytes_under_one_artifact_filename_refuses_publication_agreement() {
         Err(SelectionUnavailable::Ambiguous)
     );
     let mut read = ReadPublications::default();
-    read.admit(&selected('a'), Some(&evidence("v1")))
+    read.admit(&selected('a'), &evidence("v1"))
         .expect("first artifact");
     assert_eq!(
-        read.admit(&selected('b'), Some(&evidence("v1"))),
+        read.admit(&selected('b'), &evidence("v1")),
         Err(SelectionUnavailable::Stale)
     );
 }

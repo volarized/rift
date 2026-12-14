@@ -252,7 +252,7 @@ impl DependencyContext {
         self.inputs.iter()
     }
 
-    /// Content and absence observations captured during static dependency discovery.
+    /// Identity and absence observations captured during static dependency discovery.
     #[must_use]
     pub const fn resolver_inputs(&self) -> Option<&rift_protocol::context::ResolverInputs> {
         self.observations.as_ref()

@@ -70,6 +70,52 @@ impl Repository {
         Ok(GitSourceSelection { repository, state })
     }
 
+    /// Selects the state `submodule` holds under `state`, following only the gitlinks
+    /// `state` records, and returns the repository whose objects store it.
+    ///
+    /// Without `submodule` this repository and `state` are returned unchanged. Inside a
+    /// submodule the selected state is always the child commit the parent records.
+    ///
+    /// # Errors
+    /// Refuses invalid paths, unmerged gitlinks and unavailable child repositories.
+    pub fn selected_state(
+        self,
+        state: GitSourceState,
+        submodule: Option<&str>,
+    ) -> Result<(Self, GitSourceState), RiftError> {
+        if submodule.is_none() {
+            return Ok((self, state));
+        }
+        let state = match state {
+            GitSourceState::Index => SelectedState::Index(
+                self.inner
+                    .index()
+                    .map_err(|error| storage("read source index", error))?,
+            ),
+            GitSourceState::Commit(revision) => SelectedState::Commit(revision),
+        };
+        let (repository, state) = self.source_repository(state, submodule)?;
+        Ok((
+            repository,
+            match state {
+                SelectedState::Index(_) => GitSourceState::Index,
+                SelectedState::Commit(revision) => GitSourceState::Commit(revision),
+            },
+        ))
+    }
+
+    /// Selects the commit the child checkout at `submodule` has checked out, and returns
+    /// the child repository that stores it. The child's own working files are not read.
+    ///
+    /// # Errors
+    /// Refuses invalid paths, a path whose gitlink this checkout's index does not record,
+    /// and a child whose `HEAD` names no commit.
+    pub fn child_checkout(self, submodule: &str) -> Result<(Self, GitSourceState), RiftError> {
+        let (repository, _) = self.selected_state(GitSourceState::Index, Some(submodule))?;
+        let head = repository.resolve("HEAD")?;
+        Ok((repository, GitSourceState::Commit(head)))
+    }
+
     fn source_repository(
         mut self,
         mut state: SelectedState,
@@ -366,7 +412,7 @@ fn storage(operation: &str, error: impl std::fmt::Display) -> RiftError {
 #[cfg(test)]
 mod tests {
     use super::{GitSourceState, Repository};
-    use crate::fixture::{commit_all, git, init};
+    use crate::fixture::{self, commit_all, git, init};
     use std::fs;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -494,5 +540,83 @@ mod tests {
         assert!(selection.files(&|_| true)?.is_empty());
         assert!(selection.file("file").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn index_files_list_every_unconflicted_blob() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        fixture::init(root);
+        fs::write(root.join("committed.rs"), "pub fn committed() {}\n").expect("committed");
+        fixture::commit_all(root, "initial");
+        fs::write(root.join("staged.rs"), "pub fn staged() {}\n").expect("staged");
+        fs::write(root.join("intended.rs"), "pub fn intended() {}\n").expect("intended");
+        fs::write(root.join("untracked.rs"), "pub fn untracked() {}\n").expect("untracked");
+        fixture::git(root, &["add", "staged.rs"]);
+        fixture::git(root, &["add", "--intent-to-add", "intended.rs"]);
+        let selected = Repository::open(root)
+            .expect("repository")
+            .select_source(GitSourceState::Index, None)
+            .expect("index selection");
+        let files = selected
+            .files(&|path| path != "committed.rs")
+            .expect("index files");
+        assert_eq!(
+            files.iter().map(crate::TreeFile::path).collect::<Vec<_>>(),
+            ["staged.rs"]
+        );
+        let all = selected.files(&|_| true).expect("all index files");
+        assert_eq!(
+            all.iter().map(crate::TreeFile::path).collect::<Vec<_>>(),
+            ["committed.rs", "staged.rs"]
+        );
+        let staged = selected
+            .file("staged.rs")
+            .expect("staged entry")
+            .expect("staged file")
+            .read_bytes(1024)
+            .expect("staged blob");
+        assert_eq!(staged, b"pub fn staged() {}\n");
+    }
+
+    #[test]
+    fn a_child_checkout_selects_its_head_and_refuses_an_unrecorded_repository() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        fixture::init(root);
+        fs::create_dir_all(root.join("plain")).expect("plain directory");
+        fs::write(root.join("plain/file.rs"), "pub fn plain() {}\n").expect("plain file");
+        for name in ["child", "stray"] {
+            let child = root.join(name);
+            fs::create_dir_all(&child).expect("child directory");
+            fixture::init(&child);
+            fs::write(child.join("lib.rs"), "pub fn child() {}\n").expect("child file");
+            fixture::commit_all(&child, "child");
+        }
+        fixture::git(root, &["add", "plain", "child"]);
+        fixture::git(root, &["commit", "-q", "-m", "record child"]);
+        let (repository, state) = Repository::open(root)
+            .expect("repository")
+            .child_checkout("child")
+            .expect("child checkout");
+        assert!(repository.root().ends_with("child"));
+        let files = repository
+            .select_source(state, None)
+            .expect("child selection")
+            .files(&|_| true)
+            .expect("child files");
+        assert_eq!(
+            files.iter().map(crate::TreeFile::path).collect::<Vec<_>>(),
+            ["lib.rs"]
+        );
+        for path in ["stray", "plain", "absent", "plain/file.rs"] {
+            assert!(
+                Repository::open(root)
+                    .expect("repository")
+                    .child_checkout(path)
+                    .is_err(),
+                "{path} is no recorded child checkout"
+            );
+        }
     }
 }

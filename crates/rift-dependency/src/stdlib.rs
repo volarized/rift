@@ -754,7 +754,7 @@ fn pin_text(inputs: &mut dyn StaticInputs, path: &Path) -> Option<String> {
 
 fn file_text(inputs: &mut dyn StaticInputs, path: &Path, bytes_max: u64) -> Option<String> {
     match inputs.read_file(path, bytes_max) {
-        FileObservation::Bytes(bytes) => String::from_utf8(bytes).ok(),
+        FileObservation::Bytes { bytes, .. } => String::from_utf8(bytes).ok(),
         FileObservation::Absent | FileObservation::OverBound { .. } => None,
     }
 }

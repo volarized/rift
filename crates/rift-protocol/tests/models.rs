@@ -210,5 +210,8 @@ fn paging_schemas_pin_defaults_and_maximums_to_the_model_constants() {
     check::<rift_protocol::symbol_read::ExactSymbolParams>(
         rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
     );
+    check::<rift_protocol::symbol_read::SymbolCandidatesParams>(
+        rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
+    );
     check::<rift_protocol::read::GlobalPageParams>(rift_protocol::read::GLOBAL_MAX_RESULTS);
 }

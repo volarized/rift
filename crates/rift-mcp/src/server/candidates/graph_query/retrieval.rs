@@ -57,9 +57,7 @@ where
     let mut bytes_left = limits.literal_bytes_max();
     for _ in 0..PRODUCER_PAGES_MAX {
         let (result, observed) = Box::pin(read(request.clone())).await?;
-        if !matches!(observed, PublicationAgreement::Unread)
-            && let Err(reason) = publication.observe(observed.evidence())
-        {
+        if let Err(reason) = publication.join(&observed) {
             return Ok(Err(SearchUnavailable::Unavailable {
                 reason: reason.reason(),
                 view: None,
@@ -334,12 +332,7 @@ pub(crate) fn retrieval_coverage_for<'warning>(
         if !incomplete_retrieval(warning) {
             continue;
         }
-        if current
-            && matches!(
-                warning,
-                ReadWarning::LocalIndexPreparing { .. } | ReadWarning::PatternIndexPreparing { .. }
-            )
-        {
+        if current && matches!(warning, ReadWarning::PatternIndexPreparing { .. }) {
             preparing = true;
         } else {
             incomplete = true;
@@ -374,7 +367,6 @@ fn incomplete_retrieval(warning: &ReadWarning) -> bool {
     matches!(
         warning,
         ReadWarning::StaleIndex { .. }
-            | ReadWarning::LocalIndexPreparing { .. }
             | ReadWarning::LexicalRankingUnavailable { .. }
             | ReadWarning::PatternIndexPreparing { .. }
             | ReadWarning::GlobalAccessDisabled
@@ -664,31 +656,29 @@ mod publication_tests {
     #[tokio::test]
     async fn retrieval_pages_require_publication_agreement_before_retaining_rows() {
         for (next, expected) in [
-            (Some(("analyzer-v1", "corpus-v1")), None),
+            (("analyzer-v1", "corpus-v1"), None),
             (
-                Some(("analyzer-v1", "corpus-v2")),
+                ("analyzer-v1", "corpus-v2"),
                 Some(SelectionUnavailable::Stale.reason()),
             ),
             (
-                Some(("analyzer-v2", "corpus-v1")),
+                ("analyzer-v2", "corpus-v1"),
                 Some(SelectionUnavailable::Stale.reason()),
             ),
-            (None, Some(SelectionUnavailable::NoResultsFound.reason())),
         ] {
             let result = super::collect_retrieval(
                 serde_json::from_value(serde_json::json!({"pattern":"beacon"})).expect("selection"),
                 rift_search::sparql::GraphLimits::default(),
                 |error| error,
                 |request| async move {
-                    let evidence = if request.page == 1 {
-                        Some(("analyzer-v1", "corpus-v1"))
+                    let (analyzer, corpus) = if request.page == 1 {
+                        ("analyzer-v1", "corpus-v1")
                     } else {
                         next
                     };
-                    let publication =
-                        PublicationAgreement::Read(evidence.map(|(analyzer, corpus)| {
-                            PublicationEvidence::new(analyzer, corpus).expect("evidence")
-                        }));
+                    let publication = PublicationAgreement::Read(
+                        PublicationEvidence::new(analyzer, corpus).expect("evidence"),
+                    );
                     let page = serde_json::from_value(serde_json::json!({
                         "view":{"id":"held.page","expires_at":"2099-01-01T00:00:00Z"},
                         "results":[{"hit":{"target":"file","size":1},"path":"lib.rs"}],
@@ -722,9 +712,9 @@ mod publication_tests {
     #[test]
     fn inventory_change_between_empty_retrieval_and_adjacency_refuses_exact_evaluation() {
         let publication = |corpus| {
-            PublicationAgreement::Read(Some(
+            PublicationAgreement::Read(
                 PublicationEvidence::new("analyzer-v1", corpus).expect("covering revision"),
-            ))
+            )
         };
         for empty in [false, true] {
             let rows = if empty {
@@ -752,10 +742,10 @@ mod publication_tests {
                 accept_acquired_publications(&acquired, None, std::slice::from_ref(&retrieved)),
                 Ok(())
             );
-            acquired.publication = PublicationAgreement::Read(None);
+            acquired.publication = PublicationAgreement::Unread;
             assert_eq!(
                 accept_acquired_publications(&acquired, None, &[retrieved]),
-                Err(SelectionUnavailable::NoResultsFound)
+                Ok(())
             );
         }
     }

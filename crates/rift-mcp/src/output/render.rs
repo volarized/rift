@@ -26,8 +26,6 @@ use super::warnings::{record_documentation, record_warnings};
 use layout::Page;
 
 pub(crate) use query::{QueryDisplay, QueryOutput};
-#[cfg(test)]
-pub(crate) use unavailable::INDEXING_MESSAGE;
 
 /// An answer that writes itself as text.
 pub(crate) trait Render {

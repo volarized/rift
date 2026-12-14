@@ -42,7 +42,7 @@ fn authored_sites_share_reference_type_and_heritage_positions_with_a_bound() -> 
     let path = ProjectPath::new("graph.py")?;
     let file = reads.index().file(&path).ok_or("file")?;
     let seeds = reads
-        .local_search_view_input(true)?
+        .local_search_view_input()?
         .inventory_seeds()?
         .0
         .into_iter()
@@ -88,7 +88,7 @@ fn external_types_and_heritage_never_reenter_the_local_mapper() -> TestResult {
     std::fs::write(root.join("installed/core.py"), "class Foreign: pass\n")?;
     let reads = fixture(&root)?;
     let child = reads
-        .local_search_view_input(true)?
+        .local_search_view_input()?
         .inventory_seeds()?
         .0
         .into_iter()
@@ -168,7 +168,7 @@ fn unadmitted_targets_report_each_missing_kind_once() -> TestResult {
     std::fs::write(directory.path().join("graph.py"), "class Child: pass\n")?;
     let reads = fixture(directory.path())?;
     let child = reads
-        .local_search_view_input(true)?
+        .local_search_view_input()?
         .inventory_seeds()?
         .0
         .into_iter()
@@ -206,7 +206,7 @@ fn a_file_only_position_names_no_first_declaration() -> TestResult {
     std::fs::write(package.path().join("core.py"), "class First: pass\n")?;
     let reads = fixture(directory.path())?;
     let child = reads
-        .local_search_view_input(true)?
+        .local_search_view_input()?
         .inventory_seeds()?
         .0
         .into_iter()
@@ -258,7 +258,7 @@ fn local_type_sites_keep_definition_answers_in_the_type_inventory() -> TestResul
     let path = ProjectPath::new("graph.py")?;
     let file = reads.index().file(&path).ok_or("file")?;
     let seeds = reads
-        .local_search_view_input(true)?
+        .local_search_view_input()?
         .inventory_seeds()?
         .0
         .into_iter()
@@ -331,7 +331,7 @@ fn engine_targets_at_statically_named_sites_take_the_static_name_of_their_owner(
     let path = ProjectPath::new("service.py")?;
     let file = reads.index().file(&path).ok_or("file")?;
     let seeds = reads
-        .local_search_view_input(true)?
+        .local_search_view_input()?
         .inventory_seeds()?
         .0
         .into_iter()

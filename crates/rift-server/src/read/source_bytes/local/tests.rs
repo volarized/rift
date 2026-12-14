@@ -309,8 +309,9 @@ fn source_metadata_matches_local_placement_for_nested_and_equal_range_nodes() ->
     use rift_core::LanguageFileSelections;
     use rift_protocol::configuration::HistoryConfiguration;
     use rift_protocol::dependencies::{DependenciesConfiguration, DependencyResolution};
+    use rift_protocol::read::SourceUnitSpan;
     use rift_protocol::source_bytes::{ReadSourceParams, ReadSourceResult, SourceInclude};
-    use rift_protocol::symbol_read::ExactSymbolResult;
+    use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult};
     for (text, names) in [
         (
             "pub mod lamp { pub fn light() -> u8 { 1 + 2 } }\n",
@@ -353,19 +354,29 @@ fn source_metadata_matches_local_placement_for_nested_and_equal_range_nodes() ->
                 .find(|hit| hit.symbol.name == name)
                 .and_then(|hit| hit.symbol.fqdn.clone())
                 .ok_or("established fixture identity")?;
-            let ExactSymbolResult::Found {
-                declarations,
-                revision,
-                ..
-            } = reads.exact_symbol(
-                &serde_json::from_value(serde_json::json!({"fqdn":id}))?,
-                true,
-            )?
+            let request = SymbolCandidatesParams {
+                fqdn: rift_analysis::PackageAnalyzer::owner_address(&id)?,
+                revision: None,
+                source: None,
+                binding: None,
+                include: std::collections::BTreeSet::default(),
+                page: 1,
+                max_results: rift_protocol::read::MAX_RESULTS_DEFAULT,
+            };
+            let SymbolCandidatesResult::Candidates { candidates, .. } =
+                reads.symbol_candidates(&request, &reads.local_context()?)?
             else {
                 panic!("established declaration")
             };
-            for declaration in declarations {
-                let span = declaration.span().ok_or("declaration span")?;
+            let revision = reads.served_revision()?;
+            for source in candidates
+                .into_iter()
+                .flat_map(|candidate| candidate.sources)
+            {
+                let span = SourceUnitSpan {
+                    unit: crate::read::file_id(&super::super::publication_path(&source.uri)?),
+                    range: source.uri.range().cloned().ok_or("source range")?,
+                };
                 assert_source_projection(&id, &revision, &span, &read, text, name)?;
             }
             if name == "beacon" {
