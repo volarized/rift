@@ -30,6 +30,19 @@ pub(crate) struct SelectedFile<'source> {
     pub(crate) path: &'source rift_core::ProjectPath,
     pub(crate) source: &'source str,
     pub(crate) syntax: &'source SyntaxFacts,
+    /// Identity key of the file `source` is.
+    pub(crate) identity: rift_core::FileDigest,
+}
+
+impl<'source> SelectedFile<'source> {
+    /// The file's source under its identity key.
+    pub(crate) const fn syntax_source(&self) -> rift_syntax::SyntaxSource<'source> {
+        rift_syntax::SyntaxSource {
+            path: self.path,
+            text: self.source,
+            identity: Some(self.identity),
+        }
+    }
 }
 
 /// Original file paths and exact provider declaration names mapped to established IDs.
@@ -395,7 +408,9 @@ fn finish_context(
                 file.path.as_str().to_owned(),
                 captured
                     .get(file.path.as_str())
-                    .filter(|source| roots_accepted && source.text() == file.source)
+                    .filter(|source| {
+                        roots_accepted && input.source_identity(**source) == file.identity
+                    })
                     .map_or_else(BTreeMap::new, |source| {
                         identity_anchors_with_roots(
                             input,
@@ -435,10 +450,10 @@ fn prepare_documents(
             continue;
         }
         // Selection pairs each file's syntax facts with the bytes they were parsed from, and
-        // the provider recorded the digest of those bytes. Membership by path, the byte
-        // length, and that recorded digest identify the captured source; comparing or
-        // hashing the content again ran over every document on every index pass.
-        if file.syntax.source_digest().is_none()
+        // the provider recorded the identity key of those bytes. Membership by path, the byte
+        // length, and that recorded key identify the captured source; comparing or hashing
+        // the content again ran over every document on every index pass.
+        if file.syntax.source_identity().is_none()
             || captured
                 .get(file.path.as_str())
                 .is_none_or(|source| source.text().len() != file.source.len())
@@ -486,8 +501,7 @@ fn identity_anchors_with_roots(
     if syntax.language().name != "python" || syntax.language().dialect.is_some() {
         return BTreeMap::new();
     }
-    let digest = source.source_digest();
-    if syntax.source_digest() != Some(&digest) {
+    if syntax.source_identity() != Some(&input.source_identity(source)) {
         return BTreeMap::new();
     }
     let local_fallback = input.namespace().is_local() && input.import_roots().is_empty();
@@ -564,6 +578,7 @@ fn identity_anchors_with_roots(
         path: source.path(),
         source: source.text(),
         syntax,
+        identity: input.source_identity(source),
     };
     retain_valid_declarations(input, &file, anchors)
 }

@@ -71,7 +71,8 @@ impl ObjectBytes {
 }
 
 impl WorkspaceSourcePolicy {
-    /// Reads original saved bytes from a visible regular file without following symlinks.
+    /// Reads original saved bytes from a visible regular file without following symlinks, with
+    /// the stat record validated before and after the read.
     ///
     /// File access is independent of language support and syntax admission. Directory handles
     /// keep traversal below the accepted root. Canonical names, root and file identities,
@@ -79,7 +80,7 @@ impl WorkspaceSourcePolicy {
     ///
     /// # Errors
     /// Refuses hidden paths, symlinks, unavailable files, concurrent writes and oversized files.
-    pub fn source_bytes(&self, path: &str) -> Result<Vec<u8>, RiftError> {
+    pub fn source_bytes(&self, path: &str) -> Result<(Vec<u8>, FileStat), RiftError> {
         self.source_bytes_with(path, |_| {})
     }
 
@@ -87,7 +88,7 @@ impl WorkspaceSourcePolicy {
         &self,
         path: &str,
         mut observe: impl FnMut(SourceReadStep),
-    ) -> Result<Vec<u8>, RiftError> {
+    ) -> Result<(Vec<u8>, FileStat), RiftError> {
         let limits = self.source_limits();
         if !rift_protocol::identity::source_unit_path_is_valid(path) {
             return Err(unavailable(path));
@@ -121,7 +122,7 @@ impl WorkspaceSourcePolicy {
         if bytes.len() > limits.file_bytes_max() {
             return Err(unavailable(path));
         }
-        Ok(bytes)
+        Ok((bytes, stat))
     }
 }
 
@@ -415,8 +416,8 @@ mod tests {
         std::fs::write(root.join("cafe\u{301}.txt"), b"raw\0")?;
         std::fs::write(root.join("large"), b"large")?;
         std::fs::write(root.join("empty"), b"")?;
-        assert_eq!(policy.source_bytes("cafe\u{301}.txt")?, b"raw\0");
-        assert_eq!(policy.source_bytes("empty")?, b"");
+        assert_eq!(policy.source_bytes("cafe\u{301}.txt")?.0, b"raw\0");
+        assert_eq!(policy.source_bytes("empty")?.0, b"");
         for path in ["large", "missing", "", "a//b", "../escape", ".git/config"] {
             assert!(policy.source_bytes(path).is_err(), "{path}");
         }
@@ -441,7 +442,7 @@ mod tests {
             "file",
         )?;
         assert_eq!(policy.source_root(), root.canonicalize()?);
-        assert_eq!(policy.source_bytes("file")?, b"source bytes");
+        assert_eq!(policy.source_bytes("file")?.0, b"source bytes");
         let linked = WorkspaceSourcePolicy::for_source(
             &alias,
             WorkspaceIndexLimits::default(),
@@ -475,7 +476,7 @@ mod tests {
         }
         assert!(policy.source_bytes("HIDDEN").is_err());
         assert!(policy.source_bytes("hidden").is_err());
-        assert_eq!(policy.source_bytes("visible")?, b"visible bytes");
+        assert_eq!(policy.source_bytes("visible")?.0, b"visible bytes");
         Ok(())
     }
 }
@@ -539,7 +540,7 @@ mod policy_tests {
             &text,
             "src/kept.txt",
         )?;
-        assert_eq!(selected.source_bytes("src/kept.txt")?, b"bytes");
+        assert_eq!(selected.source_bytes("src/kept.txt")?.0, b"bytes");
         assert!(
             WorkspaceSourcePolicy::for_source(
                 root,
@@ -611,7 +612,7 @@ mod contract_tests {
             });
             assert!(changed);
             if blocked {
-                assert_eq!(result?, b"visible", "opened handles prevent the rename");
+                assert_eq!(result?.0, b"visible", "opened handles prevent the rename");
             } else {
                 assert!(result.is_err(), "renamed file at {step:?}: {result:?}");
                 assert_eq!(
@@ -686,7 +687,7 @@ mod contract_tests {
                 });
                 assert!(changed);
                 if blocked {
-                    assert_eq!(result?, b"visible", "opened parents prevent the rename");
+                    assert_eq!(result?.0, b"visible", "opened parents prevent the rename");
                 } else {
                     assert!(
                         result.is_err(),

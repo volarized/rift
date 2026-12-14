@@ -859,7 +859,7 @@ fn search_200_valid_value_items_1() -> Value {
             ],
             "document_local": false,
         },
-        "unit": "rift://source/cargo/itoa/~/src/lib.rs",
+        "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
         "range": {
             "start": 2357,
             "end": 2427,
@@ -920,7 +920,7 @@ fn search_200_valid_value_items_2() -> Value {
             ],
             "document_local": false,
         },
-        "unit": "rift://source/cargo/itoa/~/src/lib.rs",
+        "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
         "range": {
             "start": 3181,
             "end": 3484,
@@ -981,7 +981,7 @@ fn search_200_valid_value_items_3() -> Value {
             ],
             "document_local": false,
         },
-        "unit": "rift://source/cargo/itoa/~/src/lib.rs",
+        "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
         "range": {
             "start": 2881,
             "end": 3006,
@@ -1037,7 +1037,7 @@ fn search_200_valid_value_items_4() -> Value {
             "documentation": [],
             "document_local": false,
         },
-        "unit": "rift://source/cargo/itoa/~/src/lib.rs",
+        "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
         "range": {
             "start": 4029,
             "end": 4076,
@@ -1086,7 +1086,7 @@ fn search_200_valid_value_items_5() -> Value {
             ],
             "document_local": false,
         },
-        "unit": "rift://source/cargo/itoa/~/src/lib.rs",
+        "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
         "range": {
             "start": 3639,
             "end": 3836,
@@ -1131,7 +1131,7 @@ fn search_200_valid_value_items_6() -> Value {
             "documentation": [],
             "document_local": false,
         },
-        "unit": "rift://source/cargo/itoa/~/src/lib.rs",
+        "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
         "range": {
             "start": 3943,
             "end": 4082,
@@ -1188,7 +1188,7 @@ fn search_200_documentation_value_items_1_documentation() -> Value {
             "identity": "46e487b5adde3604c4215057f426a24d62fab95d73378462d7315a36a4b1ef1c",
             "source": {
                 "source": {
-                    "unit": "rift://source/cargo/itoa/~/README.md",
+                    "unit": "rift://source?namespace=cargo&package=itoa&path=README.md",
                     "kind": "package",
                 },
             },
@@ -1207,7 +1207,7 @@ fn search_200_documentation_value_items_1_documentation() -> Value {
             "kind": "prose",
             "chunks": [
                 {
-                    "identity": "rift://source/cargo/itoa/~/README.md",
+                    "identity": "rift://source?namespace=cargo&package=itoa&path=README.md",
                     "range": {
                         "start": 0,
                         "end": 2299,
@@ -1218,7 +1218,7 @@ fn search_200_documentation_value_items_1_documentation() -> Value {
         "source": {
             "identity": {
                 "source": {
-                    "unit": "rift://source/cargo/itoa/~/README.md",
+                    "unit": "rift://source?namespace=cargo&package=itoa&path=README.md",
                     "kind": "package",
                 },
             },
@@ -1263,7 +1263,7 @@ fn search_200_documentation_value_items_2_documentation() -> Value {
             "identity": "f663ab705633739b8337b6bf483ada4a06b675b7930fb15f704d3394fff9cfd9",
             "source": {
                 "source": {
-                    "unit": "rift://source/cargo/itoa/~/src/lib.rs",
+                    "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
                     "kind": "package",
                 },
             },
@@ -1276,7 +1276,7 @@ fn search_200_documentation_value_items_2_documentation() -> Value {
             "kind": "prose",
             "chunks": [
                 {
-                    "identity": "rift://source/cargo/itoa/~/src/lib.rs",
+                    "identity": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
                     "range": {
                         "start": 0,
                         "end": 16904,
@@ -1288,7 +1288,7 @@ fn search_200_documentation_value_items_2_documentation() -> Value {
         "source": {
             "identity": {
                 "source": {
-                    "unit": "rift://source/cargo/itoa/~/src/lib.rs",
+                    "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
                     "kind": "package",
                 },
             },
@@ -1334,7 +1334,7 @@ fn search_200_documentation_value_items_3_documentation() -> Value {
             "identity": "85dfa46fdad18c2999e196ad6a0563a89b67e60a521195e1b006aefe89131331",
             "source": {
                 "source": {
-                    "unit": "rift://source/cargo/itoa/~/src/lib.rs",
+                    "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
                     "kind": "package",
                 },
             },
@@ -1347,7 +1347,7 @@ fn search_200_documentation_value_items_3_documentation() -> Value {
             "kind": "prose",
             "chunks": [
                 {
-                    "identity": "rift://source/cargo/itoa/~/src/lib.rs",
+                    "identity": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
                     "range": {
                         "start": 0,
                         "end": 16904,
@@ -1359,7 +1359,7 @@ fn search_200_documentation_value_items_3_documentation() -> Value {
         "source": {
             "identity": {
                 "source": {
-                    "unit": "rift://source/cargo/itoa/~/src/lib.rs",
+                    "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
                     "kind": "package",
                 },
             },
@@ -1467,7 +1467,7 @@ fn edges_200_value_symbols_1() -> Value {
                     },
                     "source_kind": "authored",
                 },
-                "unit": "rift://source/pypi/idna/~/idna/codec.py",
+                "unit": "rift://source?namespace=pypi&package=idna&path=idna/codec.py",
                 "range": {
                     "start": 188,
                     "end": 764,
@@ -1520,7 +1520,7 @@ fn edges_200_value_symbols_2() -> Value {
                     },
                     "source_kind": "authored",
                 },
-                "unit": "rift://source/pypi/idna/~/idna/codec.py",
+                "unit": "rift://source?namespace=pypi&package=idna&path=idna/codec.py",
                 "range": {
                     "start": 495,
                     "end": 764,
@@ -1573,7 +1573,7 @@ fn edges_200_value_symbols_3() -> Value {
                     },
                     "source_kind": "authored",
                 },
-                "unit": "rift://source/pypi/idna/~/idna/codec.py",
+                "unit": "rift://source?namespace=pypi&package=idna&path=idna/codec.py",
                 "range": {
                     "start": 219,
                     "end": 489,
@@ -1636,7 +1636,7 @@ fn edges_200_value() -> Value {
         "symbols": edges_200_value_symbols(),
         "sources": [
             {
-                "unit": "rift://source/pypi/idna/~/idna/codec.py",
+                "unit": "rift://source?namespace=pypi&package=idna&path=idna/codec.py",
                 "digest": "33648658dedcb3fe81df6426293c9337ac50199798420436c225f7fc347a9681",
             },
         ],
@@ -1697,7 +1697,7 @@ fn symbols_200_exact_value() -> Value {
                     },
                     "source_kind": "authored",
                 },
-                "unit": "rift://source/cargo/itoa/~/src/lib.rs",
+                "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
                 "range": {
                     "start": 2357,
                     "end": 2427,
@@ -1783,7 +1783,7 @@ fn patterns_200_valid_value_items_1() -> Value {
             "name": "itoa",
             "version": "1.0.18",
         },
-        "unit": "rift://source/cargo/itoa/~/src/lib.rs",
+        "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
         "range": {
             "start": 3181,
             "end": 3194,

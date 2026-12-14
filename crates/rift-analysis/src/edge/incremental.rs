@@ -725,7 +725,7 @@ mod tests {
             ),
             target: NormalizedTarget::Symbol(callee()),
             target_binding: None,
-            source_digest: FileDigest::of(b"capacity fixture"),
+            source_identity: FileDigest::of(b"capacity fixture"),
             callee_range: rift_syntax::ByteRange {
                 start,
                 end: start + 1,

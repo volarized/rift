@@ -17,12 +17,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use rift_core::ProjectPath;
 use rift_core::constants::RIFT_STATE_DIRECTORY;
+use rift_core::{FileIdentity, ProjectPath};
 use tempfile::NamedTempFile;
 
 use crate::change_set::FileDigest;
-use crate::workspace::{WorkspaceIndexLimits, read_file_bytes};
+use crate::workspace::{ReadRecord, WorkspaceIndexLimits, read_file_bytes};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use nix::sys::statfs::statfs;
 pub(crate) use rift_core::FileStat;
@@ -388,10 +388,8 @@ impl std::fmt::Debug for LastCapture {
 /// What a publication holds at one path, as a capture compares the file against it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HeldRecord<'a> {
-    /// The stat the build observed when it read the bytes, when it read them from disk.
-    pub(crate) stat: Option<FileStat>,
-    /// Whether the build's boundary proved `stat` older than its read.
-    pub(crate) proven: bool,
+    /// The identity, stat and proof observed when the build read from disk.
+    pub(crate) read: Option<&'a ReadRecord>,
     /// The record's identity key with its executable bit, what observations compare.
     pub(crate) state: FileDigest,
     /// The bytes the publication holds.
@@ -403,7 +401,11 @@ pub(crate) struct HeldRecord<'a> {
 impl HeldRecord<'_> {
     /// Whether `bytes`, read under `stat`, are what this record names.
     pub(crate) fn holds(&self, bytes: &[u8], stat: FileStat) -> bool {
-        self.content == bytes && self.executable == stat.executable()
+        let same_key = self.read.is_none_or(|read| match read.identity {
+            FileIdentity::Stat(previous) => !read.proven || previous == stat,
+            FileIdentity::Blob { .. } => true,
+        });
+        same_key && self.content == bytes && self.executable == stat.executable()
     }
 }
 
@@ -451,8 +453,9 @@ fn capture_path_with(
     let stat = FileStat::of(&metadata);
     if let Some(record) = held
         && proof.trusts_records
-        && record.proven
-        && record.stat == Some(stat)
+        && record
+            .read
+            .is_some_and(|read| read.proven && read.stat == stat)
     {
         return Ok((
             CapturedPath {
@@ -482,13 +485,12 @@ fn capture_path_with(
 /// What one capture found at a path, compared with the publication's record there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
-    /// The file holds the bytes and executable bit the publication's record names.
+    /// The file holds the identity, bytes and executable bit the publication names.
     Held,
     /// The file reads as one the index leaves out: past `file_bytes_max`, holding a NUL
     /// byte, or not UTF-8.
     LeftOut,
-    /// The file is one the index reads, and the publication holds other bytes there or no
-    /// record at all.
+    /// The file has another identity or bytes, or the publication holds no record there.
     Differs,
 }
 

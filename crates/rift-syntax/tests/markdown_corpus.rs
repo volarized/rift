@@ -14,6 +14,7 @@ fn analyze(path: &str, source: &str) -> rift_syntax::SyntaxDocument {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(rift_core::FileDigest::of(source.as_bytes())),
             },
             SyntaxLimits::default(),
         )
@@ -86,7 +87,7 @@ fn gfm_examples(corpus: &str) -> Vec<(usize, String)> {
 
 fn assert_ranges_within_source(source: &str, document: &rift_syntax::SyntaxDocument) -> usize {
     assert_eq!(
-        document.source_digest(),
+        document.source_identity(),
         Some(&rift_core::FileDigest::of(source.as_bytes()))
     );
     let facts = document.markdown_facts().expect("Markdown facts");
@@ -158,6 +159,7 @@ fn full_commonmark_and_gfm_corpora_parse_with_bounded_source_ranges() {
                 SyntaxSource {
                     path: &ProjectPath::new(path).expect("generated path is valid"),
                     text: &source,
+                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                 },
                 SyntaxLimits::default(),
             ) {

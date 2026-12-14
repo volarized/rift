@@ -228,8 +228,8 @@ fn declarations(
     let document = RustSyntaxProvider::default()
         .analyze(
             SyntaxSource {
-                path: file.path,
                 text: &source,
+                ..file.syntax_source()
             },
             limits,
         )
@@ -421,13 +421,8 @@ pub(super) fn collect(
     {
         return Vec::new();
     }
-    let Ok(document) = RustSyntaxProvider::default().analyze(
-        SyntaxSource {
-            path: file.path,
-            text: file.source,
-        },
-        limits,
-    ) else {
+    let source = file.syntax_source();
+    let Ok(document) = RustSyntaxProvider::default().analyze(source, limits) else {
         return Vec::new();
     };
     let rows = document.syntax_elements();

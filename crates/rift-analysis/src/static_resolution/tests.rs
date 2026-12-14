@@ -1749,7 +1749,14 @@ fn syntax(path: &str, text: &str) -> SyntaxDocument {
     let extension = path.as_str().rsplit_once('.').expect("fixture extension").1;
     let provider = registry::provider_for_extension(extension).expect("fixture provider");
     provider
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("fixture syntax")
 }
 
@@ -1834,7 +1841,9 @@ fn resolution_with_contents(
     let context = metadata_paths
         .iter()
         .zip(metadata)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| {
+            PackageSource::new(path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
+        })
         .collect::<Vec<_>>();
     let selected = parsed
         .iter()
@@ -1843,11 +1852,15 @@ fn resolution_with_contents(
             path,
             source,
             syntax: facts,
+            identity: rift_core::FileDigest::of(source.as_bytes()),
         })
         .collect::<Vec<_>>();
     let package_sources = selected
         .iter()
-        .map(|source| PackageSource::new(source.path, source.source))
+        .map(|source| {
+            PackageSource::new(source.path, source.source)
+                .with_identity(rift_core::FileDigest::of(source.source.as_bytes()))
+        })
         .collect::<Vec<_>>();
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
@@ -1915,6 +1928,7 @@ fn resolution_with_contents(
             replay_content: contents.get(index).copied().flatten(),
             replay_placement: None,
             placement: &placed.placement,
+            identity: rift_core::FileDigest::of(source.source.as_bytes()),
         })
         .collect::<Vec<_>>();
     pass(semantics.graph(), &documents, &input, work_max)
@@ -1950,7 +1964,7 @@ fn calls<'source>(
     result: &'source StaticResolution,
     path: &'source str,
 ) -> impl Iterator<Item = &'source StaticOccurrence> {
-    let unit = format!("rift://source/project/{path}");
+    let unit = format!("rift://source?namespace=local&path={path}");
     result.occurrences.iter().filter(move |occurrence| {
         occurrence.role == ReferenceRole::Call && occurrence.binding.unit().to_string() == unit
     })
@@ -2040,7 +2054,7 @@ fn javascript_calls_follow_local_import_aliases_and_keep_each_occurrence() {
             "rift://symbol/local/~/javascript/@file/lib/jobs.mjs#start"
         );
         assert_eq!(
-            call.source_digest,
+            call.source_identity,
             rift_core::FileDigest::of(source.as_bytes())
         );
     }
@@ -2129,7 +2143,7 @@ fn javascript_module_level_occurrence_keeps_its_physical_target() {
             .expect("target declaration")
             .unit()
             .to_string(),
-        "rift://source/project/tasks.mjs"
+        "rift://source?namespace=local&path=tasks.mjs"
     );
     let range = call
         .target_binding
@@ -5558,11 +5572,15 @@ fn python_reexport_aliases(sources: &[(&str, &str)]) -> Vec<(String, String)> {
             path,
             source,
             syntax: facts,
+            identity: rift_core::FileDigest::of(source.as_bytes()),
         })
         .collect::<Vec<_>>();
     let package_sources = selected
         .iter()
-        .map(|source| PackageSource::new(source.path, source.source))
+        .map(|source| {
+            PackageSource::new(source.path, source.source)
+                .with_identity(rift_core::FileDigest::of(source.source.as_bytes()))
+        })
         .collect::<Vec<_>>();
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
@@ -6122,7 +6140,7 @@ fn test_rust_enclosing_trait_calls_keep_the_implementation_binding() {
     assert_eq!(&source[start..end], declaration);
     assert_eq!(
         binding.unit().to_string(),
-        "rift://source/project/src/lib.rs"
+        "rift://source?namespace=local&path=src/lib.rs"
     );
     assert_eq!(
         binding.range().start(),
@@ -7046,6 +7064,7 @@ fn captured_ordinals_preserve_overloads_appended_aliases_and_negative_probes() {
         replay_facts: Some(&facts),
         replay_content: None,
         replay_placement: None,
+        identity: rift_core::FileDigest::of(text.as_bytes()),
     };
     assert_captured_ordinals(&source, &accepted, &fork, count);
     assert_captured_probes(&source, &accepted, &fork);
@@ -7144,7 +7163,8 @@ fn assert_captured_probes(
     accepted: &WorkspaceSemantics,
     fork: &WorkspaceSemantics,
 ) {
-    let files = [PackageSource::new(source.path, source.source)];
+    let files = [PackageSource::new(source.path, source.source)
+        .with_identity(rift_core::FileDigest::of(source.source.as_bytes()))];
     let language = source.facts.language().clone();
     let namespace = ModulePlacementInput::project(
         &SymbolNamespace::Local,

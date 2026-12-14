@@ -7,28 +7,10 @@ use rift_history::fixture::{commit_all, git, init};
 use rift_index::{WorkspaceContentCache, WorkspaceIndexLimits, WorkspaceSourcePolicy};
 use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
 
-struct LocalSourceReader {
-    policy: WorkspaceSourcePolicy,
-    cache: WorkspaceContentCache,
-}
-
-impl LocalSourceReader {
-    fn new(policy: WorkspaceSourcePolicy, cache: WorkspaceContentCache) -> Self {
-        Self { policy, cache }
-    }
-
-    fn read(
-        &self,
-        address: &SourceAddress,
-    ) -> Result<super::LocalSourceBytes, rift_error::RiftError> {
-        super::local_source_bytes(address, &self.policy, &self.cache)
-    }
-}
-
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn reader(root: &Path) -> LocalSourceReader {
-    LocalSourceReader::new(
+fn reader(root: &Path) -> (WorkspaceSourcePolicy, WorkspaceContentCache) {
+    (
         WorkspaceSourcePolicy::build(
             root,
             WorkspaceIndexLimits::default(),
@@ -58,37 +40,32 @@ fn saved_index_and_commit_read_distinct_bytes_and_refs_replay_after_movement() -
     init(root);
     fs::write(root.join("file.bin"), b"committed\r\n")?;
     commit_all(root, "initial");
-    let reads = reader(root);
-    let committed = reads.read(&address(&[("revision", "main")], "file.bin"))?;
+    let (policy, cache) = reader(root);
+    let read = |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache);
+    let committed = read(&address(&[("revision", "main")], "file.bin"))?;
     assert_eq!(committed.bytes(), b"committed\r\n");
     let pinned = committed.address().clone();
     assert_eq!(pinned.selector("revision").map(str::len), Some(40));
     fs::write(root.join("file.bin"), b"staged\r\n")?;
     git(root, &["add", "file.bin"]);
     fs::write(root.join("file.bin"), b"saved\r\n")?;
-    assert_eq!(reads.read(&address(&[], "file.bin"))?.bytes(), b"saved\r\n");
+    assert_eq!(read(&address(&[], "file.bin"))?.bytes(), b"saved\r\n");
     assert_eq!(
-        reads
-            .read(&address(&[("cached", "true")], "file.bin"))?
-            .bytes(),
+        read(&address(&[("cached", "true")], "file.bin"))?.bytes(),
         b"staged\r\n"
     );
     commit_all(root, "advance branch");
     fs::remove_file(root.join("file.bin"))?;
-    assert_eq!(reads.read(&pinned)?.bytes(), b"committed\r\n");
+    assert_eq!(read(&pinned)?.bytes(), b"committed\r\n");
     assert_eq!(
-        reads
-            .read(&address(&[("revision", "main")], "file.bin"))?
-            .bytes(),
+        read(&address(&[("revision", "main")], "file.bin"))?.bytes(),
         b"saved\r\n"
     );
     assert_eq!(
-        reads
-            .read(&address(&[("cached", "true")], "file.bin"))?
-            .bytes(),
+        read(&address(&[("cached", "true")], "file.bin"))?.bytes(),
         b"saved\r\n"
     );
-    assert!(reads.read(&address(&[], "file.bin")).is_err());
+    assert!(read(&address(&[], "file.bin")).is_err());
     Ok(())
 }
 
@@ -101,7 +78,8 @@ fn slices_use_original_bytes_including_empty_and_non_utf8_ranges() -> TestResult
         b"\xef\xbb\xbf\xc3\xa9\r\n\xff",
     )?;
     commit_all(directory.path(), "original binary bytes");
-    let reads = reader(directory.path());
+    let (policy, cache) = reader(directory.path());
+    let read = |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache);
     for selectors in [vec![], vec![("cached", "true")], vec![("revision", "HEAD")]] {
         let whole = address(&selectors, "file.bin");
         for (start, end, expected) in [
@@ -112,27 +90,19 @@ fn slices_use_original_bytes_including_empty_and_non_utf8_ranges() -> TestResult
             (5, 8, b"\r\n\xff"),
         ] {
             let slice = whole.with_range(rift_protocol::read::TextRange { start, end })?;
-            assert_eq!(reads.read(&slice)?.bytes(), expected);
+            assert_eq!(read(&slice)?.bytes(), expected);
         }
         for (start, end) in [(0, 9), (9, 9), (u64::MAX, u64::MAX)] {
             let slice = whole.with_range(rift_protocol::read::TextRange { start, end })?;
-            assert!(reads.read(&slice).is_err());
+            assert!(read(&slice).is_err());
         }
     }
     let fileless =
         SourceAddress::builder(SourceNamespace::Local, SourceTarget::Key("builtin".into()))
             .build()?;
-    assert!(reads.read(&fileless).is_err());
-    assert!(
-        reads
-            .read(&address(&[("worktree", "/unserved")], "file.bin"))
-            .is_err()
-    );
-    assert!(
-        reads
-            .read(&address(&[("profile", "unserved")], "file.bin"))
-            .is_err()
-    );
+    assert!(read(&fileless).is_err());
+    assert!(read(&address(&[("worktree", "/unserved")], "file.bin")).is_err());
+    assert!(read(&address(&[("profile", "unserved")], "file.bin")).is_err());
     Ok(())
 }
 
@@ -175,17 +145,16 @@ fn unmerged_index_and_intent_to_add_never_read_saved_bytes() -> TestResult {
         .output()?;
     assert!(intent.status.success());
     assert!(String::from_utf8(intent.stdout)?.contains("flags: 20004000"));
-    let reads = reader(root);
-    assert_eq!(reads.read(&address(&[], "intent"))?.bytes(), b"saved only");
+    let (policy, cache) = reader(root);
+    let read = |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache);
+    assert_eq!(read(&address(&[], "intent"))?.bytes(), b"saved only");
     assert_eq!(
-        reads
-            .read(&address(&[("revision", "main")], "file"))?
-            .bytes(),
+        read(&address(&[("revision", "main")], "file"))?.bytes(),
         b"main"
     );
     for path in ["file", "intent"] {
-        assert!(reads.read(&address(&[("cached", "true")], path)).is_err());
-        assert!(!reads.read(&address(&[], path))?.bytes().is_empty());
+        assert!(read(&address(&[("cached", "true")], path)).is_err());
+        assert!(!read(&address(&[], path))?.bytes().is_empty());
     }
     Ok(())
 }
@@ -199,14 +168,15 @@ fn same_objects_share_bytes_without_sharing_contributions_or_syntax() -> TestRes
         fs::write(root.join(path), "same bytes")?;
     }
     commit_all(root, "identical objects");
-    let reads = reader(root);
-    let first = reads.read(&address(&[("revision", "HEAD")], "a.rs"))?;
-    let second = reads.read(&address(&[("cached", "true")], "b.txt"))?;
+    let (policy, cache) = reader(root);
+    let read = |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache);
+    let first = read(&address(&[("revision", "HEAD")], "a.rs"))?;
+    let second = read(&address(&[("cached", "true")], "b.txt"))?;
     assert!(Arc::ptr_eq(&first.bytes, &second.bytes));
     assert_ne!(first.address().target(), second.address().target());
     fs::write(root.join("a.rs"), "replacement")?;
     assert_eq!(first.bytes(), b"same bytes");
-    assert_eq!(reads.read(&address(&[], "a.rs"))?.bytes(), b"replacement");
+    assert_eq!(read(&address(&[], "a.rs"))?.bytes(), b"replacement");
     Ok(())
 }
 
@@ -221,18 +191,13 @@ fn links_and_linked_parents_are_refused_in_saved_index_and_commit() -> TestResul
     std::os::unix::fs::symlink("real/file", root.join("link"))?;
     std::os::unix::fs::symlink("real", root.join("parent"))?;
     commit_all(root, "links");
-    let reads = reader(root);
+    let (policy, cache) = reader(root);
+    let read = |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache);
     for state in [vec![], vec![("cached", "true")], vec![("revision", "HEAD")]] {
         for path in ["link", "parent/file", ".git/config", ".rift/file"] {
-            assert!(
-                reads.read(&address(&state, path)).is_err(),
-                "{state:?}: {path}"
-            );
+            assert!(read(&address(&state, path)).is_err(), "{state:?}: {path}");
         }
-        assert_eq!(
-            reads.read(&address(&state, "real/file"))?.bytes(),
-            b"visible"
-        );
+        assert_eq!(read(&address(&state, "real/file"))?.bytes(), b"visible");
     }
     Ok(())
 }
@@ -271,7 +236,8 @@ fn nested_submodules_follow_parent_gitlinks_or_saved_child_checkouts() -> TestRe
     commit_all(&child, "child next");
     git(root, &["add", "modules/child"]);
     fs::write(nested.join("file"), "saved child")?;
-    let reads = reader(root);
+    let (policy, cache) = reader(root);
+    let read = |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache);
     let submodule = "modules/child/vendor/nested";
     for (state, expected) in [
         (vec![("submodule", submodule)], "saved child"),
@@ -284,19 +250,16 @@ fn nested_submodules_follow_parent_gitlinks_or_saved_child_checkouts() -> TestRe
             "committed child",
         ),
     ] {
-        assert_eq!(
-            reads.read(&address(&state, "file"))?.bytes(),
-            expected.as_bytes()
-        );
+        assert_eq!(read(&address(&state, "file"))?.bytes(), expected.as_bytes());
     }
     for mut state in [vec![], vec![("cached", "true")], vec![("revision", "HEAD")]] {
         state.push(("submodule", "modules"));
-        assert!(reads.read(&address(&state, "file")).is_err());
+        assert!(read(&address(&state, "file")).is_err());
     }
     fs::rename(&nested, child.join("vendor/unserved"))?;
     for mut state in [vec![], vec![("cached", "true")], vec![("revision", "HEAD")]] {
         state.push(("submodule", submodule));
-        assert!(reads.read(&address(&state, "file")).is_err());
+        assert!(read(&address(&state, "file")).is_err());
     }
     Ok(())
 }
@@ -322,20 +285,200 @@ fn source_byte_bound_applies_to_whole_files_and_slices() -> TestResult {
     let bound = usize::try_from(rift_protocol::read::SOURCE_READ_BYTES_MAX)?;
     fs::write(directory.path().join("file.bin"), vec![0xff; bound + 1])?;
     commit_all(directory.path(), "bounded source");
-    let reads = reader(directory.path());
+    let (policy, cache) = reader(directory.path());
+    let read = |address: &SourceAddress| super::local_source_bytes(address, &policy, &cache);
     for state in [vec![], vec![("cached", "true")], vec![("revision", "HEAD")]] {
         let whole = address(&state, "file.bin");
-        assert!(reads.read(&whole).is_err());
+        assert!(read(&whole).is_err());
         let slice = whole.with_range(rift_protocol::read::TextRange {
             start: 0,
             end: bound as u64,
         })?;
-        assert_eq!(reads.read(&slice)?.bytes().len(), bound);
+        assert_eq!(read(&slice)?.bytes().len(), bound);
         let empty = whole.with_range(rift_protocol::read::TextRange {
             start: bound as u64 + 1,
             end: bound as u64 + 1,
         })?;
-        assert!(reads.read(&empty)?.bytes().is_empty());
+        assert!(read(&empty)?.bytes().is_empty());
     }
     Ok(())
+}
+
+#[test]
+fn source_metadata_matches_local_placement_for_nested_and_equal_range_nodes() -> TestResult {
+    use rift_core::LanguageFileSelections;
+    use rift_protocol::configuration::HistoryConfiguration;
+    use rift_protocol::dependencies::{DependenciesConfiguration, DependencyResolution};
+    use rift_protocol::source_bytes::{ReadSourceParams, ReadSourceResult, SourceInclude};
+    use rift_protocol::symbol_read::ExactSymbolResult;
+    for (text, names) in [
+        (
+            "pub mod lamp { pub fn light() -> u8 { 1 + 2 } }\n",
+            vec!["lamp", "light"],
+        ),
+        ("pub fn beacon() {}", vec!["beacon"]),
+    ] {
+        let root = tempfile::tempdir()?;
+        fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname='probe'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        fs::write(root.path().join("lib.rs"), text)?;
+        let reads = crate::ReadService::build_with_languages(
+            root.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+            HistoryConfiguration::default(),
+            DependenciesConfiguration {
+                resolution: DependencyResolution::Static,
+                ..DependenciesConfiguration::default()
+            },
+        )?;
+        let mut request = ReadSourceParams::bytes(SourceAddress::local_file("lib.rs"));
+        request.include.insert(SourceInclude::Syntax);
+        let policy = reads.source_policy().ok_or("source policy")?;
+        let cache = WorkspaceContentCache::default();
+        let ReadSourceResult::Read(read) = reads.read_source(&request, policy, &cache)? else {
+            panic!("source bytes")
+        };
+        let elements = read.syntax.as_ref().ok_or("established syntax")?;
+        for name in names {
+            let selected =
+                reads.lookup_symbol(&serde_json::from_value(serde_json::json!({"name":name}))?)?;
+            let id = selected
+                .hits
+                .iter()
+                .find(|hit| hit.symbol.name == name)
+                .and_then(|hit| hit.symbol.fqdn.clone())
+                .ok_or("established fixture identity")?;
+            let ExactSymbolResult::Found {
+                declarations,
+                revision,
+                ..
+            } = reads.exact_symbol(
+                &serde_json::from_value(serde_json::json!({"fqdn":id}))?,
+                true,
+            )?
+            else {
+                panic!("established declaration")
+            };
+            for declaration in declarations {
+                let span = declaration.span().ok_or("declaration span")?;
+                assert_source_projection(&id, &revision, &span, &read, text, name)?;
+            }
+            if name == "beacon" {
+                assert!(
+                    elements
+                        .iter()
+                        .enumerate()
+                        .any(|(index, left)| elements[index + 1..]
+                            .iter()
+                            .any(|right| left.range == right.range && left.kind != right.kind)),
+                    "fixture exercises equal-range grammar nodes"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn assert_source_projection(
+    id: &rift_protocol::read::SymbolFqdn,
+    revision: &rift_protocol::revision::Revision,
+    span: &rift_protocol::read::SourceUnitSpan,
+    read: &rift_protocol::source_bytes::SourceRead,
+    text: &str,
+    name: &str,
+) -> TestResult {
+    let elements = read.syntax.as_ref().ok_or("established syntax")?;
+    let held = elements
+        .iter()
+        .filter(|element| {
+            element
+                .contribution
+                .as_ref()
+                .is_some_and(|source| source.range() == Some(&span.range))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(held.first().ok_or("item syntax")?.range, span.range);
+    let indexes = held
+        .iter()
+        .enumerate()
+        .map(|(index, element)| (element.index, index))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let expected = held
+        .iter()
+        .enumerate()
+        .map(|(index, element)| {
+            vec![
+                index.to_string(),
+                element.kind.0.clone(),
+                element.range.start.to_string(),
+                element.range.end.to_string(),
+                text[usize::try_from(element.range.start).expect("fixture offset")
+                    ..usize::try_from(element.range.end).expect("fixture offset")]
+                    .to_owned(),
+                element
+                    .parent
+                    .and_then(|parent| indexes.get(&parent))
+                    .map_or_else(|| "unbound".to_owned(), ToString::to_string),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let actual = source_projection_rows(id, revision, span, read)?;
+    assert_eq!(
+        actual, expected,
+        "same placement, indexes, parents and bytes for {name}"
+    );
+    if name == "lamp" {
+        assert!(!held.iter().any(|element| element.kind.0 == "function_item"));
+    }
+    Ok(())
+}
+
+fn source_projection_rows(
+    id: &rift_protocol::read::SymbolFqdn,
+    revision: &rift_protocol::revision::Revision,
+    span: &rift_protocol::read::SourceUnitSpan,
+    read: &rift_protocol::source_bytes::SourceRead,
+) -> Result<Vec<Vec<String>>, Box<dyn std::error::Error>> {
+    use rift_search::sparql::{
+        GraphAnswer, GraphDataset, GraphLimits, GraphQuery, GraphTerm, QueryCancellation,
+        RevisionIri, SyntaxLocation,
+    };
+    let mut dataset = GraphDataset::builder(GraphLimits::default());
+    dataset.insert_contribution_syntax(
+        id,
+        &RevisionIri::parse(&revision.to_string())?,
+        SyntaxLocation {
+            unit: &span.unit,
+            range: &span.range,
+        },
+        read,
+        true,
+    )?;
+    let dataset = dataset.build();
+    let query = GraphQuery::parse(
+        "SELECT ?index ?kind ?start ?end ?source ?parent { ?node a :SyntaxElement; :index ?index; :kind ?kind; :source ?source; :range [ :start ?start; :end ?end ] OPTIONAL { ?node :parent/:index ?parent } } ORDER BY ?index",
+        dataset.limits(),
+    )?;
+    let GraphAnswer::Solutions(table) = dataset.evaluate(&query, &QueryCancellation::new())? else {
+        panic!("syntax rows")
+    };
+    let actual = table
+        .rows
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|term| match term {
+                    Some(GraphTerm::Literal { value, .. }) => value,
+                    None => "unbound".to_owned(),
+                    other => panic!("syntax literal: {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    Ok(actual)
 }

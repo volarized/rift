@@ -57,7 +57,9 @@ fn analyze_with_library(
     let sources: Vec<_> = paths
         .iter()
         .zip(files)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| {
+            PackageSource::new(path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
+        })
         .collect();
     let (metadata_name, mut metadata_text) = match shipped {
         ShippedLanguage::Rust => (
@@ -229,7 +231,7 @@ fn checked_restored(syntax: &PackageSyntax, text: &str) -> PackageSyntax {
         });
     }
     let digest = rift_core::FileDigest::of(text.as_bytes());
-    assert_eq!(syntax.identity().source_digest, digest);
+    assert_eq!(syntax.identity().source_identity, digest);
     let restored = SyntaxFacts::from_parts(
         text,
         syntax.identity().limits,
@@ -246,7 +248,7 @@ fn checked_restored(syntax: &PackageSyntax, text: &str) -> PackageSyntax {
             macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
             scope: facts.scope().map(<[_]>::to_vec),
             static_facts: facts.static_facts().cloned(),
-            source_digest: digest,
+            source_identity: digest,
         },
     )
     .expect("checked restored facts");
@@ -651,7 +653,7 @@ fn incompatible_recorded_inputs_fall_back_to_current_provider() {
     let valid = &retained[0];
     let mut identities = Vec::new();
     let mut identity = valid.identity().clone();
-    identity.source_digest = rift_core::FileDigest::of(b"different bytes");
+    identity.source_identity = rift_core::FileDigest::of(b"different bytes");
     identities.push(identity);
     let mut identity = valid.identity().clone();
     identity.language = ShippedLanguage::Python.language();

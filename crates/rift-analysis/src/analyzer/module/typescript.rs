@@ -728,7 +728,7 @@ fn selected_source_is_valid(files: &PackageFiles<'_>, file: &SelectedFile<'_>) -
     matches!(
         file.syntax.language().name.as_str(),
         "typescript" | "javascript"
-    ) && file.syntax.source_digest().is_some()
+    ) && file.syntax.parsed_from(file.syntax_source())
         && files.contains_source(file.path, file.source.len())
 }
 

@@ -29,14 +29,15 @@ and lockfiles, then publish a source catalog of the project's source units and t
 project depends on. A resolver reads no package source, downloads no package, and does not change
 the environment.
 
-`SourceUnitId` names one unit in that catalog,
+A source address names one file in that catalog,
 and a package file the global index answers from takes the same form:
-`rift://source/cargo/demo/~/src/lib.rs`. The `/~/` separates the package namespace from
-its root-relative path. A released read carries the `revision` and selects the origin of its
-bytes separately. A package can have different bytes at the same revision in two registries.
+`rift://source?namespace=cargo&package=demo&path=src/lib.rs`. The `package` selector names the
+package and `path` its root-relative file. A released read carries the `revision` and selects the
+origin of its bytes separately. A package can have different bytes at the same revision in two registries.
 Exact source positions carry a package `origin` with `unit` and `revision`. The origin
 can name a registry endpoint, a Git repository and exact commit, or a local directory.
-A project source address uses `rift://source/project/` followed by its project-relative path.
+A project source address uses `rift://source?namespace=local&path=` followed by its
+project-relative path.
 
 A symbol's **FQDN** is its fully qualified name, such as `rift://symbol/local/~/rust/app#parse`.
 The server reads the first `/~/` as the end of the namespace. The language and module follow
@@ -133,7 +134,7 @@ from an absent member fragment.
 `PackageAnalyzer::symbol_address` keeps Python name normalization and ECMAScript file-module
 naming in the producer. `SourceUnitSpan::saved_worktree_address` projects a project unit and
 range after the caller selects the saved worktree. Captures and routing retain namespace-scoped
-`SymbolFqdn` and `SourceUnitId` lookup identities. Distinct owners can share one public symbol
+`SymbolFqdn` identities and source addresses. Distinct owners can share one public symbol
 address; the address does not select an owner or candidate.
 
 ## Edge provider

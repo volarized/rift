@@ -238,7 +238,8 @@ fn analyze(
         SourceKind::Authored,
     )?;
     let path = ProjectPath::new("src/lib.rs")?;
-    let files = [PackageSource::new(&path, source)];
+    let files = [PackageSource::new(&path, source)
+        .with_identity(rift_core::FileDigest::of(source.as_bytes()))];
     let manifest_path = ProjectPath::new("Cargo.toml")?;
     let context = [PackageSource::new(&manifest_path, CARGO_MANIFEST)];
     let input = ExactPackageInput::new(&owner, &language, &origin, &files, limits)?

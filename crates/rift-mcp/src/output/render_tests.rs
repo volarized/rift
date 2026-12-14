@@ -6,9 +6,9 @@ use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
     CommitAuthor, DiagnosticContext, Documentation, DocumentationFormat, EdgeKind, ExactKind,
     Extensions, HistoryCommit, HistoryEdge, Language, PackageIdentity, Pagination, ProjectPath,
-    ReadWarning, RevisionId, Signature, SourceKind, SourceLocationKind, SourceUnitId, Symbol,
+    ReadWarning, RevisionId, Signature, SourceAddress, SourceKind, SourceLocationKind, Symbol,
     SymbolFqdn, SymbolHistory, SymbolKind, SymbolLookupHit, SymbolLookupResult, SymbolOrigin,
-    SymbolSyntaxPage, TextRange,
+    TextRange,
 };
 use rift_protocol::revision::Revision;
 use rift_protocol::search::{
@@ -188,8 +188,8 @@ fn project_path(path: &str) -> ProjectPath {
     ProjectPath(path.to_owned())
 }
 
-fn source_unit(unit: &str) -> SourceUnitId {
-    SourceUnitId(unit.to_owned())
+fn source_unit(unit: &str) -> SourceAddress {
+    SourceAddress::parse(unit).expect("source address")
 }
 
 fn search_result(
@@ -714,7 +714,7 @@ fn a_hit_without_a_place_or_matched_field_writes_no_facts_line() {
 
 #[test]
 fn a_dependency_hit_is_placed_by_its_unit() {
-    let unit = "rift://source/cargo/serde/~/lib.rs";
+    let unit = "rift://source?namespace=cargo&package=serde&path=lib.rs";
     let with_line = SearchHit {
         unit: Some(source_unit(unit)),
         line: Some(3),
@@ -733,10 +733,10 @@ fn a_dependency_hit_is_placed_by_its_unit() {
         &[
             "2 results",
             "\t[1] struct A",
-            "\t\trift://source/cargo/serde/~/lib.rs:3 | name",
+            "\t\trift://source?namespace=cargo&package=serde&path=lib.rs:3 | name",
             "\t\trift://symbol/local/~/rust/app/a#A",
             "\t[2] struct B",
-            "\t\trift://source/cargo/serde/~/lib.rs",
+            "\t\trift://source?namespace=cargo&package=serde&path=lib.rs",
             "\t\trift://symbol/local/~/rust/app/a#B",
         ],
     );
@@ -817,7 +817,9 @@ fn every_exceptional_fact_is_written_in_order() {
     let hit = SearchHit {
         score: Some(1.5),
         distance: Some(1),
-        unit: Some(source_unit("rift://source/cargo/serde/~/lib.rs")),
+        unit: Some(source_unit(
+            "rift://source?namespace=cargo&package=serde&path=lib.rs",
+        )),
         line: Some(3),
         matched_by: vec![MatchedField::Edge],
         ..search_hit(SearchHitTarget::Symbol {
@@ -829,7 +831,7 @@ fn every_exceptional_fact_is_written_in_order() {
         &[
             "1 result",
             "\tstruct A",
-            "\trift://source/cargo/serde/~/lib.rs:3 | edge | score 1.5 | dependency rift://revision/cargo/serde@1.0.0 | generated | deprecated | test | document local",
+            "\trift://source?namespace=cargo&package=serde&path=lib.rs:3 | edge | score 1.5 | dependency rift://revision/cargo/serde@1.0.0 | generated | deprecated | test | document local",
             "\trift://symbol/local/~/rust/app/a#A",
         ],
     );
@@ -1654,7 +1656,7 @@ fn no_line_of_a_sample_of_each_tool_starts_with_a_space() {
     let mut texts = vec![
         rendered(&example::<SearchResult>(0)),
         rendered(&example::<SymbolLookupResult>(0)),
-        rendered(&source_symbols(&example::<SymbolSyntaxPage>(0))),
+        rendered(&source_symbols(&syntax_fixture())),
         rendered(&error_data(ErrorCode::InternalError, "first")),
         rendered(&search_result(
             vec![readme_hit(), main_hit(), reload_hit()],
@@ -1728,7 +1730,9 @@ fn a_symbol_writes_every_line_of_a_symbol_hit_at_its_further_line_indent() {
     let hit = SearchHit {
         score: Some(1.5),
         matched_by: vec![MatchedField::Edge, MatchedField::Name],
-        unit: Some(source_unit("rift://source/cargo/serde/~/lib.rs")),
+        unit: Some(source_unit(
+            "rift://source?namespace=cargo&package=serde&path=lib.rs",
+        )),
         line: Some(3),
         source: Some("struct Config {\n\n    a: u8,\n}".to_owned()),
         change: Some(change_record(
@@ -1754,7 +1758,7 @@ fn a_symbol_writes_every_line_of_a_symbol_hit_at_its_further_line_indent() {
             "",
             "\t\t↳ constructs (providers: static)",
             "\t\t\tstruct Config",
-            "\t\t\tin rift://source/cargo/serde/~/lib.rs:3 | name | score 1.5 | dependency rift://revision/cargo/serde@1.0.0 | generated | deprecated | test | document local",
+            "\t\t\tin rift://source?namespace=cargo&package=serde&path=lib.rs:3 | name | score 1.5 | dependency rift://revision/cargo/serde@1.0.0 | generated | deprecated | test | document local",
             "\t\t\tat rift://symbol/cargo/serde/~/rust/serde#Config",
             "\t\t\tSettings of a run.",
             "\t\t\tmodified | rift://source?namespace=local&path=old/lib.rs | rift://source?namespace=local&path=new/lib.rs",
@@ -2026,7 +2030,9 @@ fn a_file_hit_writes_its_place_and_the_source_directly_under_it() {
     };
     let by_unit = SearchHit {
         matched_by: vec![MatchedField::Path],
-        unit: Some(source_unit("rift://source/cargo/serde/~/lib.rs")),
+        unit: Some(source_unit(
+            "rift://source?namespace=cargo&package=serde&path=lib.rs",
+        )),
         ..search_hit(SearchHitTarget::File {
             size: 0,
             languages: Vec::new(),
@@ -2043,7 +2049,7 @@ fn a_file_hit_writes_its_place_and_the_source_directly_under_it() {
             "\t[1] src/lib.rs:7 | content | score 3",
             "\t\tline one",
             "\t\tline two",
-            "\t[2] rift://source/cargo/serde/~/lib.rs | path",
+            "\t[2] rift://source?namespace=cargo&package=serde&path=lib.rs | path",
             "\t[3]",
         ],
     );
@@ -2090,7 +2096,7 @@ fn a_documentation_hit_is_headed_by_its_heading_path() {
 fn a_documentation_hit_in_a_package_is_placed_by_its_source_unit() {
     let mut hit = documentation_hit();
     hit.block.source.source = rift_protocol::documentation::DocumentationSourceIdentity::Package {
-        unit: source_unit("rift://source/cargo/serde/~/README.md"),
+        unit: source_unit("rift://source?namespace=cargo&package=serde&path=README.md"),
     };
     let answer = only_page(vec![SearchHit {
         matched_by: vec![MatchedField::Documentation],
@@ -2103,7 +2109,7 @@ fn a_documentation_hit_in_a_package_is_placed_by_its_source_unit() {
         &[
             "1 result",
             "\tGuide",
-            "\trift://source/cargo/serde/~/README.md:1 | documentation",
+            "\trift://source?namespace=cargo&package=serde&path=README.md:1 | documentation",
         ],
     );
 }
@@ -2569,7 +2575,9 @@ fn a_symbol_without_an_identity_shows_its_range_and_a_dependency_hit_its_unit() 
     anonymous.symbol.fqdn = None;
     let mut dependency = symbol_hit();
     dependency.path = None;
-    dependency.unit = Some(source_unit("rift://source/cargo/serde/~/lib.rs"));
+    dependency.unit = Some(source_unit(
+        "rift://source?namespace=cargo&package=serde&path=lib.rs",
+    ));
     dependency.line = 3;
     golden(
         &symbol_result(vec![anonymous, dependency], pagination(0, 1)),
@@ -2579,7 +2587,7 @@ fn a_symbol_without_an_identity_shows_its_range_and_a_dependency_hit_its_unit() 
             "\t\ta.rs:1",
             "\t\t0..9",
             "\t[2] struct A",
-            "\t\trift://source/cargo/serde/~/lib.rs:3",
+            "\t\trift://source?namespace=cargo&package=serde&path=lib.rs:3",
             "\t\trift://symbol/local/~/rust/app/a#A",
         ],
     );
@@ -2840,19 +2848,6 @@ fn a_search_value_holding_a_delimiter_is_quoted_and_others_stay_bare() {
 }
 
 #[test]
-fn a_contributions_read_keeps_syntax_details_in_json() {
-    let mut answer = example::<SymbolSyntaxPage>(0);
-    answer.declarations[0].syntax[0].kind = ExactKind("a | b".to_owned());
-    let text = rendered(&source_symbols(&answer));
-    assert!(!text.contains("a | b"), "{text}");
-    assert_eq!(
-        serde_json::to_value(&answer).expect("contributions JSON")["declarations"][0]["syntax"][0]
-            ["kind"],
-        "a | b"
-    );
-}
-
-#[test]
 fn a_map_pattern_holding_a_delimiter_is_quoted_and_others_stay_bare() {
     let map: WorkspaceMap = serde_json::from_value(json!({
         "revision": "3f9a1c2e",
@@ -2993,7 +2988,9 @@ fn a_commit_edge_names_its_path_only_when_it_differs_from_the_hit() {
     ]));
     let mut dependency = symbol_hit();
     dependency.path = None;
-    dependency.unit = Some(source_unit("rift://source/cargo/serde/~/lib.rs"));
+    dependency.unit = Some(source_unit(
+        "rift://source?namespace=cargo&package=serde&path=lib.rs",
+    ));
     dependency.history = Some(history(vec![version("cccccccc33", "a.rs", removed, None)]));
     let output = rendered(&symbol_result(vec![hit, dependency], pagination(0, 1)));
     assert_no_trailing_space(&output);
@@ -3082,26 +3079,84 @@ fn control_characters_in_symbol_lookup_facts_are_escaped() {
     assert!(output.contains("\n\t\t\ta\\tb\n"), "{output}");
 }
 
-fn syntax_query(page: &SymbolSyntaxPage) -> super::QueryOutput {
+/// One symbol's declarations and the source read that places their syntax.
+struct SyntaxFixture {
+    fqdn: SymbolFqdn,
+    revision: Revision,
+    declarations: Vec<rift_protocol::read::SourceExcerpt>,
+    read: rift_protocol::source_bytes::SourceRead,
+    pagination: Pagination,
+    warnings: Vec<ReadWarning>,
+}
+
+/// A struct declaration of `src/config.rs` with its source read.
+fn syntax_fixture() -> SyntaxFixture {
+    const TEXT: &str = "pub struct Config {\n    pub root: std::path::PathBuf,\n}";
+    const UNIT: &str = "rift://source?namespace=local&path=src/config.rs";
+    let element = |index: u64, parent: Option<u64>, kind: &str, start: u64, end: u64| {
+        json!({
+            "unit": UNIT, "contribution": format!("{UNIT}#105-160"), "index": index,
+            "parent": parent, "kind": kind, "language": "rust",
+            "range": {"start": start, "end": end},
+        })
+    };
+    let read = serde_json::from_value(json!({
+        "contents": [{"uri": format!("{UNIT}#105-160"), "mimeType": "text/plain", "text": TEXT}],
+        "syntax": [
+            element(40, None, "struct_item", 105, 160),
+            element(41, Some(40), "visibility_modifier", 105, 108),
+            element(42, Some(40), "type_identifier", 116, 122),
+            element(43, Some(40), "field_declaration_list", 123, 160),
+            element(44, Some(43), "field_declaration", 129, 157),
+            element(45, Some(44), "visibility_modifier", 129, 132),
+            element(46, Some(44), "field_identifier", 133, 137),
+            element(47, Some(44), "scoped_type_identifier", 139, 157),
+            element(48, Some(47), "scoped_identifier", 139, 148),
+            element(49, Some(48), "identifier", 139, 142),
+            element(50, Some(48), "identifier", 144, 148),
+            element(51, Some(47), "type_identifier", 150, 157),
+        ],
+    }))
+    .expect("source read fixture");
+    SyntaxFixture {
+        fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/app/config#Config")
+            .expect("canonical symbol FQDN"),
+        revision: Revision::parse("rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123")
+            .expect("tree revision"),
+        declarations: vec![rift_protocol::read::SourceExcerpt {
+            span: rift_protocol::read::SourceUnitSpan {
+                unit: SourceAddress::local_file("src/config.rs"),
+                range: range(105, 160),
+            },
+            text: TEXT.to_owned(),
+        }],
+        read,
+        pagination: Pagination::new(1, 10, 1),
+        warnings: Vec::new(),
+    }
+}
+
+fn syntax_query(fixture: &SyntaxFixture) -> super::QueryOutput {
     use rift_protocol::query::{QueryAnswer, QueryReadResult, QueryResult};
     use rift_search::sparql::{
-        GraphDataset, GraphLimits, GraphQuery, QueryCancellation, RevisionIri,
+        GraphDataset, GraphLimits, GraphQuery, QueryCancellation, RevisionIri, SyntaxLocation,
     };
     let limits = GraphLimits::default();
     let mut dataset = GraphDataset::builder(limits);
-    let revision = RevisionIri::parse(&page.revision.to_string()).expect("syntax revision");
-    let count = page
-        .declarations
-        .iter()
-        .map(|declaration| declaration.syntax.len())
-        .sum::<usize>();
-    for element in page
-        .declarations
-        .iter()
-        .flat_map(|declaration| &declaration.syntax)
-    {
+    let revision = RevisionIri::parse(&fixture.revision.to_string()).expect("syntax revision");
+    let count = fixture.read.syntax.as_ref().map_or(0, Vec::len);
+    for declaration in &fixture.declarations {
         dataset
-            .insert_declared_syntax_element(&page.fqdn, &revision, element, true)
+            .insert_contribution_syntax(
+                &fixture.fqdn,
+                &revision,
+                SyntaxLocation {
+                    unit: &declaration.span.unit,
+                    range: &declaration.span.range,
+                },
+                &fixture.read,
+                true,
+            )
             .expect("syntax facts");
     }
     let query = GraphQuery::parse(
@@ -3125,13 +3180,13 @@ fn syntax_query(page: &SymbolSyntaxPage) -> super::QueryOutput {
         answer,
         view: None,
         pagination: Some(Pagination::new(1, count as u64, count as u64)),
-        revision: Some(page.revision.clone()),
-        warnings: page.warnings.clone(),
+        revision: Some(fixture.revision.clone()),
+        warnings: fixture.warnings.clone(),
     }))
     .into()
 }
 
-fn source_symbols(page: &SymbolSyntaxPage) -> rift_protocol::mcp_symbol::SymbolsResult {
+fn source_symbols(page: &SyntaxFixture) -> rift_protocol::mcp_symbol::SymbolsResult {
     use rift_protocol::{
         identity::{SourceAddress, SourceNamespace, SourceTarget},
         symbol_read::{CandidateSymbol, SymbolCandidate, SymbolCandidatesResult, SymbolSource},
@@ -3143,13 +3198,35 @@ fn source_symbols(page: &SymbolSyntaxPage) -> rift_protocol::mcp_symbol::Symbols
         &page.fqdn.path(),
     )
     .expect("public address");
-    let sources = page.declarations.iter().map(|declaration| SymbolSource {
-        uri: SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(declaration.span.unit.project_path().expect("fixture file")))
-            .range(declaration.span.range.clone()).build().expect("source address"),
-        language: logical.language.clone(), origin: logical.origin.clone(),
-        signatures: vec![serde_json::from_value(serde_json::json!({"display":declaration.source.text,"language":logical.language})).expect("source signature")],
-        documentation: logical.documentation.clone(),
-    }).collect();
+    let sources = page
+        .declarations
+        .iter()
+        .map(|declaration| SymbolSource {
+            uri: SourceAddress::builder(
+                SourceNamespace::Local,
+                SourceTarget::Path(
+                    declaration
+                        .span
+                        .unit
+                        .local_path()
+                        .expect("fixture file")
+                        .to_owned(),
+                ),
+            )
+            .range(declaration.span.range.clone())
+            .build()
+            .expect("source address"),
+            language: logical.language.clone(),
+            origin: logical.origin.clone(),
+            signatures: vec![
+                serde_json::from_value(
+                    serde_json::json!({"display":declaration.text,"language":logical.language}),
+                )
+                .expect("source signature"),
+            ],
+            documentation: logical.documentation.clone(),
+        })
+        .collect();
     rift_protocol::mcp_symbol::SymbolsResult {
         revision: rift_protocol::revision::Revision::tree("aaaaaaaaaaaaaaaa.1").expect("tree"),
         symbols: vec![SymbolCandidatesResult::Candidates {
@@ -3174,7 +3251,7 @@ fn source_symbols(page: &SymbolSyntaxPage) -> rift_protocol::mcp_symbol::Symbols
 
 #[test]
 fn contributions_render_declaration_location_and_source_without_an_empty_edges_heading() {
-    let answer = example::<SymbolSyntaxPage>(0);
+    let answer = syntax_fixture();
     let text = rendered(&source_symbols(&answer));
     let declaration = &answer.declarations[0];
     assert!(text.contains("candidate:"), "{text}");
@@ -3185,7 +3262,7 @@ fn contributions_render_declaration_location_and_source_without_an_empty_edges_h
         )),
         "{text}"
     );
-    for line in declaration.source.text.lines() {
+    for line in declaration.text.lines() {
         assert!(text.contains(line), "{text}");
     }
     assert!(text.contains("rift://source?namespace=local&"), "{text}");
@@ -3218,7 +3295,7 @@ fn every_answer_lays_out_edges_alike_with_the_details_it_has() {
     );
     let mut contributions = EdgesResult {
         symbols: vec![SymbolEdges::Found {
-            fqdn: example::<SymbolSyntaxPage>(0).fqdn,
+            fqdn: syntax_fixture().fqdn,
             revision: tree_revision(),
             origin: None,
             edges: edges.clone(),
@@ -3235,7 +3312,7 @@ fn every_answer_lays_out_edges_alike_with_the_details_it_has() {
     let edges_text = rendered(&EdgesResult {
         symbols: vec![SymbolEdges::Found {
             origin: None,
-            fqdn: example::<SymbolSyntaxPage>(0).fqdn,
+            fqdn: syntax_fixture().fqdn,
             revision: tree_revision(),
             edges,
             warnings: Vec::new(),
@@ -3255,7 +3332,7 @@ fn every_answer_lays_out_edges_alike_with_the_details_it_has() {
 
 #[test]
 fn contributions_render_empty_declarations_and_continuation() {
-    let mut answer = example::<SymbolSyntaxPage>(0);
+    let mut answer = syntax_fixture();
     answer.declarations.clear();
     answer.pagination = Pagination::new(2, 10, 20);
     let response = source_symbols(&answer);
@@ -3417,19 +3494,19 @@ fn diagnostics_follow_the_message_and_the_limit_one_compiler_style_line_each() {
         diagnostic(
             "error",
             Some("E0308"),
-            Some("rift://source/project/src/lib.rs"),
+            Some("rift://source?namespace=local&path=src/lib.rs"),
             (3, 9),
         ),
         diagnostic(
             "warning",
             None,
-            Some("rift://source/project/src/a%20b.rs"),
+            Some("rift://source?namespace=local&path=src/a%20b.rs"),
             (7, 0),
         ),
         diagnostic(
             "hint",
             None,
-            Some("rift://source/project/src/lib.rs"),
+            Some("rift://source?namespace=local&path=src/lib.rs"),
             (0, 0),
         ),
         diagnostic("info", Some("W1"), None, (0, 0)),
@@ -3441,7 +3518,7 @@ fn diagnostics_follow_the_message_and_the_limit_one_compiler_style_line_each() {
             "the provider reported findings",
             "limit diagnostics: 5 over 4",
             "error[E0308] src/lib.rs:3:9: mismatched types\\nexpected `u8`",
-            "warning src/a%20b.rs:7: mismatched types\\nexpected `u8`",
+            "warning src/a b.rs:7: mismatched types\\nexpected `u8`",
             "hint src/lib.rs: mismatched types\\nexpected `u8`",
             "info[W1]: mismatched types\\nexpected `u8`",
             "cause - capability unavailable",
@@ -3455,7 +3532,7 @@ fn diagnostics_follow_the_message_and_the_limit_one_compiler_style_line_each() {
 #[test]
 fn identities_are_written_whole_and_hashes_are_cut() {
     let symbol_fqdn = "rift://symbol/local/~/rust/rift_server/read#ReadService/read_source";
-    let unit = "rift://source/project/packages/@scope/name/package.json";
+    let unit = "rift://source?namespace=local&path=packages/@scope/name/package.json";
     let mut hit = search_hit(symbol_target(Some(symbol_fqdn), "ReadService"));
     hit.unit = Some(source_unit(unit));
     let search = rendered(&only_page(vec![hit]));
@@ -3472,7 +3549,7 @@ fn identities_are_written_whole_and_hashes_are_cut() {
         symbols.lines().any(|line| line == entry(symbol_fqdn)),
         "{symbols}"
     );
-    let mut answer = example::<SymbolSyntaxPage>(0);
+    let mut answer = syntax_fixture();
     answer.fqdn = SymbolFqdn::parse(symbol_fqdn).expect("canonical symbol FQDN");
     let contributions = rendered(&source_symbols(&answer));
     assert!(
@@ -3513,7 +3590,7 @@ fn an_answer_over_the_byte_limit_yields_no_text() {
 fn the_compact_text_of_every_authored_example_is_shorter_in_bytes_than_its_json_text() {
     assert_text_shorter_than_json::<SearchResult>();
     assert_text_shorter_than_json::<SymbolLookupResult>();
-    let answer = source_symbols(&example::<SymbolSyntaxPage>(0));
+    let answer = source_symbols(&syntax_fixture());
     assert!(rendered(&answer).len() < serde_json::to_string(&answer).expect("source answer").len());
 }
 
@@ -3683,14 +3760,8 @@ fn output_allocation_cost() {
 
     measure_allocations::<SearchResult>("search");
     measure_allocations::<SymbolLookupResult>("symbols");
-    measure_answers(
-        "symbols_sources",
-        vec![source_symbols(&example::<SymbolSyntaxPage>(0))],
-    );
-    measure_answers(
-        "search_syntax",
-        vec![syntax_query(&example::<SymbolSyntaxPage>(0))],
-    );
+    measure_answers("symbols_sources", vec![source_symbols(&syntax_fixture())]);
+    measure_answers("search_syntax", vec![syntax_query(&syntax_fixture())]);
 }
 
 #[test]
@@ -4095,25 +4166,26 @@ fn no_flow_names_the_requested_pair() {
 
 #[test]
 fn syntax_allocation_fixture_keeps_every_element_and_source() {
-    let page = example::<SymbolSyntaxPage>(0);
-    let answer = syntax_query(&page);
+    let fixture = syntax_fixture();
+    let answer = syntax_query(&fixture);
     let text = rendered(&answer);
     let structured = serde_json::to_value(&answer).expect("syntax output JSON");
-    for element in page
-        .declarations
-        .iter()
-        .flat_map(|declaration| &declaration.syntax)
-    {
+    let declaration = &fixture.declarations[0];
+    for element in fixture.read.syntax.iter().flatten() {
         assert!(
             text.contains(&element.kind.0),
             "syntax kind remains measured"
         );
+        let start = usize::try_from(element.range.start - declaration.span.range.start)
+            .expect("element start");
+        let end =
+            usize::try_from(element.range.end - declaration.span.range.start).expect("element end");
         assert!(
             structured["answer"]["bindings"]
                 .as_array()
                 .expect("syntax rows")
                 .iter()
-                .any(|row| row["source"]["value"] == element.source)
+                .any(|row| row["source"]["value"] == declaration.text[start..end])
         );
     }
 }

@@ -11,7 +11,7 @@ fn written<'source>(
     path: &str,
     source: &'source str,
 ) -> Vec<(&'source str, ReferenceRole, String)> {
-    let unit = format!("rift://source/project/{path}");
+    let unit = format!("rift://source?namespace=local&path={path}");
     result
         .occurrences
         .iter()

@@ -13,7 +13,7 @@ use rift_provider::NormalizedTarget;
 use rift_syntax::EcmaScriptLanguage;
 use rift_syntax::{
     ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee, StaticReference,
-    SyntaxExportBinding, SyntaxExportKind, SyntaxSource, SyntaxSymbol, TypeScriptDialect,
+    SyntaxExportBinding, SyntaxExportKind, SyntaxSymbol, TypeScriptDialect,
     TypeScriptSyntaxProvider,
 };
 
@@ -236,20 +236,18 @@ impl<'source> Index<'source> {
                     references.push(reference);
                 }
             }
-            if !candidates.is_empty() {
-                let source = SyntaxSource {
-                    path: file.document.path,
-                    text: file.document.source,
-                };
-                if let Ok(checked) =
-                    provider.checked_local_export_selectors(source, limits, &candidates)
-                {
-                    result.occurrences.extend(
-                        references
-                            .into_iter()
-                            .filter(|reference| checked.contains(&reference.callee_range)),
-                    );
-                }
+            if !candidates.is_empty()
+                && let Ok(checked) = provider.checked_local_export_selectors(
+                    file.document.syntax_source(),
+                    limits,
+                    &candidates,
+                )
+            {
+                result.occurrences.extend(
+                    references
+                        .into_iter()
+                        .filter(|reference| checked.contains(&reference.callee_range)),
+                );
             }
             if work.exhausted {
                 break;
@@ -1080,7 +1078,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let Some(source_digest) = file.document.facts.source_digest().copied() else {
+        let Some(source_identity) = file.document.facts.source_identity().copied() else {
             return;
         };
         for alias in file.document.placement.aliases() {
@@ -1101,7 +1099,7 @@ impl<'source> Index<'source> {
                         file.document.placement.unit().clone(),
                         range,
                     )),
-                    source_digest,
+                    source_identity,
                     callee_range: alias.range,
                     role: ReferenceRole::Unknown,
                     edge_from: Some(module.clone()),
@@ -1268,7 +1266,7 @@ impl<'source> Index<'source> {
             ),
             target: NormalizedTarget::Symbol(identity),
             target_binding: None,
-            source_digest: *file.document.facts.source_digest()?,
+            source_identity: *file.document.facts.source_identity()?,
             callee_range: range,
             role,
             edge_kind: None,

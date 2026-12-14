@@ -81,14 +81,14 @@ def declaration_request(name: str) -> JsonObject:
 
 
 def project_source_unit(path: str) -> str:
-    """Encode a project path with the existing protocol source-unit alphabet.
+    """Spell a project path as its canonical saved-worktree source address.
 
     >>> project_source_unit("packages/@scope/name a%#?.rs")
-    'rift://source/project/packages/@scope/name%20a%25%23%3F.rs'
+    'rift://source?namespace=local&path=packages/@scope/name%20a%25%23%3F.rs'
     >>> project_source_unit("café~.json")
-    'rift://source/project/caf%C3%A9~.json'
+    'rift://source?namespace=local&path=caf%C3%A9~.json'
     """
-    return "rift://source/project/" + quote(path, safe="/!$&'()*+,;=:@")
+    return "rift://source?namespace=local&path=" + quote(path, safe="/:@!$'()*,;=~")
 
 
 def retrieval_request(

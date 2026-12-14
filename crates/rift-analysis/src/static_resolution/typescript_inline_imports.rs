@@ -6,7 +6,7 @@ use rift_provider::NormalizedTarget;
 use rift_syntax::EcmaScriptKeyword;
 use rift_syntax::EcmaScriptLanguage;
 use rift_syntax::{
-    ByteRange, CheckedInlineTypeImport, SyntaxSource, TypeScriptDialect, TypeScriptSyntaxProvider,
+    ByteRange, CheckedInlineTypeImport, TypeScriptDialect, TypeScriptSyntaxProvider,
 };
 
 use super::javascript::ModuleMode;
@@ -38,10 +38,7 @@ impl<'source> Index<'source> {
             let Some(limits) = facts.syntax_limits() else {
                 continue;
             };
-            let source = SyntaxSource {
-                path: document.path,
-                text: document.source,
-            };
+            let source = document.syntax_source();
             let Ok(imports) = provider.checked_inline_import_types(source, limits) else {
                 continue;
             };

@@ -1518,7 +1518,7 @@ starts, as beside a distribution's `rustc`, `rustc --version` runs directly.
 
 One package's source reaches the global index through package analysis in `rift-analysis`, which
 holds no I/O: it takes bytes a caller already read, parses them with the shipped syntax
-providers, places each file under `rift://source/<manager>/<registry>/<name>/<path>`, assembles
+providers, places each file under `rift://source?namespace=<manager>&package=<name>&path=<path>`, assembles
 the declarations, and renders one `PackagePublication` that carries the analyzed release as its
 `revision`. That publication is the logical package
 index global ingestion consumes. The local server runs no package analysis. Its package facts
@@ -1730,7 +1730,7 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
       "kinds": ["calls"],
       "to": "rift://symbol/pypi/demo/~/python/demo/core#echo",
       "occurrence": {
-        "unit": "rift://source/pypi/demo/~/demo/core.py",
+        "unit": "rift://source?namespace=pypi&package=demo&path=demo/core.py",
         "range": { "start": 64, "end": 68 }
       },
       "provider": "static",
@@ -1743,7 +1743,7 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
   "occurrences": [
     {
       "symbol": "rift://symbol/pypi/demo/~/python/demo/core#echo",
-      "unit": "rift://source/pypi/demo/~/demo/core.py",
+      "unit": "rift://source?namespace=pypi&package=demo&path=demo/core.py",
       "range": { "start": 4, "end": 8 }
     }
   ]

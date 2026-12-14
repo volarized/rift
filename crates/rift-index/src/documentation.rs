@@ -11,6 +11,7 @@ use rift_analysis::documentation::{
     DocumentationCollection, DocumentationDeclaration, DocumentationDeclarationDependencies,
     DocumentationInput, DocumentationLimits, DocumentationSourceSet, DocumentationSymbol,
     collect_documentation_incremental, content_chunk_identity, content_digest,
+    file_identity_digest,
 };
 use rift_core::ProjectPath as CoreProjectPath;
 use rift_error::{RiftError, errors};
@@ -659,7 +660,12 @@ fn append_notebook_inputs<'source>(
 ) -> Result<(), RiftError> {
     for cell in notebook.cells() {
         let identity = project_namespace(path, Some(cell.cell().clone()));
-        let source = source(&identity, cell, source_format, file.content());
+        let source = source(
+            &identity,
+            cell,
+            source_format,
+            file_identity_digest(file.digest()),
+        );
         check_next_source_count(
             path,
             collected.inputs.len(),
@@ -729,7 +735,12 @@ fn append_regular_input<'source>(
     ) {
         return Ok(());
     }
-    let source = source_text(&identity, text, source_format);
+    let source = source_text(
+        &identity,
+        text,
+        file_identity_digest(file.digest()),
+        source_format,
+    );
     let chunks = regular_chunks(path, text, collected.chunk_bytes_max);
     let mut input = match DocumentationInput::with_limits(source, text, &collected.limits)
         .and_then(|input| input.with_chunks(chunks))
@@ -802,7 +813,7 @@ fn decode_notebooks(
         selection.format(path.as_str()) == Some(DocumentationSourceFormat::Notebook)
     }) {
         let identity = project_namespace(path, None);
-        let digest = content_digest(file.content().as_bytes());
+        let digest = file_identity_digest(file.digest());
         if let Some(previous) = previous
             .and_then(|notebooks| notebooks.get(path))
             .filter(|notebook| notebook.digest == digest && notebook.limits == *limits)
@@ -901,7 +912,7 @@ fn append_attached_input<'source>(
     ) {
         return Ok(());
     }
-    let mut source = source_text(&identity, text, format);
+    let mut source = source_text(&identity, text, file_identity_digest(file.digest()), format);
     source.language = Some(file.syntax().language().clone());
     let chunks = regular_chunks(path, text, collected.chunk_bytes_max);
     let input = DocumentationInput::with_limits(source, text, &collected.limits)
@@ -1157,12 +1168,13 @@ fn checked_declaration<'a>(
     )
 }
 
+/// One whole workspace file as a documentation source, keyed by the file's identity.
 fn source_text(
     identity: &DocumentationContentIdentity,
     text: &str,
+    digest: DocumentationDigest,
     format: DocumentationSourceFormat,
 ) -> DocumentationSource {
-    let digest = content_digest(text.as_bytes());
     DocumentationSource {
         identity: identity.clone(),
         revision: digest.clone(),
@@ -1186,12 +1198,12 @@ fn source(
     identity: &DocumentationContentIdentity,
     cell: &NotebookCellContent,
     format: DocumentationSourceFormat,
-    notebook_text: &str,
+    notebook: DocumentationDigest,
 ) -> DocumentationSource {
     let digest = content_digest(cell.text().as_bytes());
     DocumentationSource {
         identity: identity.clone(),
-        revision: content_digest(notebook_text.as_bytes()),
+        revision: notebook,
         content_digest: digest,
         origin: project_origin(),
         format,
@@ -2077,7 +2089,11 @@ mod tests {
         let restored = current
             .rebuilt(&input)
             .expect("named documentation restore");
-        assert_eq!(restored.documentation().index(), &initial_rows);
+        // The rewrite moved the unversioned file's stat, so its source holds a new key:
+        // the restored tree publishes the first tree's blocks and references.
+        let restored_rows = restored.documentation().index();
+        assert_eq!(restored_rows.blocks, initial_rows.blocks);
+        assert_eq!(restored_rows.references, initial_rows.references);
         assert_eq!(held.index(), &initial_rows);
         assert_eq!(
             restored.documentation().index(),
@@ -2139,6 +2155,109 @@ mod tests {
                 .any(|(key, value)| key == "path" && value == "src/z.rs")
         );
         assert_eq!(held.index(), initial.documentation().index());
+    }
+
+    #[test]
+    fn named_attachment_changes_keep_complete_output_and_held_content() {
+        use rift_protocol::documentation::{
+            DocumentationLinkResolution, DocumentationUnresolvedReason,
+        };
+
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        write_attachment_library(root, "pub mod a;\n");
+        let original = "/// Original comment.\npub fn beacon() {}\n";
+        std::fs::write(root.join("src/a.rs"), original).expect("attached source");
+        std::fs::write(root.join("guide.md"), "[Beacon](src/a.rs#beacon)\n").expect("guide");
+        let inclusion = TextFileInclusion::default();
+        let initial = Arc::new(attachment_workspace(root, &inclusion));
+        let held = initial.documentation_snapshot();
+        let before = held.index().clone();
+        let path = rift_core::ProjectPath::new("src/a.rs").expect("source path");
+        let owner = super::project_namespace(&path, None);
+        let mut current = Arc::clone(&initial);
+        for content in [
+            "/// Modified comment.\npub fn beacon() {}\n",
+            "\n\n/// Modified comment.\npub fn beacon() {}\n",
+            "\n\n/// Modified comment.\npub struct beacon;\n",
+        ] {
+            let changes = save_for_attachment_rebuild(&current, root, "src/a.rs", content);
+            current = Arc::new(
+                current
+                    .rebuilt(&changes)
+                    .expect("attached source publication"),
+            );
+            let cold = attachment_workspace(root, &inclusion);
+            assert_eq!(
+                current.documentation().index(),
+                cold.documentation().index()
+            );
+            assert_eq!(current.documentation_content(&owner), Some(content));
+            assert_eq!(initial.documentation_content(&owner), Some(original));
+            assert_eq!(held.index(), &before);
+            assert_changed_attachment_read(&current, &owner, content);
+        }
+        std::fs::remove_file(root.join("src/a.rs")).expect("remove attached source");
+        let changes = PathChanges::resolve([(path, None)], |path| current.record(path));
+        let removed = current.rebuilt(&changes).expect("source removal");
+        assert_eq!(
+            removed.documentation().index(),
+            attachment_workspace(root, &inclusion)
+                .documentation()
+                .index()
+        );
+        assert!(removed.documentation().source(&owner).is_none());
+        assert!(
+            removed
+                .documentation()
+                .index()
+                .links
+                .iter()
+                .any(|link| matches!(
+                    link.resolution,
+                    DocumentationLinkResolution::Unresolved {
+                        reason: DocumentationUnresolvedReason::Missing
+                    }
+                ))
+        );
+        assert_eq!(held.index(), &before);
+        assert_eq!(initial.documentation_content(&owner), Some(original));
+    }
+
+    fn assert_changed_attachment_read(
+        current: &WorkspaceIndex,
+        owner: &super::DocumentationContentIdentity,
+        content: &str,
+    ) {
+        let block = current
+            .documentation()
+            .index()
+            .blocks
+            .iter()
+            .find(|block| &block.source == owner)
+            .expect("current attachment");
+        let start = usize::try_from(block.range.start).expect("comment start");
+        let end = usize::try_from(block.range.end).expect("comment end");
+        assert_eq!(&content[start..end], "/// Modified comment.\n");
+        let reference = current
+            .documentation()
+            .index()
+            .references
+            .first()
+            .expect("authored reference");
+        let answer = rift_analysis::documentation::documentation_context(
+            current.documentation(),
+            &reference.target,
+            |identity| current.documentation_content(identity),
+        );
+        assert!(
+            answer.references[0]
+                .excerpt
+                .as_deref()
+                .expect("captured guide excerpt")
+                .contains("[Beacon](src/a.rs#beacon)")
+        );
+        assert!(answer.warnings.is_empty());
     }
 
     #[test]

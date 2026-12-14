@@ -18,7 +18,7 @@ use rift_protocol::documentation::{
 use rift_protocol::read::{Language, SourceKind, SourceLocationKind};
 
 use super::DocumentationLimits;
-use super::identity::{canonical_digest, content_digest, is_digest};
+use super::identity::{canonical_digest, is_digest};
 use rift_error::{RiftError, errors};
 
 pub(super) fn slice<'a>(
@@ -321,15 +321,25 @@ fn syntax_matches_source(
     let Ok(source_path) = source_file_path(source) else {
         return false;
     };
-    let source_digest_matches = syntax
-        .source_digest()
-        .is_some_and(|digest| *digest == rift_core::FileDigest::of(text.as_bytes()));
     path == &source_path
         && source
             .language
             .as_ref()
             .is_none_or(|language| language == syntax.language())
-        && source_digest_matches
+        && syntax.parsed_from(rift_syntax::SyntaxSource {
+            path,
+            text,
+            identity: source_identity(source),
+        })
+}
+
+/// The identity key a source's recorded content digest names.
+#[cfg(feature = "collector")]
+pub(super) fn source_identity(source: &DocumentationSource) -> Option<rift_core::FileDigest> {
+    let bytes = data_encoding::HEXLOWER
+        .decode(source.content_digest.0.as_bytes())
+        .ok()?;
+    Some(rift_core::FileDigest::from_bytes(bytes.try_into().ok()?))
 }
 
 /// A validated source set sorted by canonical content identity.
@@ -443,16 +453,12 @@ fn validate_source(source: &DocumentationSource, text: &str) -> Result<(), RiftE
     validate_source_metadata(source)?;
     let size_accepted = text.len() <= DOCUMENTATION_SOURCE_BYTES_CEILING as usize;
     let length_matches = source.byte_length == text.len() as u64;
-    let digest_matches = source.content_digest == content_digest(text.as_bytes());
     match () {
         () if !size_accepted => errors::analysis::documentation_limit_exceeded()
             .field("source_bytes")
             .fail(),
         () if !length_matches => errors::analysis::documentation_range_invalid()
             .field("byte_length")
-            .fail(),
-        () if !digest_matches => errors::analysis::documentation_digest_mismatch()
-            .field("content_digest")
             .fail(),
         () => Ok(()),
     }
@@ -507,7 +513,7 @@ pub(super) fn validate_identity(identity: &DocumentationContentIdentity) -> Resu
         DocumentationSourceIdentity::Project { path } => {
             !path.0.is_empty() && ProjectPath::new(&path.0).is_ok()
         }
-        DocumentationSourceIdentity::Package { unit } => SourceUnitId::parse(&unit.0).is_ok(),
+        DocumentationSourceIdentity::Package { unit } => SourceUnitId::parse(unit.as_str()).is_ok(),
     };
     if !accepted {
         return errors::analysis::documentation_identity_invalid()
@@ -604,10 +610,10 @@ fn validate_selection(source: &DocumentationSource) -> Result<(), RiftError> {
 }
 
 fn validate_package_origin(
-    unit: &rift_protocol::read::SourceUnitId,
+    unit: &rift_protocol::read::SourceAddress,
     source: &DocumentationSource,
 ) -> Result<(), RiftError> {
-    let parsed = SourceUnitId::parse(&unit.0).map_err(|_| {
+    let parsed = SourceUnitId::parse(unit.as_str()).map_err(|_| {
         errors::analysis::documentation_identity_invalid()
             .field("source.unit")
             .error()
@@ -682,7 +688,7 @@ fn validate_format(source: &DocumentationSource) -> Result<(), RiftError> {
 pub(super) fn source_path(identity: &DocumentationContentIdentity) -> Result<String, RiftError> {
     match &identity.source {
         DocumentationSourceIdentity::Project { path } => Ok(path.0.clone()),
-        DocumentationSourceIdentity::Package { unit } => SourceUnitId::parse(&unit.0)
+        DocumentationSourceIdentity::Package { unit } => SourceUnitId::parse(unit.as_str())
             .map(|unit| unit.key().as_str().to_owned())
             .map_err(|_| {
                 errors::analysis::documentation_identity_invalid()
@@ -769,7 +775,7 @@ mod tests {
         DocumentationSourceIdentity, NotebookCell, NotebookCellIdentity, NotebookCellKind,
     };
     use rift_protocol::read::{
-        PackageIdentity, ProjectPath, SourceKind, SourceLocationKind, SourceUnitId, SymbolOrigin,
+        PackageIdentity, ProjectPath, SourceAddress, SourceKind, SourceLocationKind, SymbolOrigin,
         TextRange,
     };
 
@@ -869,10 +875,7 @@ mod tests {
     }
 
     #[test]
-    fn test_source_refuses_digest_length_and_revision_mismatch() {
-        let mut record = source("README.md", "a");
-        record.content_digest = content_digest(b"b");
-        assert_eq!(violation(record, "a"), DocumentationViolation::Digest);
+    fn test_source_refuses_length_and_revision_mismatch() {
         let mut record = source("README.md", "a");
         record.byte_length = 2;
         assert_eq!(violation(record, "a"), DocumentationViolation::Range);
@@ -979,7 +982,10 @@ mod tests {
     fn package_source(text: &str) -> DocumentationSource {
         let mut record = source("README.md", text);
         record.identity.source = DocumentationSourceIdentity::Package {
-            unit: SourceUnitId("rift://source/cargo/beacon/~/README.md".to_owned()),
+            unit: SourceAddress::parse(
+                "rift://source?namespace=cargo&package=beacon&path=README.md",
+            )
+            .expect("source address"),
         };
         record.origin = SymbolOrigin {
             location: Some(SourceLocationKind::Dependency),
@@ -1023,7 +1029,10 @@ mod tests {
         let package = record.origin.package.as_mut().expect("package");
         package.registry = "registry.example:8443/team/api".to_owned();
         record.identity.source = DocumentationSourceIdentity::Package {
-            unit: SourceUnitId("rift://source/cargo/beacon/~/guide.ipynb".to_owned()),
+            unit: SourceAddress::parse(
+                "rift://source?namespace=cargo&package=beacon&path=guide.ipynb",
+            )
+            .expect("source address"),
         };
         record.format = DocumentationSourceFormat::Notebook;
         record.media_type = "application/x-ipynb+json".to_owned();
@@ -1056,18 +1065,12 @@ mod tests {
             violation(other_registry, "cell"),
             DocumentationViolation::Origin
         );
-        let mut wrong_path = record.clone();
-        wrong_path.identity.source = DocumentationSourceIdentity::Package {
-            unit: SourceUnitId("rift://source/cargo/beacon/~/../guide.ipynb".to_owned()),
-        };
-        assert_eq!(
-            violation(wrong_path, "cell"),
-            DocumentationViolation::Identity
-        );
-
         let mut runtime = record.clone();
         runtime.identity.source = DocumentationSourceIdentity::Package {
-            unit: SourceUnitId("rift://source/stdlib/cpython/~/guide.ipynb".to_owned()),
+            unit: SourceAddress::parse(
+                "rift://source?namespace=stdlib&runtime=cpython&path=guide.ipynb",
+            )
+            .expect("source address"),
         };
         runtime.origin.location = Some(SourceLocationKind::Stdlib);
         runtime.origin.package = None;

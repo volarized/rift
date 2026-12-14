@@ -156,7 +156,7 @@ type Scope = (Option<[u64; 2]>, Option<Vec<[u64; 2]>>);
 #[derive(Serialize, Deserialize)]
 struct CapturedFacts {
     language: Language,
-    source_digest: [u8; 32],
+    source_identity: [u8; 32],
     analyzer_digest: String,
     limits: [u64; 3],
     symbols: Vec<CapturedSymbol>,
@@ -171,7 +171,7 @@ impl CapturedFacts {
         let identity = syntax.identity();
         Self {
             language: identity.language.clone(),
-            source_digest: *identity.source_digest.as_bytes(),
+            source_identity: *identity.source_identity.as_bytes(),
             analyzer_digest: identity.analyzer_digest.clone(),
             limits: [
                 identity.limits.source_bytes_max(),
@@ -235,7 +235,7 @@ impl CapturedFacts {
             .map(|limit| usize::try_from(limit).expect("bounded limit"));
         let limits = SyntaxLimits::new(limits[0], limits[1], limits[2]).expect("recorded limits");
         let names = SyntaxNames::new(&self.language).expect("recorded provider");
-        let digest = rift_core::FileDigest::from_bytes(self.source_digest);
+        let digest = rift_core::FileDigest::from_bytes(self.source_identity);
         let facts = SyntaxFacts::from_parts(
             SOURCE,
             limits,
@@ -291,14 +291,14 @@ impl CapturedFacts {
                         })
                         .collect()
                 }),
-                source_digest: digest,
+                source_identity: digest,
                 static_facts: None,
             },
         )
         .expect("checked facts");
         PackageSyntax::new(
             rift_analysis::PackageSyntaxIdentity {
-                source_digest: digest,
+                source_identity: digest,
                 language: self.language,
                 limits,
                 analyzer_digest: self.analyzer_digest,
@@ -350,7 +350,7 @@ fn restored_facts_in_child() {
             restored.publication().revision.to_string(),
             "rift://revision/cargo/beacon@2.0.0"
         );
-        assert!(declaration.unit.0.ends_with("/src/moved.rs"));
+        assert!(declaration.unit.as_str().ends_with("src/moved.rs"));
     }
 }
 

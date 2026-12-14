@@ -1754,7 +1754,7 @@ pub fn caller() -> u8 { child::leaf() }
     .0;
     assert!(publication.declarations.iter().any(|declaration| {
         declaration.symbol.as_str().ends_with("/beacon/child#leaf")
-            && declaration.unit.as_str().ends_with("/src/child.rs")
+            && declaration.unit.as_str().ends_with("src/child.rs")
     }));
     assert!(publication.edges.iter().any(|edge| {
         edge.from.as_str().ends_with("/beacon#caller")
@@ -1801,7 +1801,7 @@ fn package_rust_module_source_contribution_keeps_written_declaration_and_existin
         .iter()
         .find(|row| {
             row.symbol.as_str().ends_with("/beacon/child")
-                && row.unit.as_str().ends_with("/src/child.rs")
+                && row.unit.as_str().ends_with("src/child.rs")
         })
         .expect("whole-file contribution of the accepted module");
     assert_eq!(
@@ -1817,7 +1817,7 @@ fn package_rust_module_source_contribution_keeps_written_declaration_and_existin
     assert!(contribution.source_complete);
     assert!(admitted.declarations.iter().any(|row| {
         row.symbol == contribution.symbol
-            && row.unit.as_str().ends_with("/src/lib.rs")
+            && row.unit.as_str().ends_with("src/lib.rs")
             && row.source == "pub mod child;"
     }));
     assert_eq!(baseline.declarations.len() + 1, admitted.declarations.len());

@@ -31,10 +31,10 @@ fn established_module(
         return None;
     }
     // Selection pairs each file's syntax facts with the bytes they were parsed from, and
-    // the provider recorded the digest of those bytes. Membership by path, the byte
-    // length, and that recorded digest identify the captured source; comparing or
-    // hashing the content again ran over every selected file on every index pass.
-    if syntax.source_digest().is_none()
+    // the provider recorded the identity key of those bytes. Membership by path, the byte
+    // length, and that recorded key identify the captured source; comparing or hashing
+    // the content again ran over every selected file on every index pass.
+    if syntax.source_identity().is_none()
         || captured
             .get(file.path.as_str())
             .is_none_or(|source| source.text().len() != file.source.len())

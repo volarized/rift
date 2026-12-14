@@ -18,7 +18,11 @@ fn typescript_inline_angular_styles_restore_nested_css_syntax_element_names() {
 fn assert_nested_template(shipped: ShippedLanguage) {
     let path = ProjectPath::new("component.ts").expect("source path");
     let text = "// 灯\nimport {Component} from '@angular/core'; function open(): number { return 1; } @Component({template:`<style>.beacon { color:red; }</style><script>const lamp = 1;</script>`}) class Beacon {}";
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let limits = SyntaxLimits::default();
     let raw = shipped
         .definition()
@@ -37,7 +41,7 @@ fn assert_nested_template(shipped: ShippedLanguage) {
         append_angular_templates(source, limits, &raw, &ranges).expect("nested template syntax");
     assert_eq!(document.language(), &shipped.language());
     assert_eq!(
-        document.source_digest(),
+        document.source_identity(),
         Some(&FileDigest::of(text.as_bytes()))
     );
     assert!(
@@ -109,7 +113,7 @@ fn captured_parts(text: &str, document: &SyntaxDocument) -> SyntaxFactsParts {
         macro_invocations: document.facts().macro_invocations().map(<[_]>::to_vec),
         scope: document.facts().scope().map(<[_]>::to_vec),
         static_facts: document.facts().static_facts().cloned(),
-        source_digest: FileDigest::of(text.as_bytes()),
+        source_identity: FileDigest::of(text.as_bytes()),
     }
 }
 
@@ -182,7 +186,11 @@ fn unshadowed_nested_component_import_preserves_template_ownership() {
 
 fn assert_component_count(text: &str, count: usize) {
     let path = ProjectPath::new("component.ts").expect("source path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let document = ShippedLanguage::TypeScript
         .definition()
         .syntax_provider()
@@ -202,7 +210,11 @@ fn assert_component_count(text: &str, count: usize) {
 fn quoted_component_template_keys_keep_import_ownership_and_original_ranges() {
     let text = r#"import {Component} from '@angular/core'; @Component({'template':'<p>{{title}}</p>', "templateUrl": './beacon.html'}) class Beacon {}"#;
     let path = ProjectPath::new("component.ts").expect("source path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     for shipped in [ShippedLanguage::TypeScript, ShippedLanguage::TypeScriptTsx] {
         let document = shipped
             .definition()

@@ -24,7 +24,7 @@ pub(crate) fn document(
         symbols,
         tree.root_node().has_error(),
     )
-    .with_source_witness(source.text)
+    .with_source_witness(source)
     .with_syntax_limits(limits))
 }
 

@@ -1152,141 +1152,172 @@ mod tests {
     #[tokio::test]
     async fn a_refused_input_does_not_schedule_itself_again_and_restore_recovers()
     -> Result<(), Box<dyn std::error::Error>> {
-        let directory = pinned_workspace()?;
-        let original = "pub fn old() {}\n";
-        std::fs::write(directory.path().join("lib.rs"), original)?;
-        let (context, _invalidations) = stable_context(directory.path())?;
-        let mut background = BackgroundValidation::new(&ServerConfiguration::default());
-        std::fs::write(directory.path().join("lib.rs"), "pub fn moved() {}\n")?;
-        background.validate(&context).await?;
-        let epoch = context.validation.observed_epoch();
-        let refusal = errors::index::workspace_too_many_files()
-            .path(directory.path().join("lib.rs"))
-            .field("source.files")
-            .observed(2_usize)
-            .maximum(1_usize)
-            .error();
-        let rendered = refusal.to_string();
-        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
-        super::super::publish_rebuild_failure(&context, epoch, refusal).await;
-        let records = drain.queued_records();
-        let failed = records
-            .iter()
-            .find(|record| record.message() == "index rebuild failed")
-            .ok_or("rebuild refusal record")?;
-        let fields: serde_json::Value = serde_json::from_str(failed.fields())?;
-        assert_eq!(fields["error"], rendered);
-        assert!(rendered.contains("source.files"), "{rendered}");
-        assert!(rendered.contains("observed 2"), "{rendered}");
-        assert!(context.published.read().await.failure.is_some());
-        for _ in 0..3 {
+        for tracked in [false, true] {
+            let directory = pinned_workspace()?;
+            let original = "pub fn old() {}\n";
+            std::fs::write(directory.path().join("lib.rs"), original)?;
+            if tracked {
+                rift_history::fixture::init(directory.path());
+                rift_history::fixture::commit_all(directory.path(), "track original source");
+            }
+            let (context, _invalidations) = stable_context(directory.path())?;
+            let mut background = BackgroundValidation::new(&ServerConfiguration::default());
+            std::fs::write(directory.path().join("lib.rs"), "pub fn moved() {}\n")?;
             background.validate(&context).await?;
-            assert_eq!(
-                context.validation.observed_epoch(),
-                epoch,
-                "unchanged refused input owes no new rebuild"
+            let epoch = context.validation.observed_epoch();
+            let refusal = errors::index::workspace_too_many_files()
+                .path(directory.path().join("lib.rs"))
+                .field("source.files")
+                .observed(2_usize)
+                .maximum(1_usize)
+                .error();
+            let rendered = refusal.to_string();
+            let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+            super::super::publish_rebuild_failure(&context, epoch, refusal).await;
+            let records = drain.queued_records();
+            let failed = records
+                .iter()
+                .find(|record| record.message() == "index rebuild failed")
+                .ok_or("rebuild refusal record")?;
+            let fields: serde_json::Value = serde_json::from_str(failed.fields())?;
+            assert_eq!(fields["error"], rendered);
+            assert!(rendered.contains("source.files"), "{rendered}");
+            assert!(rendered.contains("observed 2"), "{rendered}");
+            assert!(context.published.read().await.failure.is_some());
+            for _ in 0..3 {
+                background.validate(&context).await?;
+                assert_eq!(
+                    context.validation.observed_epoch(),
+                    epoch,
+                    "unchanged refused input owes no new rebuild"
+                );
+            }
+            std::fs::write(directory.path().join("lib.rs"), original)?;
+            background.validate(&context).await?;
+            assert!(
+                context.validation.observed_epoch() > epoch,
+                "restored input resumes preparation without a watcher event"
             );
+            let request = context.validation.take_pending();
+            let outcome = super::super::rebuild_workspace(
+                &context,
+                request,
+                super::super::workspace_capture(),
+            )
+            .await?;
+            assert_eq!(
+                outcome,
+                if tracked {
+                    super::super::RebuildOutcome::Unchanged
+                } else {
+                    super::super::RebuildOutcome::Published
+                }
+            );
+            assert!(context.published.read().await.failure.is_none());
         }
-        std::fs::write(directory.path().join("lib.rs"), original)?;
-        background.validate(&context).await?;
-        assert!(
-            context.validation.observed_epoch() > epoch,
-            "restored input resumes preparation without a watcher event"
-        );
-        let request = context.validation.take_pending();
-        let outcome =
-            super::super::rebuild_workspace(&context, request, super::super::workspace_capture())
-                .await?;
-        assert_eq!(outcome, super::super::RebuildOutcome::Unchanged);
-        assert!(context.published.read().await.failure.is_none());
         Ok(())
     }
 
     #[tokio::test]
     async fn failed_rebuild_recovers_after_byte_identical_restore_without_a_watcher_event()
     -> Result<(), Box<dyn std::error::Error>> {
-        let directory = pinned_workspace()?;
-        let original = "pub fn old() {}\n";
-        std::fs::write(directory.path().join("lib.rs"), original)?;
-        let (context, _invalidations) = stable_context(directory.path())?;
-        let current = context.published.read().await.snapshot().0;
-        let original_reads = Arc::clone(&current.reads);
-        std::fs::write(directory.path().join("lib.rs"), "pub fn moved() {}\n")?;
-        let epoch = context
-            .validation
-            .observe_paths([rift_core::ProjectPath::new("lib.rs")?])?;
-        let request = context.validation.take_pending();
-        let error = super::super::rebuild_workspace(
-            &context,
-            request,
-            |_root: &std::path::Path,
-             _limits: rift_index::WorkspaceIndexLimits,
-             _request: &super::super::RebuildRequest| {
-                errors::server::read_unavailable()
-                    .operation("workspace capture")
-                    .detail("forced capture failure")
-                    .fail()
-            },
-        )
-        .await
-        .expect_err("the capture failure must be recorded");
-        assert!(
-            context
-                .published
-                .write()
-                .await
-                .record_failure(epoch, epoch, error)
-        );
-        std::fs::write(directory.path().join("lib.rs"), original)?;
-        let mut background = BackgroundValidation::new(&ServerConfiguration::default());
-        background.validate(&context).await?;
-        let request = context.validation.take_pending();
-        assert_eq!(
-            super::super::rebuild_workspace(&context, request, super::super::workspace_capture())
+        for tracked in [false, true] {
+            let directory = pinned_workspace()?;
+            let original = "pub fn old() {}\n";
+            std::fs::write(directory.path().join("lib.rs"), original)?;
+            if tracked {
+                rift_history::fixture::init(directory.path());
+                rift_history::fixture::commit_all(directory.path(), "track original source");
+            }
+            let (context, _invalidations) = stable_context(directory.path())?;
+            let current = context.published.read().await.snapshot().0;
+            let original_reads = Arc::clone(&current.reads);
+            std::fs::write(directory.path().join("lib.rs"), "pub fn moved() {}\n")?;
+            let epoch = context
+                .validation
+                .observe_paths([rift_core::ProjectPath::new("lib.rs")?])?;
+            let request = context.validation.take_pending();
+            let error = super::super::rebuild_workspace(
+                &context,
+                request,
+                |_root: &std::path::Path,
+                 _limits: rift_index::WorkspaceIndexLimits,
+                 _request: &super::super::RebuildRequest| {
+                    errors::server::read_unavailable()
+                        .operation("workspace capture")
+                        .detail("forced capture failure")
+                        .fail()
+                },
+            )
+            .await
+            .expect_err("the capture failure must be recorded");
+            assert!(
+                context
+                    .published
+                    .write()
+                    .await
+                    .record_failure(epoch, epoch, error)
+            );
+            std::fs::write(directory.path().join("lib.rs"), original)?;
+            let mut background = BackgroundValidation::new(&ServerConfiguration::default());
+            background.validate(&context).await?;
+            let request = context.validation.take_pending();
+            assert_eq!(
+                super::super::rebuild_workspace(
+                    &context,
+                    request,
+                    super::super::workspace_capture()
+                )
                 .await?,
-            super::super::RebuildOutcome::Unchanged
-        );
-        let (current, failure) = context.published.read().await.snapshot();
-        assert!(
-            failure.is_none(),
-            "a restored tree clears its recorded failure"
-        );
-        assert!(
-            Arc::ptr_eq(&current.reads, &original_reads),
-            "byte-identical recovery derives no syntax or documentation"
-        );
-        let super::super::WorkspaceCandidate::Stable {
-            published: cold, ..
-        } = super::super::build_workspace_candidate(
-            directory.path(),
-            context.limits,
-            &super::super::RebuildRequest::initial(current.epoch),
-        )?
-        else {
-            return Err("stable cold fixture required".into());
-        };
-        assert_eq!(
-            current.reads.workspace_index().held_bytes(),
-            cold.reads.workspace_index().held_bytes()
-        );
-        let mut current_map = current.reads.workspace_map();
-        let cold_map = cold.reads.workspace_map();
-        current_map.revision = cold_map.revision.clone();
-        assert_eq!(current_map, cold_map);
-        assert_eq!(
-            current.reads.index_documents(),
-            cold.reads.index_documents()
-        );
-        assert_eq!(
-            current.reads.documentation_snapshot().index(),
-            cold.reads.documentation_snapshot().index()
-        );
-        background.validate(&context).await?;
-        assert_eq!(
-            context.validation.observed_epoch(),
-            current.epoch,
-            "an unchanged healthy tick owes no recovery"
-        );
+                if tracked {
+                    super::super::RebuildOutcome::Unchanged
+                } else {
+                    super::super::RebuildOutcome::Published
+                }
+            );
+            let (current, failure) = context.published.read().await.snapshot();
+            assert!(
+                failure.is_none(),
+                "a restored tree clears its recorded failure"
+            );
+            assert_eq!(
+                Arc::ptr_eq(&current.reads, &original_reads),
+                tracked,
+                "a tracked restore reuses its blob; an untracked restore republishes its stat key"
+            );
+            let super::super::WorkspaceCandidate::Stable {
+                published: cold, ..
+            } = super::super::build_workspace_candidate(
+                directory.path(),
+                context.limits,
+                &super::super::RebuildRequest::initial(current.epoch),
+            )?
+            else {
+                return Err("stable cold fixture required".into());
+            };
+            assert_eq!(
+                current.reads.workspace_index().held_bytes(),
+                cold.reads.workspace_index().held_bytes()
+            );
+            let mut current_map = current.reads.workspace_map();
+            let cold_map = cold.reads.workspace_map();
+            current_map.revision = cold_map.revision.clone();
+            assert_eq!(current_map, cold_map);
+            assert_eq!(
+                current.reads.index_documents(),
+                cold.reads.index_documents()
+            );
+            assert_eq!(
+                current.reads.documentation_snapshot().index(),
+                cold.reads.documentation_snapshot().index()
+            );
+            background.validate(&context).await?;
+            assert_eq!(
+                context.validation.observed_epoch(),
+                current.epoch,
+                "an unchanged healthy tick owes no recovery"
+            );
+        }
         Ok(())
     }
 

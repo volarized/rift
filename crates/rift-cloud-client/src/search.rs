@@ -162,7 +162,7 @@ mod tests {
             "package": {"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"},
             "symbol": {"fqdn": "rift://symbol/local/~/rust/demo/parse", "language": "rust",
                 "name": "parse", "kind": "function"},
-            "unit": "rift://source/cargo/demo/~/src/lib.rs",
+            "unit": "rift://source?namespace=cargo&package=demo&path=src/lib.rs",
             "range": {"start": 0, "end": 4}, "line": 1,
             "contributing_fields": ["qualified_name"], "match_class": "qualified_exact",
             "qualified_name": "demo"

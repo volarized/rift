@@ -80,7 +80,7 @@ pub struct StaticUsage<'a> {
     pub binding: &'a rift_core::DeclarationBinding,
     /// Byte range of the target token in the source.
     pub range: rift_syntax::ByteRange,
-    /// Exact captured source digest.
+    /// Identity key of the captured source.
     pub digest: rift_core::FileDigest,
     /// Role the resolver established at the source token.
     pub role: rift_core::ReferenceRole,
@@ -775,7 +775,7 @@ impl WorkspaceSemantics {
             .map(|occurrence| StaticUsage {
                 binding: &occurrence.binding,
                 range: occurrence.callee_range,
-                digest: occurrence.source_digest,
+                digest: occurrence.source_identity,
                 role: occurrence.role,
                 target_source: occurrence.target_binding.as_ref(),
                 target_revision: None,
@@ -794,7 +794,7 @@ impl WorkspaceSemantics {
                 StaticUsage {
                     binding: &occurrence.binding,
                     range: occurrence.callee_range,
-                    digest: occurrence.source_digest,
+                    digest: occurrence.source_identity,
                     role: occurrence.role,
                     target_source: occurrence.target_binding.as_ref(),
                     target_revision: occurrence.target_revision.as_ref(),
@@ -1065,6 +1065,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "pub fn beacon() {}\n",
+                    identity: Some(rift_core::FileDigest::of("pub fn beacon() {}\n".as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -1084,6 +1085,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: &text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )

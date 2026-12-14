@@ -4949,9 +4949,8 @@ async fn prepare_initial_workspace_steps(
             operation = "index.build",
             total,
             taken = initial.preparation.files_taken_from_peer(),
-            equal = initial.preparation.files_equal_to_peer(),
             "index prepared beside another checkout of the repository; taken counts the \
-             files whose bytes were not read, equal the files read and found unchanged"
+             files whose bytes were not read"
         );
     }
     let current = Arc::clone(&read_published(&context.published).await.current);
@@ -9204,28 +9203,46 @@ pub(crate) mod tests {
     #[test]
     fn executable_only_observation_advances_workspace_state() -> TestResult {
         use std::os::unix::fs::PermissionsExt as _;
-        let directory = tempfile::tempdir()?;
-        let root = directory.path();
-        let path = ProjectPath::new("lib.rs")?;
-        let absolute = root.join(path.as_str());
-        let bytes = b"pub fn beacon() {}\n";
-        fs::write(&absolute, bytes)?;
-        fs::set_permissions(&absolute, fs::Permissions::from_mode(0o644))?;
-        let before = stable_candidate(root, 0)?;
+        for tracked in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path();
+            let path = ProjectPath::new("lib.rs")?;
+            let absolute = root.join(path.as_str());
+            let bytes = b"pub fn beacon() {}\n";
+            fs::write(&absolute, bytes)?;
+            fs::set_permissions(&absolute, fs::Permissions::from_mode(0o644))?;
+            if tracked {
+                rift_history::fixture::init(root);
+                rift_history::fixture::commit_all(root, "track non-executable source");
+            }
+            let before = stable_candidate(root, 0)?;
 
-        fs::set_permissions(&absolute, fs::Permissions::from_mode(0o755))?;
-        let (after, changes) = rebuilt_naming(root, &before, &path)?;
-        assert_eq!(changed_paths(&changes), Some(vec!["lib.rs".to_owned()]));
-        assert_ne!(before.revision, after.revision);
-        assert_eq!(
-            before.reads.file_digest(&path),
-            after.reads.file_digest(&path)
-        );
-        assert_ne!(
-            after.reads.file_state_digest(&path),
-            before.reads.file_state_digest(&path),
-            "the executable bit moves the file's state key"
-        );
+            fs::set_permissions(&absolute, fs::Permissions::from_mode(0o755))?;
+            let (after, changes) = rebuilt_naming(root, &before, &path)?;
+            assert_eq!(changed_paths(&changes), Some(vec!["lib.rs".to_owned()]));
+            assert_ne!(before.revision, after.revision);
+            assert_eq!(
+                before.reads.file_digest(&path) == after.reads.file_digest(&path),
+                tracked,
+                "tracked bytes retain their blob key; an untracked stat move rekeys"
+            );
+            for published in [&before, &after] {
+                assert_eq!(
+                    published
+                        .reads
+                        .workspace_index()
+                        .text_files()
+                        .find(|file| file.path() == &path)
+                        .map(rift_index::TextSourceFile::content),
+                    Some("pub fn beacon() {}\n")
+                );
+            }
+            assert_ne!(
+                after.reads.file_state_digest(&path),
+                before.reads.file_state_digest(&path),
+                "the executable bit moves the file's state key"
+            );
+        }
         Ok(())
     }
 

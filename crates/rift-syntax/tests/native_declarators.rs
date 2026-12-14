@@ -11,7 +11,14 @@ fn native_function_prototypes_and_nested_pointer_declarations_keep_distinct_kind
         let document = shipped
             .definition()
             .syntax_provider()
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("native declarations");
         assert!(!document.has_errors());
         for (name, kind) in [
@@ -40,7 +47,14 @@ fn cpp_method_prototypes_and_function_references_keep_distinct_kinds() {
     let document = ShippedLanguage::Cpp
         .definition()
         .syntax_provider()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("C++ declarations");
     assert!(!document.has_errors());
     for (name, kind) in [
@@ -66,7 +80,14 @@ fn every_native_declarator_in_one_declaration_preserves_its_name() {
         let document = shipped
             .definition()
             .syntax_provider()
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("native declarations");
         assert!(!document.has_errors());
         for (name, kind) in [
@@ -107,7 +128,14 @@ fn cython_multiple_names_exclude_initializer_references() {
     let document = ShippedLanguage::Cython
         .definition()
         .syntax_provider()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("Cython declarations");
     assert!(!document.has_errors());
     for name in ["first", "second", "third", "fourth"] {
@@ -149,7 +177,14 @@ fn qualified_cpp_prototype_and_cython_pointer_keep_declaration_and_name_ranges()
         let document = shipped
             .definition()
             .syntax_provider()
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("native declarations");
         assert!(!document.has_errors());
         assert_eq!(document.symbols().len(), expected.len());
@@ -184,6 +219,7 @@ fn wide_native_declarations_keep_every_name_without_cross_parse_state() {
                 SyntaxSource {
                     path: &path,
                     text: &text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -199,6 +235,9 @@ fn wide_native_declarations_keep_every_name_without_cross_parse_state() {
                 SyntaxSource {
                     path: &path,
                     text: "int open(void), close(void);",
+                    identity: Some(rift_core::FileDigest::of(
+                        "int open(void), close(void);".as_bytes(),
+                    )),
                 },
                 SyntaxLimits::default(),
             )

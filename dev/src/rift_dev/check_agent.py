@@ -87,7 +87,14 @@ async def check_embedded_references(client: Client, root: Path) -> None:
         for row in bindings(answer)
     ]
     require(
-        ranges == [("rift://source/project/service.py", call, call + len(b"serve"))],
+        ranges
+        == [
+            (
+                "rift://source?namespace=local&path=service.py",
+                call,
+                call + len(b"serve"),
+            )
+        ],
         f"usage differs from authored range: {answer}",
     )
     require(original == PYTHON_SOURCE.encode(), "reference read changed source bytes")

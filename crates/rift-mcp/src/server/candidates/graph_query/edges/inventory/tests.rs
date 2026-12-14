@@ -1,5 +1,5 @@
 use super::*;
-use rift_protocol::read::{SourceUnitId, SourceUnitSpan, TextRange};
+use rift_protocol::read::{SourceAddress, SourceUnitSpan, TextRange};
 
 #[test]
 fn only_readiness_refusals_skip_live_inventory_validation() -> Result<(), RiftError> {
@@ -144,7 +144,8 @@ fn references() -> (SymbolFqdn, Vec<QueryOccurrence>) {
             target: target.clone(),
             enclosing: Some(caller.clone()),
             source: SourceUnitSpan {
-                unit: SourceUnitId("rift://source/project/lib.rs".to_owned()),
+                unit: SourceAddress::parse("rift://source?namespace=local&path=lib.rs")
+                    .expect("source address"),
                 range: TextRange {
                     start,
                     end: start + 6,

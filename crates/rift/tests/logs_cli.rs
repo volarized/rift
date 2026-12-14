@@ -578,7 +578,7 @@ async fn repository_beacon(
           ?symbol a :Symbol; :name "beacon"; :name ?name; :kind ?kind;
             :language ?language; :revision ?revision .
           ?syntax_element :of ?symbol; :index 0; :source ?source;
-            :range [ :unit <rift://source/project/lib.rs>; :start ?start; :end ?end ] .
+            :range [ :unit <rift://source?namespace=local&path=lib.rs>; :start ?start; :end ?end ] .
           FILTER(?language = "rust")
         }
     "#}),

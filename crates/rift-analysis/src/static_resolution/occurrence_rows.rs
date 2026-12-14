@@ -401,7 +401,7 @@ mod tests {
                     .expect("target"),
             ),
             target_binding: None,
-            source_digest: FileDigest::of(b"contents"),
+            source_identity: FileDigest::of(b"contents"),
             callee_range: ByteRange { start, end },
             role: ReferenceRole::Read,
             edge_from: None,

@@ -18,7 +18,14 @@ fn source_file(path: &str, text: &str) -> IndexedFile {
     let extension = path.as_str().rsplit_once('.').expect("source extension").1;
     let syntax = registry::provider_for_extension(extension)
         .expect("syntax provider")
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("source syntax");
     IndexedFile::new(
         path,
@@ -56,7 +63,7 @@ fn project_with_edges(
     let language = Language::from_identity_segment("javascript").expect("JavaScript language");
     let sources = files
         .iter()
-        .map(|file| PackageSource::new(file.path(), file.source()))
+        .map(|file| PackageSource::new(file.path(), file.source()).with_identity(file.digest()))
         .collect::<Vec<_>>();
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
@@ -126,14 +133,18 @@ fn rust_namespace_reuses_checked_inputs_across_ecmascript_edits() {
     let before = source_file("index.ts", "export function initial() {}");
     let after = source_file("index.ts", "export function updated() {}");
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let original = [PackageSource::new(
-        &manifest,
-        "[package]\nname = 'first'\nversion = '0.1.0'",
-    )];
-    let changed = [PackageSource::new(
-        &manifest,
-        "[package]\nname = 'second'\nversion = '0.1.0'",
-    )];
+    let original = [
+        PackageSource::new(&manifest, "[package]\nname = 'first'\nversion = '0.1.0'")
+            .with_identity(rift_core::FileDigest::of(
+                "[package]\nname = 'first'\nversion = '0.1.0'".as_bytes(),
+            )),
+    ];
+    let changed = [
+        PackageSource::new(&manifest, "[package]\nname = 'second'\nversion = '0.1.0'")
+            .with_identity(rift_core::FileDigest::of(
+                "[package]\nname = 'second'\nversion = '0.1.0'".as_bytes(),
+            )),
+    ];
     let first = project_with_metadata(&[&lib, &helper, &before], &original, 1, None);
     let warm = project_with_metadata(&[&lib, &helper, &after], &original, 2, Some(&first));
     let cold = project_with_metadata(&[&lib, &helper, &after], &original, 2, None);
@@ -224,7 +235,8 @@ fn removed_units_drop_their_definitions_and_only_the_original_publication_can_ca
     assert_eq!(next.edges(), fresh.edges());
 
     let language = Language::from_identity_segment("javascript").expect("language");
-    let sources = [PackageSource::new(stable.path(), stable.source())];
+    let sources =
+        [PackageSource::new(stable.path(), stable.source()).with_identity(stable.digest())];
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
         &language,
@@ -272,6 +284,7 @@ fn unchanged_document_anchors_are_shared_only_under_the_captured_owner() {
         path: document.path(),
         source: document.source(),
         syntax: document.syntax(),
+        identity: document.digest(),
     };
     let other = SymbolNamespace::NamedLocal {
         name: "other".into(),
@@ -340,7 +353,8 @@ fn unchanged_admitted_files_share_placements_and_facts_across_held_revisions() {
     assert!(first_bytes > 0 && second_bytes > 0 && third_bytes > 0);
     assert!(third_bytes < cold.get_heap_size_with_tracker(StandardTracker::new()).0);
     let bounded_files = [&stable, &old];
-    let sources = bounded_files.map(|f| PackageSource::new(f.path(), f.source()));
+    let sources =
+        bounded_files.map(|f| PackageSource::new(f.path(), f.source()).with_identity(f.digest()));
     let language = Language::from_identity_segment("javascript").expect("language");
     let namespace = ModulePlacementInput::project(
         &SymbolNamespace::Local,
@@ -381,12 +395,16 @@ fn unsupported_rust_use_keeps_independent_static_calls() {
         "function leaf() {} export function run() { leaf(); }",
     );
     let files = [&rust, &typescript];
-    let sources = files.map(|file| PackageSource::new(file.path(), file.source()));
+    let sources = files
+        .map(|file| PackageSource::new(file.path(), file.source()).with_identity(file.digest()));
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
     let metadata = [PackageSource::new(
         &manifest,
         "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n",
-    )];
+    )
+    .with_identity(rift_core::FileDigest::of(
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n".as_bytes(),
+    ))];
     let language = Language::from_identity_segment("typescript").expect("TypeScript language");
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
@@ -499,9 +517,21 @@ fn static_call_targets_follow_edits_and_held_views_keep_original_occurrences() {
     let edited_view = static_project(&[&edited, &moved_target], 8, Some(&original_view));
     let cold_view = static_project(&[&edited, &moved_target], 8, None);
     for (view, source, expected) in [
-        (&original_view, &original, "rift://source/project/jobs.mjs"),
-        (&edited_view, &edited, "rift://source/project/tasks.mjs"),
-        (&cold_view, &edited, "rift://source/project/tasks.mjs"),
+        (
+            &original_view,
+            &original,
+            "rift://source?namespace=local&path=jobs.mjs",
+        ),
+        (
+            &edited_view,
+            &edited,
+            "rift://source?namespace=local&path=tasks.mjs",
+        ),
+        (
+            &cold_view,
+            &edited,
+            "rift://source?namespace=local&path=tasks.mjs",
+        ),
     ] {
         let call = view
             .static_occurrences()
@@ -516,7 +546,7 @@ fn static_call_targets_follow_edits_and_held_views_keep_original_occurrences() {
             expected
         );
         assert_eq!(
-            call.source_digest,
+            call.source_identity,
             FileDigest::of(source.source().as_bytes())
         );
     }
@@ -565,7 +595,8 @@ fn normal_captured_edit_shares_unchanged_primary_rows_and_keeps_usages_current()
         .expect("portable row")
         .into();
     let files = [&caller, &target, &edited];
-    let sources = files.map(|file| PackageSource::new(file.path(), file.source()));
+    let sources = files
+        .map(|file| PackageSource::new(file.path(), file.source()).with_identity(file.digest()));
     let language = Language::from_identity_segment("javascript").expect("language");
     let namespace = ModulePlacementInput::project(
         &SymbolNamespace::Local,
@@ -647,7 +678,7 @@ fn normal_captured_edit_shares_unchanged_primary_rows_and_keeps_usages_current()
 #[test]
 fn changed_captured_metadata_changes_identity_without_changing_source_or_history() {
     let file = source();
-    let sources = [PackageSource::new(file.path(), file.source())];
+    let sources = [PackageSource::new(file.path(), file.source()).with_identity(file.digest())];
     let metadata_path = ProjectPath::new("Cargo.toml").expect("metadata path");
     let language = Language::from_identity_segment("rust").expect("Rust language");
     let owner = SymbolNamespace::Local;
@@ -655,7 +686,8 @@ fn changed_captured_metadata_changes_identity_without_changing_source_or_history
     let mut old_identity = None;
     for (revision, name) in [(7, "beacon"), (8, "compass")] {
         let metadata = format!("[package]\nname='{name}'\nversion='1.0.0'\n");
-        let context = [PackageSource::new(&metadata_path, &metadata)];
+        let context = [PackageSource::new(&metadata_path, &metadata)
+            .with_identity(rift_core::FileDigest::of(metadata.as_bytes()))];
         let input = ModulePlacementInput::project(
             &owner,
             &language,
@@ -715,12 +747,15 @@ fn changed_captured_metadata_changes_identity_without_changing_source_or_history
 #[test]
 fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_history() {
     let file = source();
-    let sources = [PackageSource::new(file.path(), file.source())];
+    let sources = [PackageSource::new(file.path(), file.source()).with_identity(file.digest())];
     let metadata_path = ProjectPath::new("Cargo.toml").expect("metadata path");
     let context = [PackageSource::new(
         &metadata_path,
         "[package]\nname='beacon'\nversion='1.0.0'\n",
-    )];
+    )
+    .with_identity(rift_core::FileDigest::of(
+        "[package]\nname='beacon'\nversion='1.0.0'\n".as_bytes(),
+    ))];
     let language = Language::from_identity_segment("rust").expect("Rust language");
     for owner in [
         SymbolNamespace::Local,
@@ -759,7 +794,7 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
                     .expect("physical source")
                     .unit()
                     .to_string(),
-                "rift://source/project/src/lib.rs"
+                "rift://source?namespace=local&path=src/lib.rs"
             );
         }
         let input = ModulePlacementInput::project(
@@ -802,7 +837,8 @@ fn captured_source_membership_mismatch_and_duplicate_documents_refuse() {
     let file = source();
     let owner = SymbolNamespace::Local;
     let language = Language::from_identity_segment("rust").expect("Rust language");
-    let changed = [PackageSource::new(file.path(), "pub fn changed() {}")];
+    let changed = [PackageSource::new(file.path(), "pub fn changed() {}")
+        .with_identity(rift_core::FileDigest::of("pub fn changed() {}".as_bytes()))];
     let input = ModulePlacementInput::project(
         &owner,
         &language,
@@ -815,7 +851,7 @@ fn captured_source_membership_mismatch_and_duplicate_documents_refuse() {
     assert!(
         WorkspaceSemantics::build_captured_project_facts(input, &[&file], 16, 16, 7, None).is_err()
     );
-    let sources = [PackageSource::new(file.path(), file.source())];
+    let sources = [PackageSource::new(file.path(), file.source()).with_identity(file.digest())];
     let input = ModulePlacementInput::project(
         &owner,
         &language,
@@ -945,16 +981,26 @@ fn a_body_edit_keeps_the_rust_preparation_and_equals_cold() {
     let paths = ["Cargo.toml", "a/Cargo.toml", "b/Cargo.toml"]
         .map(|path| ProjectPath::new(path).expect("manifest path"));
     let manifests = [
-        PackageSource::new(&paths[0], "[workspace]\nmembers = [\"a\", \"b\"]\n"),
+        PackageSource::new(&paths[0], "[workspace]\nmembers = [\"a\", \"b\"]\n").with_identity(
+            rift_core::FileDigest::of("[workspace]\nmembers = [\"a\", \"b\"]\n".as_bytes()),
+        ),
         PackageSource::new(
             &paths[1],
             "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        ),
+        )
+        .with_identity(rift_core::FileDigest::of(
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".as_bytes(),
+        )),
         PackageSource::new(
             &paths[2],
             "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
              [dependencies]\na = { path = \"../a\" }\n",
-        ),
+        )
+        .with_identity(rift_core::FileDigest::of(
+            ("[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\na = { path = \"../a\" }\n")
+                .as_bytes(),
+        )),
     ];
     let library = source_file("a/src/lib.rs", LIBRARY);
     let caller = source_file(
@@ -1317,9 +1363,12 @@ fn warm_publications_equal_cold_builds_across_edits_additions_removals_and_manif
         let mut previous: Option<WorkspaceSemantics> = None;
         for (step, (files, crate_manifest, package_manifest)) in steps.iter().enumerate() {
             let metadata = [
-                PackageSource::new(&cargo, crate_manifest),
-                PackageSource::new(&package, package_manifest),
-                PackageSource::new(&tsconfig, tsconfig_text),
+                PackageSource::new(&cargo, crate_manifest)
+                    .with_identity(rift_core::FileDigest::of(crate_manifest.as_bytes())),
+                PackageSource::new(&package, package_manifest)
+                    .with_identity(rift_core::FileDigest::of(package_manifest.as_bytes())),
+                PackageSource::new(&tsconfig, tsconfig_text)
+                    .with_identity(rift_core::FileDigest::of(tsconfig_text.as_bytes())),
             ];
             let revision = u64::try_from(step).expect("step") + 1;
             let at = format!("step {step} with {edges_max} edges");
@@ -1393,11 +1442,14 @@ fn a_configuration_flag_change_with_the_same_files_equals_its_cold_build() {
     let metadata = [PackageSource::new(
         &manifest,
         "[package]\nname = 'first'\nversion = '0.1.0'\n[features]\nprimary = []\n",
-    )];
+    )
+    .with_identity(rift_core::FileDigest::of(
+        "[package]\nname = 'first'\nversion = '0.1.0'\n[features]\nprimary = []\n".as_bytes(),
+    ))];
     let language = Language::from_identity_segment("rust").expect("Rust language");
     let sources = files
         .iter()
-        .map(|file| PackageSource::new(file.path(), file.source()))
+        .map(|file| PackageSource::new(file.path(), file.source()).with_identity(file.digest()))
         .collect::<Vec<_>>();
     let project = |flags: &[&str], revision, previous: Option<&WorkspaceSemantics>| {
         let input = ModulePlacementInput::project(
@@ -1472,10 +1524,12 @@ fn carried_late_rust_passes_keep_the_calls_an_extern_alias_recovers() {
     let before = source_file("index.ts", "export function initial() {}");
     let after = source_file("index.ts", "export function updated() {}");
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [PackageSource::new(
-        &manifest,
-        "[package]\nname = 'first'\nversion = '0.1.0'",
-    )];
+    let metadata = [
+        PackageSource::new(&manifest, "[package]\nname = 'first'\nversion = '0.1.0'")
+            .with_identity(rift_core::FileDigest::of(
+                "[package]\nname = 'first'\nversion = '0.1.0'".as_bytes(),
+            )),
+    ];
     let first = project_with_metadata(&[&lib, &helper, &before], &metadata, 1, None);
     let warm = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, Some(&first));
     let cold = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, None);
@@ -1512,10 +1566,12 @@ fn carried_rust_namespaces_past_their_recorded_work_resolve_without_the_carry() 
     let before = source_file("index.ts", "export function initial() {}");
     let after = source_file("index.ts", "export function updated() {}");
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [PackageSource::new(
-        &manifest,
-        "[package]\nname = 'first'\nversion = '0.1.0'",
-    )];
+    let metadata = [
+        PackageSource::new(&manifest, "[package]\nname = 'first'\nversion = '0.1.0'")
+            .with_identity(rift_core::FileDigest::of(
+                "[package]\nname = 'first'\nversion = '0.1.0'".as_bytes(),
+            )),
+    ];
     let mut first = project_with_metadata(&[&lib, &helper, &before], &metadata, 1, None);
     // `src/lib.rs` runs again and builds the namespaces, which cannot fit no work.
     let held = Arc::get_mut(
@@ -1567,10 +1623,12 @@ fn carried_rust_namespaces_are_built_when_a_rust_file_pass_runs_again() {
     let before = source_file("index.ts", "export function initial() {}");
     let after = source_file("index.ts", "export function updated() {}");
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [PackageSource::new(
-        &manifest,
-        "[package]\nname = 'first'\nversion = '0.1.0'",
-    )];
+    let metadata = [
+        PackageSource::new(&manifest, "[package]\nname = 'first'\nversion = '0.1.0'")
+            .with_identity(rift_core::FileDigest::of(
+                "[package]\nname = 'first'\nversion = '0.1.0'".as_bytes(),
+            )),
+    ];
     let mut first = project_with_metadata(&[&lib, &helper, &before], &metadata, 1, None);
     // Without its held primary result, `src/lib.rs` runs again and reads the namespaces.
     Arc::get_mut(

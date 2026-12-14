@@ -911,7 +911,7 @@ fn symbol_json(package: &str, suffix: &str) -> serde_json::Value {
 fn search_hit_json(package: &str, suffix: &str) -> serde_json::Value {
     serde_json::json!({
         "package":package_json(package), "symbol":symbol_json(package, suffix), "qualified_name":"demo",
-        "unit":format!("rift://source/cargo/{package}/~/src/{suffix}.rs"), "range":{"start":0,"end":4}, "line":1,
+        "unit":format!("rift://source?namespace=cargo&package={package}&path=src/{suffix}.rs"), "range":{"start":0,"end":4}, "line":1,
         "contributing_fields":["qualified_name"], "match_class":"qualified_exact"
     })
 }
@@ -938,7 +938,8 @@ fn invalid_search_page(mode: &OperationFixture) -> serde_json::Value {
     } else if matches!(mode, OperationFixture::InvalidSource) {
         page["items"][0]["source"] = serde_json::json!("unexpected source");
     } else if matches!(mode, OperationFixture::InvalidSourceIdentity) {
-        page["items"][0]["unit"] = serde_json::json!("rift://source/cargo/other/~/src/first.rs");
+        page["items"][0]["unit"] =
+            serde_json::json!("rift://source?namespace=cargo&package=other&path=src/first.rs");
     } else {
         page["items"][0]["match_class"] = serde_json::json!("substring");
     }
@@ -2412,7 +2413,7 @@ fn symbol_result_json(package: &str, suffix: &str) -> serde_json::Value {
         "revision": format!("rift://revision/cargo/{package}@1.0.0"),
         "pagination": {"page":1,"pages":1,"max_results":10,"total":1}, "declarations": [{
             "origin": {"location": "dependency", "package": package_json(package), "source_kind": "authored"},
-            "unit": format!("rift://source/cargo/{package}/~/src/{suffix}.rs"),
+            "unit": format!("rift://source?namespace=cargo&package={package}&path=src/{suffix}.rs"),
             "range": {"start": 0, "end": 4}, "line": 1,
             "signature_indices": [], "type_indices": [], "documentation_indices": []
         }]
@@ -2950,8 +2951,11 @@ async fn test_symbol_lookup_keeps_original_names() {
         assert_eq!(symbol.name, name);
         assert_eq!(declarations.len(), 1);
         assert_eq!(
-            declarations[0].unit.as_ref().map(|unit| unit.0.as_str()),
-            Some("rift://source/cargo/demo/~/src/first.rs")
+            declarations[0]
+                .unit
+                .as_ref()
+                .map(rift_protocol::identity::SourceAddress::as_str),
+            Some("rift://source?namespace=cargo&package=demo&path=src/first.rs")
         );
     }
     let request = symbol_request();
@@ -3013,12 +3017,15 @@ async fn test_hits_accept_the_symbol_fqdn_package_analysis_mints() {
     };
     assert_eq!(symbol.fqdn.as_ref(), Some(&symbol_request().fqdn));
     assert_eq!(
-        declarations[0].unit.as_ref().map(|unit| unit.0.as_str()),
-        Some("rift://source/cargo/demo/~/src/first.rs")
+        declarations[0]
+            .unit
+            .as_ref()
+            .map(rift_protocol::identity::SourceAddress::as_str),
+        Some("rift://source?namespace=cargo&package=demo&path=src/first.rs")
     );
     for unit in [
-        "rift://source/cargo/other/~/src/first.rs",
-        "rift://source/npm/demo/~/src/first.rs",
+        "rift://source?namespace=cargo&package=other&path=src/first.rs",
+        "rift://source?namespace=npm&package=demo&path=src/first.rs",
     ] {
         let mut value = symbol_result_json("demo", "first");
         value["declarations"][0]["unit"] = serde_json::json!(unit);
@@ -3040,9 +3047,13 @@ fn test_released_source_path_uses_namespace_coordinates() {
     let owner = domain::package_identity(&package)
         .namespace()
         .expect("owner");
-    let unit = rift_protocol::identity::released_source_identity(&owner, "src/first.rs")
-        .expect("source unit");
-    assert_eq!(unit, "rift://source/cargo/demo/~/src/first.rs");
+    let unit = rift_protocol::identity::SourceAddress::released_file(&owner, "src/first.rs")
+        .expect("source unit")
+        .to_string();
+    assert_eq!(
+        unit,
+        "rift://source?namespace=cargo&package=demo&path=src/first.rs"
+    );
     assert_eq!(
         package_source_path(&package, &unit).expect("same namespace"),
         "src/first.rs"
@@ -3171,7 +3182,7 @@ async fn test_fixture_enforces_active_server_bounds() {
 
 #[test]
 fn generated_read_warning_preserves_bound_and_source_evidence() {
-    let unit = "rift://source/stdlib/node/~/lib/fs.js";
+    let unit = "rift://source?namespace=stdlib&runtime=node&path=lib/fs.js";
     let value = serde_json::json!({
         "code": "object_unavailable", "unit": unit,
         "range": {"start": 4, "end": 12}, "qualified_name": "fs::wide",

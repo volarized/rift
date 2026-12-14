@@ -5,6 +5,7 @@ use std::{
     sync::Arc,
 };
 
+use rift_core::FileIdentity;
 use rift_error::{RiftError, errors};
 use rift_history::{GitSourceState, Repository};
 use rift_index::{WorkspaceContentCache, WorkspaceSourcePolicy};
@@ -15,6 +16,7 @@ use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
 pub(super) struct LocalSourceBytes {
     address: SourceAddress,
     root: PathBuf,
+    identity: FileIdentity,
     bytes: Arc<Vec<u8>>,
     range: std::ops::Range<usize>,
 }
@@ -30,6 +32,12 @@ impl LocalSourceBytes {
     #[must_use]
     pub(super) fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The Git blob or saved-file stat record naming the complete file's bytes.
+    #[must_use]
+    pub(super) const fn identity(&self) -> &FileIdentity {
+        &self.identity
     }
 
     /// Original bytes of the complete file, before decoding.
@@ -94,7 +102,15 @@ pub(super) fn local_source_bytes(
     if !policy.visible(&root.join(&relative)) {
         return Err(unavailable(address));
     }
-    let (bytes, revision) = match address.selector("revision") {
+    let git = |file: &rift_history::GitSourceFile| -> Result<_, RiftError> {
+        let bytes = cache.git_source_bytes(file, policy.source_limits())?;
+        let identity = FileIdentity::Blob {
+            id: file.blob(),
+            length: bytes.len() as u64,
+        };
+        Ok((bytes, identity))
+    };
+    let ((bytes, identity), revision) = match address.selector("revision") {
         Some(revision) => {
             let repository = Repository::open(root)?;
             let revision = repository.resolve(revision)?;
@@ -103,23 +119,21 @@ pub(super) fn local_source_bytes(
                 .select_source(GitSourceState::Commit(revision), submodule)?
                 .file(path)?
                 .ok_or_else(|| unavailable(address))?;
-            (
-                cache.git_source_bytes(&file, policy.source_limits())?,
-                Some(id),
-            )
+            (git(&file)?, Some(id))
         }
         None if address.selector("cached").is_some() => {
             let file = Repository::open(root)?
                 .select_source(GitSourceState::Index, submodule)?
                 .file(path)?
                 .ok_or_else(|| unavailable(address))?;
-            (cache.git_source_bytes(&file, policy.source_limits())?, None)
+            (git(&file)?, None)
         }
         None => {
             if let Some(submodule) = submodule {
                 rift_history::validate_saved_submodule(root, submodule)?;
             }
-            (Arc::new(policy.source_bytes(&relative)?), None)
+            let (bytes, stat) = policy.source_bytes(&relative)?;
+            ((Arc::new(bytes), FileIdentity::Stat(stat)), None)
         }
     };
     let worktree = address
@@ -133,11 +147,16 @@ pub(super) fn local_source_bytes(
         .map_or(Some(selected_root), |path| path.to_str())
         .ok_or_else(|| unavailable(address))?;
     let address = resolved_address(address, worktree, revision.as_deref())?;
-    LocalSourceBytes::new(address, bytes, root.to_path_buf())
+    LocalSourceBytes::new(address, identity, bytes, root.to_path_buf())
 }
 
 impl LocalSourceBytes {
-    fn new(address: SourceAddress, bytes: Arc<Vec<u8>>, root: PathBuf) -> Result<Self, RiftError> {
+    fn new(
+        address: SourceAddress,
+        identity: FileIdentity,
+        bytes: Arc<Vec<u8>>,
+        root: PathBuf,
+    ) -> Result<Self, RiftError> {
         let range = match address.range() {
             Some(range) => {
                 let start = usize::try_from(range.start).map_err(|_| unavailable(&address))?;
@@ -155,6 +174,7 @@ impl LocalSourceBytes {
         Ok(Self {
             address,
             root,
+            identity,
             bytes,
             range,
         })

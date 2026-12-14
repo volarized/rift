@@ -16,7 +16,6 @@ pub use retained_size::{
 };
 pub mod configuration;
 pub mod context;
-pub mod contributions_read;
 pub mod dependencies;
 pub mod diagnostic;
 pub mod documentation;

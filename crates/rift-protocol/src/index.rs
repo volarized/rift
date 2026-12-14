@@ -32,7 +32,7 @@ use crate::documentation::DocumentationIndex;
 use crate::identity::SymbolNamespace;
 use crate::producer::{FactCoverage, FactKind, FactProducer};
 use crate::read::{
-    Digest, EdgeKind, Language, ProjectPath, SourceUnitId, Symbol, SymbolFqdn, SymbolOrigin,
+    Digest, EdgeKind, Language, ProjectPath, SourceAddress, Symbol, SymbolFqdn, SymbolOrigin,
     TextRange,
 };
 use crate::revision::Revision;
@@ -160,7 +160,7 @@ pub struct PackageOccurrence {
     /// The symbol the source names at `range`.
     pub symbol: SymbolFqdn,
     /// The unit carrying the occurrence.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// The occurrence's byte range inside its unit. It resolves to a syntax element of the
     /// unit.
     pub range: TextRange,
@@ -191,7 +191,7 @@ pub struct EdgeCoverage {
 #[serde(deny_unknown_fields)]
 pub struct PackageSourceUnit {
     /// The unit this file is filed under.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// The file's path relative to the package root.
     pub path: ProjectPath,
     /// The language whose provider parsed it.
@@ -221,7 +221,7 @@ pub struct PackageSymbol {
     /// Where the declaration came from: the package, and whether it was authored.
     pub origin: SymbolOrigin,
     /// The unit the declaration was read from.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// The declaration's byte range inside its unit.
     pub range: TextRange,
     /// The grammar kind of the declaration's item syntax element, the syntax element spanning `range`,
@@ -274,7 +274,7 @@ pub struct PackageDocument {
     /// What the document ranks.
     pub kind: PackageDocumentKind,
     /// The unit the document was built from.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// The language whose provider parsed the unit.
     pub language: Language,
     /// Logical namespace of the document, across releases.
@@ -326,7 +326,7 @@ pub enum PackageAnalysisWarning {
     IdentityUnresolved {
         /// Physical source unit carrying the retained facts.
         #[serde(skip_serializing_if = "Option::is_none")]
-        unit: Option<SourceUnitId>,
+        unit: Option<SourceAddress>,
         /// Original declaration range in that unit.
         #[serde(skip_serializing_if = "Option::is_none")]
         range: Option<TextRange>,
@@ -338,7 +338,7 @@ pub enum PackageAnalysisWarning {
     ObjectUnavailable {
         /// Physical source unit carrying the retained facts, when one exists.
         #[serde(skip_serializing_if = "Option::is_none")]
-        unit: Option<SourceUnitId>,
+        unit: Option<SourceAddress>,
         /// Original declaration range in that unit.
         #[serde(skip_serializing_if = "Option::is_none")]
         range: Option<TextRange>,

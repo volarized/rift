@@ -33,8 +33,8 @@ pub(super) fn declarations(
     let document = RustSyntaxProvider::default()
         .analyze(
             SyntaxSource {
-                path: file.path,
                 text: source,
+                ..file.syntax_source()
             },
             limits,
         )

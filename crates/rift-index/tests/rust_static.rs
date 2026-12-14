@@ -308,7 +308,9 @@ fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
             for (contribution, span) in contributions.into_iter().zip(&spans) {
                 assert_eq!(
                     span.unit,
-                    rift_protocol::read::SourceUnitId::project(contribution.file.path().as_str())
+                    rift_protocol::read::SourceAddress::local_file(
+                        contribution.file.path().as_str()
+                    )
                 );
                 assert_eq!(
                     (span.range.start, span.range.end),

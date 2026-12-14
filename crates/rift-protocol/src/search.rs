@@ -5,7 +5,7 @@
 use crate::dependencies::RequestedPackage;
 use crate::read::{
     CommitAuthor, Edge, EdgeKind, Language, PAGE_DEFAULT, PAGE_LIMIT_MAX, Pagination, ProjectPath,
-    ReadWarning, RevisionId, SearchScope, SourceUnitId, Symbol, SymbolFqdn, TextRange,
+    ReadWarning, RevisionId, SearchScope, SourceAddress, Symbol, SymbolFqdn, TextRange,
 };
 use crate::schema;
 use schemars::JsonSchema;
@@ -222,7 +222,7 @@ pub struct SearchHit {
     /// declaration, or a `pattern` match. A hit in a file carries exactly one of `path` and
     /// `unit`; a commit hit carries neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<SourceUnitId>,
+    pub unit: Option<SourceAddress>,
     /// Shortest edge path to this hit, present when a traversal reached it,
     /// including a hit also matched lexically.
     #[serde(default, skip_serializing_if = "Option::is_none")]

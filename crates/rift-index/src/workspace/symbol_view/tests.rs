@@ -198,7 +198,8 @@ fn captured_syntax_elements_keep_inline_framework_source_after_current_context_c
 fn captured_framework_charge_counts_template_capacity_and_checked_source() {
     let path = rift_core::ProjectPath::new("component.ts").expect("path");
     let text = "import {Component} from '@angular/core'; @Component({template:`<p>{{ title }}</p>`}) class Beacon {}";
-    let sources = [rift_analysis::PackageSource::new(&path, text)];
+    let digest = rift_core::FileDigest::of(text.as_bytes());
+    let sources = [rift_analysis::PackageSource::new(&path, text).with_identity(digest)];
     let context = rift_analysis::FrameworkContext::resolve(
         &sources,
         &[],
@@ -206,7 +207,6 @@ fn captured_framework_charge_counts_template_capacity_and_checked_source() {
         &|| false,
     )
     .expect("framework context");
-    let digest = rift_core::FileDigest::of(text.as_bytes());
     let retained = context.for_source(&path, &digest).expect("checked source");
     assert_eq!(retained.templates.len(), 1);
     let (heap, _) = retained.get_heap_size_with_tracker(StandardTracker::default());

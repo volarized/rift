@@ -196,7 +196,7 @@ impl DeclarationBinding {
 impl From<&DeclarationBinding> for rift_protocol::read::SourceUnitSpan {
     fn from(binding: &DeclarationBinding) -> Self {
         Self {
-            unit: rift_protocol::read::SourceUnitId(binding.unit().to_string()),
+            unit: binding.unit().address(),
             range: rift_protocol::read::TextRange {
                 start: binding.range().start(),
                 end: binding.range().end(),

@@ -10,8 +10,8 @@ use rift_protocol::documentation::{
     DocumentationSourceIdentity,
 };
 use rift_protocol::read::{
-    CommitAuthor, Documentation, PackageIdentity, ProjectPath, Signature, SourceKind,
-    SourceLocationKind, SourceUnitId, Symbol, SymbolFqdn, SymbolKind, SymbolOrigin,
+    CommitAuthor, Documentation, PackageIdentity, ProjectPath, Signature, SourceAddress,
+    SourceKind, SourceLocationKind, Symbol, SymbolFqdn, SymbolKind, SymbolOrigin,
 };
 use serde::Serialize;
 
@@ -206,12 +206,12 @@ pub(super) fn author_of(author: &CommitAuthor) -> String {
 /// Empty when the hit has neither a path nor a unit. A path wins over a unit.
 pub(super) fn location(
     path: Option<&ProjectPath>,
-    unit: Option<&SourceUnitId>,
+    unit: Option<&SourceAddress>,
     line: Option<u64>,
 ) -> String {
     let place = path
         .map(|path| path.0.as_str())
-        .or_else(|| unit.map(|unit| unit.0.as_str()));
+        .or_else(|| unit.map(rift_protocol::identity::SourceAddress::as_str));
     match (place, line) {
         (Some(place), Some(line)) => format!("{place}:{line}"),
         (Some(place), None) => place.to_owned(),
@@ -246,7 +246,7 @@ pub(super) fn block_of(block: &DocumentationBlock) -> Block<'_> {
     let DocumentationContentIdentity { source, cell: _ } = source;
     let place = match source {
         DocumentationSourceIdentity::Project { path } => path.0.as_str(),
-        DocumentationSourceIdentity::Package { unit } => unit.0.as_str(),
+        DocumentationSourceIdentity::Package { unit } => unit.as_str(),
     };
     Block {
         place: format!("{place}:{line}"),

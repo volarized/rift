@@ -16,7 +16,7 @@ use crate::producer::FactProducer;
 use crate::read::{
     Digest, Documentation, EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions,
     IDENTITY_PATH_CHARACTER, LANGUAGE_IDENTITY_PATTERN, Language, ProjectPath, Signature,
-    SourceUnitId, SourceUnitSpan, SymbolFqdn, SymbolKind, SymbolOrigin, TypeBinding,
+    SourceAddress, SourceUnitSpan, SymbolFqdn, SymbolKind, SymbolOrigin, TypeBinding,
 };
 use crate::revision::Revision;
 
@@ -108,7 +108,7 @@ pub struct PackageRecordLists {
 pub struct PackageUnitRecord {
     /// The unit's identity. Absent when the publication namespace and `path` spell it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<SourceUnitId>,
+    pub unit: Option<SourceAddress>,
     /// The file's path relative to the package root.
     pub path: ProjectPath,
     /// The language whose provider parsed it.

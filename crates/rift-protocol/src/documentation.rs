@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::configuration::{ByteSize, ConfigurationViolation, first_out_of_range};
 use crate::read::{
-    Digest, Language, PathPattern, ProjectPath, SourceUnitId, SymbolFqdn, SymbolOrigin, TextRange,
+    Digest, Language, PathPattern, ProjectPath, SourceAddress, SymbolFqdn, SymbolOrigin, TextRange,
 };
 use crate::source::pattern_list_violation;
 
@@ -106,7 +106,7 @@ pub enum DocumentationSourceIdentity {
     /// A source unit supplied by an exact package adapter.
     Package {
         /// Canonical package source identity.
-        unit: SourceUnitId,
+        unit: SourceAddress,
     },
 }
 
@@ -204,7 +204,8 @@ pub struct DocumentationSource {
     pub identity: DocumentationContentIdentity,
     /// Source revision supplied by the caller.
     pub revision: DocumentationDigest,
-    /// Digest of the content owner's exact bytes.
+    /// Identity key of the content owner's bytes: a workspace file's Git blob or stat key,
+    /// or the digest of a notebook cell's exact bytes.
     pub content_digest: DocumentationDigest,
     /// Ownership and generation facts supplied by the caller.
     pub origin: SymbolOrigin,

@@ -6681,7 +6681,7 @@ done
         assert!(
             result.warnings.iter().any(|warning| matches!(
                 warning,
-                ReadWarning::SourceUnavailable { unit: Some(unit), .. } if unit.0.contains("invalid.rs")
+                ReadWarning::SourceUnavailable { unit: Some(unit), .. } if unit.as_str().contains("invalid.rs")
             )),
             "the answer must name the file the index omitted: {:?}",
             result.warnings
@@ -8438,6 +8438,8 @@ done
             directory.path(),
             "[languages.rust.lsp]\ncommand = 'missing-engine'\n",
         )?;
+        rift_history::fixture::init(directory.path());
+        rift_history::fixture::commit_all(directory.path(), "track engine source");
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
         let published = Arc::clone(&server.published.read().await.current);
@@ -10567,19 +10569,17 @@ done
         Ok(())
     }
 
-    /// The same condition on a syntax element listing: the listing answers from the publication and
-    /// carries the same warning.
+    /// The same condition on a `symbols` read: the read answers from the publication and carries
+    /// the same warning.
     #[tokio::test]
-    async fn a_contributions_read_whose_tree_keeps_moving_answers_stale() -> TestResult {
+    async fn a_symbols_read_whose_tree_keeps_moving_answers_stale() -> TestResult {
         let (directory, server, id) = canonical_fixture().await?;
         capture_a_tree_that_keeps_moving(&server, directory.path());
         let params = serde_json::from_value(symbol_request(&id)?)?;
 
         let answer = tokio::time::timeout(RECONCILED_READ_MAX, server.read_symbols(params))
             .await
-            .map_err(
-                |_| "a contributions listing whose tree keeps moving must answer within the bound",
-            )??
+            .map_err(|_| "a symbols read whose tree keeps moving must answer within the bound")??
             .0;
 
         assert!(

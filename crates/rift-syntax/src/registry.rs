@@ -218,6 +218,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "pub fn beacon() {}",
+                    identity: Some(rift_core::FileDigest::of("pub fn beacon() {}".as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -250,7 +251,7 @@ mod tests {
                 Vec::new(),
                 false,
             )
-            .with_source_witness(source.text))
+            .with_source_witness(source))
         }
 
         fn syntax_element_kinds(&self, _kind: &str) -> Vec<SyntaxKind> {

@@ -8,7 +8,7 @@ use rift_protocol::read::ProjectPath as WireProjectPath;
 use serde_json::{Value, json};
 
 use super::*;
-use rift_protocol::read::{ReadWarning, ResultOrder};
+use rift_protocol::read::{ReadWarning, ResultOrder, SourceAddress};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -504,7 +504,7 @@ fn change_compares_captured_source_bytes_under_git_attributes() -> TestResult {
         ]
     );
     assert!(
-        matches!(answer.warnings.as_slice(), [ReadWarning::SourceUnavailable { unit:Some(unit), .. }] if unit.0 == "rift://source/project/docs/notes.md"),
+        matches!(answer.warnings.as_slice(), [ReadWarning::SourceUnavailable { unit:Some(unit), .. }] if unit.as_str() == "rift://source?namespace=local&path=docs/notes.md"),
         "{answer:?}"
     );
     Ok(())
@@ -532,7 +532,7 @@ fn change_against_the_working_tree_names_a_changed_file_the_current_index_left_o
         matches!(
             answer.warnings.as_slice(),
             [ReadWarning::SourceUnavailable { unit: Some(unit), .. }]
-                if unit.0 == "rift://source/project/src/grown.rs"
+                if unit.as_str() == "rift://source?namespace=local&path=src/grown.rs"
         ),
         "{answer:?}"
     );
@@ -575,15 +575,18 @@ fn change_against_the_working_tree_names_at_most_the_source_warning_bound() -> T
         .warnings
         .iter()
         .map(|warning| match warning {
-            ReadWarning::SourceUnavailable { unit, .. } => {
-                unit.as_ref().map(|unit| unit.0.as_str())
-            }
+            ReadWarning::SourceUnavailable { unit, .. } => unit.as_ref().map(SourceAddress::as_str),
             other => panic!("only source_unavailable is expected: {other:?}"),
         })
         .collect();
-    let mut expected: Vec<Option<String>> =
-        vec![Some("rift://source/project/src/a_grown.rs".to_owned())];
-    expected.extend((0..7).map(|index| Some(format!("rift://source/project/src/f{index:02}.rs"))));
+    let mut expected: Vec<Option<String>> = vec![Some(
+        "rift://source?namespace=local&path=src/a_grown.rs".to_owned(),
+    )];
+    expected.extend((0..7).map(|index| {
+        Some(format!(
+            "rift://source?namespace=local&path=src/f{index:02}.rs"
+        ))
+    }));
     expected.push(None);
     let expected: Vec<Option<&str>> = expected.iter().map(Option::as_deref).collect();
     assert_eq!(units, expected);
@@ -951,7 +954,7 @@ fn change_names_a_changed_path_the_provider_refused() -> TestResult {
         matches!(
             answer.warnings.as_slice(),
             [ReadWarning::SourceUnavailable { unit: Some(unit), .. }]
-                if unit.0.contains("deep.rs")
+                if unit.as_str().contains("deep.rs")
         ),
         "{answer:?}"
     );

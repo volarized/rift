@@ -43,7 +43,10 @@ fn named_commonjs_analysis(
             target,
             "exports.check = function () {};",
         ])
-        .map(|(path, source)| crate::PackageSource::new(path, source))
+        .map(|(path, source)| {
+            crate::PackageSource::new(path, source)
+                .with_identity(rift_core::FileDigest::of(source.as_bytes()))
+        })
         .collect::<Vec<_>>();
     let metadata_path = rift_core::ProjectPath::new("package.json").expect("metadata path");
     let metadata_source = if conflicting_subpath {
@@ -359,7 +362,7 @@ fn declaration_at<'publication>(
         .publication()
         .units
         .iter()
-        .find(|unit| unit.unit.0 == held.placement.unit().to_string())?;
+        .find(|unit| unit.unit.as_str() == held.placement.unit().to_string())?;
     analysis.publication().declarations.iter().find(|symbol| {
         symbol.unit == unit.unit
             && symbol.range.start == syntax.item_range.start
@@ -1126,7 +1129,8 @@ fn test_syntax_element_declare_module_members_join_the_runtime_module() {
             .count(),
         3
     );
-    let unit = rift_core::SourceUnitId::parse(&companion.unit.0).expect("physical companion unit");
+    let unit =
+        rift_core::SourceUnitId::parse(companion.unit.as_str()).expect("physical companion unit");
     assert_eq!(unit.key().as_str(), "fs.d.ts");
     assert!(unit.source_owner().is_some_and(|owner| matches!(owner,
         rift_protocol::identity::SymbolNamespace::Package { manager, name, .. }
@@ -1424,21 +1428,21 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
         .iter()
         .filter_map(|source| match &source.identity.source {
             rift_protocol::documentation::DocumentationSourceIdentity::Package { unit } => {
-                Some(unit.0.as_str())
+                Some(unit.as_str())
             }
             rift_protocol::documentation::DocumentationSourceIdentity::Project { .. } => None,
         })
         .collect();
-    assert!(documented.iter().any(|unit| unit.ends_with("/README.md")));
+    assert!(documented.iter().any(|unit| unit.ends_with("README.md")));
     assert!(
         documented
             .iter()
-            .any(|unit| unit.ends_with("/docs/guide.md"))
+            .any(|unit| unit.ends_with("docs/guide.md"))
     );
     assert!(!documented.iter().any(|unit| unit.contains("CHANGELOG")));
     assert!(
         documented
             .iter()
-            .any(|unit| unit.ends_with("/docs/internal/notes.md"))
+            .any(|unit| unit.ends_with("docs/internal/notes.md"))
     );
 }

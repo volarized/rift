@@ -2001,7 +2001,7 @@ async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
     let symbol = query::iri(syntax_element, "symbol")?;
     assert_eq!(
         query::iri(syntax_element, "unit")?,
-        "rift://source/project/lib.rs"
+        "rift://source?namespace=local&path=lib.rs"
     );
     let start = query::literal(syntax_element, "start")?.parse::<usize>()?;
     let end = query::literal(syntax_element, "end")?.parse::<usize>()?;

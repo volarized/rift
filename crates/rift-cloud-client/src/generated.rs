@@ -21,73 +21,69 @@
 
 use serde::{Deserialize, Serialize};
 use validator::Validate;
-static REGEX_CHANGE_IDENTITY_FQDN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
-    || {
-        regex::Regex::new(
+static REGEX_CHANGE_IDENTITY_FQDN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+{
+    regex::Regex::new(
             "^rift://symbol/[a-z][a-z0-9._-]*(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*)?(?:#(?:[A-Za-z0-9._!$&'()*+,;=:@~/-]|%[0-9A-F]{2})*)?$",
         )
         .expect("invalid regex")
-    },
-);
-static REGEX_COMMIT_HIT_REVISION: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| {
-        regex::Regex::new("^[A-Za-z0-9._/-]+(?:[~^][0-9]*)*$").expect("invalid regex")
-    });
-static REGEX_DOCUMENTATION_BLOCK_IDENTITY: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new("^[0-9a-f]{64}$").expect("invalid regex"));
-static REGEX_DOCUMENTATION_HIT_DOCUMENTATION_REVISION: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new("^[0-9a-f]{8}$").expect("invalid regex"));
-static REGEX_DOCUMENTATION_LICENSE_FILE_PATH: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| {
-        regex::Regex::new(
+});
+static REGEX_COMMIT_HIT_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+regex::Regex::new("^[A-Za-z0-9._/-]+(?:[~^][0-9]*)*$").expect("invalid regex"));
+static REGEX_DOCUMENTATION_BLOCK_IDENTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+regex::Regex::new("^[0-9a-f]{64}$").expect("invalid regex"));
+static REGEX_DOCUMENTATION_HIT_DOCUMENTATION_REVISION: std::sync::LazyLock<
+    regex::Regex,
+> = std::sync::LazyLock::new(|| {
+    regex::Regex::new("^[0-9a-f]{8}$").expect("invalid regex")
+});
+static REGEX_DOCUMENTATION_LICENSE_FILE_PATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+{
+    regex::Regex::new(
             "^(?:(?:[^\\\\\\u0000-\\u001F\\u007F/.][^\\\\\\u0000-\\u001F\\u007F/]*|\\.\\.[^\\\\\\u0000-\\u001F\\u007F/]+|\\.[^\\\\\\u0000-\\u001F\\u007F/.r][^\\\\\\u0000-\\u001F\\u007F/]*|\\.r(?:[^\\\\\\u0000-\\u001F\\u007F/i][^\\\\\\u0000-\\u001F\\u007F/]*|i(?:[^\\\\\\u0000-\\u001F\\u007F/f][^\\\\\\u0000-\\u001F\\u007F/]*|f(?:[^\\\\\\u0000-\\u001F\\u007F/t][^\\\\\\u0000-\\u001F\\u007F/]*|t[^\\\\\\u0000-\\u001F\\u007F/]+)?)?)?)(?:/(?:\\.*[^\\\\\\u0000-\\u001F\\u007F/.][^\\\\\\u0000-\\u001F\\u007F/]*|\\.{3,}))*)?$",
         )
         .expect("invalid regex")
-    });
-static REGEX_EDGE_SEARCH_REQUEST_VIEW: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| {
-        regex::Regex::new("^(?:[0-9a-f]{64}|[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+)$")
-            .expect("invalid regex")
-    });
-static REGEX_FACT_PRODUCER_NAME: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new("^[a-z][a-z0-9._-]*$").expect("invalid regex"));
-static REGEX_FACT_PRODUCER_REVISION: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| {
-        regex::Regex::new("^[A-Za-z0-9][A-Za-z0-9._+-]*$").expect("invalid regex")
-    });
-static REGEX_SEARCH_HIT_LAST_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
-    || {
-        regex::Regex::new(
+});
+static REGEX_EDGE_SEARCH_REQUEST_VIEW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+{
+    regex::Regex::new("^(?:[0-9a-f]{64}|[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+)$")
+        .expect("invalid regex")
+});
+static REGEX_FACT_PRODUCER_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+regex::Regex::new("^[a-z][a-z0-9._-]*$").expect("invalid regex"));
+static REGEX_FACT_PRODUCER_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+regex::Regex::new("^[A-Za-z0-9][A-Za-z0-9._+-]*$").expect("invalid regex"));
+static REGEX_SEARCH_HIT_LAST_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+{
+    regex::Regex::new(
             "^rift://revision/(?:git/[A-Za-z0-9._/-]+(?:~[0-9]*)*|tree/[0-9a-f]{16}\\.(?:0|[1-9][0-9]{0,19})|stdlib/[a-z][a-z0-9_-]*@[^/?#]+|[a-z][a-z0-9_-]*(?:/(?:~{2,}|~*[A-Za-z0-9._!$&'()*+,;=:@-][A-Za-z0-9._!$&'()*+,;=:@~-]*))+@[^@/?#]+)$",
         )
         .expect("invalid regex")
-    },
-);
-static REGEX_SEARCH_HIT_UNIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(
-            "^rift://source/[a-z][a-z0-9_.-]{0,127}/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*$",
-        )
-        .expect("invalid regex")
 });
-static REGEX_SYMBOL_FQDN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+static REGEX_SYMBOL_FQDN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+{
     regex::Regex::new(
             "^rift://symbol/(?:local(?:@[a-z][a-z0-9_-]*)?(?::[a-z][a-z0-9_-]*)?|stdlib/[a-z][a-z0-9_-]*|[a-z][a-z0-9_-]*(?:/(?:~{2,}|~*[A-Za-z0-9._!$&'()*+,;=:@-][A-Za-z0-9._!$&'()*+,;=:@~-]*))+)/~/[a-z][a-z0-9._-]*(?::[a-z][a-z0-9._-]*)?/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*(?:#(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*)?$",
         )
         .expect("invalid regex")
 });
-static REGEX_SYMBOL_KIND: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new("^[A-Za-z][A-Za-z0-9._-]*$").expect("invalid regex")
-});
-static REGEX_SYMBOL_LANGUAGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new("^[a-z][a-z0-9._-]*(?::[a-z][a-z0-9._-]*)?$").expect("invalid regex")
-});
+static REGEX_SYMBOL_KIND: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+regex::Regex::new("^[A-Za-z][A-Za-z0-9._-]*$").expect("invalid regex"));
+static REGEX_SYMBOL_LANGUAGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+regex::Regex::new("^[a-z][a-z0-9._-]*(?::[a-z][a-z0-9._-]*)?$").expect("invalid regex"));
 /// One package the workspace depends on, as its manifests and lockfiles state it.
 ///
 /// Entries order by manager, then name, then the selector they state: a declared
 /// requirement before an exact version.
 #[serde_with::skip_serializing_none]
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct PackageContextEntry {
@@ -164,23 +160,33 @@ impl<'de> serde::Deserialize<'de> for PackageAvailability {
             "private_registry" => Ok(PackageAvailability::PrivateRegistry),
             "url" => Ok(PackageAvailability::Url),
             "registry_unresolved" => Ok(PackageAvailability::RegistryUnresolved),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &[
-                    "canonical",
-                    "path",
-                    "git",
-                    "private_registry",
-                    "url",
-                    "registry_unresolved",
-                ],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "canonical",
+                            "path",
+                            "git",
+                            "private_registry",
+                            "url",
+                            "registry_unresolved",
+                        ],
+                    ),
+                )
+            }
         }
     }
 }
 /// One package as its package manager identifies it.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct PackageIdentity {
@@ -198,13 +204,19 @@ pub struct PackageIdentity {
     #[validate(length(max = 4_096u64))]
     pub version: String,
 }
-/// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-pub type SourceUnitId = String;
+/// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+pub type SourceAddress = String;
 /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
 /// and is connected through Edge.
 #[serde_with::skip_serializing_none]
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(default)]
 pub struct Symbol {
@@ -447,41 +459,45 @@ impl<'de> serde::Deserialize<'de> for SymbolKind {
             "operator" => Ok(SymbolKind::Operator),
             "async" => Ok(SymbolKind::Async),
             "generator" => Ok(SymbolKind::Generator),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &[
-                    "namespace",
-                    "module",
-                    "type",
-                    "value",
-                    "callable",
-                    "member",
-                    "member_container",
-                    "parameter",
-                    "type_parameter",
-                    "constructible",
-                    "extensible",
-                    "implementable",
-                    "macro",
-                    "test",
-                    "annotation",
-                    "extension",
-                    "variant",
-                    "enumeration",
-                    "alias",
-                    "property",
-                    "abstract",
-                    "constructor",
-                    "static",
-                    "mutable",
-                    "public",
-                    "deprecated",
-                    "entrypoint",
-                    "operator",
-                    "async",
-                    "generator",
-                ],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "namespace",
+                            "module",
+                            "type",
+                            "value",
+                            "callable",
+                            "member",
+                            "member_container",
+                            "parameter",
+                            "type_parameter",
+                            "constructible",
+                            "extensible",
+                            "implementable",
+                            "macro",
+                            "test",
+                            "annotation",
+                            "extension",
+                            "variant",
+                            "enumeration",
+                            "alias",
+                            "property",
+                            "abstract",
+                            "constructor",
+                            "static",
+                            "mutable",
+                            "public",
+                            "deprecated",
+                            "entrypoint",
+                            "operator",
+                            "async",
+                            "generator",
+                        ],
+                    ),
+                )
+            }
         }
     }
 }
@@ -491,7 +507,13 @@ impl<'de> serde::Deserialize<'de> for SymbolKind {
 /// package.
 #[serde_with::skip_serializing_none]
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 pub struct SymbolOrigin {
     /// Which of the four places a declaration's source belongs, on `SymbolOrigin`. Package
@@ -549,16 +571,26 @@ impl<'de> serde::Deserialize<'de> for SourceLocationKind {
             "dependency" => Ok(SourceLocationKind::Dependency),
             "stdlib" => Ok(SourceLocationKind::Stdlib),
             "external" => Ok(SourceLocationKind::External),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &["project", "dependency", "stdlib", "external"],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &["project", "dependency", "stdlib", "external"],
+                    ),
+                )
+            }
         }
     }
 }
 /// One exact runtime or compiler release.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeIdentity {
@@ -602,16 +634,26 @@ impl<'de> serde::Deserialize<'de> for SourceKind {
             "authored" => Ok(SourceKind::Authored),
             "generated" => Ok(SourceKind::Generated),
             "synthetic" => Ok(SourceKind::Synthetic),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &["authored", "generated", "synthetic"],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &["authored", "generated", "synthetic"],
+                    ),
+                )
+            }
         }
     }
 }
 /// One type a symbol carries, together with the role it plays for that symbol.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 pub struct TypeBinding {
     /// What this type is to the symbol that carries it.
@@ -704,23 +746,27 @@ impl<'de> serde::Deserialize<'de> for TypeBindingRole {
             "yielded" => Ok(TypeBindingRole::Yielded),
             "awaited" => Ok(TypeBindingRole::Awaited),
             "discriminant" => Ok(TypeBindingRole::Discriminant),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &[
-                    "receiver",
-                    "parameter",
-                    "return",
-                    "field",
-                    "bound",
-                    "element",
-                    "key",
-                    "error",
-                    "underlying",
-                    "yielded",
-                    "awaited",
-                    "discriminant",
-                ],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "receiver",
+                            "parameter",
+                            "return",
+                            "field",
+                            "bound",
+                            "element",
+                            "key",
+                            "error",
+                            "underlying",
+                            "yielded",
+                            "awaited",
+                            "discriminant",
+                        ],
+                    ),
+                )
+            }
         }
     }
 }
@@ -758,10 +804,14 @@ impl<'de> serde::Deserialize<'de> for TypeBindingOrigin {
             "declared" => Ok(TypeBindingOrigin::Declared),
             "inferred" => Ok(TypeBindingOrigin::Inferred),
             "expected" => Ok(TypeBindingOrigin::Expected),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &["declared", "inferred", "expected"],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &["declared", "inferred", "expected"],
+                    ),
+                )
+            }
         }
     }
 }
@@ -770,7 +820,13 @@ impl<'de> serde::Deserialize<'de> for TypeBindingOrigin {
 /// `{ a: string }` - has the spelling and nothing to resolve to.
 #[serde_with::skip_serializing_none]
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 pub struct TypeExpression {
     /// A language name and its optional dialect, joined by `:`. `sql` and `sql:postgresql` are two languages with two symbol spaces.
@@ -797,7 +853,13 @@ pub struct Extensions {}
 /// and its structure. Overloads are separate entries.
 #[serde_with::skip_serializing_none]
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(default)]
 pub struct Signature {
@@ -848,7 +910,13 @@ pub struct Signature {
 /// One symbol named inside a rendered signature, with the byte range of that rendering which
 /// names it.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 pub struct SignatureLink {
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
@@ -868,7 +936,13 @@ pub struct SignatureLink {
 /// another, so that `end` is never below `start` is asserted by the surface
 /// validation tests instead.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 pub struct TextRange {
     /// First byte of the range, counted from the start of the file.
@@ -884,7 +958,13 @@ pub struct TextRange {
 /// position in the parameter list.
 #[serde_with::skip_serializing_none]
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(default)]
 pub struct Parameter {
@@ -909,7 +989,13 @@ pub struct Parameter {
 }
 /// One block of documentation attached to a declaration, in the markup it was written in.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 pub struct Documentation {
     /// Which markup the text is written in, since whoever displays a doc comment is the one that
@@ -948,10 +1034,7 @@ impl<'de> serde::Deserialize<'de> for DocumentationFormat {
         match s.to_ascii_lowercase().as_str() {
             "plain" => Ok(DocumentationFormat::Plain),
             "markdown" => Ok(DocumentationFormat::Markdown),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &["plain", "markdown"],
-            )),
+            _ => Err(serde::de::Error::unknown_variant(&s, &["plain", "markdown"])),
         }
     }
 }
@@ -959,7 +1042,13 @@ impl<'de> serde::Deserialize<'de> for DocumentationFormat {
 pub type RegistryFilter = rift_protocol::identity::RegistryFilter;
 /// One documentation block projected from its existing content owner.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationHit {
@@ -980,7 +1069,13 @@ pub struct DocumentationHit {
 /// Documentation metadata addressing bytes held by an existing content owner.
 #[serde_with::skip_serializing_none]
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationBlock {
@@ -1042,7 +1137,7 @@ pub enum DocumentationSourceIdentity {
     #[default]
     ProjectPath(DocumentationSourceIdentityProjectPath),
     /// A source unit supplied by an exact package adapter.
-    SourceUnitId(DocumentationSourceIdentitySourceUnitId),
+    SourceAddress(DocumentationSourceIdentitySourceAddress),
 }
 impl DocumentationSourceIdentity {
     /// A visible workspace file.
@@ -1053,8 +1148,8 @@ impl DocumentationSourceIdentity {
         })
     }
     /// A source unit supplied by an exact package adapter.
-    pub fn unit_id(unit: String) -> Self {
-        Self::SourceUnitId(DocumentationSourceIdentitySourceUnitId {
+    pub fn address(unit: String) -> Self {
+        Self::SourceAddress(DocumentationSourceIdentitySourceAddress {
             unit,
             ..Default::default()
         })
@@ -1136,7 +1231,13 @@ impl<'de> serde::Deserialize<'de> for NotebookCellKind {
 }
 /// One heading in a block's ordered section path.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationHeading {
@@ -1181,7 +1282,13 @@ impl<'de> serde::Deserialize<'de> for DocumentationBlockKind {
 }
 /// A baseline search document intersecting one block.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationChunk {
@@ -1199,7 +1306,13 @@ pub struct DocumentationChunk {
 /// Source facts shared by every block belonging to one content owner.
 #[serde_with::skip_serializing_none]
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationSource {
@@ -1291,17 +1404,21 @@ impl<'de> serde::Deserialize<'de> for DocumentationSourceFormat {
             "text" => Ok(DocumentationSourceFormat::Text),
             "notebook" => Ok(DocumentationSourceFormat::Notebook),
             "attached_comment" => Ok(DocumentationSourceFormat::AttachedComment),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &[
-                    "markdown",
-                    "mdx",
-                    "restructured_text",
-                    "text",
-                    "notebook",
-                    "attached_comment",
-                ],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "markdown",
+                            "mdx",
+                            "restructured_text",
+                            "text",
+                            "notebook",
+                            "attached_comment",
+                        ],
+                    ),
+                )
+            }
         }
     }
 }
@@ -1343,22 +1460,32 @@ impl<'de> serde::Deserialize<'de> for DocumentationSelectionReason {
             "package_archive" => Ok(DocumentationSelectionReason::PackageArchive),
             "attached_comment" => Ok(DocumentationSelectionReason::AttachedComment),
             "cloud_resolver" => Ok(DocumentationSelectionReason::CloudResolver),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &[
-                    "workspace",
-                    "package_archive",
-                    "attached_comment",
-                    "cloud_resolver",
-                ],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "workspace",
+                            "package_archive",
+                            "attached_comment",
+                            "cloud_resolver",
+                        ],
+                    ),
+                )
+            }
         }
     }
 }
 /// License metadata supplied by the source adapter.
 #[serde_with::skip_serializing_none]
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationLicense {
@@ -1371,7 +1498,13 @@ pub struct DocumentationLicense {
 }
 /// One license file's address and byte digest.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationLicenseFile {
@@ -1476,10 +1609,14 @@ impl<'de> serde::Deserialize<'de> for DocumentationReferenceEvidence {
             "authored_link" => Ok(DocumentationReferenceEvidence::AuthoredLink),
             "qualified_name" => Ok(DocumentationReferenceEvidence::QualifiedName),
             "unique_name" => Ok(DocumentationReferenceEvidence::UniqueName),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &["provider", "authored_link", "qualified_name", "unique_name"],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &["provider", "authored_link", "qualified_name", "unique_name"],
+                    ),
+                )
+            }
         }
     }
 }
@@ -1530,10 +1667,14 @@ impl<'de> serde::Deserialize<'de> for DocumentationStage {
             "extract" => Ok(DocumentationStage::Extract),
             "resolve" => Ok(DocumentationStage::Resolve),
             "index" => Ok(DocumentationStage::Index),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &["source", "extract", "resolve", "index"],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &["source", "extract", "resolve", "index"],
+                    ),
+                )
+            }
         }
     }
 }
@@ -1579,17 +1720,21 @@ impl<'de> serde::Deserialize<'de> for DocumentationWarningKind {
             "malformed_source" => Ok(DocumentationWarningKind::MalformedSource),
             "omitted_range" => Ok(DocumentationWarningKind::OmittedRange),
             "limit_exceeded" => Ok(DocumentationWarningKind::LimitExceeded),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &[
-                    "source_unavailable",
-                    "source_truncated",
-                    "unsupported_format",
-                    "malformed_source",
-                    "omitted_range",
-                    "limit_exceeded",
-                ],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "source_unavailable",
+                            "source_truncated",
+                            "unsupported_format",
+                            "malformed_source",
+                            "omitted_range",
+                            "limit_exceeded",
+                        ],
+                    ),
+                )
+            }
         }
     }
 }
@@ -1597,7 +1742,13 @@ impl<'de> serde::Deserialize<'de> for DocumentationWarningKind {
 /// identity. Dependency and synthetic symbols can have no readable source; file hits cannot.
 #[serde_with::skip_serializing_none]
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields, default)]
 pub struct SearchHit {
@@ -1635,11 +1786,8 @@ pub struct SearchHit {
         regex(path = "REGEX_DOCUMENTATION_LICENSE_FILE_PATH")
     )]
     pub path: Option<String>,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    #[validate(
-        length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_UNIT")
-    )]
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
     pub unit: Option<String>,
     /// Shortest edge path to this hit, present when a traversal reached it,
     /// including a hit also matched lexically.
@@ -1705,7 +1853,13 @@ impl SearchHitTarget {
 }
 /// One commit whose message matched a commit search, as the history store holds it.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct CommitHit {
@@ -1720,9 +1874,8 @@ pub struct CommitHit {
     )]
     pub revision: String,
     /// The full commit message.
-    #[validate(length(max = 4_096u64))]
+    #[validate(length(min = 1u64))]
     pub message: String,
-
     /// The author one revision records, as committed: no `.mailmap` rewrites the name or the
     /// address.
     #[validate(nested)]
@@ -1734,7 +1887,6 @@ pub struct CommitHit {
     /// The paths the commit changed against the commit it was compared with, in path order,
     /// A path `[source]` leaves out of the index, or a lockfile
     /// `[search.text] excluded_lockfiles` names, is not listed.
-    #[validate(length(max = 32u64))]
     pub paths: Vec<String>,
 }
 /// Identity of one revision in the workspace's version-control history, spelled the way the
@@ -1746,7 +1898,13 @@ pub type RevisionId = String;
 /// The author one revision records, as committed: no `.mailmap` rewrites the name or the
 /// address.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct CommitAuthor {
@@ -1820,27 +1978,37 @@ impl<'de> serde::Deserialize<'de> for MatchedField {
             "edge" => Ok(MatchedField::Edge),
             "change" => Ok(MatchedField::Change),
             "history" => Ok(MatchedField::History),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &[
-                    "name",
-                    "signature",
-                    "documentation",
-                    "content",
-                    "ranked",
-                    "path",
-                    "edge",
-                    "change",
-                    "history",
-                ],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "name",
+                            "signature",
+                            "documentation",
+                            "content",
+                            "ranked",
+                            "path",
+                            "edge",
+                            "change",
+                            "history",
+                        ],
+                    ),
+                )
+            }
         }
     }
 }
 /// One auditable step in a search traversal. `edge` retains its occurrence, requested providers, and
 /// derivation; `direction` records how the walk followed it.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct GraphHop {
@@ -1855,7 +2023,13 @@ pub struct GraphHop {
 /// derivation is how much the provider knew when it was read.
 #[serde_with::skip_serializing_none]
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct Edge {
@@ -2067,54 +2241,61 @@ impl<'de> serde::Deserialize<'de> for EdgeKind {
             "tests" => Ok(EdgeKind::Tests),
             "configures" => Ok(EdgeKind::Configures),
             "binds" => Ok(EdgeKind::Binds),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &[
-                    "contains",
-                    "declares",
-                    "augments",
-                    "references",
-                    "calls",
-                    "constructs",
-                    "reads",
-                    "writes",
-                    "imports",
-                    "exports",
-                    "extends",
-                    "implements",
-                    "has_type",
-                    "overrides",
-                    "aliases",
-                    "generates",
-                    "depends_on",
-                    "annotated_by",
-                    "throws",
-                    "catches",
-                    "bounded_by",
-                    "instantiates",
-                    "specializes",
-                    "overloads",
-                    "mixes_in",
-                    "embeds",
-                    "tests",
-                    "configures",
-                    "binds",
-                ],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "contains",
+                            "declares",
+                            "augments",
+                            "references",
+                            "calls",
+                            "constructs",
+                            "reads",
+                            "writes",
+                            "imports",
+                            "exports",
+                            "extends",
+                            "implements",
+                            "has_type",
+                            "overrides",
+                            "aliases",
+                            "generates",
+                            "depends_on",
+                            "annotated_by",
+                            "throws",
+                            "catches",
+                            "bounded_by",
+                            "instantiates",
+                            "specializes",
+                            "overloads",
+                            "mixes_in",
+                            "embeds",
+                            "tests",
+                            "configures",
+                            "binds",
+                        ],
+                    ),
+                )
+            }
         }
     }
 }
 /// One byte range in a source-catalog unit.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct SourceUnitSpan {
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    #[validate(
-        length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_UNIT")
-    )]
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
     pub unit: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -2159,10 +2340,7 @@ impl<'de> serde::Deserialize<'de> for EdgeProvider {
             "engine" => Ok(EdgeProvider::Engine),
             "lsp" => Ok(EdgeProvider::Lsp),
             "static" => Ok(EdgeProvider::Static),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &["engine", "lsp", "static"],
-            )),
+            _ => Err(serde::de::Error::unknown_variant(&s, &["engine", "lsp", "static"])),
         }
     }
 }
@@ -2201,17 +2379,27 @@ impl<'de> serde::Deserialize<'de> for EdgeDerivation {
             "resolution" => Ok(EdgeDerivation::Resolution),
             "syntax" => Ok(EdgeDerivation::Syntax),
             "heuristic" => Ok(EdgeDerivation::Heuristic),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &["resolution", "syntax", "heuristic"],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &["resolution", "syntax", "heuristic"],
+                    ),
+                )
+            }
         }
     }
 }
 /// The external program that produced a fact, and its revision. A fact without one was
 /// produced by Rift's built-in analyzer.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct FactProducer {
@@ -2267,7 +2455,13 @@ impl<'de> serde::Deserialize<'de> for HopDirection {
 /// One shared contribution comparison record.
 #[serde_with::skip_serializing_none]
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct ContributionChange {
@@ -2313,17 +2507,27 @@ impl<'de> serde::Deserialize<'de> for ChangeKind {
             "modified" => Ok(ChangeKind::Modified),
             "added" => Ok(ChangeKind::Added),
             "removed" => Ok(ChangeKind::Removed),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &["modified", "added", "removed"],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &["modified", "added", "removed"],
+                    ),
+                )
+            }
         }
     }
 }
 /// One contribution's Source address, binding and optional public symbol address.
 #[serde_with::skip_serializing_none]
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct ChangeIdentity {
@@ -2337,8 +2541,6 @@ pub struct ChangeIdentity {
 }
 /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
 pub type SymbolAddress = String;
-/// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-pub type SourceAddress = String;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
 pub struct SymbolBinding {
     /// Additional properties not defined in the schema.
@@ -2351,7 +2553,14 @@ pub struct SymbolBinding {
 /// following `direction` and narrowed to `kinds`; each reached symbol keeps the shortest
 /// path the walk found to it.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, validator::Validate, oas3_gen_support::Default)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
 #[serde(deny_unknown_fields, default)]
 pub struct SearchTraversal {
     /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
@@ -2410,7 +2619,14 @@ impl<'de> serde::Deserialize<'de> for TraversalDirection {
 /// Reads one exact logical symbol, or each of a list, by canonical address at one revision:
 /// the request `/v1/symbols` answers.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, validator::Validate, oas3_gen_support::Default)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
 #[serde(deny_unknown_fields, default)]
 pub struct ExactSymbolsParams {
     /// Canonical symbol address, or a list of distinct addresses. The answer holds one entry
@@ -2482,7 +2698,7 @@ pub struct SymbolContribution {
     /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
     /// fails the read that touches them with `content_unavailable`.
     pub path: Option<String>,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: Option<String>,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -2635,7 +2851,7 @@ pub struct HistoryCommit {
 pub struct ReadWarning {
     #[default(Some("object_unavailable".to_string()))]
     pub code: Option<String>,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: Option<String>,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -2702,10 +2918,6 @@ pub struct ReadWarning {
     /// The engines the walk took unconfirmed, by accepted process key, sorted. Inline
     /// processes use the exact language identity segment.
     pub processes: Option<Vec<String>>,
-    /// Commits the history store holds of the ones its latest fill selects.
-    pub analyzed: Option<u64>,
-    /// Changed paths the comparison stopped at, equal to the bound it reached.
-    pub paths_max: Option<u64>,
     /// Bounded classes a global API failure can carry in a read warning.
     pub failure_class: Option<GlobalFailureClass>,
     /// Stable conditions a global package page can report while returning valid items.
@@ -2752,10 +2964,7 @@ impl<'de> serde::Deserialize<'de> for SyntaxFramework {
         match s.to_ascii_lowercase().as_str() {
             "angular" => Ok(SyntaxFramework::Angular),
             "tailwind" => Ok(SyntaxFramework::Tailwind),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &["angular", "tailwind"],
-            )),
+            _ => Err(serde::de::Error::unknown_variant(&s, &["angular", "tailwind"])),
         }
     }
 }
@@ -2822,21 +3031,25 @@ impl<'de> serde::Deserialize<'de> for GlobalFailureClass {
             "response_truncated" => Ok(GlobalFailureClass::ResponseTruncated),
             "corpus_revision" => Ok(GlobalFailureClass::CorpusRevision),
             "required_field_set" => Ok(GlobalFailureClass::RequiredFieldSet),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &[
-                    "connection",
-                    "timeout",
-                    "retry_exhausted",
-                    "authentication",
-                    "credential_configuration",
-                    "non_success_response",
-                    "invalid_response",
-                    "response_truncated",
-                    "corpus_revision",
-                    "required_field_set",
-                ],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "connection",
+                            "timeout",
+                            "retry_exhausted",
+                            "authentication",
+                            "credential_configuration",
+                            "non_success_response",
+                            "invalid_response",
+                            "response_truncated",
+                            "corpus_revision",
+                            "required_field_set",
+                        ],
+                    ),
+                )
+            }
         }
     }
 }
@@ -2956,18 +3169,22 @@ impl<'de> serde::Deserialize<'de> for SymbolMatchContext {
             "form" => Ok(SymbolMatchContext::Form),
             "name" => Ok(SymbolMatchContext::Name),
             "version" => Ok(SymbolMatchContext::Version),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &[
-                    "namespace",
-                    "language",
-                    "module",
-                    "container",
-                    "form",
-                    "name",
-                    "version",
-                ],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "namespace",
+                            "language",
+                            "module",
+                            "container",
+                            "form",
+                            "name",
+                            "version",
+                        ],
+                    ),
+                )
+            }
         }
     }
 }
@@ -3053,20 +3270,24 @@ impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
             "view_context" => Ok(SymbolUnavailableReason::ViewContext),
             "result_bound" => Ok(SymbolUnavailableReason::ResultBound),
             "selection" => Ok(SymbolUnavailableReason::Selection),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &[
-                    "exact_release",
-                    "index_preparing",
-                    "read_failed",
-                    "corrupt_publication",
-                    "no_results_found",
-                    "view_expired",
-                    "view_context",
-                    "result_bound",
-                    "selection",
-                ],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "exact_release",
+                            "index_preparing",
+                            "read_failed",
+                            "corrupt_publication",
+                            "no_results_found",
+                            "view_expired",
+                            "view_context",
+                            "result_bound",
+                            "selection",
+                        ],
+                    ),
+                )
+            }
         }
     }
 }
@@ -3224,29 +3445,33 @@ impl<'de> serde::Deserialize<'de> for SyntaxKind {
             "pattern" => Ok(SyntaxKind::Pattern),
             "generated" => Ok(SyntaxKind::Generated),
             "test" => Ok(SyntaxKind::Test),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &[
-                    "declaration",
-                    "definition",
-                    "body",
-                    "block",
-                    "statement",
-                    "expression",
-                    "type_expression",
-                    "import",
-                    "export",
-                    "parameter",
-                    "argument",
-                    "annotation",
-                    "comment",
-                    "identifier",
-                    "literal",
-                    "pattern",
-                    "generated",
-                    "test",
-                ],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "declaration",
+                            "definition",
+                            "body",
+                            "block",
+                            "statement",
+                            "expression",
+                            "type_expression",
+                            "import",
+                            "export",
+                            "parameter",
+                            "argument",
+                            "annotation",
+                            "comment",
+                            "identifier",
+                            "literal",
+                            "pattern",
+                            "generated",
+                            "test",
+                        ],
+                    ),
+                )
+            }
         }
     }
 }
@@ -3268,7 +3493,14 @@ impl SourceUnavailable {
     }
 }
 /// Finds the declarations holding positions in their selected source states.
-#[derive(Debug, Clone, PartialEq, Serialize, validator::Validate, oas3_gen_support::Default)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
 #[serde(deny_unknown_fields)]
 pub struct FindDeclarationsParams {
     /// How a language engine counts characters within a source line.
@@ -3311,7 +3543,13 @@ impl<'de> serde::Deserialize<'de> for PositionEncoding {
 }
 /// One exact position in a whole collected source.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
 pub struct SourcePosition {
@@ -3357,7 +3595,14 @@ impl DeclarationPositionResult {
 }
 /// Reads the paths of call edges that lead from one symbol to another at a selected revision.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, validator::Validate, oas3_gen_support::Default)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
 #[serde(deny_unknown_fields, default)]
 pub struct FlowsParams {
     /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
@@ -3412,7 +3657,14 @@ pub struct FlowStep {
 }
 /// The raw edge request `/v1/edges` answers.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, validator::Validate, oas3_gen_support::Default)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeSearchRequest {
     /// One `in` or `out` adjacency selection, without ranking or path projection.
@@ -3550,7 +3802,7 @@ pub struct QuerySymbol {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct QuerySource {
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: String,
     /// Complete lowercase SHA-256 digest of immutable source bytes.
     pub digest: String,
@@ -3616,7 +3868,14 @@ impl SearchUnavailable {
 }
 /// Reads one file or byte range in its selected state.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, validator::Validate, oas3_gen_support::Default)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
 #[serde(deny_unknown_fields)]
 pub struct ReadSourceParams {
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
@@ -3682,7 +3941,14 @@ pub struct ContextBounds {
     pub additional_properties: std::collections::HashMap<String, serde_json::Value>,
 }
 /// Canonical dependency context submitted for package resolution. An empty context reads the bounds alone.
-#[derive(Debug, Clone, PartialEq, Serialize, validator::Validate, oas3_gen_support::Default)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
 #[serde(deny_unknown_fields)]
 pub struct ContextRequest {
     /// Canonical dependency context entries.
@@ -3745,7 +4011,14 @@ pub struct Stats {
     pub namespaces: Vec<NamespaceStats>,
 }
 /// One bounded member from the parsed query.
-#[derive(Debug, Clone, PartialEq, Serialize, validator::Validate, oas3_gen_support::Default)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
 #[serde(deny_unknown_fields)]
 pub struct QueryTerm {
     /// One parsed query term or phrase.
@@ -3758,7 +4031,14 @@ pub struct QueryTerm {
 }
 /// A lexical package declaration search or a bounded edge walk.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, validator::Validate, oas3_gen_support::Default)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
 #[serde(deny_unknown_fields)]
 pub struct PackageSearchRequest {
     /// A bounded edge walk starting at one symbol.
@@ -3843,7 +4123,13 @@ impl<'de> serde::Deserialize<'de> for IdentifierMatchClass {
 /// One public package declaration returned by search.
 #[serde_with::skip_serializing_none]
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 pub struct PackageSearchHit {
     /// One package as its package manager identifies it.
@@ -3856,11 +4142,8 @@ pub struct PackageSearchHit {
     /// The provider's qualified declaration name used for identifier ranking, with its original spelling.
     #[validate(length(min = 1u64, max = 8_192u64))]
     pub qualified_name: String,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    #[validate(
-        length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_UNIT")
-    )]
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
     pub unit: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -3910,7 +4193,13 @@ pub struct PackageSearchPage {
 /// One documentation block returned by search.
 #[serde_with::skip_serializing_none]
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(default)]
 pub struct PackageDocumentationHit {
@@ -3951,7 +4240,14 @@ impl PackageSearchItem {
 }
 /// Regular expression search over the source of selected exact package versions.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, validator::Validate, oas3_gen_support::Default)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
 #[serde(deny_unknown_fields)]
 pub struct PackagePatternRequest {
     /// Regular expression in the syntax of the Rust `regex` crate. The server matches it line by line: `^` and `$` match at line boundaries, and no character class matches a line feed. The inline flag `(?i)` makes it case-insensitive.
@@ -3993,7 +4289,7 @@ pub struct PackagePatternDeclaration {
 pub struct PackagePatternHit {
     /// One package as its package manager identifies it.
     pub package: PackageIdentity,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -4054,55 +4350,76 @@ pub struct ProblemDetails {
 pub struct GetStatsRequest {}
 impl GetStatsRequest {
     /// Parse the HTTP response into the response enum.
-    pub async fn parse_response(req: reqwest::Response) -> anyhow::Result<GetStatsResponse> {
+    pub async fn parse_response(
+        req: reqwest::Response,
+    ) -> anyhow::Result<GetStatsResponse> {
         let status = req.status();
         if status == http::StatusCode::OK {
-            let data = oas3_gen_support::Diagnostics::<Stats>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<Stats>::json_with_diagnostics(req)
+                .await?;
             return Ok(GetStatsResponse::Ok(data));
         }
         if status == http::StatusCode::BAD_REQUEST {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(GetStatsResponse::BadRequest(data));
         }
         if status == http::StatusCode::UNAUTHORIZED {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(GetStatsResponse::Unauthorized(data));
         }
         if status == http::StatusCode::FORBIDDEN {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(GetStatsResponse::Forbidden(data));
         }
         if status == http::StatusCode::NOT_ACCEPTABLE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(GetStatsResponse::NotAcceptable(data));
         }
         if status == http::StatusCode::TOO_MANY_REQUESTS {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(GetStatsResponse::TooManyRequests(data));
         }
         if status == http::StatusCode::INTERNAL_SERVER_ERROR {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(GetStatsResponse::InternalServerError(data));
         }
         if status == http::StatusCode::BAD_GATEWAY {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(GetStatsResponse::BadGateway(data));
         }
         if status == http::StatusCode::SERVICE_UNAVAILABLE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(GetStatsResponse::ServiceUnavailable(data));
         }
         if status == http::StatusCode::GATEWAY_TIMEOUT {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(GetStatsResponse::GatewayTimeout(data));
         }
         let _ = req.bytes().await?;
@@ -4149,63 +4466,87 @@ impl ResolvePackageContextRequest {
     ) -> anyhow::Result<ResolvePackageContextResponse> {
         let status = req.status();
         if status == http::StatusCode::OK {
-            let data = oas3_gen_support::Diagnostics::<ContextResponse>::json_with_diagnostics(req)
+            let data = oas3_gen_support::Diagnostics::<
+                ContextResponse,
+            >::json_with_diagnostics(req)
                 .await?;
             return Ok(ResolvePackageContextResponse::Ok(data));
         }
         if status == http::StatusCode::BAD_REQUEST {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(ResolvePackageContextResponse::BadRequest(data));
         }
         if status == http::StatusCode::UNAUTHORIZED {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(ResolvePackageContextResponse::Unauthorized(data));
         }
         if status == http::StatusCode::FORBIDDEN {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(ResolvePackageContextResponse::Forbidden(data));
         }
         if status == http::StatusCode::NOT_ACCEPTABLE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(ResolvePackageContextResponse::NotAcceptable(data));
         }
         if status == http::StatusCode::PAYLOAD_TOO_LARGE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(ResolvePackageContextResponse::ContentTooLarge(data));
         }
         if status == http::StatusCode::UNSUPPORTED_MEDIA_TYPE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(ResolvePackageContextResponse::UnsupportedMediaType(data));
         }
         if status == http::StatusCode::TOO_MANY_REQUESTS {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(ResolvePackageContextResponse::TooManyRequests(data));
         }
         if status == http::StatusCode::INTERNAL_SERVER_ERROR {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(ResolvePackageContextResponse::InternalServerError(data));
         }
         if status == http::StatusCode::BAD_GATEWAY {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(ResolvePackageContextResponse::BadGateway(data));
         }
         if status == http::StatusCode::SERVICE_UNAVAILABLE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(ResolvePackageContextResponse::ServiceUnavailable(data));
         }
         if status == http::StatusCode::GATEWAY_TIMEOUT {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(ResolvePackageContextResponse::GatewayTimeout(data));
         }
         let _ = req.bytes().await?;
@@ -4265,7 +4606,14 @@ impl SearchRequestBody {
     }
 }
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, validator::Validate, oas3_gen_support::Default)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
 pub struct SearchPackagesRequestQuery {
     /// The 1-based page to read.
     #[validate(range(min = 1))]
@@ -4286,57 +4634,78 @@ pub struct SearchPackagesRequest {
 }
 impl SearchPackagesRequest {
     /// Parse the HTTP response into the response enum.
-    pub async fn parse_response(req: reqwest::Response) -> anyhow::Result<SearchPackagesResponse> {
+    pub async fn parse_response(
+        req: reqwest::Response,
+    ) -> anyhow::Result<SearchPackagesResponse> {
         let status = req.status();
         if status == http::StatusCode::OK {
-            let data =
-                oas3_gen_support::Diagnostics::<Search200Response>::json_with_diagnostics(req)
-                    .await?;
+            let data = oas3_gen_support::Diagnostics::<
+                Search200Response,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SearchPackagesResponse::Ok(data));
         }
         if status == http::StatusCode::BAD_REQUEST {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SearchPackagesResponse::BadRequest(data));
         }
         if status == http::StatusCode::UNAUTHORIZED {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SearchPackagesResponse::Unauthorized(data));
         }
         if status == http::StatusCode::FORBIDDEN {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SearchPackagesResponse::Forbidden(data));
         }
         if status == http::StatusCode::NOT_ACCEPTABLE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SearchPackagesResponse::NotAcceptable(data));
         }
         if status == http::StatusCode::PAYLOAD_TOO_LARGE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SearchPackagesResponse::ContentTooLarge(data));
         }
         if status == http::StatusCode::UNSUPPORTED_MEDIA_TYPE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SearchPackagesResponse::UnsupportedMediaType(data));
         }
         if status == http::StatusCode::TOO_MANY_REQUESTS {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SearchPackagesResponse::TooManyRequests(data));
         }
         if status == http::StatusCode::INTERNAL_SERVER_ERROR {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SearchPackagesResponse::InternalServerError(data));
         }
         if status == http::StatusCode::BAD_GATEWAY {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SearchPackagesResponse::BadGateway(data));
         }
         if status == http::StatusCode::SERVICE_UNAVAILABLE {
@@ -4346,25 +4715,29 @@ impl SearchPackagesRequest {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("application/json");
             if content_type_str.contains("json") {
-                let data =
-                    oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req)
-                        .await?;
-                return Ok(SearchPackagesResponse::ServiceUnavailableProblemDetails(
-                    data,
-                ));
+                let data = oas3_gen_support::Diagnostics::<
+                    ProblemDetails,
+                >::json_with_diagnostics(req)
+                    .await?;
+                return Ok(
+                    SearchPackagesResponse::ServiceUnavailableProblemDetails(data),
+                );
             }
             if content_type_str.contains("json") {
-                let data =
-                    oas3_gen_support::Diagnostics::<SearchUnavailable>::json_with_diagnostics(req)
-                        .await?;
-                return Ok(SearchPackagesResponse::ServiceUnavailableSearchUnavailable(
-                    data,
-                ));
+                let data = oas3_gen_support::Diagnostics::<
+                    SearchUnavailable,
+                >::json_with_diagnostics(req)
+                    .await?;
+                return Ok(
+                    SearchPackagesResponse::ServiceUnavailableSearchUnavailable(data),
+                );
             }
         }
         if status == http::StatusCode::GATEWAY_TIMEOUT {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SearchPackagesResponse::GatewayTimeout(data));
         }
         let _ = req.bytes().await?;
@@ -4412,67 +4785,92 @@ pub struct SymbolsRequest {
 }
 impl SymbolsRequest {
     /// Parse the HTTP response into the response enum.
-    pub async fn parse_response(req: reqwest::Response) -> anyhow::Result<SymbolsResponse> {
+    pub async fn parse_response(
+        req: reqwest::Response,
+    ) -> anyhow::Result<SymbolsResponse> {
         let status = req.status();
         if status == http::StatusCode::OK {
-            let data =
-                oas3_gen_support::Diagnostics::<ExactSymbolsResult>::json_with_diagnostics(req)
-                    .await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ExactSymbolsResult,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SymbolsResponse::Ok(data));
         }
         if status == http::StatusCode::BAD_REQUEST {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SymbolsResponse::BadRequest(data));
         }
         if status == http::StatusCode::UNAUTHORIZED {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SymbolsResponse::Unauthorized(data));
         }
         if status == http::StatusCode::FORBIDDEN {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SymbolsResponse::Forbidden(data));
         }
         if status == http::StatusCode::NOT_ACCEPTABLE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SymbolsResponse::NotAcceptable(data));
         }
         if status == http::StatusCode::PAYLOAD_TOO_LARGE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SymbolsResponse::ContentTooLarge(data));
         }
         if status == http::StatusCode::UNSUPPORTED_MEDIA_TYPE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SymbolsResponse::UnsupportedMediaType(data));
         }
         if status == http::StatusCode::TOO_MANY_REQUESTS {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SymbolsResponse::TooManyRequests(data));
         }
         if status == http::StatusCode::INTERNAL_SERVER_ERROR {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SymbolsResponse::InternalServerError(data));
         }
         if status == http::StatusCode::BAD_GATEWAY {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SymbolsResponse::BadGateway(data));
         }
         if status == http::StatusCode::SERVICE_UNAVAILABLE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SymbolsResponse::ServiceUnavailable(data));
         }
         if status == http::StatusCode::GATEWAY_TIMEOUT {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SymbolsResponse::GatewayTimeout(data));
         }
         let _ = req.bytes().await?;
@@ -4510,7 +4908,14 @@ pub enum SymbolsResponse {
     Unknown,
 }
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, validator::Validate, oas3_gen_support::Default)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
 pub struct EdgesRequestQuery {
     /// The 1-based page to read.
     #[validate(range(min = 1))]
@@ -4532,56 +4937,78 @@ pub struct EdgesRequest {
 }
 impl EdgesRequest {
     /// Parse the HTTP response into the response enum.
-    pub async fn parse_response(req: reqwest::Response) -> anyhow::Result<EdgesResponse> {
+    pub async fn parse_response(
+        req: reqwest::Response,
+    ) -> anyhow::Result<EdgesResponse> {
         let status = req.status();
         if status == http::StatusCode::OK {
-            let data =
-                oas3_gen_support::Diagnostics::<EdgeSearchPage>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                EdgeSearchPage,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(EdgesResponse::Ok(data));
         }
         if status == http::StatusCode::BAD_REQUEST {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(EdgesResponse::BadRequest(data));
         }
         if status == http::StatusCode::UNAUTHORIZED {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(EdgesResponse::Unauthorized(data));
         }
         if status == http::StatusCode::FORBIDDEN {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(EdgesResponse::Forbidden(data));
         }
         if status == http::StatusCode::NOT_ACCEPTABLE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(EdgesResponse::NotAcceptable(data));
         }
         if status == http::StatusCode::PAYLOAD_TOO_LARGE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(EdgesResponse::ContentTooLarge(data));
         }
         if status == http::StatusCode::UNSUPPORTED_MEDIA_TYPE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(EdgesResponse::UnsupportedMediaType(data));
         }
         if status == http::StatusCode::TOO_MANY_REQUESTS {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(EdgesResponse::TooManyRequests(data));
         }
         if status == http::StatusCode::INTERNAL_SERVER_ERROR {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(EdgesResponse::InternalServerError(data));
         }
         if status == http::StatusCode::BAD_GATEWAY {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(EdgesResponse::BadGateway(data));
         }
         if status == http::StatusCode::SERVICE_UNAVAILABLE {
@@ -4591,21 +5018,25 @@ impl EdgesRequest {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("application/json");
             if content_type_str.contains("json") {
-                let data =
-                    oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req)
-                        .await?;
+                let data = oas3_gen_support::Diagnostics::<
+                    ProblemDetails,
+                >::json_with_diagnostics(req)
+                    .await?;
                 return Ok(EdgesResponse::ServiceUnavailableProblemDetails(data));
             }
             if content_type_str.contains("json") {
-                let data =
-                    oas3_gen_support::Diagnostics::<SearchUnavailable>::json_with_diagnostics(req)
-                        .await?;
+                let data = oas3_gen_support::Diagnostics::<
+                    SearchUnavailable,
+                >::json_with_diagnostics(req)
+                    .await?;
                 return Ok(EdgesResponse::ServiceUnavailableSearchUnavailable(data));
             }
         }
         if status == http::StatusCode::GATEWAY_TIMEOUT {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(EdgesResponse::GatewayTimeout(data));
         }
         let _ = req.bytes().await?;
@@ -4653,66 +5084,92 @@ pub struct FlowsRequest {
 }
 impl FlowsRequest {
     /// Parse the HTTP response into the response enum.
-    pub async fn parse_response(req: reqwest::Response) -> anyhow::Result<FlowsResponse> {
+    pub async fn parse_response(
+        req: reqwest::Response,
+    ) -> anyhow::Result<FlowsResponse> {
         let status = req.status();
         if status == http::StatusCode::OK {
-            let data =
-                oas3_gen_support::Diagnostics::<FlowsResult>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                FlowsResult,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(FlowsResponse::Ok(data));
         }
         if status == http::StatusCode::BAD_REQUEST {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(FlowsResponse::BadRequest(data));
         }
         if status == http::StatusCode::UNAUTHORIZED {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(FlowsResponse::Unauthorized(data));
         }
         if status == http::StatusCode::FORBIDDEN {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(FlowsResponse::Forbidden(data));
         }
         if status == http::StatusCode::NOT_ACCEPTABLE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(FlowsResponse::NotAcceptable(data));
         }
         if status == http::StatusCode::PAYLOAD_TOO_LARGE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(FlowsResponse::ContentTooLarge(data));
         }
         if status == http::StatusCode::UNSUPPORTED_MEDIA_TYPE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(FlowsResponse::UnsupportedMediaType(data));
         }
         if status == http::StatusCode::TOO_MANY_REQUESTS {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(FlowsResponse::TooManyRequests(data));
         }
         if status == http::StatusCode::INTERNAL_SERVER_ERROR {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(FlowsResponse::InternalServerError(data));
         }
         if status == http::StatusCode::BAD_GATEWAY {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(FlowsResponse::BadGateway(data));
         }
         if status == http::StatusCode::SERVICE_UNAVAILABLE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(FlowsResponse::ServiceUnavailable(data));
         }
         if status == http::StatusCode::GATEWAY_TIMEOUT {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(FlowsResponse::GatewayTimeout(data));
         }
         let _ = req.bytes().await?;
@@ -4774,67 +5231,92 @@ pub struct SourcesRequest {
 }
 impl SourcesRequest {
     /// Parse the HTTP response into the response enum.
-    pub async fn parse_response(req: reqwest::Response) -> anyhow::Result<SourcesResponse> {
+    pub async fn parse_response(
+        req: reqwest::Response,
+    ) -> anyhow::Result<SourcesResponse> {
         let status = req.status();
         if status == http::StatusCode::OK {
-            let data =
-                oas3_gen_support::Diagnostics::<Source200Response>::json_with_diagnostics(req)
-                    .await?;
+            let data = oas3_gen_support::Diagnostics::<
+                Source200Response,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SourcesResponse::Ok(data));
         }
         if status == http::StatusCode::BAD_REQUEST {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SourcesResponse::BadRequest(data));
         }
         if status == http::StatusCode::UNAUTHORIZED {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SourcesResponse::Unauthorized(data));
         }
         if status == http::StatusCode::FORBIDDEN {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SourcesResponse::Forbidden(data));
         }
         if status == http::StatusCode::NOT_ACCEPTABLE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SourcesResponse::NotAcceptable(data));
         }
         if status == http::StatusCode::PAYLOAD_TOO_LARGE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SourcesResponse::ContentTooLarge(data));
         }
         if status == http::StatusCode::UNSUPPORTED_MEDIA_TYPE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SourcesResponse::UnsupportedMediaType(data));
         }
         if status == http::StatusCode::TOO_MANY_REQUESTS {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SourcesResponse::TooManyRequests(data));
         }
         if status == http::StatusCode::INTERNAL_SERVER_ERROR {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SourcesResponse::InternalServerError(data));
         }
         if status == http::StatusCode::BAD_GATEWAY {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SourcesResponse::BadGateway(data));
         }
         if status == http::StatusCode::SERVICE_UNAVAILABLE {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SourcesResponse::ServiceUnavailable(data));
         }
         if status == http::StatusCode::GATEWAY_TIMEOUT {
-            let data =
-                oas3_gen_support::Diagnostics::<ProblemDetails>::json_with_diagnostics(req).await?;
+            let data = oas3_gen_support::Diagnostics::<
+                ProblemDetails,
+            >::json_with_diagnostics(req)
+                .await?;
             return Ok(SourcesResponse::GatewayTimeout(data));
         }
         let _ = req.bytes().await?;
@@ -4873,7 +5355,13 @@ pub enum SourcesResponse {
 }
 /// A visible workspace file.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields, default)]
 pub struct DocumentationSourceIdentityProjectPath {
@@ -4893,22 +5381,31 @@ pub struct DocumentationSourceIdentityProjectPath {
 }
 /// A source unit supplied by an exact package adapter.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields, default)]
-pub struct DocumentationSourceIdentitySourceUnitId {
+pub struct DocumentationSourceIdentitySourceAddress {
     #[default("package".to_string())]
     pub kind: String,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    #[validate(
-        length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_UNIT")
-    )]
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
     pub unit: String,
 }
 /// A valid identifier stored in the notebook.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields, default)]
 pub struct NotebookCellIdentityObject {
@@ -4920,7 +5417,13 @@ pub struct NotebookCellIdentityObject {
 }
 /// The cell's zero-based position in its notebook.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields, default)]
 pub struct NotebookCellIdentityObject2 {
@@ -4932,7 +5435,13 @@ pub struct NotebookCellIdentityObject2 {
 }
 /// A documentation block projected from an existing text or symbol document.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields, default)]
 pub struct SearchHitTargetDocumentationHit {
@@ -4944,7 +5453,13 @@ pub struct SearchHitTargetDocumentationHit {
 }
 /// A symbol hit: the declaration a provider resolved.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields, default)]
 pub struct SearchHitTargetSymbol {
@@ -4958,7 +5473,13 @@ pub struct SearchHitTargetSymbol {
 /// A file hit: one entry of the tree, whether or not any provider reads it.
 #[serde_with::skip_serializing_none]
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields, default)]
 pub struct SearchHitTargetObject {
@@ -4974,7 +5495,13 @@ pub struct SearchHitTargetObject {
 }
 /// A commit hit: one commit the history store holds, matched by its message.
 #[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, validator::Validate, oas3_gen_support::Default,
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields, default)]
 pub struct SearchHitTargetCommitHit {
@@ -5363,10 +5890,14 @@ impl<'de> serde::Deserialize<'de> for PackageSearchRequestTarget {
             "symbol" => Ok(PackageSearchRequestTarget::Symbol),
             "documentation" => Ok(PackageSearchRequestTarget::Documentation),
             "all" => Ok(PackageSearchRequestTarget::All),
-            _ => Err(serde::de::Error::unknown_variant(
-                &s,
-                &["symbol", "documentation", "all"],
-            )),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &["symbol", "documentation", "all"],
+                    ),
+                )
+            }
         }
     }
 }
@@ -5441,7 +5972,9 @@ impl<'de> serde::Deserialize<'de> for PackageDocumentationHitContributingField {
     {
         let s = String::deserialize(deserializer)?;
         match s.to_ascii_lowercase().as_str() {
-            "documentation" => Ok(PackageDocumentationHitContributingField::Documentation),
+            "documentation" => {
+                Ok(PackageDocumentationHitContributingField::Documentation)
+            }
             "content" => Ok(PackageDocumentationHitContributingField::Content),
             "unknown" => Ok(PackageDocumentationHitContributingField::Unknown),
             _ => Ok(PackageDocumentationHitContributingField::Unknown),
@@ -5457,7 +5990,7 @@ pub struct PackageSearchItemVariant0 {
     pub symbol: Symbol,
     /// The provider's qualified declaration name used for identifier ranking, with its original spelling.
     pub qualified_name: String,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -5530,7 +6063,7 @@ pub struct PackageSearchItemVariant2 {
     /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
     /// fails the read that touches them with `content_unavailable`.
     pub path: Option<String>,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: Option<String>,
     /// Shortest edge path to this hit, present when a traversal reached it,
     /// including a hit also matched lexically.
@@ -5578,3 +6111,4 @@ impl Source200Response {
         })
     }
 }
+

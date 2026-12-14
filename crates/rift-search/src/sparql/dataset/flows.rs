@@ -5,7 +5,7 @@ use std::sync::Arc;
 use oxrdf::{BlankNode, Literal, NamedNode, Triple, vocab::rdf};
 use rift_error::RiftError;
 use rift_protocol::edge_read::QueryOccurrence;
-use rift_protocol::read::{EdgeKind, SourceUnitId, SourceUnitSpan, SymbolFqdn, TextRange};
+use rift_protocol::read::{EdgeKind, SourceAddress, SourceUnitSpan, SymbolFqdn, TextRange};
 
 use super::{GraphDatasetBuilder, GraphFact, TripleWriter, content_blank_node};
 use crate::flow::{FlowPath, FlowResult};
@@ -19,7 +19,7 @@ pub struct FlowCallSite {
     /// Kind of the edge this site establishes.
     pub kind: EdgeKind,
     /// Physical source unit and half-open byte range, when established.
-    pub occurrence: Option<(SourceUnitId, u64, u64)>,
+    pub occurrence: Option<(SourceAddress, u64, u64)>,
     /// Analyses that established this call at this occurrence.
     pub providers: std::collections::BTreeSet<rift_protocol::read::EdgeProvider>,
 }

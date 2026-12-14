@@ -410,7 +410,14 @@ mod attachment_tests {
         let path = rift_core::ProjectPath::new("lib.rs").expect("source path");
         let text = "/// Compass documentation.\npub struct Compass;\npub struct Needle;\n";
         let syntax = RustSyntaxProvider::default()
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("Rust syntax");
         let sources = DocumentationSourceSet::new(vec![
             input("lib.rs", text)
@@ -489,7 +496,11 @@ mod attachment_tests {
         let document = rift_syntax::registry::provider_for_language(&language)
             .expect("Rust provider")
             .analyze(
-                rift_syntax::SyntaxSource { path: &path, text },
+                rift_syntax::SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                },
                 rift_syntax::SyntaxLimits::default(),
             )
             .expect("original syntax facts");
@@ -525,7 +536,7 @@ mod attachment_tests {
         );
         assert!(attached_identity(&attached, symbol).is_none());
         assert_eq!(
-            document.source_digest(),
+            document.source_identity(),
             Some(&rift_core::FileDigest::of(text.as_bytes()))
         );
     }
@@ -927,6 +938,7 @@ fn markdown_facts(input: &DocumentationInput<'_>) -> Result<Arc<SyntaxFacts>, Ri
             SyntaxSource {
                 path: &path,
                 text: input.text(),
+                identity: super::input::source_identity(input.source()),
             },
             input.limits().syntax()?,
         )

@@ -523,7 +523,7 @@ fn search() -> [(&'static str, Value); 8] {
                         "minLength": 1,
                         "maxLength": 8192,
                     },
-                    "unit": { "$ref": "#/components/schemas/SourceUnitId" },
+                    "unit": { "$ref": "#/components/schemas/SourceAddress" },
                     "range": { "$ref": "#/components/schemas/TextRange" },
                     "line": {
                         "description": "One-based source line containing the declaration.",
@@ -787,7 +787,7 @@ fn patterns() -> [(&'static str, Value); 4] {
                 "description": "One match of the pattern in one package file.",
                 "properties": {
                     "package": { "$ref": "#/components/schemas/PackageIdentity" },
-                    "unit": { "$ref": "#/components/schemas/SourceUnitId" },
+                    "unit": { "$ref": "#/components/schemas/SourceAddress" },
                     "range": { "$ref": "#/components/schemas/TextRange" },
                     "line": {
                         "description": "One-based source line where the match begins.",

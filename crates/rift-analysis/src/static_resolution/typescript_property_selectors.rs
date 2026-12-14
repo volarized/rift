@@ -6,8 +6,7 @@ use std::collections::BTreeMap;
 use rift_core::ReferenceRole;
 use rift_provider::NormalizedTarget;
 use rift_syntax::{
-    ByteRange, CheckedKeyofBound, CheckedPropertySelector, StaticBindingKind, SyntaxSource,
-    TypeScriptDialect,
+    ByteRange, CheckedKeyofBound, CheckedPropertySelector, StaticBindingKind, TypeScriptDialect,
 };
 
 use super::javascript::{MemberMode, js_binding};
@@ -49,10 +48,7 @@ impl<'source> Index<'source> {
             let Some(limits) = facts.syntax_limits() else {
                 continue;
             };
-            let source = SyntaxSource {
-                path: document.path,
-                text: document.source,
-            };
+            let source = document.syntax_source();
             let Ok(selectors) = provider.checked_property_selectors(source, limits) else {
                 continue;
             };
@@ -200,10 +196,7 @@ impl<'source> Index<'source> {
             return None;
         }
         let limits = document.facts.syntax_limits()?;
-        let source = SyntaxSource {
-            path: document.path,
-            text: document.source,
-        };
+        let source = document.syntax_source();
         let ranges = TypeScriptDialect::TypeScript
             .provider()
             .closed_keyof_members(source, limits, anchor, selector)

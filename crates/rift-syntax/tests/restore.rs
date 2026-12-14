@@ -8,6 +8,11 @@ use rift_syntax::{
     SyntaxDocument, SyntaxFacts, SyntaxFactsParts, SyntaxLimits, SyntaxNames, SyntaxSource,
 };
 
+/// The identity key a fixture source stands under.
+fn identity(text: &str) -> rift_core::FileDigest {
+    rift_core::FileDigest::of(text.as_bytes())
+}
+
 fn parsed(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
     let language = shipped.language();
     let provider =
@@ -17,6 +22,7 @@ fn parsed(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
             SyntaxSource {
                 path: &ProjectPath::new("source").expect("fixture path"),
                 text,
+                identity: Some(identity(text)),
             },
             SyntaxLimits::default(),
         )
@@ -37,7 +43,7 @@ fn parts(facts: &SyntaxFacts) -> SyntaxFactsParts {
         macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
         scope: facts.scope().map(<[_]>::to_vec),
         static_facts: facts.static_facts().cloned(),
-        source_digest: *facts.source_digest().expect("source witness"),
+        source_identity: *facts.source_identity().expect("source witness"),
     }
 }
 
@@ -538,7 +544,7 @@ fn rust_module_path_facts_restore_exact_source_and_keep_old_facts_unknown() {
     assert_eq!(&restored, document.facts());
 
     let encoded = document.facts().encode().expect("encoded module path");
-    let decoded = SyntaxFacts::decode(source, SyntaxLimits::default(), &encoded)
+    let decoded = SyntaxFacts::decode(source, identity(source), SyntaxLimits::default(), &encoded)
         .expect("recorded module path");
     assert_eq!(decoded, restored);
 
@@ -743,8 +749,8 @@ fn complete_facts_restore_for_every_shipped_language() {
                 .expect("complete restored facts");
         assert_eq!(&restored, document.facts(), "{shipped:?}");
         let bytes = document.facts().encode().expect("captured bytes");
-        let decoded =
-            SyntaxFacts::decode(text, SyntaxLimits::default(), &bytes).expect("stored facts");
+        let decoded = SyntaxFacts::decode(text, identity(text), SyntaxLimits::default(), &bytes)
+            .expect("stored facts");
         assert_eq!(&decoded, document.facts(), "{shipped:?}");
         let names = SyntaxNames::new(document.language()).expect("shipped names");
         for symbol in restored.symbols() {
@@ -902,11 +908,15 @@ fn invalid_ranges_names_order_and_source_witness_are_refused() {
     let text = "pub fn café() {}\npub fn close() {}\n";
     let document = parsed(ShippedLanguage::Rust, text);
     let original = parts(document.facts());
-    let mut invalid = original.clone();
-    invalid.source_digest = rift_core::FileDigest::of(b"different source");
+    let stored = document.facts().encode().expect("stored facts");
     assert_eq!(
-        SyntaxFacts::from_parts(text, SyntaxLimits::default(), invalid)
-            .map_err(|error| error.slug()),
+        SyntaxFacts::decode(
+            text,
+            identity("another source"),
+            SyntaxLimits::default(),
+            &stored
+        )
+        .map_err(|error| error.slug()),
         Err(errors::syntax::facts_source_mismatch::SLUG)
     );
     let mut invalid = original.clone();
@@ -2360,8 +2370,24 @@ fn restore_refuses_a_root_scope_that_is_a_range() {
         &format!("\"scope\":[[{{\"start\":0,\"end\":{end}}},"),
         1,
     );
-    assert!(SyntaxFacts::decode(source, SyntaxLimits::default(), stored.as_bytes()).is_err());
-    assert!(SyntaxFacts::decode(source, SyntaxLimits::default(), encoded.as_bytes()).is_ok());
+    assert!(
+        SyntaxFacts::decode(
+            source,
+            identity(source),
+            SyntaxLimits::default(),
+            stored.as_bytes(),
+        )
+        .is_err()
+    );
+    assert!(
+        SyntaxFacts::decode(
+            source,
+            identity(source),
+            SyntaxLimits::default(),
+            encoded.as_bytes(),
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -2897,7 +2923,8 @@ fn literal_macro_functions_obey_original_source_and_syntax_element_bounds() {
                 .analyze(
                     SyntaxSource {
                         path: &path,
-                        text: source
+                        text: source,
+                        identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                     },
                     limits
                 )

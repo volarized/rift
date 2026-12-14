@@ -874,7 +874,7 @@ fn rust_local_path_dependencies_name_the_dependency_crate_from_edition_2018() {
     let result = resolution("rust", &files, &manifests, WORK_MAX);
     assert!(!result.exhausted);
     let from = |unit: &str| {
-        let unit = format!("rift://source/project/{unit}");
+        let unit = format!("rift://source?namespace=local&path={unit}");
         result
             .occurrences
             .iter()

@@ -6,12 +6,14 @@ Generated from the served tool surface.
 
 Compares two independently selected local repository states. Each side carries Source
 selectors. Results retain before and after identities and stored contribution bindings.
-The server records missing source evidence and comparison bounds in its operator logs.
+The server records missing source evidence in its operator logs.
 
 Parameters:
 
 - `from` - State before the change; omitted selectors use Source defaults.
 - `to` - State after the change; omitted selectors use Source defaults.
+- `max_results` - Results per page, at most 10,000.
+- `page` - The 1-based page to show from the full comparison.
 
 ## edges
 
