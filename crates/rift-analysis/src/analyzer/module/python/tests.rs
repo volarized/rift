@@ -181,21 +181,16 @@ fn unsupported_setuptools_configuration_never_supplies_roots() {
 }
 
 #[test]
-fn explicit_setuptools_module_count_refuses_one_over_bound() {
+fn explicit_setuptools_modules_are_all_retained() {
     let metadata_path = ProjectPath::new("pyproject.toml").expect("path");
-    let modules = (0..=crate::PACKAGE_IMPORT_ENTRIES_MAX)
+    let modules = (0..5_000)
         .map(|index| format!("'module_{index}'"))
         .collect::<Vec<_>>()
         .join(",");
     let text = SETUPTOOLS.replace("['main','helper']", &format!("[{modules}]"));
-    assert!(
-        build_paths(
-            PackageSource::new(&metadata_path, &text),
-            &[],
-            SyntaxLimits::DEFAULT
-        )
-        .is_none()
-    );
+    let metadata = PackageSource::new(&metadata_path, &text);
+    let paths = build_paths(metadata, &[], SyntaxLimits::DEFAULT).expect("every module");
+    assert!(paths.len() > 5_000, "{}", paths.len());
 }
 
 #[cfg(unix)]

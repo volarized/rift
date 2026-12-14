@@ -46,10 +46,7 @@ mod dependency;
 #[cfg(feature = "collector")]
 pub use dependency::PackageDependency;
 
-pub use import_root::{
-    PACKAGE_IMPORT_BYTES_MAX, PACKAGE_IMPORT_ENTRIES_MAX, PackageImportRoot,
-    PackageImportRootOrigin,
-};
+pub use import_root::{PackageImportRoot, PackageImportRootOrigin};
 
 /// Checked retained-source bounds supplied by the package caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
