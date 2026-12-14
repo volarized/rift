@@ -205,7 +205,7 @@ pub fn append_angular_templates(
     ranges: &[crate::ByteRange],
 ) -> Result<SyntaxDocument, RiftError> {
     limits.admit_source(source)?;
-    if document.source_digest() != Some(&rift_core::FileDigest::of(source.text.as_bytes())) {
+    if !document.facts().parsed_from(source) {
         return errors::syntax::facts_range_invalid().fail();
     }
     if document.syntax_elements().len() > limits.syntax_elements_max() {
@@ -271,7 +271,7 @@ pub fn append_angular_templates(
         symbols,
         has_errors,
     )
-    .with_source_witness(source.text)
+    .with_source_witness(source)
     .with_syntax_limits(limits)
     .with_left_out_declarations(omitted)
     .with_framework_context())

@@ -1,6 +1,5 @@
 use super::{CANDIDATE_BYTES_MAX, RiftProxy, invalid};
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{SymbolAddressNamespace, SymbolFqdn};
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult};
 use rift_protocol::mcp_flows::{FlowsResult, FlowsToolParams};
 use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
@@ -40,7 +39,7 @@ impl RiftProxy {
             // method is entered.
             return Ok(Some(self.forward_read(request.clone()).await?));
         };
-        let backend = self.source_selected_backend(request, params.source())?;
+        let backend = self.candidate_backend(request, params.context(), params.source())?;
         let name = self.backend_key(backend).unwrap_or("local");
         let dispatched = dispatch_source(&params)?;
         let response = backend
@@ -75,6 +74,18 @@ impl RiftProxy {
                 response
             });
         Ok(Some(bounded_response(response)?))
+    }
+
+    pub(in crate::proxy) fn candidate_backend(
+        &self,
+        request: &CallToolRequestParams,
+        context: &rift_protocol::identity::SymbolNamespace,
+        source: Option<&rift_protocol::identity::SourceAddress>,
+    ) -> Result<&Self, RiftError> {
+        match super::super::identity::backend_key(context) {
+            Some(key) => self.project_backend(request, &key),
+            None => self.source_selected_backend(request, source),
+        }
     }
 
     pub(in crate::proxy) fn source_selected_backend(
@@ -117,21 +128,16 @@ impl RiftProxy {
         let Ok(params) = serde_json::from_value::<FlowsToolParams>(arguments.clone().into()) else {
             return Ok(Some(self.forward_read(request.clone()).await?));
         };
-        let from = SymbolFqdn::parse(params.from.as_str())?;
-        let to = SymbolFqdn::parse(params.to.as_str())?;
-        if from.namespace() != to.namespace() {
-            return Err(invalid("to", "a flow joins symbols of one owner"));
-        }
-        refuse_local_registry(&from.namespace(), params.registry.is_some())?;
-        let key = super::super::identity::backend_key(&from.namespace());
-        let name = key.as_deref().unwrap_or("local");
+        refuse_local_registry(&params.context, params.registry.is_some())?;
+        let key = super::super::identity::backend_key(&params.context);
         let backend = match key {
             Some(ref key) => self.project_backend(request, key)?,
             None => self,
         };
         let mut dispatched = params.clone();
-        dispatched.from = super::super::identity::dispatch_id(&params.from, name)?;
-        dispatched.to = super::super::identity::dispatch_id(&params.to, name)?;
+        if dispatched.context.is_local() {
+            dispatched.context = rift_protocol::identity::SymbolNamespace::Local;
+        }
         let mut response = backend
             .forward_read(request_with_arguments(request, &dispatched)?)
             .await?;
@@ -146,12 +152,11 @@ impl RiftProxy {
                     "captured response has no structured result",
                 )
             })?;
-            let mut decoded: FlowsResult = serde_json::from_value(value)
+            let decoded: FlowsResult = serde_json::from_value(value)
                 .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
             if !decoded.is_valid_for_request(&dispatched.clone().into()) {
                 return Err(invalid("from", "the project answered another pair"));
             }
-            super::super::identity::qualify_flows(&mut decoded, name)?;
             let meta = result.meta.clone();
             response = bounded_response(crate::output::Json(decoded).into_call_tool_result().map(
                 |mut response| {
@@ -216,6 +221,9 @@ pub(in crate::proxy) fn dispatch_symbols_request(
 /// The request a backend reads: local source selectors name that backend's own root.
 fn dispatch_source<P: CandidateRead>(params: &P) -> Result<P, RiftError> {
     let mut dispatched = params.clone();
+    if dispatched.context().is_local() {
+        *dispatched.context_mut() = rift_protocol::identity::SymbolNamespace::Local;
+    }
     if let Some(source) = params.source() {
         use rift_protocol::identity::{SourceAddress, SourceNamespace};
         if source.namespace() == SourceNamespace::Local {
@@ -237,7 +245,7 @@ fn dispatch_source<P: CandidateRead>(params: &P) -> Result<P, RiftError> {
 }
 
 fn refuse_local_registry(
-    owner: &SymbolAddressNamespace,
+    owner: &rift_protocol::identity::SymbolNamespace,
     has_registry: bool,
 ) -> Result<(), RiftError> {
     if owner.is_local() && has_registry {
@@ -280,6 +288,8 @@ trait CandidateRead: serde::Serialize + serde::de::DeserializeOwned + Clone {
     /// The answer one project returns.
     type Answer: serde::de::DeserializeOwned + serde::Serialize + crate::output::Render;
 
+    fn context(&self) -> &rift_protocol::identity::SymbolNamespace;
+    fn context_mut(&mut self) -> &mut rift_protocol::identity::SymbolNamespace;
     fn source(&self) -> Option<&rift_protocol::identity::SourceAddress>;
     fn source_mut(&mut self) -> &mut Option<rift_protocol::identity::SourceAddress>;
     /// Whether `answer` holds one valid entry per requested address, in request order.
@@ -290,6 +300,12 @@ trait CandidateRead: serde::Serialize + serde::de::DeserializeOwned + Clone {
 
 impl CandidateRead for SymbolsParams {
     type Answer = SymbolsResult;
+    fn context(&self) -> &rift_protocol::identity::SymbolNamespace {
+        &self.context
+    }
+    fn context_mut(&mut self) -> &mut rift_protocol::identity::SymbolNamespace {
+        &mut self.context
+    }
 
     fn source(&self) -> Option<&rift_protocol::identity::SourceAddress> {
         self.source.as_ref()
@@ -313,6 +329,12 @@ impl CandidateRead for SymbolsParams {
 
 impl CandidateRead for EdgesParams {
     type Answer = EdgesResult;
+    fn context(&self) -> &rift_protocol::identity::SymbolNamespace {
+        &self.context
+    }
+    fn context_mut(&mut self) -> &mut rift_protocol::identity::SymbolNamespace {
+        &mut self.context
+    }
 
     fn source(&self) -> Option<&rift_protocol::identity::SourceAddress> {
         self.source.as_ref()

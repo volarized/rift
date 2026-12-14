@@ -41,7 +41,7 @@ use rift_protocol::read::{
     CHANGE_BASE_FIELD, CHANGE_HEAD_FIELD, MatchedField, PathPattern, PathSelector,
     ProjectPath as WireProjectPath, ReadWarning, ResultOrder, RevisionId, SOURCE_WARNINGS_MAX,
     SearchChange, SearchHit, SearchHitTarget, SearchParams, SearchParamsTarget, SearchResult,
-    SearchScope, SearchTraversal, Symbol, SymbolFqdn,
+    SearchScope, SearchTraversal, Symbol, SymbolAddress,
 };
 use rift_ranking::{
     DocumentIdentity, FileRowFrequencies, FusedCandidate, IdentifierMatchClass, IdentifierRanking,
@@ -1313,7 +1313,7 @@ fn resolve_ranked_hits(
     results: &mut Vec<SearchHit>,
 ) -> Result<(), RiftError> {
     let mut answered: Vec<ProjectPath> = Vec::new();
-    let mut symbols: BTreeMap<SymbolFqdn, usize> = results
+    let mut symbols: BTreeMap<SymbolAddress, usize> = results
         .iter()
         .enumerate()
         .filter_map(|(position, hit)| Some((hit_symbol_fqdn(hit)?.clone(), position)))
@@ -1413,7 +1413,7 @@ fn history_hit(matched: &HistoryMatch, candidate: &FusedCandidate) -> Result<Sea
 /// Keeps the best-ranked contribution and combines fields that matched the same symbol.
 fn append_ranked_hit(
     results: &mut Vec<SearchHit>,
-    symbols: &mut BTreeMap<SymbolFqdn, usize>,
+    symbols: &mut BTreeMap<SymbolAddress, usize>,
     hit: SearchHit,
 ) {
     if let Some(identity) = hit_symbol_fqdn(&hit) {
@@ -1853,7 +1853,7 @@ pub(crate) fn find_symbol_hit_mut<'a>(
 }
 
 /// One hit's declaration identity: absent for a file, documentation, or commit hit, and for a symbol hit whose identity no accepted evidence established.
-pub(crate) fn hit_symbol_fqdn(hit: &SearchHit) -> Option<&SymbolFqdn> {
+pub(crate) fn hit_symbol_fqdn(hit: &SearchHit) -> Option<&SymbolAddress> {
     match &hit.hit {
         SearchHitTarget::Symbol { symbol } => symbol.fqdn.as_ref(),
         SearchHitTarget::File { .. }
@@ -1901,7 +1901,7 @@ fn retained_hit_qualified_name(
         return Ok(qualified);
     }
     if let Some(id) = &symbol.fqdn {
-        let id = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
+        let id = rift_protocol::identity::SymbolAddress::parse(id.as_str())?;
         for index in indices.iter().flatten() {
             if let Some(readable) = index.object_by_identity(&id)? {
                 return Ok(readable.facts().qualified_name().to_owned());
@@ -1931,9 +1931,9 @@ pub(crate) fn retain_public_symbol_hits(
         {
             let unit = match (&hit.unit, &hit.path) {
                 (Some(unit), _) => Some(unit.clone()),
-                (None, Some(path)) => Some(crate::read::source_unit_id(
-                    &rift_core::ProjectPath::new(path.0.clone())?,
-                )),
+                (None, Some(path)) => Some(crate::read::file_id(&rift_core::ProjectPath::new(
+                    path.0.clone(),
+                )?)),
                 (None, None) => None,
             };
             let qualified_name = retained_hit_qualified_name(&hit, symbol, indices)?;
@@ -2037,7 +2037,7 @@ mod tests {
     use rift_protocol::configuration::{HistoryConfiguration, RankingConfiguration};
     use rift_protocol::read::{
         MatchedField, ReadWarning, ResultOrder, SearchParams, SearchParamsTarget, SearchResult,
-        SourceUnitId,
+        SourceAddress,
     };
     use rift_ranking::{
         DocumentIdentity, DocumentKind, FieldSet, PARSED_QUERY_MEMBERS_MAX, ParsedQuery,
@@ -2405,11 +2405,11 @@ impl Tower {
             "hit": {"target": "commit", "commit": {
                 "revision": revision,
                 "message": "Fix the release notes\n",
-                "message_truncated": false,
+
                 "author": {"name": "Rift Fixture", "email": "fixture@rift.invalid"},
                 "timestamp": "2026-01-01T00:03:00+00:00",
                 "paths": ["NOTES.md"],
-                "paths_truncated": false
+
             }}
         });
         let hit = serde_json::from_value(wire)?;
@@ -4193,7 +4193,7 @@ impl Tower {
         let names_deep = value["warnings"].as_array().is_some_and(|warnings| {
             warnings.iter().any(|warning| {
                 warning["code"] == "source_unavailable"
-                    && warning["unit"] == "rift://source/project/deep.rs"
+                    && warning["unit"] == "rift://source?namespace=local&path=deep.rs"
             })
         });
         assert!(!names_deep, "{value:#}");
@@ -4461,7 +4461,7 @@ impl Tower {
     #[test]
     fn resolve_ranked_hits_resolves_a_project_declaration_and_skips_a_package_unit() -> TestResult {
         let (_directory, service) = project_fixture("pub fn beacon() {}\n")?;
-        let package_unit = "rift://source/cargo/helper/~/src/lib.rs";
+        let package_unit = "rift://source?namespace=cargo&package=helper&path=src/lib.rs";
         let input = lexical_input(vec![
             (
                 declaration_identity("src/lib.rs", "beacon")?,
@@ -4936,18 +4936,18 @@ impl Tower {
             "hit": {"target": "commit", "commit": {
                 "revision": revision,
                 "message": "Bound comparisons\n",
-                "message_truncated": false,
+
                 "author": {"name": "Alice", "email": "alice@example.com"},
                 "timestamp": "2026-09-22T14:03:11+02:00",
                 "paths": [],
-                "paths_truncated": false
+
             }},
             "score": score,
             "matched_by": ["content"],
             "path": path
         }))
         .map(|mut hit: SearchHit| {
-            hit.unit = unit.map(|unit| SourceUnitId(unit.to_owned()));
+            hit.unit = unit.map(|unit| SourceAddress::parse(unit).expect("source address"));
             hit
         })
         .expect("a commit hit stub")
@@ -4961,14 +4961,14 @@ impl Tower {
             commit_hit_stub(
                 "9c1d4e70",
                 None,
-                Some("rift://source/cargo/zeta/~/src/lib.rs"),
+                Some("rift://source?namespace=cargo&package=zeta&path=src/lib.rs"),
                 0.5,
             ),
             file_hit_stub("z.rs", 0.5),
             commit_hit_stub(
                 "9c1d4e71",
                 None,
-                Some("rift://source/cargo/alpha/~/src/lib.rs"),
+                Some("rift://source?namespace=cargo&package=alpha&path=src/lib.rs"),
                 0.5,
             ),
         ];
@@ -4978,7 +4978,9 @@ impl Tower {
             .map(|hit| {
                 (
                     hit.path.as_ref().map(|path| path.0.as_str()),
-                    hit.unit.as_ref().map(|unit| unit.0.as_str()),
+                    hit.unit
+                        .as_ref()
+                        .map(rift_protocol::identity::SourceAddress::as_str),
                 )
             })
             .collect();
@@ -4986,8 +4988,14 @@ impl Tower {
             located,
             [
                 (Some("z.rs"), None),
-                (None, Some("rift://source/cargo/alpha/~/src/lib.rs")),
-                (None, Some("rift://source/cargo/zeta/~/src/lib.rs")),
+                (
+                    None,
+                    Some("rift://source?namespace=cargo&package=alpha&path=src/lib.rs")
+                ),
+                (
+                    None,
+                    Some("rift://source?namespace=cargo&package=zeta&path=src/lib.rs")
+                ),
             ]
         );
     }

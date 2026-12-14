@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_protocol::identity::{SymbolFqdn, SymbolPath};
+use rift_protocol::identity::{SymbolAddress, SymbolPath};
 use rift_protocol::index::python_identifier_is_valid;
 use rift_syntax::{ShippedLanguage, SyntaxExportBinding, SyntaxExportKind};
 
@@ -10,7 +10,7 @@ use super::super::{ExportBinding, PreparedModule, SelectedFile, typescript};
 use crate::{ModulePlacementInput, PackageImportRoot, PackageSource};
 
 type Target<'source> = (&'source [String], &'source str);
-type Definition = (SymbolFqdn, String, String);
+type Definition = (SymbolAddress, String, String);
 
 struct PythonReexport<'source> {
     path: &'source str,
@@ -33,6 +33,13 @@ fn established_module(
     // Selection proves the file is the captured one, and the index keys its facts by the
     // file's identity: membership by path identifies the captured source.
     if !captured.contains_key(file.path.as_str()) {
+        return None;
+    }
+    if captured
+        .get(file.path.as_str())?
+        .source_unit()
+        .is_some_and(|unit| unit.key().as_str() != file.path.as_str())
+    {
         return None;
     }
     let identity = prepared.anchors.get(file.path.as_str())?.get(".")?;
@@ -197,24 +204,25 @@ fn export(
     input: &ModulePlacementInput<'_>,
     request: &PythonReexport<'_>,
     defined: Definition,
-    anchors: &BTreeSet<&SymbolFqdn>,
+    anchors: &BTreeSet<&SymbolAddress>,
 ) -> Option<ExportBinding> {
     let (target, target_path, target_qualified_name) = defined;
     let alias_path = rift_protocol::identity::SymbolPath::declaration(
         request.module.clone(),
         vec![request.name.clone()],
     );
-    let identity = SymbolFqdn::new(
-        input.namespace().clone(),
+    let identity = crate::PackageAnalyzer::symbol_address(
+        &(input.namespace().clone()),
         &ShippedLanguage::Python.language(),
         &alias_path,
     )
     .ok()?;
-    let identity = SymbolFqdn::parse(identity.as_str()).ok()?;
+    let identity = SymbolAddress::parse(identity.as_str()).ok()?;
     if identity == target || anchors.contains(&identity) {
         return None;
     }
     Some(ExportBinding {
+        target_owner: input.namespace().address_namespace(),
         target_range: None,
         path: request.path.to_owned(),
         binding: request.binding.clone(),

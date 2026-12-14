@@ -23,20 +23,24 @@ pub(super) fn identity() -> PackageIdentity {
 fn parsed_file_preserves_source_path_digest_and_declarations() {
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let text = "/// Opens a file.\npub fn café() {}\n";
+    let namespace = identity().namespace().expect("fixture owner");
     let file = super::parsed_file(
         PackageSource::new(&path, text),
-        &identity().namespace().expect("fixture owner"),
+        &namespace,
         &language(ShippedLanguage::Rust),
         SyntaxLimits::default(),
     )
     .expect("supported source");
     assert_eq!(file.path(), &path);
     assert_eq!(file.source(), text);
-    assert_eq!(file.digest(), rift_core::FileDigest::of(text.as_bytes()));
+    assert_eq!(
+        file.digest(),
+        PackageSource::new(&path, text).release_identity(&namespace, "")
+    );
     assert!(!file.executable());
     assert_eq!(file.syntax().symbols().len(), 1);
     assert_eq!(file.syntax().symbols()[0].name, "café");
-    assert_eq!(file.syntax().source_digest(), Some(&file.digest()));
+    assert_eq!(file.syntax().source_identity(), Some(&file.digest()));
 }
 
 #[test]
@@ -201,14 +205,14 @@ fn package_result_captured(
         .collect();
     let sources: Vec<PackageSource<'_>> = files
         .iter()
-        .map(|(path, text)| PackageSource::new(path, text).with_file_digest(capture(text)))
+        .map(|(path, text)| PackageSource::new(path, text).with_identity(capture(text)))
         .collect();
     let python_module = python_module(shipped, &files);
     let default_metadata = fixture_metadata(shipped, &files, python_module);
     let (metadata_name, metadata_text) = metadata.unwrap_or(default_metadata);
     let metadata_path = ProjectPath::new(metadata_name).expect("fixture metadata path");
     let metadata = [PackageSource::new(&metadata_path, metadata_text)
-        .with_file_digest(crate::test_capture::digest(metadata_text))];
+        .with_identity(crate::test_capture::digest(metadata_text))];
     let context = if (shipped == ShippedLanguage::Rust
         || python_module.is_some()
         || metadata_name == "package.json")

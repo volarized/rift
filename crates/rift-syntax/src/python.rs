@@ -1523,7 +1523,7 @@ impl SyntaxProvider for PythonSyntaxProvider {
             tree.root_node().has_error() || invalid_default,
         )
         .with_export_bindings(export_bindings)
-        .with_source_witness(source.text)
+        .with_source_witness(source)
         .with_static_facts(Some(static_facts))
         .with_syntax_limits(limits))
     }
@@ -1840,7 +1840,14 @@ mod tests {
     fn analyze(text: &str) -> SyntaxDocument {
         let path = ProjectPath::new("src/service.py").expect("valid fixture path");
         PythonSyntaxProvider::default()
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("Python fixture must parse")
     }
 
@@ -2110,6 +2117,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: &text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 limits,
             )

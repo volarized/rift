@@ -156,8 +156,7 @@ type Scope = (Option<[u64; 2]>, Option<Vec<[u64; 2]>>);
 #[derive(Serialize, Deserialize)]
 struct CapturedFacts {
     language: Language,
-    source_digest: [u8; 32],
-    file_digest: [u8; 32],
+    source_identity: [u8; 32],
     analyzer_digest: String,
     limits: [u64; 3],
     symbols: Vec<CapturedSymbol>,
@@ -172,15 +171,7 @@ impl CapturedFacts {
         let identity = syntax.identity();
         Self {
             language: identity.language.clone(),
-            source_digest: *syntax
-                .facts()
-                .source_digest()
-                .expect("source witness")
-                .as_bytes(),
-            file_digest: *identity
-                .source_digest
-                .expect("captured identity")
-                .as_bytes(),
+            source_identity: *identity.source_identity.as_bytes(),
             analyzer_digest: identity.analyzer_digest.clone(),
             limits: [
                 identity.limits.source_bytes_max(),
@@ -244,8 +235,8 @@ impl CapturedFacts {
             .map(|limit| usize::try_from(limit).expect("bounded limit"));
         let limits = SyntaxLimits::new(limits[0], limits[1], limits[2]).expect("recorded limits");
         let names = SyntaxNames::new(&self.language).expect("recorded provider");
-        let digest = rift_core::FileDigest::from_bytes(self.source_digest);
-        let mut facts = SyntaxFacts::from_parts(
+        let digest = rift_core::FileDigest::from_bytes(self.source_identity);
+        let facts = SyntaxFacts::from_parts(
             SOURCE,
             limits,
             SyntaxFactsParts {
@@ -300,16 +291,14 @@ impl CapturedFacts {
                         })
                         .collect()
                 }),
-                source_digest: digest,
+                source_identity: digest,
                 static_facts: None,
             },
         )
         .expect("checked facts");
-        let file_digest = rift_core::FileDigest::from_bytes(self.file_digest);
-        facts.set_file_digest(file_digest);
         PackageSyntax::new(
             rift_analysis::PackageSyntaxIdentity {
-                source_digest: Some(file_digest),
+                source_identity: digest,
                 language: self.language,
                 limits,
                 analyzer_digest: self.analyzer_digest,
@@ -330,10 +319,6 @@ fn restored_facts_in_child() {
         serde_json::from_slice(&std::fs::read(path).expect("fixture bytes")).expect("fixture JSON");
     assert!(captured.symbols.len() <= 16, "fixture declaration bound");
     let syntax = captured.restore();
-    crate::test_capture::retain_static(
-        SOURCE,
-        syntax.identity().source_digest.expect("captured identity"),
-    );
     let files = [("src/moved.rs", SOURCE)];
     let restored = analyze_with_library(
         "2.0.0",
@@ -358,14 +343,19 @@ fn restored_facts_in_child() {
     assert_eq!(restored.syntax_work().reused_files, 1);
     assert!(!restored.publication().declarations.is_empty());
     for declaration in &restored.publication().declarations {
-        let identity = rift_protocol::identity::SymbolFqdn::parse(declaration.symbol.as_str())
+        rift_protocol::identity::SymbolAddress::parse(declaration.symbol.as_str())
             .expect("current canonical identity");
-        assert!(identity.matches_namespace(&restored.publication().namespace));
+        assert!(
+            restored
+                .publication()
+                .revision
+                .answers_for(&restored.publication().namespace)
+        );
         assert_eq!(
             restored.publication().revision.to_string(),
             "rift://revision/cargo/beacon@2.0.0"
         );
-        assert!(declaration.unit.0.ends_with("/src/moved.rs"));
+        assert!(declaration.unit.as_str().ends_with("src/moved.rs"));
     }
 }
 

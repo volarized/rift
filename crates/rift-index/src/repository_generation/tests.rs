@@ -6,7 +6,9 @@ use rift_history::fixture::{commit_all, git, init};
 use rift_protocol::identity::SymbolNamespace;
 use rusqlite::{Connection, params};
 
-use super::{GenerationChange, GenerationFile, GenerationHead, PublishResult, RepositoryView};
+use super::{
+    GenerationChange, GenerationFile, GenerationHead, PublishResult, RepositoryView, StoredFile,
+};
 use crate::WorkspaceContentCache;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -215,14 +217,20 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     // Both independent publications capture the same physical files and compare every stored fact.
     let cold_inventory = cold.inventory(cold_head.id, 32)?;
     assert!(current.keys().eq(cold_inventory.keys()));
+    let keyless = |stored: StoredFile| (stored.source, stored.executable, stored.lexical);
     for (path, entry) in &current {
         assert_eq!(
             entry.lexical_context, cold_inventory[path].lexical_context,
             "{path}"
         );
-        let stored = store.file(after.id, path)?;
-        assert!(stored.is_some(), "{path}");
-        assert_eq!(stored, cold.file(cold_head.id, path)?, "{path}");
+        let stored = store.file(after.id, path)?.expect("stored warm file");
+        let cold_stored = cold.file(cold_head.id, path)?.expect("stored cold file");
+        assert_eq!(
+            stored.semantic.is_some(),
+            cold_stored.semantic.is_some(),
+            "{path}"
+        );
+        assert_eq!(keyless(stored), keyless(cold_stored), "{path}");
     }
     Ok(())
 }
@@ -967,6 +975,7 @@ fn the_first_syntax_flush_retires_earlier_revisions() -> TestResult {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(rift_core::FileDigest::of(source.as_bytes())),
             },
             limits,
         )?

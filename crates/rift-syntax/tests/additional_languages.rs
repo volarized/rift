@@ -17,7 +17,14 @@ fn parsed(
     shipped
         .definition()
         .syntax_provider()
-        .analyze(SyntaxSource { path: &path, text }, limits)
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            limits,
+        )
         .expect("fixture parses within its bounds")
 }
 
@@ -153,7 +160,7 @@ fn native_declarations_keep_names_ranges_and_language_identity() {
                 macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
                 scope: facts.scope().map(<[_]>::to_vec),
                 static_facts: facts.static_facts().cloned(),
-                source_digest: *document.source_digest().expect("captured source witness"),
+                source_identity: *document.source_identity().expect("captured source witness"),
             },
         )
         .expect("new grammar facts restore");
@@ -191,7 +198,14 @@ fn new_source_providers_refuse_byte_syntax_element_and_depth_bounds() {
         ] {
             assert!(
                 provider
-                    .analyze(SyntaxSource { path: &path, text }, limits)
+                    .analyze(
+                        SyntaxSource {
+                            path: &path,
+                            text,
+                            identity: Some(rift_core::FileDigest::of(text.as_bytes()))
+                        },
+                        limits
+                    )
                     .is_err(),
                 "{shipped:?} bound must refuse"
             );
@@ -217,7 +231,7 @@ fn jsonc_and_json_keep_independent_registered_identities() {
     assert_ne!(json.language(), jsonc.language());
     assert!(!json.has_errors());
     assert!(!jsonc.has_errors());
-    assert_eq!(json.source_digest(), jsonc.source_digest());
+    assert_eq!(json.source_identity(), jsonc.source_identity());
 }
 
 #[test]
@@ -256,7 +270,7 @@ fn embedded_signatures_restore_only_registered_host_languages() {
                 macro_invocations: original.macro_invocations().map(<[_]>::to_vec),
                 scope: original.scope().map(<[_]>::to_vec),
                 static_facts: original.static_facts().cloned(),
-                source_digest: *original.source_digest().expect("captured digest"),
+                source_identity: *original.source_identity().expect("captured digest"),
             },
         );
         assert_eq!(
@@ -283,7 +297,7 @@ fn new_source_grammars_report_malformed_input_with_original_syntax_elements() {
         );
         assert!(!document.syntax_elements().is_empty());
         assert_eq!(
-            document.source_digest(),
+            document.source_identity(),
             Some(&rift_core::FileDigest::of(source.as_bytes()))
         );
     }

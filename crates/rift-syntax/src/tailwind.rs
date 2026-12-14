@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rift_core::FileDigest;
 use rift_error::{RiftError, errors};
 
 use crate::angular::Children;
@@ -67,7 +66,7 @@ pub fn tailwind_symbols(
     limits: SyntaxLimits,
 ) -> Result<TailwindFacts, RiftError> {
     limits.admit_source(source)?;
-    if document.source_digest() != Some(&FileDigest::of(source.text.as_bytes())) {
+    if !document.facts().parsed_from(source) {
         return errors::syntax::facts_range_invalid().fail();
     }
     let Some(remaining) = limits
@@ -626,7 +625,7 @@ pub fn append_framework_symbols(
     symbols: Vec<SyntaxSymbol>,
 ) -> Result<SyntaxDocument, RiftError> {
     limits.admit_source(source)?;
-    if document.source_digest() != Some(&FileDigest::of(source.text.as_bytes())) {
+    if !document.facts().parsed_from(source) {
         return errors::syntax::facts_range_invalid().fail();
     }
     if document
@@ -672,7 +671,7 @@ pub fn append_framework_symbols(
         combined,
         document.has_errors(),
     )
-    .with_source_witness(source.text)
+    .with_source_witness(source)
     .with_syntax_limits(limits)
     .with_variance_errors_only(document.facts().variance_errors_only())
     .with_static_facts(document.facts().static_facts().cloned())
@@ -694,7 +693,9 @@ pub fn append_framework_symbols(
         macro_invocations: result.facts().macro_invocations().map(<[_]>::to_vec),
         scope: result.facts().scope().map(<[_]>::to_vec),
         static_facts: result.facts().static_facts().cloned(),
-        source_digest: FileDigest::of(source.text.as_bytes()),
+        source_identity: source
+            .identity
+            .ok_or_else(|| errors::syntax::facts_source_mismatch().error())?,
     };
     SyntaxFacts::from_parts(source.text, limits, parts)?;
     Ok(result)

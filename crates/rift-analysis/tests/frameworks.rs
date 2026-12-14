@@ -15,21 +15,17 @@ use rift_syntax::{
     ShippedLanguage, SyntaxFacts, SyntaxFactsParts, SyntaxLimits, SyntaxNames, SyntaxSource,
 };
 
-fn sources<'a>(
-    paths: &'a [ProjectPath],
-    files: &'a [(&str, &'static str)],
-) -> Vec<PackageSource<'a>> {
+fn sources<'a>(paths: &'a [ProjectPath], files: &'a [(&str, &str)]) -> Vec<PackageSource<'a>> {
     paths
         .iter()
         .zip(files)
         .map(|(path, (_, text))| {
-            PackageSource::new(path, text)
-                .with_file_digest(super::test_capture::static_digest(text))
+            PackageSource::new(path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
         })
         .collect()
 }
 
-fn paths(files: &[(&str, &'static str)]) -> Vec<ProjectPath> {
+fn paths(files: &[(&str, &str)]) -> Vec<ProjectPath> {
     files
         .iter()
         .map(|(path, _)| ProjectPath::new(*path).expect("fixture path"))
@@ -97,6 +93,7 @@ fn angular_component_ownership_keeps_plain_html_and_package_boundaries() {
         let source = SyntaxSource {
             path: &paths[index],
             text: files[index].1,
+            identity: Some(rift_core::FileDigest::of(files[index].1.as_bytes())),
         };
         let provider =
             rift_syntax::registry::provider_for_extension(if index == 1 { "ts" } else { "html" })
@@ -108,7 +105,7 @@ fn angular_component_ownership_keeps_plain_html_and_package_boundaries() {
             .apply(source, SyntaxLimits::default(), raw)
             .expect("component syntax");
         assert_eq!(
-            document.source_digest(),
+            document.source_identity(),
             Some(&FileDigest::of(source.text.as_bytes()))
         );
         assert_eq!(
@@ -209,6 +206,7 @@ fn tailwind_versions_follow_nearest_package_and_all_template_hosts() {
         let source = SyntaxSource {
             path: &paths[index],
             text: files[index].1,
+            identity: Some(rift_core::FileDigest::of(files[index].1.as_bytes())),
         };
         let extension = paths[index]
             .as_str()
@@ -232,7 +230,7 @@ fn tailwind_versions_follow_nearest_package_and_all_template_hosts() {
             paths[index].as_str()
         );
         assert_eq!(
-            document.source_digest(),
+            document.source_identity(),
             Some(&FileDigest::of(source.text.as_bytes()))
         );
         if index != 8 {
@@ -316,8 +314,8 @@ fn explicit_context_and_unresolved_versions_keep_original_facts() {
 }
 
 fn analyze_package(
-    files: &[(&str, &'static str)],
-    metadata: &[(&str, &'static str)],
+    files: &[(&str, &str)],
+    metadata: &[(&str, &str)],
     supplied: impl FnMut(&PackageSyntaxSource<'_>) -> Option<PackageSyntax>,
 ) -> PackageAnalysis {
     let package = PackageIdentity {
@@ -396,8 +394,7 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
             let text = files
                 .iter()
                 .find(|(_, text)| {
-                    Some(super::test_capture::static_digest(text))
-                        == syntax.identity().source_digest
+                    FileDigest::of(text.as_bytes()) == syntax.identity().source_identity
                 })
                 .expect("source witness")
                 .1;
@@ -412,7 +409,7 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
                         .expect("syntax element kind")
                 });
             }
-            let mut facts = SyntaxFacts::from_parts(
+            let facts = SyntaxFacts::from_parts(
                 text,
                 syntax.identity().limits,
                 SyntaxFactsParts {
@@ -428,11 +425,10 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
                     macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
                     scope: facts.scope().map(<[_]>::to_vec),
                     static_facts: facts.static_facts().cloned(),
-                    source_digest: *facts.source_digest().expect("provider witness"),
+                    source_identity: syntax.identity().source_identity,
                 },
             )
             .expect("restored raw facts");
-            facts.set_file_digest(syntax.identity().source_digest.expect("captured source"));
             PackageSyntax::new(syntax.identity().clone(), Arc::new(facts))
         })
         .collect::<Vec<_>>();
@@ -478,6 +474,7 @@ fn framework_application_checks_source_witness_and_aggregate_bounds() {
     let source = SyntaxSource {
         path: &paths[0],
         text: files[0].1,
+        identity: Some(rift_core::FileDigest::of(files[0].1.as_bytes())),
     };
     let raw = provider.analyze(source, limits).expect("raw syntax");
     let limited = SyntaxLimits::new(
@@ -490,6 +487,9 @@ fn framework_application_checks_source_witness_and_aggregate_bounds() {
     let changed = SyntaxSource {
         path: &paths[0],
         text: "<p class=\"grid\"></p>",
+        identity: Some(rift_core::FileDigest::of(
+            "<p class=\"grid\"></p>".as_bytes(),
+        )),
     };
     let changed_raw = provider
         .analyze(changed, limits)

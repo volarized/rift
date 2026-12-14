@@ -29,20 +29,21 @@ pub(crate) type ServedWorkspace = (
     tokio::task::JoinHandle<()>,
 );
 
-/// Projects a discovered internal owner onto the public symbol address.
+/// Reads a discovered symbol address.
 pub(crate) fn symbol_request(id: &str) -> TestResult<Value> {
-    let fqdn = rift_analysis::PackageAnalyzer::owner_address(
-        &rift_protocol::identity::SymbolFqdn::parse(id)?,
-    )?;
-    Ok(json!({"fqdn":fqdn}))
+    Ok(json!({"fqdn": rift_protocol::identity::SymbolAddress::parse(id)?}))
 }
 
-/// Selects a captured source in the discovered project or profile.
-pub(crate) fn symbol_source_request(id: &str, path: &str) -> TestResult<Value> {
+/// Selects a captured source of `id` in the project or profile `context` names.
+pub(crate) fn symbol_source_request(
+    id: &str,
+    context: &rift_protocol::identity::SymbolNamespace,
+    path: &str,
+) -> TestResult<Value> {
     use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolNamespace};
     let mut request = symbol_request(id)?;
-    let owner = rift_protocol::identity::SymbolFqdn::parse(id)?.namespace();
-    let (project, profile) = match owner {
+    request["context"] = json!(context);
+    let (project, profile) = match context.clone() {
         SymbolNamespace::Local => ("local".into(), None),
         SymbolNamespace::NamedLocal { name } => (name, None),
         SymbolNamespace::ProfileLocal { name } => ("local".into(), Some(name)),
@@ -643,12 +644,8 @@ pub(crate) async fn captured_seed(
     let end = query::literal(row, "end")?.parse::<u64>()?;
     assert!(start < end, "original byte range: {row}");
     let identity = query::iri(row, "symbol")?;
-    let parsed = rift_protocol::identity::SymbolFqdn::parse(identity)?;
-    assert_eq!(
-        parsed.namespace(),
-        rift_protocol::identity::SymbolNamespace::Local,
-        "original owner: {row}"
-    );
+    let parsed = rift_protocol::identity::SymbolAddress::parse(identity)?;
+    assert_eq!(parsed.as_str(), identity);
     assert!(
         answer["view"]["id"].is_string(),
         "captured query selection: {answer}"
@@ -663,6 +660,7 @@ pub(crate) async fn syntax_rows(
     revision: Option<&str>,
 ) -> TestResult<Vec<Value>> {
     let mut params = rift_protocol::query::QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         query: format!(
             "SELECT (<{id}> AS ?symbol) ?index ?kind ?language ?source ?unit ?start ?end ?parent {{ ?element a :SyntaxElement; :of <{id}>; :index ?index; :kind ?kind; :language ?language; :source ?source; :range [ :unit ?unit; :start ?start; :end ?end ] OPTIONAL {{ ?element :parent ?parent_element . ?parent_element :index ?parent }} }} ORDER BY ?unit ?start ?index"
         ),
@@ -672,6 +670,21 @@ pub(crate) async fn syntax_rows(
     params.revision = revision
         .map(rift_protocol::revision::Revision::parse)
         .transpose()?;
+    if let Some(owner) = params
+        .revision
+        .as_ref()
+        .and_then(rift_protocol::revision::Revision::owner)
+    {
+        use rift_protocol::identity::SymbolNamespace;
+        params.context = match &owner {
+            SymbolNamespace::Package { manager, name, .. } => SymbolNamespace::registry_package(
+                manager,
+                SymbolNamespace::default_registry(manager).ok_or("fixture package registry")?,
+                name,
+            )?,
+            _ => owner.with_registry(None)?,
+        };
+    }
     let mut rows = Vec::new();
     let bound = rift_search::sparql::GraphLimits::default().solutions_max();
     let mut pages = None;

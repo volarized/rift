@@ -38,7 +38,7 @@ use crate::analyzer::module::python::{importable_namespace, python_import_target
 pub(super) struct PythonImportQualifier<'source> {
     pub(super) module: ByteRange,
     terminal: Target<'source>,
-    from: rift_protocol::identity::SymbolFqdn,
+    from: rift_protocol::identity::SymbolAddress,
 }
 
 impl<'source> PythonImportQualifier<'source> {
@@ -76,6 +76,9 @@ impl EdgePythonModules {
         {
             if !work.charge() {
                 return None;
+            }
+            if file.document.placement.unit().key().as_str() != file.document.path.as_str() {
+                continue;
             }
             let Some(identity) = file
                 .qualified_target(".")

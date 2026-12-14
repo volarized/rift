@@ -9,7 +9,7 @@ use rift_core::{SourceKind, SourceUnitId as CoreSourceUnitId};
 use crate::{Edge, WorkspaceSemantics};
 use rift_error::RiftError;
 use rift_protocol::{
-    identity::{SymbolFqdn, SymbolNamespace},
+    identity::{SymbolAddress, SymbolNamespace},
     index::{PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning, PackageSourceUnit, PackageSymbol},
     read::{Digest, EdgeKind, SymbolKind, TextRange},
 };
@@ -428,7 +428,7 @@ impl Records {
             .iter()
             .filter(|row| row.kinds.contains(&SymbolKind::Type))
             .filter_map(|row| row.fqdn.as_ref())
-            .map(SymbolFqdn::as_str)
+            .map(SymbolAddress::as_str)
             .collect::<BTreeSet<_>>();
         for edge in references {
             let from = edge.from().as_str();
@@ -673,7 +673,7 @@ impl Records {
             .objects
             .iter()
             .filter_map(|object| object.fqdn.as_ref())
-            .map(SymbolFqdn::as_str)
+            .map(SymbolAddress::as_str)
             .collect::<BTreeSet<_>>();
         for edge in references {
             let unit = edge.occurrence().unit().to_string();
@@ -764,8 +764,8 @@ impl Records {
             }
             let name = module.path().specifier();
             let language = file.file.syntax().language();
-            if !module.matches_namespace(owner)
-                || module.language() != *language
+            if !super::unit_has_owner(file.placement.unit(), owner)
+                || module.language().name != language.name
                 || declared.contains(module)
             {
                 continue;
@@ -844,7 +844,8 @@ impl Records {
     }
 }
 
-type FileModuleCandidates<'file> = BTreeMap<&'file SymbolFqdn, Option<(&'file AnalyzedFile, bool)>>;
+type FileModuleCandidates<'file> =
+    BTreeMap<&'file SymbolAddress, Option<(&'file AnalyzedFile, bool)>>;
 
 fn commonjs_expression_entries<'file>(
     owner: &SymbolNamespace,
@@ -874,7 +875,7 @@ fn commonjs_expression_entries<'file>(
             && path.ends_with(EcmaScriptExtension::Js.as_str())
             && syntax.declaration_syntax_complete()
             && complete.contains(file.placement.unit().to_string().as_str())
-            && module.matches_namespace(owner)
+            && super::unit_has_owner(file.placement.unit(), owner)
             && module.path().declarations().is_empty()
             && module.path().specifier() == *name
             && syntax.static_facts().is_some_and(|facts| {
@@ -931,7 +932,7 @@ fn checked_relative_require_sources<'file, 'edge>(
             && syntax.declaration_syntax_complete()
             && (existing.is_none() || source_complete)
             && complete.contains(physical.as_str())
-            && module.matches_namespace(owner)
+            && super::unit_has_owner(file.placement.unit(), owner)
             && module.path().declarations().is_empty()
             && module.path().specifier() == format!("{name}/{path}");
         let mut loads = BTreeMap::<_, Option<&Edge>>::new();
@@ -1130,8 +1131,8 @@ fn commonjs_module_source_units(semantics: &WorkspaceSemantics) -> BTreeSet<&Cor
 fn documented_type_edge_key(
     row: &rift_protocol::index::StoredEdge,
 ) -> (
-    SymbolFqdn,
-    SymbolFqdn,
+    SymbolAddress,
+    SymbolAddress,
     rift_protocol::read::ExactKind,
     Option<rift_protocol::read::SourceUnitSpan>,
 ) {
@@ -1192,10 +1193,10 @@ mod documented_type_tests {
     #[test]
     fn documented_type_edge_identity_joins_provider_metadata() {
         let first: rift_protocol::index::StoredEdge = serde_json::from_value(serde_json::json!({
-            "from": "rift://symbol/local/~/javascript/@file/main.js",
-            "to": "rift://symbol/npm/x/~/javascript/x#Foo",
+            "from": "rift://symbol/javascript/main.js",
+            "to": "rift://symbol/javascript/x#Foo",
             "kind": "has_type", "kinds": ["has_type"],
-            "occurrence": {"unit": "rift://source/project/main.js", "range": {"start": 10, "end": 13}},
+            "occurrence": {"unit": "rift://source?namespace=local&path=main.js", "range": {"start": 10, "end": 13}},
             "provider": "static", "derivation": "resolution"
         })).expect("type edge");
         let mut second = first.clone();

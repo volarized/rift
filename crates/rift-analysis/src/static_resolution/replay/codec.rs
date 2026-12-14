@@ -8,7 +8,7 @@ use rift_core::{
     ContributionReference, DeclarationBinding, FileDigest, ProjectPath, ProviderId,
     ProviderSymbolId, SourceRange, SourceUnitId,
 };
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_provider::{NormalizedGraph, NormalizedTarget};
 use rift_syntax::SYNTAX_PROVIDER_ID;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -150,10 +150,11 @@ impl Source {
             // The file key names the bytes; the analyzer digest, language and syntax
             // limits name how they were parsed.
             let facts = self.facts.upgrade()?;
+            let identity = facts.source_identity()?;
             let limits = facts.syntax_limits()?;
             let placement = self.placement.placement_digest()?;
             digest_json(&(
-                self.content.key.as_bytes(),
+                identity.as_bytes(),
                 facts.language(),
                 (
                     limits.source_bytes_max(),
@@ -216,8 +217,8 @@ pub(super) fn restore(
             .targets
             .iter_mut()
             .all(|read| Arc::get_mut(read).is_some_and(|read| read.rebind(index)))
-        // The facts record the digest of the bytes they were parsed from.
-        || *document.facts.source_digest()? != entry.primary.source_digest
+        // The facts record the identity key of the source they were parsed from.
+        || *document.facts.source_identity()? != entry.primary.source_identity
         || entry.primary.analyzed_sources > 1
         || entry.primary.unresolved_sites > entry.budget
         || entry
@@ -285,8 +286,8 @@ impl StoredTarget {
     }
 }
 
-fn restore_symbol(value: &str) -> Option<SymbolFqdn> {
-    SymbolFqdn::parse(value).ok()
+fn restore_symbol(value: &str) -> Option<SymbolAddress> {
+    SymbolAddress::parse(value).ok()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -394,11 +395,11 @@ pub(super) mod range {
 
 pub(in crate::static_resolution) mod symbol {
     use super::{
-        Deserialize, Deserializer, Serialize, Serializer, SymbolFqdn, invalid, restore_symbol,
+        Deserialize, Deserializer, Serialize, Serializer, SymbolAddress, invalid, restore_symbol,
     };
 
     pub(in crate::static_resolution) fn serialize<S: Serializer>(
-        value: &SymbolFqdn,
+        value: &SymbolAddress,
         s: S,
     ) -> Result<S::Ok, S::Error> {
         value.as_str().serialize(s)
@@ -406,27 +407,27 @@ pub(in crate::static_resolution) mod symbol {
 
     pub(in crate::static_resolution) fn deserialize<'de, D: Deserializer<'de>>(
         d: D,
-    ) -> Result<SymbolFqdn, D::Error> {
+    ) -> Result<SymbolAddress, D::Error> {
         restore_symbol(&String::deserialize(d)?).ok_or_else(invalid)
     }
 }
 
 pub(in crate::static_resolution) mod optional_symbol {
     use super::{
-        Deserialize, Deserializer, Serialize, Serializer, SymbolFqdn, invalid, restore_symbol,
+        Deserialize, Deserializer, Serialize, Serializer, SymbolAddress, invalid, restore_symbol,
     };
 
     #[expect(clippy::ref_option, reason = "Serde passes a reference to the field")]
     pub(in crate::static_resolution) fn serialize<S: Serializer>(
-        value: &Option<SymbolFqdn>,
+        value: &Option<SymbolAddress>,
         s: S,
     ) -> Result<S::Ok, S::Error> {
-        value.as_ref().map(SymbolFqdn::as_str).serialize(s)
+        value.as_ref().map(SymbolAddress::as_str).serialize(s)
     }
 
     pub(in crate::static_resolution) fn deserialize<'de, D: Deserializer<'de>>(
         d: D,
-    ) -> Result<Option<SymbolFqdn>, D::Error> {
+    ) -> Result<Option<SymbolAddress>, D::Error> {
         Option::<String>::deserialize(d)?
             .map(|value| restore_symbol(&value).ok_or_else(invalid))
             .transpose()
@@ -504,7 +505,7 @@ pub(super) mod graph_read {
     }
 }
 
-pub(in crate::static_resolution) mod source_digest {
+pub(in crate::static_resolution) mod source_identity {
     use super::{DIGEST_BYTES, Deserialize, Deserializer, FileDigest, Serialize, Serializer};
 
     pub(in crate::static_resolution) fn serialize<S: Serializer>(

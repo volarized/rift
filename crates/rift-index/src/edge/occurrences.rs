@@ -7,7 +7,7 @@ use rift_analysis::EnclosingDefinitions;
 use rift_core::{ContributionReference, DeclarationBinding, ProviderId, SourceUnitId};
 use rift_protocol::{
     context::LocalContext,
-    identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolFqdn},
+    identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolAddress},
     index::StoredEdge,
     occurrence::{OccurrenceCandidate, OccurrenceOwner, OccurrenceTarget, StoredOccurrence},
     read::{EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, TextRange, TraversalDirection},
@@ -127,7 +127,7 @@ impl crate::WorkspaceIndex {
 struct Resolver<'a> {
     members: &'a Members<'a>,
     scopes: Owners,
-    by_owner: BTreeMap<&'a SymbolFqdn, Vec<Member<'a>>>,
+    by_owner: BTreeMap<&'a SymbolAddress, Vec<Member<'a>>>,
     by_reference: BTreeMap<&'a ContributionReference, Vec<Member<'a>>>,
     /// The owner coordinate of each parameter or local definition.
     locals: BTreeMap<&'a Coordinate, &'a Coordinate>,
@@ -174,7 +174,7 @@ impl<'a> Resolver<'a> {
 
     /// Members of the owner a structural relation names, in the unit of `source`; the ones
     /// enclosing `source` when any do.
-    fn named(&self, owner: &SymbolFqdn, (unit, start, end): &Coordinate) -> Vec<Member<'a>> {
+    fn named(&self, owner: &SymbolAddress, (unit, start, end): &Coordinate) -> Vec<Member<'a>> {
         let local = self
             .by_owner
             .get(owner)
@@ -518,7 +518,8 @@ impl<'a> Publication<'a> {
 
 /// The coordinate of a span in a workspace unit, absent for another source.
 fn span_coordinate(span: &rift_protocol::read::SourceUnitSpan) -> Option<Coordinate> {
-    let unit = span.unit.0.parse::<SourceUnitId>().ok()?;
+    let path = rift_core::ProjectPath::new(span.unit.local_path()?).ok()?;
+    let unit = SourceUnitId::for_project(&path).ok()?;
     Some((unit, span.range.start, span.range.end))
 }
 

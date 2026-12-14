@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rift_error::RiftError;
 use rift_index::ProviderClaims;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::index::StoredEdge;
 use rift_protocol::read::{EdgeKind, EdgeProvider, TraversalDirection};
 use rift_protocol::symbol_read::SymbolCandidatesParams;
@@ -86,7 +86,7 @@ impl RiftMcp {
         &self,
         resolved: &ResolvedWorkspace,
         (engines, roots): (&rift_server::EnginePool, &rift_server::CalleeRoots),
-        fqdn: &SymbolFqdn,
+        fqdn: &SymbolAddress,
         direction: TraversalDirection,
         end: tokio::time::Instant,
     ) -> Vec<Result<(bool, ProviderClaims), RiftError>> {
@@ -157,7 +157,7 @@ impl RiftMcp {
 fn inventory_rows(
     inventory: &super::InventoryRead,
     kind: EdgeKind,
-    fqdn: &SymbolFqdn,
+    fqdn: &SymbolAddress,
     direction: TraversalDirection,
 ) -> (bool, ProviderClaims) {
     let rows = inventory

@@ -3,7 +3,7 @@
 use rapidfuzz::distance::levenshtein::{Args, BatchComparator};
 use rift_error::{RiftError, errors};
 use rift_index::{IndexedFile, WorkspaceIndex, WorkspaceIndexLimits};
-use rift_protocol::read::{SYMBOL_ALTERNATIVES_MAX, SymbolFqdn};
+use rift_protocol::read::{SYMBOL_ALTERNATIVES_MAX, SymbolAddress};
 use rift_syntax::SyntaxSymbol;
 
 /// One candidate retained while selecting the nearest declarations.
@@ -11,7 +11,7 @@ use rift_syntax::SyntaxSymbol;
 struct Alternative<'source> {
     file: &'source IndexedFile,
     symbol: &'source SyntaxSymbol,
-    identity: SymbolFqdn,
+    identity: SymbolAddress,
     distance: usize,
 }
 
@@ -101,7 +101,7 @@ pub(crate) fn symbols<'source>(
     name: &str,
     language: Option<&rift_protocol::read::Language>,
     limits: WorkspaceIndexLimits,
-) -> Result<Vec<SymbolFqdn>, RiftError> {
+) -> Result<Vec<SymbolAddress>, RiftError> {
     rank(
         index,
         files,
@@ -119,11 +119,11 @@ fn identity(
     index: &WorkspaceIndex,
     file: &IndexedFile,
     symbol: &SyntaxSymbol,
-) -> Result<Option<SymbolFqdn>, RiftError> {
+) -> Result<Option<SymbolAddress>, RiftError> {
     index
         .assembled_symbol(crate::search::declared(file, symbol))?
         .identity()
-        .map(|identity| SymbolFqdn::parse(identity.as_str()))
+        .map(|identity| SymbolAddress::parse(identity.as_str()))
         .transpose()
 }
 
@@ -134,7 +134,7 @@ fn rank<'source>(
     name: &str,
     language: Option<&rift_protocol::read::Language>,
     mut work: Work,
-) -> Result<Vec<SymbolFqdn>, RiftError> {
+) -> Result<Vec<SymbolAddress>, RiftError> {
     let name = work.lowercase(name)?;
     let query_characters = name.chars().count();
     work.claim(query_characters as u128)?;
@@ -241,7 +241,7 @@ mod tests {
         name: &str,
         language: Option<&rift_protocol::read::Language>,
         allowance: usize,
-    ) -> Result<Vec<rift_protocol::read::SymbolFqdn>, rift_error::RiftError> {
+    ) -> Result<Vec<rift_protocol::read::SymbolAddress>, rift_error::RiftError> {
         super::rank(index, files, name, language, Work::new(allowance, 12))
     }
 

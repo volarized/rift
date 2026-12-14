@@ -22,7 +22,14 @@ fn inline_template_aggregate_bound_refuses_partial_workspace_publication() {
     let raw = ShippedLanguage::TypeScript
         .definition()
         .syntax_provider()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("raw TypeScript syntax");
     let position =
         u64::try_from(text.find("title").expect("inline expression")).expect("source position");

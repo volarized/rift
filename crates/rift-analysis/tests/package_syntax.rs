@@ -16,7 +16,7 @@ use rift_syntax::{ShippedLanguage, SyntaxFacts, SyntaxFactsParts, SyntaxLimits, 
 fn analyze(
     version: &str,
     shipped: ShippedLanguage,
-    files: &[(&str, &'static str)],
+    files: &[(&str, &str)],
     limits: SyntaxLimits,
     supplied: impl FnMut(&PackageSyntaxSource<'_>) -> Option<PackageSyntax>,
 ) -> Result<PackageAnalysis, RiftError> {
@@ -26,7 +26,7 @@ fn analyze(
 fn analyze_with_library(
     version: &str,
     shipped: ShippedLanguage,
-    files: &[(&str, &'static str)],
+    files: &[(&str, &str)],
     limits: SyntaxLimits,
     supplied: impl FnMut(&PackageSyntaxSource<'_>) -> Option<PackageSyntax>,
     library: Option<&str>,
@@ -58,8 +58,7 @@ fn analyze_with_library(
         .iter()
         .zip(files)
         .map(|(path, (_, text))| {
-            PackageSource::new(path, text)
-                .with_file_digest(super::test_capture::static_digest(text))
+            PackageSource::new(path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
         })
         .collect();
     let (metadata_name, mut metadata_text) = match shipped {
@@ -86,8 +85,7 @@ fn analyze_with_library(
         metadata_text.push_str("'\n");
     }
     let metadata_path = ProjectPath::new(metadata_name).expect("metadata path");
-    let metadata = [PackageSource::new(&metadata_path, &metadata_text)
-        .with_file_digest(super::test_capture::digest(&metadata_text))];
+    let metadata = [PackageSource::new(&metadata_path, &metadata_text)];
     let context = if metadata_text.is_empty() {
         &[][..]
     } else {
@@ -232,8 +230,9 @@ fn checked_restored(syntax: &PackageSyntax, text: &str) -> PackageSyntax {
                 .expect("restored grammar kind")
         });
     }
-    let digest = *facts.source_digest().expect("provider witness");
-    let mut restored = SyntaxFacts::from_parts(
+    let digest = rift_core::FileDigest::of(text.as_bytes());
+    assert_eq!(syntax.identity().source_identity, digest);
+    let restored = SyntaxFacts::from_parts(
         text,
         syntax.identity().limits,
         SyntaxFactsParts {
@@ -249,11 +248,10 @@ fn checked_restored(syntax: &PackageSyntax, text: &str) -> PackageSyntax {
             macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
             scope: facts.scope().map(<[_]>::to_vec),
             static_facts: facts.static_facts().cloned(),
-            source_digest: digest,
+            source_identity: digest,
         },
     )
     .expect("checked restored facts");
-    restored.set_file_digest(syntax.identity().source_digest.expect("captured identity"));
     assert_eq!(&restored, facts.as_ref());
     PackageSyntax::new(syntax.identity().clone(), Arc::new(restored))
 }
@@ -548,7 +546,7 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
             .expect("root object")
             .as_str()
             .to_owned(),
-        "rift://symbol/cargo/beacon/~/rust/beacon#open"
+        "rift://symbol/rust/beacon#open"
     );
     assert_eq!(
         object_at(&reused, "src/changed.rs", "close")
@@ -557,7 +555,7 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
             .expect("module object")
             .as_str()
             .to_owned(),
-        "rift://symbol/cargo/beacon/~/rust/beacon/changed#close"
+        "rift://symbol/rust/beacon/changed#close"
     );
     assert_eq!(
         reused.publication().revision.to_string(),
@@ -565,9 +563,10 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
     );
     for symbol in &reused.publication().declarations {
         assert!(
-            rift_protocol::identity::SymbolFqdn::parse(symbol.symbol.as_str())
-                .expect("canonical declaration")
-                .matches_namespace(&reused.publication().namespace),
+            reused
+                .publication()
+                .revision
+                .answers_for(&reused.publication().namespace),
             "{}",
             symbol.symbol.as_str().to_owned()
         );
@@ -668,7 +667,7 @@ fn incompatible_recorded_inputs_fall_back_to_current_provider() {
     let valid = &retained[0];
     let mut identities = Vec::new();
     let mut identity = valid.identity().clone();
-    identity.source_digest = Some(super::test_capture::static_digest("different bytes"));
+    identity.source_identity = rift_core::FileDigest::of(b"different bytes");
     identities.push(identity);
     let mut identity = valid.identity().clone();
     identity.language = ShippedLanguage::Python.language();
@@ -1017,13 +1016,11 @@ fn a_member_name_no_record_retains_is_left_out_of_the_package() {
         let text = format!(
             "export const o = {{ '{control}a': 1, '{control}b'() {{ return o; }}, kept: 2 }};\n"
         );
-        let text: &'static str = Box::leak(text.into_boxed_str());
-
         let mut retained = Vec::new();
         let analysis = analyze(
             "1.0.0",
             ShippedLanguage::TypeScript,
-            &[("index.js", text)],
+            &[("index.js", &text)],
             SyntaxLimits::default(),
             |source| capture(source, &mut retained),
         )
@@ -1051,7 +1048,7 @@ fn a_member_name_no_record_retains_is_left_out_of_the_package() {
             "{control:?}"
         );
         for syntax in &retained {
-            checked_restored(syntax, text);
+            checked_restored(syntax, &text);
         }
     }
 }

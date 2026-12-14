@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{PortableSymbolFacts, ReferenceRole, SourceUnitId as CoreSourceUnitId};
 use rift_error::RiftError;
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::index::{PackageAnalysisWarning, PackageSymbol, StoredEdge};
 use rift_protocol::read::{
     Digest, EdgeKind, EdgeProvider, ExactKind, SourceKind, SymbolKind, TextRange,
@@ -13,7 +13,7 @@ use rift_protocol::read::{
 use rift_provider::{AssembledSymbol, NormalizedTarget};
 use rift_syntax::{
     ByteRange, StaticBindingKind, StaticCallee, StaticFunctionContext, SyntaxProvider,
-    SyntaxSource, TypeScriptDialect,
+    TypeScriptDialect,
 };
 
 use crate::{EnclosingDefinitions, ExactPackageLimits, WorkspaceSemantics, edge::Edge};
@@ -35,8 +35,8 @@ struct Callback {
 
 struct CallbackFile<'file> {
     file: &'file AnalyzedFile,
-    module: &'file SymbolFqdn,
-    unit: rift_protocol::read::SourceUnitId,
+    module: &'file SymbolAddress,
+    unit: rift_protocol::read::SourceAddress,
     lines: Vec<usize>,
     scopes: EnclosingDefinitions<Option<Callback>>,
     member_receivers: BTreeMap<ByteRange, ByteRange>,
@@ -169,7 +169,7 @@ impl Records {
                 candidate.existing = Some(index);
             }
         }
-        let mut callers = BTreeMap::<_, Option<SymbolFqdn>>::new();
+        let mut callers = BTreeMap::<_, Option<SymbolAddress>>::new();
         let declaration_limit = limits
             .declarations_max()
             .min(bound(self.publication.symbols));
@@ -314,18 +314,20 @@ impl Records {
         owner: &SymbolNamespace,
         file: &CallbackFile<'_>,
         caller: Callback,
-        objects: &BTreeSet<SymbolFqdn>,
+        objects: &BTreeSet<SymbolAddress>,
         declaration_limit: usize,
         reuse_existing: bool,
-    ) -> Result<Option<SymbolFqdn>, RiftError> {
+    ) -> Result<Option<SymbolAddress>, RiftError> {
         if self.symbols_truncated {
             return Ok(None);
         }
-        let module = SymbolFqdn::parse(file.module.as_str())?;
+        let module = SymbolAddress::parse(file.module.as_str())?;
         let name = format!("$callback#{}", caller.ordinal);
         let qualified = module.path().clone().child(name.clone());
         let language = file.file.file.syntax().language();
-        let Ok(identity) = SymbolFqdn::new(owner.clone(), language, &qualified) else {
+        let Ok(identity) =
+            crate::PackageAnalyzer::symbol_address(&(owner.clone()), language, &qualified)
+        else {
             return Ok(None);
         };
         let id = identity.clone();
@@ -363,7 +365,7 @@ impl Records {
         let origin = file.file.placement.origin();
         let mut object = AssembledSymbol::wire_facts(&facts, origin);
         object.fqdn = Some(id.clone());
-        object.container = Some(SymbolFqdn::parse(file.module.as_str())?);
+        object.container = Some(SymbolAddress::parse(file.module.as_str())?);
         object.document_local = true;
         let retained = self.retained(source, &path, 1)?;
         let mut declaration = PackageSymbol {
@@ -394,7 +396,7 @@ impl Records {
         &self,
         file: &CallbackFile<'_>,
         caller: Callback,
-        id: &SymbolFqdn,
+        id: &SymbolAddress,
     ) -> bool {
         let object = self.objects.iter().any(|object| {
             object.fqdn.as_ref() == Some(id)
@@ -421,12 +423,12 @@ impl Records {
 fn checked_callback_edges<'call, 'file>(
     files: &'call BTreeMap<&CoreSourceUnitId, CallbackFile<'file>>,
     semantics: &'call WorkspaceSemantics,
-    objects: &BTreeSet<SymbolFqdn>,
+    objects: &BTreeSet<SymbolAddress>,
     kind: EdgeKind,
 ) -> BTreeMap<CallbackEdgeKey<'call>, CallbackEdge<'call, 'file>> {
     let objects = objects
         .iter()
-        .map(SymbolFqdn::as_str)
+        .map(SymbolAddress::as_str)
         .collect::<BTreeSet<_>>();
     semantics
         .edges()
@@ -703,8 +705,8 @@ pub(super) fn typescript_callback_module_sources<'file>(
 
 fn checked_static_member_containers<'graph>(
     semantics: &'graph WorkspaceSemantics,
-    targets: &BTreeSet<&SymbolFqdn>,
-) -> BTreeMap<&'graph SymbolFqdn, &'graph SymbolFqdn> {
+    targets: &BTreeSet<&SymbolAddress>,
+) -> BTreeMap<&'graph SymbolAddress, &'graph SymbolAddress> {
     if targets.is_empty() {
         return BTreeMap::new();
     }
@@ -740,13 +742,10 @@ fn has_checked_value_import(file: &AnalyzedFile, names: &BTreeSet<u64>) -> bool 
         TypeScriptDialect::TypeScript
     };
     let source = file.file.source();
-    let Ok(document) = dialect.provider().analyze(
-        SyntaxSource {
-            path: file.file.path(),
-            text: source,
-        },
-        limits,
-    ) else {
+    let Ok(document) = dialect
+        .provider()
+        .analyze(file.file.syntax_source(), limits)
+    else {
         return false;
     };
     if document.facts().has_errors() {

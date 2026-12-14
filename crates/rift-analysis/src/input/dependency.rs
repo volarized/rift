@@ -1,5 +1,5 @@
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol};
 use rift_protocol::revision::{Revision, RevisionPoint};
 use rift_syntax::ShippedLanguage;
@@ -148,7 +148,7 @@ impl<'input> PackageDependency<'input> {
         work: &mut usize,
         work_max: usize,
     ) -> Option<(
-        rift_protocol::identity::SymbolFqdn,
+        rift_protocol::identity::SymbolAddress,
         &'input PackageSymbol,
         &'input PackageSourceUnit,
     )> {
@@ -162,7 +162,7 @@ impl<'input> PackageDependency<'input> {
                 continue;
             };
             charge(work, identity.as_str().len(), work_max)?;
-            if identity.matches_namespace(&self.publication.namespace)
+            if crate::analyzer::object_has_owner(object, &self.publication.namespace)
                 && identity.language() == *language
                 && identity.qualified_path().get(1..) == path.get(1..)
                 && found.replace(identity).is_some()
@@ -187,10 +187,10 @@ impl<'input> PackageDependency<'input> {
     /// [`StoredEdge::stored_order`]: rift_protocol::index::StoredEdge::stored_order
     pub(crate) fn defining(
         self,
-        mut identity: rift_protocol::identity::SymbolFqdn,
+        mut identity: rift_protocol::identity::SymbolAddress,
         work: &mut usize,
         work_max: usize,
-    ) -> rift_protocol::identity::SymbolFqdn {
+    ) -> rift_protocol::identity::SymbolAddress {
         let rank = |edge: &rift_protocol::index::StoredEdge| {
             (
                 edge.producer.is_some(),
@@ -229,15 +229,12 @@ impl<'input> PackageDependency<'input> {
     /// Missing, duplicate, private, truncated, or changed witnesses return `None`.
     pub(crate) fn declaration(
         self,
-        identity: &SymbolFqdn,
+        identity: &SymbolAddress,
         work: &mut usize,
         work_max: usize,
     ) -> Option<(&'input PackageSymbol, &'input PackageSourceUnit)> {
-        let parsed = SymbolFqdn::parse(identity.as_str()).ok()?;
-        if !parsed.matches_namespace(&self.publication.namespace)
-            || ShippedLanguage::of(&parsed.language()) != Some(ShippedLanguage::Rust)
-            || parsed.language().dialect.is_some()
-        {
+        let parsed = SymbolAddress::parse(identity.as_str()).ok()?;
+        if ShippedLanguage::of(&parsed.language()) != Some(ShippedLanguage::Rust) {
             return None;
         }
         let object = unique(self.publication.objects.iter(), work, work_max, |object| {
@@ -491,7 +488,7 @@ mod tests {
         Revision::release(input.namespace(), version).expect("release revision")
     }
 
-    fn identity(dependency: PackageDependency<'_>) -> &SymbolFqdn {
+    fn identity(dependency: PackageDependency<'_>) -> &SymbolAddress {
         &dependency
             .publication
             .declarations
@@ -501,7 +498,7 @@ mod tests {
             .symbol
     }
 
-    fn declaration_index(publication: &PackagePublication, target: &SymbolFqdn) -> usize {
+    fn declaration_index(publication: &PackagePublication, target: &SymbolAddress) -> usize {
         publication
             .declarations
             .iter()
@@ -525,9 +522,11 @@ mod tests {
             assert_eq!(declaration.source, TARGET);
             assert_eq!(unit.source, TARGET);
             assert_eq!(
-                SymbolFqdn::parse(declaration.symbol.as_str())
-                    .expect("identity")
-                    .namespace(),
+                rift_core::SourceUnitId::parse(unit.unit.as_str())
+                    .expect("source unit")
+                    .source_owner()
+                    .expect("owner")
+                    .clone(),
                 dependency.publication.namespace.address_namespace()
             );
             assert!(work > 0);

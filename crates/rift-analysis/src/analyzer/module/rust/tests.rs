@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use rift_core::{ContributionOrigin, ProjectPath};
 use rift_protocol::{
-    identity::{SymbolFqdn, SymbolNamespace},
+    identity::{SymbolAddress, SymbolNamespace},
     read::{PackageIdentity, SourceKind, SourceLocation},
 };
 use rift_syntax::{RustSyntaxProvider, SyntaxProvider, SyntaxSource};
@@ -10,6 +10,31 @@ use rift_syntax::{RustSyntaxProvider, SyntaxProvider, SyntaxSource};
 use crate::{ExactPackageInput, ExactPackageLimits, ModulePlacementInput, PackageSource};
 
 const MANIFEST: &str = "[package]\nname='crate-root'\nversion='1.0.0'\n";
+
+/// Rust facts parsed from `text` under the identity key of its bytes.
+fn keyed_facts(
+    path: &ProjectPath,
+    text: &str,
+    limits: rift_syntax::SyntaxLimits,
+) -> std::sync::Arc<rift_syntax::SyntaxFacts> {
+    let identity = Some(rift_core::FileDigest::of(text.as_bytes()));
+    RustSyntaxProvider::default()
+        .analyze(
+            SyntaxSource {
+                path,
+                text,
+                identity,
+            },
+            limits,
+        )
+        .expect("parsed Rust source")
+        .into_facts()
+}
+
+/// A selected source under the identity key of its bytes.
+fn keyed<'a>(path: &'a ProjectPath, text: &'a str) -> PackageSource<'a> {
+    PackageSource::new(path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
+}
 
 fn crate_owner() -> SymbolNamespace {
     SymbolNamespace::Package {
@@ -23,7 +48,7 @@ fn anchors(
     metadata: &[(&str, &str)],
     path: &str,
     source: &str,
-) -> BTreeMap<String, rift_protocol::identity::SymbolFqdn> {
+) -> BTreeMap<String, rift_protocol::identity::SymbolAddress> {
     anchors_with_qualified_name(metadata, path, source, None)
 }
 
@@ -32,7 +57,7 @@ fn anchors_with_qualified_name(
     path: &str,
     source: &str,
     qualified_name: Option<&str>,
-) -> BTreeMap<String, rift_protocol::identity::SymbolFqdn> {
+) -> BTreeMap<String, rift_protocol::identity::SymbolAddress> {
     selected_anchors(metadata, &[(path, source)], qualified_name, false)
         .remove(path)
         .map(std::sync::Arc::unwrap_or_clone)
@@ -125,7 +150,7 @@ fn prepared_for_context(
     let files = paths
         .iter()
         .zip(selected)
-        .map(|(path, (_, source))| PackageSource::new(path, source))
+        .map(|(path, (_, source))| keyed(path, source))
         .collect::<Vec<_>>();
     let metadata_paths = metadata
         .iter()
@@ -134,7 +159,7 @@ fn prepared_for_context(
     let context = metadata_paths
         .iter()
         .zip(metadata)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| keyed(path, text))
         .collect::<Vec<_>>();
     let limits = ExactPackageLimits::new(21, 16 * 1024 * 1024);
     let input = match owner {
@@ -161,11 +186,7 @@ fn prepared_for_context(
         .iter()
         .map(|file| {
             let source = file.text();
-            let (path, text) = (file.path(), source);
-            let facts = RustSyntaxProvider::default()
-                .analyze(SyntaxSource { path, text }, input.syntax())
-                .expect("parsed Rust source")
-                .into_facts();
+            let facts = keyed_facts(file.path(), source, input.syntax());
             if qualified_name.is_none() && !restored_paths {
                 return (*facts).clone();
             }
@@ -194,7 +215,7 @@ fn prepared_for_context(
                     macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
                     scope: facts.scope().map(<[_]>::to_vec),
                     static_facts: facts.static_facts().cloned(),
-                    source_digest: rift_core::FileDigest::of(source.as_bytes()),
+                    source_identity: rift_core::FileDigest::of(source.as_bytes()),
                 },
             )
             .expect("checked captured syntax facts")
@@ -207,6 +228,7 @@ fn prepared_for_context(
             path: file.path(),
             source: file.text(),
             syntax,
+            identity: rift_core::FileDigest::of(file.text().as_bytes()),
         })
         .collect::<Vec<_>>();
     let units = paths
@@ -278,11 +300,11 @@ fn captured_cargo_library_root_and_inline_members_have_logical_namespace() {
     );
     assert_eq!(
         found["start"].as_str(),
-        "rift://symbol/cargo/crate-root/~/rust/crate_root#start"
+        "rift://symbol/rust/crate_root#start"
     );
     assert_eq!(
         found["inner::Runner::run"].as_str(),
-        "rift://symbol/cargo/crate-root/~/rust/crate_root/inner#Runner/run"
+        "rift://symbol/rust/crate_root/inner#Runner/run"
     );
     assert!(
         !found
@@ -307,7 +329,8 @@ fn unicode_source_names_keep_distinct_identities_and_original_ranges() {
         ("r#café", vec!["crate_root", "café"]),
         ("cafe\u{301}", vec!["crate_root", "café"]),
     ] {
-        let identity = SymbolFqdn::parse(found[name].as_str()).expect("canonical Unicode identity");
+        let identity =
+            SymbolAddress::parse(found[name].as_str()).expect("canonical Unicode identity");
         assert_eq!(identity.qualified_path(), expected);
     }
     let path = ProjectPath::new("src/lib.rs").expect("original path");
@@ -316,6 +339,7 @@ fn unicode_source_names_keep_distinct_identities_and_original_ranges() {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(rift_core::FileDigest::of(source.as_bytes())),
             },
             ExactPackageLimits::new(20, 16 * 1024 * 1024).syntax(),
         )
@@ -384,7 +408,7 @@ fn explicit_library_name_and_path_replace_physical_layout() {
     );
     assert_eq!(
         found["Runner"].as_str(),
-        "rift://symbol/cargo/crate-root/~/rust/actual_library#Runner"
+        "rift://symbol/rust/actual_library#Runner"
     );
 }
 
@@ -392,7 +416,7 @@ fn explicit_library_name_and_path_replace_physical_layout() {
 fn repeated_declarations_share_one_identity() {
     let source = "pub fn repeat() {}\npub fn repeat() {}";
     let found = anchors(&[("Cargo.toml", MANIFEST)], "src/lib.rs", source);
-    let expected = "rift://symbol/cargo/crate-root/~/rust/crate_root#repeat";
+    let expected = "rift://symbol/rust/crate_root#repeat";
     assert_eq!(found.len(), 1, "both declarations spell one qualified name");
     assert_eq!(found["repeat"].as_str(), expected);
 }
@@ -470,7 +494,7 @@ fn current_folder_segments_keep_the_target_path() {
         );
         assert_eq!(
             found["Runner"].as_str(),
-            "rift://symbol/cargo/crate-root/~/rust/crate_root#Runner",
+            "rift://symbol/rust/crate_root#Runner",
             "{path}"
         );
         let found = anchors(
@@ -486,7 +510,7 @@ fn current_folder_segments_keep_the_target_path() {
         );
         assert_eq!(
             found["src/lib.rs"]["Root"].as_str(),
-            "rift://symbol/local/~/rust/crate_root#Root",
+            "rift://symbol/rust/crate_root#Root",
             "{path}"
         );
     }
@@ -535,11 +559,11 @@ fn hyphenated_library_names_form_crate_names() {
     );
     assert_eq!(
         found["src/lib.rs"]["Runner"].as_str(),
-        "rift://symbol/cargo/crate-root/~/rust/actual_library_name#Runner"
+        "rift://symbol/rust/actual_library_name#Runner"
     );
     assert_eq!(
         found["src/a.rs"]["Sender"].as_str(),
-        "rift://symbol/cargo/crate-root/~/rust/actual_library_name/a#Sender"
+        "rift://symbol/rust/actual_library_name/a#Sender"
     );
     let selected = [("src/lib.rs", "pub struct Root;")];
     let local = project_anchors(
@@ -549,12 +573,12 @@ fn hyphenated_library_names_form_crate_names() {
     );
     assert_eq!(
         local["src/lib.rs"]["Root"].as_str(),
-        "rift://symbol/local/~/rust/actual_library_name#Root"
+        "rift://symbol/rust/actual_library_name#Root"
     );
     let runtime = runtime_anchors(&[("Cargo.toml", &manifest)], &selected);
     assert_eq!(
         runtime["src/lib.rs"]["Root"].as_str(),
-        "rift://symbol/stdlib/rust/~/rust/actual_library_name#Root"
+        "rift://symbol/rust/actual_library_name#Root"
     );
 }
 
@@ -589,8 +613,8 @@ fn helper_uses_exact_package_owner_without_runtime_or_registry_defaults() {
         "src/lib.rs",
         "pub struct Runner;",
     );
-    let identity = SymbolFqdn::parse(found["Runner"].as_str()).expect("canonical logical identity");
-    assert!(identity.matches_namespace(&crate_owner()));
+
+    SymbolAddress::parse(found["Runner"].as_str()).expect("canonical logical identity");
 }
 
 #[test]
@@ -607,11 +631,11 @@ fn declared_sibling_modules_keep_distinct_logical_paths() {
     );
     assert_eq!(
         found["src/a.rs"]["Sender"].as_str(),
-        "rift://symbol/cargo/crate-root/~/rust/crate_root/a#Sender"
+        "rift://symbol/rust/crate_root/a#Sender"
     );
     assert_eq!(
         found["src/b.rs"]["Sender"].as_str(),
-        "rift://symbol/cargo/crate-root/~/rust/crate_root/b#Sender"
+        "rift://symbol/rust/crate_root/b#Sender"
     );
     assert_ne!(found["src/a.rs"]["Sender"], found["src/b.rs"]["Sender"]);
 }
@@ -632,11 +656,11 @@ fn declared_default_modules_follow_file_and_inline_directories() {
     );
     assert_eq!(
         found["src/a/b/c.rs"]["Third"].as_str(),
-        "rift://symbol/cargo/crate-root/~/rust/crate_root/a/b/c#Third"
+        "rift://symbol/rust/crate_root/a/b/c#Third"
     );
     assert_eq!(
         found["src/outer/leaf.rs"]["run"].as_str(),
-        "rift://symbol/cargo/crate-root/~/rust/crate_root/outer/leaf#run"
+        "rift://symbol/rust/crate_root/outer/leaf#run"
     );
 }
 
@@ -657,11 +681,11 @@ fn documented_modules_keep_default_external_and_inline_graph() {
     );
     assert_eq!(
         found["src/a.rs"]["Sender"].as_str(),
-        "rift://symbol/cargo/crate-root/~/rust/crate_root/a#Sender"
+        "rift://symbol/rust/crate_root/a#Sender"
     );
     assert_eq!(
         found["src/outer/leaf.rs"]["run"].as_str(),
-        "rift://symbol/cargo/crate-root/~/rust/crate_root/outer/leaf#run"
+        "rift://symbol/rust/crate_root/outer/leaf#run"
     );
 }
 
@@ -690,7 +714,7 @@ fn default_module_paths_use_logical_names_and_keep_external_ascii_rules() {
         ),
     ] {
         let identity =
-            SymbolFqdn::parse(found[path][name].as_str()).expect("canonical module identity");
+            SymbolAddress::parse(found[path][name].as_str()).expect("canonical module identity");
         assert_eq!(identity.qualified_path(), expected);
     }
     assert!(!found.contains_key("src/café.rs"));
@@ -740,7 +764,7 @@ fn path_attributes_and_unknown_inline_attributes_refuse_default_file_mapping() {
         None,
         false,
     );
-    let identity = SymbolFqdn::parse(supported["src/a.rs"]["Sender"].as_str())
+    let identity = SymbolAddress::parse(supported["src/a.rs"]["Sender"].as_str())
         .expect("original explicitly selected module");
     assert_eq!(identity.qualified_path(), vec!["crate_root", "a", "Sender"]);
     assert!(!supported.contains_key("src/outer/a.rs"));
@@ -793,11 +817,8 @@ fn cyclic_default_module_assignment_refuses_competing_namespaces() {
 }
 
 #[test]
-fn captured_library_name_above_canonical_identity_bound_stays_unresolved() {
-    let metadata = format!(
-        "{MANIFEST}\n[lib]\nname = '{}'\n",
-        "x".repeat(rift_protocol::identity::SYMBOL_FQDN_BYTES_MAX)
-    );
+fn captured_long_library_name_preserves_declarations() {
+    let metadata = format!("{MANIFEST}\n[lib]\nname = '{}'\n", "x".repeat(8_192));
     let found = selected_anchors(
         &[("Cargo.toml", &metadata)],
         &[
@@ -807,7 +828,8 @@ fn captured_library_name_above_canonical_identity_bound_stays_unresolved() {
         None,
         false,
     );
-    assert!(found.is_empty());
+    assert!(found["src/lib.rs"].contains_key("Root"));
+    assert!(found["src/a.rs"].contains_key("Sender"));
 }
 
 fn runtime_anchors(metadata: &[(&str, &str)], selected: &[(&str, &str)]) -> super::super::Anchors {
@@ -852,11 +874,11 @@ fn local_cargo_root_and_modules_keep_local_owner() {
     );
     assert_eq!(
         found["src/lib.rs"]["Root"].as_str(),
-        "rift://symbol/local/~/rust/crate_root#Root"
+        "rift://symbol/rust/crate_root#Root"
     );
     assert_eq!(
         found["src/a.rs"]["Sender"].as_str(),
-        "rift://symbol/local/~/rust/crate_root/a#Sender"
+        "rift://symbol/rust/crate_root/a#Sender"
     );
     assert_eq!(found.len(), 2);
 }
@@ -876,7 +898,7 @@ fn named_project_keeps_registered_owner_and_captured_crate_target() {
     );
     assert_eq!(
         found["root.rs"]["Root"].as_str(),
-        "rift://symbol/local@extra/~/rust/compass#Root"
+        "rift://symbol/rust/compass#Root"
     );
     assert_eq!(found.len(), 1);
 }
@@ -937,19 +959,19 @@ fn runtime_cargo_roots_keep_acquisition_version_and_distinct_crates() {
     );
     assert_eq!(
         found["core/src/lib.rs"]["Root"].as_str(),
-        "rift://symbol/stdlib/rust/~/rust/core#Root"
+        "rift://symbol/rust/core#Root"
     );
     assert_eq!(
         found["core/src/option.rs"]["Option"].as_str(),
-        "rift://symbol/stdlib/rust/~/rust/core/option#Option"
+        "rift://symbol/rust/core/option#Option"
     );
     assert_eq!(
         found["alloc/src/lib.rs"]["Root"].as_str(),
-        "rift://symbol/stdlib/rust/~/rust/alloc#Root"
+        "rift://symbol/rust/alloc#Root"
     );
     assert_eq!(
         found["std/src/lib.rs"]["io::read"].as_str(),
-        "rift://symbol/stdlib/rust/~/rust/std/io#read"
+        "rift://symbol/rust/std/io#read"
     );
     assert_eq!(found.len(), 4);
 }
@@ -1016,7 +1038,7 @@ fn runtime_explicit_target_and_inherited_package_version_keep_runtime_owner() {
     );
     assert_eq!(
         found["wrapper/lib.rs"]["Root"].as_str(),
-        "rift://symbol/stdlib/rust/~/rust/actual_core#Root"
+        "rift://symbol/rust/actual_core#Root"
     );
 }
 
@@ -1051,7 +1073,7 @@ fn transparent_item_macros_use_captured_ordered_imports_for_module_roots() {
         ),
     ] {
         let identity =
-            SymbolFqdn::parse(found[path][name].as_str()).expect("captured module identity");
+            SymbolAddress::parse(found[path][name].as_str()).expect("captured module identity");
         assert_eq!(identity.qualified_path(), expected);
     }
     assert!(found["src/lib.rs"].contains_key("neighbor"));
@@ -1143,8 +1165,8 @@ fn transparent_item_macros_keep_direct_modules_in_mixed_item_bodies() {
             vec!["crate_root", "task", "spawn", "spawn"],
         ),
     ] {
-        let identity =
-            SymbolFqdn::parse(found[path][name].as_str()).expect("captured direct module identity");
+        let identity = SymbolAddress::parse(found[path][name].as_str())
+            .expect("captured direct module identity");
         assert_eq!(identity.qualified_path(), expected);
     }
     assert!(!found.contains_key("src/task/hidden.rs"));
@@ -1166,7 +1188,7 @@ fn transparent_item_macros_accept_forwarding_to_earlier_definitions() {
         None,
         false,
     );
-    let identity = SymbolFqdn::parse(found["src/runtime.rs"]["Runtime"].as_str())
+    let identity = SymbolAddress::parse(found["src/runtime.rs"]["Runtime"].as_str())
         .expect("captured forwarding module identity");
     assert_eq!(
         identity.qualified_path(),
@@ -1234,8 +1256,12 @@ fn selected_non_test_library_context_requires_original_owner_manifest_and_root()
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
     let root_path = ProjectPath::new("src/lib.rs").expect("library path");
     let missing_path = ProjectPath::new("src/missing.rs").expect("missing source path");
-    let files = [PackageSource::new(&root_path, "pub struct Example;\n")];
-    let metadata = [PackageSource::new(&manifest_path, MANIFEST)];
+    let files = [
+        PackageSource::new(&root_path, "pub struct Example;\n").with_identity(
+            rift_core::FileDigest::of("pub struct Example;\n".as_bytes()),
+        ),
+    ];
+    let metadata = [keyed(&manifest_path, MANIFEST)];
     let input = ExactPackageInput::new(
         &owner,
         &language,
@@ -1274,7 +1300,10 @@ fn selected_non_test_library_context_requires_original_owner_manifest_and_root()
                 PackageSource::new(
                     &manifest_path,
                     "[package]\nname='foreign'\nversion='1.0.0'\n"
-                ),
+                )
+                .with_identity(rift_core::FileDigest::of(
+                    "[package]\nname='foreign'\nversion='1.0.0'\n".as_bytes()
+                )),
                 files[0]
             )
             .is_err()
@@ -1285,6 +1314,7 @@ fn selected_non_test_library_context_requires_original_owner_manifest_and_root()
                 &owner,
                 metadata[0],
                 PackageSource::new(&missing_path, files[0].text())
+                    .with_identity(rift_core::FileDigest::of(files[0].text().as_bytes()))
             )
             .is_err()
     );
@@ -1293,7 +1323,9 @@ fn selected_non_test_library_context_requires_original_owner_manifest_and_root()
             .with_library(
                 &owner,
                 metadata[0],
-                PackageSource::new(&root_path, "pub struct Changed;\n")
+                PackageSource::new(&root_path, "pub struct Changed;\n").with_identity(
+                    rift_core::FileDigest::of("pub struct Changed;\n".as_bytes())
+                )
             )
             .is_err()
     );
@@ -1318,7 +1350,11 @@ fn selected_library_context_refuses_admitted_manifest_with_wrong_release_or_targ
     let language = rift_syntax::ShippedLanguage::Rust.language();
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
     let root_path = ProjectPath::new("src/lib.rs").expect("library path");
-    let files = [PackageSource::new(&root_path, "pub struct Example;\n")];
+    let files = [
+        PackageSource::new(&root_path, "pub struct Example;\n").with_identity(
+            rift_core::FileDigest::of("pub struct Example;\n".as_bytes()),
+        ),
+    ];
     for text in [
         "[package]\nname='foreign'\nversion='1.0.0'\n",
         "[package]\nname='crate-root'\nversion='2.0.0'\n",
@@ -1326,7 +1362,7 @@ fn selected_library_context_refuses_admitted_manifest_with_wrong_release_or_targ
         "[package]\nname='crate-root'\nversion='1.0.0'\nautolib=false\n",
         "[package",
     ] {
-        let metadata = [PackageSource::new(&manifest_path, text)];
+        let metadata = [keyed(&manifest_path, text)];
         let input = ExactPackageInput::new(
             &owner,
             &language,
@@ -1363,9 +1399,14 @@ fn selected_library_context_accepts_a_hyphenated_library_name() {
     let language = rift_syntax::ShippedLanguage::Rust.language();
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
     let root_path = ProjectPath::new("src/lib.rs").expect("library path");
-    let files = [PackageSource::new(&root_path, "pub struct Example;\n")];
+    let files = [
+        PackageSource::new(&root_path, "pub struct Example;\n").with_identity(
+            rift_core::FileDigest::of("pub struct Example;\n".as_bytes()),
+        ),
+    ];
     let manifest = format!("{MANIFEST}[lib]\nname='crate-root'\n");
-    let metadata = [PackageSource::new(&manifest_path, &manifest)];
+    let metadata = [PackageSource::new(&manifest_path, &manifest)
+        .with_identity(rift_core::FileDigest::of(manifest.as_bytes()))];
     let input = ExactPackageInput::new(
         &owner,
         &language,
@@ -1689,9 +1730,8 @@ fn conditional_documentation_keeps_complete_selected_library_scope() {
         &origin,
         true,
     );
-    let identity = SymbolFqdn::parse(found["src/runtime.rs"]["Runtime"].as_str())
+    let identity = SymbolAddress::parse(found["src/runtime.rs"]["Runtime"].as_str())
         .expect("captured module identity");
-    assert!(identity.matches_namespace(&owner));
     assert_eq!(
         identity.qualified_path(),
         ["crate_root", "runtime", "Runtime"]
@@ -1808,8 +1848,7 @@ fn cold_serde_core_original_sources_keep_required_defining_anchors() {
             "required original anchor missing: {path}::{name}"
         );
         let identity =
-            SymbolFqdn::parse(found[path][name].as_str()).expect("original defining identity");
-        assert!(identity.matches_namespace(&owner));
+            SymbolAddress::parse(found[path][name].as_str()).expect("original defining identity");
         let module = if name == "Serialize" { "ser" } else { "de" };
         assert_eq!(identity.qualified_path(), ["serde_core", module, name]);
     }
@@ -1849,9 +1888,8 @@ fn documented_module_prefix_keeps_complete_selected_library_scope() {
             &origin,
             true,
         );
-        let identity = SymbolFqdn::parse(found["src/runtime.rs"]["Runtime"].as_str())
+        let identity = SymbolAddress::parse(found["src/runtime.rs"]["Runtime"].as_str())
             .expect("captured module identity");
-        assert!(identity.matches_namespace(&owner));
         assert_eq!(
             identity.qualified_path(),
             ["crate_root", "runtime", "Runtime"]
@@ -1996,7 +2034,7 @@ fn transparent_item_macros_validate_original_modules_before_unknown_effects() {
         assert_eq!(found.contains_key("src/runtime.rs"), admitted, "{source}");
         assert!(!found.contains_key("src/hidden.rs"), "{source}");
         if admitted {
-            let identity = SymbolFqdn::parse(found["src/runtime.rs"]["Runtime"].as_str())
+            let identity = SymbolAddress::parse(found["src/runtime.rs"]["Runtime"].as_str())
                 .expect("original direct module identity");
             assert_eq!(
                 identity.qualified_path(),
@@ -2049,7 +2087,7 @@ fn literal_module_paths_keep_original_sources_and_logical_names() {
             vec!["crate_root", "ordinary", "inline", "child", "from_inline"],
         ),
     ] {
-        let identity = SymbolFqdn::parse(found[path][name].as_str())
+        let identity = SymbolAddress::parse(found[path][name].as_str())
             .expect("original literal module identity");
         assert_eq!(identity.qualified_path(), expected);
     }
@@ -2114,7 +2152,7 @@ fn literal_macro_function_anchors_require_original_supported_invocations() {
         None,
         false,
     );
-    let identity = SymbolFqdn::parse(found["src/lib.rs"]["spawn"].as_str())
+    let identity = SymbolAddress::parse(found["src/lib.rs"]["spawn"].as_str())
         .expect("original literal identity");
     assert_eq!(identity.qualified_path(), &["crate_root", "spawn"]);
     assert!(found["src/lib.rs"].contains_key("plain"));
@@ -2190,7 +2228,7 @@ fn literal_function_bodies_keep_local_imports_and_checked_panic() {
         "use crate::runtime::context as local_context; { use crate::runtime::task; } panic!(\"{}\", local_context)",
     ] {
         let found = function_body_anchors("", body, "", true);
-        let identity = SymbolFqdn::parse(found["src/lib.rs"]["spawn"].as_str())
+        let identity = SymbolAddress::parse(found["src/lib.rs"]["spawn"].as_str())
             .expect("original function identity");
         assert_eq!(identity.qualified_path(), &["crate_root", "spawn"]);
         assert!(found["src/lib.rs"].contains_key("plain"));
@@ -2318,7 +2356,7 @@ fn literal_empty_matcher_definitions_keep_captured_conditional_declaration_sourc
         ("src/de/mod.rs", "Deserialize", "de"),
         ("src/ser/mod.rs", "Serialize", "ser"),
     ] {
-        let identity = SymbolFqdn::parse(found[path][name].as_str())
+        let identity = SymbolAddress::parse(found[path][name].as_str())
             .expect("original conditional declaration identity");
         assert_eq!(identity.qualified_path(), ["crate_root", module, name]);
     }
@@ -2449,7 +2487,7 @@ fn literal_empty_matcher_modules_keep_references_after_opaque_exported_definitio
             None,
             false,
         );
-        let identity = SymbolFqdn::parse(found["src/de.rs"]["Deserialize"].as_str())
+        let identity = SymbolAddress::parse(found["src/de.rs"]["Deserialize"].as_str())
             .expect("original declaration after opaque definition");
         assert_eq!(
             identity.qualified_path(),
@@ -2528,10 +2566,10 @@ fn local_alias_analysis(selected: &[(&str, &str)], manifest: &str) -> crate::Pac
     let files = paths
         .iter()
         .zip(selected)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| keyed(path, text))
         .collect::<Vec<_>>();
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = PackageSource::new(&manifest_path, manifest);
+    let metadata = keyed(&manifest_path, manifest);
     let context = [metadata];
     let root = files
         .iter()
@@ -2578,8 +2616,8 @@ fn assert_local_alias(
     name: &str,
     module: &str,
 ) {
-    let alias = format!("rift://symbol/cargo/serde_core/~/rust/serde_core#{name}");
-    let target = format!("rift://symbol/cargo/serde_core/~/rust/serde_core/{module}#{name}");
+    let alias = format!("rift://symbol/rust/serde_core#{name}");
+    let target = format!("rift://symbol/rust/serde_core/{module}#{name}");
     let object = publication
         .objects
         .iter()
@@ -2610,9 +2648,8 @@ fn assert_local_alias(
         Some(binding.source.as_str())
     );
     assert!(binding.source.contains("pub use crate::"));
-    let identity = SymbolFqdn::parse(object.fqdn.as_ref().expect("canonical alias").as_str())
+    SymbolAddress::parse(object.fqdn.as_ref().expect("canonical alias").as_str())
         .expect("owner-preserving identity");
-    assert!(identity.matches_namespace(&publication.namespace));
     let edge = publication
         .edges
         .iter()
@@ -2780,10 +2817,10 @@ fn external_alias_analysis(
     let files = paths
         .iter()
         .zip(selected)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| keyed(path, text))
         .collect::<Vec<_>>();
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = PackageSource::new(&manifest_path, manifest);
+    let metadata = keyed(&manifest_path, manifest);
     let context = [metadata];
     let root = files
         .iter()
@@ -2829,7 +2866,7 @@ fn external_alias_analysis(
         .zip(&target_units)
         .zip(&target_paths)
         .map(|((unit, source_unit), path)| {
-            PackageSource::new(path, &unit.source)
+            keyed(path, &unit.source)
                 .with_source_unit(source_unit, &target_origin)
                 .expect("original target source")
         })
@@ -2863,8 +2900,8 @@ fn external_alias_analysis(
 }
 
 fn assert_external_alias(publication: &rift_protocol::index::PackagePublication, name: &str) {
-    let alias = format!("rift://symbol/cargo/serde/~/rust/serde#{name}");
-    let target = format!("rift://symbol/cargo/serde_core/~/rust/serde_core#{name}");
+    let alias = format!("rift://symbol/rust/serde#{name}");
+    let target = format!("rift://symbol/rust/serde_core#{name}");
     let object = publication
         .objects
         .iter()
@@ -2876,10 +2913,14 @@ fn assert_external_alias(publication: &rift_protocol::index::PackagePublication,
             .contains(&rift_protocol::read::SymbolKind::Alias)
     );
     assert_eq!(
-        SymbolFqdn::parse(object.fqdn.as_ref().expect("alias identity").as_str())
-            .expect("source owner")
-            .namespace(),
-        publication.namespace.address_namespace()
+        object
+            .origin
+            .package
+            .as_ref()
+            .expect("package origin")
+            .namespace()
+            .expect("source owner"),
+        publication.namespace
     );
     let binding = publication
         .declarations
@@ -2993,9 +3034,9 @@ fn relative_public_reexports_alias_the_child_module_item() {
 fn rust_public_reexports_keep_rust_identity_in_a_mixed_workspace() {
     let path = ProjectPath::new("src/lib.rs").expect("source path");
     let text = "mod shapes { pub struct Circle; }\npub use shapes::Circle as Round;\n";
-    let files = [PackageSource::new(&path, text)];
+    let files = [keyed(&path, text)];
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [PackageSource::new(&manifest_path, MANIFEST)];
+    let metadata = [keyed(&manifest_path, MANIFEST)];
     let owner = SymbolNamespace::Local;
     let language = rift_syntax::ShippedLanguage::Toml.language();
     let limits = rift_syntax::SyntaxLimits::default();
@@ -3009,23 +3050,31 @@ fn rust_public_reexports_keep_rust_identity_in_a_mixed_workspace() {
     )
     .expect("mixed workspace");
     let syntax = RustSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, limits)
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            limits,
+        )
         .expect("Rust syntax")
         .into_facts();
     let selected = [super::super::SelectedFile {
         path: &path,
         source: text,
         syntax: &syntax,
+        identity: rift_core::FileDigest::of(text.as_bytes()),
     }];
     let prepared = super::prepare(&input, &selected);
     assert_eq!(prepared.exports.len(), 1);
     assert_eq!(
         prepared.exports[0].identity.as_str(),
-        "rift://symbol/local/~/rust/crate_root#Round"
+        "rift://symbol/rust/crate_root#Round"
     );
     assert_eq!(
         prepared.exports[0].target.as_str(),
-        "rift://symbol/local/~/rust/crate_root/shapes#Circle"
+        "rift://symbol/rust/crate_root/shapes#Circle"
     );
 }
 
@@ -3033,9 +3082,9 @@ fn rust_public_reexports_keep_rust_identity_in_a_mixed_workspace() {
 fn public_reexports_resolve_only_one_public_declaration_per_target() {
     let path = ProjectPath::new("src/lib.rs").expect("source path");
     let text = "mod shapes { pub struct Circle; pub struct Square; struct Hidden; pub fn twice() {} pub fn twice() {} }\npub use shapes::Circle as Round;\npub use shapes::Square;\npub use shapes::Hidden;\npub use shapes::twice;\npub use shapes::Circle as Disc;\n";
-    let files = [PackageSource::new(&path, text)];
+    let files = [keyed(&path, text)];
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [PackageSource::new(&manifest_path, MANIFEST)];
+    let metadata = [keyed(&manifest_path, MANIFEST)];
     let owner = SymbolNamespace::Local;
     let language = rift_syntax::ShippedLanguage::Rust.language();
     let limits = rift_syntax::SyntaxLimits::default();
@@ -3049,13 +3098,21 @@ fn public_reexports_resolve_only_one_public_declaration_per_target() {
     )
     .expect("workspace");
     let syntax = RustSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, limits)
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            limits,
+        )
         .expect("Rust syntax")
         .into_facts();
     let selected = [super::super::SelectedFile {
         path: &path,
         source: text,
         syntax: &syntax,
+        identity: rift_core::FileDigest::of(text.as_bytes()),
     }];
     let prepared = super::prepare(&input, &selected);
     let exports = prepared
@@ -3067,16 +3124,16 @@ fn public_reexports_resolve_only_one_public_declaration_per_target() {
         exports,
         [
             (
-                "rift://symbol/local/~/rust/crate_root#Round",
-                "rift://symbol/local/~/rust/crate_root/shapes#Circle"
+                "rift://symbol/rust/crate_root#Round",
+                "rift://symbol/rust/crate_root/shapes#Circle"
             ),
             (
-                "rift://symbol/local/~/rust/crate_root#Square",
-                "rift://symbol/local/~/rust/crate_root/shapes#Square"
+                "rift://symbol/rust/crate_root#Square",
+                "rift://symbol/rust/crate_root/shapes#Square"
             ),
             (
-                "rift://symbol/local/~/rust/crate_root#Disc",
-                "rift://symbol/local/~/rust/crate_root/shapes#Circle"
+                "rift://symbol/rust/crate_root#Disc",
+                "rift://symbol/rust/crate_root/shapes#Circle"
             ),
         ],
         "a private target and a target two declarations share stay unresolved"
@@ -3135,7 +3192,7 @@ fn package_edges_reach_dependency_and_standard_library_owners() {
             .filter(|edge| !edge.to.as_str().contains("/serde/rust/"))
             .map(|edge| {
                 (
-                    SymbolFqdn::parse(edge.from.as_str())
+                    SymbolAddress::parse(edge.from.as_str())
                         .expect("source identity")
                         .qualified_path()
                         .last()
@@ -3149,7 +3206,7 @@ fn package_edges_reach_dependency_and_standard_library_owners() {
             .collect::<std::collections::BTreeSet<_>>()
     };
     let run = "run".to_owned();
-    let core = "rift://symbol/cargo/serde_core/~/rust/serde_core";
+    let core = "rift://symbol/rust/serde_core";
     let declared = edges(true);
     for expected in [
         (
@@ -3161,7 +3218,7 @@ fn package_edges_reach_dependency_and_standard_library_owners() {
         (
             run.clone(),
             vec![EdgeKind::Calls],
-            "rift://symbol/stdlib/rust/~/rust/alloc/vec#Vec/new".to_owned(),
+            "rift://symbol/rust/alloc/vec#Vec/new".to_owned(),
             EdgeDerivation::Syntax,
         ),
         (
@@ -3179,7 +3236,7 @@ fn package_edges_reach_dependency_and_standard_library_owners() {
     let spelled = edges(false);
     for target in [
         format!("{core}#encode"),
-        "rift://symbol/stdlib/rust/~/rust/alloc/vec#Vec/new".to_owned(),
+        "rift://symbol/rust/alloc/vec#Vec/new".to_owned(),
     ] {
         assert!(spelled.contains(&(
             run.clone(),
@@ -3374,12 +3431,13 @@ fn skipped_library_files_do_not_exempt_their_hidden_children() {
     let paths = ["src/lib.rs", "src/child.rs", "src/child/hidden.rs"]
         .map(|path| ProjectPath::new(path).expect("source path"));
     let texts = ["mod child;", "mod hidden;", "pub struct Hidden;"];
-    // The captured input lacks `src/child.rs`, so its selected facts are skipped.
-    let files = [0, 2]
-        .map(|index| PackageSource::new(&paths[index], texts[index]))
-        .to_vec();
+    let files = paths
+        .iter()
+        .zip(texts)
+        .map(|(path, text)| keyed(path, text))
+        .collect::<Vec<_>>();
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [PackageSource::new(&manifest, MANIFEST)];
+    let metadata = [keyed(&manifest, MANIFEST)];
     let owner = SymbolNamespace::Local;
     let language = rift_syntax::ShippedLanguage::Rust.language();
     let limits = rift_syntax::SyntaxLimits::default();
@@ -3392,30 +3450,51 @@ fn skipped_library_files_do_not_exempt_their_hidden_children() {
         (4, 4096, limits),
     )
     .expect("workspace");
-    let facts = paths
-        .iter()
-        .zip(texts)
-        .map(|(path, text)| {
-            RustSyntaxProvider::default()
-                .analyze(SyntaxSource { path, text }, limits)
-                .expect("Rust syntax")
-                .into_facts()
-        })
-        .collect::<Vec<_>>();
-    let selected = paths
-        .iter()
-        .zip(&facts)
-        .zip(texts)
-        .map(|((path, syntax), source)| super::super::SelectedFile {
-            path,
-            source,
-            syntax,
-        })
-        .collect::<Vec<_>>();
-    let prepared = super::prepare(&input, &selected);
-    assert!(!prepared.anchors.contains_key("src/child.rs"));
-    assert!(!prepared.anchors.contains_key("src/child/hidden.rs"));
-    assert!(!prepared.outside_modules.contains("src/child/hidden.rs"));
+    for (selected_source, syntax_source) in [
+        ("mod hidden; // changed", "mod hidden; // changed"),
+        ("mod hidden;", "mod other;"),
+    ] {
+        let facts = paths
+            .iter()
+            .zip(texts)
+            .enumerate()
+            .map(|(index, (path, text))| {
+                RustSyntaxProvider::default()
+                    .analyze(
+                        SyntaxSource {
+                            path,
+                            text: if index == 1 { syntax_source } else { text },
+                            identity: Some(rift_core::FileDigest::of(
+                                (if index == 1 { syntax_source } else { text }).as_bytes(),
+                            )),
+                        },
+                        limits,
+                    )
+                    .expect("Rust syntax")
+                    .into_facts()
+            })
+            .collect::<Vec<_>>();
+        let selected = paths
+            .iter()
+            .zip(&facts)
+            .zip(texts)
+            .enumerate()
+            .map(
+                |(index, ((path, syntax), text))| super::super::SelectedFile {
+                    path,
+                    source: if index == 1 { selected_source } else { text },
+                    syntax,
+                    identity: rift_core::FileDigest::of(
+                        (if index == 1 { selected_source } else { text }).as_bytes(),
+                    ),
+                },
+            )
+            .collect::<Vec<_>>();
+        let prepared = super::prepare(&input, &selected);
+        assert!(!prepared.anchors.contains_key("src/child.rs"));
+        assert!(!prepared.anchors.contains_key("src/child/hidden.rs"));
+        assert!(!prepared.outside_modules.contains("src/child/hidden.rs"));
+    }
 }
 
 #[test]
@@ -3531,15 +3610,15 @@ fn library_modules_keep_identities_beside_parse_errors() {
     );
     assert_eq!(
         found["src/lib.rs"]["a"].as_str(),
-        "rift://symbol/cargo/crate-root/~/rust/crate_root/a"
+        "rift://symbol/rust/crate_root/a"
     );
     assert_eq!(
         found["src/a.rs"]["b"].as_str(),
-        "rift://symbol/cargo/crate-root/~/rust/crate_root/a/b"
+        "rift://symbol/rust/crate_root/a/b"
     );
     assert_eq!(
         found["src/a/b.rs"]["Sender"].as_str(),
-        "rift://symbol/cargo/crate-root/~/rust/crate_root/a/b#Sender"
+        "rift://symbol/rust/crate_root/a/b#Sender"
     );
 }
 
@@ -3547,7 +3626,11 @@ fn library_modules_keep_identities_beside_parse_errors() {
 fn modules_inside_error_subtrees_are_not_followed() {
     let text = "pub mod a;\nfn broken() { mod hidden;\n";
     let path = ProjectPath::new("src/lib.rs").expect("source path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let provider = RustSyntaxProvider::default();
     let limits = rift_syntax::SyntaxLimits::default();
     let document = provider.analyze(source, limits).expect("captured syntax");
@@ -3613,7 +3696,7 @@ fn library_and_binary_with_parse_errors_keep_the_shared_module_library_identity(
     );
     assert_eq!(
         prepared.anchors["src/shared.rs"]["Sender"].as_str(),
-        "rift://symbol/local/~/rust/crate_root/shared#Sender"
+        "rift://symbol/rust/crate_root/shared#Sender"
     );
     assert_eq!(
         prepared.outside_modules.into_iter().collect::<Vec<_>>(),
@@ -3643,8 +3726,7 @@ fn ordinary_restricted_reexports_keep_non_public_bindings() {
                     .ends_with("/serde_core/bridge#Serialize")
             })
             .expect("restricted alias identity");
-        let identity = SymbolFqdn::parse(declaration.symbol.as_str()).expect("identity");
-        assert!(identity.matches_namespace(&publication.namespace));
+        SymbolAddress::parse(declaration.symbol.as_str()).expect("identity");
         let unit = publication
             .units
             .iter()
@@ -3832,7 +3914,7 @@ fn partial_library_extraction_keeps_original_source_and_incomplete_coverage() {
         .expect("valid module declaration");
     assert_eq!(
         sender.fqdn.as_ref().expect("library identity").as_str(),
-        "rift://symbol/cargo/serde_core/~/rust/serde_core/a#Sender"
+        "rift://symbol/rust/serde_core/a#Sender"
     );
     assert!(
         publication
@@ -3858,8 +3940,10 @@ fn partial_library_extraction_keeps_original_source_and_incomplete_coverage() {
 }
 
 fn export_at(identity: &str) -> super::super::ExportBinding {
-    let identity = rift_protocol::identity::SymbolFqdn::parse(identity).expect("fixture identity");
+    let identity =
+        rift_protocol::identity::SymbolAddress::parse(identity).expect("fixture identity");
     super::super::ExportBinding {
+        target_owner: SymbolNamespace::Local,
         target_range: None,
         path: "src/lib.rs".to_owned(),
         binding: rift_syntax::SyntaxExportBinding {
@@ -3896,12 +3980,12 @@ fn scanned_export(
 #[test]
 fn export_paths_answer_and_charge_what_a_scan_in_order_does() {
     let identities = [
-        "rift://symbol/local/~/rust/root/a#Item",
-        "rift://symbol/local/~/rust/root/b#Item",
-        "rift://symbol/local/~/rust/root/a#Item",
-        "rift://symbol/local/~/typescript/root/b#Item",
-        "rift://symbol/local/~/rust/root/c#Item",
-        "rift://symbol/local/~/rust/root/b#Item",
+        "rift://symbol/rust/root/a#Item",
+        "rift://symbol/rust/root/b#Item",
+        "rift://symbol/rust/root/a#Item",
+        "rift://symbol/typescript/root/b#Item",
+        "rift://symbol/rust/root/c#Item",
+        "rift://symbol/rust/root/b#Item",
     ];
     let paths = [
         vec!["root".to_owned(), "a".to_owned(), "Item".to_owned()],
@@ -3927,7 +4011,7 @@ fn export_paths_answer_and_charge_what_a_scan_in_order_does() {
         }
     }
     assert_eq!(indexed.first(&exports, &paths[2]), (Some(4), 5));
-    assert!(SymbolFqdn::parse("not a symbol FQDN").is_err());
+    assert!(SymbolAddress::parse("not a symbol FQDN").is_err());
 }
 
 /// Anchors of one library, as the path after `crate_root/` by file and declared name.
@@ -3946,7 +4030,7 @@ fn placed_with_manifest(
             std::sync::Arc::unwrap_or_clone(anchors)
                 .into_iter()
                 .map(move |(name, identity)| {
-                    let identity = SymbolFqdn::parse(identity.as_str()).expect("identity");
+                    let identity = SymbolAddress::parse(identity.as_str()).expect("identity");
                     (
                         (path.clone(), name),
                         identity.qualified_path()[1..].join("/"),
@@ -4138,7 +4222,7 @@ fn inherited_workspace_editions_select_where_leading_global_paths_start() {
             .expect("anchored member root");
         assert!(file.contains_key("data::CFData"), "{edition}");
         let placed = file.get("::data::CFData").map(|identity| {
-            SymbolFqdn::parse(identity.as_str())
+            SymbolAddress::parse(identity.as_str())
                 .expect("identity")
                 .qualified_path()[1..]
                 .join("/")
@@ -4506,7 +4590,7 @@ fn registry_conditional_chain_admits_the_authored_nested_module() {
                     .as_str()
                     .ends_with("/crate_root/engines/chosen#Chosen")
                     && declaration.source == "pub struct Chosen;"
-                    && declaration.unit.0.ends_with("/src/engines/chosen.rs")
+                    && declaration.unit.as_str().ends_with("src/engines/chosen.rs")
             }));
         }
         let call = |module: &str| {
@@ -4569,22 +4653,36 @@ fn registry_conditional_chain_analysis(
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
     let language = rift_syntax::ShippedLanguage::Rust.language();
     let files = [
-        PackageSource::new(&lib, "#![doc = include_str!(\"engines.rs\")]\nmod engines;"),
-        PackageSource::new(&engines, &branch),
+        PackageSource::new(&lib, "#![doc = include_str!(\"engines.rs\")]\nmod engines;")
+            .with_identity(rift_core::FileDigest::of(
+                "#![doc = include_str!(\"engines.rs\")]\nmod engines;".as_bytes(),
+            )),
+        PackageSource::new(&engines, &branch)
+            .with_identity(rift_core::FileDigest::of(branch.as_bytes())),
         PackageSource::new(
             &chosen,
             "pub struct Chosen; fn caller() { target(); } fn target() {}",
-        ),
+        )
+        .with_identity(rift_core::FileDigest::of(
+            "pub struct Chosen; fn caller() { target(); } fn target() {}".as_bytes(),
+        )),
         PackageSource::new(
             &alternate,
             "pub struct Alternate; fn caller() { target(); } fn target() {}",
-        ),
+        )
+        .with_identity(rift_core::FileDigest::of(
+            "pub struct Alternate; fn caller() { target(); } fn target() {}".as_bytes(),
+        )),
         PackageSource::new(
             &fallback,
             "pub struct Fallback; fn caller() { target(); } fn target() {}",
-        ),
+        )
+        .with_identity(rift_core::FileDigest::of(
+            "pub struct Fallback; fn caller() { target(); } fn target() {}".as_bytes(),
+        )),
     ];
-    let metadata = PackageSource::new(&manifest_path, &manifest);
+    let metadata = PackageSource::new(&manifest_path, &manifest)
+        .with_identity(rift_core::FileDigest::of(manifest.as_bytes()));
     let context = [metadata];
     let flags = [r#"target_arch="aarch64""#];
     let mut input = ExactPackageInput::new(
@@ -4626,7 +4724,7 @@ fn registry_cfg_if_anchors(
 fn declared_path(found: &super::super::Anchors, path: &str, name: &str) -> Option<Vec<String>> {
     let identity = found.get(path)?.get(name)?;
     Some(
-        SymbolFqdn::parse(identity.as_str())
+        SymbolAddress::parse(identity.as_str())
             .expect("module identity")
             .qualified_path(),
     )
@@ -5684,7 +5782,8 @@ fn assert_guarded_module(
     assert_eq!(unit.source, GUARDED_CHILD);
     assert!(unit.source_complete);
     assert!(publication.declarations.iter().any(|row| {
-        row.symbol.as_str().ends_with("/direct#preserved") && row.unit.0.ends_with("/src/direct.rs")
+        row.symbol.as_str().ends_with("/direct#preserved")
+            && row.unit.as_str().ends_with("src/direct.rs")
     }));
     let module = path
         .rsplit('/')
@@ -5740,7 +5839,7 @@ fn guarded_manifest_publication(
     )
     .expect("fixture source origin");
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [PackageSource::new(&manifest, manifest_source)];
+    let metadata = [keyed(&manifest, manifest_source)];
     let language = rift_syntax::ShippedLanguage::Rust.language();
     let paths = files
         .iter()
@@ -5749,7 +5848,7 @@ fn guarded_manifest_publication(
     let sources = paths
         .iter()
         .zip(files)
-        .map(|(path, (_, source))| PackageSource::new(path, source))
+        .map(|(path, (_, source))| keyed(path, source))
         .collect::<Vec<_>>();
     let input = ExactPackageInput::new(
         &owner,
@@ -5817,7 +5916,7 @@ fn export_pairs(prepared: &super::super::PreparedModule) -> Vec<(&str, &str)> {
         .collect()
 }
 
-const PACKAGE_ROOT: &str = "rift://symbol/cargo/crate-root/~/rust/crate_root";
+const PACKAGE_ROOT: &str = "rift://symbol/rust/crate_root";
 
 #[test]
 fn a_module_two_integration_tests_declare_stays_outside_every_namespace_once() {
@@ -5853,7 +5952,7 @@ fn a_file_module_inside_nested_inline_modules_keeps_every_enclosing_name() {
         None,
         false,
     );
-    let identity = SymbolFqdn::parse(found["src/outer/inner/leaf.rs"]["reached"].as_str())
+    let identity = SymbolAddress::parse(found["src/outer/inner/leaf.rs"]["reached"].as_str())
         .expect("captured module identity");
     assert_eq!(
         identity.qualified_path(),
@@ -5958,7 +6057,11 @@ fn module_scope_tracks_nested_use_groups_and_relative_heads() {
     ";
     let syntax = RustSyntaxProvider::default()
         .analyze(
-            SyntaxSource { path: &path, text },
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
             rift_syntax::SyntaxLimits::default(),
         )
         .expect("Rust syntax")
@@ -5967,6 +6070,7 @@ fn module_scope_tracks_nested_use_groups_and_relative_heads() {
         path: &path,
         source: text,
         syntax: &syntax,
+        identity: rift_core::FileDigest::of(text.as_bytes()),
     };
     let anchors = anchors(&[("Cargo.toml", MANIFEST)], path.as_str(), text);
     let namespace = vec!["crate_root".to_owned()];

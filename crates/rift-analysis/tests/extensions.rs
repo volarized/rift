@@ -73,7 +73,7 @@ fn test_package_source_extensions_accept_ascii_case_without_changing_source() {
             )
             .expect("package origin");
             let files = [PackageSource::new(&path, text)
-                .with_file_digest(super::test_capture::static_digest(text))];
+                .with_identity(super::test_capture::static_digest(text))];
             let input = ExactPackageInput::new(
                 &owner,
                 &language,

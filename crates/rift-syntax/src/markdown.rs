@@ -321,7 +321,7 @@ impl SyntaxProvider for MarkdownSyntaxProvider {
             symbols,
             trees.block.root_node().has_error(),
         )
-        .with_source_witness(source.text)
+        .with_source_witness(source)
         .with_syntax_limits(limits);
         let markdown_facts = facts::extract_markdown_facts(source, &trees, &syntax, limits)?;
         Ok(syntax.with_markdown_facts(markdown_facts))
@@ -386,6 +386,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -841,6 +842,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 limits,
             )

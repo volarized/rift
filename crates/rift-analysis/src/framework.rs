@@ -6,7 +6,7 @@ use std::path::Path;
 use rift_core::ProjectPath;
 use rift_error::{RiftError, errors};
 use rift_protocol::configuration::{SyntaxFrameworkConfiguration, TailwindVersion};
-use rift_protocol::read::{ReadWarning, SourceUnitId, SyntaxFramework};
+use rift_protocol::read::{ReadWarning, SourceAddress, SyntaxFramework};
 use rift_syntax::{
     AngularTemplate, ByteRange, EcmaScriptExtension, SyntaxDocument, SyntaxLimits, SyntaxSource,
 };
@@ -42,7 +42,7 @@ pub struct FrameworkContext {
 impl ResolvedFramework {
     /// Applies the retained interpretation to a captured source under its syntax bounds.
     ///
-    /// The caller retains the source whose digest admitted this context. Ordinary syntax
+    /// The caller retains the source whose identity key admitted this context. Ordinary syntax
     /// and every original range remain unchanged when interpretation is unavailable. An
     /// interpretation whose syntax facts fail their checks returns the ordinary syntax
     /// with one warning. [`FrameworkContext::apply_for_publication`] records the refusal.
@@ -274,12 +274,7 @@ impl FrameworkContext {
         answer.digests = answer
             .files
             .keys()
-            .filter_map(|path| {
-                inputs
-                    .sources
-                    .get(path)
-                    .map(|text| (path.clone(), rift_core::FileDigest::of(text.as_bytes())))
-            })
+            .filter_map(|path| Some((path.clone(), *inputs.identities.get(path)?)))
             .collect();
         Ok(answer)
     }
@@ -349,7 +344,11 @@ impl FrameworkContext {
         let Some(provider) = rift_syntax::registry::provider_for_extension(extension(path)) else {
             return Ok(());
         };
-        let source = SyntaxSource { path, text };
+        let source = SyntaxSource {
+            path,
+            text,
+            identity: inputs.identities.get(path).copied(),
+        };
         self.provider_calls += 1;
         let document = match provider.analyze(source, limits) {
             Ok(document) => document,
@@ -407,7 +406,7 @@ impl FrameworkContext {
             && !component_source(path, after)
     }
 
-    /// Context admitted for these exact captured source bytes.
+    /// Context admitted for the captured source under this identity key.
     #[must_use]
     pub fn for_source(
         &self,
@@ -479,8 +478,7 @@ impl FrameworkContext {
         let Some(context) = self.for_path(source.path) else {
             return Ok((document, Vec::new(), 0));
         };
-        if self.digests.get(source.path) != Some(&rift_core::FileDigest::of(source.text.as_bytes()))
-        {
+        if source.identity.is_none() || self.digests.get(source.path) != source.identity.as_ref() {
             return Ok((
                 document,
                 vec![warning(
@@ -509,6 +507,7 @@ type PackageDependencies<'source> = BTreeMap<&'source str, Option<BTreeMap<Strin
 
 struct FrameworkInputs<'source> {
     sources: BTreeMap<&'source ProjectPath, &'source str>,
+    identities: BTreeMap<&'source ProjectPath, rift_core::FileDigest>,
     manifests: PackageDependencies<'source>,
     lockfiles: PackageDependencies<'source>,
     evidence: BTreeMap<&'source str, (bool, bool)>,
@@ -521,6 +520,10 @@ impl<'source> FrameworkInputs<'source> {
         limits: SyntaxLimits,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(Self, u64), RiftError> {
+        let identities: BTreeMap<_, _> = sources
+            .iter()
+            .filter_map(|source| Some((source.path(), source.identity()?)))
+            .collect();
         let sources: BTreeMap<_, _> = sources
             .iter()
             .map(|source| (source.path(), source.text()))
@@ -558,7 +561,14 @@ impl<'source> FrameworkInputs<'source> {
                 if cancelled() {
                     return errors::index::workspace_cancelled().fail();
                 }
-                match provider.analyze(SyntaxSource { path, text }, limits) {
+                match provider.analyze(
+                    SyntaxSource {
+                        path,
+                        text,
+                        identity: identities.get(path).copied(),
+                    },
+                    limits,
+                ) {
                     Ok(document) => {
                         styles.insert(*path, document);
                     }
@@ -593,6 +603,7 @@ impl<'source> FrameworkInputs<'source> {
         Ok((
             Self {
                 sources,
+                identities,
                 manifests,
                 lockfiles,
                 evidence,
@@ -605,7 +616,9 @@ impl<'source> FrameworkInputs<'source> {
 
 fn warning(path: &ProjectPath, framework: SyntaxFramework, detail: &str) -> ReadWarning {
     ReadWarning::FrameworkContextUnresolved {
-        unit: SourceUnitId::project(path.as_str()),
+        unit: SourceAddress::local_file(path.as_str()).unwrap_or_else(|error| {
+            panic!("a nonempty validated project file path must form a source address: {error}")
+        }),
         framework,
         detail: detail.to_owned(),
     }

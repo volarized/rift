@@ -102,7 +102,7 @@ async fn a_body_term_reaches_its_declaration_and_a_lockfile_answers_nothing() ->
         .ok_or("selecting an excluded lockfile logs a warning")?;
     assert_eq!(
         warning["files"],
-        json!(["rift://source/project/Cargo.lock"]),
+        json!(["rift://source?namespace=local&path=Cargo.lock"]),
         "{warning:#}"
     );
 

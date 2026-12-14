@@ -59,7 +59,7 @@ impl GetSize for crate::read::SourceLocation {
     }
 }
 
-impl GetSize for crate::read::SourceUnitId {
+impl GetSize for crate::read::SourceAddress {
     fn get_size(&self) -> usize {
         std::mem::size_of::<Self>().saturating_add(get_size2::GetSize::get_heap_size(self))
     }
@@ -70,7 +70,20 @@ impl GetSize for crate::read::SourceUnitId {
     }
 
     fn get_heap_size_with_tracker<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        self.0.get_heap_size_with_tracker(tracker)
+        let (selectors, tracker) =
+            self.selectors()
+                .fold((0_usize, tracker), |(total, tracker), (key, value)| {
+                    let (key, tracker) = key.get_heap_size_with_tracker(tracker);
+                    let (value, tracker) = value.get_heap_size_with_tracker(tracker);
+                    (total.saturating_add(key).saturating_add(value), tracker)
+                });
+        let (target, tracker) = self.target().value().get_heap_size_with_tracker(tracker);
+        let (text, tracker) =
+            crate::retained_arc_material(self.spelling(), tracker, |_, tracker| (0, tracker));
+        (
+            selectors.saturating_add(target).saturating_add(text),
+            tracker,
+        )
     }
 }
 
@@ -520,7 +533,7 @@ impl GetSize for crate::read::EdgeKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::SymbolFqdn;
+    use crate::identity::SymbolAddress;
 
     #[test]
     fn local_owner_material_counts_name_capacity() {
@@ -586,14 +599,17 @@ mod tests {
         let edge = crate::read::Edge {
             target_source: None,
             target_revision: None,
-            from: SymbolFqdn::parse("rift://symbol/local/~/rust/app/caller")
+            from: SymbolAddress::parse("rift://symbol/rust/app/caller")
                 .expect("canonical symbol FQDN"),
             kind: ExactKind(kind),
             kinds,
-            to: SymbolFqdn::parse("rift://symbol/local/~/rust/app/callee")
+            to: SymbolAddress::parse("rift://symbol/rust/app/callee")
                 .expect("canonical symbol FQDN"),
             occurrence: Some(crate::read::SourceUnitSpan {
-                unit: crate::read::SourceUnitId("rift://source/project/src/lib.rs".to_owned()),
+                unit: crate::read::SourceAddress::parse(
+                    "rift://source?namespace=local&path=src/lib.rs",
+                )
+                .expect("source address"),
                 range: crate::read::TextRange { start: 0, end: 12 },
             }),
             providers: std::collections::BTreeSet::from([crate::read::EdgeProvider::Static]),

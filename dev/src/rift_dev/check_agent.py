@@ -55,7 +55,7 @@ build-backend='setuptools.build_meta'
 [tool.setuptools]
 py-modules=['service']
 """
-STANDARD_INT = "rift://symbol/stdlib/cpython/~/python/builtins#int"
+STANDARD_INT = "rift://symbol/python/builtins#int"
 # Resolve runtime declarations from the embedded engine's stubs in this fixture.
 PYTHON_CONFIGURATION = """
 [global]
@@ -76,7 +76,7 @@ async def check_embedded_references(client: Client, root: Path) -> None:
     callers = bindings(answer)
     require(
         [iri(row, "caller") for row in callers]
-        == ["rift://symbol/local/~/python/service#caller"],
+        == ["rift://symbol/python/service#caller"],
         f"callers: {answer}",
     )
     answer = await client.call("search", usage_request(seed))
@@ -87,7 +87,14 @@ async def check_embedded_references(client: Client, root: Path) -> None:
         for row in bindings(answer)
     ]
     require(
-        ranges == [("rift://source/project/service.py", call, call + len(b"serve"))],
+        ranges
+        == [
+            (
+                "rift://source?namespace=local&path=service.py",
+                call,
+                call + len(b"serve"),
+            )
+        ],
         f"usage differs from authored range: {answer}",
     )
     require(original == PYTHON_SOURCE.encode(), "reference read changed source bytes")

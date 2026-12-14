@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use rift_error::{ErrorContext, RiftError, errors};
 use rift_protocol::configuration::ProjectsConfiguration;
-use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolNamespace};
+use rift_protocol::identity::PROFILE_SEPARATOR;
 
 use crate::index_management::IndexScope;
 #[cfg(test)]
@@ -92,14 +92,14 @@ impl Registrations {
     /// # Errors
     /// Returns a configuration refusal for an invalid primary profile root, a profile that
     /// names an already registered root or the primary root, a primary profile overlapping
-    /// a registered project or its profile, or a project profile scope past the identity bound.
+    /// a registered project or its profile.
     pub(super) fn with_profiles(
         mut self,
         root: &Path,
         configuration: &rift_protocol::configuration::WorkspaceConfiguration,
     ) -> Result<Self, RiftError> {
         let primary_profiles = rift_server::profile_roots(root, configuration)?;
-        let project_profiles = self.project_profiles(root)?;
+        let project_profiles = self.project_profiles(root);
         let project_paths: Vec<&PathBuf> = self
             .roots
             .values()
@@ -125,7 +125,7 @@ impl Registrations {
 
     /// Each registered project's own profiles as backend key, profile name, and root. A registered
     /// project whose configuration is refused contributes none and keeps its refusal.
-    fn project_profiles(&mut self, root: &Path) -> Result<Vec<ProjectProfile>, RiftError> {
+    fn project_profiles(&mut self, root: &Path) -> Vec<ProjectProfile> {
         let mut profiles = Vec::new();
         for (
             project,
@@ -147,14 +147,14 @@ impl Registrations {
             };
             for (name, path) in roots {
                 profiles.push((
-                    checked_profile_key(project, &name)?,
+                    super::identity::project_profile_key(project, &name),
                     Some(project.clone()),
                     name,
                     path,
                 ));
             }
         }
-        Ok(profiles)
+        profiles
     }
 
     fn register_profile(
@@ -308,25 +308,6 @@ fn project_profile_roots(
 ) -> Result<BTreeMap<String, PathBuf>, RiftError> {
     let configuration = rift_server::load_configuration_within(origin, project_root)?;
     rift_server::profile_roots(project_root, &configuration)
-}
-
-/// The backend key of one registered project's profile, refused when its `local@project:name`
-/// scope exceeds the symbol FQDN byte bound.
-fn checked_profile_key(project: &str, name: &str) -> Result<String, RiftError> {
-    let owner = SymbolNamespace::NamedProfileLocal {
-        project: project.to_owned(),
-        name: name.to_owned(),
-    };
-    match owner.local_scope() {
-        Ok(_) => Ok(super::identity::project_profile_key(project, name)),
-        Err(_) => errors::core::configuration_invalid()
-            .field("profiles")
-            .name(super::identity::project_profile_key(project, name))
-            .detail(
-                "the scope of a registered project's profile exceeds the symbol FQDN byte bound",
-            )
-            .fail(),
-    }
 }
 
 /// Why a CLI registration would leave source the primary project also serves, if it would.

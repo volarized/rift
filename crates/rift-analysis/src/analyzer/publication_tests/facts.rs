@@ -8,7 +8,7 @@ use serde_json::json;
 use super::publication;
 use crate::analyzer::PackagePublication;
 
-const ECHO: &str = "rift://symbol/pypi/click/~/python/click/core#echo";
+const ECHO: &str = "rift://symbol/python/click/core#echo";
 
 fn click() -> PackagePublication {
     publication(
@@ -167,7 +167,13 @@ fn occurrences_outside_their_units_or_order_are_refused() {
     let length = u64::try_from(publication.units[0].source.len()).expect("length");
     let cases: [(OccurrenceChange, &str); 2] = [
         (
-            |occurrence, _| occurrence.unit.0.push_str(".missing"),
+            |occurrence, _| {
+                occurrence.unit = rift_protocol::read::SourceAddress::parse(&format!(
+                    "{}.missing",
+                    occurrence.unit
+                ))
+                .expect("source address");
+            },
             "field occurrences.unit, violation unit",
         ),
         (

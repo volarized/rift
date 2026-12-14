@@ -367,7 +367,7 @@ fn inventory_key(input: &ModulePlacementInput<'_>, documents: &[&IndexedFile]) -
     );
     for file in input.context_sources() {
         add(&mut hash, file.path().as_str().as_bytes());
-        add(&mut hash, file.file_digest()?.as_bytes());
+        add(&mut hash, file.identity()?.as_bytes());
     }
     if let Some(paths) = input.build_paths() {
         hash.update([1]);

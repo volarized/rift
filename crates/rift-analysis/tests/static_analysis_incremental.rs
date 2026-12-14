@@ -13,7 +13,7 @@ use rift_core::{
     SourceUnitId,
 };
 use rift_protocol::canonical::canonical_json;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::{EdgeKind, Language, PackageIdentity};
 use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
@@ -27,6 +27,7 @@ fn document(path: &str, source: &str) -> IndexedFile {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(rift_core::FileDigest::of(source.as_bytes())),
             },
             SyntaxLimits::default(),
         )
@@ -96,12 +97,9 @@ fn workspace_edits_match_cold_calls_and_keep_held_evidence() {
         "const run = require('./job.cjs').start; function caller() { run(); }",
     );
     let job = document("job.cjs", "function start() {} module.exports = { start };");
-    let jobs_id =
-        SymbolFqdn::parse("rift://symbol/local/~/javascript/@file/jobs.mjs#start").expect("target");
-    let tasks_id = SymbolFqdn::parse("rift://symbol/local/~/javascript/@file/tasks.mjs#start")
-        .expect("target");
-    let common_id =
-        SymbolFqdn::parse("rift://symbol/local/~/javascript/@file/job.cjs#start").expect("target");
+    let jobs_id = SymbolAddress::parse("rift://symbol/javascript/jobs#start").expect("target");
+    let tasks_id = SymbolAddress::parse("rift://symbol/javascript/tasks#start").expect("target");
+    let common_id = SymbolAddress::parse("rift://symbol/javascript/job#start").expect("target");
     let held = workspace(&[&main, &barrel, &jobs, &common, &job], "commonjs", 1, None);
     let mut previous = workspace(&[&main, &barrel, &jobs, &common, &job], "commonjs", 1, None);
     for (revision, files, mode, expected) in [
@@ -191,7 +189,7 @@ fn dependency_reselection_rebuilds_export_evidence_over_retained_syntax() {
     let owner = app.namespace().expect("app owner");
     let app_origin = origin(app);
     let app_sources = [
-        PackageSource::new(&root, "pub use selected::start as launch;").with_file_digest(
+        PackageSource::new(&root, "pub use selected::start as launch;").with_identity(
             super::test_capture::static_digest("pub use selected::start as launch;"),
         ),
     ];
@@ -278,7 +276,7 @@ fn assert_export_target(analysis: &PackageAnalysis, name: &str) {
     let [edge] = edges.as_slice() else {
         panic!("expected one explicit dependency alias: {edges:?}");
     };
-    let target = format!("rift://symbol/cargo/{name}/~/rust/{name}#start");
+    let target = format!("rift://symbol/rust/{name}#start");
     assert_eq!(edge.to.as_str(), target);
     let occurrence = edge.occurrence.as_ref().expect("export occurrence");
     let source = &publication

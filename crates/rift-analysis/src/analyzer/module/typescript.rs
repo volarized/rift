@@ -7,7 +7,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use rift_core::ProjectPath;
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace, SymbolPath};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
     ByteRange, EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptPackageCondition,
@@ -183,7 +183,7 @@ fn prepare_relative_augmentations(
             .filter_map(|(symbol, name)| {
                 let target = files.relative_type_module(file.path, &name)?;
                 let module = prepared.anchors.get(target.as_str())?.get(".")?;
-                let module = SymbolFqdn::parse(module.as_str()).ok()?.path().clone();
+                let module = SymbolAddress::parse(module.as_str()).ok()?.path().clone();
                 Some((symbol.qualified_name.clone(), module))
             })
             .collect::<BTreeMap<_, _>>();
@@ -262,7 +262,7 @@ fn prepare_relative_files(
 
 // Equal identities share the owner, language and namespace. Escaped declaration names
 // cannot contain `#`, so the first `#` starts the fragment.
-fn scope_prefix(identity: &SymbolFqdn) -> Option<&str> {
+fn scope_prefix(identity: &SymbolAddress) -> Option<&str> {
     let wire = identity.as_str();
     wire.strip_prefix("rift://symbol/")?;
     // The fragment names the declaration; everything before it names the namespace.
@@ -275,7 +275,7 @@ fn scope_prefix(identity: &SymbolFqdn) -> Option<&str> {
 #[rift_tracing::timed("analysis.typescript_scoped_identities", component = "analysis")]
 fn retain_unique_scoped_identities(
     prepared: &mut PreparedModule,
-    may_own: impl Fn(&str, &Arc<BTreeMap<String, SymbolFqdn>>, &HashSet<&str>) -> bool,
+    may_own: impl Fn(&str, &Arc<BTreeMap<String, SymbolAddress>>, &HashSet<&str>) -> bool,
 ) {
     if prepared.scoped_anchors.is_empty() {
         return;
@@ -299,7 +299,7 @@ fn retain_unique_scoped_identities(
         .iter()
         .filter_map(|id| scope_prefix(id))
         .collect();
-    let mut owners = BTreeMap::<&SymbolFqdn, Option<&str>>::new();
+    let mut owners = BTreeMap::<&SymbolAddress, Option<&str>>::new();
     for (path, anchors) in &prepared.anchors {
         if !may_own(path, anchors, &candidate_scopes) {
             continue;
@@ -324,7 +324,7 @@ fn retain_unique_scoped_identities(
         .map(|binding| &binding.identity)
         .filter(|identity| candidates.contains(*identity))
         .collect::<BTreeSet<_>>();
-    let mut physical_groups = BTreeMap::<SymbolFqdn, usize>::new();
+    let mut physical_groups = BTreeMap::<SymbolAddress, usize>::new();
     for groups in prepared.scoped_anchors.values() {
         for group in groups.values() {
             for identity in group.values().collect::<BTreeSet<_>>() {
@@ -334,7 +334,7 @@ fn retain_unique_scoped_identities(
     }
     let anchors = &prepared.anchors;
     prepared.scoped_anchors.retain(|path, scoped| {
-        let accepted = |name: &String, overrides: &BTreeMap<usize, SymbolFqdn>| {
+        let accepted = |name: &String, overrides: &BTreeMap<usize, SymbolAddress>| {
             let Some(anchors) = anchors.get(path) else {
                 return false;
             };
@@ -411,7 +411,7 @@ fn prepare_anchors(
     input: &ModulePlacementInput<'_>,
     file: &SelectedFile<'_>,
     module: &str,
-    mut anchors: BTreeMap<String, SymbolFqdn>,
+    mut anchors: BTreeMap<String, SymbolAddress>,
     class_members: ScopedIdentityAnchors,
     prepared: &mut PreparedModule,
 ) -> bool {
@@ -431,7 +431,7 @@ fn prepare_anchors(
         prepared.unresolved_exports |= previous.as_ref() != &anchors;
         return previous.as_ref() == &anchors;
     }
-    let (exports, unresolved) = export_bindings(file, module, &anchors);
+    let (exports, unresolved) = export_bindings(input.namespace(), file, module, &anchors);
     if !scoped.is_empty() {
         prepared
             .scoped_anchors
@@ -447,7 +447,7 @@ fn prepare_anchors(
 
 fn place_scoped_function_parameters(
     file: &SelectedFile<'_>,
-    anchors: &mut BTreeMap<String, SymbolFqdn>,
+    anchors: &mut BTreeMap<String, SymbolAddress>,
     scopes: &rift_syntax::ScopedIdentityAnchors,
 ) {
     if scopes.is_empty()
@@ -471,7 +471,7 @@ fn place_scoped_function_parameters(
             Some((name, (symbol.item_range, identity.clone())))
         })
         .collect::<BTreeMap<_, _>>();
-    let mut owner_count = BTreeMap::<&SymbolFqdn, usize>::new();
+    let mut owner_count = BTreeMap::<&SymbolAddress, usize>::new();
     for (_, identity) in owners.values() {
         *owner_count.entry(identity).or_default() += 1;
     }
@@ -514,9 +514,10 @@ fn has_local_named_binding(bindings: &[SyntaxExportBinding]) -> bool {
 
 /// Resolves same-module aliases through recorded declaration and export facts.
 fn export_bindings(
+    owner: &SymbolNamespace,
     file: &SelectedFile<'_>,
     module: &str,
-    anchors: &BTreeMap<String, SymbolFqdn>,
+    anchors: &BTreeMap<String, SymbolAddress>,
 ) -> (Vec<ExportBinding>, bool) {
     let Some(bindings) = file.syntax.export_bindings() else {
         return (Vec::new(), true);
@@ -525,14 +526,21 @@ fn export_bindings(
         // Only a local named binding can consult this file's declaration targets.
         return (Vec::new(), !bindings.is_empty());
     }
-    let module = SymbolPath::module_specifier(module, Vec::new());
+    let Ok(module) = super::address::symbol_address(
+        owner,
+        file.syntax.language(),
+        &SymbolPath::module_specifier(module, Vec::new()),
+    ) else {
+        return (Vec::new(), true);
+    };
+    let module = module.path();
     let mut exports = Vec::new();
     let mut unresolved = false;
     let targets = declaration_targets(file.syntax, anchors);
-    let owned = owned_exports(file, anchors);
+    let export_ranges = owned_exports(file, anchors);
     let anchor_identities = anchors
         .values()
-        .map(SymbolFqdn::as_str)
+        .map(SymbolAddress::as_str)
         .collect::<BTreeSet<_>>();
     for binding in bindings {
         if binding.kind != SyntaxExportKind::Named || binding.source.is_some() {
@@ -544,7 +552,7 @@ fn export_bindings(
             unresolved = true;
             continue;
         };
-        if binding.local == binding.exported && owned.contains(&binding.local) {
+        if binding.local == binding.exported && export_ranges.contains(&binding.local) {
             continue;
         }
         let Some(target) = targets
@@ -555,7 +563,7 @@ fn export_bindings(
             unresolved = true;
             continue;
         };
-        let Ok(target_identity) = SymbolFqdn::parse(target.1.as_str()) else {
+        let Ok(target_identity) = SymbolAddress::parse(target.1.as_str()) else {
             unresolved = true;
             continue;
         };
@@ -569,9 +577,10 @@ fn export_bindings(
             // A declaration of an ambient module exports its own name.
             continue;
         }
-        let Some((_, containers)) = declarations.split_last().filter(|_| {
-            target_path.is_file() == module.is_file() && target_path.module() == module.module()
-        }) else {
+        let Some((_, containers)) = declarations
+            .split_last()
+            .filter(|_| target_path.module() == module.module())
+        else {
             unresolved = true;
             continue;
         };
@@ -594,6 +603,7 @@ fn export_bindings(
             .as_ref()
             .map_or_else(|| name.clone(), |container| format!("{container}.{name}"));
         exports.push(ExportBinding {
+            target_owner: owner.address_namespace(),
             path: file.path.as_str().to_owned(),
             binding: binding.clone(),
             identity,
@@ -616,7 +626,7 @@ fn export_bindings(
 /// with a declaration under `exports`.
 fn owned_exports(
     file: &SelectedFile<'_>,
-    anchors: &BTreeMap<String, SymbolFqdn>,
+    anchors: &BTreeMap<String, SymbolAddress>,
 ) -> BTreeSet<Option<ByteRange>> {
     file.syntax
         .symbols()
@@ -631,7 +641,7 @@ fn owned_exports(
 }
 
 pub(crate) fn conflicting_export_identities(exports: &[ExportBinding]) -> BTreeSet<String> {
-    let mut targets = BTreeMap::<&str, Option<&SymbolFqdn>>::new();
+    let mut targets = BTreeMap::<&str, Option<&SymbolAddress>>::new();
     for export in exports {
         match targets.entry(export.identity.as_str()) {
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -676,7 +686,7 @@ pub(crate) fn binding_name_from_token(token: &str) -> Option<String> {
 
 fn declaration_targets<'facts>(
     syntax: &'facts SyntaxFacts,
-    anchors: &'facts BTreeMap<String, SymbolFqdn>,
+    anchors: &'facts BTreeMap<String, SymbolAddress>,
 ) -> BTreeMap<(Option<String>, String), Option<DeclarationTarget<'facts>>> {
     let mut targets = BTreeMap::new();
     for symbol in syntax.symbols() {
@@ -705,6 +715,7 @@ fn declaration_targets<'facts>(
 /// the file is the captured one, and the index keys its facts by the file's identity.
 fn selected_source_is_valid(files: &PackageFiles<'_>, file: &SelectedFile<'_>) -> bool {
     ShippedLanguage::of(file.syntax.language()).is_some_and(ShippedLanguage::is_ecmascript)
+        && file.syntax.parsed_from(file.syntax_source())
         && files.contains_source(file.path)
 }
 
@@ -1208,8 +1219,8 @@ fn map_declared_types(
 fn map_files(
     types_file: &SelectedFile<'_>,
     implementation: &SelectedFile<'_>,
-    types_anchors: &BTreeMap<String, SymbolFqdn>,
-    implementation_anchors: &BTreeMap<String, SymbolFqdn>,
+    types_anchors: &BTreeMap<String, SymbolAddress>,
+    implementation_anchors: &BTreeMap<String, SymbolAddress>,
     container: Option<&str>,
 ) -> BTreeMap<String, LogicalDeclaration> {
     let types = named_export_targets_in(types_file, types_anchors, container);
@@ -1259,18 +1270,18 @@ fn map_files(
     mapped
 }
 
-type DeclarationTarget<'facts> = (&'facts SyntaxSymbol, &'facts SymbolFqdn);
+type DeclarationTarget<'facts> = (&'facts SyntaxSymbol, &'facts SymbolAddress);
 
 fn named_export_targets<'facts>(
     file: &'facts SelectedFile<'_>,
-    anchors: &'facts BTreeMap<String, SymbolFqdn>,
+    anchors: &'facts BTreeMap<String, SymbolAddress>,
 ) -> BTreeMap<String, Option<DeclarationTarget<'facts>>> {
     named_export_targets_in(file, anchors, None)
 }
 
 fn named_export_targets_in<'facts>(
     file: &'facts SelectedFile<'_>,
-    anchors: &'facts BTreeMap<String, SymbolFqdn>,
+    anchors: &'facts BTreeMap<String, SymbolAddress>,
     container: Option<&str>,
 ) -> BTreeMap<String, Option<DeclarationTarget<'facts>>> {
     let declarations = declaration_targets(file.syntax, anchors);
@@ -2180,7 +2191,7 @@ fn declaration_anchors(
     input: &ModulePlacementInput<'_>,
     file: &SelectedFile<'_>,
     module: Option<&str>,
-) -> BTreeMap<String, SymbolFqdn> {
+) -> BTreeMap<String, SymbolAddress> {
     declaration_anchors_with_public(input, file, module, &BTreeSet::new())
 }
 
@@ -2189,7 +2200,7 @@ fn declaration_anchors_with_public(
     file: &SelectedFile<'_>,
     module: Option<&str>,
     public: &BTreeSet<String>,
-) -> BTreeMap<String, SymbolFqdn> {
+) -> BTreeMap<String, SymbolAddress> {
     declaration_anchors_in(input, file, module, public, &BTreeMap::new())
 }
 
@@ -2201,7 +2212,7 @@ fn declaration_anchors_in(
     module: Option<&str>,
     public: &BTreeSet<String>,
     augmentations: &BTreeMap<String, SymbolPath>,
-) -> BTreeMap<String, SymbolFqdn> {
+) -> BTreeMap<String, SymbolAddress> {
     let syntax = file.syntax;
     let source = file.source;
     let module = module.map(|name| SymbolPath::module_specifier(name, Vec::new()));
@@ -2281,8 +2292,11 @@ fn declaration_anchors_in(
         if !declares_module {
             path = path.child(symbol.name.clone());
         }
-        let Ok(identity) = SymbolFqdn::new(input.namespace().clone(), syntax.language(), &path)
-        else {
+        let Ok(identity) = crate::PackageAnalyzer::symbol_address(
+            &(input.namespace().clone()),
+            syntax.language(),
+            &path,
+        ) else {
             continue;
         };
         paths.insert(symbol.qualified_name.clone(), path);
@@ -2290,7 +2304,11 @@ fn declaration_anchors_in(
     }
     let mut anchors = super::retain_valid_declarations(input, file, anchors);
     if let Some(module) = module
-        && let Ok(identity) = SymbolFqdn::new(input.namespace().clone(), syntax.language(), &module)
+        && let Ok(identity) = crate::PackageAnalyzer::symbol_address(
+            &(input.namespace().clone()),
+            syntax.language(),
+            &module,
+        )
     {
         anchors.insert(".".to_owned(), identity);
     }

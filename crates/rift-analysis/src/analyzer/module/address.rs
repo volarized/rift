@@ -2,7 +2,7 @@
 
 use rift_error::{RiftError, errors};
 use rift_protocol::{
-    identity::{SymbolAddress, SymbolFqdn, SymbolNamespace, SymbolPath},
+    identity::{SymbolAddress, SymbolNamespace, SymbolPath},
     read::Language,
 };
 use rift_syntax::EcmaScriptExtension;
@@ -15,40 +15,12 @@ pub(in crate::analyzer) fn symbol_address(
     path: &SymbolPath,
 ) -> Result<SymbolAddress, RiftError> {
     namespace.validate()?;
-    project(namespace, language, path)
-}
-
-/// Whether an established owner has a public address. A file-keyed owner has one only in a
-/// language whose module is its file; the document keys of other languages have none.
-pub(in crate::analyzer) fn has_public_address(owner: &SymbolFqdn) -> bool {
-    let (_, language, path) = owner.parts();
-    !path.is_file() || file_is_module(&language)
-}
-
-/// Whether `language` names a module by its file path.
-fn file_is_module(language: &Language) -> bool {
-    ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript)
-}
-
-/// The public address of an established owner. Its registry plays no part in the address.
-pub(in crate::analyzer) fn owner_address(owner: &SymbolFqdn) -> Result<SymbolAddress, RiftError> {
-    let (namespace, language, path) = owner.parts();
-    project(&namespace, &language, &path)
-}
-
-fn project<Registry>(
-    namespace: &SymbolNamespace<Registry>,
-    language: &Language,
-    path: &SymbolPath,
-) -> Result<SymbolAddress, RiftError> {
     let mut module = path.module().to_vec();
-    if path.is_file() {
-        if !file_is_module(language) {
-            return errors::analysis::package_input_identity_invalid().fail();
-        }
+    if path.is_file() && ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript) {
         let file = module
             .last_mut()
             .expect("file modules contain a filename segment");
+        // Extensionless files and JSON modules are imported by their full filename.
         let extension = [
             EcmaScriptExtension::Dmts,
             EcmaScriptExtension::Dcts,
@@ -63,14 +35,17 @@ fn project<Registry>(
             EcmaScriptExtension::Js,
         ]
         .into_iter()
-        .find_map(|extension| file.strip_suffix(extension.as_str()));
+        .find_map(|extension| file.strip_suffix(extension.as_str()))
+        .or_else(|| {
+            (!file.contains('.') || file.ends_with(EcmaScriptExtension::Json.as_str()))
+                .then_some(file.as_str())
+        });
         *file = extension
             .ok_or_else(|| errors::analysis::package_input_identity_invalid().error())?
             .to_owned();
-        if let SymbolNamespace::Package { manager, name, .. } = namespace {
-            if manager != "npm" {
-                return errors::analysis::package_input_identity_invalid().fail();
-            }
+        if let SymbolNamespace::Package { manager, name, .. } = namespace
+            && manager == "npm"
+        {
             module.splice(0..0, name.split('/').map(str::to_owned));
         }
     }
@@ -97,7 +72,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn producer_keeps_lookup_owners_distinct_at_one_logical_address() {
+    fn producer_keeps_owner_selection_outside_logical_address() {
         let language = Language::from_identity_segment("rust").expect("language");
         let path = SymbolPath::declaration(vec!["demo".into()], vec!["load".into()]);
         let owners = [
@@ -110,11 +85,11 @@ mod tests {
         let identities = owners
             .iter()
             .map(|owner| {
-                rift_protocol::identity::SymbolFqdn::new(owner.clone(), &language, &path)
+                crate::PackageAnalyzer::symbol_address(&(owner.clone()), &language, &path)
                     .expect("lookup identity")
             })
             .collect::<BTreeSet<_>>();
-        assert_eq!(identities.len(), 3);
+        assert_eq!(identities.len(), 1);
         for owner in owners {
             assert_eq!(
                 symbol_address(&owner, &language, &path)
@@ -126,20 +101,6 @@ mod tests {
     }
 
     use std::collections::BTreeSet;
-
-    #[test]
-    fn an_owner_projects_to_the_address_its_registered_namespace_does() {
-        let language = Language::from_identity_segment("typescript").expect("language");
-        let path = SymbolPath::file("lib/index.ts", vec!["open".into()]);
-        let owner = SymbolNamespace::registry_package("npm", "registry.npmjs.org", "@scope/demo")
-            .expect("owner");
-        let identity = rift_protocol::identity::SymbolFqdn::new(owner.clone(), &language, &path)
-            .expect("identity");
-        assert_eq!(
-            owner_address(&identity).expect("owner address"),
-            symbol_address(&owner, &language, &path).expect("public address")
-        );
-    }
 
     #[test]
     fn producer_normalizes_python_names_and_ecmascript_file_modules() {
@@ -206,26 +167,35 @@ mod tests {
     }
 
     #[test]
-    fn producer_refuses_file_modules_without_language_module_evidence() {
-        for (language, path) in [
-            ("java", "src/Main.java"),
-            ("python", "scripts/run.py"),
-            ("typescript", "src/Button.unknown"),
-        ] {
+    fn producer_keeps_file_placement_and_validates_ecmascript_extensions() {
+        for (language, path) in [("java", "src/Main.java"), ("python", "scripts/run.py")] {
             let language = Language::from_identity_segment(language).expect("source language");
-            assert!(
-                symbol_address(
-                    &SymbolNamespace::Local,
-                    &language,
-                    &SymbolPath::file(path, vec!["run".into()])
-                )
-                .is_err()
+            let address = symbol_address(
+                &SymbolNamespace::Local,
+                &language,
+                &SymbolPath::file(path, vec!["run".into()]),
+            )
+            .expect("file symbol");
+            assert_eq!(
+                address.as_str(),
+                format!("rift://symbol/{}/{path}#run", language.name)
             );
         }
         let language = Language::from_identity_segment("typescript").expect("language");
-        let owner = SymbolNamespace::registry_package("cargo", "crates.io", "demo").expect("owner");
         assert!(
-            symbol_address(&owner, &language, &SymbolPath::file("src/main.ts", vec![])).is_err()
+            symbol_address(
+                &SymbolNamespace::Local,
+                &language,
+                &SymbolPath::file("src/Button.unknown", vec!["run".into()])
+            )
+            .is_err()
+        );
+        let owner = SymbolNamespace::registry_package("cargo", "crates.io", "demo").expect("owner");
+        assert_eq!(
+            symbol_address(&owner, &language, &SymbolPath::file("src/main.ts", vec![]))
+                .expect("file module")
+                .as_str(),
+            "rift://symbol/typescript/src/main"
         );
         let owner = SymbolNamespace::NamedLocal {
             name: "INVALID".into(),

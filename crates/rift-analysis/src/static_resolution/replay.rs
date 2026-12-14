@@ -232,24 +232,30 @@ impl<'source> Files<'source> {
 /// The key is the index's file identity key: a Git blob or the stat record a read proved.
 /// Equal keys name equal bytes, so replay compares keys and never reads the bytes again.
 #[derive(Debug)]
-struct SourceContent {
-    key: FileDigest,
-    shared: Option<Weak<String>>,
+enum SourceContent {
+    Shared(Weak<String>),
+    Identity(FileDigest),
 }
 
 impl SourceContent {
-    fn captured(document: &StaticSource<'_>) -> Option<Self> {
-        Some(Self {
-            key: document.replay_key?,
-            shared: document
-                .replay_content
-                .filter(|source| std::ptr::eq(source.as_str(), document.source))
-                .map(Arc::downgrade),
-        })
+    fn captured(document: &StaticSource<'_>) -> Self {
+        match document
+            .replay_content
+            .filter(|source| std::ptr::eq(source.as_str(), document.source))
+        {
+            Some(source) => Self::Shared(Arc::downgrade(source)),
+            None => Self::Identity(document.identity),
+        }
     }
 
     fn matches(&self, document: &StaticSource<'_>) -> bool {
-        document.replay_key == Some(self.key)
+        match self {
+            Self::Shared(prior) => document.replay_content.is_some_and(|source| {
+                std::ptr::eq(prior.as_ptr(), Arc::as_ptr(source))
+                    && std::ptr::eq(source.as_str(), document.source)
+            }),
+            Self::Identity(identity) => document.identity == *identity,
+        }
     }
 }
 
@@ -274,7 +280,7 @@ impl Source {
             .map_or_else(|| Arc::new(document.placement.clone()), Arc::clone);
         Some(Self {
             facts: Arc::downgrade(facts),
-            content: SourceContent::captured(document)?,
+            content: SourceContent::captured(document),
             placement,
             package_binding_admission: file.package_binding_admission.clone(),
             portable: OnceLock::new(),
@@ -293,7 +299,7 @@ impl Source {
     /// (`SyntaxFacts::body_edit`) under the same package binding admissions. The earlier
     /// facts and the earlier shared text must still be held; a key alone answers no.
     fn body_edit(&self, file: &File<'_>) -> bool {
-        let Some(text) = &self.content.shared else {
+        let SourceContent::Shared(text) = &self.content else {
             return false;
         };
         self.package_binding_admission == file.package_binding_admission
@@ -346,12 +352,8 @@ impl RustContext {
                 let path = source.path().as_str();
                 path == "Cargo.toml" || path.ends_with("/Cargo.toml")
             })
-            .map(|source| {
-                source
-                    .file_digest()
-                    .map(|digest| (source.path().clone(), digest))
-            })
-            .collect::<Option<_>>()?;
+            .map(|source| (source.path().clone(), namespace.source_identity(*source)))
+            .collect();
         let configuration = namespace.rust_configuration().map(|(manifest, flags)| {
             (
                 manifest.clone(),
@@ -483,7 +485,7 @@ impl Entry {
         let mut rows = Vec::with_capacity(self.primary.occurrences.primary_len());
         self.primary.occurrences.append(
             file.document.placement.unit(),
-            self.primary.source_digest,
+            self.primary.source_identity,
             &self.targets,
             [Some(&mut rows), None, None, None],
         );
@@ -583,7 +585,7 @@ impl Entry {
         let primary = Arc::make_mut(&mut entry.primary);
         primary
             .occurrences
-            .repack_primary(&rows, unit, primary.source_digest, &entry.targets)?;
+            .repack_primary(&rows, unit, primary.source_identity, &entry.targets)?;
         Some(Cow::Owned(entry))
     }
 
@@ -1280,7 +1282,7 @@ impl<'index, 'source> Replay<'index, 'source> {
                 let mut rows = Vec::with_capacity(prior.import_charges.len());
                 entry.primary.occurrences.append(
                     file.document.placement.unit(),
-                    entry.primary.source_digest,
+                    entry.primary.source_identity,
                     &entry.targets,
                     [Some(&mut rows), None, None, None],
                 );
@@ -2258,10 +2260,10 @@ fn validate_graph_reads<'index>(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Primary {
-    #[serde(with = "codec::source_digest")]
-    source_digest: FileDigest,
+    #[serde(with = "codec::source_identity")]
+    source_identity: FileDigest,
     occurrences: Occurrences,
-    rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolFqdn>,
+    rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolAddress>,
     external: Vec<ExternalOccurrence>,
     external_references: Option<Vec<rift_syntax::StaticReference>>,
     lexical_alias_candidates: Option<Vec<StaticCall>>,
@@ -2331,7 +2333,7 @@ impl Primary {
         };
         let resolution = &result.resolution;
         let unit = file.document.placement.unit();
-        let source_digest = *file.document.facts.source_digest()?;
+        let source_identity = *file.document.facts.source_identity()?;
         let occurrences = Occurrences::capture(
             [
                 resolution.occurrences.unsealed(),
@@ -2340,11 +2342,11 @@ impl Primary {
                 &resolution.deferred_typescript_union_properties,
             ],
             unit,
-            source_digest,
+            source_identity,
             probes,
         )?;
         Some(Self {
-            source_digest,
+            source_identity,
             occurrences,
             rust_pattern_locals: resolution.rust_pattern_locals.clone(),
             external: resolution.external.clone(),
@@ -2384,7 +2386,7 @@ impl Primary {
             && self.external.iter().all(|external| {
                 let span = external.binding.range();
                 external.binding.unit() == unit
-                    && external.source_digest == self.source_digest
+                    && external.source_identity == self.source_identity
                     && codec::valid_range(source, span.start(), span.end())
                     && range(&external.callee_range)
             })
@@ -2436,7 +2438,7 @@ impl Primary {
         });
         self.occurrences.append(
             unit,
-            self.source_digest,
+            self.source_identity,
             probes,
             [
                 include_primary.then_some(&mut primary),
@@ -2522,24 +2524,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rust_replay_context_requires_captured_manifest_identity() -> Result<(), rift_error::RiftError>
+    fn rust_replay_context_keys_manifests_by_captured_identity() -> Result<(), rift_error::RiftError>
     {
         let path = ProjectPath::new("Cargo.toml")?;
         let language = ShippedLanguage::Rust.language();
         let namespace = rift_protocol::identity::SymbolNamespace::Local;
         let source = crate::PackageSource::new(&path, "[package]\nname='app'\nversion='0.1.0'\n");
-        let files = [source];
-        let input = ModulePlacementInput::project(
-            &namespace,
-            &language,
-            &files,
-            &[],
-            &[],
-            crate::ExactPackageLimits::new(10, 1024),
-        )?;
-        assert!(RustContext::captured(&input).is_none());
         let digest = crate::test_capture::digest(source.text());
-        let files = [source.with_file_digest(digest)];
+        let files = [source.with_identity(digest)];
         let input = ModulePlacementInput::project(
             &namespace,
             &language,

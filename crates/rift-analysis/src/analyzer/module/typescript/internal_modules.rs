@@ -3,7 +3,7 @@
 use super::entry::{Entry, PackageFiles};
 use super::{
     BTreeMap, BTreeSet, Exports, Loader, ModulePlacementInput, PackageMetadata, PreparedModule,
-    ProjectPath, SelectedFile, SymbolFqdn, SymbolNamespace, binding_name, declaration_anchors,
+    ProjectPath, SelectedFile, SymbolAddress, SymbolNamespace, binding_name, declaration_anchors,
     observations, prepare_anchors, selected_source_is_valid,
 };
 use crate::static_resolution::is_declaration_file;
@@ -141,7 +141,7 @@ fn module_language(language: &rift_protocol::read::Language) -> Option<EcmaScrip
 /// placed, so their names are taken from the syntax and follow the other ambient modules.
 fn record_ambient_names(
     file: &SelectedFile<'_>,
-    ambient: &BTreeMap<String, SymbolFqdn>,
+    ambient: &BTreeMap<String, SymbolAddress>,
     restricted: bool,
     loaded: bool,
     prepared: &mut PreparedModule,
@@ -360,8 +360,8 @@ fn reference(comment: &str) -> Option<(EcmaScriptDirective, &str)> {
 fn module_scoped_anchors(
     input: &ModulePlacementInput<'_>,
     file: &SelectedFile<'_>,
-    anchors: &mut BTreeMap<String, SymbolFqdn>,
-    ambient: &BTreeMap<String, SymbolFqdn>,
+    anchors: &mut BTreeMap<String, SymbolAddress>,
+    ambient: &BTreeMap<String, SymbolAddress>,
     class_members: &ScopedIdentityAnchors,
     commonjs: bool,
 ) -> ScopedIdentityAnchors {
@@ -582,7 +582,7 @@ fn held_modules(prepared: &PreparedModule) -> BTreeMap<(String, String), Option<
     let mut modules = BTreeMap::new();
     for (path, anchors) in &prepared.anchors {
         for anchor in anchors.values() {
-            let Ok(identity) = SymbolFqdn::parse(anchor.as_str()) else {
+            let Ok(identity) = SymbolAddress::parse(anchor.as_str()) else {
                 continue;
             };
             let module = identity.path().specifier();

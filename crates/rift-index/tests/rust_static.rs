@@ -2,7 +2,7 @@
 
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::{WorkspaceIndex, WorkspaceIndexLimits};
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::EdgeKind;
 
 #[test]
@@ -247,10 +247,10 @@ fn test_rust_reexport_and_implementation_of_one_type_are_two_symbols() {
 
 fn candidate_source_spans(
     index: &WorkspaceIndex,
-    id: &SymbolFqdn,
+    id: &SymbolAddress,
 ) -> Vec<rift_protocol::read::SourceUnitSpan> {
     let request = serde_json::from_value(serde_json::json!({
-        "fqdn": rift_analysis::PackageAnalyzer::owner_address(id).expect("public address"),
+        "fqdn": id,
     }))
     .expect("candidate request");
     let rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { candidates, .. } = index
@@ -268,7 +268,12 @@ fn candidate_source_spans(
                 panic!("physical source")
             };
             rift_protocol::read::SourceUnitSpan {
-                unit: rift_protocol::read::SourceUnitId::project(path),
+                unit: rift_protocol::identity::SourceAddress::builder(
+                    rift_protocol::identity::SourceNamespace::Local,
+                    rift_protocol::identity::SourceTarget::Path(path.clone()),
+                )
+                .build()
+                .expect("project source"),
                 range: source.uri.range().expect("source range").clone(),
             }
         })
@@ -300,8 +305,8 @@ fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
             ("task#Task", "struct", 4),
             ("task#Task/size", "field_declaration", 2),
         ] {
-            let id = rift_protocol::identity::SymbolFqdn::parse(&format!(
-                "rift://symbol/local/~/rust/fixture/{name}"
+            let id = rift_protocol::identity::SymbolAddress::parse(&format!(
+                "rift://symbol/rust/fixture/{name}"
             ))
             .expect("identity");
             let object = view
@@ -337,7 +342,10 @@ fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
             for (contribution, span) in contributions.into_iter().zip(&spans) {
                 assert_eq!(
                     span.unit,
-                    rift_protocol::read::SourceUnitId::project(contribution.file.path().as_str())
+                    rift_protocol::read::SourceAddress::local_file(
+                        contribution.file.path().as_str()
+                    )
+                    .expect("fixture file")
                 );
                 assert_eq!(
                     (span.range.start, span.range.end),
@@ -1724,7 +1732,7 @@ fn test_rust_associated_types_stay_outside_lexical_scope() {
     );
     assert!(
         !read.iter().any(|to| {
-            let identity = SymbolFqdn::parse(to).expect("identity");
+            let identity = SymbolAddress::parse(to).expect("identity");
             identity
                 .path()
                 .declarations()
@@ -1777,8 +1785,8 @@ fn test_rust_inactive_alternative_modules_are_never_endpoints() {
         "/fixture#run",
         "/local#Flush"
     ));
-    let in_alternative = |id: &rift_protocol::identity::SymbolFqdn| {
-        SymbolFqdn::parse(id.as_str())
+    let in_alternative = |id: &rift_protocol::identity::SymbolAddress| {
+        SymbolAddress::parse(id.as_str())
             .expect("identity")
             .path()
             .module()
@@ -1858,14 +1866,8 @@ fn test_rust_trait_path_calls_select_the_argument_implementation() {
     // No local implementation answers them; the trait method itself is a standard-library
     // target (D23), spelled through `use std::fmt`.
     for (from, spelled) in [
-        (
-            "#Reader/pointer",
-            "rift://symbol/stdlib/rust/~/rust/std/fmt#Pointer/fmt",
-        ),
-        (
-            "#Reader/unknown",
-            "rift://symbol/stdlib/rust/~/rust/std/fmt#Display/fmt",
-        ),
+        ("#Reader/pointer", "rift://symbol/rust/std/fmt#Pointer/fmt"),
+        ("#Reader/unknown", "rift://symbol/rust/std/fmt#Display/fmt"),
     ] {
         let calls = index
             .edges()
@@ -2068,7 +2070,7 @@ fn test_rust_modules_declared_by_a_conditional_chain_keep_identities() {
             !unit.ends_with("group/alt.rs") && !unit.contains("src/chain/"),
             "fact from a branch the configuration does not select: {edge:?}"
         );
-        let target = SymbolFqdn::parse(edge.to().as_str()).expect("identity");
+        let target = SymbolAddress::parse(edge.to().as_str()).expect("identity");
         assert!(
             !matches!(
                 target.path().module(),

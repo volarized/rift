@@ -208,6 +208,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -244,6 +245,7 @@ mod tests {
                     SyntaxSource {
                         path: &path,
                         text: &text,
+                        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                     },
                     SyntaxLimits::DEFAULT,
                 )
@@ -614,6 +616,7 @@ mod tests {
                 SyntaxSource {
                     path: &tsx_path,
                     text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -662,6 +665,7 @@ mod tests {
                 SyntaxSource {
                     path: &tsx_path,
                     text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -682,6 +686,7 @@ mod tests {
                 SyntaxSource {
                     path: &tsx_path,
                     text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -706,6 +711,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 limits,
             )
@@ -835,7 +841,7 @@ mod tests {
         let document = analyze(text);
         assert!(!document.has_errors());
         assert_eq!(
-            document.source_digest(),
+            document.source_identity(),
             Some(&rift_core::FileDigest::of(text.as_bytes()))
         );
         let declaration = document
@@ -905,7 +911,7 @@ mod tests {
                 "malformed source remains unknown: {text}"
             );
             assert_eq!(
-                document.source_digest(),
+                document.source_identity(),
                 Some(&rift_core::FileDigest::of(text.as_bytes()))
             );
         }

@@ -12,7 +12,7 @@ use crate::read::{
     Pagination, ReadWarning, TextRange, TraversalDirection,
 };
 use crate::revision::Revision;
-use crate::symbol_read::SymbolAddresses;
+use crate::symbol_read::SymbolFqdns;
 use crate::symbol_read::{
     SYMBOL_FQDNS_MAX, SYMBOL_MAX_RESULTS, SymbolBinding, SymbolCandidatesParams,
     SymbolUnavailableReason,
@@ -37,8 +37,12 @@ pub struct EdgesInclude {
     {"fqdn": "rift://symbol/typescript/app/parser#parse", "direction": "out", "include": {"providers": true}}
 ]))]
 pub struct EdgesParams {
+    /// Source owner selected for this read. Omitted selects the served project.
+    #[serde(default, deserialize_with = "crate::identity::deserialize_mcp_context")]
+    #[schemars(with = "crate::identity::SymbolNamespace<crate::identity::KnownRegistry>")]
+    pub context: crate::identity::SymbolNamespace,
     /// Public symbol address, or a bounded list of distinct addresses.
-    pub fqdn: SymbolAddresses,
+    pub fqdn: SymbolFqdns,
     /// State of the selected workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,

@@ -1,7 +1,7 @@
 //! Records the sites resolution against the selected sources left without a target.
 
 use rift_core::ReferenceRole;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::EdgeKind;
 use rift_syntax::ShippedLanguage;
 use rift_syntax::{
@@ -303,7 +303,7 @@ impl<'source> Index<'source> {
         range: ByteRange,
         callee_range: ByteRange,
         role: ReferenceRole,
-        target: SymbolFqdn,
+        target: super::ExternalTarget,
         work: &mut Work,
     ) -> Option<ExternalOccurrence> {
         let mut occurrence = Self::external_site(file, range, callee_range, role, target)?;
@@ -319,7 +319,7 @@ impl<'source> Index<'source> {
         range: ByteRange,
         role: ReferenceRole,
         work: &mut Work,
-    ) -> Option<SymbolFqdn> {
+    ) -> Option<SymbolAddress> {
         match (file.language, role) {
             (Some(language), ReferenceRole::Call) if language.is_ecmascript() => {
                 self.javascript_call_from(file, range, work)

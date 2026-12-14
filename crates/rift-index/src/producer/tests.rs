@@ -8,7 +8,7 @@ use std::cell::Cell;
 use rift_error::RiftError;
 use rift_protocol::index::{EdgeCoverage, PackagePublication};
 use rift_protocol::producer::{FactKind, FactProducer, ProducerFacts};
-use rift_protocol::read::{EdgeKind, Language, PackageIdentity, SourceUnitId};
+use rift_protocol::read::{EdgeKind, Language, PackageIdentity, SourceAddress};
 use rift_syntax::{ByteRange, SyntaxLimits, SyntaxMatch};
 use serde_json::{Value, json};
 
@@ -20,9 +20,9 @@ use crate::located_syntax_element::SyntaxAddress;
 
 const SOURCE: &str =
     "def echo(value):\n    return value\n\ndef shout(value):\n    return echo(value)\n";
-const ECHO: &str = "rift://symbol/pypi/click/~/python/click/core#echo";
-const MODULE: &str = "rift://symbol/pypi/click/~/python/click/core";
-const SHOUT: &str = "rift://symbol/pypi/click/~/python/click/core#shout";
+const ECHO: &str = "rift://symbol/python/click/core#echo";
+const MODULE: &str = "rift://symbol/python/click/core";
+const SHOUT: &str = "rift://symbol/python/click/core#shout";
 /// A plain-text unit, which no syntax provider parses.
 const NOTES: &str = "echo returns its value\n";
 /// The `echo` call inside `shout`.
@@ -60,7 +60,7 @@ fn click() -> PackagePublication {
         ));
     let sources = [
         PackageSource::new(&path, SOURCE),
-        PackageSource::new(&notes, NOTES).with_file_digest(digest),
+        PackageSource::new(&notes, NOTES).with_identity(digest),
     ];
     let roots = [PackageImportRoot::new(
         None,
@@ -83,7 +83,7 @@ fn click() -> PackagePublication {
         .clone()
 }
 
-fn unit(publication: &PackagePublication) -> SourceUnitId {
+fn unit(publication: &PackagePublication) -> SourceAddress {
     publication.units[0].unit.clone()
 }
 
@@ -101,8 +101,8 @@ fn facts(publication: &PackagePublication, body: Value) -> ProducerFacts {
     }
     let text = facts
         .to_string()
-        .replace("TEXT_UNIT", publication.units[1].unit.0.as_str())
-        .replace("UNIT", publication.units[0].unit.0.as_str());
+        .replace("TEXT_UNIT", publication.units[1].unit.as_str())
+        .replace("UNIT", publication.units[0].unit.as_str());
     serde_json::from_str(&text).expect("producer facts")
 }
 
@@ -187,7 +187,7 @@ fn a_range_resolves_to_its_place_inside_the_enclosing_declaration() {
     let text_unit = publication
         .units
         .iter()
-        .find(|record| record.unit.0.ends_with("notes.txt"))
+        .find(|record| record.unit.as_str().ends_with("notes.txt"))
         .map(|record| record.unit.clone())
         .expect("notes unit");
     let file = syntax_elements
@@ -225,7 +225,8 @@ fn a_range_that_resolves_to_nothing_is_refused() {
             .contains("resolves to no syntax element of its source unit"),
         "{outside}"
     );
-    let missing = SourceUnitId(format!("{}.missing", unit(&publication).0));
+    let missing = SourceAddress::parse(&format!("{}.missing", unit(&publication).as_str()))
+        .expect("source address");
     let absent = syntax_elements
         .syntax_element_at(
             &missing,
@@ -552,7 +553,7 @@ impl FactExtractor for DemoExtractor {
                 unit.source.match_indices("echo").map(move |(start, _)| {
                     json!({
                         "symbol": ECHO,
-                        "unit": unit.unit.0,
+                        "unit": unit.unit.as_str(),
                         "range": {"start": start, "end": start + 4},
                     })
                 })

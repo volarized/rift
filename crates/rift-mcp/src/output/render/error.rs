@@ -8,7 +8,6 @@ use crate::output::text::{TextError, TextWriter, visible};
 
 /// Prefix of the source unit of a project file a diagnostic span names; the text writes the
 /// project path after it.
-const PROJECT_UNIT_PREFIX: &str = "rift://source/project/";
 /// Writes one actionable failure with any accompanying evidence.
 pub(super) fn answer(out: &mut TextWriter, error: &ErrorData) -> Result<(), TextError> {
     head_line(out, "error", error.code)?;
@@ -75,10 +74,7 @@ fn diagnostic_line(context: &DiagnosticContext) -> Result<String, TextError> {
         } else {
             format!(":{}", positions.join(":"))
         };
-        format!(
-            " {}{at}",
-            unit.strip_prefix(PROJECT_UNIT_PREFIX).unwrap_or(unit)
-        )
+        format!(" {}{at}", span.unit.local_path().unwrap_or(unit))
     });
     Ok(format!(
         "{}{}{}: {message}",

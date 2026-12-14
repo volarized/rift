@@ -26,6 +26,10 @@ use workspace_client::{
 
 const LOCK_WITH_HELPER: &str = "version = 4\n\n[[package]]\nname = \"helper\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"probe\"\nversion = \"0.1.0\"\ndependencies = [\n \"helper\",\n]\n";
 
+fn package_context() -> Value {
+    json!({"kind":"package","manager":"cargo","registry":"crates.io","name":"demo"})
+}
+
 /// A served workspace whose manifest depends on `helper` by a path outside it.
 struct DependentWorkspace {
     /// Held for the life of the server: the directory the path dependency names.
@@ -229,6 +233,7 @@ fn collected_edges(ids: &[String]) -> TestResult<Value> {
         .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({
         "fqdn": addresses,
+        "context": package_context(),
         "source": "rift://source?namespace=cargo&package=demo&path=src/lib.rs",
         "direction": "out"
     }))
@@ -355,7 +360,7 @@ async fn await_local_caller(
     fixture: &GlobalFixture,
 ) -> TestResult {
     let incoming = json!({
-        "traversal": { "seed": "rift://symbol/local/~/rust/walk#beacon", "direction": "in" }
+        "traversal": { "seed": "rift://symbol/rust/walk#beacon", "direction": "in" }
     });
     let (answer, logged_warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
         client,
@@ -367,7 +372,7 @@ async fn await_local_caller(
         .ok_or("the local caller walk returns results")?;
     assert_eq!(results.len(), 1, "{answer:#}");
     assert_eq!(
-        results[0]["hit"]["symbol"]["fqdn"], "rift://symbol/local/~/rust/walk#caller",
+        results[0]["hit"]["symbol"]["fqdn"], "rift://symbol/rust/walk#caller",
         "{answer:#}"
     );
     assert!(
@@ -445,7 +450,7 @@ async fn outgoing_walk_past_a_held_global_answer(hold: Hold) -> TestResult {
         .await?;
     await_local_caller(&client, &fixture).await?;
     let walk = json!({
-        "traversal": { "seed": "rift://symbol/local/~/rust/walk#caller", "direction": "out" }
+        "traversal": { "seed": "rift://symbol/rust/walk#caller", "direction": "out" }
     });
     let started = tokio::time::Instant::now();
     let (answer, warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
@@ -543,7 +548,7 @@ async fn unversioned_python_runtime_positions_remain_unasked() -> TestResult {
     files.push((".python-version", "3.12.3\n"));
     let (_directory, client, server_task) = served_workspace(&files, Some(configuration)).await?;
     let walk = json!({
-        "traversal": {"seed": "rift://symbol/local/~/python/app#counted", "direction": "out"}
+        "traversal": {"seed": "rift://symbol/python/app#counted", "direction": "out"}
     });
     let (answer, logged_warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
         &client,
@@ -992,7 +997,7 @@ async fn a_package_list_reads_each_release_with_one_request() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_refused_release_keeps_other_edges_in_list_order() -> TestResult {
+async fn a_refused_symbol_keeps_other_edges_in_list_order() -> TestResult {
     let refused = &global_api::NAMED_POSITIONS[0];
     let fixture = GlobalFixture::start_with(FixtureOptions {
         refused_symbol: Some(refused),
@@ -1139,7 +1144,10 @@ async fn a_package_history_query_reads_release_edges() -> TestResult {
         ("changedIn", "rift://revision/cargo/demo@1.0.0"),
     ] {
         let text = format!("SELECT ?release {{ <{id}> :{predicate} ?release }}");
-        let request = tool_request("search", &json!({"query": text}));
+        let request = tool_request(
+            "search",
+            &json!({"query": text, "context": package_context()}),
+        );
         let answer = call_retrying_acceptance(&client, request).await?;
         assert_eq!(answer["answer"]["result"], "bindings", "{answer}");
         assert_eq!(
@@ -1305,7 +1313,10 @@ fn assert_matching_source_syntax(package: &[Value], local: &[Value]) {
             assert_eq!(remote[field], project[field], "{field}: {package:#?}");
         }
         assert_eq!(remote["unit"]["value"], COLLECTED_UNIT);
-        assert_eq!(project["unit"]["value"], "rift://source/project/src/lib.rs");
+        assert_eq!(
+            project["unit"]["value"],
+            "rift://source?namespace=local&path=src/lib.rs"
+        );
     }
 }
 
@@ -3039,12 +3050,12 @@ async fn assert_original_identifier(
     let id = hit["hit"]["symbol"]["fqdn"]
         .as_str()
         .ok_or("symbol carries identity")?;
-    let identity = rift_protocol::identity::SymbolFqdn::parse(id)?;
+    let identity = rift_protocol::identity::SymbolAddress::parse(id)?;
     assert_eq!(identity.path().declarations(), [name], "{id}");
-    if !identity.namespace().is_local() {
-        return Ok(());
+    let mut request = workspace_client::symbol_request(id)?;
+    if scope == "global" {
+        request["source"] = json!(COLLECTED_UNIT);
     }
-    let request = workspace_client::symbol_request(id)?;
     let answer = call_tool(client, "symbols", request.clone()).await?;
     let candidate = &answer["candidates"][0];
     assert_eq!(
@@ -3276,9 +3287,10 @@ async fn pattern_graph_acquisitions_preserve_publications_for_hits_and_misses() 
             let statement = format!(
                 "SELECT ?symbol {{ <{seed}> :contains ?callee . ?callee :name ?name . SERVICE :search {{ ?hit :pattern '{second}'; :scope 'global'; :target 'symbol'; :symbol ?symbol . ?symbol :name ?name }} }}"
             );
+            let context = json!(package_context());
             let answer = call_retrying_acceptance(
                 &client,
-                tool_request("search", &json!({"query":statement})),
+                tool_request("search", &json!({"query":statement, "context":context})),
             )
             .await?;
             if changed {

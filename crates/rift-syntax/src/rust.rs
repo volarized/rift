@@ -1710,6 +1710,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -1726,13 +1727,14 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
+                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                 },
                 SyntaxLimits::DEFAULT,
             )
             .expect("complete authored trait");
         assert!(!parsed.has_errors());
         assert_eq!(
-            parsed.facts().source_digest(),
+            parsed.facts().source_identity(),
             Some(&rift_core::FileDigest::of(source.as_bytes()))
         );
         let trait_symbol = parsed
@@ -1772,6 +1774,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: malformed,
+                    identity: Some(rift_core::FileDigest::of(malformed.as_bytes())),
                 },
                 SyntaxLimits::DEFAULT,
             )
@@ -2103,8 +2106,13 @@ mod tests {
             assert!(!document.has_errors(), "{self_type}: grammar accepts impl");
             let facts = document.into_facts();
             let encoded = facts.encode().expect("encoded impl facts");
-            let restored = crate::SyntaxFacts::decode(&source, SyntaxLimits::default(), &encoded)
-                .expect("restored impl facts");
+            let restored = crate::SyntaxFacts::decode(
+                &source,
+                rift_core::FileDigest::of(source.as_bytes()),
+                SyntaxLimits::default(),
+                &encoded,
+            )
+            .expect("restored impl facts");
             for symbols in [facts.symbols(), restored.symbols()] {
                 let implementation = symbols
                     .iter()
@@ -2499,6 +2507,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text: "fn x() {}",
+                    identity: Some(rift_core::FileDigest::of("fn x() {}".as_bytes())),
                 },
                 SyntaxLimits::new(3, 10, 10).expect("positive limits"),
             )
@@ -2513,6 +2522,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text: "fn x() {}",
+                    identity: Some(rift_core::FileDigest::of("fn x() {}".as_bytes())),
                 },
                 SyntaxLimits::new(100, 1, 10).expect("positive limits"),
             )
@@ -2527,6 +2537,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text: "fn x() { { 1 } }",
+                    identity: Some(rift_core::FileDigest::of("fn x() { { 1 } }".as_bytes())),
                 },
                 SyntaxLimits::new(100, 20, 1).expect("positive limits"),
             )
@@ -2625,6 +2636,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text: "fn x() {}",
+                    identity: Some(rift_core::FileDigest::of("fn x() {}".as_bytes())),
                 },
                 SyntaxLimits::new(3, 10, 10).expect("positive limits"),
             )
@@ -2658,6 +2670,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text: "fn x() {}",
+                    identity: Some(rift_core::FileDigest::of("fn x() {}".as_bytes())),
                 },
                 SyntaxLimits::new(100, 1, 10).expect("positive limits"),
             )
@@ -2683,6 +2696,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text: "fn x() { { 1 } }",
+                    identity: Some(rift_core::FileDigest::of("fn x() { { 1 } }".as_bytes())),
                 },
                 SyntaxLimits::new(100, 20, 1).expect("positive limits"),
             )

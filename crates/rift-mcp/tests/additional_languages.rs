@@ -231,8 +231,7 @@ async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selecto
         None,
     )
     .await?;
-    let id = "rift://symbol/local/~/javascript/beacon#open";
-    let symbol = workspace_client::symbol_request(id)?["fqdn"].clone();
+    let symbol = "rift://symbol/javascript/beacon#open";
     let read = call_retrying_acceptance(
         &client,
         tool_request("symbols", &json!({"fqdn":symbol,"max_results":4})),
@@ -271,7 +270,7 @@ async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selecto
         first["candidates"][0]["symbol"],
         next["candidates"][0]["symbol"]
     );
-    let syntax = workspace_client::syntax_rows(&client, id, revision.as_str()).await?;
+    let syntax = workspace_client::syntax_rows(&client, symbol, revision.as_str()).await?;
     let (head, tail) = (
         syntax_source_spans(&first["candidates"][0], &syntax)?,
         syntax_source_spans(&next["candidates"][0], &syntax)?,
@@ -330,7 +329,7 @@ fn syntax_source_spans(candidate: &Value, syntax: &[Value]) -> TestResult<Vec<(S
                     row["index"]["value"] == "0"
                         && row["unit"]["value"]
                             .as_str()
-                            .is_some_and(|unit| unit.ends_with(&format!("/{path}")))
+                            .is_some_and(|unit| unit.ends_with(&format!("path={path}")))
                         && row["start"]["value"]
                             .as_str()
                             .and_then(|value| value.parse::<u64>().ok())

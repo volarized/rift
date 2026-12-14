@@ -12,7 +12,7 @@ fn fixture(
 ) -> (
     tempfile::TempDir,
     Arc<ReadService>,
-    rift_protocol::read::SymbolFqdn,
+    rift_protocol::read::SymbolAddress,
 ) {
     let directory = tempfile::tempdir().expect("workspace");
     if metadata {
@@ -45,7 +45,7 @@ fn fixture(
             .index
             .symbols("open", 1)
             .expect("physical declaration")[0];
-        rift_protocol::read::SymbolFqdn::parse(
+        rift_protocol::read::SymbolAddress::parse(
             reads
                 .index
                 .assembled_symbol(matched)
@@ -56,7 +56,7 @@ fn fixture(
         )
         .expect("canonical symbol FQDN")
     } else {
-        rift_protocol::read::SymbolFqdn::parse("rift://symbol/local/~/javascript/beacon/open")
+        rift_protocol::read::SymbolAddress::parse("rift://symbol/javascript/beacon/open")
             .expect("valid exact identity")
     };
     (directory, reads, id)
