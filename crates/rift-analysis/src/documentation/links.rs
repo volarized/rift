@@ -45,7 +45,7 @@ impl get_size2::GetSize for DocumentationFragment {
     }
 }
 
-/// Resolves bounded authored destinations against the accepted source set.
+/// Resolves authored destinations against the accepted source set.
 ///
 /// `url::Url::join` handles relative URL references. Decoded paths then pass the
 /// existing project-path validator; a synthetic root prevents references from
@@ -53,26 +53,13 @@ impl get_size2::GetSize for DocumentationFragment {
 ///
 /// # Errors
 ///
-/// Refuses invalid input identities or collections beyond protocol bounds.
+/// Refuses invalid input identities or ranges.
 pub fn resolve_links(
     sources: &[DocumentationSource],
     blocks: &[DocumentationBlock],
     links: &mut [DocumentationLink],
     fragments: &[DocumentationFragment],
 ) -> Result<(), RiftError> {
-    use rift_protocol::documentation::{
-        DOCUMENTATION_BLOCKS_CEILING, DOCUMENTATION_REFERENCES_CEILING,
-        DOCUMENTATION_SOURCES_CEILING,
-    };
-    if sources.len() > DOCUMENTATION_SOURCES_CEILING as usize
-        || blocks.len() > DOCUMENTATION_BLOCKS_CEILING as usize
-        || links.len() > DOCUMENTATION_REFERENCES_CEILING as usize
-        || fragments.len() > DOCUMENTATION_REFERENCES_CEILING as usize
-    {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("links")
-            .fail();
-    }
     let sources: BTreeMap<_, _> = sources
         .iter()
         .map(|source| (&source.identity, source))
@@ -255,9 +242,7 @@ pub(super) fn fragment_index(
     let mut index = BTreeMap::new();
     for fragment in fragments {
         super::input::validate_identity(&fragment.source)?;
-        let valid_name = !fragment.name.is_empty()
-            && fragment.name.len()
-                <= rift_protocol::documentation::DOCUMENTATION_TEXT_BYTES_CEILING as usize;
+        let valid_name = !fragment.name.is_empty();
         if !valid_name || fragment.range.end <= fragment.range.start {
             return errors::analysis::documentation_range_invalid()
                 .field("fragment")
@@ -316,10 +301,7 @@ pub(super) fn local_destination(
     authored: &str,
 ) -> Result<Destination, RiftError> {
     use DocumentationUnresolvedReason as Reason;
-    let authored_valid = !authored.is_empty()
-        && authored.len()
-            <= rift_protocol::documentation::DOCUMENTATION_TEXT_BYTES_CEILING as usize
-        && !authored.chars().any(char::is_control);
+    let authored_valid = !authored.is_empty() && !authored.chars().any(char::is_control);
     if !authored_valid {
         return Ok(Destination::Unresolved(Reason::Invalid));
     }
@@ -438,7 +420,7 @@ fn target_identity(
 
 /// Returns source blocks whose authored links may change after sources or fragments change.
 ///
-/// The caller may rerun this bounded resolution pass without repeating syntax extraction.
+/// The caller may rerun resolution without repeating syntax extraction.
 #[must_use]
 pub fn linked_blocks(links: &[DocumentationLink]) -> BTreeMap<&str, Vec<&DocumentationDigest>> {
     let mut reverse: BTreeMap<&str, Vec<&DocumentationDigest>> = BTreeMap::new();

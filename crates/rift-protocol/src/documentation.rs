@@ -21,18 +21,6 @@ pub struct DocumentationDigest(
     pub String,
 );
 
-/// Supported selected sources one documentation collection accepts.
-pub const DOCUMENTATION_SOURCES_CEILING: u32 = 5_000_000;
-/// Supported source bytes one documentation collection accepts together.
-pub const DOCUMENTATION_TOTAL_BYTES_CEILING: u64 = 64 << 30;
-/// Supported blocks one documentation collection retains.
-pub const DOCUMENTATION_BLOCKS_CEILING: u32 = 50_000_000;
-/// Supported links or reference candidates one documentation collection retains.
-pub const DOCUMENTATION_REFERENCES_CEILING: u32 = 50_000_000;
-/// Supported heading levels one documentation block retains.
-pub const DOCUMENTATION_HEADING_DEPTH_CEILING: u32 = 65_536;
-/// Supported bytes one authored documentation spelling retains.
-pub const DOCUMENTATION_TEXT_BYTES_CEILING: u32 = 1 << 20;
 /// Bytes one documentation excerpt retains.
 pub const DOCUMENTATION_EXCERPT_BYTES_MAX: u32 = 16 << 10;
 /// Bytes an authored notebook cell identifier may carry.

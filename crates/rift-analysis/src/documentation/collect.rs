@@ -51,7 +51,6 @@ pub fn collect_documentation_incremental(
     sources: &DocumentationSourceSet<'_>,
     declarations: &[DocumentationDeclaration<'_>],
 ) -> Result<DocumentationCollection, RiftError> {
-    super::references::validate_reference_counts(declarations.len(), 0)?;
     let attached = attached_declaration_facts(sources, declarations);
     let (mut output, cache) = collect_source_facts(previous, sources, &attached)?;
     let records = sources

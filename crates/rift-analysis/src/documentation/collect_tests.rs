@@ -1424,3 +1424,35 @@ fn removal_publishes_without_stale_blocks() {
     assert_eq!(empty.index().coverage, DocumentationCoverage::default());
     assert!(collect("empty.txt", "").index().blocks.is_empty());
 }
+
+#[test]
+fn long_fragment_names_resolve_to_their_complete_target() {
+    let collection = collect("guide.md", "Body.\n");
+    let index = collection.index();
+    let name = "a".repeat((1 << 20) + 1);
+    let range = TextRange { start: 0, end: 4 };
+    let fragments = [DocumentationFragment {
+        source: index.sources[0].identity.clone(),
+        name: name.clone(),
+        range: range.clone(),
+    }];
+    let mut links = [DocumentationLink {
+        block: index.blocks[0].identity.clone(),
+        authored: format!("#{name}"),
+        range: range.clone(),
+        resolution: DocumentationLinkResolution::Unresolved {
+            reason: DocumentationUnresolvedReason::Missing,
+        },
+    }];
+    resolve_links(&index.sources, &index.blocks, &mut links, &fragments)
+        .expect("resolved fragment");
+    assert_eq!(
+        links[0].resolution,
+        DocumentationLinkResolution::Resolved {
+            target: DocumentationTarget::Source {
+                source: index.sources[0].identity.clone(),
+                range
+            }
+        }
+    );
+}

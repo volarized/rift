@@ -4,11 +4,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use rift_protocol::documentation::{
-    DOCUMENTATION_REFERENCES_CEILING, DOCUMENTATION_TEXT_BYTES_CEILING,
     DocumentationContentIdentity, DocumentationReference, DocumentationReferenceCandidate,
     DocumentationReferenceEvidence, DocumentationSourceIdentity, DocumentationUnresolvedReason,
 };
-use rift_protocol::index::PACKAGE_SYMBOLS_CEILING;
 use rift_protocol::read::{Language, SymbolFqdn, TextRange};
 
 use super::identity::canonical_digest;
@@ -187,11 +185,7 @@ fn validate_declaration(
     range: &TextRange,
     canonical_language: Option<&Language>,
 ) -> Result<(), RiftError> {
-    let accepted_name = |text: &str| {
-        !text.is_empty()
-            && text.len() <= DOCUMENTATION_TEXT_BYTES_CEILING as usize
-            && !text.chars().any(char::is_control)
-    };
+    let accepted_name = |text: &str| !text.is_empty() && !text.chars().any(char::is_control);
     if !accepted_name(name) || !accepted_name(qualified_name) {
         return errors::analysis::documentation_identity_invalid()
             .field("declaration.name")
@@ -212,7 +206,7 @@ fn validate_declaration(
     Ok(())
 }
 
-/// Exact references and unresolved candidates from one bounded resolution pass.
+/// Exact references and unresolved candidates from one resolution pass.
 #[derive(Debug)]
 pub struct ResolvedDocumentationReferences {
     references: Vec<DocumentationReference>,
@@ -247,20 +241,18 @@ impl ResolvedDocumentationReferences {
 /// Resolves inline code through exact qualified names and unique bare names.
 ///
 /// The caller supplies candidates extracted from inline code, never ordinary prose.
-/// Work is O((declarations + candidates) log declarations), bounded by publication limits.
+/// Work is O((declarations + candidates) log declarations).
 /// Language filters use the same index as unrestricted matching.
 ///
 /// # Errors
 ///
-/// Returns a typed refusal for oversized input, invalid candidates, or canonical encoding failure.
+/// Returns a typed refusal for invalid candidates or canonical encoding failure.
 pub fn resolve_references(
     declarations: &[DocumentationDeclaration<'_>],
     candidates: &[DocumentationReferenceCandidate],
 ) -> Result<ResolvedDocumentationReferences, RiftError> {
-    validate_reference_counts(declarations.len(), candidates.len())?;
     let names = candidates
         .iter()
-        .filter(|candidate| candidate.authored.len() <= DOCUMENTATION_TEXT_BYTES_CEILING as usize)
         .map(|candidate| candidate.authored.as_str())
         .collect();
     let index = DeclarationNames::requested(declarations, &names);
@@ -318,25 +310,10 @@ pub(super) fn resolve_indexed_references(
     })
 }
 
-pub(super) fn validate_reference_counts(
-    declarations: usize,
-    candidates: usize,
-) -> Result<(), RiftError> {
-    if declarations > PACKAGE_SYMBOLS_CEILING as usize
-        || candidates > DOCUMENTATION_REFERENCES_CEILING as usize
-    {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("references")
-            .fail();
-    }
-    Ok(())
-}
-
 pub(super) fn validate_candidate(
     candidate: &DocumentationReferenceCandidate,
 ) -> Result<(), RiftError> {
-    let spelling_accepted = !candidate.authored.is_empty()
-        && candidate.authored.len() <= DOCUMENTATION_TEXT_BYTES_CEILING as usize;
+    let spelling_accepted = !candidate.authored.is_empty();
     let range_accepted = candidate.range.end > candidate.range.start;
     if !spelling_accepted || !range_accepted || !super::identity::is_digest(&candidate.block) {
         return errors::analysis::documentation_identity_invalid()
@@ -790,7 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn test_declaration_name_range_and_candidate_count_bounds() {
+    fn test_declaration_name_and_range_validation() {
         let source = source("src/lib.rs");
         let language = language();
         let identity = identity("rust", "fixture", "open");
@@ -821,16 +798,26 @@ mod tests {
             crate::documentation::failure::context_value(&reversed_range, "field").as_deref(),
             Some("declaration.range")
         );
-
-        let maximum = super::DOCUMENTATION_REFERENCES_CEILING as usize;
-        assert!(super::validate_reference_counts(0, maximum).is_ok());
-        let error = super::validate_reference_counts(0, maximum + 1).expect_err("candidate bound");
-        assert_eq!(
-            crate::documentation::failure::context_value(&error, "field").as_deref(),
-            Some("references")
-        );
-        let maximum = super::PACKAGE_SYMBOLS_CEILING as usize;
-        assert!(super::validate_reference_counts(maximum, 0).is_ok());
-        assert!(super::validate_reference_counts(maximum + 1, 0).is_err());
+    }
+    #[test]
+    fn long_declaration_and_reference_spellings_resolve() {
+        let source = source("src/lib.rs");
+        let language = language();
+        let identity = identity("rust", "fixture", "open");
+        let spelling = "x".repeat((1 << 20) + 1);
+        let declaration = DocumentationDeclaration::new(
+            &identity,
+            &language,
+            &spelling,
+            &spelling,
+            &source,
+            TextRange { start: 0, end: 4 },
+        )
+        .expect("declaration");
+        let resolved =
+            resolve_references(&[declaration], &[candidate(&spelling, 0)]).expect("resolution");
+        assert_eq!(resolved.references().len(), 1);
+        assert_eq!(resolved.references()[0].target, identity);
+        assert_eq!(resolved.references()[0].authored, spelling);
     }
 }

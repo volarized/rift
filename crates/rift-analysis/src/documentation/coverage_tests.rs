@@ -218,7 +218,7 @@ struct InvalidPublicationCase {
 
 fn invalid_source_and_block_cases() -> Vec<InvalidPublicationCase> {
     use super::DocumentationViolation as Violation;
-    let cases: [InvalidPublicationFacts; 7] = [
+    let cases: [InvalidPublicationFacts; 6] = [
         (
             "selection digest",
             |index| index.selection_digest = content_digest(b"wrong"),
@@ -257,19 +257,6 @@ fn invalid_source_and_block_cases() -> Vec<InvalidPublicationCase> {
                 }];
             },
             Violation::Order,
-        ),
-        (
-            "heading bound",
-            |index| {
-                index.blocks[0].heading_path = (1
-                    ..=rift_protocol::documentation::DOCUMENTATION_HEADING_DEPTH_CEILING + 1)
-                    .map(|level| DocumentationHeading {
-                        level,
-                        name: "Guide".to_owned(),
-                    })
-                    .collect();
-            },
-            Violation::LimitExceeded,
         ),
     ];
     cases

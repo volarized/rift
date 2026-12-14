@@ -10,10 +10,9 @@ use std::collections::BTreeMap;
 
 use rift_analysis::documentation::{DocumentationCollection, keyed_changes};
 use rift_protocol::documentation::{
-    DOCUMENTATION_SOURCES_CEILING, DocumentationBlock, DocumentationContentIdentity,
-    DocumentationCoverage, DocumentationDigest, DocumentationIndex, DocumentationLink,
-    DocumentationReference, DocumentationReferenceCandidate, DocumentationSource,
-    DocumentationWarning,
+    DocumentationBlock, DocumentationContentIdentity, DocumentationCoverage, DocumentationDigest,
+    DocumentationIndex, DocumentationLink, DocumentationReference, DocumentationReferenceCandidate,
+    DocumentationSource, DocumentationWarning,
 };
 use rift_protocol::read::Digest;
 use serde::{Deserialize, Serialize};
@@ -375,30 +374,15 @@ async fn recorded_sources(
         .collect())
 }
 
-/// Every stored source row, refusing a store holding more than a collection may.
+/// Every stored source row.
 async fn stored_source_rows(
     executor: &mut dyn Executor,
 ) -> Result<Vec<DocumentationSourceRecord>, RiftError> {
-    let bound = DOCUMENTATION_SOURCES_CEILING as usize;
     let rows = DocumentationSourceRecord::all()
-        .limit(bound + 1)
         .exec(executor)
         .await
         .map_err(|source| errors::index::lexical_storage().source(source).error())?;
-    validate_stored_source_count(rows.len())?;
     Ok(rows)
-}
-
-/// Checks stored source count against the supported collection ceiling.
-fn validate_stored_source_count(count: usize) -> Result<(), RiftError> {
-    if count > DOCUMENTATION_SOURCES_CEILING as usize {
-        return errors::index::lexical_record_limit()
-            .field("documentation.sources")
-            .observed(u64::try_from(count).unwrap_or(u64::MAX))
-            .maximum(u64::from(DOCUMENTATION_SOURCES_CEILING))
-            .fail();
-    }
-    Ok(())
 }
 
 /// Deletes the rows of `identities` and every reverse reference they filed.
@@ -558,8 +542,8 @@ fn assembled(
 #[cfg(test)]
 mod tests {
     use super::{
-        DOCUMENTATION_SOURCES_CEILING, DocumentationCollection, DocumentationReferenceRecord,
-        EncodedDocumentation, METADATA_BYTES_MAX, validate_stored_source_count,
+        DocumentationCollection, DocumentationReferenceRecord, EncodedDocumentation,
+        METADATA_BYTES_MAX,
     };
     use crate::LexicalStamp;
 
@@ -644,25 +628,6 @@ mod tests {
             RevisionScoped::Matched(None)
         ));
         Ok(())
-    }
-
-    #[test]
-    fn metadata_cleanup_validates_stored_source_count() {
-        let past_default = 100_001_usize;
-        for count in [0, past_default, DOCUMENTATION_SOURCES_CEILING as usize] {
-            assert!(
-                validate_stored_source_count(count).is_ok(),
-                "{count} stored sources"
-            );
-        }
-        let error = validate_stored_source_count(DOCUMENTATION_SOURCES_CEILING as usize + 1)
-            .expect_err("stored sources past the supported ceiling must refuse");
-        assert_eq!(error.slug().as_str(), "rift.index.lexical_record_limit");
-        assert!(
-            error
-                .context()
-                .any(|(key, value)| key == "maximum" && value == "5000000")
-        );
     }
 
     fn collection(text: &str) -> rift_analysis::documentation::DocumentationCollection {
