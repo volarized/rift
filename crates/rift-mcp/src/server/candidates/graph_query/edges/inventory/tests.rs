@@ -48,9 +48,8 @@ fn only_readiness_refusals_skip_live_inventory_validation() -> Result<(), RiftEr
 }
 
 #[tokio::test]
-async fn a_seeded_readiness_only_walk_keeps_its_accepted_capture()
+async fn a_seeded_walk_past_the_deadline_fails_with_engine_progress()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use rift_search::sparql::GraphQuery;
@@ -87,47 +86,23 @@ async fn a_seeded_readiness_only_walk_keeps_its_accepted_capture()
     let deadline = RequestDeadline::starting(budget);
     let resolved = ResolvedWorkspace::current(published, budget);
     let limits = GraphLimits::default();
-    let captures = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&captures);
-    server.force_capture(move |_| {
-        observed.fetch_add(1, Ordering::Relaxed);
-        Err(coverage_failure())
-    });
-
     let query = GraphQuery::parse(
         &format!("SELECT ?t {{ <{}> :calls ?t }}", seed.as_str()),
         &limits,
     )?;
     let selected = query.adjacency_selection().ok_or("seeded calls")?;
-    let acquired = server
+    let Err(error) = server
         .acquire_adjacency(&resolved, &selected, limits, deadline)
-        .await?
-        .map_err(|failure| format!("{failure:?}"))?;
-    assert!(
-        acquired
-            .local_edges
-            .iter()
-            .any(|(from, kind, _)| { from == &seed && *kind == SymbolRelation::Calls })
-    );
-    assert!(acquired.warnings.iter().any(|warning| matches!(
-        warning, ReadWarning::EngineAnalysisUnavailable { detail, .. }
-            if detail.contains("readiness_timeout")
-    )));
-    assert_eq!(captures.load(Ordering::Relaxed), 0);
-
-    let query = GraphQuery::parse(
-        &format!("SELECT ?t {{ <{}> :calls/:reads ?t }}", seed.as_str()),
-        &limits,
-    )?;
-    let selected = query.adjacency_selection().ok_or("mixed local walk")?;
-    let result = server
-        .acquire_adjacency(&resolved, &selected, limits, deadline)
-        .await;
+        .await
+    else {
+        return Err("the engine read deadline is spent".into());
+    };
     assert_eq!(
-        result.err().as_ref().map(RiftError::slug),
-        Some(coverage_failure().slug())
+        error.slug(),
+        rift_error::errors::server::read_unavailable::SLUG
     );
-    assert_eq!(captures.load(Ordering::Relaxed), 1);
+    assert!(error.detail().contains("language engine"), "{error}");
+
     Ok(())
 }
 

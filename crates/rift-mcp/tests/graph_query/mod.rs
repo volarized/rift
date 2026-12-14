@@ -124,7 +124,11 @@ async fn an_anchored_call_read_keeps_local_edges_beside_unaddressed_callees() ->
         format!("SELECT (COUNT(?t) AS ?n) {{ <{root}> :calls ?t }}"),
     )
     .await?;
-    assert_eq!(count["reason"], "no_results_found", "{count}");
+    assert_eq!(
+        query::literal(&query::rows(&count)?[0], "n")?,
+        "1",
+        "{count}"
+    );
     client.cancel().await?;
     Ok(())
 }
@@ -328,9 +332,6 @@ async fn rust_analyzer_supplies_a_call_on_an_inferred_receiver() -> TestResult {
                 json!({"result":"boolean", "value":true}),
                 "{composed}"
             );
-        } else {
-            assert_eq!(composed["outcome"], "unavailable", "{composed}");
-            assert_eq!(composed["reason"], "no_results_found", "{composed}");
         }
         client.cancel().await?;
     }
@@ -819,8 +820,11 @@ async fn captured_calls_answer_an_inventory_when_the_engine_is_unavailable() -> 
     let (count, diagnostics) =
         statement_with_diagnostics(&client, "SELECT (COUNT(?t) AS ?n) WHERE { ?s :calls ?t }")
             .await?;
-    assert_eq!(count["outcome"], "unavailable", "{count}");
-    assert_eq!(count["reason"], "no_results_found", "{count}");
+    assert_eq!(
+        query::literal(&query::rows(&count)?[0], "n")?,
+        "80",
+        "{count}"
+    );
     assert_logged_warning(&count, &diagnostics, "engine_analysis_unavailable");
     client.cancel().await?;
     Ok(())
@@ -929,8 +933,7 @@ async fn default_local_symbol_inventory_answers_complete_empty_and_populated_cap
     Ok(())
 }
 
-/// A file left out of the index makes the symbol inventory partial: the captured symbols
-/// answer and the server logs the missing file. A query that claims absence is unavailable.
+/// Captured symbols and their count answer while the server logs an unreadable file.
 #[tokio::test]
 async fn a_left_out_file_makes_the_symbol_inventory_partial_but_answered() -> TestResult {
     let (_directory, client, _server_task) = served_workspace(
@@ -955,15 +958,16 @@ async fn a_left_out_file_makes_the_symbol_inventory_partial_but_answered() -> Te
         "{inventory}"
     );
     assert_logged_warning(&inventory, &diagnostics, "source_unavailable");
-    for absent in [
-        "SELECT ?s WHERE { ?s a :Symbol; :name 'held' }",
-        "ASK { ?s a :Symbol; :name 'held' }",
-        "SELECT (COUNT(?s) AS ?n) WHERE { ?s a :Symbol }",
-    ] {
-        let (answer, diagnostics) = statement_with_diagnostics(&client, absent).await?;
-        assert_eq!(answer["reason"], "no_results_found", "{absent}: {answer}");
-        assert_logged_warning(&answer, &diagnostics, "source_unavailable");
-    }
+    let (count, diagnostics) =
+        statement_with_diagnostics(&client, "SELECT (COUNT(?s) AS ?n) WHERE { ?s a :Symbol }")
+            .await?;
+    assert_eq!(
+        query::literal(&query::rows(&count)?[0], "n")?.parse::<u64>()?,
+        inventory["pagination"]["total"]
+            .as_u64()
+            .ok_or("expected inventory size")?,
+    );
+    assert_logged_warning(&count, &diagnostics, "source_unavailable");
     let witness = statement(&client, "ASK { ?s a :Symbol; :name 'graph_leaf' }").await?;
     assert_eq!(
         witness["answer"],

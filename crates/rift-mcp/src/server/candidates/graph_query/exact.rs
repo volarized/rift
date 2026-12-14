@@ -7,14 +7,11 @@ use rift_protocol::revision::Revision;
 use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult, SymbolUnavailableReason};
 use rift_search::sparql::{
-    GraphDatasetBuilder, GraphFact, GraphLimits, GraphQuery, RevisionIri, SymbolAddress,
-    SymbolSelection,
+    GraphDatasetBuilder, GraphFact, GraphQuery, RevisionIri, SymbolAddress, SymbolSelection,
 };
 
 use super::super::super::ResolvedWorkspace;
 use super::{RiftMcp, edges::coverage_failure, unavailable};
-
-const SYNTAX_ELEMENT_PAGES_MAX: usize = 64;
 
 pub(super) struct ExactFacts {
     revision: RevisionIri,
@@ -22,27 +19,11 @@ pub(super) struct ExactFacts {
     history: Option<rift_protocol::read::SymbolHistory>,
     kinds: Vec<SyntaxElement>,
     source: bool,
-    partial: bool,
     warnings: Vec<ReadWarning>,
     pub(super) publication: rift_protocol::context::PublicationAgreement,
 }
 
 impl ExactFacts {
-    pub(super) const fn is_partial(&self) -> bool {
-        self.partial
-    }
-
-    fn cut(&mut self, bound: &'static str) {
-        self.partial = true;
-        self.warnings.push(ReadWarning::SourceUnavailable {
-            unit: None,
-            detail: format!(
-                "source syntax acquisition reached {bound}; selected syntax is incomplete"
-            ),
-        });
-        record_contribution_cut(bound);
-    }
-
     fn capture(
         revision: &Revision,
         source: bool,
@@ -58,7 +39,6 @@ impl ExactFacts {
             history: None,
             kinds: Vec::new(),
             source,
-            partial: false,
             warnings: Vec::new(),
             publication,
         })
@@ -81,9 +61,6 @@ impl ExactFacts {
             revision: &self.revision,
         })?;
         if let Some(history) = &self.history {
-            if !history.complete {
-                return Err(coverage_failure());
-            }
             dataset.insert_history(history)?;
         }
         for syntax_element in &self.kinds {
@@ -116,7 +93,6 @@ impl RiftMcp {
         &self,
         resolved: &ResolvedWorkspace,
         query: &GraphQuery,
-        limits: GraphLimits,
         requested_revision: Option<&Revision>,
     ) -> Result<Result<Option<ExactFacts>, SearchUnavailable>, RiftError> {
         let contributions = query.syntax_element_selection();
@@ -183,7 +159,6 @@ impl RiftMcp {
                 result.warnings = warnings;
             }
             ExactSymbolResult::Missing { warnings, .. } => {
-                result.partial = !warnings.is_empty();
                 result.warnings = warnings;
                 return Ok(Ok(Some(result)));
             }
@@ -203,7 +178,6 @@ impl RiftMcp {
                     &configuration,
                     request,
                     syntax_selection.ok_or_else(coverage_failure)?,
-                    limits,
                     &mut result,
                 )
                 .await?
@@ -217,47 +191,19 @@ impl RiftMcp {
         configuration: &rift_protocol::configuration::GlobalConfiguration,
         mut request: ExactSymbolParams,
         mut selected: ExactSymbolResult,
-        limits: GraphLimits,
         result: &mut ExactFacts,
     ) -> Result<Option<SearchUnavailable>, RiftError> {
         let id = request.fqdn.clone();
         let revision = request.revision.clone().ok_or_else(coverage_failure)?;
         request.max_results = rift_protocol::read::SYNTAX_MAX_RESULTS;
         let client = self.global.client(configuration).await?;
-        let mut remaining_bytes = limits.literal_bytes_max();
-        for _ in 0..SYNTAX_ELEMENT_PAGES_MAX {
+        loop {
             let page =
                 crate::global::source_syntax_page(&client, &selected, &mut result.publication)
                     .await?;
             if page.revision != revision || page.fqdn != id {
                 return Ok(Some(unavailable(SymbolUnavailableReason::ViewContext)));
             }
-            if page.warnings.iter().any(|warning| {
-                matches!(
-                    warning,
-                    ReadWarning::SourceUnavailable { .. } | ReadWarning::ObjectUnavailable(_)
-                )
-            }) {
-                return Ok(Some(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::NoResultsFound,
-                    view: None,
-                    warnings: page.warnings,
-                }));
-            }
-            // A producer bound on the contribution page leaves the kinds it returned standing.
-            if page
-                .warnings
-                .iter()
-                .any(|warning| matches!(warning, ReadWarning::ResultsTruncated { .. }))
-            {
-                result.partial = true;
-                record_contribution_cut("results_max");
-            }
-            let Ok(encoded) = crate::proxy::encode_bounded(&page, remaining_bytes) else {
-                result.cut("literal_bytes_max");
-                return Ok(None);
-            };
-            remaining_bytes -= encoded.len();
             result.kinds.extend(
                 page.declarations
                     .into_iter()
@@ -278,20 +224,7 @@ impl RiftMcp {
             }
             selected = answer.value;
         }
-        result.cut("syntax_element_pages_max");
-        Ok(None)
     }
-}
-
-/// Writes the one record naming the bound that ended a package contribution acquisition: the
-/// syntax kinds read before it stand with explicit partial coverage.
-fn record_contribution_cut(bound: &'static str) {
-    rift_tracing::warn!(
-        component = "search",
-        operation = "search.graph.acquire",
-        bound = bound,
-        "a package contribution acquisition reached a bound; the answer holds the kinds it read"
-    );
 }
 
 pub(super) fn exact_request(

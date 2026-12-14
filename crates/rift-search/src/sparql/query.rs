@@ -103,45 +103,6 @@ impl GraphQuery {
         self
     }
 
-    /// Whether each row this SELECT returns from partially covered facts still holds.
-    ///
-    /// Joins, property paths, projections, ordering, distinct, slicing, and filters or
-    /// bindings over one row's values only keep or combine rows the covered facts support, so
-    /// every returned row stands. Anything else - an `OPTIONAL`, a negation, an `EXISTS`, an aggregate - can
-    /// answer differently once the missing facts join, so such a query needs complete coverage.
-    #[must_use]
-    pub fn admits_partial_rows(&self) -> bool {
-        use spargebra::algebra::QueryExpression;
-
-        let Query::Select(query) = self.query() else {
-            return false;
-        };
-        let row_expressions_only = self.admission().embedded_patterns == 0;
-        let mut pending = vec![&query.expression];
-        // Admission bounds the number and depth of patterns inspected here.
-        while let Some(expression) = pending.pop() {
-            match expression {
-                QueryExpression::Bgp { .. } | QueryExpression::Path { .. } => {}
-                QueryExpression::Filter { inner, .. } | QueryExpression::Extend { inner, .. }
-                    if row_expressions_only =>
-                {
-                    pending.push(inner);
-                }
-                QueryExpression::Join { left, right } => {
-                    pending.extend([left.as_ref(), right.as_ref()]);
-                }
-                QueryExpression::Project { inner, .. }
-                | QueryExpression::Graph { inner, .. }
-                | QueryExpression::OrderBy { inner, .. }
-                | QueryExpression::Distinct { inner, .. }
-                | QueryExpression::Reduced { inner, .. }
-                | QueryExpression::Slice { inner, .. } => pending.push(inner),
-                _ => return false,
-            }
-        }
-        true
-    }
-
     /// Whether evaluation requires code facts outside its retrieval services.
     #[must_use]
     pub const fn reads_base(&self) -> bool {
@@ -334,76 +295,6 @@ mod tests {
                 GraphQuery::parse(text, &GraphLimits::default()).is_ok(),
                 "query must be admitted: {text}"
             );
-        }
-    }
-
-    #[test]
-    fn projected_ask_can_be_decided_by_one_witness() {
-        let limits = GraphLimits::default();
-        let cases = [
-            ("ASK { <urn:caller> :calls <urn:callee> }", true),
-            (
-                "ASK { <urn:caller> :calls ?callee . ?callee :name 'leaf' }",
-                true,
-            ),
-            ("ASK { <urn:caller> :calls+ ?callee }", true),
-            (
-                "ASK { <urn:caller> :calls ?callee FILTER(?callee IN (<urn:leaf>, <urn:other>)) }",
-                true,
-            ),
-            (
-                "ASK { <urn:caller> :name 'caller' FILTER NOT EXISTS { <urn:caller> :calls ?callee } }",
-                false,
-            ),
-            (
-                "ASK { { SELECT ?callee { <urn:caller> :calls ?callee } LIMIT 1 OFFSET 1 } }",
-                false,
-            ),
-            (
-                "SELECT ?callee { <urn:caller> :calls ?callee } ORDER BY ?callee LIMIT 1",
-                false,
-            ),
-        ];
-        for (text, expected) in cases {
-            let query = GraphQuery::parse(text, &limits).expect("valid query");
-            assert_eq!(query.admits_partial_witness(), expected, "{text}");
-        }
-    }
-
-    #[test]
-    fn a_select_that_only_joins_projects_orders_or_slices_admits_partial_rows() {
-        let limits = GraphLimits::default();
-        let cases = [
-            ("SELECT ?s WHERE { ?s a :Symbol }", true),
-            ("SELECT ?s ?t WHERE { ?s :calls ?t }", true),
-            ("SELECT ?s ?t WHERE { ?s :reads|:writes ?t }", true),
-            ("SELECT ?s ?t WHERE { ?s :calls+ ?t }", true),
-            (
-                "SELECT DISTINCT ?name WHERE { ?s :calls ?t . ?t :name ?name } ORDER BY ?name LIMIT 2",
-                true,
-            ),
-            (
-                "SELECT ?s WHERE { ?s a :Symbol; :name ?name FILTER(STRSTARTS(?name, 'a')) }",
-                true,
-            ),
-            ("SELECT (COUNT(?t) AS ?n) WHERE { ?s :calls ?t }", false),
-            (
-                "SELECT ?s WHERE { ?s a :Symbol FILTER EXISTS { ?s :calls ?t } }",
-                false,
-            ),
-            (
-                "SELECT ?s WHERE { ?s a :Symbol FILTER NOT EXISTS { ?caller :calls ?s } }",
-                false,
-            ),
-            (
-                "SELECT ?s ?t WHERE { ?s a :Symbol OPTIONAL { ?s :calls ?t } }",
-                false,
-            ),
-            ("ASK { ?s :calls ?t }", false),
-        ];
-        for (text, expected) in cases {
-            let query = GraphQuery::parse(text, &limits).expect("valid query");
-            assert_eq!(query.admits_partial_rows(), expected, "{text}");
         }
     }
 

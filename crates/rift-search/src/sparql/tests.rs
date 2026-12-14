@@ -1065,7 +1065,6 @@ fn anchored_usage_acquisition_selects_a_single_local_call_kind() {
         assert_eq!(selection.depth, Some(1));
         assert_eq!(selection.seed.as_str(), anchor);
         assert!(selection.occurrences.is_some());
-        assert!(query.admits_partial_rows(), "{text}");
     }
     let patterns = format!(r#"<{PARSE}> :usages ?usage . ?usage :kind "calls" ."#);
     let tight = GraphLimits::builder()
@@ -1076,7 +1075,7 @@ fn anchored_usage_acquisition_selects_a_single_local_call_kind() {
     assert!(structure_refusal(&capped, &tight).contains("2 patterns"));
     let aggregate = format!("SELECT (COUNT(?usage) AS ?count) {{ {patterns} }}");
     let query = GraphQuery::parse(&aggregate, &limits).expect("aggregate usage query");
-    assert!(!query.admits_partial_rows(), "{aggregate}");
+    assert!(query.adjacency_selection().is_some(), "{aggregate}");
 }
 
 #[test]

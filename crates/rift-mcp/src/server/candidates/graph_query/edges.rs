@@ -109,11 +109,6 @@ impl AcquiredAdjacency {
         Ok(())
     }
 
-    /// Whether part of a whole inventory is missing while every acquired fact stands.
-    pub(super) const fn is_partial(&self) -> bool {
-        self.partial
-    }
-
     fn capture_edge_inventory(
         &mut self,
         reads: &rift_server::ReadService,
@@ -134,8 +129,6 @@ impl AcquiredAdjacency {
                 self.warnings.push(warning);
             }
         }
-        // Captures without identities are left out of the inventory: its rows stand, but an
-        // absence or an aggregate over it is no claim the inventory can make.
         self.partial |= !reads.edge_identities_complete();
         self.captured_inventory = Some(required);
         Ok(())
@@ -219,12 +212,6 @@ impl AcquiredAdjacency {
 
     pub(super) const fn is_incomplete(&self) -> bool {
         self.incomplete
-    }
-
-    /// Whether the read is incomplete or left part of an inventory out: either way an
-    /// absence or an aggregate over it is no claim the acquired facts make.
-    pub(super) const fn leaves_facts_out(&self) -> bool {
-        self.incomplete || self.partial
     }
 
     pub(super) const fn remote_view(&self) -> Option<&CapturedView> {

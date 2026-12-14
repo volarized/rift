@@ -187,7 +187,7 @@ async fn beacon_lookup(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
 ) -> TestResult<serde_json::Value> {
     await_workspace_ready(client).await?;
-    await_search_population(client, &ranked_symbol("beacon")?).await
+    proxied_call(client, "search", &ranked_symbol("beacon")?).await
 }
 
 fn assert_beacon(lookup: &serde_json::Value) {
@@ -302,7 +302,7 @@ async fn repository_workspace_reads(
         .as_str()
         .ok_or("map carries its revision")?
         .to_owned();
-    let lookup = await_search_population(client, &ranked_symbol(name)?)
+    let lookup = proxied_call(client, "search", &ranked_symbol(name)?)
         .await
         .map_err(|error| format!("positive search: {error:?}"))?;
     assert_eq!(
@@ -313,7 +313,7 @@ async fn repository_workspace_reads(
         .iter()
         .find(|other| **other != name)
         .ok_or("fixture has another symbol")?;
-    let absent = await_search_population(client, &ranked_symbol(other)?)
+    let absent = proxied_call(client, "search", &ranked_symbol(other)?)
         .await
         .map_err(|error| format!("negative search: {error:?}"))?;
     assert!(
@@ -323,7 +323,7 @@ async fn repository_workspace_reads(
             .is_empty(),
         "{absent}"
     );
-    let search = await_search_population(client, &ranked_symbol(name)?)
+    let search = proxied_call(client, "search", &ranked_symbol(name)?)
         .await
         .map_err(|error| format!("search: {error:?}"))?;
     assert!(
@@ -595,7 +595,7 @@ async fn repository_foreground_routes_four_linked_workspaces_and_restarts_change
     let changed = fs::read_to_string(main.path().join("rift.toml"))?
         .replace("[server]\n", "[server]\nnum_workers = 2\n");
     fs::write(main.path().join("rift.toml"), &changed)?;
-    let pinned = await_search_population(&clients[3], &ranked_symbol("quartz")?)
+    let pinned = proxied_call(&clients[3], "search", &ranked_symbol("quartz")?)
         .await
         .map_err(|error| format!("workspace quartz after settings change search: {error:?}"))?;
     assert_eq!(
@@ -859,7 +859,7 @@ async fn all_and_text_proxies_share_one_server_and_keep_their_own_shape() -> Tes
     let (all, text) = (all?, text?);
     let (all_tools, text_tools) = (listed_tools(&all).await?, listed_tools(&text).await?);
     await_workspace_ready(&all).await?;
-    await_search_population(&all, &ranked_symbol("beacon")?).await?;
+    proxied_call(&all, "search", &ranked_symbol("beacon")?).await?;
     let (all_result, text_result) = tokio::join!(beacon_result(&all), beacon_result(&text));
     let (all_result, text_result) = (all_result?, text_result?);
     assert_all_shape(&all_tools, &all_result);
@@ -894,43 +894,20 @@ async fn all_and_text_proxies_share_one_server_and_keep_their_own_shape() -> Tes
 
 /// Most polls of a search before the lexical population pass has landed.
 const SEARCH_POPULATION_POLLS_MAX: usize = 60;
-const COMMIT_POPULATION_TIMEOUT_SECONDS: u64 = 30;
-const COMMIT_POPULATION_POLL_MILLISECONDS: u64 = 50;
 
-/// Reads a search after its lexical commit has landed and its captured index is current.
-async fn await_search_population(
-    client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
-    request: &serde_json::Value,
-) -> TestResult<serde_json::Value> {
-    for _poll in 0..SEARCH_POPULATION_POLLS_MAX {
-        let answer = proxied_call(client, "search", request).await?;
-        if answer["reason"] != "index_preparing" {
-            return Ok(answer);
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    Err("the lexical pass never settled for the search".into())
-}
-
-/// Waits until the fixture's background history fill indexes its second commit.
+/// Reads the fixture's selected commits after the shared history readiness gate.
 async fn await_commit_population(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
 ) -> TestResult {
     let request = json!({"query":"SELECT ?hit { SERVICE :search { ?hit :target 'commit'; :query 'witness' } }"});
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_secs(COMMIT_POPULATION_TIMEOUT_SECONDS);
-    loop {
-        let answer = proxied_call(client, "search", &request).await?;
-        if answer["answer"]["bindings"]
-            .as_array()
-            .is_some_and(|hits| !hits.is_empty())
-        {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("the history store did not answer commit search: {answer}").into());
-        }
-        tokio::time::sleep(Duration::from_millis(COMMIT_POPULATION_POLL_MILLISECONDS)).await;
+    let answer = proxied_call(client, "search", &request).await?;
+    if answer["answer"]["bindings"]
+        .as_array()
+        .is_some_and(|hits| !hits.is_empty())
+    {
+        Ok(())
+    } else {
+        Err(format!("the history store did not answer commit search: {answer}").into())
     }
 }
 
@@ -1011,7 +988,7 @@ async fn both_proxies_write_the_same_text_and_continue_retained_pages() -> TestR
         let mut request = initial_request;
         loop {
             if name == "search"
-                && let Err(error) = await_search_population(&all, &request).await
+                && let Err(error) = proxied_call(&all, "search", &request).await
             {
                 // XFAIL: https://github.com/volarized/rift/issues/583
                 // Only this traversal refusal with the recorded upstream panic is expected.
@@ -1085,8 +1062,9 @@ async fn await_surface_population(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
 ) -> TestResult {
     await_workspace_ready(client).await?;
-    await_search_population(
+    proxied_call(
         client,
+        "search",
         &serde_json::to_value(workspace_client::query::declaration("beacon", "lib.rs"))?,
     )
     .await?;

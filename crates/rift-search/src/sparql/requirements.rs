@@ -120,35 +120,6 @@ impl GraphQuery {
             .then_some(SymbolSelection::All)
     }
 
-    /// Whether a positive witness alone establishes this ASK answer.
-    #[must_use]
-    pub fn admits_partial_witness(&self) -> bool {
-        let Query::Ask(query) = self.query() else {
-            return false;
-        };
-        let mut pending = vec![&query.expression];
-        // The admitted graph pattern depth and join count bound this walk.
-        while let Some(expression) = pending.pop() {
-            match expression {
-                QueryExpression::Bgp { .. } | QueryExpression::Path { .. } => {}
-                QueryExpression::Project { inner, .. } => pending.push(inner),
-                QueryExpression::Filter { inner, .. }
-                    if self.admission().embedded_patterns == 0 =>
-                {
-                    // A scalar predicate on a witnessed binding cannot depend on
-                    // missing graph facts. EXISTS and NOT EXISTS are excluded.
-                    pending.push(inner);
-                }
-                QueryExpression::Join { left, right } => {
-                    pending.push(left);
-                    pending.push(right);
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-
     /// Proves the parsed expression can be evaluated using symbol facts alone.
     ///
     /// An expression that may inspect other facts requires the full acquisition path.

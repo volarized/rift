@@ -447,26 +447,35 @@ async fn profile_engine_references_keep_original_declarations_and_callers() -> T
         (caller.clone(), 1, 7),
         (lib.clone(), 0, 7),
     ];
+    let deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_millis(
+            rift_protocol::configuration::ServerConfiguration::default()
+                .readiness_timeout
+                .milliseconds(),
+        );
     let answers = pool
         .engine_by_key(&key)
         .ok_or("configured Rust engine missing")?
-        .request(|session| {
-            let inputs = inputs.clone();
-            Box::pin(async move {
-                let mut answers = Vec::new();
-                for (uri, line, character) in inputs {
-                    let path = rift_core::ProjectPath::new(
-                        uri.rsplit('/').next().expect("controlled file URI"),
-                    )?;
-                    let position = serde_json::from_value(json!({
-                        "line": line, "character": character,
-                    }))
-                    .expect("controlled reference position");
-                    answers.push(session.references(&path, position).await?);
-                }
-                Ok(answers)
-            })
-        })
+        .request(
+            |session| {
+                let inputs = inputs.clone();
+                Box::pin(async move {
+                    let mut answers = Vec::new();
+                    for (uri, line, character) in inputs {
+                        let path = rift_core::ProjectPath::new(
+                            uri.rsplit('/').next().expect("controlled file URI"),
+                        )?;
+                        let position = serde_json::from_value(json!({
+                            "line": line, "character": character,
+                        }))
+                        .expect("controlled reference position");
+                        answers.push(session.references(&path, position).await?);
+                    }
+                    Ok(answers)
+                })
+            },
+            deadline,
+        )
         .await;
     pool.shutdown().await;
     let answers = serde_json::to_value(answers?)?;

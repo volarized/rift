@@ -16,45 +16,24 @@ use harness::{
 use serde_json::json;
 use std::time::Duration;
 
-/// Calls `search` until the expected content hit appears.
-///
-/// Workspace map readiness covers local file preparation. The lexical lane commits its
-/// initial write behind that publication. The expected content hit proves that the
-/// store has indexed the file.
-///
-/// # Errors
-///
-/// Returns an error if the store does not rank the answer after 60 polling delays and up
-/// to 60 follow-up requests. The 50 ms delays total at most three seconds; request time
-/// is additional. Each proxied call allows up to eight attempts, each with a 45-second
-/// timeout.
+/// Reads the expected content hit through `search`.
+/// The expected content hit is served after the shared readiness gate.
 async fn search_after_population(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
     arguments: &serde_json::Value,
     expected_path: &str,
 ) -> TestResult<serde_json::Value> {
-    const SEARCH_TIER_ATTEMPTS_MAX: usize = 60;
-    const SEARCH_TIER_POLL: Duration = Duration::from_millis(50);
-
-    let query = arguments["query"].as_str().unwrap_or("<missing query>");
-    let mut answer = proxied_call(client, "search", arguments).await?;
-    for _attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
-        let bindings = answer["answer"]["bindings"].as_array();
-        let found = bindings.is_some_and(|rows| {
-            rows.iter().any(|row| {
-                row["path"]["value"] == expected_path && row["matched_by"]["value"] == "content"
-            })
-        });
-        if found || (bindings.is_none() && answer["reason"] != "index_preparing") {
-            return Ok(answer);
-        }
-        tokio::time::sleep(SEARCH_TIER_POLL).await;
-        answer = proxied_call(client, "search", arguments).await?;
+    let answer = proxied_call(client, "search", arguments).await?;
+    let found = answer["answer"]["bindings"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row["path"]["value"] == expected_path && row["matched_by"]["value"] == "content"
+        })
+    });
+    if found {
+        Ok(answer)
+    } else {
+        Err(format!("search did not return a content hit for {expected_path}: {answer:#}").into())
     }
-    Err(format!(
-        "search did not return a content hit for {expected_path} from query {query}. Last answer: {answer:#}"
-    )
-    .into())
 }
 
 // Defect 7 - `TextFileInclusion::includes` matched `path.extension()`, which

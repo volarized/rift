@@ -1774,62 +1774,39 @@ pub(crate) fn resource_json(
     Ok(serde_json::from_str(body)?)
 }
 
-/// Waits for a complete captured local graph through the public search route.
+/// Reads a captured local graph through the public readiness gate.
 pub(crate) async fn await_workspace_ready(client: &RunningService<RoleClient, ()>) -> TestResult {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let arguments = serde_json::json!({"query": "ASK { ?subject a :Symbol }"});
-    loop {
-        let result =
-            tokio::time::timeout_at(deadline, proxied_result(client, "search", &arguments))
-                .await??;
-        if result.is_error == Some(true) {
-            return Err(format!(
-                "graph readiness probe failed: {}",
-                tool_failure(&result)?.text
-            )
-            .into());
-        }
-        let preparing = match &result.structured_content {
-            Some(body) if body["reason"] == "index_preparing" => true,
-            Some(body) if body["answer"]["value"].is_boolean() => false,
-            None => {
-                let lines = result
-                    .content
-                    .first()
-                    .and_then(|block| block.as_text())
-                    .map(|block| block.text.lines().collect::<Vec<_>>());
-                match lines.as_deref() {
-                    Some([line, ..])
-                        if line.starts_with("unavailable | indexing is in progress")
-                            || line.starts_with("Indexing in progress,") =>
-                    {
-                        true
-                    }
-                    Some(
-                        [
-                            "row 1 | page 1/1",
-                            "",
-                            "| result |",
-                            "| ------ |",
-                            "| true   |" | "| false  |",
-                        ],
-                    ) => false,
-                    _ => {
-                        return Err(
-                            format!("unexpected text graph readiness probe: {result:?}").into()
-                        );
-                    }
-                }
-            }
-            Some(body) => return Err(format!("unexpected graph readiness probe: {body}").into()),
-        };
-        if !preparing {
+    let result = proxied_result(client, "search", &arguments).await?;
+    if result.is_error == Some(true) {
+        return Err(format!(
+            "graph readiness probe failed: {}",
+            tool_failure(&result)?.text
+        )
+        .into());
+    }
+    if let Some(body) = &result.structured_content {
+        if body["answer"]["value"].is_boolean() {
             return Ok(());
         }
-        if tokio::time::Instant::now() >= deadline {
-            return Err("workspace graph remained in preparation".into());
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        return Err(format!("unexpected graph readiness probe: {body}").into());
+    }
+    let lines = result
+        .content
+        .first()
+        .and_then(|block| block.as_text())
+        .map(|block| block.text.lines().collect::<Vec<_>>());
+    match lines.as_deref() {
+        Some(
+            [
+                "row 1 | page 1/1",
+                "",
+                "| result |",
+                "| ------ |",
+                "| true   |" | "| false  |",
+            ],
+        ) => Ok(()),
+        _ => Err(format!("unexpected text graph readiness probe: {result:?}").into()),
     }
 }
 

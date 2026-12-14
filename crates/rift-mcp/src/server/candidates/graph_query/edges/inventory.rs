@@ -785,6 +785,9 @@ impl EngineCoverage {
                 }
             }
             Ok(None) => {}
+            Err(error) if error.slug() == rift_error::errors::server::read_unavailable::SLUG => {
+                return Err(error);
+            }
             Err(error) => {
                 read.partial = true;
                 read.extend_warnings([ReadWarning::EngineAnalysisUnavailable {

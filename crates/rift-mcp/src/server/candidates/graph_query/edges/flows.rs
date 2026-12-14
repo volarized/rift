@@ -293,7 +293,7 @@ pub(in super::super) fn stored_flows(
     to: &rift_protocol::read::SymbolFqdn,
     limit: usize,
     warnings: &mut Vec<ReadWarning>,
-) -> Result<Vec<Flow>, RiftError> {
+) -> Vec<Flow> {
     let store = reads.edges();
     let acquired = stored_acquisition(from, to, store.is_complete(), |subject, direction| {
         let records = match direction {
@@ -372,24 +372,16 @@ impl AcquiredFlows {
         to: &rift_protocol::read::SymbolFqdn,
         limit: usize,
         warnings: &mut Vec<ReadWarning>,
-    ) -> Result<Vec<Flow>, RiftError> {
-        let limited = self.partial || self.request_limit;
-        let (flows, _) = self.finish(usize::MAX, warnings);
-        let incomplete = limited || !flows.cuts.is_empty();
-        let between = flows_between(&flows, from, to, limit);
-        // An incomplete walk that found no flow cannot say there is none; flows it found
-        // answer with the coverage warnings `finish` attached.
-        if between.is_empty() && incomplete {
-            return Err(coverage_failure());
-        }
-        Ok(between)
+    ) -> Vec<Flow> {
+        let flows = self.finish(usize::MAX, warnings);
+        flows_between(&flows, from, to, limit)
     }
 
     pub(in super::super) fn finish(
         self,
         limit: usize,
         warnings: &mut Vec<ReadWarning>,
-    ) -> (QueryFlows, bool) {
+    ) -> QueryFlows {
         let flows = rift_tracing::traced!(component = "search", operation = "search.flows.rank", {
             self.discovery.finish(limit)
         });
@@ -428,7 +420,7 @@ impl AcquiredFlows {
             cuts = ?flows.cuts,
             "flow paths ranked"
         );
-        (flows, self.partial)
+        flows
     }
 }
 
@@ -448,7 +440,6 @@ fn cut_name(cut: FlowCut) -> &'static str {
 mod tests {
     use std::collections::BTreeSet;
 
-    use rift_error::errors;
     use rift_protocol::mcp_flows::{Flow, FlowStep};
     use rift_protocol::read::{EdgeKind, HopDirection, ReadWarning, SymbolFqdn};
 
@@ -507,23 +498,11 @@ mod tests {
         }
     }
 
-    fn assert_coverage_refusal(answer: Result<Vec<Flow>, rift_error::RiftError>) -> TestResult {
-        let Err(error) = answer else {
-            return Err(format!("an empty incomplete walk must refuse: {answer:?}").into());
-        };
-        assert_eq!(
-            error.slug(),
-            errors::server::search_coverage_unavailable::SLUG,
-            "{error:?}"
-        );
-        Ok(())
-    }
-
     #[test]
     fn stored_flows_from_an_incomplete_store_return_found_flows_with_a_warning() -> TestResult {
         let (caller, leaf) = (symbol("caller")?, symbol("leaf")?);
         let mut warnings = Vec::new();
-        let flows = walk(&caller, &leaf, false, true).between(&caller, &leaf, 8, &mut warnings)?;
+        let flows = walk(&caller, &leaf, false, true).between(&caller, &leaf, 8, &mut warnings);
         assert_eq!(flows, vec![direct(&caller, &leaf, EdgeKind::Calls)]);
         assert!(
             warnings
@@ -535,21 +514,10 @@ mod tests {
     }
 
     #[test]
-    fn stored_flows_from_an_incomplete_store_refuse_an_empty_walk() -> TestResult {
-        let (caller, leaf) = (symbol("caller")?, symbol("leaf")?);
-        assert_coverage_refusal(walk(&caller, &leaf, false, false).between(
-            &caller,
-            &leaf,
-            8,
-            &mut Vec::new(),
-        ))
-    }
-
-    #[test]
     fn a_complete_empty_flow_walk_answers_no_flow() -> TestResult {
         let (caller, leaf) = (symbol("caller")?, symbol("leaf")?);
         let mut warnings = Vec::new();
-        let flows = walk(&caller, &leaf, true, false).between(&caller, &leaf, 8, &mut warnings)?;
+        let flows = walk(&caller, &leaf, true, false).between(&caller, &leaf, 8, &mut warnings);
         assert!(flows.is_empty());
         assert!(warnings.is_empty(), "{warnings:?}");
         Ok(())
@@ -561,7 +529,7 @@ mod tests {
         let mut limited = walk(&caller, &leaf, true, true);
         limited.request_limit = true;
         let mut warnings = Vec::new();
-        let flows = limited.between(&caller, &leaf, 8, &mut warnings)?;
+        let flows = limited.between(&caller, &leaf, 8, &mut warnings);
         assert_eq!(flows, vec![direct(&caller, &leaf, EdgeKind::Calls)]);
         assert!(
             warnings
@@ -573,14 +541,6 @@ mod tests {
     }
 
     #[test]
-    fn a_request_limited_empty_flow_walk_refuses() -> TestResult {
-        let (caller, leaf) = (symbol("caller")?, symbol("leaf")?);
-        let mut limited = walk(&caller, &leaf, true, false);
-        limited.request_limit = true;
-        assert_coverage_refusal(limited.between(&caller, &leaf, 8, &mut Vec::new()))
-    }
-
-    #[test]
     fn a_stored_flow_step_carries_the_kind_of_its_stored_edge() -> TestResult {
         let (caller, leaf) = (symbol("caller")?, symbol("leaf")?);
         let flows = walk_over(&caller, &leaf, true, Some(EdgeKind::Constructs)).between(
@@ -588,7 +548,7 @@ mod tests {
             &leaf,
             8,
             &mut Vec::new(),
-        )?;
+        );
         assert_eq!(flows, vec![direct(&caller, &leaf, EdgeKind::Constructs)]);
         Ok(())
     }

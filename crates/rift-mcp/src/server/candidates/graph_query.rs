@@ -16,7 +16,6 @@ use rift_search::sparql::{
     AdjacencySelection, GraphDataset, GraphFact, GraphLimits, GraphQuery, QueryAnswerProjection,
     QueryCancellation, SemanticInventory,
 };
-use rift_server::InventoryCoverage;
 
 use super::{RiftMcp, read_failure};
 use crate::output::{Json, QueryDisplay, QueryOutput, ToolFailure};
@@ -71,7 +70,7 @@ impl RiftMcp {
                     reads.accept_revision(params.revision.as_ref())?;
                     let mut warnings = Vec::new();
                     let flows =
-                        edges::stored_flows(reads, &params.from, &params.to, limit, &mut warnings)?;
+                        edges::stored_flows(reads, &params.from, &params.to, limit, &mut warnings);
                     Ok(FlowsResult {
                         revision: reads.served_revision()?,
                         flows,
@@ -108,9 +107,7 @@ impl RiftMcp {
             .map_err(read_failure)?;
         acquisition.validate().await.map_err(read_failure)?;
         let mut warnings = Vec::new();
-        let flows = acquired
-            .between(&params.from, &params.to, limit, &mut warnings)
-            .map_err(read_failure)?;
+        let flows = acquired.between(&params.from, &params.to, limit, &mut warnings);
         warnings.extend(resolved.stale.clone());
         warnings.extend(resolved.context_pending.clone());
         Ok(FlowsResult {
@@ -307,7 +304,7 @@ impl RiftMcp {
         };
         let mut exact = match tokio::time::timeout_at(
             deadline.at(),
-            Box::pin(self.acquire_exact_graph(&resolved, query, limits, requested_revision)),
+            Box::pin(self.acquire_exact_graph(&resolved, query, requested_revision)),
         )
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
@@ -372,11 +369,10 @@ impl RiftMcp {
         let mut retrieved = Vec::new();
         let mut acquisition = FlowAcquisition::new(self, resolved, limits, deadline);
         for selection in query.retrieval_requests() {
-            let (result, publication) =
-                match Box::pin(self.query_retrieval(selection, limits)).await? {
-                    Ok(result) => result,
-                    Err(reason) => return Ok(Err(reason)),
-                };
+            let (result, publication) = match Box::pin(self.query_retrieval(selection)).await? {
+                Ok(result) => result,
+                Err(reason) => return Ok(Err(reason)),
+            };
             let flows = if let Some(limit) = selection.flow_limit {
                 let ranked = result.as_ref();
                 let ranked_rows = ranked.results.len();
@@ -539,35 +535,21 @@ fn accept_acquired_publications(
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProjectedRetrievals {
-    Complete,
-    Partial,
-    Unavailable,
-}
-
 fn project_retrievals(
     query: &GraphQuery,
     retrieved: &mut [AcquiredRetrieval],
     dataset: &mut rift_search::sparql::GraphDatasetBuilder,
     warnings: &mut Vec<ReadWarning>,
-) -> Result<ProjectedRetrievals, RiftError> {
-    let mut coverage = ProjectedRetrievals::Complete;
+) -> Result<(), RiftError> {
     for (selection, entry) in query.retrieval_requests().iter().zip(retrieved) {
         let Some((limit, flows)) = entry.flows.take() else {
             dataset.insert_retrieval(selection, &entry.result)?;
             continue;
         };
-        let (flows, partial) = flows.finish(limit, warnings);
-        if partial {
-            if flows.paths.is_empty() || !query.admits_partial_rows() {
-                return Ok(ProjectedRetrievals::Unavailable);
-            }
-            coverage = ProjectedRetrievals::Partial;
-        }
+        let flows = flows.finish(limit, warnings);
         dataset.insert_flows(selection, &flows)?;
     }
-    Ok(coverage)
+    Ok(())
 }
 
 fn project_local_endpoints(
@@ -612,17 +594,15 @@ fn project_semantic_inventory(
     dataset: &mut rift_search::sparql::GraphDatasetBuilder,
     cancellation: &QueryCancellation,
     deadline: RequestDeadline,
-) -> Result<InventoryCoverage, RiftError> {
-    let coverage = if required.symbols {
+) -> Result<(), RiftError> {
+    if required.symbols {
         input.project_symbols(
             rift_search::sparql::SymbolSelection::All,
             dataset,
             cancellation,
             deadline.at().into_std(),
-        )?
-    } else {
-        InventoryCoverage::Complete
-    };
+        )?;
+    }
     acquired.project_captured_inventory(dataset, input, reads, cancellation, deadline)?;
     acquired.project_local(
         dataset,
@@ -636,11 +616,7 @@ fn project_semantic_inventory(
         required.occurrences,
         reads.dependency_context(),
     )?;
-    Ok(if acquired.is_partial() {
-        InventoryCoverage::Partial
-    } else {
-        coverage
-    })
+    Ok(())
 }
 
 /// Whether a symbol selection reads the captured inventory rather than one identity.
@@ -678,15 +654,14 @@ struct InventoryProjection<'read> {
     exact: Option<&'read exact::ExactFacts>,
 }
 
-/// Projects the local facts a query without an adjacency selection reads. Returns the
-/// inventory's coverage when the projection read the captured inventory rather than one
-/// exact selection or identity.
+/// Projects the local facts a query without an adjacency selection reads. Returns whether
+/// the projection read the captured inventory rather than one exact identity.
 fn project_inventory(
     projection: InventoryProjection<'_>,
     dataset: &mut rift_search::sparql::GraphDatasetBuilder,
     cancellation: &QueryCancellation,
     deadline: RequestDeadline,
-) -> Result<Option<InventoryCoverage>, RiftError> {
+) -> Result<bool, RiftError> {
     let InventoryProjection {
         query,
         input,
@@ -705,11 +680,11 @@ fn project_inventory(
             cancellation,
             deadline,
         )
-        .map(Some);
+        .map(|()| true);
     }
     if let Some(exact) = exact {
         exact.project(dataset)?;
-        return Ok(None);
+        return Ok(false);
     }
     if let Some(selection) = query.history_selection() {
         input.project_history(
@@ -719,33 +694,23 @@ fn project_inventory(
             cancellation,
             deadline.at().into_std(),
         )?;
-        return Ok(reads_inventory(selection).then_some(InventoryCoverage::Complete));
+        return Ok(reads_inventory(selection));
     }
     if let Some(selection) = query.syntax_element_selection() {
-        let coverage = input.project_syntax_elements(
+        input.project_syntax_elements(
             reads,
             selection,
             dataset,
             cancellation,
             deadline.at().into_std(),
         )?;
-        return Ok(reads_inventory(selection.symbols).then_some(coverage));
+        return Ok(reads_inventory(selection.symbols));
     }
     if let Some(selection) = query.symbol_selection() {
-        let coverage =
-            input.project_symbols(selection, dataset, cancellation, deadline.at().into_std())?;
-        return Ok(reads_inventory(selection).then_some(coverage));
+        input.project_symbols(selection, dataset, cancellation, deadline.at().into_std())?;
+        return Ok(reads_inventory(selection));
     }
-    Ok(None)
-}
-
-/// Whether an answer claims an absence: no rows, no triples, or a false `ASK`.
-fn claims_absence(answer: &QueryAnswer) -> bool {
-    match answer {
-        QueryAnswer::Bindings { bindings, .. } => bindings.is_empty(),
-        QueryAnswer::Graph { triples } => triples.is_empty(),
-        QueryAnswer::Boolean { value } => !value,
-    }
+    Ok(false)
 }
 
 fn constrain_provider_expiry<'view>(
@@ -788,12 +753,9 @@ impl AcquiredGraph {
             configuration,
             mut warnings,
         } = self;
-        if !admits_acquired_edges(query, &acquired, &mut warnings) {
-            return Ok(no_results_found(warnings).into());
-        }
+        record_acquired_gaps(&acquired, &mut warnings);
         let input = reads.local_search_view_input()?;
         let mut dataset = local_graph(query, limits, &reads, cancellation)?;
-        let mut inventory = InventoryCoverage::Complete;
         if let Some(selected) = &selected {
             if let Err(error) = acquired.project(
                 &mut dataset,
@@ -830,38 +792,18 @@ impl AcquiredGraph {
                 cancellation,
                 deadline,
             )?;
-            if let Some(read) = inventory_read {
-                inventory = read;
+            if inventory_read {
                 extend_warnings(&mut warnings, input.warnings()?);
             }
         }
-        let coverage = project_retrievals(query, &mut retrieved, &mut dataset, &mut warnings)?;
-        if coverage == ProjectedRetrievals::Unavailable {
-            return Ok(no_results_found(warnings).into());
-        }
-        let partial = exact.as_ref().is_some_and(exact::ExactFacts::is_partial)
-            || acquired.leaves_facts_out()
-            || coverage == ProjectedRetrievals::Partial
-            || inventory == InventoryCoverage::Partial;
-        if partial && !query.admits_partial_rows() && !query.admits_partial_witness() {
-            return Ok(no_results_found(warnings).into());
-        }
+        project_retrievals(query, &mut retrieved, &mut dataset, &mut warnings)?;
         if query.names_local_graph() {
             if selected.is_some() {
                 return Ok(query_unavailable(SymbolUnavailableReason::NoResultsFound).into());
             }
             dataset.publish_local_graph()?;
         }
-        let Some(answer) =
-            evaluate_acquired_query(&dataset.build(), query, cancellation, &acquired)?
-        else {
-            return Ok(no_results_found(warnings).into());
-        };
-        // Over partial coverage an empty answer would claim an absence the missing facts may
-        // contradict, so it refuses with the warnings that name what is missing.
-        if partial && claims_absence(&answer) {
-            return Ok(no_results_found(warnings).into());
-        }
+        let answer = evaluate_acquired_query(&dataset.build(), query, cancellation)?;
         let views = views.get().ok_or_else(retention_failure)?;
         let retention = QueryRetention {
             key,
@@ -877,19 +819,13 @@ impl AcquiredGraph {
     }
 }
 
-fn admits_acquired_edges(
-    query: &GraphQuery,
-    acquired: &AcquiredAdjacency,
-    warnings: &mut Vec<ReadWarning>,
-) -> bool {
-    if !acquired.is_incomplete() {
-        return true;
+fn record_acquired_gaps(acquired: &AcquiredAdjacency, warnings: &mut Vec<ReadWarning>) {
+    if acquired.is_incomplete() {
+        warnings.push(ReadWarning::EdgeCoverageMissing {
+            kinds: Vec::new(),
+            detail: "some selected edges have no established provider facts".to_owned(),
+        });
     }
-    warnings.push(ReadWarning::EdgeCoverageMissing {
-        kinds: Vec::new(),
-        detail: "the selected edge read is incomplete, so edges outside its captured and engine coverage are missing from this answer".to_owned(),
-    });
-    query.admits_partial_rows() || query.admits_partial_witness()
 }
 
 fn local_graph(
@@ -996,14 +932,10 @@ fn evaluate_acquired_query(
     dataset: &GraphDataset,
     query: &GraphQuery,
     cancellation: &QueryCancellation,
-    acquired: &AcquiredAdjacency,
-) -> Result<Option<QueryAnswer>, RiftError> {
+) -> Result<QueryAnswer, RiftError> {
     let mut answer: QueryAnswer = dataset.evaluate(query, cancellation)?.into();
     dataset.annotate_providers(&mut answer)?;
-    Ok((!acquired.is_incomplete()
-        || matches!(answer, QueryAnswer::Boolean { value: true })
-        || (query.admits_partial_rows() && !claims_absence(&answer)))
-    .then_some(answer))
+    Ok(answer)
 }
 
 /// Selects one fixed-size answer page within the accepted response byte bound.
@@ -1102,10 +1034,6 @@ fn unavailable(reason: SymbolUnavailableReason) -> SearchUnavailable {
 
 fn query_unavailable(reason: SymbolUnavailableReason) -> QueryReadResult {
     QueryReadResult::Unavailable(unavailable(reason))
-}
-
-fn no_results_found(warnings: Vec<ReadWarning>) -> QueryReadResult {
-    QueryReadResult::Unavailable(coverage_unavailable(warnings))
 }
 
 fn coverage_unavailable(warnings: Vec<ReadWarning>) -> SearchUnavailable {
@@ -2172,10 +2100,6 @@ mod tests {
                 true,
             ),
             (
-                format!("SELECT ?callee {{ <{ROOT}> :calls ?callee FILTER(?callee != <{A}>) }}"),
-                false,
-            ),
-            (
                 format!("SELECT (COUNT(?callee) AS ?n) {{ <{ROOT}> :calls ?callee }}"),
                 false,
             ),
@@ -2202,15 +2126,18 @@ mod tests {
                     );
                     &answer.warnings
                 }
-                QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason,
-                    warnings,
-                    ..
-                }) if !witnesses => {
-                    assert_eq!(*reason, SymbolUnavailableReason::NoResultsFound);
-                    warnings
+                QueryReadResult::Results(answer) => {
+                    assert!(
+                        matches!(&answer.answer, QueryAnswer::Bindings { bindings, .. }
+                        if matches!(bindings.as_slice(), [row] if matches!(row.get("n"),
+                            Some(rift_protocol::query::RdfTerm::Literal { value, .. }) if value == "1"))),
+                        "{answer:?}"
+                    );
+                    &answer.warnings
                 }
-                other => return Err(format!("unexpected query result: {other:?}").into()),
+                other @ QueryReadResult::Unavailable(_) => {
+                    return Err(format!("unexpected query result: {other:?}").into());
+                }
             };
             assert!(
                 warnings
@@ -2219,7 +2146,7 @@ mod tests {
                 "{response:?}"
             );
         }
-        assert_eq!(requests.lock().await.len(), 3);
+        assert_eq!(requests.lock().await.len(), 2);
         service.abort();
         Ok(())
     }
@@ -2344,41 +2271,21 @@ mod tests {
                 "signature_indices":[],"type_indices":[],"documentation_indices":[]}]
         }]});
         if partial {
-            answer["symbols"][0]["warnings"] =
-                json!([{"code":"results_truncated","results_max":1000}]);
+            answer["symbols"][0]["warnings"] = json!([{"code":"source_unavailable","detail":"one declaration source is unavailable"}]);
         }
         answer
     }
 
     async fn assert_partial_syntax(server: &RiftMcp) -> TestResult {
-        for (text, positive) in [
-            (
-                format!(
-                    "SELECT ?kind {{ ?element a :SyntaxElement; :of <{ROOT}>; :kind ?kind FILTER(?kind = 'identifier') }}"
-                ),
-                true,
+        for text in [
+            format!(
+                "SELECT ?kind {{ ?element a :SyntaxElement; :of <{ROOT}>; :kind ?kind FILTER(?kind = 'identifier') }}"
             ),
-            (
-                format!("ASK {{ ?element a :SyntaxElement; :of <{ROOT}>; :kind 'absent_kind' }}"),
-                false,
+            format!(
+                "SELECT (COUNT(?element) AS ?count) {{ ?element a :SyntaxElement; :of <{ROOT}>; :index ?index }}"
             ),
-            (
-                format!(
-                    "SELECT ?kind {{ ?element a :SyntaxElement; :of <{ROOT}>; :kind ?kind FILTER(?kind = 'absent_kind') }}"
-                ),
-                false,
-            ),
-            (
-                format!(
-                    "SELECT (COUNT(?element) AS ?count) {{ ?element a :SyntaxElement; :of <{ROOT}>; :index ?index }}"
-                ),
-                false,
-            ),
-            (
-                format!(
-                    "SELECT ?index ?parent {{ ?element a :SyntaxElement; :of <{ROOT}>; :index ?index OPTIONAL {{ ?element :parent ?parent_element . ?parent_element :index ?parent }} }}"
-                ),
-                false,
+            format!(
+                "SELECT ?index ?parent {{ ?element a :SyntaxElement; :of <{ROOT}>; :index ?index OPTIONAL {{ ?element :parent ?parent_element . ?parent_element :index ?parent }} }}"
             ),
         ] {
             let answer = server
@@ -2390,23 +2297,12 @@ mod tests {
                 .map_err(|failure| format!("{failure:?}"))?
                 .0
                 .result;
-            if positive {
-                let QueryReadResult::Results(answer) = answer else {
-                    panic!("observed rows remain available: {answer:?}")
-                };
-                assert!(
-                    matches!(answer.answer, QueryAnswer::Bindings { ref bindings, .. } if !bindings.is_empty())
-                );
-                assert!(answer.warnings.iter().any(|warning| matches!(
-                    warning,
-                    rift_protocol::read::ReadWarning::ResultsTruncated { .. }
-                )));
-            } else {
-                assert!(
-                    matches!(answer, QueryReadResult::Unavailable(_)),
-                    "partial syntax cannot certify {text}: {answer:?}"
-                );
-            }
+            let QueryReadResult::Results(answer) = answer else {
+                return Err(format!("captured syntax answers {text}: {answer:?}").into());
+            };
+            assert!(
+                matches!(answer.answer, QueryAnswer::Bindings { ref bindings, .. } if !bindings.is_empty())
+            );
         }
         Ok(())
     }
@@ -2727,49 +2623,6 @@ pub fn beta() {}
 
         assert_eq!(local, Ok(2), "a named local scope reads the project");
         assert_eq!(unnamed, global, "an unnamed scope reads the default");
-        let Err(SearchUnavailable::Unavailable { warnings, .. }) = unnamed else {
-            return Err(format!("expected disabled package facts, received {unnamed:?}").into());
-        };
-        assert!(
-            warnings.contains(&ReadWarning::GlobalAccessDisabled),
-            "{warnings:?}"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn graph_ask_refuses_uncovered_edges() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        crate::server::hermetic_workspace(directory.path(), "")?;
-        std::fs::write(directory.path().join("lib.rs"), "fn alpha() {}\n")?;
-        let root = directory.path().canonicalize()?;
-        let server =
-            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
-        for query in [
-            "ASK { ?a :calls ?b }",
-            "SELECT (COUNT(?usage) AS ?n) FROM <urn:rift:graph:local> { ?symbol :usages ?usage }",
-        ] {
-            let result = server
-                .graph_query(QueryParams {
-                    query: query.to_owned(),
-                    language: QueryLanguage::Sparql,
-                    ..Default::default()
-                })
-                .await
-                .map_err(|failure| format!("{failure:?}"))?
-                .0
-                .result;
-            assert!(
-                matches!(
-                    result,
-                    QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                        reason: SymbolUnavailableReason::NoResultsFound,
-                        ..
-                    })
-                ),
-                "{query}: {result:?}"
-            );
-        }
         Ok(())
     }
 
@@ -2810,33 +2663,6 @@ pub fn beta() {}
             assert!(
                 matches!(&result, QueryReadResult::Results(result)
                     if matches!(&result.answer, QueryAnswer::Boolean { value: true })),
-                "{query}: {result:?}"
-            );
-        }
-        for query in [
-            format!("ASK {{ <{source_symbol}> :calls ?callee . ?callee :name 'decoy' }}"),
-            format!(
-                "ASK {{ <{source_symbol}> :name 'caller' . FILTER NOT EXISTS {{ <{source_symbol}> :calls ?callee . ?callee :name 'decoy' }} }}"
-            ),
-        ] {
-            let result = server
-                .graph_query(QueryParams {
-                    query: query.clone(),
-                    language: QueryLanguage::Sparql,
-                    ..Default::default()
-                })
-                .await
-                .map_err(|failure| format!("{failure:?}"))?
-                .0
-                .result;
-            assert!(
-                matches!(
-                    result,
-                    QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                        reason: SymbolUnavailableReason::NoResultsFound,
-                        ..
-                    })
-                ),
                 "{query}: {result:?}"
             );
         }
