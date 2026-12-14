@@ -319,7 +319,7 @@ async fn jvm_cli_uses_separate_checkpoints_for_syntax_and_compiler() {
     assert!(edited.status.success(), "{:?}", edited.stderr);
     assert!(String::from_utf8_lossy(&edited.stderr).contains("reused=0 collected=1 partial=0"));
     let edited: Value = serde_json::from_slice(&edited.stdout).expect("edited publication");
-    assert_ne!(edited["source_sha256"], compiler["source_sha256"]);
+    assert_ne!(edited["source_identity"], compiler["source_identity"]);
 }
 
 #[cfg(unix)]
@@ -334,6 +334,14 @@ async fn jvm_cli_publishes_compiler_targets_with_candidate_bindings() {
     for path in ["Client.java", "Parser.kt"] {
         std::fs::write(root.path().join(path), "x".repeat(80)).expect("admitted bytes");
     }
+    let identity = rift_core::FileIdentity::Stat(rift_core::FileStat::of(
+        &std::fs::metadata(root.path().join("Parser.kt")).expect("target metadata"),
+    ));
+    batch.observations[0]
+        .target
+        .as_mut()
+        .expect("target")
+        .identity = *rift_core::FileDigest::of_identity(identity).as_bytes();
     std::fs::write(&manifest, json!({
         "producer": "jvm.compiler", "revision": "a".repeat(64), "context": "b".repeat(64), "category": "calls",
         "sources": [

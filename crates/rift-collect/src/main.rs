@@ -14,7 +14,7 @@ use rift_collect::{
     CompilationBindings, CompilerPublication, Error, Inventory, JvmSyntaxCollector, Producer,
     StdioCollector, contract_schema,
 };
-use rift_core::{FileDigest, ProviderId, SourceUnitId};
+use rift_core::{FileDigest, FileIdentity, FileStat, ProviderId, SourceUnitId};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -148,12 +148,17 @@ impl CollectionRun {
             if let Some(gradle) = &mut gradle {
                 gradle.add(unit.clone(), path.canonicalize()?, source.selected);
             }
+            let identity = FileStat::of(&std::fs::metadata(&path)?);
             let text = String::from_utf8(std::fs::read(&path)?)
                 .map_err(|error| Error::Input(error.to_string()))?;
+            if FileStat::of(&std::fs::metadata(&path)?) != identity {
+                return Err(Error::Input("source changed while being captured".into()));
+            }
             if source.selected {
                 selection.push(unit.clone());
             }
             inventory.insert(CollectionSource::new(
+                FileIdentity::Stat(identity),
                 unit,
                 source.revision,
                 source.origin,
@@ -238,7 +243,7 @@ impl CollectionRun {
                             "producer": self.manifest.producer,
                             "revision": self.manifest.revision,
                             "context": context_text,
-                            "source_sha256": source.sha256()
+                            "source_identity": source.identity().as_bytes()
                         }),
                     )?;
                     output.write_all(b"\n")?;

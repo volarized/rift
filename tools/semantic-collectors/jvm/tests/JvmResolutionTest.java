@@ -61,11 +61,27 @@ public final class JvmResolutionTest {
         if (arguments.contains("--kotlin-home")) command.addAll(List.of("--limit-modules=java.se,jdk.compiler,jdk.zipfs,jdk.management", "--sun-misc-unsafe-memory-access=deny", "-Xmx768m"));
         command.addAll(List.of("-cp", System.getProperty("java.class.path"), "JvmCollector"));
         command.addAll(arguments);
+        Path capture = Files.createTempDirectory(paths.getFirst().getParent(), "capture-");
+        var captureSources = paths.stream().map(path -> Map.of("unit", unit(path), "path", path.toString(),
+            "filename", path.getFileName().toString())).toList();
+        Path captureManifest = capture.resolve("sources.json");
+        Files.writeString(captureManifest, CollectorProtocol.JSON.toJson(Map.of("producer", "jvm.compiler", "revision", "a".repeat(64),
+            "context", "b".repeat(64), "category", "calls", "sources", captureSources)));
+        var captured = new ProcessBuilder(java.util.Objects.requireNonNull(System.getenv("RIFT_COLLECT")), "static",
+            captureManifest.toString(), capture.resolve("syntax.sqlite").toString()).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        String captureOutput = new String(captured.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        require(captured.waitFor(30, TimeUnit.SECONDS) && captured.exitValue() == 0, "host captures source identities");
+        var identities = new java.util.HashMap<String, List<Integer>>();
+        for (String line : captureOutput.lines().toList()) {
+            var row = CollectorProtocol.JSON.fromJson(line, com.google.gson.JsonObject.class);
+            identities.put(row.get("unit").getAsString(), row.getAsJsonArray("source_identity").asList().stream()
+                .map(com.google.gson.JsonElement::getAsInt).toList());
+        }
         var sources = new ArrayList<CollectorProtocol.Source>();
         for (int index = 0; index < paths.size(); index++) {
             Path path = paths.get(index);
             String unit = unit(path);
-            sources.add(new CollectorProtocol.Source(unit, path.getFileName().toString(), java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path))), Files.readString(path), java.net.URI.create(unit).getPath().substring("/project/".length())));
+            sources.add(new CollectorProtocol.Source(unit, path.getFileName().toString(), identities.get(unit), Files.readString(path), java.net.URI.create(unit).getPath().substring("/project/".length())));
             if (modules) {
                 if (index > 0) command.addAll(List.of("--source-unit", unit));
                 command.addAll(List.of("--module-source", unit + "=" + path.getParent().getFileName()));

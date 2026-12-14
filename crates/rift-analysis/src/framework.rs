@@ -30,7 +30,7 @@ pub struct ResolvedFramework {
 #[derive(Debug, Default)]
 pub struct FrameworkContext {
     files: BTreeMap<ProjectPath, ResolvedFramework>,
-    digests: BTreeMap<ProjectPath, rift_core::FileDigest>,
+    identities: BTreeMap<ProjectPath, Option<rift_core::FileIdentity>>,
     warnings: Vec<ReadWarning>,
     provider_calls: u64,
 }
@@ -38,7 +38,7 @@ pub struct FrameworkContext {
 impl ResolvedFramework {
     /// Applies the retained interpretation to a captured source under its syntax bounds.
     ///
-    /// The caller retains the source whose digest admitted this context. Ordinary syntax
+    /// The caller retains the source whose file identity admitted this context. Ordinary syntax
     /// and every original range remain unchanged when interpretation is unavailable. An
     /// interpretation whose syntax facts fail their checks returns the ordinary syntax
     /// with one warning. [`FrameworkContext::apply_for_publication`] records the refusal.
@@ -168,6 +168,7 @@ impl FrameworkContext {
         explicit: &[SyntaxFrameworkConfiguration],
         limits: SyntaxLimits,
         cancelled: &(dyn Fn() -> bool + Sync),
+        identity: &dyn Fn(&ProjectPath) -> Option<rift_core::FileIdentity>,
     ) -> Result<Self, RiftError> {
         let configuration = rift_protocol::configuration::SyntaxConfiguration {
             frameworks: explicit.to_vec(),
@@ -245,15 +246,10 @@ impl FrameworkContext {
             }
         }
         answer.files.retain(|path, _| !blocked.contains(path));
-        answer.digests = answer
+        answer.identities = answer
             .files
             .keys()
-            .filter_map(|path| {
-                inputs
-                    .sources
-                    .get(path)
-                    .map(|text| (path.clone(), rift_core::FileDigest::of(text.as_bytes())))
-            })
+            .map(|path| (path.clone(), identity(path)))
             .collect();
         Ok(answer)
     }
@@ -328,14 +324,14 @@ impl FrameworkContext {
             && !component_source(path, after)
     }
 
-    /// Context admitted for these exact captured source bytes.
+    /// Context admitted for this captured file identity.
     #[must_use]
     pub fn for_source(
         &self,
         path: &ProjectPath,
-        digest: &rift_core::FileDigest,
+        identity: Option<rift_core::FileIdentity>,
     ) -> Option<&ResolvedFramework> {
-        (self.digests.get(path) == Some(digest))
+        (self.identities.get(path) == Some(&identity))
             .then(|| self.for_path(path))
             .flatten()
     }
@@ -360,10 +356,11 @@ impl FrameworkContext {
     pub fn apply(
         &self,
         source: SyntaxSource<'_>,
+        identity: Option<rift_core::FileIdentity>,
         limits: SyntaxLimits,
         document: SyntaxDocument,
     ) -> Result<(SyntaxDocument, Vec<ReadWarning>, u64), RiftError> {
-        self.apply_with_refusal(source, limits, document, |_| {})
+        self.apply_with_refusal(source, identity, limits, document, |_| {})
     }
 
     /// Applies framework interpretation and records any syntax facts refused at publication.
@@ -376,10 +373,11 @@ impl FrameworkContext {
     pub fn apply_for_publication(
         &self,
         source: SyntaxSource<'_>,
+        identity: Option<rift_core::FileIdentity>,
         limits: SyntaxLimits,
         document: SyntaxDocument,
     ) -> Result<(SyntaxDocument, Vec<ReadWarning>, u64), RiftError> {
-        self.apply_with_refusal(source, limits, document, |error| {
+        self.apply_with_refusal(source, identity, limits, document, |error| {
             rift_tracing::warn!(
                 component = "index",
                 operation = "index.parse",
@@ -393,6 +391,7 @@ impl FrameworkContext {
     fn apply_with_refusal(
         &self,
         source: SyntaxSource<'_>,
+        identity: Option<rift_core::FileIdentity>,
         limits: SyntaxLimits,
         document: SyntaxDocument,
         report: impl FnOnce(&RiftError),
@@ -400,7 +399,7 @@ impl FrameworkContext {
         let Some(context) = self.for_path(source.path) else {
             return Ok((document, Vec::new(), 0));
         };
-        if self.digests.get(source.path) != document.source_digest() {
+        if self.identities.get(source.path) != Some(&identity) {
             return Ok((
                 document,
                 vec![warning(

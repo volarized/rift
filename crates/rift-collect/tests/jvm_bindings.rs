@@ -36,8 +36,16 @@ pub(super) fn inventory() -> Inventory {
         let unit = SourceUnitId::parse(&format!("rift://source/project/{path}")).expect("unit");
         inventory
             .insert(
-                CollectionSource::new(unit, None, None, path.into(), "x".repeat(80).into(), 0)
-                    .expect("source"),
+                CollectionSource::new(
+                    super::CAPTURE,
+                    unit,
+                    None,
+                    None,
+                    path.into(),
+                    "x".repeat(80).into(),
+                    0,
+                )
+                .expect("source"),
             )
             .expect("inventory");
     }
@@ -55,7 +63,7 @@ pub(super) fn batch(inventory: &Inventory) -> Batch {
             enclosing: Some(ByteRange { start: 0, end: 40 }),
             target: Some(SourceAnchor {
                 unit: unit.to_string(),
-                source_sha256: inventory.get(&unit).expect("target").sha256().into(),
+                identity: *inventory.get(&unit).expect("target").identity().as_bytes(),
                 range: ByteRange { start: 10, end: 30 },
             }),
             evidence: Evidence::Resolution,

@@ -1,12 +1,12 @@
 //! Source admission and observations shared by semantic providers.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::future::Future;
 use std::sync::Arc;
 
 use rift_core::{
-    DeclarationBinding, FileDigest, ProviderId, ReleaseOrigin, Revision, SourceRange, SourceUnitId,
+    DeclarationBinding, FileDigest, FileIdentity, ProviderId, ReleaseOrigin, Revision, SourceRange,
+    SourceUnitId,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -144,8 +144,8 @@ impl ByteRange {
 pub struct SourceAnchor {
     /// Canonical Rift source-unit address.
     pub unit: String,
-    /// Lowercase SHA-256 digest of the bytes the producer inspected.
-    pub source_sha256: String,
+    /// Captured Git or stat identity supplied by the collection host.
+    pub identity: [u8; 32],
     /// Exact range in the source read through the collection input.
     pub range: ByteRange,
 }
@@ -179,7 +179,7 @@ pub struct Batch {
     pub observations: Vec<Observation>,
 }
 
-/// An immutable UTF-8 source with its parser filename and content digest.
+/// An immutable UTF-8 source with its parser filename and captured file identity.
 #[derive(Debug)]
 pub struct CollectionSource {
     unit: SourceUnitId,
@@ -187,9 +187,7 @@ pub struct CollectionSource {
     origin: Option<ReleaseOrigin>,
     filename: String,
     text: Arc<str>,
-    digest: FileDigest,
-    sha256: String,
-    revision: FileDigest,
+    identity: FileDigest,
     binding_revision: u64,
 }
 
@@ -199,6 +197,7 @@ impl CollectionSource {
     /// # Errors
     /// Returns an input error for an invalid release coordinate, origin or filename.
     pub fn new(
+        identity: FileIdentity,
         unit: SourceUnitId,
         release: Option<Revision>,
         origin: Option<ReleaseOrigin>,
@@ -223,26 +222,25 @@ impl CollectionSource {
         if filename.is_empty() {
             return Err(CollectionError::Input("source filename is empty".into()));
         }
-        let digest = FileDigest::of(text.as_bytes());
-        let mut key = digest.as_bytes().to_vec();
-        serde_json::to_writer(&mut key, &(&filename, &release, &origin))
-            .map_err(|error| CollectionError::Input(error.to_string()))?;
-        let revision = FileDigest::of(&key);
-        let mut sha256 = String::with_capacity(64);
-        for byte in digest.as_bytes() {
-            let _ = write!(&mut sha256, "{byte:02x}");
-        }
         Ok(Self {
             unit,
             release,
             origin,
             filename,
             text,
-            digest,
-            sha256,
-            revision,
+            identity: FileDigest::of_identity(identity),
             binding_revision,
         })
+    }
+
+    pub(crate) fn state(&self) -> SourceState {
+        SourceState {
+            identity: *self.identity.as_bytes(),
+            filename: self.filename.clone(),
+            release: self.release.clone(),
+            origin: self.origin.clone(),
+            revision: self.binding_revision,
+        }
     }
 
     /// Incremental revision of the compiler selection governing these source observations.
@@ -281,18 +279,6 @@ impl CollectionSource {
         &self.text
     }
 
-    /// Full SHA-256 digest of the source bytes.
-    #[must_use]
-    pub const fn digest(&self) -> FileDigest {
-        self.digest
-    }
-
-    /// Lowercase hexadecimal form of the full source digest.
-    #[must_use]
-    pub fn sha256(&self) -> &str {
-        &self.sha256
-    }
-
     /// Validates a physical declaration anchor against this source.
     ///
     /// # Errors
@@ -305,10 +291,10 @@ impl CollectionSource {
         ))
     }
 
-    /// Digest of the bytes, parser filename, release and origin that govern collection reuse.
+    /// Captured Git or stat identity used for collection reuse.
     #[must_use]
-    pub const fn revision(&self) -> FileDigest {
-        self.revision
+    pub const fn identity(&self) -> &FileDigest {
+        &self.identity
     }
 }
 
@@ -347,8 +333,18 @@ impl Inventory {
     }
 }
 
-/// Supporting source addresses and their input digests. An absent digest records a missing unit.
-pub type SourceDependencies = BTreeMap<String, Option<[u8; 32]>>;
+/// Supporting source addresses and captured identities. An absent identity records a missing unit.
+pub type SourceDependencies = BTreeMap<String, Option<SourceState>>;
+
+/// File identity and selectors governing reuse of a supporting source.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SourceState {
+    identity: [u8; 32],
+    filename: String,
+    release: Option<Revision>,
+    origin: Option<ReleaseOrigin>,
+    revision: u64,
+}
 
 /// Source access for one collection request. Reads of absent units also invalidate reuse.
 pub struct CollectionInput<'a> {
@@ -399,7 +395,7 @@ impl<'a> CollectionInput<'a> {
         if unit != self.selected.unit() {
             let address = unit.to_string();
             self.dependencies
-                .insert(address, source.map(|source| *source.revision().as_bytes()));
+                .insert(address, source.map(CollectionSource::state));
         }
         Ok(source)
     }
@@ -441,9 +437,9 @@ impl<'a> CollectionInput<'a> {
                             "target source is outside the inventory".into(),
                         )
                     })?;
-                    if anchor.source_sha256 != source.sha256() {
+                    if anchor.identity != *source.identity().as_bytes() {
                         return Err(CollectionError::Observation(
-                            "target digest does not match admitted source".into(),
+                            "target file identity does not match admitted source".into(),
                         ));
                     }
                     source.declaration(anchor.range)?;

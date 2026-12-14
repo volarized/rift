@@ -323,6 +323,7 @@ fn analyzed_file(
                 path: file.path(),
                 text: file.text(),
             },
+            None,
             input.limits().syntax(),
             document,
         )?;
@@ -459,6 +460,7 @@ impl PackageAnalyzer {
             input.frameworks(),
             input.limits().syntax(),
             &|| false,
+            &|_| None,
         )?;
         let mut warnings = context.warnings().to_vec();
         let mut syntax_work = crate::PackageSyntaxWork {

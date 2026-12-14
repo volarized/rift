@@ -555,7 +555,7 @@ export async function collectBuild(exported, request, readSource) {
     const source = support.get(row.target.unit);
     if (!source) throw new Error("compiler target is absent from admitted inventory");
     const { category: _category, ...observation } = row;
-    observations.push({ ...observation, target: { ...row.target, source_sha256: source.sha256 } });
+    observations.push({ ...observation, target: { ...row.target, identity: source.identity } });
   }
   return { coverage: retained.coverage, observations };
 }

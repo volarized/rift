@@ -62,12 +62,12 @@ fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_change
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     init(root);
+    std::fs::write(root.join("package.json"), r#"{"name":"fixture"}"#)?;
     std::fs::write(
-        root.join("package.json"),
-        r#"{"dependencies":{"tailwindcss":"3.4.0"}}"#,
+        root.join("component.ts"),
+        "import {Component} from '@angular/core'; @Component({templateUrl:'./view.html'}) export class View {}",
     )?;
-    std::fs::write(root.join("tailwind.config.js"), "export default {};")?;
-    std::fs::write(root.join("view.html"), "<div class=\"flex\"></div>")?;
+    std::fs::write(root.join("view.html"), "<p>{{ title | uppercase }}</p>")?;
     commit_all(root, "base");
     let visibility = SourceVisibility::default();
     let build = || {
@@ -95,7 +95,7 @@ fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_change
     let original = store.inventory(before.id, 32)?;
     assert!(original[&path].lexical_context.is_some());
 
-    std::fs::write(root.join("package.json"), "{}")?;
+    std::fs::write(root.join("component.ts"), "export class View {}")?;
     build()?.publish_repository_generation(
         "context",
         super::RepositoryLexicalBounds {
@@ -107,7 +107,7 @@ fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_change
         (&visibility, 1),
         &|| false,
     )?;
-    let after = store.head()?.expect("cold checkout after manifest change");
+    let after = store.head()?.expect("cold checkout after component change");
     let current = store.inventory(after.id, 32)?;
     assert_eq!(original[&path].digest, current[&path].digest);
     assert_ne!(

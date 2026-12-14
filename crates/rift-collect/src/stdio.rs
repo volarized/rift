@@ -116,7 +116,7 @@ struct SourceInput<'a> {
     key: &'a str,
     unit: String,
     filename: &'a str,
-    sha256: &'a str,
+    identity: &'a [u8; 32],
     text: &'a str,
 }
 
@@ -126,7 +126,7 @@ impl<'a> From<&'a CollectionSource> for SourceInput<'a> {
             key: source.unit().key().as_str(),
             unit: source.unit().to_string(),
             filename: source.filename(),
-            sha256: source.sha256(),
+            identity: source.identity().as_bytes(),
             text: source.text(),
         }
     }
@@ -289,7 +289,19 @@ mod tests {
 
     fn fixture_source(filename: &str, text: &str) -> CollectionSource {
         let unit = SourceUnitId::parse(&format!("rift://source/project/{filename}")).expect("unit");
-        CollectionSource::new(unit, None, None, filename.into(), text.into(), 0).expect("source")
+        CollectionSource::new(
+            rift_core::FileIdentity::Blob {
+                id: rift_core::GitBlobId::from_bytes([0; 20]),
+                length: 0,
+            },
+            unit,
+            None,
+            None,
+            filename.into(),
+            text.into(),
+            0,
+        )
+        .expect("source")
     }
 
     #[tokio::test]

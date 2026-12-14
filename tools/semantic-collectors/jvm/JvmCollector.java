@@ -31,7 +31,7 @@ public final class JvmCollector {
         @SerializedName("unresolved") UNRESOLVED
     }
 
-    record Anchor(String unit, String sourceSha256, Facts.Range range) {}
+    record Anchor(String unit, java.util.List<Integer> identity, Facts.Range range) {}
     record Observation(String id, Facts.Range occurrence, Facts.Range enclosing, Anchor target,
         Evidence evidence) {}
     record Batch(Coverage coverage, List<Observation> observations, com.google.gson.JsonObject bindings) {}
@@ -188,7 +188,7 @@ public final class JvmCollector {
             if (name.indexOf(':') >= 0 || name.chars().anyMatch(character -> character < 32)) {
                 throw new IOException("invalid compiler source filename");
             }
-            if (source.text() == null || source.unit() == null || source.sha256() == null) {
+            if (source.text() == null || source.unit() == null || source.identity() == null) {
                 throw new IOException("missing source content or identity");
             }
             var offsets = new SourceOffsets(source.text(), Language.KOTLIN.matches(name));
@@ -197,7 +197,7 @@ public final class JvmCollector {
         }
 
         Anchor anchor(Facts.Anchor target) throws IOException {
-            return new Anchor(source.unit(), source.sha256(), offsets.bytes(target.range()));
+            return new Anchor(source.unit(), source.identity(), offsets.bytes(target.range()));
         }
     }
 

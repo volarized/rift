@@ -48,9 +48,9 @@ export function collect(ts, request, admitted) {
   if (request.category !== "calls") {
     return { coverage: "unsupported", observations: [] };
   }
-  const { filename, text, unit, sha256 } = request.source;
+  const { filename, text, unit, identity } = request.source;
   const source = admitted?.source ?? ts.createSourceFile(filename, text, ts.ScriptTarget.ES2022, true);
-  if (source.text !== text || source.fileName !== filename) {
+  if (source.fileName !== filename || admitted && (!Array.isArray(admitted.identity) || admitted.identity.length !== identity.length || admitted.identity.some((value, index) => value !== identity[index]))) {
     throw new Error("AST does not describe the admitted source");
   }
   if (!Array.isArray(source.parseDiagnostics) || source.parseDiagnostics.length) {
@@ -66,7 +66,7 @@ export function collect(ts, request, admitted) {
     if (ts.isCallExpression(syntaxElement) || ts.isNewExpression(syntaxElement)) {
 
       const targetSyntax = checker.getResolvedSignature(syntaxElement)?.declaration;
-      const target = targetSyntax?.getSourceFile() === source ? { unit, source_sha256: sha256, range: span(targetSyntax) } : null;
+      const target = targetSyntax?.getSourceFile() === source ? { unit, identity, range: span(targetSyntax) } : null;
       observations.push({
         id: String(observations.length),
         occurrence: span(syntaxElement),

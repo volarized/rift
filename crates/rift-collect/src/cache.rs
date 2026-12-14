@@ -48,6 +48,7 @@ impl CheckpointKey<'_> {
     fn context(&self) -> Vec<u8> {
         let mut context = self.producer.context().to_vec();
         context.extend_from_slice(&self.source.binding_revision().to_le_bytes());
+        context.extend_from_slice(self.source.filename().as_bytes());
         context
     }
 
@@ -55,7 +56,7 @@ impl CheckpointKey<'_> {
         let unit = self.source.unit().to_string();
         let revision = self.producer.revision();
         let context = self.context();
-        let source = self.source.revision();
+        let source = self.source.identity();
         let fields = Checkpoint::fields();
         toasty::stmt::Query::all()
             .filter(fields.producer().eq(self.producer.id().as_str()))
@@ -234,10 +235,8 @@ impl CollectionCache {
             };
             if !dependencies.iter().all(|(address, expected)| {
                 SourceUnitId::parse(address).is_ok_and(|unit| {
-                    let actual = inventory
-                        .get(&unit)
-                        .map(|source| *source.revision().as_bytes());
-                    actual == *expected
+                    let actual = inventory.get(&unit).map(CollectionSource::state);
+                    actual.as_ref() == expected.as_ref()
                 })
             }) {
                 continue;
@@ -273,7 +272,7 @@ impl CollectionCache {
         let unit = key.source.unit().to_string();
         let revision = key.producer.revision().as_bytes().to_vec();
         let context = key.context();
-        let source = key.source.revision().as_bytes().to_vec();
+        let source = key.source.identity().as_bytes().to_vec();
         let mut connection = self.database.connection().await?;
         configure(&mut connection).await?;
         let mut transaction = connection.transaction().await?;

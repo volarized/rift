@@ -20,6 +20,7 @@ pub use jvm::JvmSyntaxCollector;
 pub use model::{
     Batch, ByteRange, Category, CollectionError, CollectionInput, CollectionSource, Collector,
     Coverage, Evidence, Inventory, Observation, Producer, SourceAnchor, SourceDependencies,
+    SourceState,
 };
 #[cfg(feature = "runtime")]
 pub use stdio::{StdioCollector, contract_schema};

@@ -81,7 +81,7 @@ public final class KotlinResolutionTest {
         var locations = new java.util.HashMap<String, Path>();
         for (Path path : kotlinPaths) {
             String unit = JvmResolutionTest.unit(path);
-            inputs.add(new CollectorProtocol.Source(unit, path.getFileName().toString(), "a".repeat(64), Files.readString(path), path.getFileName().toString()));
+            inputs.add(new CollectorProtocol.Source(unit, path.getFileName().toString(), java.util.Collections.nCopies(32, 0), Files.readString(path), path.getFileName().toString()));
             locations.put(unit, path);
         }
         int[] compilations = {0};

@@ -6,3 +6,8 @@ mod cli;
 mod collection;
 mod jvm;
 mod jvm_bindings;
+
+const CAPTURE: rift_core::FileIdentity = rift_core::FileIdentity::Blob {
+    id: rift_core::GitBlobId::from_bytes([0; 20]),
+    length: 0,
+};
