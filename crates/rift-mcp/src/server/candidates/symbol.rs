@@ -10,9 +10,10 @@ use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
 use rift_protocol::symbol_read::{ExactSymbolResult, ExactSymbolsParams, SymbolUnavailableReason};
 
 mod release;
+mod release_edges;
 
 impl RiftMcp {
-    /// Reads selected candidates from one accepted local publication.
+    /// Reads selected candidates from one accepted workspace publication or released source.
     pub(in crate::server) async fn read_symbols(
         &self,
         mut params: SymbolsParams,
@@ -65,13 +66,54 @@ impl RiftMcp {
         owner: &rift_protocol::identity::SymbolAddressNamespace,
         params: SymbolsParams,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
-        let Some(source) = params.source.as_ref() else {
+        let deadline = self.request_deadline().await;
+        let ReleaseRead {
+            client,
+            exact,
+            answer,
+            revision,
+            resolved,
+        } = self
+            .release_read(
+                owner,
+                params.source.as_ref(),
+                params.fqdn.as_slice(),
+                params.revision.as_ref(),
+                deadline,
+            )
+            .await?;
+        let mut symbols = Vec::with_capacity(params.fqdn.as_slice().len());
+        for ((address, identity), first) in params
+            .fqdn
+            .iter()
+            .zip(exact.fqdn.iter())
+            .zip(answer.value.symbols)
+        {
+            let pages = release_symbol_pages(&client, deadline, &exact, identity, first).await?;
+            symbols.push(
+                release::candidates(&params.candidate(address), pages).map_err(read_failure)?,
+            );
+        }
+        Ok(Json(SymbolsResult {
+            revision,
+            symbols,
+            warnings: resolved.context_pending.clone().into_iter().collect(),
+        }))
+    }
+
+    async fn release_read(
+        &self,
+        owner: &rift_protocol::identity::SymbolAddressNamespace,
+        source: Option<&rift_protocol::identity::SourceAddress>,
+        addresses: &[rift_protocol::identity::SymbolAddress],
+        requested: Option<&rift_protocol::revision::Revision>,
+        deadline: crate::server::RequestDeadline,
+    ) -> Result<ReleaseRead, super::ToolFailure> {
+        let Some(source) = source else {
             return Err(unavailable_release());
         };
         let (mut registry, mut revision) =
-            release::source_release(owner, source, params.revision.as_ref())
-                .map_err(read_failure)?;
-        let deadline = self.request_deadline().await;
+            release::source_release(owner, source, requested).map_err(read_failure)?;
         let resolved = self
             .published_workspace(
                 super::wire::ErrorPhase::Read,
@@ -93,14 +135,8 @@ impl RiftMcp {
             &mut revision,
         )
         .map_err(read_failure)?;
-        let exact = release::exact_request(
-            params.fqdn.as_slice(),
-            owner,
-            source,
-            registry,
-            revision.clone(),
-        )
-        .map_err(read_failure)?;
+        let exact = release::exact_request(addresses, owner, source, registry, revision.clone())
+            .map_err(read_failure)?;
         let client =
             within_deadline(deadline, "symbols", self.global.client(&configuration)).await?;
         let answer =
@@ -113,23 +149,13 @@ impl RiftMcp {
             .cloned()
             .or(revision)
             .ok_or_else(unavailable_release)?;
-        let mut symbols = Vec::with_capacity(params.fqdn.as_slice().len());
-        for ((address, identity), first) in params
-            .fqdn
-            .iter()
-            .zip(exact.fqdn.iter())
-            .zip(answer.value.symbols)
-        {
-            let pages = release_symbol_pages(&client, deadline, &exact, identity, first).await?;
-            symbols.push(
-                release::candidates(&params.candidate(address), pages).map_err(read_failure)?,
-            );
-        }
-        Ok(Json(SymbolsResult {
+        Ok(ReleaseRead {
+            client,
+            exact,
+            answer,
             revision,
-            symbols,
-            warnings: resolved.context_pending.clone().into_iter().collect(),
-        }))
+            resolved,
+        })
     }
 
     async fn symbols_in_publication(
@@ -141,12 +167,22 @@ impl RiftMcp {
             .await
     }
 
-    /// Reads the edges of each selected candidate from one accepted local publication.
+    /// Reads candidate edges from one accepted workspace publication or released source.
     pub(in crate::server) async fn read_edges(
         &self,
         mut params: EdgesParams,
     ) -> Result<Json<EdgesResult>, super::ToolFailure> {
         self.under_one_deadline(Box::pin(async {
+            if let Some(owner) = params
+                .source
+                .as_ref()
+                .map(release::release_owner)
+                .transpose()
+                .map_err(read_failure)?
+                .flatten()
+            {
+                return Box::pin(self.release_edges(&owner, params)).await;
+            }
             if params.revision.is_none() {
                 params.revision = source_revision(params.source.as_ref()).map_err(read_failure)?;
             }
@@ -354,6 +390,14 @@ fn remote_endpoint(
         .map(rift_protocol::identity::Registry::parse)
         .transpose()?;
     Ok(Some((identity, registry, revision)))
+}
+
+struct ReleaseRead {
+    client: rift_cloud_client::GlobalClient,
+    exact: ExactSymbolsParams,
+    answer: rift_protocol::context::PublicationRead<rift_protocol::symbol_read::ExactSymbolsResult>,
+    revision: rift_protocol::revision::Revision,
+    resolved: crate::server::ResolvedWorkspace,
 }
 
 async fn release_symbol_pages(

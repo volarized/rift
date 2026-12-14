@@ -37,9 +37,10 @@ pub use history_fill::{
     AnalyzedCommit, FillPlan, HistoryAnalysis, PendingCommit, UnversionedTag, release_version,
 };
 pub use read::{
-    DependencyContextState, InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, ReadService,
-    ReadServiceBuild, RetainedViewLimits, SourceStateSelection, SymbolPresence, accept_page,
-    accepted_limit, accepted_max_results, wire_digest,
+    CandidateEdgeProjection, DependencyContextState, InventoryCoverage, LocalSymbolViewInput,
+    LocalSymbolViews, ReadService, ReadServiceBuild, RetainedViewLimits, SourceStateSelection,
+    SymbolPresence, accept_page, accepted_limit, accepted_max_results, page_candidate_edges,
+    wire_digest,
 };
 pub use recommendations::{LspRecommendation, LspRecommendationInputs, LspRecommendationStatus};
 pub use rift_core::CapturedStream;

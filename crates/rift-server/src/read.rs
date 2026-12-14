@@ -38,6 +38,7 @@ mod symbol;
 pub use canonical::{
     InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, RetainedViewLimits,
 };
+pub use edges::{CandidateEdgeProjection, page_candidate_edges};
 pub use symbol::SymbolPresence;
 
 /// Inputs for one cancellable current-tree read-service build.
