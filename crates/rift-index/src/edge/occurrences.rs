@@ -14,8 +14,7 @@ use rift_protocol::{
     symbol_read::{SymbolCandidatesParams, SymbolUnavailableReason},
 };
 use rift_provider::{
-    CandidateContribution, NormalizedTarget, OccurrencePublication, PublicationLimits,
-    SymbolCandidateIdentity,
+    CandidateContribution, NormalizedTarget, OccurrencePublication, SymbolCandidateIdentity,
 };
 
 type Coordinate = (SourceUnitId, u64, u64);
@@ -83,12 +82,9 @@ impl crate::WorkspaceIndex {
             incoming: directions.contains(&TraversalDirection::In),
             context,
             revision: provider.revision().get(),
-            limit: self
-                .limits()
-                .edges_max()
-                .min(PublicationLimits::default().contributions_per_provider_max()),
             records: Vec::new(),
             units: Vec::new(),
+            ranks: BTreeMap::new(),
             repeats: BTreeMap::new(),
             reached: BTreeMap::new(),
             contested: None,
@@ -121,11 +117,10 @@ impl crate::WorkspaceIndex {
         let mut coverage = claims.coverage.clone();
         coverage.insert(EdgeProvider::Static, publication.complete);
         OccurrencePublication::new(
-            most_specific(publication.records, &publication.units),
+            publication.most_specific(),
             coverage,
             context.clone(),
             self.occurrence_evidence()?,
-            PublicationLimits::default(),
         )
     }
 }
@@ -280,10 +275,11 @@ struct Publication<'a> {
     incoming: bool,
     context: &'a LocalContext,
     revision: u64,
-    limit: usize,
     records: Vec<StoredOccurrence>,
     /// The unit holding each record, by record position.
     units: Vec<SourceUnitId>,
+    /// The most specific kind rank at each claim group.
+    ranks: BTreeMap<ClaimGroup, u8>,
     /// Static uses already published per authored expression, callee range and kind.
     repeats: BTreeMap<(Coordinate, String, EdgeKind), usize>,
     /// Keys of the uses reaching a selected candidate, by unit.
@@ -292,6 +288,9 @@ struct Publication<'a> {
     contested: Option<BTreeMap<SourceUnitId, BTreeSet<String>>>,
     complete: bool,
 }
+
+/// A provider's claims at one physical occurrence and target candidate.
+type ClaimGroup = (SourceUnitId, String, EdgeProvider, OccurrenceCandidate);
 
 /// One use before its endpoints are bound to candidates.
 struct Use<'a> {
@@ -484,7 +483,7 @@ impl<'a> Publication<'a> {
                 .map(|(_, owner)| Some(*owner))
                 .collect()
         };
-        let first = self.records.len();
+        let rank = specificity(&found.kinds);
         for ((_, target), scope) in &found.targets {
             let scope = scope
                 .as_ref()
@@ -509,50 +508,53 @@ impl<'a> Publication<'a> {
                     derivation: found.derivation,
                     confidence: found.confidence,
                 };
-                match found.callee {
-                    Some(callee) => retain_ranges(&mut self.records, record, callee, self.limit)?,
-                    None => retain(&mut self.records, record, self.limit)?,
+                let rows = ranges(record, found.callee)?;
+                let group = (
+                    found.unit.clone(),
+                    found.key.clone(),
+                    found.provider,
+                    rows[0].target.candidate.clone(),
+                );
+                let best = self.ranks.entry(group).or_insert(rank);
+                if rank >= *best {
+                    *best = rank;
+                    self.units
+                        .extend(std::iter::repeat_n(found.unit.clone(), rows.len()));
+                    self.records.extend(rows);
                 }
             }
         }
-        debug_assert_eq!(self.units.len(), first);
-        self.units.resize(self.records.len(), found.unit.clone());
         Ok(())
     }
-}
 
-/// Keeps, for each provider, physical occurrence and target candidate, only the claims of the
-/// most specific kind: a call is published as `calls`, not also as the read or reference of
-/// its callee, and an import as `imports`, not also as a reference.
-fn most_specific(records: Vec<StoredOccurrence>, units: &[SourceUnitId]) -> Vec<StoredOccurrence> {
-    let group = |index: usize, row: &StoredOccurrence| {
-        (
-            units[index].clone(),
-            row.key.clone(),
-            row.provider,
-            row.target.candidate.clone(),
-        )
-    };
-    let mut ranks = BTreeMap::new();
-    for (index, row) in records.iter().enumerate() {
-        let rank = specificity(row);
-        ranks
-            .entry(group(index, row))
-            .and_modify(|best: &mut u8| *best = (*best).max(rank))
-            .or_insert(rank);
+    /// The published records: at each claim group, those of its most specific kind. A call is
+    /// published as `calls`, not also as the read or reference of its callee, and an import as
+    /// `imports`, not also as a reference.
+    fn most_specific(self) -> Vec<StoredOccurrence> {
+        let ranks = self.ranks;
+        self.records
+            .into_iter()
+            .zip(self.units)
+            .filter(|(row, unit)| {
+                let group = (
+                    unit.clone(),
+                    row.key.clone(),
+                    row.provider,
+                    row.target.candidate.clone(),
+                );
+                ranks
+                    .get(&group)
+                    .is_some_and(|best| *best == specificity(&row.kinds))
+            })
+            .map(|(row, _)| row)
+            .collect()
     }
-    records
-        .into_iter()
-        .enumerate()
-        .filter(|(index, row)| ranks.get(&group(*index, row)) == Some(&specificity(row)))
-        .map(|(_, row)| row)
-        .collect()
 }
 
-/// How specific a claim's kind is: a reference names a use, a read or write names its access,
-/// and every other kind names the relation itself.
-fn specificity(row: &StoredOccurrence) -> u8 {
-    row.kinds
+/// How specific a kind is: a reference names a use, a read or write names its access, and
+/// every other kind names the relation itself.
+fn specificity(kinds: &[EdgeKind]) -> u8 {
+    kinds
         .iter()
         .map(|kind| match kind {
             EdgeKind::References => 0,
@@ -685,18 +687,6 @@ fn local_source(
         .map_err(|_| SymbolUnavailableReason::Selection)
 }
 
-fn retain(
-    rows: &mut Vec<StoredOccurrence>,
-    row: StoredOccurrence,
-    limit: usize,
-) -> Result<(), SymbolUnavailableReason> {
-    if rows.len() >= limit {
-        return Err(SymbolUnavailableReason::ResultBound);
-    }
-    rows.push(row);
-    Ok(())
-}
-
 /// Refuses an address whose language emits no static calls, logging the gap for operators.
 fn accept_language(
     address: &rift_protocol::identity::SymbolAddress,
@@ -775,18 +765,21 @@ fn accept_owner(
     Ok(())
 }
 
-fn retain_ranges(
-    rows: &mut Vec<StoredOccurrence>,
+/// The records of one use: at its authored expression and, when the callee range differs,
+/// at the callee token too.
+fn ranges(
     row: StoredOccurrence,
-    callee: rift_syntax::ByteRange,
-    limit: usize,
-) -> Result<(), SymbolUnavailableReason> {
+    callee: Option<rift_syntax::ByteRange>,
+) -> Result<Vec<StoredOccurrence>, SymbolUnavailableReason> {
+    let Some(callee) = callee else {
+        return Ok(vec![row]);
+    };
     let range = TextRange {
         start: callee.start,
         end: callee.end,
     };
     if row.source.range() == Some(&range) {
-        return retain(rows, row, limit);
+        return Ok(vec![row]);
     }
     let token = StoredOccurrence {
         source: row
@@ -795,6 +788,5 @@ fn retain_ranges(
             .map_err(|_| SymbolUnavailableReason::CorruptPublication)?,
         ..row.clone()
     };
-    retain(rows, row, limit)?;
-    retain(rows, token, limit)
+    Ok(vec![row, token])
 }

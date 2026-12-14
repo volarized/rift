@@ -7,8 +7,8 @@ use rift_protocol::{
     context::LocalContext,
     identity::SourceAddress,
     mcp_edges::{
-        CANDIDATE_EDGES_MAX, CandidateEdge, CandidateEdges, EdgeEntry, EdgeTargetBinding,
-        EdgesInclude, SymbolEdgesResult,
+        CandidateEdge, CandidateEdges, EdgeEntry, EdgeTargetBinding, EdgesInclude,
+        SymbolEdgesResult,
     },
     occurrence::{OccurrenceCandidate, StoredOccurrence},
     read::{EdgeProvider, Pagination, TextRange, TraversalDirection},
@@ -129,8 +129,7 @@ fn binding(binding: &SymbolBinding) -> Option<SymbolBinding> {
 }
 
 fn encoded(value: &impl serde::Serialize) -> Result<Vec<u8>, SymbolUnavailableReason> {
-    rift_protocol::message::encode_bounded(value, rift_provider::OCCURRENCE_PUBLICATION_BYTES_MAX)
-        .map_err(|_| SymbolUnavailableReason::ResultBound)
+    serde_json::to_vec(value).map_err(|_| SymbolUnavailableReason::CorruptPublication)
 }
 
 /// Adds the owned records of `candidate` as grouped edges: its selected records and the
@@ -176,9 +175,6 @@ fn project(
             record.kind.0.clone(),
             encoded(&record.kinds)?,
         );
-        if !adjacency.edges.contains_key(&key) && adjacency.edges.len() >= CANDIDATE_EDGES_MAX {
-            return Err(SymbolUnavailableReason::ResultBound);
-        }
         let (edge, entries) = adjacency.edges.entry(key).or_insert_with(|| {
             (
                 CandidateEdge {

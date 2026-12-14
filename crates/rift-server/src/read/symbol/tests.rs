@@ -1009,10 +1009,10 @@ fn normal_static_publication_follows_local_edits_without_graph_reconstruction() 
     Ok(())
 }
 
-/// Publication bounds count only the calls a selected candidate owns or receives, so calls
-/// of a neighbour in the same file never refuse an empty adjacency.
+/// A selected candidate lists every call it owns, and a neighbour without calls keeps its
+/// empty adjacency in either direction.
 #[test]
-fn edge_bounds_follow_candidate_and_direction_selection() -> TestResult {
+fn edges_follow_candidate_and_direction_selection_over_every_use() -> TestResult {
     use rift_protocol::{
         context::{LocalContext, ResolverInputs},
         identity::SourceAddress,
@@ -1026,13 +1026,7 @@ fn edge_bounds_follow_candidate_and_direction_selection() -> TestResult {
         "export function lonely() {}\nexport function first() {}\n\
          export function busy() { first(); first(); first(); }\n",
     )?;
-    let service = ReadService::build(
-        directory.path(),
-        WorkspaceIndexLimits::default().with_edges(2)?,
-        &SourceVisibility::default(),
-        &TextFileInclusion::default(),
-        HistoryConfiguration::default(),
-    )?;
+    let service = build(directory.path())?;
     let context = LocalContext::capture(
         SourceAddress::parse(
             "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
@@ -1062,13 +1056,16 @@ fn edge_bounds_follow_candidate_and_direction_selection() -> TestResult {
                 .all(|candidate| candidate.edges.is_empty())
         );
     }
-    assert!(matches!(
-        read("busy", TraversalDirection::Out)?,
-        SymbolEdgesResult::Unavailable {
-            reason: SymbolUnavailableReason::ResultBound,
-            ..
-        }
-    ));
+    let SymbolEdgesResult::Candidates { candidates, .. } = read("busy", TraversalDirection::Out)?
+    else {
+        return Err("busy answers its candidate".into());
+    };
+    let calls = candidates[0]
+        .edges
+        .iter()
+        .map(|edge| (edge.kind.0.as_str(), edge.entries.len()))
+        .collect::<Vec<_>>();
+    assert_eq!(calls, [("calls", 3)]);
     Ok(())
 }
 

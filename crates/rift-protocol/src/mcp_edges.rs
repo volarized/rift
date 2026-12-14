@@ -18,9 +18,6 @@ use crate::symbol_read::{
     SymbolUnavailableReason,
 };
 
-/// Most edges one candidate lists.
-pub const CANDIDATE_EDGES_MAX: usize = 10_000;
-
 /// Optional projections of an edge read. An omitted member is `false`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -178,7 +175,6 @@ pub struct CandidateEdges {
     /// Selected contributions of the candidate.
     pub sources: Vec<SourceAddress>,
     /// Edges of the selected directions. Empty adjacency keeps its candidate.
-    #[schemars(length(max = CANDIDATE_EDGES_MAX))]
     pub edges: Vec<CandidateEdge>,
 }
 
@@ -253,7 +249,6 @@ impl SymbolEdgesResult {
                                 .sources
                                 .iter()
                                 .all(|source| request.accepts_retained_source(source))
-                            && candidate.edges.len() <= CANDIDATE_EDGES_MAX
                             && candidate.edges.iter().all(|edge| {
                                 edge.kind.is_valid()
                                     && !edge.entries.is_empty()
