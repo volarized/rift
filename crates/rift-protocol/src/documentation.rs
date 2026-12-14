@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::configuration::{ByteSize, ConfigurationViolation, first_out_of_range};
 use crate::read::{
-    Digest, Language, PathPattern, ProjectPath, SourceAddress, SymbolFqdn, SymbolOrigin, TextRange,
+    Digest, Language, PathPattern, ProjectPath, SourceAddress, SymbolAddress, SymbolOrigin,
+    TextRange,
 };
 use crate::source::pattern_list_violation;
 
@@ -286,7 +287,7 @@ pub struct DocumentationBlock {
     pub chunks: Vec<DocumentationChunk>,
     /// Owning declaration for an attached comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub symbol: Option<SymbolFqdn>,
+    pub symbol: Option<SymbolAddress>,
 }
 
 /// An authored link's resolved destination.
@@ -308,7 +309,7 @@ pub enum DocumentationTarget {
     /// One exact declaration.
     Symbol {
         /// Target declaration identity.
-        symbol: SymbolFqdn,
+        symbol: SymbolAddress,
     },
 }
 
@@ -383,7 +384,7 @@ pub struct DocumentationReference {
     /// Block containing this reference.
     pub block: DocumentationDigest,
     /// Exact declaration this reference describes.
-    pub target: SymbolFqdn,
+    pub target: SymbolAddress,
     /// Reference range in its content owner.
     pub range: TextRange,
     /// Exact authored spelling.
@@ -541,10 +542,7 @@ pub struct DocumentationContext {
     /// Documentation revision used for the reverse reference lookup.
     pub documentation_revision: Digest,
     /// References ordered by evidence, source, block range, and identity.
-    #[schemars(length(max = 32))]
     pub references: Vec<DocumentationReferenceHit>,
-    /// Whether the reference count or total excerpt bytes reached its bound.
-    pub truncated: bool,
     /// Incomplete source conditions for requested excerpts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 65_536))]

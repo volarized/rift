@@ -2,9 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ProjectPath;
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{
-    SYMBOL_FQDN_BYTES_MAX, SymbolFqdn, SymbolNamespace, parse_local_scope,
-};
+use rift_protocol::identity::{SymbolNamespace, parse_local_scope};
 use rift_protocol::read::Language;
 use rift_syntax::SyntaxLimits;
 
@@ -522,11 +520,8 @@ fn validate_modules(
         })?;
     for module in modules {
         bytes = counted_bytes(bytes, module.module.len(), input.bytes_max)?;
-        if module.module.len() > SYMBOL_FQDN_BYTES_MAX {
-            return Err(invalid());
-        }
-        SymbolFqdn::new(
-            input.namespace.clone(),
+        crate::PackageAnalyzer::symbol_address(
+            &(input.namespace.clone()),
             input.language,
             &rift_protocol::identity::SymbolPath::module_specifier(module.module, Vec::new()),
         )

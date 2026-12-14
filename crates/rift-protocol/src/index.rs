@@ -32,7 +32,7 @@ use crate::documentation::DocumentationIndex;
 use crate::identity::SymbolNamespace;
 use crate::producer::{FactCoverage, FactKind, FactProducer};
 use crate::read::{
-    Digest, EdgeKind, Language, ProjectPath, SourceAddress, Symbol, SymbolFqdn, SymbolOrigin,
+    Digest, EdgeKind, Language, ProjectPath, SourceAddress, Symbol, SymbolAddress, SymbolOrigin,
     TextRange,
 };
 use crate::revision::Revision;
@@ -158,7 +158,7 @@ impl PackageCoverage {
 #[serde(deny_unknown_fields)]
 pub struct PackageOccurrence {
     /// The symbol the source names at `range`.
-    pub symbol: SymbolFqdn,
+    pub symbol: SymbolAddress,
     /// The unit carrying the occurrence.
     pub unit: SourceAddress,
     /// The occurrence's byte range inside its unit. It resolves to a syntax element of the
@@ -217,7 +217,7 @@ pub struct PackageSourceUnit {
 #[serde(deny_unknown_fields)]
 pub struct PackageSymbol {
     /// The declaration's identity.
-    pub symbol: SymbolFqdn,
+    pub symbol: SymbolAddress,
     /// Where the declaration came from: the package, and whether it was authored.
     pub origin: SymbolOrigin,
     /// The unit the declaration was read from.

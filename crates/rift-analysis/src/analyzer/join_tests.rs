@@ -108,7 +108,7 @@ fn named_commonjs_forwarding_places_the_declaration_and_exact_export_edge() {
     assert_eq!(cold.publication(), cached.publication());
     let root = symbol_at(&cold, "lib/request.js", "requestRoot")
         .expect("named forwarding admits the exact local declaration");
-    let root_id = rift_protocol::identity::SymbolFqdn::parse(root.symbol.as_str())
+    let root_id = rift_protocol::identity::SymbolAddress::parse(root.symbol.as_str())
         .expect("defining package identity");
     assert_eq!(
         root_id.qualified_path(),
@@ -120,7 +120,7 @@ fn named_commonjs_forwarding_places_the_declaration_and_exact_export_edge() {
         .iter()
         .find(|row| row.symbol.as_str().ends_with("#request"))
         .expect("named forward published");
-    let alias_id = rift_protocol::identity::SymbolFqdn::parse(alias.symbol.as_str())
+    let alias_id = rift_protocol::identity::SymbolAddress::parse(alias.symbol.as_str())
         .expect("forwarded package identity");
     assert_eq!(
         alias_id.qualified_path(),
@@ -195,7 +195,7 @@ fn named_commonjs_forwarding_refuses_unproved_or_colliding_owners() {
         // Without a forward the file is named by its path, unless another file's entry has
         // that name.
         let root = symbol_at(&result, "lib/request.js", "requestRoot").map(|row| {
-            rift_protocol::identity::SymbolFqdn::parse(row.symbol.as_str())
+            rift_protocol::identity::SymbolAddress::parse(row.symbol.as_str())
                 .expect("package identity")
                 .qualified_path()
                 .clone()
@@ -428,7 +428,7 @@ fn assert_unique_identities(analysis: &super::PackageAnalysis) {
             symbol
                 .fqdn
                 .as_ref()
-                .map(rift_protocol::identity::SymbolFqdn::as_str)
+                .map(rift_protocol::identity::SymbolAddress::as_str)
         })
         .collect();
     assert_eq!(
@@ -1186,7 +1186,7 @@ fn test_a_joined_declaration_records_its_stub_forms_and_ranges() {
         .iter()
         .find(|held| held.file().path().as_str() == "mod.pyi")
         .expect("the stub is analyzed");
-    assert_eq!(stub_file.placement.identity_path(), "pypi/beacon/~/mod.pyi");
+    assert_eq!(stub_file.placement.identity_path(), "pypi/beacon/mod.pyi");
 
     let identities: Vec<String> = forms
         .iter()
@@ -1392,7 +1392,7 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
     let start = symbol_at(&analysis, "beacon/__init__.py", "start").expect("start joins");
     assert_eq!(
         start.symbol.as_str().to_owned(),
-        "rift://symbol/pypi/beacon/~/python/beacon#start"
+        "rift://symbol/python/beacon#start"
     );
     assert_eq!(
         binding_signature_displays(

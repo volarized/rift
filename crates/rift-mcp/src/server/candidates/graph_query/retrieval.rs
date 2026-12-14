@@ -69,7 +69,7 @@ where
         let more = !one_page && next <= page.pagination.pages;
         if more && (page.view.is_none() || page.results.is_empty()) {
             return Ok(Err(unavailable(
-                SymbolUnavailableReason::InsufficientCoverage,
+                SymbolUnavailableReason::NoResultsFound,
                 page,
             )));
         }
@@ -332,7 +332,7 @@ pub(crate) fn retrieval_coverage_for<'warning>(
         }
     }
     if incomplete {
-        Some(SymbolUnavailableReason::InsufficientCoverage)
+        Some(SymbolUnavailableReason::NoResultsFound)
     } else {
         preparing.then_some(SymbolUnavailableReason::IndexPreparing)
     }
@@ -388,7 +388,7 @@ mod tests {
         );
         assert_eq!(
             retrieval_coverage(std::slice::from_ref(&preparing), false),
-            Some(SymbolUnavailableReason::InsufficientCoverage)
+            Some(SymbolUnavailableReason::NoResultsFound)
         );
         // D37: a producer bound is no missing fact, so preparation beside it stays
         // retryable, and preparation beside a missing fact still refuses.
@@ -404,7 +404,7 @@ mod tests {
         );
         assert_eq!(
             retrieval_coverage(&[preparing, ReadWarning::GlobalAccessDisabled], true),
-            Some(SymbolUnavailableReason::InsufficientCoverage)
+            Some(SymbolUnavailableReason::NoResultsFound)
         );
     }
 
@@ -466,7 +466,7 @@ mod tests {
                 ],
                 true,
             ),
-            Some(SymbolUnavailableReason::InsufficientCoverage),
+            Some(SymbolUnavailableReason::NoResultsFound),
             "an absent package still leaves its hits out"
         );
     }

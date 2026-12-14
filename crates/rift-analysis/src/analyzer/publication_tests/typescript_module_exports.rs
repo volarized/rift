@@ -19,7 +19,7 @@ fn typescript_function_locals_are_private_in_a_types_entry() {
         } else {
             "typescript"
         };
-        let module = format!("rift://symbol/npm/beacon/~/{language}/beacon");
+        let module = format!("rift://symbol/{language}/beacon");
         let public = found
             .publication()
             .declarations
@@ -334,9 +334,9 @@ impl Placement {
             _ => "javascript",
         };
         let module = if self.entry {
-            format!("rift://symbol/npm/beacon/~/{language}/beacon")
+            format!("rift://symbol/{language}/beacon")
         } else {
-            format!("rift://symbol/npm/beacon/~/{language}/beacon/{internal}")
+            format!("rift://symbol/{language}/beacon/{internal}")
         };
         let local = |symbol: &str| symbol.strip_prefix(&module).map(str::to_owned);
         let mut declarations = publication
@@ -595,7 +595,7 @@ fn an_ambient_module_with_an_export_list_exports_only_what_it_names() {
         } else {
             "typescript:tsx"
         };
-        let prefix = format!("rift://symbol/npm/beacon/~/{language}/");
+        let prefix = format!("rift://symbol/{language}/");
         let mut declarations = found
             .publication()
             .declarations

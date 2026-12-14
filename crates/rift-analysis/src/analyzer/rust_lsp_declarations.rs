@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{FileDigest, ProjectPath, SourceRange, SourceUnitId};
 use rift_error::RiftError;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol};
 use rift_protocol::producer::FactProducer;
 use rift_protocol::read::{
@@ -248,7 +248,7 @@ impl<'a> Supplement<'a> {
         file: &RustLspDeclarationFile<'_>,
         unit: &PackageSourceUnit,
         existing: &[&PackageSymbol],
-        known: &mut BTreeSet<SymbolFqdn>,
+        known: &mut BTreeSet<SymbolAddress>,
     ) -> Result<(), RiftError> {
         let Some(provider) = provider_for_language(&unit.language) else {
             return Ok(());
@@ -292,10 +292,11 @@ impl<'a> Supplement<'a> {
             else {
                 continue;
             };
-            let Ok(callable) = SymbolFqdn::parse(owner.symbol.as_str()) else {
+            let Ok(callable) = SymbolAddress::parse(owner.symbol.as_str()) else {
                 continue;
             };
-            if !callable.matches_namespace(&publication.namespace)
+            if !rift_core::SourceUnitId::parse(unit.unit.as_str())
+                .is_ok_and(|unit| super::unit_has_owner(&unit, &publication.namespace))
                 || callable.language() != unit.language
             {
                 continue;
@@ -529,7 +530,7 @@ struct Binding<'a> {
     name: &'a str,
     kind: &'static str,
     observation: &'a RustLspDeclaration,
-    symbol: SymbolFqdn,
+    symbol: SymbolAddress,
 }
 
 fn syntax_callable(

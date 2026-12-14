@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use rift_core::{FileDigest, ProjectPath};
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace, SymbolPath};
 use rift_protocol::index::python_identifier_is_valid;
 use rift_protocol::read::Language;
 use rift_protocol::read::ProjectPath as ObservationPath;
@@ -350,7 +350,7 @@ fn original_file<'a, 'source>(
 struct FileProducts {
     anchors: super::Anchors,
     macro_items: BTreeMap<String, Vec<rift_syntax::SyntaxSymbol>>,
-    expansions: BTreeMap<SymbolFqdn, super::RustMacroExpansion>,
+    expansions: BTreeMap<SymbolAddress, super::RustMacroExpansion>,
     /// Scopes of each file where its crate replaces a prelude attribute macro.
     replaced: BTreeMap<String, rift_syntax::RustReplacedScopes>,
     requested: Vec<(Vec<String>, macros::Export)>,
@@ -477,7 +477,7 @@ fn place_implementations(
     admitted: &BTreeMap<String, Option<bool>>,
     shared: &BTreeMap<String, Vec<SharedRustModule>>,
     anchors: &mut super::Anchors,
-) -> BTreeMap<String, SymbolFqdn> {
+) -> BTreeMap<String, SymbolAddress> {
     let modules = Modules {
         configurations,
         admitted,
@@ -507,8 +507,8 @@ fn queue_module_children(
     for (child, local, child_scope) in children {
         let mut child_namespace = parent.to_vec();
         child_namespace.extend(local);
-        if SymbolFqdn::new(
-            owner.clone(),
+        if crate::PackageAnalyzer::symbol_address(
+            &(owner.clone()),
             language,
             &SymbolPath::from_module(child_namespace.clone()),
         )
@@ -537,9 +537,9 @@ fn queue_module_children(
     true
 }
 
-fn module_identity(input: &ModulePlacementInput<'_>, module: &[String]) -> Option<SymbolFqdn> {
-    SymbolFqdn::new(
-        input.namespace().clone(),
+fn module_identity(input: &ModulePlacementInput<'_>, module: &[String]) -> Option<SymbolAddress> {
+    crate::PackageAnalyzer::symbol_address(
+        &(input.namespace().clone()),
         &ShippedLanguage::Rust.language(),
         &SymbolPath::from_module(module.to_vec()),
     )
@@ -560,8 +560,8 @@ fn retain_root_anchor(
         && file.syntax.left_out_declaration_count() == 0
         && prepared.anchors.contains_key(&path)
         && let Some(namespace) = assigned.get(&path)
-        && let Ok(identity) = SymbolFqdn::new(
-            input.namespace().clone(),
+        && let Ok(identity) = crate::PackageAnalyzer::symbol_address(
+            &(input.namespace().clone()),
             file.syntax.language(),
             &SymbolPath::from_module(namespace.clone()),
         )
@@ -1066,8 +1066,8 @@ fn library_root(
     name: String,
 ) -> Option<(Vec<String>, String, bool)> {
     let namespace = vec![name];
-    if SymbolFqdn::new(
-        input.namespace().clone(),
+    if crate::PackageAnalyzer::symbol_address(
+        &(input.namespace().clone()),
         &ShippedLanguage::Rust.language(),
         &SymbolPath::from_module(namespace.clone()),
     )
@@ -1355,7 +1355,7 @@ fn file_anchors(
         &[rift_syntax::ByteRange],
     ),
     crate_rooted_globals: bool,
-) -> BTreeMap<String, SymbolFqdn> {
+) -> BTreeMap<String, SymbolAddress> {
     let written_owner =
         |base: &str, owners: &BTreeMap<String, Vec<String>>| match base.strip_prefix("::") {
             Some(rooted) if crate_rooted_globals => owner_path(
@@ -1403,9 +1403,11 @@ fn file_anchors(
             }
             names.push(component);
             let path = rust_symbol_path(namespace, &modules, &names);
-            if let Ok(identity) =
-                SymbolFqdn::new(input.namespace().clone(), syntax.language(), &path)
-            {
+            if let Ok(identity) = crate::PackageAnalyzer::symbol_address(
+                &(input.namespace().clone()),
+                syntax.language(),
+                &path,
+            ) {
                 anchors.insert(symbol.qualified_name.clone(), identity);
             }
             continue;
@@ -1440,8 +1442,11 @@ fn file_anchors(
             modules.insert(names.clone());
         }
         let path = rust_symbol_path(namespace, &modules, &names);
-        let Ok(identity) = SymbolFqdn::new(input.namespace().clone(), syntax.language(), &path)
-        else {
+        let Ok(identity) = crate::PackageAnalyzer::symbol_address(
+            &(input.namespace().clone()),
+            syntax.language(),
+            &path,
+        ) else {
             continue;
         };
         anchors.insert(symbol.qualified_name.clone(), identity);
@@ -1810,7 +1815,7 @@ fn local_exports(
                 &mut work,
                 work_max,
             );
-            let Some((target, target_path, target_qualified_name)) = target else {
+            let Some((target, target_path, target_qualified_name, target_owner)) = target else {
                 continue;
             };
             if identity == target {
@@ -1831,7 +1836,7 @@ fn local_exports(
             prepared.exports.push(export_binding(
                 request,
                 identity,
-                (target, target_path, target_qualified_name),
+                (target, target_path, target_qualified_name, target_owner),
             ));
         }
         if prepared.exports.len() == before {
@@ -1921,12 +1926,18 @@ impl Modules<'_, '_> {
 
 fn export_binding(
     request: &(Vec<String>, macros::Export),
-    identity: SymbolFqdn,
-    target: (SymbolFqdn, String, String),
+    identity: SymbolAddress,
+    target: (
+        SymbolAddress,
+        String,
+        String,
+        rift_protocol::identity::SymbolAddressNamespace,
+    ),
 ) -> super::ExportBinding {
     let (_, (path, range, name, _, _)) = request;
-    let (target, target_path, target_qualified_name) = target;
+    let (target, target_path, target_qualified_name, target_owner) = target;
     super::ExportBinding {
+        target_owner,
         target_range: None,
         path: path.as_str().to_owned(),
         binding: rift_syntax::SyntaxExportBinding {
@@ -1988,7 +1999,12 @@ fn export_target(
     request: &(Vec<String>, macros::Export),
     work: &mut usize,
     work_max: usize,
-) -> Option<(SymbolFqdn, String, String)> {
+) -> Option<(
+    SymbolAddress,
+    String,
+    String,
+    rift_protocol::identity::SymbolAddressNamespace,
+)> {
     let (namespace, (_, _, _, target, _)) = request;
     let local = requested_path(namespace, target).and_then(|target_path| {
         // The charge is what reading the bindings in order costs, so the bound holds
@@ -2003,6 +2019,7 @@ fn export_target(
                 export.target.clone(),
                 export.target_path.clone(),
                 export.target_qualified_name.clone(),
+                export.target_owner.clone(),
             ));
         }
         local_target(
@@ -2017,6 +2034,7 @@ fn export_target(
                 target.clone(),
                 file.path.as_str().to_owned(),
                 symbol.qualified_name.clone(),
+                input.namespace().address_namespace(),
             )
         })
     });
@@ -2055,10 +2073,10 @@ fn export_identity(
     input: &ModulePlacementInput<'_>,
     namespace: &[String],
     name: &str,
-) -> Option<SymbolFqdn> {
+) -> Option<SymbolAddress> {
     let path = SymbolPath::declaration(namespace.to_vec(), vec![name.to_owned()]);
-    SymbolFqdn::new(
-        input.namespace().clone(),
+    crate::PackageAnalyzer::symbol_address(
+        &(input.namespace().clone()),
         &ShippedLanguage::Rust.language(),
         &path,
     )
@@ -2070,7 +2088,7 @@ fn conflicting_requests(
     files: &BTreeMap<&str, &super::SelectedFile<'_>>,
     requested: &[(Vec<String>, macros::Export)],
     modules: &Modules<'_, '_>,
-) -> std::collections::BTreeSet<SymbolFqdn> {
+) -> std::collections::BTreeSet<SymbolAddress> {
     let mut seen = std::collections::BTreeSet::new();
     let mut refused = std::collections::BTreeSet::new();
     for (namespace, (path, range, name, _, _)) in requested {
@@ -2096,7 +2114,12 @@ fn external_target(
     path: &[String],
     work: &mut usize,
     work_max: usize,
-) -> Option<(SymbolFqdn, String, String)> {
+) -> Option<(
+    SymbolAddress,
+    String,
+    String,
+    rift_protocol::identity::SymbolAddressNamespace,
+)> {
     let mut found = None;
     for dependency in input.dependencies() {
         *work = work.checked_add(1)?;
@@ -2108,13 +2131,18 @@ fn external_target(
         }
         let (identity, declaration, unit) =
             dependency.target(path, &ShippedLanguage::Rust.language(), work, work_max)?;
-        let name = SymbolFqdn::parse(identity.as_str())
+        let name = SymbolAddress::parse(identity.as_str())
             .ok()?
             .qualified_path()
             .last()?
             .clone();
         if found
-            .replace((identity, unit.path.0.clone(), name))
+            .replace((
+                identity,
+                unit.path.0.clone(),
+                name,
+                dependency.publication().namespace.address_namespace(),
+            ))
             .is_some()
             || declaration.unit != unit.unit
         {
@@ -2167,7 +2195,7 @@ fn is_path_keyword(target: &[String]) -> bool {
 type LocalDeclaration<'input> = (
     &'input super::SelectedFile<'input>,
     &'input rift_syntax::SyntaxSymbol,
-    &'input SymbolFqdn,
+    &'input SymbolAddress,
 );
 
 /// Cached declarations by identity, plus every established anchor for local-name checks.
@@ -2189,7 +2217,7 @@ fn local_declarations<'input>(
         identities: anchors
             .values()
             .flat_map(|anchors| anchors.values())
-            .map(SymbolFqdn::as_str)
+            .map(SymbolAddress::as_str)
             .collect(),
     };
     for file in selected {
@@ -2211,7 +2239,7 @@ fn local_declarations<'input>(
                 declarations
                     .by_path
                     .entry(
-                        SymbolFqdn::parse(identity.as_str())
+                        SymbolAddress::parse(identity.as_str())
                             .ok()?
                             .qualified_path()
                             .clone(),

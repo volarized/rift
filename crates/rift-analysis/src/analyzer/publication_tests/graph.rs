@@ -15,7 +15,7 @@ const SOURCE: &str = "// é\npub fn start() { finish(); finish(); }\npub fn fini
 fn package_stores_python_direct_function_local_reads() {
     let source = "def choose(parameter: int) -> int:\n    local = parameter\n    def nested() -> int:\n        local = 7\n        return local\n    return local + nested()\n";
     let result = publication(&[("click.py", source)], None, &["click"]);
-    let module = "rift://symbol/pypi/click/~/python/click";
+    let module = "rift://symbol/python/click";
     let rows = result
         .edges
         .iter()
@@ -79,7 +79,7 @@ const PYTHON_REASSIGNED_LOCAL_SOURCE: &str = concat!(
 fn package_stores_python_reassigned_local_reads_in_their_own_scope() {
     let source = PYTHON_REASSIGNED_LOCAL_SOURCE;
     let result = publication(&[("click.py", source)], None, &["click"]);
-    let module = "rift://symbol/pypi/click/~/python/click";
+    let module = "rift://symbol/python/click";
     let id = |scope| format!("{module}#{scope}");
     let declarations: Vec<_> = result
         .declarations
@@ -216,7 +216,7 @@ const PYTHON_PARAMETER_SOURCE: &str = concat!(
 fn package_stores_python_function_parameter_names_and_reads() {
     let source = PYTHON_PARAMETER_SOURCE;
     let result = publication(&[("click.py", source)], None, &["click"]);
-    let module = "rift://symbol/pypi/click/~/python/click";
+    let module = "rift://symbol/python/click";
     let id = |relative: &str| format!("{module}#{relative}");
     let offset = |prefix: &str, spelling: &str| {
         u64::try_from(
@@ -330,7 +330,7 @@ fn package_retains_python_method_receiver_declarations() {
     let source = PYTHON_RECEIVER_SOURCE;
     let files = [("click.py", source)];
     let complete = publication(&files, None, &["click"]);
-    let parameter = |owner, name| format!("rift://symbol/pypi/click/~/python/click#{owner}/{name}");
+    let parameter = |owner, name| format!("rift://symbol/python/click#{owner}/{name}");
     for (owner, written, name) in [
         ("Counter/current", "def current(self)", "self"),
         ("Counter/call_current", "def call_current(self)", "self"),
@@ -489,7 +489,7 @@ fn package_python_lambda_parameters_keep_their_own_body_reads() {
     let default = offset("target=target:", 7);
     assert!(result.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Reads]
-            && edge.to.as_str() == "rift://symbol/pypi/click/~/python/click#target"
+            && edge.to.as_str() == "rift://symbol/python/click#target"
             && edge
                 .occurrence
                 .as_ref()
@@ -537,7 +537,7 @@ fn package_python_assignment_expressions_keep_the_target_and_reads() {
         "        return target, ordinary\n",
         "    return target\n",
     );
-    const SYMBOL: &str = "rift://symbol/pypi/click/~/python/click#observed/target";
+    const SYMBOL: &str = "rift://symbol/python/click#observed/target";
     let files = [("click.py", SOURCE)];
     let complete = publication(&files, None, &["click"]);
     let offset =
@@ -668,7 +668,7 @@ fn package_python_context_and_handler_aliases_keep_authored_body_reads() {
         "    return item, error\n",
     );
     let result = publication(&[("click.py", SOURCE)], None, &["click"]);
-    let id = |suffix: &str| format!("rift://symbol/pypi/click/~/python/click#{suffix}");
+    let id = |suffix: &str| format!("rift://symbol/python/click#{suffix}");
     for (owner, name, declared, read) in [
         ("selected", "item", "as item:", "return item"),
         ("paired", "first", "as (first,", "return first,"),
@@ -744,7 +744,7 @@ fn package_python_context_aliases_use_remaining_publication_capacity() {
     );
     let files = [("click.py", SOURCE)];
     let complete = publication(&files, None, &["click"]);
-    let alias = |symbol: &rift_protocol::identity::SymbolFqdn| {
+    let alias = |symbol: &rift_protocol::identity::SymbolAddress| {
         ["#observed/item", "#extra/item"]
             .iter()
             .any(|suffix| symbol.as_str().ends_with(suffix))
@@ -850,7 +850,7 @@ fn package_python_loop_targets_keep_authored_declarations() {
         ("pairs", "key", "for key, amount in"),
         ("pairs", "amount", "for key, amount in"),
     ] {
-        let symbol = format!("rift://symbol/pypi/click/~/python/click#{owner}/{name}");
+        let symbol = format!("rift://symbol/python/click#{owner}/{name}");
         let start =
             SOURCE.find(written).expect("written loop") + written.find(name).expect("target name");
         assert!(
@@ -1013,12 +1013,12 @@ fn package_python_comprehensions_keep_exact_bindings_and_scope_reads() {
     read(
         "return label, one",
         "label",
-        "rift://symbol/pypi/click/~/python/click#gather/label",
+        "rift://symbol/python/click#gather/label",
     );
     assert!(result.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Calls]
             && edge.from.as_str().ends_with("#gather")
-            && edge.to.as_str() == "rift://symbol/pypi/click/~/python/click#choices"
+            && edge.to.as_str() == "rift://symbol/python/click#choices"
     }));
 
     let targets = [first, amount, inner, outer, choices, item, entry];
@@ -1051,7 +1051,7 @@ fn package_python_variadic_parameters_keep_names_and_reads() {
     let files = [("click.py", SOURCE)];
     let complete = publication(&files, None, &["click"]);
     for (name, signature) in [("values", "*values"), ("options", "**options")] {
-        let symbol = format!("rift://symbol/pypi/click/~/python/click#collect/{name}");
+        let symbol = format!("rift://symbol/python/click#collect/{name}");
         let declaration_start = SOURCE.find(signature).expect("written parameter")
             + signature.find(name).expect("parameter name");
         let read_start = SOURCE.rfind(name).expect("written read");
@@ -1340,7 +1340,7 @@ fn package_collects_python_generic_aliases_in_their_own_scope() {
                   type Bounded[\n    T: Bound,  # bound of the alias\n] = list[T]\n\
                   def accept(value: Values[int]) -> Values[int]: return value\n";
     let result = publication(&[("click.py", source)], None, &["click"]);
-    let module = "rift://symbol/pypi/click/~/python/click";
+    let module = "rift://symbol/python/click";
     let identity = |name| format!("{module}#{name}");
     for alias in ["Plain", "Values", "WithDefault", "Bounded"] {
         let name = identity(alias);
@@ -1386,7 +1386,7 @@ fn package_collects_python_generic_aliases_in_their_own_scope() {
 #[test]
 fn package_preserves_python_edges_beside_type_parameter_defaults() {
     let prefix = "import math\ndef leaf(): pass\ndef f(): leaf()\n";
-    let module = "rift://symbol/pypi/click/~/python/click";
+    let module = "rift://symbol/python/click";
     let report = |suffix| {
         let source = format!("{prefix}{suffix}");
         publication(&[("click.py", &source)], None, &["click"])
@@ -1655,7 +1655,7 @@ fn package_stores_typescript_imported_type_uses_at_each_written_site() {
     .expect("admitted TypeScript package");
     let (publication, files, semantics, _) = analysis.into_parts();
     let unit = files[0].placement.unit().to_string();
-    let target = "rift://symbol/npm/zod/~/typescript/zod#ZodType";
+    let target = "rift://symbol/typescript/zod#ZodType";
     let rows = |edges: &[rift_protocol::index::StoredEdge]| {
         let mut rows = edges
             .iter()
@@ -1683,16 +1683,13 @@ fn package_stores_typescript_imported_type_uses_at_each_written_site() {
         panic!("one alias, parameter and return type use")
     };
     let expected = [
+        ("rift://symbol/typescript/beacon#Schema".to_owned(), *alias),
         (
-            "rift://symbol/npm/beacon/~/typescript/beacon#Schema".to_owned(),
-            *alias,
-        ),
-        (
-            "rift://symbol/npm/beacon/~/typescript/beacon#accept".to_owned(),
+            "rift://symbol/typescript/beacon#accept".to_owned(),
             *parameter,
         ),
         (
-            "rift://symbol/npm/beacon/~/typescript/beacon#accept".to_owned(),
+            "rift://symbol/typescript/beacon#accept".to_owned(),
             *returns,
         ),
     ];
@@ -2904,9 +2901,9 @@ impl GraphFixture {
         }
     }
 
-    fn identity(&self, name: &str) -> rift_protocol::identity::SymbolFqdn {
-        let identity = rift_protocol::identity::SymbolFqdn::new(
-            self.namespace.clone(),
+    fn identity(&self, name: &str) -> rift_protocol::identity::SymbolAddress {
+        let identity = crate::PackageAnalyzer::symbol_address(
+            &(self.namespace.clone()),
             &self
                 .anchor_language
                 .as_ref()
@@ -2918,7 +2915,7 @@ impl GraphFixture {
             ),
         )
         .expect("current logical identity");
-        rift_protocol::identity::SymbolFqdn::parse(identity.as_str()).expect("symbol address")
+        rift_protocol::identity::SymbolAddress::parse(identity.as_str()).expect("symbol address")
     }
 
     fn reference(&self, name: &str) -> ContributionReference {
@@ -3299,11 +3296,10 @@ fn source_less_objects_keep_logical_runtime_origin() {
     assert_eq!(publication.objects.len(), 2);
     assert!(publication.declarations.is_empty());
     for object in &publication.objects {
-        let identity = rift_protocol::identity::SymbolFqdn::parse(
+        rift_protocol::identity::SymbolAddress::parse(
             object.fqdn.as_ref().expect("established identity").as_str(),
         )
         .expect("canonical runtime identity");
-        assert!(identity.matches_namespace(&fixture.namespace));
         assert_eq!(object.origin.runtime.as_ref(), Some(&runtime));
         assert!(object.origin.package.is_none());
     }
@@ -3844,7 +3840,7 @@ unknown('w', function () {
 ";
     const MANIFEST: &str =
         r#"{"name":"beacon","version":"1.0.0","type":"commonjs","main":"index.js"}"#;
-    const PREFIX: &str = "rift://symbol/npm/beacon/~/javascript/beacon#";
+    const PREFIX: &str = "rift://symbol/javascript/beacon#";
     let result = fixture::package_result_with_metadata(
         ShippedLanguage::JavaScript,
         vec![("index.js", SOURCE)],
@@ -3886,7 +3882,7 @@ unknown('w', function () {
     assert_ne!(first.symbol, other.symbol);
     assert_ne!(second.symbol, other.symbol);
     for (row, scopes) in [(second, "helper#1"), (other, "helper#3")] {
-        let identity = SymbolFqdn::parse(row.symbol.as_str()).expect("scoped identity");
+        let identity = SymbolAddress::parse(row.symbol.as_str()).expect("scoped identity");
         assert_eq!(identity.path().module(), ["beacon"]);
         assert_eq!(identity.path().declarations(), [scopes]);
     }

@@ -147,7 +147,7 @@ fn missing_store_tables_retain_each_read_operation_and_sqlite_source() -> TestRe
         ),
         (
             reads
-                .changed_declarations(&head, 10)
+                .changed_declarations(&head)
                 .expect_err("missing table"),
             "read changed declarations",
             "changed_declarations",
@@ -434,7 +434,7 @@ fn changed_paths_answer_in_path_order_up_to_the_limit() -> TestResult {
 }
 
 #[test]
-fn changed_declarations_answer_in_key_order_up_to_the_limit() -> TestResult {
+fn changed_declarations_answer_every_key_in_order() -> TestResult {
     let folder = tempfile::tempdir()?;
     let store = HistoryStore::open(&StoreLocation::new(folder.path(), "aa"))?;
     let mut filler = store.filler()?.ok_or("the first filler takes the lock")?;
@@ -449,17 +449,15 @@ fn changed_declarations_answer_in_key_order_up_to_the_limit() -> TestResult {
     filler.write_batch(&[record])?;
     let reads = store.reader().connect()?;
     let commit = reads.commit("c1")?.ok_or("c1 is held")?;
-    let keys = |limit| -> Result<Vec<String>, rift_error::RiftError> {
+    let keys = || -> Result<Vec<String>, rift_error::RiftError> {
         Ok(reads
-            .changed_declarations(&commit, limit)?
+            .changed_declarations(&commit)?
             .into_iter()
             .map(|key| format!("{}:{}", key.path, key.qualified_name))
             .collect())
     };
 
-    assert_eq!(keys(10)?, ["a.rs:a", "a.rs:b", "src/lib.rs:parse"]);
-    assert_eq!(keys(2)?, ["a.rs:a", "a.rs:b"]);
-    assert!(keys(0)?.is_empty());
+    assert_eq!(keys()?, ["a.rs:a", "a.rs:b", "src/lib.rs:parse"]);
     Ok(())
 }
 

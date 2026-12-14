@@ -2,7 +2,7 @@ use super::*;
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::HistoryConfiguration;
-use rift_protocol::read::{SymbolFqdn, SymbolInclude};
+use rift_protocol::read::{SymbolAddress, SymbolInclude};
 use rift_protocol::revision::Revision;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -44,7 +44,7 @@ fn build(directory: &std::path::Path) -> TestResult<ReadService> {
     )?)
 }
 
-fn open_identity(service: &ReadService) -> TestResult<SymbolFqdn> {
+fn open_identity(service: &ReadService) -> TestResult<SymbolAddress> {
     let matched = service.index.symbols("open", 1)?[0];
     let identity = service
         .index
@@ -53,11 +53,12 @@ fn open_identity(service: &ReadService) -> TestResult<SymbolFqdn> {
         .ok_or("canonical identity")?
         .as_str()
         .to_owned();
-    Ok(SymbolFqdn::parse(&(identity)).expect("canonical symbol FQDN"))
+    Ok(SymbolAddress::parse(&(identity)).expect("canonical symbol FQDN"))
 }
 
-fn request(id: SymbolFqdn) -> ExactSymbolParams {
+fn request(id: SymbolAddress) -> ExactSymbolParams {
     ExactSymbolParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         fqdn: id,
         registry: None,
         include: SymbolInclude {
@@ -76,8 +77,8 @@ fn current_singleton_reads_its_revision_without_initializing_the_directory() -> 
     let path = directory.path().join("index.ts");
     std::fs::write(&path, "export function known(x: number) { return x; }\n")?;
     let held = build(directory.path())?;
-    let id = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#known")?;
-    let key = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
+    let id = SymbolAddress::parse("rift://symbol/typescript/index#known")?;
+    let key = rift_protocol::identity::SymbolAddress::parse(id.as_str())?;
     let mut params = request(id);
     params.include = SymbolInclude::default();
 
@@ -131,9 +132,8 @@ fn file_declarations_match_the_full_declaration_directory() -> TestResult {
     "#;
     std::fs::write(&path, source)?;
     let reads = build(directory.path())?;
-    let property = rift_protocol::identity::SymbolFqdn::parse(
-        "rift://symbol/local/~/typescript/@file/index.ts#recursive",
-    )?;
+    let property =
+        rift_protocol::identity::SymbolAddress::parse("rift://symbol/typescript/index#recursive")?;
     assert!(
         reads
             .index
@@ -178,10 +178,10 @@ fn current_exact_symbol_falls_back_for_docs_continuations_and_unavailable_identi
     std::fs::write(directory.path().join("unavailable.ts"), b"\0binary")?;
     std::fs::write(
         directory.path().join("guide.md"),
-        "Use [known](rift://symbol/local/~/typescript/@file/index.ts#known).\n",
+        "Use [known](rift://symbol/typescript/index#known).\n",
     )?;
-    let id = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#known")?;
-    let key = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
+    let id = SymbolAddress::parse("rift://symbol/typescript/index#known")?;
+    let key = rift_protocol::identity::SymbolAddress::parse(id.as_str())?;
 
     let with_docs = build(directory.path())?;
     let mut params = request(id.clone());
@@ -216,13 +216,12 @@ fn current_exact_symbol_falls_back_for_docs_continuations_and_unavailable_identi
     assert!(continued.index.exact_relative_singleton(&key).is_none());
 
     let unavailable = build(directory.path())?;
-    params.fqdn =
-        SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/unavailable.ts#unknown")?;
+    params.fqdn = SymbolAddress::parse("rift://symbol/typescript/unavailable#unknown")?;
     params.page = 1;
     assert!(matches!(
         unavailable.exact_current_symbol(&params)?,
         ExactSymbolResult::Unavailable {
-            reason: SymbolUnavailableReason::InsufficientCoverage,
+            reason: SymbolUnavailableReason::NoResultsFound,
             ..
         }
     ));
@@ -350,8 +349,8 @@ fn a_miss_needs_complete_identity_coverage() -> TestResult {
     for metadata in [true, false] {
         let directory = tempfile::tempdir()?;
         let service = service(directory.path(), metadata)?;
-        let params = request(SymbolFqdn::parse(
-            "rift://symbol/local/~/javascript/beacon#missing",
+        let params = request(SymbolAddress::parse(
+            "rift://symbol/javascript/beacon#missing",
         )?);
         let result = service.exact_symbol(&params, true)?;
         if metadata {
@@ -360,7 +359,7 @@ fn a_miss_needs_complete_identity_coverage() -> TestResult {
             assert!(matches!(
                 result,
                 ExactSymbolResult::Unavailable {
-                    reason: SymbolUnavailableReason::InsufficientCoverage,
+                    reason: SymbolUnavailableReason::NoResultsFound,
                     ..
                 }
             ));
@@ -406,7 +405,7 @@ fn a_symbol_past_the_public_name_bound_answers_unavailable_with_its_warning() ->
         .as_str()
         .to_owned();
     let answer = service.exact_symbol(
-        &request(SymbolFqdn::parse(&(identity)).expect("canonical symbol FQDN")),
+        &request(SymbolAddress::parse(&(identity)).expect("canonical symbol FQDN")),
         true,
     )?;
     let ExactSymbolResult::Unavailable {
@@ -415,7 +414,7 @@ fn a_symbol_past_the_public_name_bound_answers_unavailable_with_its_warning() ->
     else {
         return Err(format!("a name past the bound is not served: {answer:?}").into());
     };
-    assert_eq!(reason, SymbolUnavailableReason::InsufficientCoverage);
+    assert_eq!(reason, SymbolUnavailableReason::NoResultsFound);
     assert!(
         warnings
             .iter()
@@ -454,14 +453,14 @@ fn rust_package(directory: &std::path::Path, library: &str) -> TestResult {
 }
 
 fn rust_miss(service: &ReadService) -> TestResult<ExactSymbolResult> {
-    let params = request(SymbolFqdn::parse(
-        "rift://symbol/local/~/rust/beacon/config#load_confg",
+    let params = request(SymbolAddress::parse(
+        "rift://symbol/rust/beacon/config#load_confg",
     )?);
     Ok(service.exact_symbol(&params, true)?)
 }
 
 // Declarations in binary targets carry no identity; they used to mark Rust coverage
-// incomplete and turn every exact miss in such a package into `InsufficientCoverage`.
+// incomplete and turn every exact miss in such a package into `NoResultsFound`.
 #[test]
 fn a_rust_miss_beside_binary_targets_answers_missing_with_alternatives() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -478,7 +477,7 @@ fn a_rust_miss_beside_binary_targets_answers_missing_with_alternatives() -> Test
             .alternatives
             .iter()
             .any(|alternative| alternative.fqdn.as_str()
-                == "rift://symbol/local/~/rust/beacon/config#load_config"),
+                == "rift://symbol/rust/beacon/config#load_config"),
         "{symbol_not_found:?}"
     );
     Ok(())
@@ -492,7 +491,7 @@ fn a_rust_miss_with_a_library_file_that_failed_analysis_stays_unavailable() -> T
     assert!(matches!(
         rust_miss(&service)?,
         ExactSymbolResult::Unavailable {
-            reason: SymbolUnavailableReason::InsufficientCoverage,
+            reason: SymbolUnavailableReason::NoResultsFound,
             ..
         }
     ));
@@ -532,8 +531,8 @@ fn a_rust_miss_beside_a_broken_package_answers_missing() -> TestResult {
             .map(|alternative| alternative.fqdn.as_str())
             .collect::<Vec<_>>(),
         vec![
-            "rift://symbol/local/~/rust/beacon/config#load_config",
-            "rift://symbol/local/~/rust/beacon/config",
+            "rift://symbol/rust/beacon/config#load_config",
+            "rift://symbol/rust/beacon/config",
         ]
     );
     Ok(())
@@ -545,37 +544,14 @@ fn a_rust_miss_inside_the_broken_package_stays_unavailable() -> TestResult {
     let directory = tempfile::tempdir()?;
     rust_package_beside_a_broken_package(directory.path())?;
     let service = build(directory.path())?;
-    let params = request(SymbolFqdn::parse(
-        "rift://symbol/local/~/rust/other#missing",
-    )?);
+    let params = request(SymbolAddress::parse("rift://symbol/rust/other#missing")?);
     let result = service.exact_symbol(&params, true)?;
     assert_eq!(
         result,
         ExactSymbolResult::Unavailable {
-            fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/other#missing")?,
+            fqdn: SymbolAddress::parse("rift://symbol/rust/other#missing")?,
             revision: None,
-            reason: SymbolUnavailableReason::InsufficientCoverage,
-            warnings: Vec::new(),
-        }
-    );
-    Ok(())
-}
-
-#[test]
-fn a_non_local_rust_miss_beside_a_broken_package_stays_unavailable() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    rust_package_beside_a_broken_package(directory.path())?;
-    let service = build(directory.path())?;
-    let params = request(SymbolFqdn::parse(
-        "rift://symbol/cargo/beacon/~/rust/beacon/config#load_confg",
-    )?);
-    let result = service.exact_symbol(&params, true)?;
-    assert_eq!(
-        result,
-        ExactSymbolResult::Unavailable {
-            fqdn: SymbolFqdn::parse("rift://symbol/cargo/beacon/~/rust/beacon/config#load_confg")?,
-            revision: None,
-            reason: SymbolUnavailableReason::InsufficientCoverage,
+            reason: SymbolUnavailableReason::NoResultsFound,
             warnings: Vec::new(),
         }
     );
@@ -598,9 +574,9 @@ fn a_broken_rust_file_under_no_manifest_keeps_every_rust_miss_unavailable() -> T
     assert_eq!(
         result,
         ExactSymbolResult::Unavailable {
-            fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/beacon/config#load_confg")?,
+            fqdn: SymbolAddress::parse("rift://symbol/rust/beacon/config#load_confg")?,
             revision: None,
-            reason: SymbolUnavailableReason::InsufficientCoverage,
+            reason: SymbolUnavailableReason::NoResultsFound,
             warnings: Vec::new(),
         }
     );
@@ -631,7 +607,7 @@ fn a_rust_miss_with_a_module_its_library_parent_hides_stays_unavailable() -> Tes
     assert!(matches!(
         rust_miss(&service)?,
         ExactSymbolResult::Unavailable {
-            reason: SymbolUnavailableReason::InsufficientCoverage,
+            reason: SymbolUnavailableReason::NoResultsFound,
             ..
         }
     ));
@@ -658,7 +634,7 @@ fn a_rust_file_no_target_reaches_leaves_a_definite_miss_with_alternatives() -> T
             .alternatives
             .iter()
             .any(|alternative| alternative.fqdn.as_str()
-                == "rift://symbol/local/~/rust/beacon/config#load_config"),
+                == "rift://symbol/rust/beacon/config#load_config"),
         "{symbol_not_found:?}"
     );
     Ok(())
@@ -675,8 +651,8 @@ fn a_module_a_library_and_a_binary_share_keeps_its_library_identity() -> TestRes
         "mod cli;\nmod config;\n\nfn main() {}\n",
     )?;
     let service = build(directory.path())?;
-    let params = request(SymbolFqdn::parse(
-        "rift://symbol/local/~/rust/beacon/config#load_config",
+    let params = request(SymbolAddress::parse(
+        "rift://symbol/rust/beacon/config#load_config",
     )?);
     assert!(matches!(
         service.exact_symbol(&params, true)?,
@@ -718,7 +694,7 @@ fn a_rust_miss_beside_an_open_package_answers_missing() -> TestResult {
     let directory = tempfile::tempdir()?;
     rust_package_beside_an_open_package(directory.path())?;
     let service = build(directory.path())?;
-    let params = request(SymbolFqdn::parse("rift://symbol/local/~/rust/beacon#main")?);
+    let params = request(SymbolAddress::parse("rift://symbol/rust/beacon#main")?);
     let result = service.exact_symbol(&params, true)?;
     let ExactSymbolResult::Missing {
         symbol_not_found, ..
@@ -731,7 +707,7 @@ fn a_rust_miss_beside_an_open_package_answers_missing() -> TestResult {
             .alternatives
             .iter()
             .any(|alternative| alternative.fqdn.as_str()
-                == "rift://symbol/local/~/rust/beacon/config#load_config"),
+                == "rift://symbol/rust/beacon/config#load_config"),
         "{symbol_not_found:?}"
     );
     Ok(())
@@ -743,15 +719,13 @@ fn a_rust_miss_inside_an_open_package_stays_unavailable() -> TestResult {
     let directory = tempfile::tempdir()?;
     rust_package_beside_an_open_package(directory.path())?;
     let service = build(directory.path())?;
-    let params = request(SymbolFqdn::parse(
-        "rift://symbol/local/~/rust/other#missing",
-    )?);
+    let params = request(SymbolAddress::parse("rift://symbol/rust/other#missing")?);
     assert_eq!(
         service.exact_symbol(&params, true)?,
         ExactSymbolResult::Unavailable {
-            fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/other#missing")?,
+            fqdn: SymbolAddress::parse("rift://symbol/rust/other#missing")?,
             revision: None,
-            reason: SymbolUnavailableReason::InsufficientCoverage,
+            reason: SymbolUnavailableReason::NoResultsFound,
             warnings: Vec::new(),
         }
     );
@@ -771,13 +745,13 @@ fn an_unreached_file_under_no_package_with_an_open_walk_keeps_rust_misses_unavai
         "pub fn answer() -> u8 { 42 }\n",
     )?;
     let service = build(directory.path())?;
-    let fqdn = "rift://symbol/local/~/rust/beacon#main";
+    let fqdn = "rift://symbol/rust/beacon#main";
     assert_eq!(
-        service.exact_symbol(&request(SymbolFqdn::parse(fqdn)?), true)?,
+        service.exact_symbol(&request(SymbolAddress::parse(fqdn)?), true)?,
         ExactSymbolResult::Unavailable {
-            fqdn: SymbolFqdn::parse(fqdn)?,
+            fqdn: SymbolAddress::parse(fqdn)?,
             revision: None,
-            reason: SymbolUnavailableReason::InsufficientCoverage,
+            reason: SymbolUnavailableReason::NoResultsFound,
             warnings: Vec::new(),
         }
     );
@@ -811,11 +785,11 @@ fn rust_package_beside_unwalked_libraries(directory: &std::path::Path) -> TestRe
 
 fn assert_insufficient(service: &ReadService, fqdn: &str) -> TestResult {
     assert_eq!(
-        service.exact_symbol(&request(SymbolFqdn::parse(fqdn)?), true)?,
+        service.exact_symbol(&request(SymbolAddress::parse(fqdn)?), true)?,
         ExactSymbolResult::Unavailable {
-            fqdn: SymbolFqdn::parse(fqdn)?,
+            fqdn: SymbolAddress::parse(fqdn)?,
             revision: None,
-            reason: SymbolUnavailableReason::InsufficientCoverage,
+            reason: SymbolUnavailableReason::NoResultsFound,
             warnings: Vec::new(),
         }
     );
@@ -829,8 +803,8 @@ fn a_rust_miss_in_a_library_name_two_packages_share_stays_unavailable() -> TestR
     let directory = tempfile::tempdir()?;
     rust_package_beside_unwalked_libraries(directory.path())?;
     let service = build(directory.path())?;
-    assert_insufficient(&service, "rift://symbol/local/~/rust/dup#present")?;
-    let params = request(SymbolFqdn::parse("rift://symbol/local/~/rust/beacon#main")?);
+    assert_insufficient(&service, "rift://symbol/rust/dup#present")?;
+    let params = request(SymbolAddress::parse("rift://symbol/rust/beacon#main")?);
     let result = service.exact_symbol(&params, true)?;
     assert!(
         matches!(result, ExactSymbolResult::Missing { .. }),
@@ -846,7 +820,7 @@ fn a_rust_miss_in_a_package_whose_library_root_is_absent_stays_unavailable() -> 
     let directory = tempfile::tempdir()?;
     rust_package_beside_unwalked_libraries(directory.path())?;
     let service = build(directory.path())?;
-    assert_insufficient(&service, "rift://symbol/local/~/rust/ghost#present")
+    assert_insufficient(&service, "rift://symbol/rust/ghost#present")
 }
 
 // Cargo infers a library from a root that exists on disk, captured or not. A gitignored
@@ -877,11 +851,9 @@ fn a_rust_miss_in_a_package_whose_inferred_library_root_is_ignored_stays_unavail
     write("binary/src/main.rs", "fn main() {}\n")?;
     write("binary/src/extra.rs", "pub fn extra() {}\n")?;
     let service = build(directory.path())?;
-    assert_insufficient(&service, "rift://symbol/local/~/rust/hidden/item#absent")?;
-    assert_insufficient(&service, "rift://symbol/local/~/rust/hidden#absent")?;
-    let params = request(SymbolFqdn::parse(
-        "rift://symbol/local/~/rust/binary#absent",
-    )?);
+    assert_insufficient(&service, "rift://symbol/rust/hidden/item#absent")?;
+    assert_insufficient(&service, "rift://symbol/rust/hidden#absent")?;
+    let params = request(SymbolAddress::parse("rift://symbol/rust/binary#absent")?);
     let result = service.exact_symbol(&params, true)?;
     assert!(
         matches!(result, ExactSymbolResult::Missing { .. }),

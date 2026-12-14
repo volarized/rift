@@ -33,7 +33,7 @@ use rift_core::{
 use rift_error::{ErrorSlug, RiftError, ctx, errors};
 use rift_protocol::configuration::{LargeFileStrategy, SyntaxConfiguration};
 use rift_protocol::documentation::{DocumentationContentIdentity, DocumentationSourceIdentity};
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::Language;
 use rift_protocol::search::FORCE_INCLUDE_FIELD;
@@ -655,7 +655,7 @@ impl ReadableSymbol {
 
     /// Returns established normalized symbol FQDN when available.
     #[must_use]
-    pub const fn identity(&self) -> Option<&SymbolFqdn> {
+    pub const fn identity(&self) -> Option<&SymbolAddress> {
         self.assembled.identity()
     }
 
@@ -3383,7 +3383,7 @@ pub struct WorkspaceIndex {
     documentation_layer: OnceLock<Result<DocumentationLayer<'static>, RiftError>>,
     symbol_declarations: OnceLock<Result<Arc<SymbolDeclarations>, RiftError>>,
     symbol_view: OnceLock<Result<Arc<WorkspaceSymbolView>, RiftError>>,
-    canonical_examples: Vec<SymbolFqdn>,
+    canonical_examples: Vec<SymbolAddress>,
     /// The held text files holding a line longer than `[search.text] max_chunk`, found by
     /// the first pattern search that asks; the next publication is a new index and finds
     /// its own.
@@ -3403,13 +3403,13 @@ struct SymbolDeclarations {
     /// Packages, by language segment, holding a declaration without identity in a file
     /// whose package is known. Their language stays complete for the other packages.
     incomplete_packages: BTreeMap<String, BTreeSet<String>>,
-    canonical: BTreeMap<SymbolFqdn, Vec<(ProjectPath, usize)>>,
-    contribution_order: BTreeMap<SymbolFqdn, Vec<usize>>,
+    canonical: BTreeMap<SymbolAddress, Vec<(ProjectPath, usize)>>,
+    contribution_order: BTreeMap<SymbolAddress, Vec<usize>>,
     provider: BTreeMap<String, Vec<(ProjectPath, usize)>>,
-    objects: BTreeMap<SymbolFqdn, usize>,
-    assembled: BTreeMap<SymbolFqdn, Result<ReadableSymbol, RiftError>>,
+    objects: BTreeMap<SymbolAddress, usize>,
+    assembled: BTreeMap<SymbolAddress, Result<ReadableSymbol, RiftError>>,
     facts: BTreeMap<(ProjectPath, usize), rift_protocol::symbol_read::SymbolContribution>,
-    addresses: BTreeMap<(ProjectPath, usize), SymbolFqdn>,
+    addresses: BTreeMap<(ProjectPath, usize), SymbolAddress>,
 }
 
 impl SymbolDeclarations {
@@ -3439,8 +3439,9 @@ impl SymbolDeclarations {
     /// Whether exact absence of `identity` is decidable: its language has no file of
     /// unknown package lacking identity, and its own package, the first path component of
     /// a local identity, is not incomplete.
-    fn exact_complete(&self, identity: &SymbolFqdn) -> bool {
-        let (namespace, language, path) = identity.parts();
+    fn exact_complete(&self, identity: &SymbolAddress) -> bool {
+        let language = identity.language();
+        let path = identity.path();
         let segment = language.identity_segment();
         if self.incomplete_languages.contains(&segment) {
             return false;
@@ -3448,11 +3449,9 @@ impl SymbolDeclarations {
         self.incomplete_packages
             .get(&segment)
             .is_none_or(|packages| {
-                namespace.is_local()
-                    && path
-                        .as_components()
-                        .first()
-                        .is_some_and(|package| !packages.contains(package))
+                path.as_components()
+                    .first()
+                    .is_some_and(|package| !packages.contains(package))
             })
     }
 }
@@ -3469,13 +3468,13 @@ enum HeldRecordObject<'a> {
 
 impl SymbolDeclarations {
     /// The established symbol one declaration binds.
-    pub(super) fn address(&self, path: &ProjectPath, position: usize) -> Option<&SymbolFqdn> {
+    pub(super) fn address(&self, path: &ProjectPath, position: usize) -> Option<&SymbolAddress> {
         self.addresses.get(&(path.clone(), position))
     }
 
     fn object_positions<'a>(
-        identities: impl Iterator<Item = Option<&'a SymbolFqdn>>,
-    ) -> BTreeMap<SymbolFqdn, usize> {
+        identities: impl Iterator<Item = Option<&'a SymbolAddress>>,
+    ) -> BTreeMap<SymbolAddress, usize> {
         identities
             .enumerate()
             .filter_map(|(position, identity)| Some((identity?.clone(), position)))
@@ -5554,7 +5553,7 @@ impl WorkspaceIndex {
     /// Resolved physical usages of one established target in this publication.
     pub fn static_usages(
         &self,
-        target: &rift_protocol::identity::SymbolFqdn,
+        target: &rift_protocol::identity::SymbolAddress,
     ) -> impl Iterator<
         Item = (
             &rift_core::DeclarationBinding,
@@ -5569,7 +5568,7 @@ impl WorkspaceIndex {
     /// Resolved physical usages, including each exact target contribution the resolver selected.
     pub fn static_usage_evidence(
         &self,
-        target: &rift_protocol::identity::SymbolFqdn,
+        target: &rift_protocol::identity::SymbolAddress,
     ) -> impl Iterator<Item = rift_analysis::StaticUsage<'_>> {
         self.semantics.static_usage_evidence(target)
     }
@@ -5603,8 +5602,8 @@ impl WorkspaceIndex {
     /// [`HeldRecordObject::Unknown`], and the caller assembles it as before.
     fn held_record_object<'a>(
         &self,
-        objects: &BTreeMap<SymbolFqdn, usize>,
-        assembled: &'a BTreeMap<SymbolFqdn, Result<ReadableSymbol, RiftError>>,
+        objects: &BTreeMap<SymbolAddress, usize>,
+        assembled: &'a BTreeMap<SymbolAddress, Result<ReadableSymbol, RiftError>>,
         provider: &str,
     ) -> HeldRecordObject<'a> {
         let graph = self.semantics.graph();
@@ -5637,8 +5636,8 @@ impl WorkspaceIndex {
         &self,
         matched: SymbolMatch<'_>,
         provider: &str,
-        objects: &BTreeMap<SymbolFqdn, usize>,
-        assembled: &'a BTreeMap<SymbolFqdn, Result<ReadableSymbol, RiftError>>,
+        objects: &BTreeMap<SymbolAddress, usize>,
+        assembled: &'a BTreeMap<SymbolAddress, Result<ReadableSymbol, RiftError>>,
     ) -> Result<Option<Cow<'a, ReadableSymbol>>, RiftError> {
         Ok(
             match self.held_record_object(objects, assembled, provider) {
@@ -5698,7 +5697,7 @@ impl WorkspaceIndex {
     ///
     /// # Errors
     /// Returns [`RiftError`] for an invalid result limit.
-    pub fn canonical_examples(&self, limit: usize) -> Result<Vec<SymbolFqdn>, RiftError> {
+    pub fn canonical_examples(&self, limit: usize) -> Result<Vec<SymbolAddress>, RiftError> {
         self.validate_result_limit(limit)?;
         Ok(self
             .canonical_examples
@@ -5717,7 +5716,7 @@ impl WorkspaceIndex {
     /// Returns [`RiftError`] for an invalid result limit or failed symbol assembly.
     pub fn symbols_by_identity(
         &self,
-        identity: &SymbolFqdn,
+        identity: &SymbolAddress,
         limit: usize,
     ) -> Result<Vec<SymbolMatch<'_>>, RiftError> {
         Ok(self.symbols_by_identity_page(identity, 0, limit)?.0)
@@ -5766,7 +5765,7 @@ impl WorkspaceIndex {
     #[must_use]
     pub fn exact_relative_singleton(
         &self,
-        key: &SymbolFqdn,
+        key: &SymbolAddress,
     ) -> Option<(
         ReadableSymbol,
         rift_protocol::symbol_read::SymbolContribution,
@@ -5774,21 +5773,32 @@ impl WorkspaceIndex {
         if self.symbol_declarations.get().is_some() {
             return None;
         }
-        if !key.matches_namespace(&self.owner)
-            || !key.namespace().is_local()
+        if !self.owner.is_local()
             || !matches!(key.language().name.as_str(), "javascript" | "typescript")
         {
             return None;
         }
         let namespace = key.path();
-        if !namespace.is_file() || namespace.declarations().len() != 1 {
+        if namespace.declarations().len() != 1 {
             return None;
         }
-        let path = ProjectPath::new(namespace.module().join("/")).ok()?;
-        let file = self.file(&path)?;
+        let module = namespace.module().join("/");
+        let mut files = [
+            ".ts", ".tsx", ".mts", ".cts", ".d.ts", ".d.mts", ".d.cts", ".js", ".jsx", ".mjs",
+            ".cjs",
+        ]
+        .into_iter()
+        .filter_map(|extension| {
+            let path = ProjectPath::new(format!("{module}{extension}")).ok()?;
+            self.file(&path).map(|file| (path, file))
+        });
+        let (path, file) = files.next()?;
+        if files.next().is_some() {
+            return None;
+        }
         let syntax = file.syntax();
         if !syntax.left_out_symbols().is_empty()
-            || syntax.language() != &key.language()
+            || syntax.language().name != key.language().name
             || syntax.symbols().len() > DIRECT_DECLARATIONS_MAX
         {
             return None;
@@ -5850,15 +5860,12 @@ impl WorkspaceIndex {
     #[must_use]
     pub fn exact_rust_contribution_binding(
         &self,
-        key: &SymbolFqdn,
+        key: &SymbolAddress,
     ) -> Option<(&IndexedFile, usize)> {
         if self.symbol_declarations.get().is_some() {
             return None;
         }
-        if !key.matches_namespace(&self.owner)
-            || !key.namespace().is_local()
-            || key.language().name != "rust"
-        {
+        if !self.owner.is_local() || key.language().name != "rust" {
             return None;
         }
         let graph = self.semantics.graph();
@@ -5979,7 +5986,7 @@ impl WorkspaceIndex {
     /// Returns [`RiftError`] when an established record cannot supply readable facts.
     pub fn object_by_identity(
         &self,
-        identity: &SymbolFqdn,
+        identity: &SymbolAddress,
     ) -> Result<Option<ReadableSymbol>, RiftError> {
         let declarations = self
             .symbol_declarations
@@ -6001,7 +6008,7 @@ impl WorkspaceIndex {
         &self,
         path: &ProjectPath,
         position: usize,
-    ) -> Result<Option<SymbolFqdn>, RiftError> {
+    ) -> Result<Option<SymbolAddress>, RiftError> {
         let declarations = self
             .symbol_declarations
             .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
@@ -6016,7 +6023,7 @@ impl WorkspaceIndex {
     /// Returns [`RiftError`] for an invalid result limit or failed symbol assembly.
     pub fn symbols_by_identity_page(
         &self,
-        identity: &SymbolFqdn,
+        identity: &SymbolAddress,
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
@@ -6029,7 +6036,7 @@ impl WorkspaceIndex {
     /// Returns the existing result-limit refusal or failed symbol assembly.
     pub fn contributions_by_identity_page(
         &self,
-        identity: &SymbolFqdn,
+        identity: &SymbolAddress,
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
@@ -6038,7 +6045,7 @@ impl WorkspaceIndex {
 
     fn symbol_matches_page(
         &self,
-        identity: &SymbolFqdn,
+        identity: &SymbolAddress,
         offset: usize,
         limit: usize,
         source_order: bool,
@@ -6145,7 +6152,7 @@ impl WorkspaceIndex {
     /// Returns [`RiftError`] for an invalid result limit or unavailable declaration facts.
     pub fn declarations_by_identity_page(
         &self,
-        identity: &SymbolFqdn,
+        identity: &SymbolAddress,
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<rift_protocol::symbol_read::SymbolContribution>, usize), RiftError> {
@@ -6200,7 +6207,7 @@ impl WorkspaceIndex {
     ///
     /// # Errors
     /// Returns the captured provider failure if the immutable directory cannot be built.
-    pub fn exact_coverage_complete(&self, identity: &SymbolFqdn) -> Result<bool, RiftError> {
+    pub fn exact_coverage_complete(&self, identity: &SymbolAddress) -> Result<bool, RiftError> {
         let declarations = self
             .symbol_declarations
             .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
@@ -6213,8 +6220,8 @@ impl WorkspaceIndex {
     /// graph's references and edges are read once for all of them.
     fn assembled_objects(
         &self,
-        objects: &BTreeMap<SymbolFqdn, usize>,
-    ) -> BTreeMap<SymbolFqdn, Result<ReadableSymbol, RiftError>> {
+        objects: &BTreeMap<SymbolAddress, usize>,
+    ) -> BTreeMap<SymbolAddress, Result<ReadableSymbol, RiftError>> {
         let sources = self.semantics.assembly_sources();
         objects
             .iter()
@@ -7329,7 +7336,7 @@ fn accepted_declarations<'source>(
     owner: &SymbolNamespace,
     attachments: AttachmentSelection,
     previous: Option<&DeclarationFiles>,
-) -> (AcceptedDeclarations<'source>, Vec<SymbolFqdn>) {
+) -> (AcceptedDeclarations<'source>, Vec<SymbolAddress>) {
     rift_tracing::traced!(
         component = "documentation",
         operation = "documentation.declarations",
@@ -9624,7 +9631,7 @@ fn symbol_rank(symbol: &SyntaxSymbol, matcher: &IdentifierMatcher<'_>) -> Option
     matcher.matches(&symbol.name, &symbol.qualified_name)
 }
 
-/// One declaration's ranking identity: the same `SymbolFqdn` a read answers with, so a
+/// One declaration's ranking identity: the same `SymbolAddress` a read answers with, so a
 /// ranked identity and a read address are one value.
 #[must_use]
 pub fn declaration_identity(matched: SymbolMatch<'_>) -> DocumentIdentity {
@@ -10033,12 +10040,11 @@ mod tests {
             .expect("sibling source");
         let index = indexed(root, &TextFileInclusion::default());
         let caller =
-            rift_protocol::identity::SymbolFqdn::parse("rift://symbol/local/~/rust/beacon#caller")
+            rift_protocol::identity::SymbolAddress::parse("rift://symbol/rust/beacon#caller")
                 .expect("caller identity");
-        let duplicate = rift_protocol::identity::SymbolFqdn::parse(
-            "rift://symbol/local/~/rust/beacon#ambiguous",
-        )
-        .expect("duplicate identity");
+        let duplicate =
+            rift_protocol::identity::SymbolAddress::parse("rift://symbol/rust/beacon#ambiguous")
+                .expect("duplicate identity");
         let (file, selected) = index
             .exact_rust_contribution_binding(&caller)
             .expect("admitted binding");
@@ -10754,7 +10760,7 @@ mod tests {
             lazy_view.retained_material_bytes()
         );
         assert!(prepared.documentation_layer().is_ok());
-        let leaf = "rift://symbol/local/~/typescript/@file/a.ts#leaf";
+        let leaf = "rift://symbol/typescript/a.ts#leaf";
         assert_eq!(
             prepared
                 .symbols_by_provider_identity(leaf, 2)
@@ -10817,8 +10823,8 @@ mod tests {
         );
         let leaf = ProjectPath::new("a.ts").expect("leaf path");
         let caller = ProjectPath::new("b.ts").expect("caller path");
-        let target = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/a.ts#leaf")
-            .expect("leaf identity");
+        let target =
+            SymbolAddress::parse("rift://symbol/typescript/a.ts#leaf").expect("leaf identity");
 
         // The file a partial publication holds has no call at all. A static pass over it
         // alone would answer complete coverage; the publication answers unavailable.
@@ -13388,7 +13394,7 @@ mod tests {
         )
         .source(current.source().expect("physical declaration").clone())
         .identity_anchor(
-            rift_protocol::identity::SymbolFqdn::parse(identity).expect("bounded anchor"),
+            rift_protocol::identity::SymbolAddress::parse(identity).expect("bounded anchor"),
         )
         .build()
         .expect("current anchored contribution");
@@ -13442,8 +13448,7 @@ mod tests {
         assert_eq!(readable.facts().name(), "update");
         assert!(!readable.assembled().contributions().is_empty());
 
-        let identity = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolNamespace::Local,
+        let identity = rift_protocol::identity::SymbolAddress::new(
             &rift_protocol::read::Language::from_identity_segment("rust").expect("Rust language"),
             &SymbolPath::declaration(vec!["fixture".into()], vec!["Rift".into(), "update".into()]),
         )
@@ -13454,7 +13459,7 @@ mod tests {
         assert_eq!(
             anchored_readable
                 .identity()
-                .map(rift_protocol::identity::SymbolFqdn::as_str),
+                .map(rift_protocol::identity::SymbolAddress::as_str),
             Some(identity.as_str())
         );
         assert_eq!(anchored_readable.facts().name(), readable.facts().name());
@@ -15979,11 +15984,8 @@ mod tests {
             .identity()
             .expect("proved named identity")
             .clone();
-        let parsed = rift_protocol::identity::SymbolFqdn::parse(identity.as_str())
-            .expect("canonical named identity");
-        assert!(parsed.matches_namespace(owner));
         assert_eq!(named.namespace(), owner);
-        assert_ne!(
+        assert_eq!(
             primary
                 .semantics
                 .assembled(&provider)
@@ -16217,8 +16219,8 @@ mod tests {
                 .assembled(&provider)
                 .expect("retained facts")
                 .identity()
-                .map(rift_protocol::identity::SymbolFqdn::as_str),
-            Some("rift://symbol/local/~/python/fastapi#serve")
+                .map(rift_protocol::identity::SymbolAddress::as_str),
+            Some("rift://symbol/python/fastapi#serve")
         );
     }
 
@@ -16295,7 +16297,7 @@ mod tests {
         Option<&'static str>,
     );
 
-    const COMMONJS_FOLDER_INDEX: &str = "rift://symbol/local/~/javascript/@file/sub/index.js#open";
+    const COMMONJS_FOLDER_INDEX: &str = "rift://symbol/javascript/sub/index.js#open";
 
     #[test]
     fn captured_commonjs_folder_observes_earlier_runtime_paths() {
@@ -16361,28 +16363,28 @@ mod tests {
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js"),
                 true,
-                Some("rift://symbol/local/~/javascript/@file/sub/entry.js#open"),
+                Some("rift://symbol/javascript/sub/entry.js#open"),
             ),
             (
                 "",
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js"),
                 false,
-                Some("rift://symbol/local/~/javascript/@file/sub/entry.js#open"),
+                Some("rift://symbol/javascript/sub/entry.js#open"),
             ),
             (
                 "",
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js.js"),
                 true,
-                Some("rift://symbol/local/~/javascript/@file/sub/entry.js.js#open"),
+                Some("rift://symbol/javascript/sub/entry.js.js#open"),
             ),
             (
                 "",
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js/index.js"),
                 true,
-                Some("rift://symbol/local/~/javascript/@file/sub/entry.js/index.js#open"),
+                Some("rift://symbol/javascript/sub/entry.js/index.js#open"),
             ),
         ]);
     }
@@ -16436,17 +16438,11 @@ mod tests {
             )
             .expect("full workspace capture");
             for (kind, source) in [
-                (
-                    EdgeKind::Aliases,
-                    "rift://symbol/local/~/javascript/beacon#open",
-                ),
-                (
-                    EdgeKind::Calls,
-                    "rift://symbol/local/~/javascript/@file/user.js#use",
-                ),
+                (EdgeKind::Aliases, "rift://symbol/javascript/beacon#open"),
+                (EdgeKind::Calls, "rift://symbol/javascript/user.js#use"),
             ] {
                 let source =
-                    rift_protocol::identity::SymbolFqdn::parse(source).expect("source identity");
+                    rift_protocol::identity::SymbolAddress::parse(source).expect("source identity");
                 let edges = workspace
                     .edges()
                     .outgoing(&source)
@@ -16518,11 +16514,11 @@ mod tests {
             ("javascript", None),
             (
                 "typescript",
-                Some("rift://symbol/local/~/typescript/@file/sub/types.d.ts#open"),
+                Some("rift://symbol/typescript/sub/types.d.ts#open"),
             ),
         ] {
-            let source = rift_protocol::identity::SymbolFqdn::parse(&format!(
-                "rift://symbol/local/~/{language}/beacon#open"
+            let source = rift_protocol::identity::SymbolAddress::parse(&format!(
+                "rift://symbol/{language}/beacon#open"
             ))
             .expect("entry identity");
             assert_eq!(
@@ -16670,8 +16666,8 @@ mod tests {
                 .assembled(&provider)
                 .expect("retained facts")
                 .identity()
-                .map(rift_protocol::identity::SymbolFqdn::as_str),
-            Some("rift://symbol/local/~/python/main#serve")
+                .map(rift_protocol::identity::SymbolAddress::as_str),
+            Some("rift://symbol/python/main#serve")
         );
         contents
             .capture_build_paths(root.path(), WorkspaceIndexLimits::default(), &|| false)
@@ -16701,8 +16697,8 @@ mod tests {
                 .assembled(&provider)
                 .expect("retained facts")
                 .identity()
-                .map(rift_protocol::identity::SymbolFqdn::as_str),
-            Some("rift://symbol/local/~/python/main#serve")
+                .map(rift_protocol::identity::SymbolAddress::as_str),
+            Some("rift://symbol/python/main#serve")
         );
     }
 
@@ -16730,8 +16726,7 @@ mod tests {
             .assembled(&provider)
             .expect("current symbol");
         let expected = |name: &str| {
-            rift_protocol::identity::SymbolFqdn::new(
-                SymbolNamespace::Local,
+            rift_protocol::identity::SymbolAddress::new(
                 &rift_protocol::read::Language::from_identity_segment("rust")
                     .expect("Rust language"),
                 &SymbolPath::declaration(vec![name.to_owned()], vec!["beacon_0".into()]),
@@ -16741,11 +16736,11 @@ mod tests {
             .to_owned()
         };
         assert_eq!(
-            before.identity().map(SymbolFqdn::as_str),
+            before.identity().map(SymbolAddress::as_str),
             Some(expected("beacon").as_str())
         );
         assert_eq!(
-            after.identity().map(SymbolFqdn::as_str),
+            after.identity().map(SymbolAddress::as_str),
             Some(expected("compass").as_str())
         );
         assert_ne!(first.text_files, second.text_files);
@@ -16765,7 +16760,7 @@ mod tests {
 
     fn assert_canonical_physical_bindings(
         index: &WorkspaceIndex,
-        id: &rift_protocol::identity::SymbolFqdn,
+        id: &rift_protocol::identity::SymbolAddress,
     ) {
         let bindings = index.symbols_by_identity(id, 10).expect("exact bindings");
         assert_eq!(bindings.len(), 2);
@@ -16848,33 +16843,28 @@ mod tests {
         };
         let primary_id = identity(&primary);
         let named_id = identity(&named);
-        assert_ne!(primary_id, named_id);
-        let package_name = |id: &SymbolFqdn| {
-            let owner = rift_protocol::identity::SymbolFqdn::parse(id.as_str())
-                .expect("owner")
-                .namespace()
-                .with_registry(None)
-                .expect("local owner");
+        assert_eq!(primary_id, named_id);
+        assert_ne!(primary.namespace(), named.namespace());
+        let package_name = || {
             let language = rift_protocol::read::Language::from_identity_segment("json")
                 .expect("JSON language");
-            let identity = rift_protocol::identity::SymbolFqdn::new(
-                owner,
+            let identity = rift_protocol::identity::SymbolAddress::new(
                 &language,
                 &SymbolPath::file("package.json", vec!["name".into()]),
             )
             .expect("document identity");
-            SymbolFqdn::parse(identity.as_str()).expect("canonical identity")
+            SymbolAddress::parse(identity.as_str()).expect("canonical identity")
         };
         assert_eq!(
             primary.canonical_examples(2).expect("deduplicated sample"),
-            [primary_id.clone(), package_name(&primary_id)]
+            [primary_id.clone(), package_name()]
         );
         assert_eq!(
             named.canonical_examples(2).expect("named sample"),
-            [named_id.clone(), package_name(&named_id)]
+            [named_id.clone(), package_name()]
         );
         assert_eq!(
-            rift_protocol::identity::SymbolFqdn::parse(primary_id.as_str())
+            rift_protocol::identity::SymbolAddress::parse(primary_id.as_str())
                 .expect("established logical identity")
                 .language()
                 .name,
@@ -17181,9 +17171,6 @@ mod tests {
                 .all(|pair| pair[0].as_str() < pair[1].as_str())
         );
         for identity in &examples {
-            let parsed = rift_protocol::identity::SymbolFqdn::parse(identity.as_str())
-                .expect("canonical sample");
-            assert!(parsed.matches_namespace(index.namespace()));
             assert_eq!(
                 index
                     .symbols_by_identity(identity, 1)
@@ -17238,8 +17225,7 @@ mod tests {
         assert!(index.symbol_declarations.get().is_none());
         let examples = index.canonical_examples(2).expect("cold first request");
         assert_eq!(examples.len(), 2, "one code symbol and one document symbol");
-        let document = rift_protocol::identity::SymbolFqdn::new(
-            index.namespace().clone(),
+        let document = rift_protocol::identity::SymbolAddress::new(
             &rift_protocol::read::Language::from_identity_segment("json").expect("language"),
             &SymbolPath::file("package.json", vec!["name".into()]),
         )
@@ -17392,13 +17378,12 @@ mod tests {
         };
         use rift_protocol::read::Language;
 
-        let identity = rift_protocol::identity::SymbolFqdn::new(
-            SymbolNamespace::Local,
+        let identity = rift_protocol::identity::SymbolAddress::new(
             &Language::from_identity_segment("rust").expect("language"),
             &SymbolPath::declaration(vec!["beacon".into()], vec!["kept".into()]),
         )
         .expect("canonical identity");
-        let identity = SymbolFqdn::parse(identity.as_str()).expect("symbol");
+        let identity = SymbolAddress::parse(identity.as_str()).expect("symbol");
         let key = ContributionKey::new(
             ProviderId::new("object.fixture").expect("provider"),
             ProviderRevision::new(1).expect("provider revision"),
@@ -17462,13 +17447,12 @@ mod tests {
             assert_eq!(bindings[0].file.path().as_str(), "src/lib.rs");
             assert_eq!(bindings[0].symbol.item_range, matched[0].symbol.item_range);
         }
-        let missing = rift_protocol::identity::SymbolFqdn::new(
-            SymbolNamespace::Local,
+        let missing = rift_protocol::identity::SymbolAddress::new(
             &Language::from_identity_segment("rust").expect("language"),
             &SymbolPath::declaration(vec!["beacon".into()], vec!["missing".into()]),
         )
         .expect("valid exact miss");
-        let missing = SymbolFqdn::parse(missing.as_str()).expect("symbol");
+        let missing = SymbolAddress::parse(missing.as_str()).expect("symbol");
         assert!(
             index
                 .object_by_identity(&missing)
@@ -19780,7 +19764,7 @@ mod tests {
     /// The contributions of every identity `index` samples.
     fn sampled_contributions(
         index: &WorkspaceIndex,
-    ) -> Vec<(SymbolFqdn, Vec<ComparedContribution>)> {
+    ) -> Vec<(SymbolAddress, Vec<ComparedContribution>)> {
         index
             .canonical_examples
             .iter()

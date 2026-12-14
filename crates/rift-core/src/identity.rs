@@ -8,8 +8,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rift_error::{RiftError, errors};
 
 use crate::constants::{
-    DECLARATION_ADDRESS_PREFIX, SOURCE_RESOLVER_ID_BYTES_MAX, SOURCE_UNIT_ID_BYTES_MAX,
-    SYMBOL_URI_PREFIX,
+    DECLARATION_ADDRESS_PREFIX, SOURCE_RESOLVER_ID_BYTES_MAX, SYMBOL_URI_PREFIX,
 };
 use crate::{PackageIdentity, ProjectPath, SourcePath};
 
@@ -291,11 +290,6 @@ impl SourceUnitId {
             key,
             owner: None,
         };
-        if identity.encoded_len() > SOURCE_UNIT_ID_BYTES_MAX {
-            return errors::core::source_unit_id_too_long()
-                .identity("source_unit")
-                .fail();
-        }
         Ok(identity)
     }
 
@@ -303,7 +297,7 @@ impl SourceUnitId {
     ///
     /// # Errors
     ///
-    /// Returns an identity error for the root path or an oversized source key.
+    /// Returns an identity error for an invalid source path.
     pub fn for_project(path: &ProjectPath) -> Result<Self, RiftError> {
         let key = SourcePath::from_project(path).map_err(|cause| {
             errors::core::source_unit_id_invalid_key()
@@ -411,11 +405,6 @@ impl SourceUnitId {
     ///
     /// Returns [`RiftError`] for another address, a state selector or invalid encoding.
     pub fn parse(value: &str) -> Result<Self, RiftError> {
-        if value.len() > SOURCE_UNIT_ID_BYTES_MAX {
-            return errors::core::source_unit_id_too_long()
-                .identity("source_unit")
-                .fail();
-        }
         let address = rift_protocol::identity::SourceAddress::parse(value)?;
         Self::from_address(&address)
     }
@@ -488,26 +477,6 @@ impl SourceUnitId {
     #[must_use]
     pub const fn key(&self) -> &SourcePath {
         &self.key
-    }
-
-    fn encoded_len(&self) -> usize {
-        rift_protocol::identity::SOURCE_ADDRESS_PREFIX.len()
-            + match self.owner.as_deref() {
-                Some(rift_protocol::identity::SymbolNamespace::Package {
-                    manager, name, ..
-                }) => {
-                    manager.len()
-                        + "&package=".len()
-                        + rift_protocol::identity::encoded_value_len(name)
-                }
-                Some(rift_protocol::identity::SymbolNamespace::Runtime { runtime }) => {
-                    "stdlib&runtime=".len() + rift_protocol::identity::encoded_value_len(runtime)
-                }
-                _ if self.resolver.as_str() == "external" => "stdlib&runtime=cpython".len(),
-                _ => "local".len(),
-            }
-            + "&path=".len()
-            + rift_protocol::identity::encoded_value_len(self.key.as_str())
     }
 }
 
@@ -587,8 +556,7 @@ impl get_size2::GetSize for SourceUnitId {
 
 #[cfg(test)]
 mod tests {
-    use rift_error::RiftError;
-    use rift_protocol::identity::SymbolFqdn;
+    use rift_protocol::identity::SymbolAddress;
     use std::fmt::Write as _;
     use std::hash::{Hash as _, Hasher as _};
     use std::str::FromStr as _;
@@ -598,7 +566,7 @@ mod tests {
         ProviderSymbolId, SourceResolverId, SourceRevision, SourceUnitId, TreeRevision,
         WorkspaceId, declaration_address, encode_path,
     };
-    use crate::constants::{SOURCE_RESOLVER_ID_BYTES_MAX, SOURCE_UNIT_ID_BYTES_MAX};
+    use crate::constants::SOURCE_RESOLVER_ID_BYTES_MAX;
     use crate::{PackageIdentity, ProjectPath, SourcePath};
 
     #[test]
@@ -775,35 +743,6 @@ mod tests {
     }
 
     #[test]
-    fn source_unit_identity_enforces_encoded_address_bound() {
-        let overhead = "rift://source?namespace=local&path=".len();
-        let encoded_budget = SOURCE_UNIT_ID_BYTES_MAX - overhead;
-        let exact_key = format!(
-            "{}{}",
-            "%".repeat(encoded_budget / 3),
-            "a".repeat(encoded_budget % 3)
-        );
-        let project = SourceResolverId::new("project").expect("valid resolver");
-        let exact = SourceUnitId::new(
-            project.clone(),
-            SourcePath::new(exact_key).expect("valid exact-bound key"),
-        )
-        .expect("encoded identity at bound is valid");
-        assert_eq!(exact.to_string().len(), SOURCE_UNIT_ID_BYTES_MAX);
-
-        let over_key = format!("{}%", exact.key());
-        let over_bound = SourceUnitId::new(
-            project,
-            SourcePath::new(over_key).expect("decoded key remains bounded"),
-        )
-        .expect_err("identity above the encoded bound is invalid");
-        assert_eq!(
-            over_bound.slug().as_str(),
-            "rift.core.source_unit_id_too_long"
-        );
-    }
-
-    #[test]
     fn resolver_identity_reports_registered_identity() {
         let resolver_error = SourceResolverId::new("Rift").expect_err("uppercase is invalid");
         assert_eq!(
@@ -874,19 +813,6 @@ mod tests {
             let error = SourceUnitId::parse(value).expect_err("refused source address");
             assert_eq!(error.slug().as_str(), slug, "{value}");
         }
-        let oversized = format!(
-            "rift://source?namespace=local&path={}",
-            "a".repeat(SOURCE_UNIT_ID_BYTES_MAX)
-        );
-        let over_bound = SourceUnitId::parse(&oversized).expect_err("oversized address");
-        assert_eq!(
-            over_bound.slug().as_str(),
-            "rift.core.source_unit_id_too_long"
-        );
-        assert_eq!(
-            context_pairs(&over_bound),
-            vec![("identity", "source_unit".to_owned())]
-        );
         assert!(
             SourceUnitId::new(
                 SourceResolverId::new("custom").expect("valid resolver"),
@@ -917,7 +843,7 @@ mod tests {
             Some(rift_protocol::identity::SymbolNamespace::Runtime { .. })
         ));
         assert_eq!(id.to_string(), runtime);
-        assert_eq!(id.identity_path(), "stdlib/cpython/~/Lib/sys.py");
+        assert_eq!(id.identity_path(), "stdlib/cpython/Lib/sys.py");
         let stub = format!(
             "rift://source?namespace=stdlib&runtime=cpython&path=typeshed-{}/stdlib/sys.pyi",
             "a".repeat(40)
@@ -1022,10 +948,6 @@ mod tests {
         let _: &dyn std::error::Error = &error;
     }
 
-    fn context_pairs(error: &RiftError) -> Vec<(&'static str, String)> {
-        error.context().collect()
-    }
-
     #[test]
     fn every_identity_family_validates_and_displays() {
         assert_eq!(
@@ -1033,12 +955,12 @@ mod tests {
             "workspace"
         );
         assert_eq!(
-            SymbolFqdn::parse("rift://symbol/local/~/python/rift#main")
+            SymbolAddress::parse("rift://symbol/python/rift#main")
                 .expect("canonical FQDN")
                 .to_string(),
-            "rift://symbol/local/~/python/rift#main"
+            "rift://symbol/python/rift#main"
         );
-        assert!(SymbolFqdn::parse("beacon").is_err());
+        assert!(SymbolAddress::parse("beacon").is_err());
         assert_eq!(
             ProviderId::new("syntax").expect("valid id").to_string(),
             "syntax"

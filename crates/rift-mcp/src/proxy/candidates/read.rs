@@ -1,10 +1,8 @@
 use super::{CANDIDATE_BYTES_MAX, RiftProxy, invalid};
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{SymbolAddressNamespace, SymbolFqdn};
-use rift_protocol::mcp_edges::{EdgesParams, EdgesResult, SymbolEdges};
+use rift_protocol::mcp_edges::{EdgesParams, EdgesResult};
 use rift_protocol::mcp_flows::{FlowsResult, FlowsToolParams};
-use rift_protocol::mcp_symbol::{SymbolResult, SymbolsParams, SymbolsResult};
-use rift_protocol::symbol_read::{SymbolFqdns, SymbolUnavailableReason};
+use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
 use rmcp::handler::server::tool::IntoCallToolResult;
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResponse, ClientRequest, ServerResult,
@@ -69,87 +67,31 @@ impl RiftProxy {
         request: &CallToolRequestParams,
         params: &P,
     ) -> Result<Result<CallToolResponse, rmcp::ErrorData>, RiftError> {
-        let mut groups: Vec<ProjectIds> = Vec::new();
-        for (position, id) in params.ids().iter().enumerate() {
-            let owner = id.namespace();
-            refuse_local_registry(&owner, params.has_registry())?;
-            let key = super::super::identity::backend_key(&owner);
-            let name = key.as_deref().unwrap_or("local");
-            let dispatched = super::super::identity::dispatch_id(id, name)?;
-            match groups.iter_mut().find(|group| group.key == key) {
-                Some(group) => group.ids.push((position, id.clone(), dispatched)),
-                None => groups.push(ProjectIds {
-                    key,
-                    ids: vec![(position, id.clone(), dispatched)],
-                }),
-            }
-        }
-        let mut forwarded = Vec::with_capacity(groups.len());
-        for group in &groups {
-            let backend = match group.key {
-                Some(ref key) => self.project_backend(request, key)?,
-                None => self,
-            };
-            let ids = SymbolFqdns::new(group.ids.iter().map(|(_, _, id)| id.clone()).collect())
-                .map_err(|violation| invalid(P::FIELD, &violation.to_string()))?;
-            let dispatched = params.with_ids(ids);
-            let upstream = request_with_arguments(request, &dispatched)?;
-            forwarded.push(async move { (dispatched, backend.forward_read(upstream).await) });
-        }
-        let answers = futures_util::future::join_all(forwarded).await;
-        let alone = groups.len() == 1;
-        let mut entries: Vec<Option<P::Entry>> = std::iter::repeat_with(|| None)
-            .take(params.ids().as_slice().len())
-            .collect();
-        let mut meta = None;
-        for (group, (dispatched, response)) in groups.iter().zip(answers) {
-            let name = group.key.as_deref().unwrap_or("local");
-            let answered = match response {
-                Ok(Ok(CallToolResponse::Complete(result))) if result.is_error != Some(true) => {
-                    Some(result)
-                }
-                response if alone => return response,
-                _ => None,
-            };
-            let Some(result) = answered else {
-                for (position, id, _) in &group.ids {
-                    entries[*position] = Some(P::unavailable(id.clone()));
-                }
-                continue;
-            };
-            super::super::encode_bounded(&result, CANDIDATE_BYTES_MAX)
-                .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-            let value = result.structured_content.clone().ok_or_else(|| {
-                invalid(
-                    "structuredContent",
-                    "project response has no structured result",
-                )
-            })?;
-            let answer: P::Answer = serde_json::from_value(value)
+        refuse_local_registry(params.context(), params.has_registry())?;
+        let key = super::super::identity::backend_key(params.context());
+        let backend = match key {
+            Some(ref key) => self.project_backend(request, key)?,
+            None => self,
+        };
+        let dispatched = params.dispatched();
+        let response = backend
+            .forward_read(request_with_arguments(request, &dispatched)?)
+            .await?;
+        if let Ok(CallToolResponse::Complete(result)) = &response
+            && result.is_error != Some(true)
+        {
+            let answer: P::Answer =
+                serde_json::from_value(result.structured_content.clone().ok_or_else(|| {
+                    invalid(
+                        "structuredContent",
+                        "project response has no structured result",
+                    )
+                })?)
                 .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
             if !dispatched.answers(&answer) {
-                return Err(invalid(P::FIELD, "the project answered another symbol"));
-            }
-            for ((position, _, _), mut entry) in group.ids.iter().zip(P::entries(answer)) {
-                P::qualify(&mut entry, name)?;
-                entries[*position] = Some(entry);
-            }
-            if meta.is_none() {
-                meta.clone_from(&result.meta);
+                return Err(invalid("fqdn", "the project answered another symbol"));
             }
         }
-        let entries = entries
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| invalid(P::FIELD, "a project answered no entry for a symbol"))?;
-        let response = crate::output::Json(P::answer(entries))
-            .into_call_tool_result()
-            .map(|mut response| {
-                if let CallToolResponse::Complete(result) = &mut response {
-                    result.meta = meta;
-                }
-                response
-            });
         bounded_response(response)
     }
 
@@ -165,21 +107,16 @@ impl RiftProxy {
         let Ok(params) = serde_json::from_value::<FlowsToolParams>(arguments.clone().into()) else {
             return Ok(Some(self.forward_read(request.clone()).await?));
         };
-        let from = SymbolFqdn::parse(params.from.as_str())?;
-        let to = SymbolFqdn::parse(params.to.as_str())?;
-        if from.namespace() != to.namespace() {
-            return Err(invalid("to", "a flow joins symbols of one owner"));
-        }
-        refuse_local_registry(&from.namespace(), params.registry.is_some())?;
-        let key = super::super::identity::backend_key(&from.namespace());
-        let name = key.as_deref().unwrap_or("local");
+        refuse_local_registry(&params.context, params.registry.is_some())?;
+        let key = super::super::identity::backend_key(&params.context);
         let backend = match key {
             Some(ref key) => self.project_backend(request, key)?,
             None => self,
         };
         let mut dispatched = params.clone();
-        dispatched.from = super::super::identity::dispatch_id(&params.from, name)?;
-        dispatched.to = super::super::identity::dispatch_id(&params.to, name)?;
+        if dispatched.context.is_local() {
+            dispatched.context = rift_protocol::identity::SymbolNamespace::Local;
+        }
         let mut response = backend
             .forward_read(request_with_arguments(request, &dispatched)?)
             .await?;
@@ -194,12 +131,11 @@ impl RiftProxy {
                     "captured response has no structured result",
                 )
             })?;
-            let mut decoded: FlowsResult = serde_json::from_value(value)
+            let decoded: FlowsResult = serde_json::from_value(value)
                 .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
             if !decoded.is_valid_for_request(&dispatched.clone().into()) {
                 return Err(invalid("from", "the project answered another pair"));
             }
-            super::super::identity::qualify_flows(&mut decoded, name)?;
             let meta = result.meta.clone();
             response = bounded_response(crate::output::Json(decoded).into_call_tool_result().map(
                 |mut response| {
@@ -258,22 +194,24 @@ pub(in crate::proxy) fn dispatch_symbols_request(
             .accepted(source.to_string())
             .error()
     })?;
-    params.fqdn = SymbolFqdns::new(
-        params
-            .fqdn
-            .iter()
-            .map(|id| {
-                refuse_local_registry(&id.namespace(), params.registry.is_some())?;
-                super::super::identity::dispatch_id(id, backend)
-            })
-            .collect::<Result<Vec<_>, _>>()?,
-    )
-    .map_err(|violation| invalid("fqdn", &violation.to_string()))?;
+    refuse_local_registry(&params.context, params.registry.is_some())?;
+    if super::super::identity::backend_key(&params.context)
+        .as_deref()
+        .is_some_and(|key| key != backend)
+    {
+        return Err(invalid(
+            "context",
+            "context does not select the accepted project",
+        ));
+    }
+    if params.context.is_local() {
+        params.context = rift_protocol::identity::SymbolNamespace::Local;
+    }
     request_with_arguments(request, &params)
 }
 
 fn refuse_local_registry(
-    owner: &SymbolAddressNamespace,
+    owner: &rift_protocol::identity::SymbolNamespace,
     has_registry: bool,
 ) -> Result<(), RiftError> {
     if owner.is_local() && has_registry {
@@ -311,117 +249,50 @@ fn request_with_arguments(
     Ok(upstream)
 }
 
-/// The symbols of one list a project answers: its backend key, absent for the primary
-/// project, and each symbol's position in the list, its FQDN, and the FQDN sent to the project.
-struct ProjectIds {
-    key: Option<String>,
-    ids: Vec<(usize, SymbolFqdn, SymbolFqdn)>,
-}
-
-/// One tool's list read the proxy splits by project: its parameters, answer, and entries.
-trait ListRead: serde::Serialize + Sized {
-    /// The answer one project returns.
-    type Answer: serde::de::DeserializeOwned + serde::Serialize + crate::output::Render;
-    /// One symbol's entry of the answer.
-    type Entry;
-    /// The request field that names the symbols.
-    const FIELD: &'static str;
-
-    fn ids(&self) -> &SymbolFqdns;
+trait ListRead: serde::Serialize + Clone {
+    type Answer: serde::de::DeserializeOwned;
+    fn context(&self) -> &rift_protocol::identity::SymbolNamespace;
     fn has_registry(&self) -> bool;
-    /// The same request naming `ids`.
-    fn with_ids(&self, ids: SymbolFqdns) -> Self;
-    /// Whether `answer` holds one valid entry per requested symbol, in request order.
+    fn dispatched(&self) -> Self;
     fn answers(&self, answer: &Self::Answer) -> bool;
-    fn entries(answer: Self::Answer) -> Vec<Self::Entry>;
-    fn answer(entries: Vec<Self::Entry>) -> Self::Answer;
-    /// `entry` with its identities qualified with `backend`.
-    fn qualify(entry: &mut Self::Entry, backend: &str) -> Result<(), RiftError>;
-    /// The entry of `fqdn` when its project's read failed.
-    fn unavailable(id: SymbolFqdn) -> Self::Entry;
 }
 
 impl ListRead for SymbolsParams {
     type Answer = SymbolsResult;
-    type Entry = SymbolResult;
-    const FIELD: &'static str = "fqdn";
-
-    fn ids(&self) -> &SymbolFqdns {
-        &self.fqdn
+    fn context(&self) -> &rift_protocol::identity::SymbolNamespace {
+        &self.context
     }
-
     fn has_registry(&self) -> bool {
         self.registry.is_some()
     }
-
-    fn with_ids(&self, ids: SymbolFqdns) -> Self {
+    fn dispatched(&self) -> Self {
         let mut request = self.clone();
-        request.fqdn = ids;
+        if request.context.is_local() {
+            request.context = rift_protocol::identity::SymbolNamespace::Local;
+        }
         request
     }
-
     fn answers(&self, answer: &SymbolsResult) -> bool {
         answer.is_valid_for_request(self)
-    }
-
-    fn entries(answer: SymbolsResult) -> Vec<SymbolResult> {
-        answer.symbols
-    }
-
-    fn answer(symbols: Vec<SymbolResult>) -> SymbolsResult {
-        SymbolsResult { symbols }
-    }
-
-    fn qualify(entry: &mut SymbolResult, backend: &str) -> Result<(), RiftError> {
-        super::super::identity::qualify_symbol_result(entry, backend)
-    }
-
-    fn unavailable(id: SymbolFqdn) -> SymbolResult {
-        SymbolResult::Unavailable {
-            fqdn: id,
-            revision: None,
-            reason: SymbolUnavailableReason::ReadFailed,
-            warnings: Vec::new(),
-        }
     }
 }
 
 impl ListRead for EdgesParams {
     type Answer = EdgesResult;
-    type Entry = SymbolEdges;
-    const FIELD: &'static str = "fqdn";
-
-    fn ids(&self) -> &SymbolFqdns {
-        &self.fqdn
+    fn context(&self) -> &rift_protocol::identity::SymbolNamespace {
+        &self.context
     }
-
     fn has_registry(&self) -> bool {
         self.registry.is_some()
     }
-
-    fn with_ids(&self, ids: SymbolFqdns) -> Self {
+    fn dispatched(&self) -> Self {
         let mut request = self.clone();
-        request.fqdn = ids;
+        if request.context.is_local() {
+            request.context = rift_protocol::identity::SymbolNamespace::Local;
+        }
         request
     }
-
     fn answers(&self, answer: &EdgesResult) -> bool {
         answer.is_valid_for_request(self)
-    }
-
-    fn entries(answer: EdgesResult) -> Vec<SymbolEdges> {
-        answer.symbols
-    }
-
-    fn answer(symbols: Vec<SymbolEdges>) -> EdgesResult {
-        EdgesResult { symbols }
-    }
-
-    fn qualify(entry: &mut SymbolEdges, backend: &str) -> Result<(), RiftError> {
-        super::super::identity::qualify_symbol_edges(entry, backend)
-    }
-
-    fn unavailable(id: SymbolFqdn) -> SymbolEdges {
-        SymbolEdges::unavailable(id, SymbolUnavailableReason::ReadFailed)
     }
 }

@@ -53,7 +53,7 @@ In `SERVICE :search`, `:paths "src/**"` selects one include glob, equivalent to
 `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
 `exclude` lists for several globs.
 A query over the captured inventory answers from partly covered facts. A query whose
-answer needs every fact answers `unavailable` with `insufficient_coverage` when the
+answer needs every fact answers `unavailable` with `no_results_found` when the
 selected coverage cannot establish that answer. A bound ends the answer with the rows
 it reached. The server records read warnings and bounds in its logs.
 

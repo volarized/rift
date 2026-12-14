@@ -263,12 +263,11 @@ declaration lived at:
 - `removed_in` - the commit deleted the declaration
 
 The `co_changes` edges follow, most shared commits first: each names a symbol the listed commits
-changed beside this one and how many of them did. A commit that changed more than 256
-declarations, such as a sweeping rename, counts toward no co-change edge, and one history answers
-at most 32 of them. `co_changes_truncated` counts what either bound left out.
+changed beside this one and how many of them did. Every changed declaration contributes to the
+co-change set held by the selected history publication.
 
-The local server fills its history store in the background. An incomplete history answers
-`complete: false` until the store holds the selected revision.
+The local server fills its history store in the background. Store progress is recorded in
+operator logs.
 
 A package or runtime symbol has no commits in your project, so its `history` names releases
 instead. Rift reads it from the global API: the collected releases of the symbol's namespace that
@@ -290,7 +289,7 @@ later declarations. The server refuses a tree revision once the index serves ano
 
 <span id="symbols-scope" />
 
-A named local identity such as `rift://symbol/local@sdk/~/rust/docs_sdk#load_config` selects a
+A named local identity such as `rift://symbol/rust/docs_sdk#load_config` selects a
 project registered under `[projects]` and accepted by the connection.
 
 A package or runtime identity names a symbol across releases. Use
@@ -423,7 +422,7 @@ reads select declarations with the same pair at the reported revision.
 
 A query over the captured inventory answers from partly covered facts. An empty result, a false
 `ASK`, a count, a negation, or an `OPTIONAL` requires complete coverage. The server returns
-`outcome: "unavailable"` with `insufficient_coverage` when that coverage is missing. Run
+`outcome: "unavailable"` with `no_results_found` when that coverage is missing. Run
 `rift server logs` to inspect missing facts or preparation still in progress.
 
 The proxy returns text by default. Start `rift mcp --output=all` for structured
@@ -439,7 +438,7 @@ project code by adding `revision` to either tool. For example, this reads the fu
 
 ```json
 {
-  "fqdn": "rift://symbol/local/~/rust/example_project/config#load_config",
+  "fqdn": "rift://symbol/rust/example_project/config#load_config",
   "revision": "rift://revision/git/main"
 }
 ```

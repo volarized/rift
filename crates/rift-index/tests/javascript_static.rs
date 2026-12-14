@@ -45,7 +45,7 @@ export function create() { return Result.make(); }
         &[("main.ts", source)],
         r#"{"name":"fixture","version":"1.0.0","type":"module"}"#,
     );
-    let identity = "rift://symbol/local/~/typescript/@file/main.ts#Result";
+    let identity = "rift://symbol/typescript/main.ts#Result";
     let mut actual = index
         .edges()
         .edges()
@@ -98,8 +98,8 @@ fn test_typescript_reexports_named_type_and_typeof_keep_original_aliases() {
             .collect::<Vec<_>>();
         assert_eq!(aliases.len(), 2 + expected.len(), "{forward}");
         for name in expected {
-            let from = format!("rift://symbol/local/~/typescript/beacon/forward#{name}");
-            let to = format!("rift://symbol/local/~/typescript/beacon#_{name}");
+            let from = format!("rift://symbol/typescript/beacon/forward#{name}");
+            let to = format!("rift://symbol/typescript/beacon#_{name}");
             let alias = aliases
                 .iter()
                 .find(|edge| edge.from().as_str() == from)
@@ -145,8 +145,8 @@ fn test_typescript_export_overloads_store_one_identity_and_call() {
         .filter(|edge| edge.kind() == EdgeKind::Calls)
         .collect::<Vec<_>>();
     assert_eq!(calls.len(), 1);
-    assert!(calls[0].from().as_str().ends_with("@file/main.ts#root"));
-    assert!(calls[0].to().as_str().ends_with("@file/jobs.ts#run"));
+    assert!(calls[0].from().as_str().ends_with("main.ts#root"));
+    assert!(calls[0].to().as_str().ends_with("jobs.ts#run"));
     let view = index.symbol_view().expect("view");
     let record = view
         .normalized_graph()
@@ -155,7 +155,7 @@ fn test_typescript_export_overloads_store_one_identity_and_call() {
         .find(|record| {
             record
                 .identity()
-                .is_some_and(|identity| identity.as_str().ends_with("@file/jobs.ts#run"))
+                .is_some_and(|identity| identity.as_str().ends_with("jobs.ts#run"))
         })
         .expect("overload identity");
     assert_eq!(record.contributions().len(), 3);
@@ -728,7 +728,7 @@ fn calls(index: &WorkspaceIndex) -> Vec<(String, String)> {
         .map(|edge| {
             let tail = |identity: &str| {
                 identity
-                    .split_once("@file/main.")
+                    .split_once("main.")
                     .and_then(|(_, rest)| rest.split_once('#'))
                     .map_or_else(|| "<module>".to_owned(), |(_, name)| name.to_owned())
             };
@@ -1694,7 +1694,7 @@ export const value: Base = { base: 1 }
         assert!(
             index.edges().edges().any(|edge| {
                 edge.kind() == EdgeKind::Imports
-                    && edge.from().as_str().ends_with("@file/main.ts")
+                    && edge.from().as_str().ends_with("main.ts")
                     && edge.to().as_str().ends_with(target)
             }),
             "{target}"
@@ -1793,17 +1793,17 @@ export function use(value: Item) { return [new Value(), missing, other] }
             .edges()
             .filter(|edge| {
                 edge.kind() == EdgeKind::Imports
-                    && edge.from().as_str().ends_with("@file/probe.ts")
+                    && edge.from().as_str().ends_with("probe.ts")
                     && edge.to().as_str().ends_with(to)
             })
             .count()
     };
     assert_eq!(imports("leaf.ts#Item"), 1);
-    assert_eq!(imports("@file/bridge.ts"), 1);
+    assert_eq!(imports("bridge.ts"), 1);
     assert_eq!(imports("leaf.ts#Value"), 1);
     // A name declared in the written module adds no module edge, and neither does a name
     // or a module that resolves to nothing.
-    assert_eq!(imports("@file/leaf.ts"), 0);
+    assert_eq!(imports("leaf.ts"), 0);
     assert_eq!(imports("nowhere.ts"), 0);
 }
 
@@ -3877,7 +3877,7 @@ fn test_npm_entries_follow_extensions_folders_and_index_files() {
             })
             .count();
         assert_eq!(placed, usize::from(entry.is_some()), "{metadata} {files:?}");
-        let own = entry.map(|entry| format!("@file/{entry}#load"));
+        let own = entry.map(|entry| format!("{entry}#load"));
         assert!(
             !view.normalized_graph().records().iter().any(|record| {
                 record.identity().is_some_and(|identity| {
@@ -3942,7 +3942,7 @@ fn test_npm_entries_outside_the_index_leave_the_package_index_its_own_path() {
         let expected = ["big.js", "index.js"]
             .into_iter()
             .filter(|path| !limited || *path == "index.js")
-            .map(|path| format!("rift://symbol/local/~/javascript/@file/{path}#load"))
+            .map(|path| format!("rift://symbol/javascript/{path}#load"))
             .collect::<Vec<_>>();
         assert_eq!(identities, expected, "{main}");
     }
@@ -4461,7 +4461,7 @@ fn test_commonjs_module_values_declare_their_function_or_class() {
             }
         }
         for (kind, to) in expected {
-            let to = format!("@file/{path}#{to}");
+            let to = format!("{path}#{to}");
             assert!(has_edge(&index, kind, &from, &to), "{kind:?} {from} {to}");
         }
     }

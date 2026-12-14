@@ -100,7 +100,13 @@ async fn a_seeded_readiness_only_walk_keeps_its_accepted_capture()
     )?;
     let selected = query.adjacency_selection().ok_or("seeded calls")?;
     let acquired = server
-        .acquire_adjacency(&resolved, &selected, limits, deadline)
+        .acquire_adjacency(
+            &resolved,
+            &selected,
+            limits,
+            deadline,
+            &rift_protocol::identity::SymbolNamespace::Local,
+        )
         .await?
         .map_err(|failure| format!("{failure:?}"))?;
     assert!(
@@ -121,7 +127,13 @@ async fn a_seeded_readiness_only_walk_keeps_its_accepted_capture()
     )?;
     let selected = query.adjacency_selection().ok_or("mixed local walk")?;
     let result = server
-        .acquire_adjacency(&resolved, &selected, limits, deadline)
+        .acquire_adjacency(
+            &resolved,
+            &selected,
+            limits,
+            deadline,
+            &rift_protocol::identity::SymbolNamespace::Local,
+        )
         .await;
     assert_eq!(
         result.err().as_ref().map(RiftError::slug),
@@ -131,11 +143,11 @@ async fn a_seeded_readiness_only_walk_keeps_its_accepted_capture()
     Ok(())
 }
 
-fn references() -> (SymbolFqdn, Vec<QueryOccurrence>) {
+fn references() -> (SymbolAddress, Vec<QueryOccurrence>) {
     let target =
-        SymbolFqdn::parse("rift://symbol/local/~/rust/test/target").expect("canonical symbol FQDN");
+        SymbolAddress::parse("rift://symbol/rust/test/target").expect("canonical symbol FQDN");
     let caller =
-        SymbolFqdn::parse("rift://symbol/local/~/rust/test/caller").expect("canonical symbol FQDN");
+        SymbolAddress::parse("rift://symbol/rust/test/caller").expect("canonical symbol FQDN");
     let occurrences = [10, 30]
         .into_iter()
         .map(|start| QueryOccurrence {
@@ -205,7 +217,7 @@ async fn package_calls_spend_inventory_records_before_naming()
     let engines = server.engine_pool_for(&resolved.published).await;
     let reads = &resolved.published.reads;
     let roots = rift_server::CalleeRoots::read(reads, &engines);
-    let seed = SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#encode")?;
+    let seed = SymbolAddress::parse("rift://symbol/rust/fixture#encode")?;
     let mut calls = Box::pin(rift_server::graph_calls(
         reads,
         &engines,
@@ -231,7 +243,7 @@ async fn package_calls_spend_inventory_records_before_naming()
     let (callee, occurrences) = calls.packages.pop().ok_or("package target")?;
     calls.name_package_call(
         &callee,
-        SymbolFqdn::parse("rift://symbol/cargo/serde_json/~/rust/serde_json/ser#to_string")?,
+        SymbolAddress::parse("rift://symbol/rust/serde_json/ser#to_string")?,
         occurrences,
         (None, None),
     );

@@ -2284,7 +2284,7 @@ struct Primary {
     #[serde(with = "codec::source_digest")]
     source_digest: FileDigest,
     occurrences: Occurrences,
-    rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolFqdn>,
+    rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolAddress>,
     external: Vec<ExternalOccurrence>,
     external_references: Option<Vec<rift_syntax::StaticReference>>,
     lexical_alias_candidates: Option<Vec<StaticCall>>,

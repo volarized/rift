@@ -550,12 +550,8 @@ pub(crate) async fn captured_seed(
     let end = query::literal(row, "end")?.parse::<u64>()?;
     assert!(start < end, "original byte range: {row}");
     let identity = query::iri(row, "symbol")?;
-    let parsed = rift_protocol::identity::SymbolFqdn::parse(identity)?;
-    assert_eq!(
-        parsed.namespace(),
-        rift_protocol::identity::SymbolNamespace::Local,
-        "original owner: {row}"
-    );
+    let parsed = rift_protocol::identity::SymbolAddress::parse(identity)?;
+    assert_eq!(parsed.as_str(), identity);
     assert!(
         answer["view"]["id"].is_string(),
         "captured query selection: {answer}"
@@ -570,6 +566,7 @@ pub(crate) async fn syntax_rows(
     revision: Option<&str>,
 ) -> TestResult<Vec<Value>> {
     let mut params = rift_protocol::query::QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         query: format!(
             "SELECT (<{id}> AS ?symbol) ?index ?kind ?language ?source ?unit ?start ?end ?parent {{ ?element a :SyntaxElement; :of <{id}>; :index ?index; :kind ?kind; :language ?language; :source ?source; :range [ :unit ?unit; :start ?start; :end ?end ] OPTIONAL {{ ?element :parent ?parent_element . ?parent_element :index ?parent }} }} ORDER BY ?unit ?start ?index"
         ),

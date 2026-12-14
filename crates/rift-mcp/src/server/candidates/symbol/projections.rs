@@ -15,7 +15,7 @@ use rift_protocol::mcp_symbol::{
 };
 use rift_protocol::read::{
     ExactKind, PackageIdentity, ProjectPath, RuntimeIdentity, SOURCE_READ_BYTES_MAX, SourceAddress,
-    SourceExcerpt, SourceUnitSpan, SymbolFqdn, SymbolHistory, SymbolInclude, TextRange,
+    SourceExcerpt, SourceUnitSpan, SymbolAddress, SymbolHistory, SymbolInclude, TextRange,
     TraversalDirection,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
@@ -59,10 +59,11 @@ pub(super) fn project_symbol(
 /// names, if any.
 pub(super) fn project_symbol_edges(
     reads: &ReadService,
-    id: &SymbolFqdn,
+    id: &SymbolAddress,
     revision: Option<&Revision>,
 ) -> Result<SymbolEdges, RiftError> {
     let exact = ExactSymbolParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         fqdn: id.clone(),
         registry: None,
         include: SymbolInclude::default(),
@@ -177,7 +178,7 @@ fn local_endpoint(direction: TraversalDirection, record: &rift_analysis::Edge) -
     (direction, record.kind().into(), symbol.as_str())
 }
 
-fn project_edges(reads: &ReadService, id: &SymbolFqdn) -> Vec<SymbolEdge> {
+fn project_edges(reads: &ReadService, id: &SymbolAddress) -> Vec<SymbolEdge> {
     let store = reads.edges();
     if !store.is_complete() {
         section_warning("edges", "the captured index omits some edges");
@@ -246,7 +247,7 @@ fn edge_endpoints(edges: BTreeSet<EdgeEndpoint<'_>>) -> Vec<SymbolEdge> {
         .map(|(direction, kind, symbol)| SymbolEdge {
             direction,
             kind: ExactKind(kind.to_owned()),
-            symbol: SymbolFqdn::parse(symbol).expect("canonical symbol FQDN"),
+            symbol: SymbolAddress::parse(symbol).expect("canonical symbol FQDN"),
         })
         .collect()
 }
@@ -344,7 +345,7 @@ impl<'a> SymbolContributionEdges<'a> {
     fn attach(
         &self,
         declarations: &mut [SymbolContribution],
-        locate: &mut impl FnMut(&SymbolFqdn) -> Option<Place>,
+        locate: &mut impl FnMut(&SymbolAddress) -> Option<Place>,
     ) {
         let arriving = direction_edges(TraversalDirection::In, &self.incoming, locate);
         for (declaration, leaving) in declarations.iter_mut().zip(&self.outgoing) {
@@ -367,7 +368,7 @@ fn shown_max() -> usize {
 fn direction_edges(
     direction: TraversalDirection,
     edges: &BTreeSet<EdgeEndpoint<'_>>,
-    locate: &mut impl FnMut(&SymbolFqdn) -> Option<Place>,
+    locate: &mut impl FnMut(&SymbolAddress) -> Option<Place>,
 ) -> Option<ContributionEdges> {
     if edges.is_empty() {
         return None;
@@ -376,7 +377,7 @@ fn direction_edges(
         .iter()
         .take(shown_max())
         .map(|&(_, kind, symbol)| {
-            let fqdn = SymbolFqdn::parse(symbol).expect("canonical symbol FQDN");
+            let fqdn = SymbolAddress::parse(symbol).expect("canonical symbol FQDN");
             let (path, unit, line) = match locate(&fqdn) {
                 Some((path, unit, line)) => (path, unit, Some(line)),
                 None => (None, None, None),
@@ -438,16 +439,13 @@ fn project_contribution_edges(
         )
     });
     let selected = SymbolContributionEdges::select(&scopes, declarations.len(), incoming, outgoing);
-    let owner = id.namespace();
-    let mut places: BTreeMap<SymbolFqdn, Option<Place>> = BTreeMap::new();
-    let mut locate = |fqdn: &SymbolFqdn| {
+    let mut places: BTreeMap<SymbolAddress, Option<Place>> = BTreeMap::new();
+    let mut locate = |fqdn: &SymbolAddress| {
         places
             .entry(fqdn.clone())
             .or_insert_with(|| {
-                if fqdn.namespace() != owner {
-                    return None;
-                }
                 let exact = ExactSymbolParams {
+                    context: params.context.clone(),
                     fqdn: fqdn.clone(),
                     registry: None,
                     include: SymbolInclude::default(),
@@ -476,7 +474,7 @@ pub(super) async fn release_sections(
     client: &GlobalClient,
     deadline: RequestDeadline,
     sections: &SymbolSections,
-    id: &SymbolFqdn,
+    id: &SymbolAddress,
     found: &mut FoundSymbol,
 ) -> Result<(), ToolFailure> {
     let revision = &found.revision;
@@ -575,11 +573,12 @@ async fn release_sources(
 async fn release_history(
     client: &GlobalClient,
     deadline: RequestDeadline,
-    id: &SymbolFqdn,
+    id: &SymbolAddress,
     revision: &Revision,
     registry: Option<&Registry>,
 ) -> Option<SymbolHistory> {
     let request = ExactSymbolParams {
+        context: revision.owner()?.with_registry(registry).ok()?,
         registry: registry.cloned(),
         fqdn: id.clone(),
         revision: Some(revision.clone()),
@@ -770,15 +769,13 @@ pub(super) async fn attach_release_symbol_edges<'a>(
                 )
             })
             .collect();
-        let owner = revision.point();
-        let listed: BTreeSet<SymbolFqdn> = selections
+        let listed: BTreeSet<SymbolAddress> = selections
             .iter()
             .flat_map(SymbolContributionEdges::shown_symbols)
-            .filter_map(|symbol| SymbolFqdn::parse(symbol).ok())
-            .filter(|fqdn| matches!(owner, RevisionPoint::Release(namespace, _) if fqdn.namespace() == *namespace))
+            .filter_map(|symbol| SymbolAddress::parse(symbol).ok())
             .collect();
         let places = release_places(client, deadline, listed, &revision, registry.as_ref()).await;
-        let mut locate = |fqdn: &SymbolFqdn| places.get(fqdn).cloned();
+        let mut locate = |fqdn: &SymbolAddress| places.get(fqdn).cloned();
         for (symbol, selected) in members.into_iter().zip(&selections) {
             selected.attach(&mut symbol.declarations, &mut locate);
         }
@@ -790,17 +787,24 @@ pub(super) async fn attach_release_symbol_edges<'a>(
 async fn release_places(
     client: &GlobalClient,
     deadline: RequestDeadline,
-    fqdns: BTreeSet<SymbolFqdn>,
+    fqdns: BTreeSet<SymbolAddress>,
     revision: &Revision,
     registry: Option<&Registry>,
-) -> BTreeMap<SymbolFqdn, Place> {
+) -> BTreeMap<SymbolAddress, Place> {
     let mut places = BTreeMap::new();
+    let Some(context) = revision
+        .owner()
+        .and_then(|owner| owner.with_registry(registry).ok())
+    else {
+        return places;
+    };
     let fqdns: Vec<_> = fqdns.into_iter().collect();
     for chunk in fqdns.chunks(SYMBOL_FQDNS_MAX) {
         let Ok(ids) = SymbolFqdns::new(chunk.to_vec()) else {
             continue;
         };
         let request = ExactSymbolsParams {
+            context: context.clone(),
             fqdn: ids,
             registry: registry.cloned(),
             include: SymbolInclude::default(),
@@ -915,8 +919,8 @@ mod tests {
     use rift_protocol::symbol_read::SYMBOL_MAX_RESULTS;
     use serde_json::json;
 
-    const SYMBOL: &str = "rift://symbol/local/~/rust/app/known";
-    const NEIGHBOR: &str = "rift://symbol/local/~/rust/app/helper";
+    const SYMBOL: &str = "rift://symbol/rust/app/known";
+    const NEIGHBOR: &str = "rift://symbol/rust/app/helper";
 
     /// An edge store the edge bound cut short still answers what it holds, and each section
     /// that reads it records that the captured index omits some edges.
@@ -950,7 +954,7 @@ mod tests {
             .find(|hit| hit.symbol.name == "helper")
             .and_then(|hit| hit.symbol.fqdn.clone())
             .ok_or("an identified helper")?;
-        let key = rift_protocol::identity::SymbolFqdn::parse(target.as_str())?;
+        let key = rift_protocol::identity::SymbolAddress::parse(target.as_str())?;
 
         let edges = project_edges(&reads, &target);
         assert_eq!(
@@ -996,7 +1000,7 @@ mod tests {
 
     #[test]
     fn a_declaration_without_edges_lists_no_direction() {
-        let mut locate = |_: &SymbolFqdn| -> Option<Place> { None };
+        let mut locate = |_: &SymbolAddress| -> Option<Place> { None };
         let empty = BTreeSet::new();
         assert!(direction_edges(TraversalDirection::In, &empty, &mut locate).is_none());
         let scopes = ContributionScopes::<String>::new(std::iter::once(None));
@@ -1100,7 +1104,7 @@ mod tests {
     fn a_release_page_from_another_corpus_does_not_join_the_answer() -> Result<(), serde_json::Error>
     {
         let outgoing: EdgeSearchPage = serde_json::from_value(json!({
-            "groups":[{"seed":SYMBOL,"complete":true,"edges":[
+            "groups":[{"seed":SYMBOL,"edges":[
                 {"id":"a".repeat(8),"edge":{"from":SYMBOL,"to":NEIGHBOR,
                     "kind":"calls","kinds":["calls"],"derivation":"resolution"}}
             ]}],

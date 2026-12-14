@@ -109,18 +109,16 @@ fn every_served_identity_pattern_spells_its_path_with_the_shared_class() -> Test
             "{source}"
         );
     }
-    let symbol_schema = &package_schema["$defs"]["SymbolFqdn"];
+    let symbol_schema = &package_schema["$defs"]["SymbolAddress"];
     assert!(
         symbol_schema.is_object(),
         "the publication defines symbol FQDNs"
     );
     let symbol_validator = jsonschema::validator_for(symbol_schema)?;
     assert!(symbol_validator.is_valid(&serde_json::json!(
-        "rift://symbol/local/~/python/scope%40name/member"
+        "rift://symbol/python/scope%40name/member"
     )));
-    assert!(!symbol_validator.is_valid(&serde_json::json!(
-        "rift://symbol/local/~/python/scope//member"
-    )));
+    assert!(!symbol_validator.is_valid(&serde_json::json!("rift://symbol/python/scope//member")));
     Ok(())
 }
 
@@ -923,7 +921,7 @@ fn symbols_and_edges_registry_is_a_known_enum() {
 #[test]
 fn symbols_and_edges_refuse_unknown_registry_on_deserialization() {
     let request = serde_json::json!({
-        "fqdn": "rift://symbol/npm/example/~/typescript/example#parse",
+        "fqdn": "rift://symbol/typescript/example#parse",
         "registry": "registry.example/team"
     });
     assert!(

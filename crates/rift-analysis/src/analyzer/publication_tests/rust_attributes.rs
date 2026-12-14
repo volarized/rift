@@ -10,7 +10,7 @@ use crate::{
     ExactPackageInput, ExactPackageLimits, PackageAnalysis, PackageAnalyzer, PackageSource,
 };
 
-const ROOT: &str = "rift://symbol/cargo/beacon/~/rust/beacon";
+const ROOT: &str = "rift://symbol/rust/beacon";
 
 fn analyze(files: &[(&str, &str)]) -> PackagePublication {
     analyze_files(files).into_parts().0

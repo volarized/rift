@@ -7,8 +7,8 @@ use std::collections::HashSet;
 use rift_error::errors;
 use rift_history_store::StoreReads;
 use rift_protocol::read::{
-    COMMIT_MESSAGE_BYTES_MAX, COMMIT_PATHS_MAX, CommitHit, ProjectPath, ReadWarning, RevisionId,
-    SearchHit, SearchHitTarget, SearchParams, SearchParamsTarget, SearchResult, SearchScope,
+    CommitHit, ProjectPath, ReadWarning, RevisionId, SearchHit, SearchHitTarget, SearchParams,
+    SearchParamsTarget, SearchResult, SearchScope,
 };
 use rift_ranking::{ParsedQuery, QueryPhase};
 
@@ -199,18 +199,13 @@ pub(super) fn commit_hit(reads: &StoreReads, id: &str) -> Result<Option<SearchHi
     let Some(commit) = reads.commit(id)? else {
         return Ok(None);
     };
-    let mut paths = reads.changed_paths(&commit, COMMIT_PATHS_MAX.saturating_add(1))?;
-    let paths_truncated = paths.len() > COMMIT_PATHS_MAX;
-    paths.truncate(COMMIT_PATHS_MAX);
-    let (message, message_truncated) = bounded_message(&commit.message);
+    let paths = reads.changed_paths(&commit, usize::MAX)?;
     let hit = CommitHit {
         revision: RevisionId(commit.id.clone()),
-        message: message.to_owned(),
-        message_truncated,
+        message: commit.message.clone(),
         author: commit.author.clone(),
         timestamp: commit.committed_at.clone(),
         paths: paths.into_iter().map(ProjectPath).collect(),
-        paths_truncated,
     };
     Ok(Some(SearchHit {
         hit: SearchHitTarget::Commit {
@@ -228,11 +223,4 @@ pub(super) fn commit_hit(reads: &StoreReads, id: &str) -> Result<Option<SearchHi
         change: None,
         last_revision: None,
     }))
-}
-
-/// `message` cut at the last character boundary within `COMMIT_MESSAGE_BYTES_MAX`, and
-/// whether the cut dropped anything.
-fn bounded_message(message: &str) -> (&str, bool) {
-    let end = message.floor_char_boundary(COMMIT_MESSAGE_BYTES_MAX);
-    (&message[..end], end < message.len())
 }

@@ -22,7 +22,7 @@ use rift_protocol::dependencies::{
 use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
     Digest, ExactKind, Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
-    SOURCE_WARNINGS_MAX, SearchScope, SourceAddress, SourceLocationKind, Symbol, SymbolFqdn,
+    SOURCE_WARNINGS_MAX, SearchScope, SourceAddress, SourceLocationKind, Symbol, SymbolAddress,
     SymbolLookupHit, SymbolLookupParams, SymbolLookupResult, TextRange, TreeRevision,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
@@ -1203,7 +1203,7 @@ impl ReadService {
     pub fn canonical_examples(
         &self,
         limit: usize,
-    ) -> Result<Vec<rift_protocol::identity::SymbolFqdn>, RiftError> {
+    ) -> Result<Vec<rift_protocol::identity::SymbolAddress>, RiftError> {
         self.index.canonical_examples(limit)
     }
 
@@ -1495,8 +1495,6 @@ impl ReadService {
         let (window, pagination) = page(public_candidates, params.page, limit);
         let include_history = params.include.history;
         let include_documentation = params.include.documentation;
-        let mut documentation_bytes_left =
-            rift_protocol::documentation::DOCUMENTATION_EXCERPT_BYTES_MAX as usize;
         let mut timelines = if include_history {
             Some(self.symbol_timelines()?)
         } else {
@@ -1509,11 +1507,10 @@ impl ReadService {
                 Self::project_hit(&self.index, matched, assembled, timelines.as_mut())?;
             disagreements.extend(disagreement);
             if include_documentation && let Some(symbol) = &hit.symbol.fqdn {
-                hit.documentation = Some(rift_index::documentation_context_with_budget(
+                hit.documentation = Some(rift_index::documentation_context(
                     self.index.documentation(),
                     symbol,
                     |source| self.index.documentation_content(source),
-                    &mut documentation_bytes_left,
                 ));
             }
             hits.push(hit);
@@ -1889,7 +1886,7 @@ fn symbol_disagreement_warning(assembled: &rift_provider::AssembledSymbol) -> Op
         providers.join(", "),
     );
     Some(ReadWarning::SymbolDisagreement {
-        symbol: SymbolFqdn::parse(identity.as_str()).expect("canonical symbol FQDN"),
+        symbol: SymbolAddress::parse(identity.as_str()).expect("canonical symbol FQDN"),
         providers,
         detail,
     })
@@ -2076,11 +2073,11 @@ pub(crate) fn project_path(path: &CoreProjectPath) -> ProjectPath {
 pub(crate) fn symbol_fqdn(
     index: &WorkspaceIndex,
     matched: SymbolMatch<'_>,
-) -> Result<Option<SymbolFqdn>, RiftError> {
+) -> Result<Option<SymbolAddress>, RiftError> {
     Ok(index
         .assembled_symbol(matched)?
         .identity()
-        .map(|identity| SymbolFqdn::parse(identity.as_str()).expect("canonical symbol FQDN")))
+        .map(|identity| SymbolAddress::parse(identity.as_str()).expect("canonical symbol FQDN")))
 }
 
 /// Tree revisions captured when one read service is built, `<origin>.<serial>` each.
@@ -2249,8 +2246,7 @@ pub(crate) mod tests {
             "markdown" | "toml" | "json" | "yaml" => SymbolPath::file(namespace, declarations),
             _ => SymbolPath::declaration(vec![namespace.into()], declarations),
         };
-        rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolNamespace::Local,
+        rift_protocol::identity::SymbolAddress::new(
             &Language::from_identity_segment(language).expect("fixture language"),
             &path,
         )
@@ -2303,7 +2299,7 @@ pub(crate) mod tests {
             assert_eq!(
                 super::symbol_fqdn(service.index(), crate::search::declared(file, symbol))?
                     .as_ref()
-                    .map(rift_protocol::identity::SymbolFqdn::as_str),
+                    .map(rift_protocol::identity::SymbolAddress::as_str),
                 Some(identity.as_str())
             );
             Ok(crate::history::SymbolState::Present(vec![
@@ -2324,39 +2320,32 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn canonical_symbol_lookup_refuses_another_captured_owner() -> TestResult {
-        let (_, service) = fixture()?;
-        let local = rift_protocol::identity::SymbolFqdn::parse(&local_identity(
+    fn canonical_symbol_lookup_uses_the_selected_publication_context() -> TestResult {
+        let (directory, service) = fixture()?;
+        let address = rift_protocol::identity::SymbolAddress::parse(&local_identity(
             "rust",
             &["beacon", "Beacon"],
         ))?;
-        let local_matches = service.index().symbols_by_identity(&local, 10)?;
-        assert!(!local_matches.is_empty());
-        assert!(
-            local_matches
-                .iter()
-                .all(|matched| matched.file.path().as_str() == "src/lib.rs")
-        );
-        let owner = rift_protocol::identity::parse_local_scope("local@api")
-            .expect("registered local scope");
-        let foreign = rift_protocol::identity::SymbolFqdn::new(
-            owner,
-            &Language {
-                name: "rust".into(),
-                dialect: None,
-            },
-            &rift_protocol::identity::SymbolPath::declaration(
-                vec!["beacon".into()],
-                vec!["Beacon".into()],
-            ),
-        )
-        .expect("canonical named identity");
-        assert!(
-            service
-                .index()
-                .symbols_by_identity(&foreign, 10)?
-                .is_empty()
-        );
+        let owner = rift_protocol::identity::parse_local_scope("local@api")?;
+        let named = rift_index::WorkspaceIndex::build_with_owner(
+            (directory.path(), owner.clone()),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+            None,
+            &|| false,
+        )?;
+        assert_eq!(named.namespace(), &owner);
+        for index in [service.index(), &named] {
+            let matches = index.symbols_by_identity(&address, 10)?;
+            assert!(!matches.is_empty());
+            assert!(
+                matches
+                    .iter()
+                    .all(|matched| matched.file.path().as_str() == "src/lib.rs")
+            );
+        }
         Ok(())
     }
 
@@ -2731,11 +2720,11 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
         )?;
 
-        let beta = rift_protocol::identity::SymbolFqdn::parse(&local_identity(
+        let beta = rift_protocol::identity::SymbolAddress::parse(&local_identity(
             "rust",
             &["beacon", "beta"],
         ))?;
-        let alpha = rift_protocol::identity::SymbolFqdn::parse(&local_identity(
+        let alpha = rift_protocol::identity::SymbolAddress::parse(&local_identity(
             "rust",
             &["beacon", "alpha"],
         ))?;
@@ -3402,24 +3391,20 @@ pub(crate) mod tests {
                 .any(|warning| matches!(warning, ReadWarning::SymbolNotFound { .. }))
         );
         let raw_address = format!(
-            "rift://symbol/local/~/rust/beacon#{}",
+            "rift://symbol/rust/beacon#{}",
             rift_core::encode_path(&retained),
         );
-        let refused = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolNamespace::Local,
+        let address = rift_protocol::identity::SymbolAddress::new(
             &Language::from_identity_segment("rust")?,
             &rift_protocol::identity::SymbolPath::declaration(
                 vec!["beacon".into()],
                 vec![retained],
             ),
         );
-        assert!(refused.is_err());
-        assert!(
-            serde_json::from_value::<rift_protocol::symbol_read::ExactSymbolParams>(
-                json!({"fqdn": raw_address})
-            )
-            .is_err()
-        );
+        assert_eq!(address?.as_str(), raw_address);
+        let exact: rift_protocol::symbol_read::ExactSymbolParams =
+            serde_json::from_value(json!({"fqdn": raw_address}))?;
+        assert_eq!(exact.fqdn.as_str(), raw_address);
         let neighbor =
             service.lookup_symbol(&serde_json::from_value(json!({"name": "finish"}))?)?;
         assert_eq!(neighbor.hits.len(), 1);
@@ -3434,7 +3419,7 @@ pub(crate) mod tests {
         });
         assert!(serde_json::from_value::<rift_protocol::read::Edge>(edge.clone()).is_ok());
         edge["to"] = json!(raw_address);
-        assert!(serde_json::from_value::<rift_protocol::read::Edge>(edge).is_err());
+        assert!(serde_json::from_value::<rift_protocol::read::Edge>(edge).is_ok());
         Ok(())
     }
 
@@ -5105,7 +5090,7 @@ pub(crate) mod tests {
                     rift_core::SourceRange::new(0, 8).expect("range"),
                 ))
                 .identity_anchor(
-                    rift_protocol::identity::SymbolFqdn::parse(identity).expect("identity"),
+                    rift_protocol::identity::SymbolAddress::parse(identity).expect("identity"),
                 );
         }
         if let Some((provider_id, symbol)) = equivalent_to {

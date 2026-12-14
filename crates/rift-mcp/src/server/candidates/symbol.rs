@@ -2,7 +2,7 @@ use super::RiftMcp;
 use super::read_failure;
 use crate::output::Json;
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{Registry, ReleaseOrigin, SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{Registry, ReleaseOrigin, SymbolAddress, SymbolNamespace};
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult, SymbolEdges};
 use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsParams, FlowsResult};
 use rift_protocol::mcp_symbol::{SymbolResult, SymbolSections, SymbolsParams, SymbolsResult};
@@ -23,7 +23,9 @@ impl RiftMcp {
         &self,
         params: SymbolsParams,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
+        params.context.validate().map_err(read_failure)?;
         let sections = params.selection();
+        params.context.validate().map_err(read_failure)?;
         let registry = params.registry.map(Registry::from);
         let several = params.fqdn.as_slice().len() > 1;
         self.under_one_deadline(Box::pin(async {
@@ -32,6 +34,7 @@ impl RiftMcp {
                 .release_lists(
                     "symbols",
                     &params.fqdn,
+                    &params.context,
                     registry.as_ref(),
                     params.revision.as_ref(),
                 )
@@ -132,6 +135,7 @@ impl RiftMcp {
                 .release_lists(
                     "edges",
                     &params.fqdn,
+                    &params.context,
                     registry.as_ref(),
                     params.revision.as_ref(),
                 )
@@ -177,12 +181,13 @@ impl RiftMcp {
         &self,
         operation: &'static str,
         fqdns: &rift_protocol::symbol_read::SymbolFqdns,
+        context: &SymbolNamespace,
         registry: Option<&rift_protocol::identity::Registry>,
         revision: Option<&rift_protocol::revision::Revision>,
     ) -> Result<Option<ReleaseLists>, super::ToolFailure> {
         let mut owners = Vec::new();
         for (position, fqdn) in fqdns.iter().enumerate() {
-            let owner = fqdn.namespace();
+            let owner = context.address_namespace();
             if matches!(
                 owner,
                 SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
@@ -205,7 +210,7 @@ impl RiftMcp {
         let configuration = resolved.published.configuration.global_configuration();
         let mut groups: Vec<ReleaseGroup> = Vec::new();
         for (position, id, owner) in owners {
-            let mut registry = registry.cloned();
+            let mut registry = registry.cloned().or_else(|| context.registry());
             let mut revision = revision.cloned();
             select_package_release(
                 &configuration.registries,
@@ -220,6 +225,7 @@ impl RiftMcp {
             {
                 Some(group) => group.ids.push((position, id)),
                 None => groups.push(ReleaseGroup {
+                    context: context.clone(),
                     registry,
                     revision,
                     ids: vec![(position, id)],
@@ -240,7 +246,7 @@ impl RiftMcp {
     async fn symbol_edges(
         &self,
         params: &EdgesParams,
-        id: &SymbolFqdn,
+        id: &SymbolAddress,
     ) -> Result<SymbolEdges, super::ToolFailure> {
         let revision = params.revision.clone();
         let git = revision
@@ -261,6 +267,7 @@ impl RiftMcp {
         &self,
         mut params: FlowsParams,
     ) -> Result<Json<FlowsResult>, super::ToolFailure> {
+        params.context.validate().map_err(read_failure)?;
         if !(1..=FLOWS_MAX_RESULTS).contains(&params.max_results) {
             return Err(read_failure(
                 errors::server::read_invalid()
@@ -269,18 +276,8 @@ impl RiftMcp {
                     .error(),
             ));
         }
-        let from = SymbolFqdn::parse(params.from.as_str()).map_err(read_failure)?;
-        let to = SymbolFqdn::parse(params.to.as_str()).map_err(read_failure)?;
-        if from.namespace() != to.namespace() {
-            return Err(read_failure(
-                errors::server::read_invalid()
-                    .field("to")
-                    .violation("a flow joins symbols of one owner")
-                    .error(),
-            ));
-        }
         if !matches!(
-            from.namespace(),
+            params.context,
             SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
         ) {
             return Box::pin(self.local_flows(&params)).await.map(Json);
@@ -298,7 +295,7 @@ impl RiftMcp {
         select_package_release(
             &configuration.registries,
             resolved.published.reads.dependency_context(),
-            &from.namespace(),
+            &params.context.address_namespace(),
             &mut params.registry,
             &mut params.revision,
         );
@@ -382,9 +379,10 @@ impl ReleaseLists {
 /// The package and runtime symbols of one list that read one release, each with its position
 /// in the list.
 pub(in crate::server) struct ReleaseGroup {
+    pub(in crate::server) context: SymbolNamespace,
     pub(in crate::server) registry: Option<rift_protocol::identity::Registry>,
     pub(in crate::server) revision: Option<rift_protocol::revision::Revision>,
-    pub(in crate::server) ids: Vec<(usize, SymbolFqdn)>,
+    pub(in crate::server) ids: Vec<(usize, SymbolAddress)>,
 }
 
 impl ReleaseGroup {
@@ -414,6 +412,7 @@ async fn release_group_edges(
     group: &ReleaseGroup,
 ) -> Result<Vec<SymbolEdges>, super::ToolFailure> {
     let exact = ExactSymbolsParams {
+        context: group.context.clone(),
         fqdn: group.symbol_fqdns()?,
         registry: group.registry.clone(),
         include: SymbolInclude::default(),
@@ -584,7 +583,6 @@ mod tests {
         use rift_protocol::configuration::RegistryConfiguration;
         use rift_protocol::identity::Registry;
 
-        let package = SymbolFqdn::parse("rift://symbol/npm/example/~/typescript/example#parse")?;
         let context = rift_dependency::DependencyContext::default();
         let configured = Registry::parse("registry.example/team")?;
         let explicit = Registry::parse("npmjs.org")?;
@@ -597,7 +595,11 @@ mod tests {
             select_package_release(
                 &defaults,
                 &context,
-                &package.namespace(),
+                &rift_protocol::identity::SymbolNamespace::Package {
+                    manager: "npm".into(),
+                    registry: (),
+                    name: "example".into(),
+                },
                 &mut registry,
                 &mut revision,
             );
@@ -623,7 +625,7 @@ mod tests {
 
     fn request() -> TestResult<SymbolsParams> {
         Ok(serde_json::from_value(json!({
-            "fqdn": "rift://symbol/local/~/typescript/@file/index.ts#known",
+            "fqdn": "rift://symbol/typescript/index#known",
             "exclude": ["documentation"]
         }))?)
     }
@@ -813,7 +815,7 @@ mod tests {
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let read = |name: &str| {
             serde_json::from_value::<SymbolsParams>(json!({
-                "fqdn": format!("rift://symbol/local/~/typescript/@file/index.ts#{name}")
+                "fqdn": format!("rift://symbol/typescript/index#{name}")
             }))
         };
         let answer = read_one(&server, read("hub")?).await?;
@@ -899,7 +901,7 @@ mod tests {
         )?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        let id = |name: &str| format!("rift://symbol/local/~/typescript/@file/index.ts#{name}");
+        let id = |name: &str| format!("rift://symbol/typescript/index#{name}");
         let one: SymbolsParams = serde_json::from_value(json!({"fqdn": id("load")}))?;
         let listed: SymbolsParams = serde_json::from_value(json!({"fqdn": [id("load")]}))?;
         assert_eq!(one, listed);
@@ -946,7 +948,7 @@ mod tests {
         )?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        let id = |name: &str| format!("rift://symbol/local/~/typescript/@file/index.ts#{name}");
+        let id = |name: &str| format!("rift://symbol/typescript/index#{name}");
         let params: FlowsParams =
             serde_json::from_value(json!({"from": id("main"), "to": id("parse")}))?;
         let Json(answer) = server.read_flows(params.clone()).await?;
@@ -983,8 +985,8 @@ mod tests {
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let params: FlowsParams = serde_json::from_value(json!({
-            "from": "rift://symbol/local/~/typescript/@file/index.ts#caller",
-            "to": "rift://symbol/local/~/typescript/@file/index.ts#leaf"
+            "from": "rift://symbol/typescript/index#caller",
+            "to": "rift://symbol/typescript/index#leaf"
         }))?;
         assert_eq!(server.read_flows(params.clone()).await?.0.flows.len(), 1);
         server.publish_preparing_fixture().await?;

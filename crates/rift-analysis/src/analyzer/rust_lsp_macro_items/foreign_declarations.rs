@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rift_core::{FileDigest, ProjectPath, SourceRange};
 use rift_protocol::{
     index::{PackagePublication, PackageSourceUnit, PackageSymbol},
-    read::{SourceKind, SymbolFqdn, SymbolKind},
+    read::{SourceKind, SymbolAddress, SymbolKind},
 };
 use rift_syntax::{
     ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustModulePath,
@@ -428,15 +428,15 @@ struct Outline<'a> {
     end: u64,
     imported: bool,
     inline: bool,
-    parent: SymbolFqdn,
+    parent: SymbolAddress,
     container: Option<String>,
     scope: String,
 }
 
 #[derive(Default)]
 pub(super) struct ImportedOwners<'a> {
-    outlines: BTreeMap<&'a SymbolFqdn, Option<Outline<'a>>>,
-    files: BTreeMap<&'a SymbolFqdn, Option<&'a str>>,
+    outlines: BTreeMap<&'a SymbolAddress, Option<Outline<'a>>>,
+    files: BTreeMap<&'a SymbolAddress, Option<&'a str>>,
     shadows: Vec<(&'a str, Option<String>, String, u64)>,
 }
 
@@ -656,7 +656,7 @@ impl<'a> ImportedOwners<'a> {
         site: &RustLspMacroSite,
         invoking_owner: &PackageSymbol,
         root: &PackageSourceUnit,
-        scope: &SymbolFqdn,
+        scope: &SymbolAddress,
         end: u64,
     ) -> bool {
         let mut current = invoking_owner.symbol.clone();
@@ -727,7 +727,7 @@ impl<'a> ImportedOwners<'a> {
         false
     }
 
-    fn owns(&self, module: &SymbolFqdn, unit: &str) -> bool {
+    fn owns(&self, module: &SymbolAddress, unit: &str) -> bool {
         self.files
             .get(module)
             .is_some_and(|selected| *selected == Some(unit))

@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use rift_core::{FileDigest, ProjectPath, SourceRange};
 use rift_error::RiftError;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol, StoredEdge};
 use rift_protocol::producer::FactProducer;
 use rift_protocol::read::{
@@ -209,7 +209,13 @@ impl PackageAnalyzer {
     }
 }
 
-type EdgeKey<'a> = (&'a SymbolFqdn, &'a SymbolFqdn, &'a SourceAddress, u64, u64);
+type EdgeKey<'a> = (
+    &'a SymbolAddress,
+    &'a SymbolAddress,
+    &'a SourceAddress,
+    u64,
+    u64,
+);
 
 fn edge_key(edge: &StoredEdge) -> Option<EdgeKey<'_>> {
     let span = edge.occurrence.as_ref()?;
@@ -315,10 +321,9 @@ pub(super) fn checked_units<'a>(
         .iter()
         .filter_map(|object| {
             let id = object.fqdn.as_ref()?;
-            let identity = SymbolFqdn::parse(id.as_str()).ok()?;
             (object.language.name == "rust"
                 && object.kinds.contains(&SymbolKind::Callable)
-                && identity.matches_namespace(&publication.namespace))
+                && crate::analyzer::object_has_owner(object, &publication.namespace))
             .then_some((id, object))
         })
         .collect::<BTreeMap<_, _>>();

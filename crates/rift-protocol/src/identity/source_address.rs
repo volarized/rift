@@ -7,9 +7,8 @@ use rift_error::RiftError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
-    Registry, SYMBOL_FQDN_BYTES_MAX, SymbolAddressNamespace, SymbolNamespace,
-    decode_source_unit_key, source_unit_address_error, source_unit_path_is_valid,
-    source_unit_spelling_error, source_unit_too_long,
+    Registry, SymbolAddressNamespace, SymbolNamespace, decode_source_unit_key,
+    source_unit_address_error, source_unit_path_is_valid, source_unit_spelling_error,
 };
 use crate::read::TextRange;
 
@@ -132,14 +131,6 @@ impl SourceTarget {
     }
 }
 
-/// Encoded bytes of one selector or target value in a source address, without allocating.
-#[must_use]
-pub fn encoded_value_len(value: &str) -> usize {
-    utf8_percent_encode(value, VALUE_ESCAPE_SET)
-        .map(str::len)
-        .sum()
-}
-
 /// A validated canonical source address. Parsing performs no file or state lookup.
 ///
 /// It holds its canonical spelling, which equality, order and hashing compare.
@@ -201,7 +192,7 @@ impl SourceAddress {
     /// The file at `path` in the served project's saved worktree, with no state selector.
     ///
     /// # Errors
-    /// Refuses an invalid root-relative file path or an encoded address above the byte limit.
+    /// Refuses an invalid root-relative file path.
     pub fn local_file(path: impl Into<String>) -> Result<Self, RiftError> {
         Self::builder(SourceNamespace::Local, SourceTarget::Path(path.into())).build()
     }
@@ -297,9 +288,6 @@ impl SourceAddress {
     /// Refuses unknown namespaces, repeated or unknown selectors, invalid ranges, paths and
     /// escapes.
     pub fn parse(value: &str) -> Result<Self, RiftError> {
-        if value.len() > SYMBOL_FQDN_BYTES_MAX {
-            return Err(source_unit_too_long());
-        }
         let address = value
             .strip_prefix(SOURCE_ADDRESS_PREFIX)
             .ok_or_else(source_unit_address_error)?;
@@ -400,7 +388,7 @@ impl SourceAddress {
     /// Selects another half-open byte range in the same source state.
     ///
     /// # Errors
-    /// Refuses reversed ranges, fileless keys and an encoded address above the byte limit.
+    /// Refuses reversed ranges, fileless keys.
     pub fn with_range(&self, range: TextRange) -> Result<Self, RiftError> {
         let mut address = self.clone();
         address.range = Some(range);
@@ -461,9 +449,6 @@ impl SourceAddress {
             .is_some_and(|range| range.start > range.end)
         {
             return invalid();
-        }
-        if Spelling(self).to_string().len() > SYMBOL_FQDN_BYTES_MAX {
-            return Err(source_unit_too_long());
         }
         Ok(())
     }
@@ -545,7 +530,7 @@ impl<'de> Deserialize<'de> for SourceAddress {
 }
 
 fn valid_value(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 4096 && !value.chars().any(char::is_control)
+    !value.is_empty() && !value.chars().any(char::is_control)
 }
 
 fn parse_range(fragment: &str) -> Result<TextRange, RiftError> {
@@ -590,7 +575,7 @@ impl schemars::JsonSchema for SourceAddress {
         .map(|namespace| schemars::json_schema!({"pattern": address_pattern(namespace)}));
         schemars::json_schema!({
             "type": "string",
-            "maxLength": SYMBOL_FQDN_BYTES_MAX,
+
             "oneOf": patterns,
             "not": {"anyOf": [
                 {"pattern": "&(?:path|submodule)=(?:/|[A-Za-z]:)"},
@@ -646,23 +631,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_file_validates_paths_and_encoded_byte_bound() {
-        let prefix = format!("{SOURCE_ADDRESS_PREFIX}local&path=");
-        let encoded_budget = SYMBOL_FQDN_BYTES_MAX - prefix.len();
-        let path = format!(
-            "{}{}",
-            "é".repeat(encoded_budget / 6),
-            "a".repeat(encoded_budget % 6)
-        );
-        let exact = SourceAddress::local_file(path.clone()).expect("exact encoded bound");
-        assert_eq!(exact.as_str().len(), SYMBOL_FQDN_BYTES_MAX);
+    fn local_file_validates_paths_and_preserves_long_addresses() {
+        let path = "é".repeat(4_000);
+        let exact = SourceAddress::local_file(path.clone()).expect("long Unicode source path");
         assert_eq!(SourceAddress::parse(exact.as_str()).expect("replay"), exact);
         for path in [
             "../outside.rs".to_owned(),
             String::new(),
             "a\\b.rs".to_owned(),
-            format!("{path}a"),
-            "é".repeat(1500),
         ] {
             assert!(SourceAddress::local_file(path).is_err());
         }
@@ -734,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn fileless_keys_and_encoded_limits_round_trip_without_state_defaults() {
+    fn fileless_keys_round_trip_without_state_defaults() {
         for namespace in [
             SourceNamespace::Local,
             SourceNamespace::Git,
@@ -756,22 +732,22 @@ mod tests {
             assert!(address.with_range(TextRange { start: 0, end: 0 }).is_err());
         }
         let prefix = "rift://source?namespace=local&path=";
-        let budget = SYMBOL_FQDN_BYTES_MAX - prefix.len();
+        let budget = 8_192 - prefix.len();
         let path = format!("{}{}", "%".repeat(budget / 3), "x".repeat(budget % 3));
         let exact =
             SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path.clone()))
                 .build()
-                .expect("encoded ceiling");
-        assert_eq!(exact.to_string().len(), SYMBOL_FQDN_BYTES_MAX);
+                .expect("encoded source path");
+        assert_eq!(exact.to_string().len(), 8_192);
         assert_eq!(
-            SourceAddress::parse(&exact.to_string()).expect("encoded ceiling"),
+            SourceAddress::parse(&exact.to_string()).expect("encoded source path"),
             exact
         );
-        assert!(exact.with_range(TextRange { start: 0, end: 0 }).is_err());
+        assert!(exact.with_range(TextRange { start: 0, end: 0 }).is_ok());
         assert!(
             SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path + "x"))
                 .build()
-                .is_err()
+                .is_ok()
         );
         for name in ["café.rs", "cafe\u{301}.rs"] {
             let address =
@@ -893,17 +869,6 @@ mod tests {
                 .build()
                 .is_err()
         );
-        assert!(
-            SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path("a".repeat(4097)))
-                .build()
-                .is_err()
-        );
-        assert!(SourceAddress::parse(&"a".repeat(SYMBOL_FQDN_BYTES_MAX + 1)).is_err());
-        assert!(
-            SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path("%".repeat(4096)))
-                .build()
-                .is_err()
-        );
     }
 
     #[test]
@@ -935,7 +900,6 @@ mod schema_tests {
         let schema =
             serde_json::to_value(schemars::schema_for!(SourceAddress)).expect("source schema");
         let validator = jsonschema::validator_for(&schema).expect("source pattern");
-        assert_eq!(schema["maxLength"], SYMBOL_FQDN_BYTES_MAX);
         for (value, accepted) in [
             ("rift://source?namespace=local&path=src/lib.rs#0-12", true),
             (

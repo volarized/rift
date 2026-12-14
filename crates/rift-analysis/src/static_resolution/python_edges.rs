@@ -37,7 +37,7 @@ use crate::analyzer::module::python::{importable_namespace, python_import_target
 pub(super) struct PythonImportQualifier<'source> {
     pub(super) module: ByteRange,
     terminal: Target<'source>,
-    from: rift_protocol::identity::SymbolFqdn,
+    from: rift_protocol::identity::SymbolAddress,
 }
 
 impl<'source> PythonImportQualifier<'source> {

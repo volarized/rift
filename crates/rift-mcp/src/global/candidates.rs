@@ -257,8 +257,7 @@ mod tests {
     fn captured_pool_merge_keeps_identical_local_ids_from_distinct_backends() {
         let params: SearchParams =
             serde_json::from_value(serde_json::json!({"query":"beacon"})).expect("query");
-        let id = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolNamespace::Local,
+        let id = rift_protocol::identity::SymbolAddress::new(
             &serde_json::from_value(serde_json::json!("rust")).expect("language"),
             &rift_protocol::identity::SymbolPath::declaration(
                 vec!["fixture".into()],

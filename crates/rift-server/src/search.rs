@@ -41,7 +41,7 @@ use rift_protocol::read::{
     CHANGE_BASE_FIELD, CHANGE_HEAD_FIELD, MatchedField, PathPattern, PathSelector,
     ProjectPath as WireProjectPath, ReadWarning, ResultOrder, RevisionId, SOURCE_WARNINGS_MAX,
     SearchChange, SearchHit, SearchHitTarget, SearchParams, SearchParamsTarget, SearchResult,
-    SearchScope, SearchTraversal, Symbol, SymbolFqdn,
+    SearchScope, SearchTraversal, Symbol, SymbolAddress,
 };
 use rift_ranking::{
     DocumentIdentity, FileRowFrequencies, FusedCandidate, IdentifierMatchClass, IdentifierRanking,
@@ -1313,7 +1313,7 @@ fn resolve_ranked_hits(
     results: &mut Vec<SearchHit>,
 ) -> Result<(), RiftError> {
     let mut answered: Vec<ProjectPath> = Vec::new();
-    let mut symbols: BTreeMap<SymbolFqdn, usize> = results
+    let mut symbols: BTreeMap<SymbolAddress, usize> = results
         .iter()
         .enumerate()
         .filter_map(|(position, hit)| Some((hit_symbol_fqdn(hit)?.clone(), position)))
@@ -1413,7 +1413,7 @@ fn history_hit(matched: &HistoryMatch, candidate: &FusedCandidate) -> Result<Sea
 /// Keeps the best-ranked contribution and combines fields that matched the same symbol.
 fn append_ranked_hit(
     results: &mut Vec<SearchHit>,
-    symbols: &mut BTreeMap<SymbolFqdn, usize>,
+    symbols: &mut BTreeMap<SymbolAddress, usize>,
     hit: SearchHit,
 ) {
     if let Some(identity) = hit_symbol_fqdn(&hit) {
@@ -1853,7 +1853,7 @@ pub(crate) fn find_symbol_hit_mut<'a>(
 }
 
 /// One hit's declaration identity: absent for a file, documentation, or commit hit, and for a symbol hit whose identity no accepted evidence established.
-pub(crate) fn hit_symbol_fqdn(hit: &SearchHit) -> Option<&SymbolFqdn> {
+pub(crate) fn hit_symbol_fqdn(hit: &SearchHit) -> Option<&SymbolAddress> {
     match &hit.hit {
         SearchHitTarget::Symbol { symbol } => symbol.fqdn.as_ref(),
         SearchHitTarget::File { .. }
@@ -1901,7 +1901,7 @@ fn retained_hit_qualified_name(
         return Ok(qualified);
     }
     if let Some(id) = &symbol.fqdn {
-        let id = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
+        let id = rift_protocol::identity::SymbolAddress::parse(id.as_str())?;
         for index in indices.iter().flatten() {
             if let Some(readable) = index.object_by_identity(&id)? {
                 return Ok(readable.facts().qualified_name().to_owned());
@@ -2405,11 +2405,11 @@ impl Tower {
             "hit": {"target": "commit", "commit": {
                 "revision": revision,
                 "message": "Fix the release notes\n",
-                "message_truncated": false,
+
                 "author": {"name": "Rift Fixture", "email": "fixture@rift.invalid"},
                 "timestamp": "2026-01-01T00:03:00+00:00",
                 "paths": ["NOTES.md"],
-                "paths_truncated": false
+
             }}
         });
         let hit = serde_json::from_value(wire)?;
@@ -4936,11 +4936,11 @@ impl Tower {
             "hit": {"target": "commit", "commit": {
                 "revision": revision,
                 "message": "Bound comparisons\n",
-                "message_truncated": false,
+
                 "author": {"name": "Alice", "email": "alice@example.com"},
                 "timestamp": "2026-09-22T14:03:11+02:00",
                 "paths": [],
-                "paths_truncated": false
+
             }},
             "score": score,
             "matched_by": ["content"],

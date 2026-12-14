@@ -2,7 +2,7 @@
 
 use rift_core::{ProjectPath, ReferenceRole};
 use rift_error::RiftError;
-use rift_protocol::read::{EdgeKind, SymbolFqdn, SymbolKind};
+use rift_protocol::read::{EdgeKind, SymbolAddress, SymbolKind};
 use tokio::time::Instant;
 
 use super::{GraphReferences, graph_reference_coverage, graph_references};
@@ -32,7 +32,7 @@ pub async fn graph_type_uses(
         if targets.len() == TRAVERSAL_SYMBOLS_MAX {
             return Err(graph_reference_coverage());
         }
-        targets.push(SymbolFqdn::parse(identity.as_str())?);
+        targets.push(SymbolAddress::parse(identity.as_str())?);
     }
     let mut answer = GraphReferences {
         occurrences: Vec::new(),

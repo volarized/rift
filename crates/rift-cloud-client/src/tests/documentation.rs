@@ -26,7 +26,7 @@ fn hit() -> Value {
 
 fn context() -> Value {
     json!({
-        "documentation_revision":"0123abcd","truncated":false,
+        "documentation_revision":"0123abcd",
         "references":[{"reference":{"identity":"5".repeat(64),"block":"1".repeat(64),
             "target":symbol_request().fqdn,"evidence":"unique_name",
             "authored":"demo","range":{"start":1,"end":5}},"documentation":hit(),"excerpt":"guide"}]
@@ -201,7 +201,7 @@ async fn native_http_stored_context_refuses_wrong_targets_revisions_and_duplicat
         ),
         (
             "/documentation/references/0/reference/target",
-            json!("rift://symbol/cargo/other/~/rust/other#item"),
+            json!("rift://symbol/rust/other#item"),
         ),
         (
             "/documentation/references/0/documentation/source/origin/package/name",
@@ -374,7 +374,7 @@ async fn symbol_context_matches_requested_symbol_and_revision() {
         ("/documentation/documentation_revision", json!("abcdef01")),
         (
             "/documentation/references/0/reference/target",
-            json!("rift://symbol/cargo/other/~/rust/other#item"),
+            json!("rift://symbol/rust/other#item"),
         ),
         (
             "/documentation/references/0/documentation/source/origin/package/name",

@@ -11,10 +11,7 @@ use rift_history::fixture::{commit_all, commit_all_at, git, init};
 use rift_history_store::{HistoryStore, StoreLocation};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::{HistoryConfiguration, HistoryStrategy};
-use rift_protocol::read::{
-    COMMIT_MESSAGE_BYTES_MAX, COMMIT_PATHS_MAX, CommitHit, ReadWarning, SearchHitTarget,
-    SearchParams, SearchResult,
-};
+use rift_protocol::read::{CommitHit, ReadWarning, SearchHitTarget, SearchParams, SearchResult};
 use rift_syntax::SyntaxLimits;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -193,7 +190,7 @@ fn a_commit_hit_carries_its_message_author_time_and_changed_paths() -> TestResul
         .commit_id();
     assert_eq!(commit.revision.0, head);
     assert_eq!(commit.message, "Grow the beacon body\n");
-    assert!(!commit.message_truncated);
+
     assert_eq!(commit.author.name, "Rift Fixture");
     assert_eq!(commit.author.email, "fixture@rift.invalid");
     assert_eq!(commit.timestamp, "2026-01-01T00:02:00+00:00");
@@ -203,7 +200,7 @@ fn a_commit_hit_carries_its_message_author_time_and_changed_paths() -> TestResul
         ["src/lib.rs", "src/ping.rs"],
         "the lockfile the commit changed is not listed"
     );
-    assert!(!commit.paths_truncated);
+
     let hit = &answer.results[0];
     assert!(hit.path.is_none() && hit.unit.is_none() && hit.range.is_none());
     assert!(hit.score.is_none() && hit.matched_by.is_empty());
@@ -211,18 +208,18 @@ fn a_commit_hit_carries_its_message_author_time_and_changed_paths() -> TestResul
 }
 
 #[test]
-fn a_long_message_and_many_paths_are_cut_and_the_hit_says_so() -> TestResult {
+fn a_long_message_and_many_paths_are_preserved() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     init(root);
     write(root, "seed.txt", "seed\n")?;
     commit_all(root, "seed");
-    for index in 0..=COMMIT_PATHS_MAX {
+    for index in 0..=32 {
         write(root, &format!("notes/{index:03}.txt"), "note\n")?;
     }
     // A multibyte character straddles the message bound, so the cut lands before it.
     let mut message = "Spread the notes\n\n".to_owned();
-    while message.len() < COMMIT_MESSAGE_BYTES_MAX - 1 {
+    while message.len() < 4096 - 1 {
         message.push('x');
     }
     message.push('\u{e9}');
@@ -236,11 +233,11 @@ fn a_long_message_and_many_paths_are_cut_and_the_hit_says_so() -> TestResult {
     let [commit] = commits(&answer)[..] else {
         return Err(format!("one commit matches: {answer:?}").into());
     };
-    assert!(commit.message_truncated);
-    assert_eq!(commit.message.len(), COMMIT_MESSAGE_BYTES_MAX - 1);
+
+    assert_eq!(commit.message, message);
     assert!(message.starts_with(&commit.message));
-    assert!(commit.paths_truncated);
-    assert_eq!(commit.paths.len(), COMMIT_PATHS_MAX);
+
+    assert_eq!(commit.paths.len(), 33);
     assert_eq!(commit.paths[0].0, "notes/000.txt");
     Ok(())
 }

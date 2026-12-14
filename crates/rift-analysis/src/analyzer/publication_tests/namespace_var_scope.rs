@@ -71,9 +71,9 @@ impl Placement {
             _ => "typescript:tsx",
         };
         let module = if self.entry {
-            format!("rift://symbol/npm/beacon/~/{language}/beacon")
+            format!("rift://symbol/{language}/beacon")
         } else {
-            format!("rift://symbol/npm/beacon/~/{language}/beacon/{internal}")
+            format!("rift://symbol/{language}/beacon/{internal}")
         };
         let local = |symbol: &str| symbol.strip_prefix(&module).map(str::to_owned);
         let mut declarations = publication

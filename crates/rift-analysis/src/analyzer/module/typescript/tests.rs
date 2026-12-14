@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use rift_core::{ContributionOrigin, ProjectPath, SourceUnitId};
 use rift_protocol::{
-    identity::{SymbolAddressNamespace, SymbolFqdn, SymbolNamespace},
+    identity::{SymbolAddress, SymbolNamespace},
     read::{PackageIdentity, SourceKind, SourceLocation},
 };
 use rift_syntax::{
@@ -215,7 +215,7 @@ fn anchors(
     prepared(language, metadata, files).anchors
 }
 
-fn one(metadata: &str, path: &str, source: &str) -> BTreeMap<String, SymbolFqdn> {
+fn one(metadata: &str, path: &str, source: &str) -> BTreeMap<String, SymbolAddress> {
     anchors(
         ShippedLanguage::TypeScript,
         &[("package.json", metadata)],
@@ -230,10 +230,10 @@ fn one(metadata: &str, path: &str, source: &str) -> BTreeMap<String, SymbolFqdn>
 }
 
 /// Whether `anchors` names its declarations, every one by the module of a package path.
-fn in_path_module(anchors: &BTreeMap<String, SymbolFqdn>, module: &str) -> bool {
+fn in_path_module(anchors: &BTreeMap<String, SymbolAddress>, module: &str) -> bool {
     !anchors.is_empty()
         && anchors.values().all(|identity| {
-            SymbolFqdn::parse(identity.as_str())
+            SymbolAddress::parse(identity.as_str())
                 .expect("canonical identity")
                 .path()
                 .specifier()
@@ -250,11 +250,11 @@ fn captured_types_root_and_container_members_have_defining_module_names() {
     );
     assert_eq!(
         found["format"].as_str(),
-        "rift://symbol/npm/prettier/~/typescript/prettier#format"
+        "rift://symbol/typescript/prettier#format"
     );
     assert_eq!(
         found["SemVer.format"].as_str(),
-        "rift://symbol/npm/prettier/~/typescript/prettier#SemVer/format"
+        "rift://symbol/typescript/prettier#SemVer/format"
     );
     assert_ne!(found["format"], found["SemVer.format"]);
 }
@@ -297,11 +297,11 @@ fn javascript_export_alias_keeps_defining_name_and_container_separate() {
     let found = &found["index.mjs"];
     assert_eq!(
         found["format2"].as_str(),
-        "rift://symbol/npm/prettier/~/javascript/prettier#format2"
+        "rift://symbol/javascript/prettier#format2"
     );
     assert_eq!(
         found["SemVer.format"].as_str(),
-        "rift://symbol/npm/prettier/~/javascript/prettier#SemVer/format"
+        "rift://symbol/javascript/prettier#SemVer/format"
     );
     assert!(
         !found.contains_key("format"),
@@ -329,9 +329,8 @@ fn explicit_alias_targets_the_defining_function_and_retains_its_export_range() {
     assert_eq!(binding.target_qualified_name, "format2");
     assert_eq!(binding.name, "format");
     assert_eq!(binding.qualified_name, "format");
-    let alias = SymbolFqdn::parse(binding.identity.as_str()).expect("canonical alias");
-    let target = SymbolFqdn::parse(binding.target.as_str()).expect("canonical target");
-    assert_eq!(alias.namespace(), target.namespace());
+    let alias = SymbolAddress::parse(binding.identity.as_str()).expect("canonical alias");
+    let target = SymbolAddress::parse(binding.target.as_str()).expect("canonical target");
     assert_eq!(alias.language(), target.language());
     assert_eq!(alias.path().module(), ["prettier"]);
     assert_eq!(target.path().module(), ["prettier"]);
@@ -370,11 +369,11 @@ fn typescript_overload_signatures_bind_one_function() {
     assert_eq!(found.len(), 3);
     assert_eq!(
         found["format"].as_str(),
-        "rift://symbol/npm/prettier/~/typescript/prettier#format"
+        "rift://symbol/typescript/prettier#format"
     );
     for ordinal in 0..2 {
         let key = format!("format.$overload#{ordinal}.value");
-        let parameter = SymbolFqdn::parse(found[&key].as_str()).expect("scoped parameter");
+        let parameter = SymbolAddress::parse(found[&key].as_str()).expect("scoped parameter");
         assert_eq!(parameter.path().module(), ["prettier"]);
         assert_eq!(
             parameter.path().declarations(),
@@ -390,7 +389,7 @@ fn competing_function_bodies_share_one_identity() {
     assert_eq!(found.len(), 1);
     assert_eq!(
         found["format"].as_str(),
-        "rift://symbol/npm/prettier/~/typescript/prettier#format"
+        "rift://symbol/typescript/prettier#format"
     );
 }
 
@@ -400,14 +399,14 @@ fn members_of_a_repeated_container_take_its_one_path() {
     let found = one(TYPES, "index.d.ts", source);
     let identities = found
         .values()
-        .map(SymbolFqdn::as_str)
+        .map(SymbolAddress::as_str)
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(
         identities,
         [
-            "rift://symbol/npm/prettier/~/typescript/prettier#Tools",
-            "rift://symbol/npm/prettier/~/typescript/prettier#Tools/a",
-            "rift://symbol/npm/prettier/~/typescript/prettier#Tools/b",
+            "rift://symbol/typescript/prettier#Tools",
+            "rift://symbol/typescript/prettier#Tools/a",
+            "rift://symbol/typescript/prettier#Tools/b",
         ]
         .into_iter()
         .collect(),
@@ -425,7 +424,7 @@ fn literal_occurrence_spelling_in_source_name_is_not_a_qualifier() {
     let member = found
         .values()
         .find(|id| {
-            SymbolFqdn::parse(id.as_str())
+            SymbolAddress::parse(id.as_str())
                 .expect("canonical identity")
                 .path()
                 .declarations()
@@ -635,7 +634,7 @@ fn unknown_first_conditions_establish_every_published_entry_point() {
             vec!["safeParse"],
         ),
     ] {
-        let identity = SymbolFqdn::parse(found.anchors[path][name].as_str())
+        let identity = SymbolAddress::parse(found.anchors[path][name].as_str())
             .expect("published entry identity");
         assert_eq!(identity.path().specifier(), module);
         assert_eq!(identity.path().declarations(), declarations);
@@ -842,18 +841,7 @@ fn captured_project_metadata_keeps_local_and_named_owners_distinct() {
     let named = prepared_project(&owner, Some(TYPES));
     let local_id = &local.anchors["index.d.ts"]["format"];
     let named_id = &named.anchors["index.d.ts"]["format"];
-    assert_ne!(local_id, named_id);
-    assert_eq!(
-        SymbolFqdn::parse(local_id.as_str())
-            .expect("local ID")
-            .namespace(),
-        SymbolAddressNamespace::Local
-    );
-    assert!(
-        SymbolFqdn::parse(named_id.as_str())
-            .expect("named ID")
-            .matches_namespace(&owner)
-    );
+    assert_eq!(local_id, named_id);
 }
 
 #[test]
@@ -861,7 +849,7 @@ fn local_owner_without_captured_entry_metadata_uses_relative_module() {
     let result = prepared_project(&rift_protocol::identity::SymbolNamespace::Local, None);
     assert_eq!(
         result.anchors["index.d.ts"]["format"].as_str(),
-        "rift://symbol/local/~/typescript/@file/index.d.ts#format"
+        "rift://symbol/typescript/index.d.ts#format"
     );
     assert!(result.exports.is_empty());
     assert!(result.mappings.is_empty());
@@ -889,7 +877,7 @@ fn explicit_export_subpaths_establish_independent_captured_modules() {
         ("hub.ts", "beacon", "prettier/hub"),
         ("walk.ts", "larger", "prettier/walk"),
     ] {
-        let identity = SymbolFqdn::parse(found.anchors[path][name].as_str())
+        let identity = SymbolAddress::parse(found.anchors[path][name].as_str())
             .expect("captured export identity");
         assert_eq!(identity.path().specifier(), module);
         assert_eq!(identity.path().declarations(), &[name]);
@@ -921,7 +909,7 @@ fn false_main_keeps_written_subpaths_without_guessing_an_entry() {
         let files = [(entry, implementation), (index.as_str(), declaration)];
         let selected = prepared(language, &[("package.json", &target)], &files);
         let id =
-            SymbolFqdn::parse(selected.anchors[entry]["run"].as_str()).expect("written subpath");
+            SymbolAddress::parse(selected.anchors[entry]["run"].as_str()).expect("written subpath");
         assert_eq!(id.path().specifier(), "prettier/run");
         assert_eq!(id.path().declarations(), &["run"]);
         for metadata in [
@@ -1129,8 +1117,7 @@ fn package_ambient_original_buffer_keeps_owner_ranges_and_unknown_entry() {
     assert_eq!(source.get(start..end), Some(statement));
     assert_eq!(declaration.container.as_deref(), Some("\"node:buffer\""));
     let identity = &found.anchors["buffer.d.ts"][&declaration.qualified_name];
-    let parsed = SymbolFqdn::parse(identity.as_str()).expect("Package ambient identity");
-    assert!(parsed.matches_namespace(&owner));
+    let parsed = SymbolAddress::parse(identity.as_str()).expect("Package ambient identity");
     assert_eq!(parsed.language().name, "typescript");
     assert_eq!(parsed.path().module(), ["node:buffer"]);
     assert_eq!(parsed.path().declarations(), ["isUtf8"]);
@@ -1184,10 +1171,12 @@ fn package_ambient_requires_metadata_and_local_declarations_keep_their_owner() {
         assert!(facts.symbols().iter().any(|symbol| symbol.name == "isUtf8"));
         if owner.is_local() {
             let identity = &found.anchors["buffer.d.ts"]["\"node:buffer\".isUtf8"];
-            assert!(
-                SymbolFqdn::parse(identity.as_str())
+            assert_eq!(
+                SymbolAddress::parse(identity.as_str())
                     .expect("local declaration")
-                    .matches_namespace(&owner)
+                    .language()
+                    .name,
+                "typescript"
             );
         } else {
             assert!(found.anchors.is_empty(), "{owner:?}");
@@ -1238,7 +1227,7 @@ fn package_ambient_module_keeps_id_with_malformed_members() {
             "{source}"
         );
         let identity =
-            SymbolFqdn::parse(anchors["\"node:buffer\""].as_str()).expect("module identity");
+            SymbolAddress::parse(anchors["\"node:buffer\""].as_str()).expect("module identity");
         assert_eq!(identity.path().module(), ["node:buffer"]);
         assert!(identity.path().declarations().is_empty());
     }
@@ -1710,7 +1699,7 @@ fn entry_files_observed(
                 .get(*path)
                 .and_then(|anchors| anchors.get("load"))
                 .is_some_and(|identity| {
-                    SymbolFqdn::parse(identity.as_str()).is_ok_and(|identity| {
+                    SymbolAddress::parse(identity.as_str()).is_ok_and(|identity| {
                         identity.path().module() == ["prettier"]
                             && identity.path().declarations() == ["load"]
                     })
@@ -2350,7 +2339,7 @@ fn export_arrays_keep_the_first_proven_entry_owner() {
             (script, "select", vec!["select"]),
             (declared, "select.label", vec!["select", "label"]),
         ] {
-            let identity = SymbolFqdn::parse(found.anchors[path][declaration].as_str())
+            let identity = SymbolAddress::parse(found.anchors[path][declaration].as_str())
                 .expect("published entry identity");
             assert_eq!(identity.path().module(), ["prettier"], "{exports} {path}");
             assert_eq!(identity.path().declarations(), members, "{exports} {path}");
@@ -2449,7 +2438,7 @@ fn export_subpaths_of_one_file_keep_one_module() {
         let held = modules
             .iter()
             .map(|(module, paths)| {
-                let identity = SymbolFqdn::parse(module).expect("published module");
+                let identity = SymbolAddress::parse(module).expect("published module");
                 (identity.path().specifier(), paths.as_slice())
             })
             // The other file of a dual entry is named by its path.
@@ -2610,7 +2599,7 @@ fn documented_ambient_module_keeps_its_identity() {
         let expected = ambient_identities(&plain);
         assert_eq!(
             expected.get(&format!("{module}.A.x")).map(String::as_str),
-            Some("rift://symbol/npm/prettier/~/typescript/amb:one#A/x"),
+            Some("rift://symbol/typescript/amb:one#A/x"),
             "{expected:?}"
         );
         for comment in ["/** doc */\n", "/* block */\n", "// line\n"] {

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{ProjectPath, SourceRange};
 use rift_protocol::{
-    identity::SymbolFqdn,
+    identity::SymbolAddress,
     index::PackageSymbol,
     read::{SourceKind, SymbolKind},
 };
@@ -33,7 +33,7 @@ pub(super) fn labels(tokens: DeclarationTokens<'_>, limits: SyntaxLimits) -> Lab
 }
 
 pub(super) struct Owners<'scope, 'graph> {
-    pub(super) module: &'scope SymbolFqdn,
+    pub(super) module: &'scope SymbolAddress,
     pub(super) existing: &'scope [&'graph PackageSymbol],
     pub(super) objects: &'scope Objects<'graph>,
 }

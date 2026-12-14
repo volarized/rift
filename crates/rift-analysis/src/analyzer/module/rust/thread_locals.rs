@@ -1,6 +1,6 @@
 //! Retains exact authored static items after standard macro scope verification.
 
-use rift_protocol::identity::{SymbolFqdn, SymbolPath};
+use rift_protocol::identity::{SymbolAddress, SymbolPath};
 use rift_syntax::{
     ByteRange, RustGrammarSyntaxKind as K, RustSymbolKind, RustSyntaxProvider, SyntaxLimits,
     SyntaxProvider, SyntaxSource, SyntaxSymbol,
@@ -78,9 +78,9 @@ pub(super) fn identity(
     namespace: &[String],
     file: &SelectedFile<'_>,
     symbol: &SyntaxSymbol,
-) -> Option<SymbolFqdn> {
-    SymbolFqdn::new(
-        input.namespace().clone(),
+) -> Option<SymbolAddress> {
+    crate::PackageAnalyzer::symbol_address(
+        &(input.namespace().clone()),
         file.syntax.language(),
         &SymbolPath::declaration(namespace.to_vec(), vec![symbol.name.clone()]),
     )
@@ -119,7 +119,7 @@ pub(super) fn retain(
     namespace: &[String],
     file: &SelectedFile<'_>,
     statics: Vec<SyntaxSymbol>,
-    declared: &mut std::collections::BTreeMap<String, SymbolFqdn>,
+    declared: &mut std::collections::BTreeMap<String, SymbolAddress>,
 ) -> Vec<SyntaxSymbol> {
     let mut retained = Vec::new();
     for symbol in statics {

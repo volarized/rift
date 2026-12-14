@@ -24,7 +24,7 @@ use rift_protocol::index::{
 };
 use rift_protocol::read::{
     Digest, PackageIdentity, RuntimeIdentity, SourceKind, SourceLocationKind, SourceUnitSpan,
-    Symbol, SymbolFqdn, SymbolKind, SymbolOrigin, TextRange,
+    Symbol, SymbolAddress, SymbolKind, SymbolOrigin, TextRange,
 };
 use rift_protocol::revision::Revision;
 use serde::{Deserialize, Serialize};
@@ -292,7 +292,7 @@ impl Context {
             _ => return Err(invalid("publication owner is not a release owner")),
         };
         Ok(Self {
-            prefix: owner.symbol_prefix(),
+            prefix: rift_protocol::identity::SYMBOL_URI_PREFIX.to_owned(),
             revision: revision.clone(),
             origin: SymbolOrigin {
                 location: Some(location),
@@ -318,17 +318,17 @@ impl Context {
         }
     }
 
-    fn namespace_path(&self, id: &SymbolFqdn) -> Option<NamespaceSymbolPath> {
+    fn namespace_path(&self, id: &SymbolAddress) -> Option<NamespaceSymbolPath> {
         let path = id.as_str().strip_prefix(&self.prefix)?;
         NamespaceSymbolPath::new(path.to_owned()).ok()
     }
 
-    fn record_symbol(&self, id: &SymbolFqdn) -> RecordSymbol {
+    fn record_symbol(&self, id: &SymbolAddress) -> RecordSymbol {
         self.namespace_path(id)
             .map_or_else(|| RecordSymbol::Full(id.clone()), RecordSymbol::Namespace)
     }
 
-    fn unit_symbol(&self, id: &SymbolFqdn, base: Option<&SymbolFqdn>) -> UnitRecordSymbol {
+    fn unit_symbol(&self, id: &SymbolAddress, base: Option<&SymbolAddress>) -> UnitRecordSymbol {
         if let Some(suffix) = base
             .and_then(|base| id.as_str().strip_prefix(base.as_str()))
             .and_then(|suffix| UnitSymbolSuffix::new(suffix.to_owned()).ok())
@@ -341,11 +341,11 @@ impl Context {
         }
     }
 
-    fn owned(&self, path: &NamespaceSymbolPath) -> Result<SymbolFqdn, RiftError> {
-        SymbolFqdn::parse(&format!("{}{}", self.prefix, path.as_str()))
+    fn owned(&self, path: &NamespaceSymbolPath) -> Result<SymbolAddress, RiftError> {
+        SymbolAddress::parse(&format!("{}{}", self.prefix, path.as_str()))
     }
 
-    fn symbol(&self, symbol: &RecordSymbol) -> Result<SymbolFqdn, RiftError> {
+    fn symbol(&self, symbol: &RecordSymbol) -> Result<SymbolAddress, RiftError> {
         match symbol {
             RecordSymbol::Namespace(path) => self.owned(path),
             RecordSymbol::Full(id) => Ok(id.clone()),
@@ -355,12 +355,12 @@ impl Context {
     fn unit_symbol_id(
         &self,
         symbol: &UnitRecordSymbol,
-        base: Option<&SymbolFqdn>,
-    ) -> Result<SymbolFqdn, RiftError> {
+        base: Option<&SymbolAddress>,
+    ) -> Result<SymbolAddress, RiftError> {
         match symbol {
             UnitRecordSymbol::Unit(suffix) => {
                 let base = base.ok_or_else(|| invalid("unit-relative symbol has no base"))?;
-                SymbolFqdn::parse(&format!("{}{}", base.as_str(), suffix.as_str()))
+                SymbolAddress::parse(&format!("{}{}", base.as_str(), suffix.as_str()))
             }
             UnitRecordSymbol::Namespace(path) => self.owned(path),
             UnitRecordSymbol::Full(id) => Ok(id.clone()),
@@ -411,7 +411,7 @@ fn validate_unit_path(id: &SourceAddress, path: &str) -> Result<(), RiftError> {
 struct UnitBlocks {
     records: Vec<PackageUnitRecord>,
     by_unit: BTreeMap<SourceAddress, usize>,
-    bases: Vec<Option<SymbolFqdn>>,
+    bases: Vec<Option<SymbolAddress>>,
     origins: Vec<SymbolOrigin>,
     source_bytes: u64,
 }
@@ -579,7 +579,7 @@ impl UnitBlocks {
         let index = self.slot(unit)?;
         let (identity, from_unit) = match kind {
             PackageDocumentKind::Symbol => {
-                let symbol = SymbolFqdn::parse(identity)
+                let symbol = SymbolAddress::parse(identity)
                     .map_err(|_| invalid("symbol document identity is not a symbol"))?;
                 let base = self.bases[index].as_ref();
                 (Some(context.unit_symbol(&symbol, base).to_string()), false)
@@ -617,7 +617,7 @@ impl UnitBlocks {
 fn unit_bases<'publication>(
     publication: &'publication PackagePublication,
     context: &Context,
-) -> BTreeMap<&'publication SourceAddress, SymbolFqdn> {
+) -> BTreeMap<&'publication SourceAddress, SymbolAddress> {
     let complete: BTreeMap<_, _> = publication
         .units
         .iter()
@@ -630,7 +630,7 @@ fn unit_bases<'publication>(
         .filter(|object| object.kinds.contains(&SymbolKind::Module))
         .filter_map(|object| object.fqdn.as_ref())
         .collect();
-    let mut bases = BTreeMap::<&SourceAddress, Option<&SymbolFqdn>>::new();
+    let mut bases = BTreeMap::<&SourceAddress, Option<&SymbolAddress>>::new();
     for declaration in &publication.declarations {
         let unit = &declaration.unit;
         if declaration.range.start != 0
@@ -750,7 +750,7 @@ fn object(record: PackageObjectRecord, context: &Context) -> Result<Symbol, Rift
 fn edge_record<S>(
     edge: &StoredEdge,
     context: &Context,
-    symbol: impl Fn(&SymbolFqdn) -> S,
+    symbol: impl Fn(&SymbolAddress) -> S,
 ) -> Result<PackageEdgeRecord<S>, RiftError> {
     let StoredEdge {
         from,
@@ -791,7 +791,7 @@ fn edge<S>(
     record: PackageEdgeRecord<S>,
     unit: Option<&SourceAddress>,
     context: &Context,
-    symbol: impl Fn(&S) -> Result<SymbolFqdn, RiftError>,
+    symbol: impl Fn(&S) -> Result<SymbolAddress, RiftError>,
 ) -> Result<StoredEdge, RiftError> {
     let PackageEdgeRecord {
         from,
@@ -847,7 +847,7 @@ struct Restored {
 /// One decoded unit block's shared context.
 struct Block<'block> {
     unit: &'block PackageSourceUnit,
-    base: Option<&'block SymbolFqdn>,
+    base: Option<&'block SymbolAddress>,
     origin: &'block SymbolOrigin,
 }
 

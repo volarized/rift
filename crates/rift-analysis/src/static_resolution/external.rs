@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{DeclarationBinding, ReferenceRole, SourceRange, SourceUnitId};
 use rift_dependency::StandardLibrary;
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace, SymbolPath};
 use rift_protocol::read::{EdgeKind, Language};
 use rift_syntax::{
     ByteRange, PythonKeyword, PythonModule, StaticBinding, StaticBindingKind, StaticCall,
@@ -62,6 +62,20 @@ const TYPESCRIPT_SUFFIXES: [EcmaScriptExtension; 4] = [
     EcmaScriptExtension::Cts,
 ];
 
+/// A resolved address with its selected publication owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExternalTarget {
+    pub(super) owner: SymbolNamespace,
+    pub(super) address: SymbolAddress,
+}
+
+impl std::ops::Deref for ExternalTarget {
+    type Target = SymbolAddress;
+    fn deref(&self) -> &Self::Target {
+        &self.address
+    }
+}
+
 /// One source occurrence whose target is owned by a dependency or a standard library.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,7 +83,8 @@ pub(crate) struct ExternalOccurrence {
     #[serde(with = "super::replay::codec::binding")]
     pub(crate) binding: rift_core::DeclarationBinding,
     #[serde(with = "super::replay::codec::symbol")]
-    pub(crate) target: SymbolFqdn,
+    pub(crate) target: SymbolAddress,
+    pub(crate) target_owner: SymbolNamespace,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -83,7 +98,7 @@ pub(crate) struct ExternalOccurrence {
     pub(crate) callee_range: ByteRange,
     pub(crate) role: ReferenceRole,
     #[serde(with = "super::replay::codec::optional_symbol")]
-    pub(crate) edge_from: Option<rift_protocol::identity::SymbolFqdn>,
+    pub(crate) edge_from: Option<rift_protocol::identity::SymbolAddress>,
     pub(crate) edge_kind: Option<EdgeKind>,
     /// Whether an admitted dependency publication declares the target.
     pub(crate) declared: bool,
@@ -321,7 +336,7 @@ impl<'source> Owners<'source> {
         prelude: bool,
         role: ReferenceRole,
         work: &mut Work,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         if spelled.len() == 1 {
             return self.identity(owner, language, &SymbolPath::from_module(spelled));
         }
@@ -357,7 +372,12 @@ impl<'source> Owners<'source> {
             let mut path = spelled.clone();
             dependency.name().clone_into(path.first_mut()?);
             if let Some((target, _, _)) = dependency.target(&path, language, &mut spent, maximum)
-                && found.replace(target).is_some()
+                && found
+                    .replace(ExternalTarget {
+                        owner: owner.clone(),
+                        address: target,
+                    })
+                    .is_some()
             {
                 ambiguous = true;
                 break;
@@ -391,11 +411,14 @@ impl<'source> Owners<'source> {
         owner: SymbolNamespace,
         language: &Language,
         path: &SymbolPath,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         if owner == self.owner {
             return None;
         }
-        SymbolFqdn::new(owner, language, path).ok()
+        Some(ExternalTarget {
+            address: crate::PackageAnalyzer::symbol_address(&owner, language, path).ok()?,
+            owner,
+        })
     }
 }
 
@@ -720,7 +743,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         call: &StaticCall,
         work: &mut Work,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         if file.blocked(call.range.start, work) {
             return None;
         }
@@ -747,7 +770,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         binding: &StaticBinding,
         work: &mut Work,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         let blocked = file.blocked(binding.name.start, work);
         let written_wildcard = matches!(
             binding.kind,
@@ -782,7 +805,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         path: ByteRange,
         work: &mut Work,
-    ) -> Option<SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         if file.blocked(path.start, work) {
             return None;
         }
@@ -791,7 +814,7 @@ impl<'source> Index<'source> {
     }
 
     /// The identity of one absolute Python path whose root no selected source declares.
-    fn python_target(&self, file: &File<'source>, path: &SymbolPath) -> Option<SymbolFqdn> {
+    fn python_target(&self, file: &File<'source>, path: &SymbolPath) -> Option<ExternalTarget> {
         let root = path.module().first()?;
         if self.edge_python.declares_root(root) {
             return None;
@@ -807,7 +830,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         range: ByteRange,
         work: &mut Work,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         if file.blocked(range.start, work) {
             return None;
         }
@@ -828,7 +851,7 @@ impl<'source> Index<'source> {
         position: u64,
         value: bool,
         work: &mut Work,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         if super::rust::replaced_item_use(file, range) {
             return None;
         }
@@ -851,7 +874,7 @@ impl<'source> Index<'source> {
         parts: &[String],
         role: ReferenceRole,
         work: &mut Work,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         let (owner, spelled) = self.owners.rust(file.document.path.as_str(), parts)?;
         let prelude = owner == StandardLibrary::Rust.symbol_namespace()
             && parts.first().is_some_and(|head| {
@@ -877,7 +900,7 @@ impl<'source> Index<'source> {
         text: &str,
         position: u64,
         work: &mut Work,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         let parts = identifier_path(text, ".", work)?;
         let (head, tail) = parts.split_first()?;
         if file.javascript_reassigned(head, None) {
@@ -963,7 +986,7 @@ impl<'source> Index<'source> {
         text: &str,
         position: u64,
         work: &mut Work,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         let parts = identifier_path(text, ".", work)?;
         let (head, tail) = parts.split_first()?;
         if file.javascript_reassigned(head, tail.first().map(String::as_str)) {
@@ -1046,7 +1069,7 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         specifier: &str,
-    ) -> Option<SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         self.javascript_import_target(file, (specifier, None), &[])
     }
 
@@ -1055,7 +1078,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         (specifier, export): (&str, Option<&str>),
         tail: &[String],
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<ExternalTarget> {
         let (owner, module) = self
             .owners
             .javascript(file.document.path.as_str(), specifier)?;
@@ -1221,11 +1244,11 @@ pub(super) fn admit_declared(
     }
     let mut work = 0usize;
     for occurrence in occurrences {
-        let Ok(identity) = SymbolFqdn::parse(occurrence.target.as_str()) else {
+        let Ok(identity) = SymbolAddress::parse(occurrence.target.as_str()) else {
             continue;
         };
         for dependency in namespace.dependencies() {
-            if !identity.matches_namespace(&dependency.publication().namespace) {
+            if occurrence.target_owner != dependency.publication().namespace {
                 continue;
             }
             let mut path = identity.qualified_path();
@@ -1253,7 +1276,7 @@ pub(super) fn admit_declared(
             });
             let revision = &dependency.publication().revision;
             occurrence.target_revision = revision
-                .answers_for_symbol(&defining)
+                .answers_for(&dependency.publication().namespace)
                 .then(|| revision.clone());
             occurrence.target = defining;
             occurrence.declared = true;

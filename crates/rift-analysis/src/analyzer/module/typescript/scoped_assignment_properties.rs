@@ -3,7 +3,7 @@
 use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind, EcmaScriptToken};
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_protocol::{identity::SymbolFqdn, read::SymbolKind};
+use rift_protocol::{identity::SymbolAddress, read::SymbolKind};
 use rift_syntax::{
     ByteRange, ScopedIdentityAnchors, StaticAssignedObject, StaticBinding, StaticBindingKind,
     StaticFacts,
@@ -15,7 +15,7 @@ use crate::EnclosingDefinitions;
 /// Places source-complete properties below the checked local their literal writes.
 pub(super) fn place(
     file: &SelectedFile<'_>,
-    anchors: &BTreeMap<String, SymbolFqdn>,
+    anchors: &BTreeMap<String, SymbolAddress>,
     scoped: &mut ScopedIdentityAnchors,
 ) {
     if file.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str()
@@ -93,7 +93,7 @@ pub(super) fn place(
         else {
             continue;
         };
-        let Ok(id) = SymbolFqdn::parse(identity.as_str()) else {
+        let Ok(id) = SymbolAddress::parse(identity.as_str()) else {
             continue;
         };
         if occupied.insert(id.clone()) {
@@ -108,9 +108,9 @@ pub(super) fn place(
 fn assigned_literal_owners(
     file: &SelectedFile<'_>,
     facts: &StaticFacts,
-    anchors: &BTreeMap<String, SymbolFqdn>,
+    anchors: &BTreeMap<String, SymbolAddress>,
     scoped: &ScopedIdentityAnchors,
-) -> BTreeMap<ByteRange, SymbolFqdn> {
+) -> BTreeMap<ByteRange, SymbolAddress> {
     if facts.assigned_objects().is_empty() {
         return BTreeMap::new();
     }
@@ -170,7 +170,7 @@ fn assigned_literal_owners(
                 .get(&declared.qualified_name)
                 .and_then(|rows| rows.get(&declared.declaration_ordinal))
                 .or_else(|| anchors.get(&declared.qualified_name))?;
-            Some((write.object, SymbolFqdn::parse(owner.as_str()).ok()?))
+            Some((write.object, SymbolAddress::parse(owner.as_str()).ok()?))
         })
         .collect()
 }

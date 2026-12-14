@@ -8,7 +8,7 @@ use rift_error::{RiftError, errors};
 use rift_protocol::identity::{
     NAMESPACE_URI_PREFIX, SourceAddress, SymbolAddressNamespace, SymbolNamespace,
 };
-use rift_protocol::read::{Language, SymbolFqdn, TextRange};
+use rift_protocol::read::{Language, SymbolAddress as LogicalSymbolAddress, TextRange};
 use rift_protocol::source_bytes::{SourceContent, SourceRead};
 use sha2::{Digest as _, Sha256};
 
@@ -65,7 +65,7 @@ pub enum SyntaxAddress<'a> {
     /// A syntax element inside a symbol contribution.
     Contribution {
         /// The symbol the contribution belongs to.
-        symbol: &'a SymbolFqdn,
+        symbol: &'a LogicalSymbolAddress,
         /// The contribution's item extent.
         span: SyntaxLocation<'a>,
         /// The revision at which the contribution was read.
@@ -152,9 +152,9 @@ pub enum HistoryEvent {
 
 /// The address of a logical symbol in one captured publication.
 #[derive(Clone, Copy, Debug)]
-pub enum SymbolAddress<'a> {
+pub enum SymbolNode<'a> {
     /// An established canonical symbol address.
-    Established(&'a SymbolFqdn),
+    Established(&'a LogicalSymbolAddress),
     /// The original contribution of a symbol without an established identity.
     Unestablished(&'a rift_core::ContributionReference),
 }
@@ -166,7 +166,7 @@ pub enum GraphFact<'a> {
     /// A symbol with its kind and language.
     Symbol {
         /// The symbol FQDN.
-        symbol: &'a SymbolFqdn,
+        symbol: &'a LogicalSymbolAddress,
         /// The declaration kind.
         kind: &'a str,
         /// The symbol's language.
@@ -175,7 +175,7 @@ pub enum GraphFact<'a> {
     /// The portable presentation of a captured logical symbol.
     SymbolDetails {
         /// The symbol's address in this selection.
-        address: SymbolAddress<'a>,
+        address: SymbolNode<'a>,
         /// The symbol's name, as written in source.
         name: &'a str,
         /// The declaration kind.
@@ -190,16 +190,16 @@ pub enum GraphFact<'a> {
     /// An edge between two symbols.
     Relation {
         /// The edge's source symbol.
-        source: &'a SymbolFqdn,
+        source: &'a LogicalSymbolAddress,
         /// What the edge states.
         relation: SymbolRelation,
         /// The edge's target symbol.
-        target: &'a SymbolFqdn,
+        target: &'a LogicalSymbolAddress,
     },
     /// A syntax element that uses a symbol.
     Usage {
         /// The used symbol.
-        symbol: &'a SymbolFqdn,
+        symbol: &'a LogicalSymbolAddress,
         /// The syntax element using it.
         syntax_element: SyntaxAddress<'a>,
     },
@@ -217,7 +217,7 @@ pub enum GraphFact<'a> {
     /// A revision's effect on a symbol.
     History {
         /// The symbol.
-        symbol: &'a SymbolFqdn,
+        symbol: &'a LogicalSymbolAddress,
         /// What the revision did.
         event: HistoryEvent,
         /// The revision.
@@ -226,9 +226,9 @@ pub enum GraphFact<'a> {
     /// Two symbols changed in the same commits.
     CoChange {
         /// One symbol.
-        symbol: &'a SymbolFqdn,
+        symbol: &'a LogicalSymbolAddress,
         /// The symbol it changed with.
-        other: &'a SymbolFqdn,
+        other: &'a LogicalSymbolAddress,
         /// How many commits changed both.
         commit_count: u64,
     },
@@ -381,7 +381,7 @@ impl GraphDatasetBuilder {
     /// spans the contribution, and a graph admission refusal for an oversized element.
     pub fn insert_contribution_syntax(
         &mut self,
-        symbol: &SymbolFqdn,
+        symbol: &LogicalSymbolAddress,
         revision: &RevisionIri,
         contribution: SyntaxLocation<'_>,
         read: &SourceRead,
@@ -457,7 +457,7 @@ impl GraphDatasetBuilder {
     /// Returns an identity or graph admission refusal.
     pub fn insert_contribution_excerpt(
         &mut self,
-        id: &SymbolFqdn,
+        id: &LogicalSymbolAddress,
         revision: &RevisionIri,
         location: SyntaxLocation<'_>,
         source: Option<&str>,
@@ -546,8 +546,8 @@ impl GraphFact<'_> {
                 revision,
             } => {
                 let subject: NamedOrBlankNode = match address {
-                    SymbolAddress::Established(symbol) => out.symbol(symbol)?.into(),
-                    SymbolAddress::Unestablished(reference) => out
+                    SymbolNode::Established(symbol) => out.symbol(symbol)?.into(),
+                    SymbolNode::Unestablished(reference) => out
                         .typed(
                             content_blank_node(&[
                                 "symbol",
@@ -724,7 +724,7 @@ impl TripleWriter {
         Ok(self.typed(iri, VocabularyClass::Namespace))
     }
 
-    fn symbol(&mut self, symbol: &SymbolFqdn) -> Result<NamedNode, RiftError> {
+    fn symbol(&mut self, symbol: &LogicalSymbolAddress) -> Result<NamedNode, RiftError> {
         let iri = identity_iri(symbol.as_str(), SYMBOL_PREFIX)?;
         Ok(self.typed(iri, VocabularyClass::Symbol))
     }

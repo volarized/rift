@@ -77,7 +77,7 @@ pub(crate) struct StaticOccurrence {
     pub(crate) source_digest: FileDigest,
     pub(crate) callee_range: ByteRange,
     pub(crate) role: ReferenceRole,
-    pub(crate) edge_from: Option<rift_protocol::identity::SymbolFqdn>,
+    pub(crate) edge_from: Option<rift_protocol::identity::SymbolAddress>,
     pub(crate) edge_kind: Option<rift_protocol::read::EdgeKind>,
 }
 
@@ -86,7 +86,7 @@ pub(crate) struct StaticOccurrence {
 pub(crate) struct StaticResolution {
     pub(crate) occurrences: OccurrenceRows,
     /// Syntactic local candidates proved to be imported constant patterns.
-    pub(crate) rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolFqdn>,
+    pub(crate) rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolAddress>,
     /// First internal and external occurrence from a pass that uses the capacity left by primary edges.
     pub(crate) supplemental_start: Option<(usize, usize)>,
     /// First internal occurrence added after the earlier supplemental passes.
@@ -1098,12 +1098,12 @@ impl Target<'_> {
         Some(self.admitted_identity()?.path().as_components().to_vec())
     }
 
-    fn admitted_identity(self) -> Option<rift_protocol::identity::SymbolFqdn> {
+    fn admitted_identity(self) -> Option<rift_protocol::identity::SymbolAddress> {
         let anchor = self
             .file
             .placement
             .logical_identity_for_symbol(self.symbol)?;
-        rift_protocol::identity::SymbolFqdn::parse(anchor.as_str()).ok()
+        rift_protocol::identity::SymbolAddress::parse(anchor.as_str()).ok()
     }
 }
 
@@ -3696,7 +3696,7 @@ impl<'source> Index<'source> {
         range: ByteRange,
         callee_range: ByteRange,
         role: ReferenceRole,
-        target: rift_protocol::identity::SymbolFqdn,
+        target: external::ExternalTarget,
     ) -> Option<ExternalOccurrence> {
         file.text(range)?;
         file.text(callee_range)?;
@@ -3705,7 +3705,8 @@ impl<'source> Index<'source> {
             target_binding: None,
             target_revision: None,
             binding: DeclarationBinding::new(file.document.placement.unit().clone(), range),
-            target,
+            target: target.address,
+            target_owner: target.owner,
             source_digest: *file.document.facts.source_digest()?,
             callee_range,
             role,

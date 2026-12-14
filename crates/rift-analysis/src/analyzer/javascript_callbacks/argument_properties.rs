@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::PortableSymbolFacts;
 use rift_error::RiftError;
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::index::{PackageAnalysisWarning, PackageSymbol, StoredEdge};
 use rift_protocol::read::{
     Digest, EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceUnitSpan,
@@ -23,7 +23,7 @@ struct ArgumentProperty<'file, 'source> {
     file: &'file CallbackFile<'source>,
     property: &'file SyntaxSymbol,
     name: ByteRange,
-    callback: SymbolFqdn,
+    callback: SymbolAddress,
 }
 
 impl Records {
@@ -76,7 +76,7 @@ impl Records {
             .filter(|file| file.file.file.syntax().language().name == "javascript")
             .map(|file| (file.unit.as_str(), file))
             .collect::<BTreeMap<_, _>>();
-        let mut calls = BTreeMap::<_, BTreeMap<_, Option<SymbolFqdn>>>::new();
+        let mut calls = BTreeMap::<_, BTreeMap<_, Option<SymbolAddress>>>::new();
         for edge in &self.edges {
             let Some((unit, start, end, caller, _)) =
                 stored_callback_edge_key(edge, EdgeKind::Calls)
@@ -99,7 +99,8 @@ impl Records {
                 || !declaration.source.ends_with('}')
                 || source_text(file.file.file.source(), callback.range)
                     != Some(declaration.source.as_str())
-                || object.container.as_ref().map(SymbolFqdn::as_str) != Some(file.module.as_str())
+                || object.container.as_ref().map(SymbolAddress::as_str)
+                    != Some(file.module.as_str())
                 || object.name != format!("$callback#{}", callback.ordinal)
             {
                 continue;
@@ -167,8 +168,8 @@ impl Records {
             let Some(placed) = placed.get(&file.unit) else {
                 continue;
             };
-            let mut callers = BTreeMap::<_, Option<SymbolFqdn>>::new();
-            let mut retained_callers = BTreeMap::<_, Option<SymbolFqdn>>::new();
+            let mut callers = BTreeMap::<_, Option<SymbolAddress>>::new();
+            let mut retained_callers = BTreeMap::<_, Option<SymbolAddress>>::new();
             let caller = |range| written_callback(file, range);
             for (property, name, callback, member) in
                 argument_properties(file, caller, placed, false)
@@ -230,7 +231,7 @@ impl Records {
         owner: &SymbolNamespace,
         limits: ExactPackageLimits,
         candidates: impl IntoIterator<Item = ArgumentProperty<'file, 'source>>,
-        occupied: &mut BTreeSet<SymbolFqdn>,
+        occupied: &mut BTreeSet<SymbolAddress>,
     ) -> Result<(), RiftError> {
         let symbol_limit = bound(self.publication.symbols);
         let declaration_limit = limits.declarations_max().min(symbol_limit);
@@ -329,19 +330,16 @@ impl Records {
 }
 
 fn argument_property_identity(
-    owner: &SymbolNamespace,
+    _owner: &SymbolNamespace,
     property: &SyntaxSymbol,
-    container: &SymbolFqdn,
-) -> Result<Option<SymbolFqdn>, RiftError> {
-    let parent = SymbolFqdn::parse(container.as_str())?;
+    container: &SymbolAddress,
+) -> Result<Option<SymbolAddress>, RiftError> {
+    let parent = SymbolAddress::parse(container.as_str())?;
     let path = parent.path().clone().child(format!(
         "{}#{}",
         property.name, property.declaration_ordinal
     ));
-    Ok(parent
-        .matches_namespace(owner)
-        .then(|| parent.with_path(&path).ok())
-        .flatten())
+    Ok(Some(parent.with_path(&path)?))
 }
 
 fn written_callback(file: &CallbackFile<'_>, range: ByteRange) -> Option<Callback> {

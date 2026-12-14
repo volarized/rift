@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::identity::SymbolNamespace;
 use rift_syntax::{ByteRange, RustGrammarSyntaxKind as K, RustSymbolKind};
 
@@ -10,7 +10,7 @@ use super::{Declaring, source_is_valid};
 use crate::ModulePlacementInput;
 use crate::analyzer::module::{PreparedModule, SelectedFile};
 
-type ItemOwners<'a> = BTreeMap<ByteRange, &'a SymbolFqdn>;
+type ItemOwners<'a> = BTreeMap<ByteRange, &'a SymbolAddress>;
 
 #[rift_tracing::timed("analysis.rust_prepare_module_sources", component = "analysis")]
 pub(super) fn retain(

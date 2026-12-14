@@ -3,13 +3,13 @@
 use std::collections::BTreeSet;
 
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::read::{ReadWarning, Symbol};
 use rift_protocol::revision::Revision;
 use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult, SymbolUnavailableReason};
 use rift_search::sparql::{
-    GraphDatasetBuilder, GraphFact, GraphLimits, GraphQuery, RevisionIri, SymbolAddress,
+    GraphDatasetBuilder, GraphFact, GraphLimits, GraphQuery, RevisionIri, SymbolNode,
     SymbolSelection, SyntaxLocation,
 };
 
@@ -54,16 +54,13 @@ impl ExactFacts {
         };
         let id = symbol.fqdn.as_ref().ok_or_else(coverage_failure)?;
         dataset.insert(GraphFact::SymbolDetails {
-            address: SymbolAddress::Established(id),
+            address: SymbolNode::Established(id),
             name: &symbol.name,
             kind: &symbol.kind.0,
             language: &symbol.language,
             revision: &self.revision,
         })?;
         if let Some(history) = &self.history {
-            if !history.complete {
-                return Err(coverage_failure());
-            }
             dataset.insert_history(history)?;
         }
         for selected in &self.sources {
@@ -90,6 +87,7 @@ impl RiftMcp {
         resolved: &ResolvedWorkspace,
         query: &GraphQuery,
         limits: GraphLimits,
+        selected_owner: &SymbolNamespace,
     ) -> Result<Result<Option<ExactFacts>, SearchUnavailable>, RiftError> {
         let contributions = query.syntax_element_selection();
         let selection = contributions
@@ -99,13 +97,12 @@ impl RiftMcp {
         let Some(SymbolSelection::Identified(id)) = selection else {
             return Ok(Ok(None));
         };
-        let identity = SymbolFqdn::parse(id)?;
-        if identity.namespace().is_local() {
+        if selected_owner.is_local() {
             return Ok(Ok(None));
         }
         let configuration = resolved.published.configuration.global_configuration();
         let context = resolved.published.reads.dependency_context();
-        let (release, registry) = match identity.namespace() {
+        let (release, registry) = match selected_owner.address_namespace() {
             ref owner @ SymbolNamespace::Package { ref manager, .. } => {
                 let registry = configuration.registries.for_manager(manager);
                 (
@@ -118,11 +115,9 @@ impl RiftMcp {
         let Some(revision) =
             release.filter(|_| configuration.enabled && !query.names_local_graph())
         else {
-            return Ok(Err(unavailable(
-                SymbolUnavailableReason::InsufficientCoverage,
-            )));
+            return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
         };
-        let id = SymbolFqdn::parse(id)?;
+        let id = SymbolAddress::parse(id)?;
         let mut request = exact_request(&id, &revision, registry.clone());
         request.include.history = query.history_selection().is_some();
         if contributions.is_some() {
@@ -223,7 +218,7 @@ impl RiftMcp {
                 )
             }) {
                 return Ok(Some(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::InsufficientCoverage,
+                    reason: SymbolUnavailableReason::NoResultsFound,
                     view: None,
                     warnings: warnings.clone(),
                 }));
@@ -271,11 +266,16 @@ fn record_contribution_cut(bound: &'static str) {
 }
 
 pub(super) fn exact_request(
-    id: &SymbolFqdn,
+    id: &SymbolAddress,
     revision: &Revision,
     registry: Option<rift_protocol::identity::Registry>,
 ) -> ExactSymbolParams {
     ExactSymbolParams {
+        context: revision
+            .owner()
+            .expect("exact release request has an owner")
+            .with_registry(registry.as_ref())
+            .expect("exact release request carries its selected registry"),
         registry,
         fqdn: id.clone(),
         include: rift_protocol::read::SymbolInclude::default(),

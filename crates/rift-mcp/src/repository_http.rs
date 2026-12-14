@@ -1195,7 +1195,7 @@ mod tests {
                 .filter_map(|row| row["id"]["value"].as_str())
                 .collect::<Vec<_>>();
             if let [id] = ids.as_slice() {
-                break rift_protocol::read::SymbolFqdn::parse(id)?;
+                break rift_protocol::read::SymbolAddress::parse(id)?;
             }
             if ids.len() > 1 || tokio::time::Instant::now() >= deadline {
                 return Err(format!(

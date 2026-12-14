@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{FileDigest, ProjectPath, ReferenceRole, SourceRange};
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::index::{PackagePublication, PackageSourceUnit, PackageSymbol, StoredEdge};
 use rift_protocol::producer::FactProducer;
 use rift_protocol::read::{
@@ -197,8 +197,7 @@ fn macro_targets<'a>(
         .iter()
         .filter_map(|object| {
             let identity = object.fqdn.as_ref()?;
-            let owner = SymbolFqdn::parse(identity.as_str()).ok()?;
-            (owner.matches_namespace(&publication.namespace)
+            (crate::analyzer::object_has_owner(object, &publication.namespace)
                 && object.language.name == "rust"
                 && matches!(
                     object.kind.0.as_str(),
@@ -482,8 +481,8 @@ fn matches_written(unit: &PackageSourceUnit, range: SourceRange, name: &str) -> 
 }
 
 type EdgeKey<'a> = (
-    &'a SymbolFqdn,
-    &'a SymbolFqdn,
+    &'a SymbolAddress,
+    &'a SymbolAddress,
     &'a SourceAddress,
     u64,
     u64,
@@ -853,7 +852,7 @@ pub mod api {
                 )
             })
             .collect::<Vec<_>>();
-        let root = "rift://symbol/cargo/beacon/~/rust/beacon/api";
+        let root = "rift://symbol/rust/beacon/api";
         let mut expected = Vec::new();
         for (row, function, kinds) in uncovered {
             assert!(
