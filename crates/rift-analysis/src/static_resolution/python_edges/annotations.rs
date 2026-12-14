@@ -253,9 +253,6 @@ fn assignment_type_path(
         .trim_start()
         .strip_prefix('=')?
         .trim();
-    if right.len() > QUOTED_TYPE_BYTES_MAX {
-        return None;
-    }
     let (head, generic) = if let Some((path, arguments)) = right.split_once('[') {
         if !exact_alias_arguments(arguments, work) {
             return None;
@@ -271,13 +268,13 @@ fn assignment_type_path(
 }
 
 fn exact_alias_arguments(arguments: &str, work: &mut Work) -> bool {
-    let mut depth = 1_u8;
+    let mut depth = 1_usize;
     for (offset, character) in arguments.char_indices() {
         if !work.charge() {
             return false;
         }
         match character {
-            '[' if depth < QUOTED_TYPE_DEPTH_MAX => depth += 1,
+            '[' => depth += 1,
             ']' => {
                 depth -= 1;
                 if depth == 0 {
@@ -292,16 +289,12 @@ fn exact_alias_arguments(arguments: &str, work: &mut Work) -> bool {
     false
 }
 
-/// Longest quoted type text and deepest generic nesting this pass reads.
-const QUOTED_TYPE_BYTES_MAX: usize = 4096;
-const QUOTED_TYPE_DEPTH_MAX: u8 = 16;
-
 pub(in crate::static_resolution) fn quoted_type_text<'file>(
     file: &'file File<'_>,
     range: ByteRange,
 ) -> Option<&'file str> {
     let written = file.text(range)?;
-    if written.len() > QUOTED_TYPE_BYTES_MAX || !written.contains(['[', '|']) {
+    if !written.contains(['[', '|']) {
         return None;
     }
     let delimited = file.text(ByteRange {
@@ -318,10 +311,10 @@ fn quoted_type_names<'text>(
     work: &mut Work,
     mut generic: impl FnMut(&str, &mut Work) -> bool,
 ) -> Option<Vec<&'text str>> {
-    let mut depth = 0_u8;
+    let mut depth = 0_usize;
     for byte in written.bytes() {
         match byte {
-            b'[' if depth < QUOTED_TYPE_DEPTH_MAX => depth += 1,
+            b'[' => depth += 1,
             b']' if depth != 0 => depth -= 1,
             b'.' | b',' | b'|' | b'_' | b' ' | b'\t' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => {}
             _ => return None,

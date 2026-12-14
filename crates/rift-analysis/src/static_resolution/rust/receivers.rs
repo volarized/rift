@@ -7,7 +7,7 @@
 
 mod standard;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rift_syntax::{ByteRange, RustKeyword, RustStdName, RustSymbolKind, StaticBindingKind};
 
@@ -36,9 +36,6 @@ impl ReceiverTag {
         }
     }
 }
-
-/// Types one written type dereferences to through standard pointers and containers.
-const BASES_MAX: usize = 16;
 
 /// Standard types that dereference to their first type argument.
 const POINTERS: [&str; 12] = [
@@ -280,7 +277,9 @@ impl<'source> Namespaces<'source> {
         mut site: (&'index File<'source>, ByteRange),
         work: &mut Work,
     ) -> Option<(&'index File<'source>, ByteRange)> {
-        for _ in 0..RECEIVER_DEPTH_MAX {
+        // A site met twice is an alias cycle, which names no type.
+        let mut visited = BTreeSet::new();
+        while visited.insert((site.0.document.path.as_str(), site.1)) {
             if !work.charge() {
                 return None;
             }
@@ -477,10 +476,15 @@ impl<'source> Namespaces<'source> {
         let mut bases = Vec::new();
         // References an alias is written behind.
         let mut before = Vec::new();
-        for _ in 0..BASES_MAX {
+        // An alias met twice is a cycle, which dereferences to nothing.
+        let mut aliases = BTreeSet::new();
+        loop {
             let (mut references, inner) = split_references(&written);
             references.splice(0..0, before.drain(..));
             if let Some(alias) = self.type_alias(file, range.start, inner, work) {
+                if !aliases.insert((alias.file.path.as_str(), alias.symbol.name_range)) {
+                    return None;
+                }
                 if alias.file.path != file.document.path {
                     file = self.source_files.get(alias.file.path.as_str())?;
                 }
@@ -592,8 +596,9 @@ impl<'source> Namespaces<'source> {
             Binding::Blocked => return None,
         };
         // A module of the package can forward the names of the standard library. Each step
-        // follows one binding of a module, so a cycle ends at the bound.
-        for _ in 0..RECEIVER_DEPTH_MAX {
+        // follows one binding of a module; a path met twice is a cycle, which names nothing.
+        let mut visited = BTreeSet::new();
+        while visited.insert(path.clone()) {
             if !work.charge() {
                 return None;
             }
@@ -621,7 +626,9 @@ fn receiver_references(
     mut receiver: ByteRange,
     work: &mut Work,
 ) -> Option<Vec<Reference>> {
-    for _ in 0..RECEIVER_DEPTH_MAX {
+    // Each initializer precedes the binding it initializes, so the walk moves backwards.
+    let mut visited = BTreeSet::new();
+    while visited.insert(receiver) {
         if !work.charge() {
             return None;
         }

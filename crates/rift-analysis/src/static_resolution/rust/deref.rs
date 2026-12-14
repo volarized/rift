@@ -294,19 +294,11 @@ fn simple_arguments<'source>(
     text: &'source str,
     work: &mut Work,
 ) -> Option<(&'source str, Vec<&'source str>)> {
-    const ARGUMENTS_MAX: usize = 8;
     let (group, after) = generic_group(text, work)?;
     if !after.is_empty() {
         return None;
     }
-    let arguments: Vec<_> = group
-        .split(',')
-        .map(str::trim)
-        .take(ARGUMENTS_MAX + 1)
-        .collect();
-    if arguments.len() > ARGUMENTS_MAX {
-        return None;
-    }
+    let arguments: Vec<_> = group.split(',').map(str::trim).collect();
     let mut unique = BTreeSet::new();
     arguments
         .iter()

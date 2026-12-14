@@ -11,12 +11,6 @@ use rift_protocol::read::{EdgeKind, SymbolKind};
 use super::javascript::MemberMode;
 use super::{File, Index, Target, Work};
 
-/// Maximum parentheses, assertions and non-null marks unwrapped around a write receiver.
-const RECEIVER_WRAPPERS_MAX: u32 = 8;
-
-/// Maximum aliases followed while resolving an explicit receiver type.
-pub(super) const DECLARED_TYPE_DEPTH_MAX: u32 = 32;
-
 impl<'source> Index<'source> {
     pub(super) fn javascript_object_member(
         &self,
@@ -137,8 +131,8 @@ impl<'source> Index<'source> {
     ) -> Option<Target<'source>> {
         let mut current = self.javascript_named_type(file, annotation, work)?;
         let mut visited = BTreeSet::new();
-        // Alias traversal shares the work budget and has a separate depth bound.
-        for _ in 0..DECLARED_TYPE_DEPTH_MAX {
+        // A declaration met twice is an alias cycle, which names no type.
+        loop {
             if !work.charge()
                 || !visited.insert((current.file.path, current.symbol.qualified_name.as_str()))
             {
@@ -159,7 +153,6 @@ impl<'source> Index<'source> {
             let annotation = annotation.as_ref()?;
             current = self.javascript_named_type(source, *annotation, work)?;
         }
-        None
     }
 
     /// Whether a written type name is a type parameter in scope at its position.
@@ -195,7 +188,9 @@ impl<'source> Index<'source> {
         mut annotation: rift_syntax::ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        for _ in 0..DECLARED_TYPE_DEPTH_MAX {
+        // A constraint met twice is a cycle of type parameters, which names no type.
+        let mut visited = BTreeSet::new();
+        while visited.insert(annotation) {
             let name = file.text(annotation)?.trim();
             let constraint = (!name.contains('.'))
                 .then(|| {
@@ -679,7 +674,7 @@ impl<'source> Index<'source> {
         };
         let mut receiver = receiver.trim();
         // `(this as any)` and `item!` denote the same object as the expression they wrap.
-        for _ in 0..RECEIVER_WRAPPERS_MAX {
+        loop {
             let inner = receiver
                 .strip_prefix('(')
                 .and_then(|inner| inner.strip_suffix(')'))

@@ -340,7 +340,7 @@ fn typescript_class_members_refuse_mixed_kinds_and_keep_base_members() {
 }
 
 #[test]
-fn typescript_type_parameter_constraints_stop_at_the_declared_depth() {
+fn typescript_type_parameter_constraints_resolve_through_every_level() {
     let deep = (0..40)
         .map(|index| format!("T{index} extends T{}", index + 1))
         .collect::<Vec<_>>()
@@ -356,7 +356,7 @@ fn typescript_type_parameter_constraints_stop_at_the_declared_depth() {
         .iter()
         .filter(|(text, role, _)| *text == "value.run()" && *role == ReferenceRole::Call)
         .count();
-    assert_eq!(targets, 1, "{found:?}");
+    assert_eq!(targets, 2, "{found:?}");
 }
 
 #[test]
