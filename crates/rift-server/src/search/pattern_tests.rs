@@ -677,17 +677,16 @@ fn a_scan_past_the_verified_bytes_refuses_naming_the_bound() -> TestResult {
     Ok(())
 }
 
-/// Once the hits reach the index's result bound no further file is verified, and the
-/// answer cut at the bound warns `results_truncated`.
+/// Verification retains every match from every selected file.
 #[test]
-fn verification_stops_at_the_result_bound_and_warns() -> TestResult {
+fn verification_keeps_every_matching_file_and_occurrence() -> TestResult {
     let directory = tempfile::tempdir()?;
     fs::write(directory.path().join("a.txt"), "x;\nx;\nx;\n")?;
     fs::write(directory.path().join("b.txt"), "x;\n")?;
     let include = TextFileInclusion::default().include().to_vec();
     let service = ReadService::build(
         directory.path(),
-        WorkspaceIndexLimits::new(10, 4_096, 8_192, 8, 2)?,
+        WorkspaceIndexLimits::new(10, 4_096, 8_192, 8)?,
         &SourceVisibility::default(),
         &TextFileInclusion::new(include, CHUNK_BYTES),
         HistoryConfiguration::default(),
@@ -698,11 +697,7 @@ fn verification_stops_at_the_result_bound_and_warns() -> TestResult {
         .into_iter()
         .map(|(path, ..)| path)
         .collect();
-    assert_eq!(paths, ["a.txt", "a.txt"]);
-    assert_eq!(
-        result.warnings,
-        [ReadWarning::ResultsTruncated { results_max: 2 }]
-    );
+    assert_eq!(paths, ["a.txt", "a.txt", "a.txt", "b.txt"]);
     Ok(())
 }
 

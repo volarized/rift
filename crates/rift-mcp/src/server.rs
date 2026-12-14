@@ -402,9 +402,7 @@ fn lexical_index_limits(search: &SearchConfiguration) -> LexicalIndexLimits {
     )
     .unwrap_or(1_000);
     LexicalIndexLimits::new(
-        LexicalIndexLimits::accepted_units_max(search.lexical.units_max),
         u32::try_from(search.lexical.max_content.bytes()).unwrap_or(u32::MAX),
-        u32::try_from(search.lexical.max_matches).unwrap_or(u32::MAX),
         pool_slots,
         busy_timeout_ms,
     )
@@ -1165,7 +1163,6 @@ impl HistoryRead {
 struct PhasedRanking {
     precise: Vec<RankingInput>,
     broad: Vec<RankingInput>,
-    lexical_truncated_at: Option<u32>,
     /// The document frequencies a body match scores declarations with, read beside the
     /// ranking; absent for a query carrying no term.
     file_rows: Option<FileRowFrequencies>,
@@ -1210,11 +1207,7 @@ fn ranking_of(
 ) -> Option<SearchRanking> {
     match searched {
         RevisionScoped::Matched(phased) => {
-            let warnings = phased
-                .lexical_truncated_at
-                .map(lexical_truncated)
-                .into_iter()
-                .collect();
+            let warnings = Vec::new();
             let answer = StoreAnswer::new(phased.precise, phased.broad, weights)
                 .with_file_rows(phased.file_rows);
             Some(SearchRanking {
@@ -1449,14 +1442,6 @@ impl From<RiftError> for StoreReadFailure {
             return Self::ConnectionUnavailable;
         }
         Self::Refused(error.mcp().tool_failure(wire::ErrorPhase::Read))
-    }
-}
-
-/// The warning a lexical ranking cut at `matches_max` carries: hits past that bound never
-/// reach a page, so the caller narrows `query` rather than paging on.
-fn lexical_truncated(matches_max: u32) -> ReadWarning {
-    ReadWarning::LexicalRankingTruncated {
-        matches_max: u64::from(matches_max),
     }
 }
 
@@ -3097,8 +3082,7 @@ impl RiftMcp {
             .map(|candidates| SearchRanking::unranked(answer.with_pattern_candidates(candidates))))
     }
 
-    /// The store's answer for `tree_revision` in both query phases, read as deep as
-    /// [`Self::fetch_limit`].
+    /// Every store match for `tree_revision` in both query phases.
     ///
     /// The broad phase runs whenever the query has one, before anything knows whether
     /// the precise answer will fill the candidate pool. The read layer fuses first and
@@ -3121,18 +3105,13 @@ impl RiftMcp {
             };
             let asked = query.clone();
             let path = path.cloned();
-            let limit = self.fetch_limit().min(index.lexical_limits().matches_max());
             self.blocking
                 .run("repository history query", move || {
                     let Some(snapshot) = view.second()? else {
                         return Ok(None);
                     };
-                    let rows = snapshot.search_history(
-                        &asked,
-                        QueryPhase::Precise,
-                        path.as_ref(),
-                        limit,
-                    )?;
+                    let rows =
+                        snapshot.search_history(&asked, QueryPhase::Precise, path.as_ref())?;
                     // The snapshot stays open only while a hit may still read its text.
                     Ok((!rows.is_empty()).then(|| Box::new((rows, snapshot))))
                 })
@@ -3175,14 +3154,7 @@ impl RiftMcp {
                 _ => RevisionScoped::NoRevision,
             });
         };
-        // The precise phase alone can already fill the pool, and the read layer would
-        // then never read a widened answer. Asking for one costs a full-text query the
-        // answer cannot use.
-        let filled = precise.inputs().iter().any(|input| {
-            input.order().len() >= usize::try_from(self.fetch_limit()).unwrap_or(usize::MAX)
-        });
-        let mut lexical_truncated_at = precise.lexical_truncated_at();
-        let broad = if query.has_broad_phase() && !filled {
+        let broad = if query.has_broad_phase() {
             match self
                 .run_phase(
                     index,
@@ -3193,14 +3165,11 @@ impl RiftMcp {
                 )
                 .await?
             {
-                RevisionScoped::Matched(broad) => {
-                    if path.is_some() {
-                        lexical_truncated_at =
-                            lexical_truncated_at.or(broad.lexical_truncated_at());
-                    }
-                    broad.into_inputs()
+                RevisionScoped::Matched(broad) => broad.into_inputs(),
+                RevisionScoped::OtherRevision(stored) => {
+                    return Ok(RevisionScoped::OtherRevision(stored));
                 }
-                _ => Vec::new(),
+                RevisionScoped::NoRevision => return Ok(RevisionScoped::NoRevision),
             }
         } else {
             Vec::new()
@@ -3209,7 +3178,6 @@ impl RiftMcp {
             .file_rows(index, tree_revision, query, generation)
             .await?;
         Ok(RevisionScoped::Matched(PhasedRanking {
-            lexical_truncated_at,
             precise: precise.into_inputs(),
             broad,
             file_rows,
@@ -3277,11 +3245,10 @@ impl RiftMcp {
         if let Some(view) = generation.cloned() {
             let asked = query.clone();
             let path = path.cloned();
-            let limit = self.fetch_limit().min(index.lexical_limits().matches_max());
             let lexical = self
                 .blocking
                 .run("repository lexical query", move || {
-                    view.search_lexical(&asked, phase, path.as_ref(), limit)
+                    view.search_lexical(&asked, phase, path.as_ref())
                 })
                 .await
                 .map_err(StoreReadFailure::from)?;
@@ -3290,7 +3257,7 @@ impl RiftMcp {
             )));
         }
         index
-            .rank_with_path(tree_revision, query, phase, self.fetch_limit(), path)
+            .rank_with_path(tree_revision, query, phase, path)
             .await
             .map_err(StoreReadFailure::from)
     }
@@ -3337,14 +3304,6 @@ impl RiftMcp {
             after
         };
         Ok((searched, commit))
-    }
-
-    /// How deep the search index is read for one request: the same `results_max` bound
-    /// `ReadService::search`'s indexed lane already uses, so every lane merges into one
-    /// candidate pool bounded once, whatever the requested page size. A request's own
-    /// `limit` changes only how that one pool is paged, never how deep it is read.
-    fn fetch_limit(&self) -> u32 {
-        u32::try_from(self.limits.results_max()).unwrap_or(u32::MAX)
     }
 
     /// Runs one read against the tree the request names - the current
@@ -4632,7 +4591,7 @@ impl ServerHandler for RiftMcp {
                     rift_tracing::debug!("tool request started");
                     if request.name == "symbols" {
                         let (published, _) = read_published(&self.published).await.snapshot();
-                        let limit = 2.min(self.limits.results_max());
+                        let limit = 2;
                         let examples = match published.reads.canonical_examples(limit) {
                             Ok(examples) => examples,
                             Err(error) => {
@@ -12093,8 +12052,8 @@ done
         use rift_core::acceptance::{ConfigurationEnvironment, accept_configuration};
         use rift_protocol::configuration::WorkspaceConfiguration;
 
-        let document = "[source]\ndirectory_depth = 1\n[search]\nresults = 2\nsymbol_alternatives_work = 140\nsymbol_alternatives_lowercase_work = 24\n\
-                        [search.lexical]\nmax_content = \"2kb\"\nmax_matches = 3\n\
+        let document = "[source]\ndirectory_depth = 1\n[search]\nsymbol_alternatives_work = 140\nsymbol_alternatives_lowercase_work = 24\n\
+                        [search.lexical]\nmax_content = \"2kb\"\n\
                         max_documentation = \"4kb\"\n";
         let accepted = accept_configuration::<WorkspaceConfiguration>(
             Some(document),
@@ -12106,7 +12065,6 @@ done
             .expect("validated collection configuration");
         let lexical = super::lexical_index_limits(&accepted.configuration().search);
         assert_eq!(lexical.unit_bytes_max(), 2 << 10);
-        assert_eq!(lexical.matches_max(), 3);
         assert_eq!(lexical.documentation_bytes_max(), 4 << 10);
 
         let directory = tempfile::tempdir()?;
@@ -12118,7 +12076,6 @@ done
         let mut configuration = crate::validation::ConfigurationState::accept(directory.path());
         configuration.accepted = Ok(accepted.configuration().clone());
         let limits = configuration.index_limits(WorkspaceIndexLimits::default())?;
-        assert_eq!(limits.results_max(), 2);
         assert_eq!(limits.symbol_alternatives_work_max(), 140);
         assert_eq!(limits.symbol_alternatives_lowercase_work(), 24);
         let visibility = rift_core::SourceVisibility::default();
@@ -12130,11 +12087,9 @@ done
 
         let environment = ConfigurationEnvironment::from_variables([
             ("RIFT_SOURCE_DIRECTORY_DEPTH", "2"),
-            ("RIFT_SEARCH_RESULTS", "4"),
             ("RIFT_SEARCH_SYMBOL_ALTERNATIVES_WORK", "327"),
             ("RIFT_SEARCH_SYMBOL_ALTERNATIVES_LOWERCASE_WORK", "12"),
             ("RIFT_SEARCH_LEXICAL_MAX_CONTENT", "8kb"),
-            ("RIFT_SEARCH_LEXICAL_MAX_MATCHES", "5"),
             ("RIFT_SEARCH_LEXICAL_MAX_DOCUMENTATION", "16kb"),
         ]);
         let accepted =
@@ -12145,7 +12100,6 @@ done
             .expect("validated collection configuration");
         let lexical = super::lexical_index_limits(&accepted.configuration().search);
         assert_eq!(lexical.unit_bytes_max(), 8 << 10);
-        assert_eq!(lexical.matches_max(), 5);
         assert_eq!(lexical.documentation_bytes_max(), 16 << 10);
         let before = configuration.clone();
         configuration.accepted = Ok(accepted.configuration().clone());
@@ -12154,7 +12108,6 @@ done
             configuration.index_configuration_digest()
         );
         let limits = configuration.index_limits(WorkspaceIndexLimits::default())?;
-        assert_eq!(limits.results_max(), 4);
         assert_eq!(limits.symbol_alternatives_work_max(), 327);
         assert_eq!(limits.symbol_alternatives_lowercase_work(), 12);
         let index =
@@ -12168,7 +12121,7 @@ done
     }
 
     #[tokio::test]
-    async fn test_configured_read_and_lexical_bounds_reach_search_warnings() -> TestResult {
+    async fn test_search_keeps_every_matching_declaration() -> TestResult {
         let directory = tempfile::tempdir()?;
         for index in 0..3 {
             fs::write(
@@ -12176,23 +12129,21 @@ done
                 "pub fn beacon() {}\n",
             )?;
         }
-        super::hermetic_workspace(
-            directory.path(),
-            "[search]\nresults = 2\n[search.lexical]\nmax_matches = 2\n",
-        )?;
+        super::hermetic_workspace(directory.path(), "[search]\n")?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let answer = search_after_population(&server, "beacon").await?;
-        assert_eq!(answer.results.len(), 2);
-        assert!(
+        assert_eq!(answer.results.len(), 6);
+        assert_eq!(
             answer
-                .warnings
-                .contains(&ReadWarning::ResultsTruncated { results_max: 2 })
-        );
-        assert!(
-            answer
-                .warnings
-                .contains(&ReadWarning::LexicalRankingTruncated { matches_max: 2 })
+                .results
+                .iter()
+                .filter(|hit| matches!(
+                    hit.hit,
+                    rift_protocol::search::SearchHitTarget::Symbol { .. }
+                ))
+                .count(),
+            3
         );
         Ok(())
     }
@@ -12204,16 +12155,10 @@ done
 
         for (variable, value, field) in [
             ("RIFT_SOURCE_DIRECTORY_DEPTH", "0", "source.directory_depth"),
-            ("RIFT_SEARCH_RESULTS", "10001", "search.results"),
             (
                 "RIFT_SEARCH_LEXICAL_MAX_CONTENT",
                 "1b",
                 "search.lexical.max_content",
-            ),
-            (
-                "RIFT_SEARCH_LEXICAL_MAX_MATCHES",
-                "1000001",
-                "search.lexical.max_matches",
             ),
             (
                 "RIFT_SEARCH_LEXICAL_MAX_DOCUMENTATION",
@@ -12273,7 +12218,6 @@ done
         super::PhasedRanking {
             precise: Vec::new(),
             broad: Vec::new(),
-            lexical_truncated_at: None,
             file_rows: None,
             history: None,
         }
@@ -12307,23 +12251,6 @@ done
             Vec::new(),
             "a matched store's rows answer whatever the lane still holds"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn a_matched_store_cut_at_its_bound_carries_the_truncation_warning() -> TestResult {
-        let ranking = super::ranking_of(
-            RevisionScoped::Matched(super::PhasedRanking {
-                lexical_truncated_at: Some(1_000),
-                ..phased()
-            }),
-            shipped_weights(),
-        )
-        .ok_or("a matched store ranks")?;
-        let warnings = serde_json::to_value(&ranking.warnings)?;
-        assert_eq!(warnings[0]["code"], json!("lexical_ranking_truncated"));
-        assert_eq!(warnings[0]["matches_max"], json!(1_000));
-        assert_eq!(warnings[1], json!(null), "exactly one warning is raised");
         Ok(())
     }
 
@@ -12527,41 +12454,36 @@ done
         Ok(())
     }
 
-    /// The lexical store ranks at most `matches_max` units for one request. A workspace
-    /// whose matches exceed that bound carries the cut as a warning naming the bound; the
-    /// same workspace answers a query under the bound with no such warning.
+    /// Lexical matches retain their complete ordered identities across response pages.
     #[tokio::test]
-    async fn search_past_the_lexical_bound_carries_the_truncation_warning() -> TestResult {
+    async fn search_keeps_every_lexical_match_across_pages() -> TestResult {
         let directory = tempfile::tempdir()?;
-        let matches_max = rift_index::LexicalIndexLimits::default().matches_max();
-        for index in 0..=matches_max {
-            let beacon = directory.path().join(format!("beacon_{index}.rs"));
-            fs::write(beacon, "pub fn beacon() {}\n")?;
+        for index in 0..21 {
+            fs::write(
+                directory.path().join(format!("beacon_{index:02}.rs")),
+                "pub fn beacon() {}\n",
+            )?;
         }
-        fs::write(directory.path().join("lantern.rs"), "pub fn lantern() {}\n")?;
         super::hermetic_workspace(directory.path(), "")?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-
-        let cut = search_after_population(&server, "beacon").await?;
-        assert!(
-            cut.warnings
-                .contains(&ReadWarning::LexicalRankingTruncated {
-                    matches_max: u64::from(matches_max),
-                }),
-            "one match past the bound must carry the cut: {:?}",
-            cut.warnings
-        );
-
-        let whole = search_after_population(&server, "lantern").await?;
-        assert!(
-            !whole
-                .warnings
-                .iter()
-                .any(|warning| matches!(warning, ReadWarning::LexicalRankingTruncated { .. })),
-            "a ranking under the bound is not cut: {:?}",
-            whole.warnings
-        );
+        let mut paths = std::collections::BTreeSet::new();
+        let mut request: SearchParams = serde_json::from_value(
+            json!({"query": "beacon", "target":"symbol", "max_results": 7}),
+        )?;
+        for page in 1..=3 {
+            request.page = page;
+            let answer = server
+                .answered_search(Parameters(request.clone()))
+                .await
+                .map_err(rmcp::ErrorData::from)?
+                .0;
+            assert_eq!(answer.pagination.pages, 3);
+            for hit in answer.results {
+                paths.insert(hit.path.ok_or("project path")?);
+            }
+        }
+        assert_eq!(paths.len(), 21);
         Ok(())
     }
 
@@ -12591,7 +12513,7 @@ done
         ] {
             fs::write(root.join(path), source)?;
         }
-        super::hermetic_workspace(root, "[search.lexical]\nmax_matches = 2\n")?;
+        super::hermetic_workspace(root, "")?;
         let server = RiftMcp::build_settled(root, WorkspaceIndexLimits::default()).await?;
         search_after_population(&server, "beacon").await?;
 
@@ -12623,9 +12545,6 @@ done
             assert_eq!(rows.len(), 1, "{answer}");
             assert_eq!(rows[0]["path"]["value"], path, "{answer}");
         }
-        // D37 (#713): a lexical ranking cut at `max_matches` is a producer bound, so the
-        // graph evaluates over the rows the producer returned and the answer carries no
-        // warning for the cut.
         let crowded = r#":paths '{"include":["src/crowded.rs"]}'^^rdf:JSON;"#;
         let cases = [
             LexicalCase {
@@ -12662,14 +12581,6 @@ done
         {
             let answer = serde_json::to_value(query(terms, selector).await?.0)?;
             assert_ne!(answer["outcome"], "unavailable", "{answer}");
-            assert!(
-                answer["warnings"]
-                    .as_array()
-                    .is_none_or(|warnings| !warnings
-                        .iter()
-                        .any(|warning| warning["code"] == "lexical_ranking_truncated")),
-                "{answer}"
-            );
             let rows = answer["answer"]["bindings"]
                 .as_array()
                 .ok_or_else(|| format!("bindings expected: {answer}"))?;
@@ -12686,7 +12597,7 @@ done
         Ok(())
     }
 
-    /// `fetch_limit` reads `results_max` whatever the requested `limit`, so `pages`
+    /// The store reads every match before response paging, so `pages`
     /// reflects the same candidate pool whatever page size the caller asks for: a `limit: 1` request
     /// reports as many pages as the pool a `limit` wide enough to fit it all serves on one
     /// page.

@@ -517,7 +517,7 @@ fn change_against_the_working_tree_names_a_changed_file_the_current_index_left_o
         ("src/lib.rs", "pub fn kept() {}\n"),
         ("src/grown.rs", "pub fn grown() {}\n"),
     ];
-    let limits = WorkspaceIndexLimits::new(64, 512, 262_144, 8, 1_000)?;
+    let limits = WorkspaceIndexLimits::new(64, 512, 262_144, 8)?;
     let fixture = Fixture::baseline(&base)?.under(limits);
     let root = fixture.directory.path();
     let grown = format!("pub fn grown() {{\n    // {}\n}}\n", "x".repeat(2_048));
@@ -555,7 +555,7 @@ fn change_against_the_working_tree_names_at_most_the_source_warning_bound() -> T
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
     base.push(("src/a_grown.rs", "pub fn grown() {}\n"));
-    let limits = WorkspaceIndexLimits::new(64, 512, 262_144, 8, 1_000)?;
+    let limits = WorkspaceIndexLimits::new(64, 512, 262_144, 8)?;
     let fixture = Fixture::baseline(&base)?.under(limits);
     let root = fixture.directory.path();
     for (path, _) in &filtered {
@@ -667,7 +667,7 @@ fn change_orders_two_moved_declarations_of_one_symbol_before_paging() -> TestRes
         }
     }
 
-    let limits = WorkspaceIndexLimits::default().with_read_bounds(64, 1)?;
+    let limits = WorkspaceIndexLimits::default().with_read_bounds(64)?;
     let answer = fixture.under(limits).baseline_to_head()?;
     assert_eq!(starts(&answer.results), [0, 17]);
     assert_eq!(answer.pagination.total, 2);
@@ -849,7 +849,7 @@ fn change_answers_the_rest_when_one_changed_blob_is_oversized() -> TestResult {
         ("src/added.rs", "pub fn added() {}\n"),
         ("src/oversized.rs", oversized.as_str()),
     ];
-    let limits = WorkspaceIndexLimits::new(64, 512, 262_144, 8, 1_000)?;
+    let limits = WorkspaceIndexLimits::new(64, 512, 262_144, 8)?;
     let fixture = Fixture::revisions(&base, &head, &[])?.under(limits);
 
     let answer = fixture.baseline_to_head()?;
@@ -902,7 +902,7 @@ fn change_compares_contributions_beside_many_nondeclaration_files() -> TestResul
 fn change_pages_the_full_result_set() -> TestResult {
     let base = [("src/lib.rs", "pub fn kept() {}\n")];
     let head = [("src/added.rs", "pub fn first() {}\npub fn second() {}\n")];
-    let limits = WorkspaceIndexLimits::new(64, 1_000_000, 262_144, 8, 1)?;
+    let limits = WorkspaceIndexLimits::new(64, 1_000_000, 262_144, 8)?;
     let fixture = Fixture::revisions(&base, &head, &[])?.under(limits);
 
     let mut all = Vec::new();
@@ -963,7 +963,7 @@ fn change_names_a_changed_path_the_provider_refused() -> TestResult {
 
 /// Index bounds tight enough that a file three folders deep crosses them.
 fn shallow_limits() -> TestResult<WorkspaceIndexLimits> {
-    let limits = WorkspaceIndexLimits::new(10_000, 1 << 20, 64 << 20, 2, 1_000)?;
+    let limits = WorkspaceIndexLimits::new(10_000, 1 << 20, 64 << 20, 2)?;
     Ok(limits)
 }
 
@@ -1966,7 +1966,7 @@ fn uncertain_changes_do_not_consume_a_result_page() -> TestResult {
         ],
         &[],
     )?;
-    let limits = WorkspaceIndexLimits::new(64, 1_000_000, 262_144, 8, 1)?;
+    let limits = WorkspaceIndexLimits::new(64, 1_000_000, 262_144, 8)?;
     let current = published(fixture.directory.path())?;
     let answer = local_change(
         fixture.directory.path(),

@@ -1,13 +1,13 @@
 //! The bounds a large workspace meets first, proven through the served surface: the
-//! lexical index's `[search.lexical] units_max` key, the `[source] workspace_size` key,
+//! lexical publication, the `[source] workspace_size` key,
 //! one file a syntax provider refuses under its own bounds, one file the Contribution
 //! contract refuses, and the file bound on `search`'s `paths.force_include`.
 //!
 //! A workspace past `workspace_size` refuses to build naming the key and its maximum, and
 //! the same workspace under the default serves; lowering `workspace_size` on a served
 //! workspace fails the rebuild, and a read fails with indexing progress at its readiness
-//! deadline. A workspace past `units_max` refuses reads after
-//! the readiness deadline and recovers once its input fits the accepted bound. A workspace holding one file past the syntax depth bound still answers
+//! deadline.
+//! A workspace holding one file past the syntax depth bound still answers
 //! `search` from its other file, with the deep file absent, and raising
 //! `[providers.syntax] max_depth` indexes it; a force-included file the
 //! Contribution contract refuses is left out the same way, and the answer names it. A
@@ -33,11 +33,8 @@ const ANSWER_ATTEMPTS_MAX: usize = 100;
 /// Wait between two polls of a served answer.
 const ANSWER_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
-/// Text files past `units_max = 1000`, one lexical unit each.
+/// Text files contributing one lexical unit each.
 const UNIT_FILE_COUNT: usize = 1_100;
-
-/// The smallest `units_max` acceptance admits, on its own table.
-const UNITS_MAX_CONFIGURATION: &str = "[search.lexical]\nunits_max = 1000\n";
 
 /// Parenthesis nesting past the shipped syntax depth bound of 512.
 const DEEP_NESTING: usize = 600;
@@ -129,50 +126,30 @@ async fn search_until_under(
 }
 
 #[tokio::test]
-async fn a_workspace_past_units_max_refuses_then_answers_after_excess_input_is_removed()
--> TestResult {
-    let directory = tempfile::tempdir()?;
-    for (name, source) in unit_files() {
-        fs::write(directory.path().join(name), source)?;
-    }
-    let mut configuration = hermetic_search::HERMETIC_TABLES.to_owned();
-    configuration.push_str(UNITS_MAX_CONFIGURATION);
-    fs::write(directory.path().join("rift.toml"), configuration)?;
-    let (client, server_task) = served_root_unsettled(directory.path()).await?;
-    let refused = failed_call(
-        client
-            .call_tool(tool_request(
-                "search_retrieval",
-                &json!({"query": "beacon"}),
-            ))
-            .await,
+async fn a_growing_workspace_keeps_its_lexical_units() -> TestResult {
+    let files = unit_files();
+    let (directory, client, server_task) = served_workspace(&borrowed(&files), None).await?;
+    let answer = search_page(&client, "beacon").await?;
+    assert!(hit_paths(&answer).contains(&"lib.rs"), "{answer:#}");
+    fs::write(
+        directory.path().join("added.rs"),
+        "pub fn lighthouse() {}\n",
     )?;
-    assert_eq!(
-        refused.code,
-        ErrorCode::TemporarilyUnavailable,
-        "{refused:?}"
-    );
-    assert_eq!(refused.retry, RetryDirective::SameRequest, "{refused:?}");
-    assert!(refused.text.contains("index"), "{refused:?}");
-
-    // Issue #623: removing excess input restores the lexical ranking without a restart.
-    for index in 0..200 {
-        fs::remove_file(directory.path().join(format!("note-{index:04}.txt")))?;
-    }
-    let recovered = workspace_client::call_retrying_acceptance(
+    let updated = search_until(
         &client,
-        tool_request("search_retrieval", &json!({"query": "beacon"})),
+        "lighthouse",
+        "added source never answered",
+        |answer, _| hit_paths(answer).contains(&"added.rs"),
     )
     .await?;
-    assert!(hit_paths(&recovered).contains(&"lib.rs"), "{recovered:#}");
-
+    assert!(hit_paths(&updated).contains(&"added.rs"), "{updated:#}");
     client.cancel().await?;
     server_task.await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn the_same_workspace_serves_under_the_default_units_max() -> TestResult {
+async fn a_workspace_serves_all_lexical_files() -> TestResult {
     let files = unit_files();
     let (_directory, client, server_task) = served_workspace(&borrowed(&files), None).await?;
 

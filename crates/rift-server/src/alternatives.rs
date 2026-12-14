@@ -321,7 +321,7 @@ mod tests {
             &SourceVisibility::default(),
             &TextFileInclusion::default(),
         )?;
-        let matches = index.symbols("beacon", 1)?;
+        let matches = index.symbols("beacon")?;
         assert_eq!(matches.len(), 1);
         assert!(index.assembled_symbol(matches[0])?.identity().is_none());
         assert!(super::symbols(&index, index.files(), "beaco", None, index.limits(),)?.is_empty());
@@ -545,7 +545,7 @@ mod tests {
         let complete = symbols_with_work(&index, rust_files(&index), "y", None, 327)
             .map_err(|_| "complete qualified ranking refused")?;
         assert_eq!(complete.len(), 2);
-        let matched = index.symbols("parent::x", 1)?;
+        let matched = index.symbols("parent::x")?;
         let assembled = index.assembled_symbol(matched[0])?;
         assert_eq!(
             complete[0].as_str().to_owned(),

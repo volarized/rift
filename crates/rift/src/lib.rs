@@ -1453,7 +1453,7 @@ mod tests {
         assert_eq!(
             configuration_shape_error("[search.vector]\ndisabled = false\n").rendered(),
             concat!(
-                "[error] workspace configuration does not match its documented shape: accepted busy_timeout, default_scope, journal_size_limit, lexical, pattern_candidate_rows, pattern_compiled_size, pattern_verified_size, pool_slots, query, ranking, results, symbol_alternatives_lowercase_work, symbol_alternatives_work, text, example {\"query\":{\"local_symbol_inventory\":true,\"page_limit\":\"4mb\",\"retained_views\":256,\"retained_size\":\"8gb\"}}, key search.vector, location rift.toml:1:9\n",
+                "[error] workspace configuration does not match its documented shape: accepted busy_timeout, default_scope, journal_size_limit, lexical, pattern_candidate_rows, pattern_compiled_size, pattern_verified_size, pool_slots, query, ranking, symbol_alternatives_lowercase_work, symbol_alternatives_work, text, example {\"query\":{\"local_symbol_inventory\":true,\"page_limit\":\"4mb\",\"retained_views\":256,\"retained_size\":\"8gb\"}}, key search.vector, location rift.toml:1:9\n",
                 "`-> not a documented key\n",
                 "\n",
                 "    code: configuration_invalid\n",
@@ -1479,9 +1479,9 @@ mod tests {
     #[test]
     fn configuration_shape_wrong_type_rendered() {
         assert_eq!(
-            configuration_shape_error("[search]\nresults = false\n").rendered(),
+            configuration_shape_error("[search]\npool_slots = false\n").rendered(),
             concat!(
-                "[error] workspace configuration does not match its documented shape: example 1000, key search.results, location rift.toml:2:11\n",
+                "[error] workspace configuration does not match its documented shape: example 4, key search.pool_slots, location rift.toml:2:14\n",
                 "`-> wrong type: expected integer, found boolean\n",
                 "\n",
                 "    code: configuration_invalid\n",
@@ -1513,7 +1513,7 @@ mod tests {
                 "        pattern_candidate_rows,\n",
                 "        pattern_compiled_size,\n",
                 "        pattern_verified_size, pool_slots,\n",
-                "        query, ranking, results,\n",
+                "        query, ranking,\n",
                 "        symbol_alternatives_lowercase_work,\n",
                 "        symbol_alternatives_work, text, example\n",
                 "        {\"query\":{\"local_symbol_inventory\":true,\n",
@@ -1593,8 +1593,7 @@ mod tests {
                 "  \x1b[1m\x1b[31mdefault_scope, journal_size_limit, lexical,\x1b[0m\n",
                 "  \x1b[1m\x1b[31mpattern_candidate_rows, pattern_compiled_size,\x1b[0m\n",
                 "  \x1b[1m\x1b[31mpattern_verified_size, pool_slots, query,\x1b[0m\n",
-                "  \x1b[1m\x1b[31mranking, results,\x1b[0m\n",
-                "  \x1b[1m\x1b[31msymbol_alternatives_lowercase_work,\x1b[0m\n",
+                "  \x1b[1m\x1b[31mranking, symbol_alternatives_lowercase_work,\x1b[0m\n",
                 "  \x1b[1m\x1b[31msymbol_alternatives_work, text, example\x1b[0m\n",
                 "  \x1b[1m\x1b[31m{\"query\":{\"local_symbol_inventory\":true,\"page_\x1b[0m\n",
                 "  \x1b[1m\x1b[31mlimit\":\"4mb\",\"retained_views\":256,\"retained_si\x1b[0m\n",

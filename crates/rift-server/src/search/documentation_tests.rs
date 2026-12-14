@@ -3,7 +3,7 @@ use std::{error::Error, fs};
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::{LexicalIndexLimits, WorkspaceIndexLimits};
 use rift_protocol::configuration::{HistoryConfiguration, RankingConfiguration};
-use rift_protocol::read::{ReadWarning, SearchHit, SearchParams, SearchResult, SymbolLookupParams};
+use rift_protocol::read::{SearchHit, SearchParams, SearchResult, SymbolLookupParams};
 use rift_ranking::{ParsedQuery, QueryPhase, RankingInput, RankingWeights};
 use rift_search::{RevisionScoped, SearchIndex};
 use serde_json::json;
@@ -61,7 +61,7 @@ async fn answer(
 ) -> TestResult<StoreAnswer> {
     let query = ParsedQuery::parse(query)?;
     let RevisionScoped::Matched(precise) = store
-        .rank(service.tree_revision(), &query, QueryPhase::Precise, 100)
+        .rank(service.tree_revision(), &query, QueryPhase::Precise)
         .await?
     else {
         return Err("matching revision required".into());
@@ -225,7 +225,7 @@ async fn heading_and_baseline_match_project_once_before_pagination() -> TestResu
 }
 
 #[tokio::test]
-async fn page_excerpt_budget_respects_utf8_and_coalesces_same_source_warnings() -> TestResult {
+async fn page_excerpts_preserve_every_selected_byte() -> TestResult {
     let directory = tempfile::tempdir()?;
     let first = format!("xx compass {}\n", "é".repeat(10_000));
     let second = format!("\nxx compass {}\n", "界".repeat(10_000));
@@ -256,44 +256,16 @@ async fn page_excerpt_budget_respects_utf8_and_coalesces_same_source_warnings() 
         .iter()
         .filter_map(|hit| hit.source.as_deref())
         .collect::<Vec<_>>();
-    assert_eq!(excerpts.len(), 2, "{result:#?}");
-    let excerpt_limit = rift_protocol::documentation::DOCUMENTATION_EXCERPT_BYTES_MAX as usize;
-    assert_eq!(
-        excerpts.iter().map(|source| source.len()).sum::<usize>(),
-        excerpt_limit
-    );
-    let excerpt = excerpts
-        .iter()
-        .max_by_key(|source| source.len())
-        .ok_or("bounded excerpt required")?;
-    assert!(excerpt.len() <= excerpt_limit);
-    assert!(excerpt.len() >= excerpt_limit - 2);
-    assert!(excerpt.ends_with('é') || excerpt.ends_with('界'));
-
-    let warnings = result
-        .warnings
-        .iter()
-        .filter_map(|warning| match warning {
-            ReadWarning::Documentation { warning }
-                if warning.kind
-                    == rift_protocol::documentation::DocumentationWarningKind::LimitExceeded =>
-            {
-                Some(warning)
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(warnings.len(), 1, "{result:#?}");
-    assert_eq!(warnings[0].count, 3);
-    assert!(matches!(
-        &warnings[0].source.source,
-        rift_protocol::documentation::DocumentationSourceIdentity::Project { path }
-            if path.0 == "large.md"
-    ));
-    assert_eq!(
-        warnings[0].stage,
-        rift_protocol::documentation::DocumentationStage::Index
-    );
+    assert_eq!(excerpts.len(), result.results.len(), "{result:#?}");
+    let captured = fs::read_to_string(directory.path().join("large.md"))?;
+    for hit in &result.results {
+        let SearchHitTarget::Documentation { documentation } = &hit.hit else {
+            return Err("documentation hit required".into());
+        };
+        let range = &documentation.block.range;
+        let exact = &captured[usize::try_from(range.start)?..usize::try_from(range.end)?];
+        assert_eq!(hit.source.as_deref(), Some(exact));
+    }
     Ok(())
 }
 

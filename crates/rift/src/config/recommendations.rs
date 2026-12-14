@@ -70,10 +70,7 @@ fn policy(
             usize::try_from(source.workspace_size.bytes()).unwrap_or(usize::MAX),
             usize::try_from(source.declarations).unwrap_or(usize::MAX),
         )?
-        .with_read_bounds(
-            usize::try_from(source.directory_depth).unwrap_or(usize::MAX),
-            limits.results_max(),
-        )?;
+        .with_read_bounds(usize::try_from(source.directory_depth).unwrap_or(usize::MAX))?;
     WorkspaceSourcePolicy::build_with_languages(
         root,
         limits,
@@ -802,12 +799,15 @@ mod tests {
         let root = tempfile::tempdir()?;
         let registered = root.path().join("app");
         std::fs::create_dir_all(registered.join(".git"))?;
-        std::fs::write(registered.join("rift.toml"), "[search]\nresults = false\n")?;
+        std::fs::write(
+            registered.join("rift.toml"),
+            "[search]\npool_slots = false\n",
+        )?;
         std::fs::write(
             root.path().join("rift.toml"),
             "[projects]\napp = 'app'\n[source]\nexclude = ['app/**']\n",
         )?;
-        assert_eq!(refused_location(root.path())?, "app/rift.toml:2:11");
+        assert_eq!(refused_location(root.path())?, "app/rift.toml:2:14");
         Ok(())
     }
 }

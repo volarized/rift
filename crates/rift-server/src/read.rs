@@ -1552,21 +1552,15 @@ impl ReadService {
         validate_requested_packages(&params.scope, git, &params.packages)?;
         self.validate_dependency_scope(&params.scope, git)?;
         self.accept_revision(params.revision.as_ref())?;
-        // The whole ranked match set is collected up to the project index's own
-        // `results_max` bound, so `pagination.pages` counts the full result set the
-        // pages divide.
-        let results_max = self.index.results_max();
         let mut candidates = if params.scope == SearchScope::Global {
             Vec::new()
         } else {
-            let mut candidates = self.index.symbols(&params.name, results_max)?;
-            candidates.extend(self.index.left_out_symbols(&params.name, results_max)?);
+            let mut candidates = self.index.symbols(&params.name)?;
+            candidates.extend(self.index.left_out_symbols(&params.name)?);
             candidates
                 .sort_by_key(|matched| (matched.rank, matched.symbol.qualified_name.as_str()));
-            candidates.truncate(results_max);
             candidates
         };
-        let bound_reached = candidates.len() >= results_max;
         if let Some(language) = &params.language {
             candidates
                 .retain(|matched| language_selects(language, matched.file.syntax().language()));
@@ -1603,9 +1597,6 @@ impl ReadService {
         warnings.extend(disagreements);
         if absent {
             warnings.push(self.symbol_not_found(params)?);
-        }
-        if bound_reached {
-            warnings.push(results_truncation_warning(results_max));
         }
         Ok(SymbolLookupResult {
             hits,
@@ -1826,7 +1817,7 @@ fn requested_packages_violation(
 
 /// Cuts one page out of a fully collected result set and states where the page sits.
 ///
-/// Work is bounded upstream: every caller collects at most the index's `results_max`
+/// Work follows the complete selected match set; every caller collects the index's
 /// results before paging. `limit` is positive - `accepted_limit` refuses zero - so
 /// `pages` is `results.len().div_ceil(limit)`, zero for an empty set. A
 /// `page` past the last page yields an empty page carrying the requested index
@@ -1844,15 +1835,6 @@ pub(crate) fn page<T>(results: Vec<T>, page: u64, limit: usize) -> (Vec<T>, Pagi
         _ => Vec::new(),
     };
     (window, pagination)
-}
-
-/// The warning a read that reached `results_max` carries: whatever the bound cut,
-/// a candidate before ranking or a hit after it, never reaches a page, so the
-/// caller narrows the request rather than paging on.
-pub(crate) fn results_truncation_warning(results_max: usize) -> ReadWarning {
-    ReadWarning::ResultsTruncated {
-        results_max: u64::try_from(results_max).unwrap_or(u64::MAX),
-    }
 }
 
 /// Builds one hit's wire symbol, and the `symbol_disagreement` warning its retained
@@ -2736,7 +2718,7 @@ pub(crate) mod tests {
         fs::write(directory.path().join(".gitignore"), "build\n")?;
         fs::create_dir(directory.path().join("nested"))?;
         fs::write(directory.path().join("nested/.gitignore"), "out\n")?;
-        let limits = WorkspaceIndexLimits::new(1, 1_024, 1_048_576, 16, 64)?;
+        let limits = WorkspaceIndexLimits::new(1, 1_024, 1_048_576, 16)?;
         // No text pattern selects the ignore files themselves, so the index reads none of
         // them and the file bound is spent on the chain the source policy compiles.
         let text_inclusion = rift_core::TextFileInclusion::new(Vec::new(), 1_024);
@@ -5186,10 +5168,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// Each index's match set is collected up to `results_max`; a set that reached it warns
-    /// `results_truncated` naming the bound, and `pages` counts only what fit.
+    /// Symbol lookup pages over every matching declaration.
     #[test]
-    fn symbol_lookup_at_the_result_bound_warns_results_truncated() -> TestResult {
+    fn symbol_lookup_reports_the_complete_match_count() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::create_dir(directory.path().join("src"))?;
         fs::write(
@@ -5198,7 +5179,7 @@ pub(crate) mod tests {
         )?;
         let service = ReadService::build(
             directory.path(),
-            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8, 1)?,
+            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8)?,
             &SourceVisibility::default(),
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
@@ -5206,33 +5187,10 @@ pub(crate) mod tests {
         let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "Beacon", "max_results": 5}))?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
-        assert_eq!(value["hits"].as_array().map(Vec::len), Some(1));
+        assert_eq!(value["hits"].as_array().map(Vec::len), Some(3));
         assert_eq!(
             value["pagination"],
-            json!({"page": 1, "pages": 1, "max_results": 5, "total": 1})
-        );
-        assert!(
-            value["warnings"].as_array().is_some_and(|warnings| {
-                warnings.contains(&json!({ "code": "results_truncated", "results_max": 1 }))
-            }),
-            "{value:#}"
-        );
-        Ok(())
-    }
-
-    /// A match set under `results_max` carries no `results_truncated` warning.
-    #[test]
-    fn symbol_lookup_under_the_result_bound_carries_no_results_truncated_warning() -> TestResult {
-        let (_directory, service) = fixture()?;
-        let params: SymbolLookupParams = serde_json::from_value(json!({"name": "Beacon"}))?;
-        let result = service.lookup_symbol(&params)?;
-        assert!(
-            !result
-                .warnings
-                .iter()
-                .any(|warning| matches!(warning, ReadWarning::ResultsTruncated { .. })),
-            "{:?}",
-            result.warnings
+            json!({"page": 1, "pages": 1, "max_results": 5, "total": 3})
         );
         Ok(())
     }

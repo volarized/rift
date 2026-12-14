@@ -362,7 +362,6 @@ fn validate_page(
             ReadWarning::ObjectUnavailable(_)
                 | ReadWarning::GlobalPageWarning { .. }
                 | ReadWarning::PackageAbsent { .. }
-                | ReadWarning::ResultsTruncated { .. }
                 | ReadWarning::SourceUnavailable { .. }
         )
     }) {

@@ -380,8 +380,7 @@ pub struct SymbolLookupParams {
     #[serde(default, skip_serializing_if = "SymbolInclude::is_empty")]
     pub include: SymbolInclude,
     /// Most hits to return in one page, at most 10,000; the server refuses a larger
-    /// `max_results` naming the field. The server's result bound caps the set itself, and an
-    /// answer whose set reached it warns `results_truncated`.
+    /// `max_results` naming the field. Pages divide the complete ordered match set.
     #[serde(default = "default_max_results")]
     #[schemars(range(min = 1_u64, max = PAGE_LIMIT_MAX))]
     pub max_results: u64,
@@ -1138,22 +1137,6 @@ pub enum ReadWarning {
         /// Terms and quoted phrases the query was cut to: the server's bound on one
         /// parsed query.
         terms_max: u64,
-    },
-    /// The lexical ranking stopped at `matches_max` units; hits past it never reached the
-    /// page, whatever `paths` selects. Narrow `query`.
-    LexicalRankingTruncated {
-        /// Units the ranking stopped at: the server's bound on one lexical ranking.
-        matches_max: u64,
-    },
-    /// The server reached `results_max`, its result bound, before ordering and paging:
-    /// what the bound cut never reaches any page, and `pages` counts only what fit.
-    /// The bound cuts the ranked candidates and the hit set alike. The warning means the
-    /// bound was reached; a set of exactly `results_max` hits carries it too. Narrow
-    /// `query` or `paths`.
-    ResultsTruncated {
-        /// The bound the read stopped at: the server's limit on both the candidates one
-        /// read ranks and the hits it returns.
-        results_max: u64,
     },
     /// A file answers nothing from its bytes. Either the index left the claimed file out -
     /// its bytes are not valid UTF-8, or, for a file the request names through
@@ -3487,15 +3470,6 @@ mod tests {
         assert_eq!(parsed, warning);
     }
 
-    #[test]
-    fn the_lexical_truncation_warning_round_trips_under_its_code_tag() {
-        let warning = ReadWarning::LexicalRankingTruncated { matches_max: 1_000 };
-        let wire = json!({ "code": "lexical_ranking_truncated", "matches_max": 1_000 });
-        assert_eq!(serde_json::to_value(&warning).expect("serialize"), wire);
-        let parsed: ReadWarning = serde_json::from_value(wire).expect("deserialize");
-        assert_eq!(parsed, warning);
-    }
-
     /// An empty kind list is omitted, so absence is the signal a caller reads.
     #[test]
     fn the_edge_coverage_warning_omits_an_empty_kind_list() {
@@ -3562,15 +3536,6 @@ mod tests {
     }
 
     #[test]
-    fn the_results_truncation_warning_round_trips_under_its_code_tag() {
-        let warning = ReadWarning::ResultsTruncated { results_max: 1_000 };
-        let wire = json!({ "code": "results_truncated", "results_max": 1_000 });
-        assert_eq!(serde_json::to_value(&warning).expect("serialize"), wire);
-        let parsed: ReadWarning = serde_json::from_value(wire).expect("deserialize");
-        assert_eq!(parsed, warning);
-    }
-
-    #[test]
     fn the_read_warning_schema_advertises_every_tier_warning() {
         let schema = serde_json::to_value(schema_for!(ReadWarning)).expect("warning schema");
         let arms = schema["oneOf"].as_array().cloned().unwrap_or_default();
@@ -3581,8 +3546,6 @@ mod tests {
         for code in [
             "stale_index",
             "query_narrowed",
-            "lexical_ranking_truncated",
-            "results_truncated",
             "source_unavailable",
             "large_file_skipped",
             "large_file_unparsed",

@@ -4,6 +4,7 @@ use std::path::Path;
 use rift_core::{ProjectPath, SourceVisibility, TextFileInclusion};
 use rift_history::fixture::{commit_all, git, init};
 use rift_protocol::identity::SymbolNamespace;
+use rift_ranking::{ParsedQuery, QueryPhase};
 use rusqlite::{Connection, params};
 
 use super::{
@@ -86,7 +87,6 @@ fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_change
         "context",
         super::RepositoryLexicalBounds {
             unit_bytes_max: 65_536,
-            units_max: u32::MAX,
         },
         false,
         None,
@@ -102,7 +102,6 @@ fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_change
         "context",
         super::RepositoryLexicalBounds {
             unit_bytes_max: 65_536,
-            units_max: u32::MAX,
         },
         false,
         None,
@@ -139,7 +138,6 @@ fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_change
 fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> TestResult {
     let bounds = super::RepositoryLexicalBounds {
         unit_bytes_max: 65_536,
-        units_max: u32::MAX,
     };
     let visibility = SourceVisibility::default();
     let lock = r#"{"lockfileVersion":3,"packages":{}}"#;
@@ -237,10 +235,9 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     Ok(())
 }
 
-/// A checkout whose lexical units pass `units_max` is refused whole: the publication
-/// names the bound and the store keeps no generation.
+/// A checkout publishes every file's lexical units.
 #[test]
-fn a_checkout_past_the_lexical_unit_bound_publishes_no_generation() -> TestResult {
+fn a_checkout_publishes_every_lexical_unit() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     init(root);
@@ -254,24 +251,40 @@ fn a_checkout_past_the_lexical_unit_bound_publishes_no_generation() -> TestResul
         &visibility,
         &TextFileInclusion::default(),
     )?;
-    let refused = index
+    let published = index
         .publish_repository_generation(
             "bounded",
             super::RepositoryLexicalBounds {
                 unit_bytes_max: 65_536,
-                units_max: 1,
             },
             false,
             None,
             &visibility,
             &|| false,
         )
-        .expect_err("two files pass one unit");
+        .map_err(|error| error.to_string())?;
+    assert!(published);
+    let store = view(root, "bounded")?;
+    let generation = store.head()?.ok_or("published generation")?;
+    let expected = index
+        .index_documents()
+        .into_iter()
+        .map(|document| document.identity().clone())
+        .collect::<BTreeSet<_>>();
+    let found = store.search_lexical(
+        generation.id,
+        &ParsedQuery::parse("open close")?,
+        QueryPhase::Broad,
+        None,
+    )?;
     assert_eq!(
-        refused.slug(),
-        rift_error::errors::index::lexical_unit_limit::SLUG
+        found
+            .matches()
+            .iter()
+            .map(|matched| matched.identity().clone())
+            .collect::<BTreeSet<_>>(),
+        expected
     );
-    assert_eq!(view(root, "bounded")?.head()?, None);
     Ok(())
 }
 
@@ -286,7 +299,6 @@ fn a_path_the_build_projected_again_keeps_the_rows_its_parent_holds() -> TestRes
     let visibility = SourceVisibility::default();
     let bounds = super::RepositoryLexicalBounds {
         unit_bytes_max: 65_536,
-        units_max: u32::MAX,
     };
     let first = crate::WorkspaceIndex::build(
         root,
@@ -363,7 +375,6 @@ fn a_seeded_commit_names_each_file_by_its_blob_id() -> TestResult {
         "p",
         super::RepositoryLexicalBounds {
             unit_bytes_max: 65_536,
-            units_max: u32::MAX,
         },
         false,
         None,
@@ -1036,7 +1047,6 @@ fn a_workspace_publication_under_a_new_revision_replaces_the_earlier_seed() -> T
             "p",
             super::RepositoryLexicalBounds {
                 unit_bytes_max: 65_536,
-                units_max: u32::MAX,
             },
             false,
             None,
@@ -1424,7 +1434,6 @@ fn a_workspace_publication_finishes_its_artifact_and_row_steps() -> TestResult {
         (
             super::RepositoryLexicalBounds {
                 unit_bytes_max: 65_536,
-                units_max: u32::MAX,
             },
             None,
         ),

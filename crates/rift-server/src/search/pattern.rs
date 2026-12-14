@@ -19,10 +19,10 @@ use rift_protocol::read::{
 use rift_ranking::{IdentifierMatchClass, Pattern};
 
 use super::{
-    HitPayloads, SelectedPaths, StoreAnswer, bound_hits, build_symbol_hit, includes, order_hits,
+    HitPayloads, SelectedPaths, StoreAnswer, build_symbol_hit, includes, order_hits,
     populate_symbol_lines, text_file_hit_target,
 };
-use crate::read::{ReadService, RiftError, page, project_path, results_truncation_warning};
+use crate::read::{ReadService, RiftError, page, project_path};
 
 /// The `[search]` bounds one `pattern` search runs under.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -437,13 +437,9 @@ impl ReadService {
         } else {
             self.pattern_candidates(pattern, store.pattern_candidates(), &selected)?
         };
-        let results_max = self.index().results_max();
         let mut verification =
             Verification::new(params.target, HitPayloads::requested(params), bounds);
         for candidate in &candidates {
-            if verification.results.len() >= results_max {
-                break;
-            }
             verification.verify(candidate, pattern)?;
         }
         let mut results = verification.results;
@@ -451,9 +447,6 @@ impl ReadService {
         warnings.extend(selected.warnings());
         if params.order != ResultOrder::Relevance {
             order_hits(&mut results, params.order);
-        }
-        if let Some(bound) = bound_hits(&mut results, results_max) {
-            warnings.push(results_truncation_warning(bound));
         }
         let (mut results, pagination) = page(results, params.page, limit);
         populate_symbol_lines(&mut results, self.index(), selected.force_include.as_ref())?;

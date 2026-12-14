@@ -64,15 +64,6 @@ error_namespace! {
         },
     }
 
-    lexical_unit_limit {
-        message = "lexical index received more units than its accepted limit of {maximum}",
-        action = "reduce indexed units below {maximum} and retry",
-        fields = {
-            field: required(string),
-            maximum: required(unsigned),
-            observed: required(unsigned),
-        },
-    }
 
     lexical_unit_too_large {
         message = "document content exceeds its accepted byte limit of {maximum}",

@@ -680,7 +680,7 @@ pub(crate) mod tests {
         let mut timelines = SymbolTimelines::open(root, None, history, Some(&stored))?;
         let matches = service
             .index()
-            .symbols("beacon_one", 5)
+            .symbols("beacon_one")
             .map_err(|error| error.to_string())?;
         let timeline = timelines
             .timeline(matches[0], timeline_identity(service, matches[0])?)
@@ -819,7 +819,7 @@ pub(crate) mod tests {
             .map_err(|error| error.to_string())?;
         let matches = service
             .index()
-            .symbols(name, 5)
+            .symbols(name)
             .map_err(|error| error.to_string())?;
         let timeline = timelines
             .timeline(matches[0], timeline_identity(service, matches[0])?)
@@ -839,7 +839,7 @@ pub(crate) mod tests {
             stored_timeline(directory.path(), &service, &history, &stored, "beacon_one")?;
         let walked = beacon_timeline(directory.path(), &service, &history)?;
 
-        let beacon_two = timeline_identity(&service, service.index().symbols("beacon_two", 1)?[0])?;
+        let beacon_two = timeline_identity(&service, service.index().symbols("beacon_two")?[0])?;
         let commit_edges = |history: &SymbolHistory| {
             history
                 .edges
@@ -905,12 +905,12 @@ pub(crate) mod tests {
 
         let timeline = stored_timeline(root, &service, &history, &stored, "beacon")?;
 
-        let partner = timeline_identity(&service, service.index().symbols("partner", 1)?[0])?;
+        let partner = timeline_identity(&service, service.index().symbols("partner")?[0])?;
         let rows = edge_rows(&timeline);
         assert_eq!(rows.len(), 264);
         for number in 0..256 {
             let name = format!("filler_{number}");
-            let symbol = timeline_identity(&service, service.index().symbols(&name, 1)?[0])?;
+            let symbol = timeline_identity(&service, service.index().symbols(&name)?[0])?;
             assert!(rows.contains(&format!("co_changes {symbol} 1")));
         }
         assert!(rows.contains(&format!("co_changes {} 2", partner.as_str())));
@@ -923,7 +923,11 @@ pub(crate) mod tests {
         id: rift_protocol::read::SymbolFqdn,
     ) -> TestResult<Option<rift_protocol::read::SymbolHistory>> {
         let index = service.index();
-        let (bindings, _) = index.symbols_by_identity_page(&id, 0, index.results_max())?;
+        let (bindings, _) = index.symbols_by_identity_page(
+            &id,
+            0,
+            rift_core::constants::READ_RESULTS_MAX_DEFAULT,
+        )?;
         if bindings.is_empty() {
             return Ok(None);
         }
@@ -959,7 +963,7 @@ pub(crate) mod tests {
             HistoryConfiguration::default(),
         )?;
         let _store = attach_store(&service)?;
-        let matched = service.index().symbols("tick", 1)?[0];
+        let matched = service.index().symbols("tick")?[0];
         let Some(history) = read_timeline(&service, timeline_identity(&service, matched)?)? else {
             return Err("the read carries the symbol's history".into());
         };
@@ -994,7 +998,7 @@ pub(crate) mod tests {
         let store = filled_store(directory.path(), folder.path(), &history)?;
         let (stored, _) = stored(&store, HistoryStrategy::Everything);
         service.attach_history_store(&stored);
-        let matched = service.index().symbols("beacon_one", 1)?[0];
+        let matched = service.index().symbols("beacon_one")?[0];
         let Some(history) = read_timeline(&service, timeline_identity(&service, matched)?)? else {
             return Err("the read carries the stored history".into());
         };
@@ -1336,7 +1340,7 @@ pub(crate) mod tests {
         let store = filled_store(root, folder.path(), &history)?;
         let (stored, _) = stored(&store, HistoryStrategy::Everything);
         let timeline = stored_timeline(root, &service, &history, &stored, "beacon_one")?;
-        let partner = timeline_identity(&service, service.index().symbols("beacon_two", 1)?[0])?;
+        let partner = timeline_identity(&service, service.index().symbols("beacon_two")?[0])?;
         assert!(
             timeline.edges.iter().any(|edge| matches!(edge,
             HistoryEdge::CoChanges { symbol, commits: 2 } if symbol == &partner)),

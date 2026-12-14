@@ -3293,7 +3293,7 @@ mod tests {
                         revision: None,
                         inputs: rift_server::SearchCandidateInputs::default(),
                         ranking: rift_protocol::configuration::RankingConfiguration::default(),
-                        results_max: 100,
+
                         global: None,
                     };
                     Ok(CallToolResult::structured(
@@ -3939,7 +3939,7 @@ mod tests {
             app.join("index.ts"),
             "export function known() { return 1; }\n",
         )?;
-        std::fs::write(app.join("rift.toml"), "[search]\nresults = false\n")?;
+        std::fs::write(app.join("rift.toml"), "[search]\npool_slots = false\n")?;
         let mut saved = rift_protocol::configuration::ProjectsConfiguration::default();
         saved.insert("app".to_owned(), "app".to_owned());
         let registrations =
@@ -3979,7 +3979,7 @@ mod tests {
             }))?);
         // The file as connected, then edited to refuse another key after the client connected.
         for (document, location) in [
-            ("[search]\nresults = false\n", "app/rift.toml:2:11"),
+            ("[search]\npool_slots = false\n", "app/rift.toml:2:14"),
             (
                 "[search]\n\n[server]\nunknown_key = 1\n",
                 "app/rift.toml:4:1",

@@ -1718,7 +1718,7 @@ mod tests {
         };
 
         assert!(
-            linked_index.symbols("amber", 10)?.is_empty(),
+            linked_index.symbols("amber")?.is_empty(),
             "the linked worktree answers for its own tree"
         );
         assert_eq!(linked_index.file_count(), main_index.file_count());
