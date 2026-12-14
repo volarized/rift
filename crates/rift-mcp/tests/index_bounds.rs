@@ -5,8 +5,8 @@
 //!
 //! A workspace past `workspace_size` refuses to build naming the key and its maximum, and
 //! the same workspace under the default serves; lowering `workspace_size` on a served
-//! workspace fails the rebuild, and the next request answers from the last snapshot with
-//! `stale_index` naming the key. A workspace past `units_max` refuses reads after
+//! workspace fails the rebuild, and a read fails with indexing progress at its readiness
+//! deadline. A workspace past `units_max` refuses reads after
 //! the readiness deadline and recovers once its input fits the accepted bound. A workspace holding one file past the syntax depth bound still answers
 //! `search` from its other file, with the deep file absent, and raising
 //! `[providers.syntax] max_depth` indexes it; a force-included file the
@@ -90,14 +90,6 @@ async fn search_page(
     answer
         .structured_content
         .ok_or_else(|| "search answers with structured content".into())
-}
-
-/// The `detail` of the first logged warning whose code is `code`, when one is.
-fn warning_detail<'a>(warnings: &'a [Value], code: &str) -> Option<&'a str> {
-    warnings
-        .iter()
-        .find(|warning| warning["code"] == code)
-        .and_then(|warning| warning["detail"].as_str())
 }
 
 /// Polls `search` for `query` under a bound until `accept` takes the answer.
@@ -387,11 +379,6 @@ async fn a_workspace_past_workspace_size_refuses_to_build_naming_the_key() -> Te
 async fn the_same_workspace_serves_under_the_default_workspace_size_and_a_change_rebuilds()
 -> TestResult {
     let files = workspace_files();
-    // One recorder from before the server starts: every span the server opens, and each
-    // close a database connection task runs, reaches the same registry. A recorder
-    // installed while the server holds open spans closes their parents in a registry
-    // that never issued them.
-    let mut diagnostics = ReadDiagnostics::capture()?;
     let (directory, client, server_task) = workspace_size_phase(
         "Waiting for workspace startup under the default workspace_size",
         "workspace file contents prepared",
@@ -412,63 +399,37 @@ async fn the_same_workspace_serves_under_the_default_workspace_size_and_a_change
     let configuration = directory.path().join("rift.toml");
     eprintln!("Lowering workspace_size in rift.toml. Default search returned lib.rs");
     fs::write(&configuration, lowered)?;
-    // The rebuild under the lowered bound fails, and the read answers from the last
-    // snapshot with the failure rather than waiting for a rebuild that cannot land.
-    drop(diagnostics.take()?);
-    let stale = workspace_size_phase(
-        "Waiting for search under the lowered workspace_size",
-        "default search returned lib.rs and rift.toml was lowered",
-        search_page(&client, "beacon"),
-    )
-    .await?;
-    assert!(hit_paths(&stale).contains(&"lib.rs"), "{stale:#}");
-    let warnings = diagnostics.take()?;
-    let detail = warning_detail(&warnings, "stale_index").ok_or_else(|| {
-        format!("Search under the lowered workspace_size must carry stale_index. Last answer {stale:#}. Last warnings {warnings:?}")
-    })?;
-    let failed_path = directory.path().canonicalize()?.join("bulk-15.txt");
-    assert!(
-        detail.ends_with(&format!(
-            "workspace source bytes exceed their accepted limit of 16777216: field source.workspace_size, observed 16777289, path {}; reduce workspace source bytes below 16777216 and retry; the next filesystem event retries the rebuild",
-            failed_path.display()
-        )),
-        "the warning must retain the exact bound, path, and recovery: {detail}"
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let refusal = loop {
+        let answer = tokio::time::timeout_at(
+            deadline,
+            client.call_tool(tool_request(
+                "search_retrieval",
+                &json!({"query": "beacon"}),
+            )),
+        )
+        .await??;
+        if answer.is_error == Some(true) {
+            break tool_failure(&answer)?;
+        }
+        tokio::time::sleep(ANSWER_POLL).await;
+    };
+    assert_eq!(
+        refusal.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        refusal.text
     );
+    assert!(refusal.message.contains("index"), "{}", refusal.text);
+    assert!(refusal.message.contains("ms"), "{}", refusal.text);
 
-    // The restored file reaches the server through the filesystem watcher, so the
-    // recovery is polled under a bound rather than asserted on the next request.
-    let lowered_state = format!("search returned lib.rs with stale_index {detail}");
-    eprintln!("Restoring workspace_size in rift.toml. Last observed {lowered_state}");
     fs::write(&configuration, hermetic_search::HERMETIC_TABLES)?;
-    let mut last_reported = String::new();
-    workspace_size_phase(
-        "Waiting for search after restoring workspace_size",
-        &lowered_state,
-        search_until_under(
-            &mut diagnostics,
-            &client,
-            "beacon",
-            "the restored workspace must answer with lib.rs and no stale_index",
-            |answer, warnings| {
-                let paths = hit_paths(answer);
-                let stale = warning_detail(warnings, "stale_index");
-                let recovered = paths.contains(&"lib.rs") && stale.is_none();
-                if !recovered {
-                    let observation = format!("search paths {paths:?}, stale_index {stale:?}");
-                    if observation != last_reported {
-                        eprintln!("Waiting for search after restoring workspace_size. Last observed {observation}");
-                        last_reported = observation;
-                    }
-                }
-                recovered
-            },
-        ),
-    )
-    .await?;
+    let restored = search_page(&client, "beacon").await?;
+    assert!(hit_paths(&restored).contains(&"lib.rs"), "{restored:#}");
 
     workspace_size_phase(
         "Waiting for the workspace client to cancel",
-        "restored search returned lib.rs without stale_index",
+        "restored search returned lib.rs",
         client.cancel(),
     )
     .await?;

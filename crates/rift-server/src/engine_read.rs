@@ -5248,12 +5248,9 @@ done
         Ok(())
     }
 
-    /// An outgoing calls request the read's deadline cuts leaves the seed's engine edges
-    /// unknown: the answer keeps the captured edges, reads incomplete, and warns, rather
-    /// than reading the expired request as a declaration with no call hierarchy.
     #[cfg(unix)]
     #[tokio::test]
-    async fn an_expired_outgoing_request_reads_incomplete_with_a_warning() -> TestResult {
+    async fn an_expired_outgoing_request_fails_with_engine_progress() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         let reads = reads(directory.path())?;
@@ -5275,17 +5272,15 @@ done
         ))
         .await;
         engines.shutdown().await;
-        let answer = result?;
-        assert!(!answer.complete, "{answer:?}");
-        assert!(
-            answer.local.is_empty() && answer.edges.is_empty(),
-            "{answer:?}"
-        );
-        let warnings = serde_json::to_value(&answer.edge_warnings)?;
-        assert_eq!(warnings.as_array().map(Vec::len), Some(1), "{warnings}");
+        let error = result.expect_err("an expired engine read must fail");
         assert_eq!(
-            warnings[0]["code"], "engine_analysis_unavailable",
-            "{warnings}"
+            error.slug(),
+            rift_error::errors::server::read_unavailable::SLUG
+        );
+        assert!(error.detail().contains("language engine test"), "{error}");
+        assert!(
+            error.detail().contains("read readiness deadline elapsed"),
+            "{error}"
         );
         Ok(())
     }

@@ -469,7 +469,7 @@ fn rust_files(source: &str) -> [(&str, &str); 3] {
 }
 
 #[tokio::test]
-async fn static_rust_reports_partial_coverage_for_an_inferred_receiver() -> TestResult {
+async fn static_rust_flows_and_counts_use_the_captured_calls() -> TestResult {
     let files = rust_files(RUST_MIXED_SOURCE);
     let (_fixture, client, task) = served_workspace(&files, None).await?;
     let entry = captured_seed(&client, "entry", RUST_PATH).await?;
@@ -477,23 +477,21 @@ async fn static_rust_reports_partial_coverage_for_an_inferred_receiver() -> Test
     let (partial, warnings) =
         workspace_client::populated_answer(&client, "search", &serde_json::to_value(flows(""))?)
             .await?;
-    assert!(partial.get("warnings").is_none());
     assert_steps(&partial, &[(0, entry.as_str()), (1, middle.as_str())])?;
     assert!(
         warnings
             .iter()
             .any(|warning| warning["code"] == "edge_coverage_missing"),
-        "partial flow must report unavailable call coverage: {partial}"
+        "captured flow logs unavailable call coverage: {partial}"
     );
 
     let count = sparql(format!(
         "SELECT (COUNT(?flow) AS ?count) {{ SERVICE :flows {{ ?flow :query '{SEED}' }} }}"
     ));
     let count = query_after_population(&client, &count).await?;
-    assert_eq!(count["outcome"], "unavailable", "partial count: {count}");
     assert_eq!(
-        count["reason"], "no_results_found",
-        "partial count: {count}"
+        count["answer"]["bindings"][0]["count"]["value"], "1",
+        "{count}"
     );
     let tools = client.list_all_tools().await?;
     let schema = tools

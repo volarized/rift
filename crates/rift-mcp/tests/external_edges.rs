@@ -135,7 +135,11 @@ async fn test_rust_edges_name_crates_and_the_standard_library() -> TestResult {
         "ASK { <rift://symbol/local/~/rust/fixture/globbed#under> :calls ?to }",
     )
     .await?;
-    assert_eq!(under["reason"], "no_results_found", "{under}");
+    assert_eq!(
+        under["answer"],
+        json!({"result":"boolean","value":false}),
+        "{under}"
+    );
     client.cancel().await?;
     task.await?;
     Ok(())

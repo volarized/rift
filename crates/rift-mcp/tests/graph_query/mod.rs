@@ -126,7 +126,7 @@ async fn an_anchored_call_read_keeps_local_edges_beside_unaddressed_callees() ->
     .await?;
     assert_eq!(
         query::literal(&query::rows(&count)?[0], "n")?,
-        "1",
+        "2",
         "{count}"
     );
     client.cancel().await?;
@@ -517,8 +517,7 @@ async fn anchored_call_usages_keep_exact_invocation_ranges() -> TestResult {
 }
 
 #[tokio::test]
-async fn retrieval_projections_keep_ranked_and_regex_results_and_refuse_missing_coverage()
--> TestResult {
+async fn retrieval_projections_keep_ranked_regex_and_aggregate_results() -> TestResult {
     let (_directory, client, _server_task) = served_workspace(
         &[("pyproject.toml", METADATA), ("graph.py", SOURCE)],
         Some(CONFIGURATION.to_owned()),
@@ -539,14 +538,22 @@ async fn retrieval_projections_keep_ranked_and_regex_results_and_refuse_missing_
         let end = query::literal(row, "end")?.parse::<usize>()?;
         assert_eq!(&SOURCE[start..end], "graph_leaf");
     }
-    for text in [
+    let global = statement(
+        &client,
         "ASK { SERVICE :search { ?hit :query 'graph_leaf'; :scope 'global' } }",
-        "SELECT (COUNT(?hit) AS ?n) { SERVICE :search { ?hit :query 'graph_leaf'; :scope 'global' } }",
-    ] {
-        let unavailable = statement(&client, text).await?;
-        assert_eq!(unavailable["outcome"], "unavailable", "{unavailable}");
-        assert_eq!(unavailable["reason"], "no_results_found", "{unavailable}");
-    }
+    )
+    .await?;
+    assert_eq!(
+        global["answer"],
+        json!({"result":"boolean","value":false}),
+        "{global}"
+    );
+    let count = statement(&client, "SELECT (COUNT(?hit) AS ?n) { SERVICE :search { ?hit :query 'graph_leaf'; :scope 'global' } }").await?;
+    assert_eq!(
+        query::literal(&query::rows(&count)?[0], "n")?,
+        "0",
+        "{count}"
+    );
     client.cancel().await?;
     Ok(())
 }

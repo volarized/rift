@@ -3581,7 +3581,9 @@ impl RiftMcp {
             changed.as_mut().enable();
             if !self.preparation_runs().await {
                 match self.reconcile_workspace(phase, &mut freshness).await {
-                    Ok(resolved) if resolved.published.preparation.is_none() => {
+                    Ok(resolved)
+                        if resolved.published.preparation.is_none() && resolved.stale.is_none() =>
+                    {
                         let revision = resolved.published.reads.tree_revision();
                         if self.lexical.commit_report(revision).state == LexicalCommitState::Settled
                             && self.lexical.trigrams_ready()
@@ -6351,35 +6353,9 @@ done
         }
     }
 
-    /// Reads `name` again until the answer carries no `stale_index` warning.
-    ///
-    /// After an external edit a read waits at most the freshness window for the rebuild
-    /// and then answers from the publication before it, marked stale; a test that asserts
-    /// the edited content reads again until the rebuild publishes. Each read itself waits
-    /// for the rebuild, and a stale answer waits for the server's next change before it reads
-    /// again, so the loop does not sleep. Past [`FRESH_ANSWER_BOUND`] it fails
-    /// with the last answer.
+    /// Reads the current publication after any pending rebuild.
     async fn fresh_search_symbols(server: &RiftMcp, name: &str) -> TestResult<SearchResult> {
-        let bound = tokio::time::Instant::now() + FRESH_ANSWER_BOUND;
-        loop {
-            let changed = server.validation.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let answer = search_symbols(server, name).await?;
-            let stale = answer
-                .warnings
-                .iter()
-                .any(|warning| matches!(warning, ReadWarning::StaleIndex { .. }));
-            if !stale {
-                return Ok(answer);
-            }
-            if tokio::time::timeout_at(bound, changed).await.is_err() {
-                return Err(format!(
-                    "no fresh answer for {name} within {FRESH_ANSWER_BOUND:?}: {answer:?}"
-                )
-                .into());
-            }
-        }
+        Ok(search_symbols(server, name).await?)
     }
 
     impl RiftMcp {
@@ -6571,18 +6547,14 @@ done
                 _ => unreachable!(),
             }
             let epoch = server.validation.observe_whole_workspace()?;
-            // A recorded failure makes every single read answer stale immediately,
-            // until the test publishes the change itself.
             record_failure_at(server, epoch).await?;
-            let stale = search_symbols(server, name).await?;
-            stale_index_of(&stale.warnings)?;
 
             let mut waiting = Box::pin(fresh_search_symbols(server, name));
             assert!(
                 tokio::time::timeout(UNWAITED_READ_MAX, waiting.as_mut())
                     .await
                     .is_err(),
-                "step {step}: a stale answer must wait for the covering publication"
+                "step {step}: the read must wait for the covering publication"
             );
             assert_eq!(
                 rebuild_workspace(
@@ -6594,7 +6566,6 @@ done
                 RebuildOutcome::Published
             );
             let fresh = tokio::time::timeout(UNWAITED_READ_MAX, waiting).await??;
-            assert!(stale_index_of(&fresh.warnings).is_err(), "{fresh:?}");
             let paths: Vec<_> = fresh
                 .results
                 .iter()
@@ -8394,27 +8365,6 @@ done
         Ok(())
     }
 
-    /// A `sh` engine that answers `initialize`, announces work it never ends, and answers
-    /// every later request with no location, so a walk reads it analyzing on every attempt.
-    #[cfg(unix)]
-    const ANALYZING_ENGINE: &str = r#"frame() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
-while IFS= read -r header; do
-  IFS= read -r blank
-  length=${header%?}; length=${length##*[!0-9]}
-  body=$(dd bs=1 count="$length" 2>/dev/null)
-  case "$body" in *'"id":'*) id=${body#*\"id\":}; id=${id%%[!0-9]*} ;; *) id= ;; esac
-  case "$body" in
-    *'"method":"initialize"'*)
-      frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{\"referencesProvider\":true}}}"
-      frame '{"jsonrpc":"2.0","method":"$/progress","params":{"token":"fake/analysis","value":{"kind":"begin","title":"analysis"}}}' ;;
-    *'"method":"exit"'*)
-      exit 0 ;;
-    *'"id":'[0-9]*)
-      frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":[]}" ;;
-  esac
-done
-"#;
-
     /// Gives the first capture its normal answer and makes a second capture outlast any
     /// budget these cases set.
     #[cfg(unix)]
@@ -8519,69 +8469,6 @@ done
             .await
             .progress_text(|count| count.to_string());
         assert!(failure.detail().contains(&progress), "{failure}");
-        server.engine_pool().await.shutdown().await;
-        Ok(())
-    }
-
-    /// A traversal whose tree check takes a third of the 3 s budget still answers inside
-    /// it: the walk reserves twice the request-time capture, so the check after a walk
-    /// that waited out its engine fits before the deadline. Three such captures alone
-    /// spend the whole budget, which is what a check before the walk cost.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_walk_leaves_room_for_a_slow_tree_check_after_it() -> TestResult {
-        const CAPTURE: Duration = Duration::from_secs(1);
-        let engine = tempfile::tempdir()?;
-        let script = engine.path().join("engine.sh");
-        fs::write(&script, ANALYZING_ENGINE)?;
-        let directory = tempfile::tempdir()?;
-        fs::write(
-            directory.path().join("lib.rs"),
-            "pub fn beacon() {}\n\npub fn caller() {\n    beacon();\n}\n",
-        )?;
-        captured_rust_traversal_metadata(directory.path())?;
-        super::hermetic_workspace(
-            directory.path(),
-            &format!(
-                "[server]\nreadiness_timeout = \"3s\"\n\n\
-                 [languages.rust.lsp]\ncommand = [\"sh\", \"{}\"]\n",
-                script.display()
-            ),
-        )?;
-        let server =
-            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        let published = Arc::clone(&server.published.read().await.current);
-        let seed = captured_traversal_seed(&published.reads, "beacon")?;
-        let params = serde_json::from_value(json!({"traversal": {
-            "seed": seed
-        }}))?;
-        let resolved = super::ResolvedWorkspace::current(published, Duration::ZERO);
-        let started = server
-            .engine_references(
-                &resolved,
-                &params,
-                RequestDeadline::starting(Duration::ZERO),
-            )
-            .await?
-            .ok_or("the original tree must still match")?;
-        let warnings = serde_json::to_value(started.warnings())?;
-        assert_eq!(
-            warnings[0]["code"], "engine_analysis_unavailable",
-            "{warnings}"
-        );
-        assert!(server.engine_pool().await.runs_an_engine());
-        let root = directory.path().to_path_buf();
-        server.force_capture_after(CAPTURE, move |current| captured_tree(&root, current));
-        let answer = server
-            .answered_search(Parameters(params))
-            .await
-            .map_err(|refusal| format!("the walk must answer inside the budget: {refusal:?}"))?
-            .0;
-        let warnings = serde_json::to_value(&answer.warnings)?;
-        assert_eq!(
-            warnings[0]["code"], "engine_analysis_unavailable",
-            "{warnings}"
-        );
         server.engine_pool().await.shutdown().await;
         Ok(())
     }
@@ -8834,51 +8721,6 @@ done
         assert!(
             failure.is_err(),
             "a Git read cannot succeed from the older snapshot"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_read_under_a_rebuild_failure_at_the_observed_epoch_answers_stale() -> TestResult {
-        let (directory, assembled) = unsupervised_fixture().await?;
-        let server = &assembled.server;
-        let epoch = fail_rebuild_after_events(directory.path(), server, 3).await?;
-        assert_eq!(epoch, 3);
-
-        let answer = tokio::time::timeout(UNWAITED_READ_MAX, run_search(server, "beacon"))
-            .await
-            .map_err(|_| "a read under a recorded failure must not wait")??;
-
-        assert!(!answer.results.is_empty(), "the published snapshot answers");
-        let (index, captured, detail) = stale_index_of(&answer.warnings)?;
-        assert_eq!(
-            index,
-            server.published.read().await.current.reads.tree_revision()
-        );
-        assert_eq!(
-            captured.len(),
-            index.len(),
-            "both digests take the wire form"
-        );
-        assert_ne!(
-            captured, index,
-            "the captured tree is ahead of the snapshot"
-        );
-        assert!(
-            detail.contains("filesystem epoch 3 failed and the tree is at epoch 3"),
-            "{detail}"
-        );
-        assert!(
-            detail.contains(&format!(
-                "served from the snapshot at tree revision {index} rather than the captured \
-                 tree revision {captured}"
-            )),
-            "{detail}"
-        );
-        assert!(detail.contains("injected failure"), "{detail}");
-        assert!(
-            detail.contains("the next filesystem event retries"),
-            "{detail}"
         );
         Ok(())
     }
@@ -9406,74 +9248,6 @@ done
         Ok(())
     }
 
-    #[tokio::test]
-    async fn a_read_under_a_rebuild_failure_after_a_text_file_moved_names_the_recorded_files()
-    -> TestResult {
-        let (directory, assembled) = unsupervised_fixture().await?;
-        let server = &assembled.server;
-        fs::write(directory.path().join("notes.txt"), "beacon notes\n")?;
-        fail_rebuild_after_observing(server, "notes.txt", 1).await?;
-
-        let answer = tokio::time::timeout(UNWAITED_READ_MAX, run_search(server, "beacon"))
-            .await
-            .map_err(|_| "a read under a recorded failure must not wait")??;
-
-        assert!(!answer.results.is_empty(), "the published snapshot answers");
-        let (index, captured, detail) = stale_index_of(&answer.warnings)?;
-        assert_ne!(captured, index, "a text file moves the tree revision");
-        assert!(
-            detail.contains(&format!(
-                "the tree is at epoch 1, so the answer was served from the snapshot at tree \
-                 revision {index} rather than the captured tree revision {captured}: "
-            )),
-            "{detail}"
-        );
-        assert!(!detail.contains("the configuration file moved"), "{detail}");
-        assert!(detail.contains("injected failure"), "{detail}");
-        Ok(())
-    }
-
-    /// The configuration file is itself syntax-indexed unless the `[source]` policy leaves
-    /// it out, so this workspace excludes it: a write to it then moves the configuration
-    /// and no recorded file.
-    #[tokio::test]
-    async fn a_read_under_a_rebuild_failure_after_the_configuration_moved_names_the_file()
-    -> TestResult {
-        let directory = tempfile::tempdir()?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        let excluding = "[source]\nexclude = [\"rift.toml\"]\n";
-        super::hermetic_workspace(directory.path(), excluding)?;
-        let assembled = unsupervised_server(directory.path()).await?;
-        let server = &assembled.server;
-        super::hermetic_workspace(directory.path(), &format!("{excluding}# moved\n"))?;
-        let epoch = server
-            .validation
-            .observe_whole_workspace()
-            .map_err(|error| format!("observation must land: {error:?}"))?;
-        record_failure_at(server, epoch).await?;
-
-        let answer = tokio::time::timeout(UNWAITED_READ_MAX, search_symbols(server, "beacon"))
-            .await
-            .map_err(|_| "a read under a recorded failure must not wait")??;
-
-        assert_eq!(answer.results.len(), 1, "the published snapshot answers");
-        let (index, captured, detail) = stale_index_of(&answer.warnings)?;
-        assert_eq!(
-            captured, index,
-            "an excluded configuration file folds into no tree revision"
-        );
-        assert!(
-            detail.contains(&format!(
-                "every file still holds what tree revision {index} names, and the \
-                 configuration file moved, so the answer was served from the published \
-                 snapshot: "
-            )),
-            "{detail}"
-        );
-        assert!(!detail.contains("recorded files"), "{detail}");
-        Ok(())
-    }
-
     /// A request capture refuses while an import root the publication observed has another
     /// kind on disk: the publication resolved the package against the old one, so the read
     /// waits for the rebuild that observes the new one.
@@ -9566,95 +9340,10 @@ done
     }
 
     #[tokio::test]
-    async fn a_read_under_a_rebuild_failure_behind_the_observed_epoch_answers_stale() -> TestResult
-    {
+    async fn a_successful_rebuild_serves_the_current_declaration() -> TestResult {
         let (directory, assembled) = unsupervised_fixture().await?;
         let server = &assembled.server;
         fail_rebuild_after_events(directory.path(), server, 3).await?;
-        for _event in 0..2 {
-            server
-                .validation
-                .observe_paths([CoreProjectPath::new("lib.rs")?])
-                .map_err(|error| format!("observation must land: {error:?}"))?;
-        }
-        assert_eq!(server.validation.observed_epoch(), 5);
-
-        let answer = tokio::time::timeout(UNWAITED_READ_MAX, search_symbols(server, "beacon"))
-            .await
-            .map_err(|_| "a read under a recorded failure must not wait")??;
-
-        assert_eq!(answer.results.len(), 1, "the published snapshot answers");
-        let (_, _, detail) = stale_index_of(&answer.warnings)?;
-        assert!(
-            detail.contains("filesystem epoch 3 failed and the tree is at epoch 5"),
-            "{detail}"
-        );
-        Ok(())
-    }
-
-    /// The dependency context read publishes the same index again at the same epoch, so a
-    /// rebuild failure recorded while it was held still answers the read after it lands.
-    #[tokio::test]
-    async fn a_dependency_context_publication_keeps_a_recorded_rebuild_failure() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        super::hermetic_workspace(directory.path(), "")?;
-        let mut assembled = RiftMcp::assemble(
-            super::absolute_root(directory.path())?,
-            WorkspaceIndexLimits::default(),
-            None,
-            crate::identity::BuildCheckout::Unversioned,
-            unwatched,
-            LexicalLane::spawn,
-            None,
-        )
-        .await?;
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let held = std::sync::Mutex::new(held);
-        let reader = crate::validation::workspace_context_reader();
-        assembled.context.context_reader =
-            Arc::new(move |root, policy, dependencies, cancelled| {
-                // Returns when the test releases it or drops the sender.
-                let _released = held
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .recv();
-                reader(root, policy, dependencies, cancelled)
-            });
-        crate::validation::prepare_initial_workspace(&assembled.context).await?;
-        let server = &assembled.server;
-        assert_eq!(
-            current_publication(server)
-                .await
-                .reads
-                .dependency_context_state(),
-            rift_server::DependencyContextState::Pending
-        );
-        let failed = fail_rebuild_after_events(directory.path(), server, 1).await;
-        drop(release);
-        failed?;
-        let known = known_context_publication(server).await?;
-        assert_eq!(
-            known.epoch, 0,
-            "the context lands on the startup publication"
-        );
-
-        let answer = tokio::time::timeout(UNWAITED_READ_MAX, search_symbols(server, "beacon"))
-            .await
-            .map_err(|_| "a read under a recorded failure must not wait")??;
-
-        assert_eq!(answer.results.len(), 1, "the published snapshot answers");
-        let (_, _, detail) = stale_index_of(&answer.warnings)?;
-        assert!(detail.contains("injected failure"), "{detail}");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_successful_rebuild_clears_the_stale_warning() -> TestResult {
-        let (directory, assembled) = unsupervised_fixture().await?;
-        let server = &assembled.server;
-        fail_rebuild_after_events(directory.path(), server, 3).await?;
-        stale_index_of(&run_search(server, "beacon").await?.warnings)?;
 
         let request = server.validation.take_pending();
         let capture = workspace_capture();
@@ -9665,14 +9354,6 @@ done
         assert!(
             !answer.results.is_empty(),
             "the fresh snapshot serves the declaration the failed rebuild missed"
-        );
-        assert!(
-            !answer
-                .warnings
-                .iter()
-                .any(|warning| matches!(warning, ReadWarning::StaleIndex { .. })),
-            "a published rebuild clears the recorded failure: {:?}",
-            answer.warnings
         );
         Ok(())
     }
@@ -10247,79 +9928,49 @@ done
         );
     }
 
-    /// Whether a stale answer names a tree that kept moving: either the read spent its
-    /// attempt budget, or a slower rebuild published behind the next move first.
-    fn moving_tree_detail(detail: &str) -> bool {
-        detail.contains("bounded reconciliation attempts")
-            || detail.contains(super::PUBLISHED_BEHIND)
-    }
-
-    /// A tree that moves on every attempt spends the read's whole attempt budget, and the
-    /// read answers from the publication with a `stale_index` warning naming what the last
-    /// capture found ahead, inside the detail's advertised bound.
+    /// A syntax element listing waits for the current publication within its deadline.
     #[tokio::test]
-    async fn a_read_whose_tree_keeps_moving_answers_stale() -> TestResult {
-        let (directory, server) = fixture().await?;
-        capture_a_tree_that_keeps_moving(&server, directory.path());
-
-        let answer = tokio::time::timeout(RECONCILED_READ_MAX, search_symbols(&server, "beacon"))
-            .await
-            .map_err(|_| "a read whose tree keeps moving must answer within the bound")??;
-
-        let (index, captured, detail) = stale_index_of(&answer.warnings)?;
-        assert_ne!(
-            captured, index,
-            "the captured tree is ahead of the snapshot"
-        );
-        assert!(
-            detail.contains("bounded reconciliation attempts"),
-            "{detail}"
-        );
-        assert!(detail.contains("lib.rs moved"), "{detail}");
-        assert!(
-            detail.contains("the rebuild those changes asked for publishes next"),
-            "{detail}"
-        );
-        assert!(detail.len() <= super::WARNING_DETAIL_BYTES_MAX, "{detail}");
-        Ok(())
-    }
-
-    /// The same condition on a syntax element listing: the listing answers from the publication and
-    /// carries the same warning.
-    #[tokio::test]
-    async fn a_contributions_read_whose_tree_keeps_moving_answers_stale() -> TestResult {
+    async fn a_contributions_read_whose_tree_keeps_moving_fails_with_progress() -> TestResult {
         let (directory, server, id) = canonical_fixture().await?;
         capture_a_tree_that_keeps_moving(&server, directory.path());
         let params = serde_json::from_value(symbol_request(&id)?)?;
 
-        let answer = tokio::time::timeout(RECONCILED_READ_MAX, server.read_symbols(params))
+        let result = tokio::time::timeout(RECONCILED_READ_MAX, server.read_symbols(params))
             .await
-            .map_err(
-                |_| "a contributions listing whose tree keeps moving must answer within the bound",
-            )??
-            .0;
-
-        assert!(
-            matches!(&answer.symbols[0], rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { candidates, .. } if !candidates.is_empty())
+            .map_err(|_| "an unsettled listing must exhaust the readiness deadline")?;
+        let Err(crate::output::ToolFailure::Registered(failure, _)) = result else {
+            return Err("an unsettled listing must return a typed readiness failure".into());
+        };
+        assert_eq!(
+            failure.registered().slug(),
+            errors::server::read_unavailable::SLUG
         );
-        let (_index, _captured, detail) = stale_index_of(&answer.warnings)?;
-        assert!(moving_tree_detail(detail), "{detail}");
+        let progress = server
+            .index_status()
+            .await
+            .progress_text(|count| count.to_string());
+        assert!(failure.to_string().contains(&progress), "{failure:?}");
         Ok(())
     }
 
-    /// The same condition on `search`: once the reconciliation bound is spent, the answer
-    /// carries the publication's own rows and the warning, and no refusal.
     #[tokio::test]
-    async fn a_search_whose_tree_keeps_moving_answers_stale() -> TestResult {
+    async fn a_search_whose_tree_keeps_moving_fails_with_progress() -> TestResult {
         let (directory, server) = fixture().await?;
         capture_a_tree_that_keeps_moving(&server, directory.path());
 
-        let answer = tokio::time::timeout(RECONCILED_READ_MAX, run_search(&server, "beacon"))
+        let error = tokio::time::timeout(RECONCILED_READ_MAX, run_search(&server, "beacon"))
             .await
-            .map_err(|_| "a search whose tree keeps moving must answer within the bound")??;
-
-        let (_index, _captured, detail) = stale_index_of(&answer.warnings)?;
-        assert!(moving_tree_detail(detail), "{detail}");
+            .map_err(|_| "a moving tree must exhaust the readiness deadline")?
+            .expect_err("an unsettled publication must fail");
+        let progress = server
+            .index_status()
+            .await
+            .progress_text(|count| count.to_string());
+        assert!(error.message.contains(&progress), "{error:?}");
+        assert_eq!(
+            error.data.ok_or("typed readiness failure")?["code"],
+            json!("temporarily_unavailable")
+        );
         Ok(())
     }
 
@@ -10579,105 +10230,6 @@ done
         Ok(())
     }
 
-    /// A publication behind the tree wakes an existing read, which answers stale from it.
-    /// The exception ends when the next publication lands, so a later ordinary edit still
-    /// waits for fresh content.
-    #[tokio::test]
-    async fn a_behind_publication_wakes_a_read_and_a_current_one_restores_its_wait() -> TestResult {
-        use std::future::{Future as _, poll_fn};
-        use std::task::Poll;
-
-        let (directory, assembled) = unsupervised_fixture().await?;
-        let server = &assembled.server;
-        let path = CoreProjectPath::new("lib.rs")?;
-        fs::write(directory.path().join("lib.rs"), "pub fn lantern0() {}\n")?;
-        server.validation.observe_paths([path.clone()])?;
-        let root = directory.path().to_path_buf();
-        let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let rounds = Arc::clone(&captures);
-        server.force_capture(move |current| {
-            rounds.fetch_add(1, Ordering::Relaxed);
-            captured_tree(&root, current)
-        });
-
-        let mut waiting = Box::pin(search_symbols(server, "lantern0"));
-        poll_fn(|context| {
-            assert!(waiting.as_mut().poll(context).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        assert_eq!(
-            captures.load(Ordering::Relaxed),
-            1,
-            "the read reached its publication wait"
-        );
-        let published = publish_behind(&assembled, "pub fn lantern1() {}\n".to_owned()).await?;
-        let stale = tokio::time::timeout(UNWAITED_READ_MAX, waiting)
-            .await
-            .map_err(|_| "a publication behind the tree must wake the waiting read")??;
-        assert_eq!(stale.results.len(), 1);
-        assert_eq!(
-            captures.load(Ordering::Relaxed),
-            2,
-            "the woken read captured the tree that moved during it"
-        );
-        let (index, captured_revision, detail) = stale_index_of(&stale.warnings)?;
-        assert_eq!(index, published.reads.tree_revision());
-        assert_ne!(index, captured_revision);
-        assert!(detail.contains("lib.rs moved"), "{detail}");
-        assert!(detail.contains(super::PUBLISHED_BEHIND), "{detail}");
-        assert!(
-            !detail.contains("bounded reconciliation attempts"),
-            "{detail}"
-        );
-
-        let outcome = rebuild_workspace(
-            &assembled.context,
-            server.validation.take_pending(),
-            workspace_capture(),
-        )
-        .await?;
-        assert_eq!(outcome, RebuildOutcome::Published);
-        let published_epoch = server.published.read().await.current.epoch;
-        assert!(
-            server
-                .validation
-                .superseded_after(published_epoch)
-                .is_none()
-        );
-
-        fs::write(directory.path().join("lib.rs"), "pub fn lantern2() {}\n")?;
-        server.validation.observe_paths([path])?;
-        captures.store(0, Ordering::Relaxed);
-        let mut waiting = Box::pin(search_symbols(server, "lantern2"));
-        poll_fn(|context| {
-            assert!(waiting.as_mut().poll(context).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        assert_eq!(
-            captures.load(Ordering::Relaxed),
-            1,
-            "the later edit still waits for publication"
-        );
-        let outcome = rebuild_workspace(
-            &assembled.context,
-            server.validation.take_pending(),
-            workspace_capture(),
-        )
-        .await?;
-        assert_eq!(outcome, RebuildOutcome::Published);
-        let fresh = tokio::time::timeout(UNWAITED_READ_MAX, waiting)
-            .await
-            .map_err(|_| "the later publication must wake the read")??;
-        assert_eq!(fresh.results.len(), 1, "the new declaration must answer");
-        assert!(
-            stale_index_of(&fresh.warnings).is_err(),
-            "the published edit answers fresh"
-        );
-        Ok(())
-    }
-
     /// A capture stopped while it runs by an observation of what the read already
     /// captured proves no movement, exactly as one superseded at publication does: the
     /// read captures again, finds its previous tree, and keeps waiting for its rebuild.
@@ -10764,84 +10316,9 @@ done
         Ok(())
     }
 
-    /// A capture that meets another moved file while it runs still publishes what it
-    /// read, and wakes a waiting read. The tree that read captures next differs from its
-    /// previous capture, so it answers from that publication with `stale_index`.
+    /// A stalled source rebuild spends the read deadline and reports index progress.
     #[tokio::test]
-    async fn a_capture_that_met_moved_bytes_publishes_and_wakes_a_read_that_answers_stale()
-    -> TestResult {
-        use std::future::{Future as _, poll_fn};
-        use std::task::Poll;
-
-        let (directory, assembled) = unsupervised_fixture().await?;
-        let server = &assembled.server;
-        fs::write(directory.path().join("lib.rs"), "pub fn lantern0() {}\n")?;
-        server
-            .validation
-            .observe_paths([CoreProjectPath::new("lib.rs")?])?;
-        let root = directory.path().to_path_buf();
-        let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let rounds = Arc::clone(&captures);
-        server.force_capture(move |current| {
-            rounds.fetch_add(1, Ordering::Relaxed);
-            captured_tree(&root, current)
-        });
-
-        let mut waiting = Box::pin(search_symbols(server, "lantern0"));
-        poll_fn(|context| {
-            assert!(waiting.as_mut().poll(context).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        assert_eq!(captures.load(Ordering::Relaxed), 1);
-        let validation = Arc::clone(&server.validation);
-        let request = server.validation.take_pending();
-        let epoch = request.epoch;
-        let outcome = rebuild_workspace(
-            &assembled.context,
-            request,
-            move |root: &std::path::Path, limits, request: &RebuildRequest| {
-                fs::write(root.join("other.rs"), "pub fn other() {}\n")
-                    .expect("the later source must land");
-                let path = CoreProjectPath::new("other.rs").expect("fixture path is valid");
-                validation.observe_paths([path])?;
-                let candidate = build_workspace_candidate(root, limits, request)?;
-                assert!(
-                    matches!(candidate, WorkspaceCandidate::Stable { .. }),
-                    "the capture runs to its end"
-                );
-                Ok(candidate)
-            },
-        )
-        .await?;
-        assert_eq!(outcome, RebuildOutcome::Published);
-        let (published, _) = server.published.read().await.snapshot();
-        assert_eq!(
-            published.epoch, epoch,
-            "the capture publishes its own epoch"
-        );
-
-        let stale = tokio::time::timeout(UNWAITED_READ_MAX, waiting)
-            .await
-            .map_err(|_| "a publication behind the tree must wake the waiting read")??;
-        assert_eq!(stale.results.len(), 1);
-        assert_eq!(
-            captures.load(Ordering::Relaxed),
-            2,
-            "the woken read captured the tree that moved during it"
-        );
-        let (index, captured_revision, detail) = stale_index_of(&stale.warnings)?;
-        assert_eq!(index, published.reads.tree_revision());
-        assert_ne!(index, captured_revision);
-        assert!(detail.contains("other.rs"), "{detail}");
-        assert!(detail.contains(super::PUBLISHED_BEHIND), "{detail}");
-        Ok(())
-    }
-
-    /// A stalled source rebuild answers from the last publication, marked stale, without
-    /// requiring supersession.
-    #[tokio::test]
-    async fn a_read_of_a_pending_edit_answers_stale_without_a_superseded_capture() -> TestResult {
+    async fn a_read_of_a_pending_edit_fails_with_progress() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = \"1s\"\n")?;
@@ -10851,26 +10328,19 @@ done
         let epoch = observe_without_recording_a_failure(server, "lib.rs", 3)?;
         assert_eq!(epoch, 3);
         assert_eq!(server.published.read().await.current.epoch, 0);
-        let answer = tokio::time::timeout(UNWAITED_READ_MAX, search_symbols(server, "beacon"))
+        let error = tokio::time::timeout(UNWAITED_READ_MAX, search_symbols(server, "beacon"))
             .await
-            .map_err(|_| "a pending edit must resolve inside the readiness bound")??;
+            .map_err(|_| "a pending edit must exhaust the readiness deadline")?
+            .expect_err("a pending edit cannot answer from the old publication");
+        let progress = server
+            .index_status()
+            .await
+            .progress_text(|count| count.to_string());
+        assert!(error.message.contains(&progress), "{error:?}");
         assert_eq!(
-            answer.results.len(),
-            1,
-            "the last publication still holds beacon: {answer:?}"
+            error.data.ok_or("typed readiness failure")?["code"],
+            json!("temporarily_unavailable")
         );
-        assert!(
-            format!("{:?}", answer.results[0]).contains("\"beacon\""),
-            "the stale answer holds the published beacon: {answer:?}"
-        );
-        assert!(
-            answer
-                .warnings
-                .iter()
-                .any(|warning| matches!(warning, ReadWarning::StaleIndex { .. })),
-            "an answer from a publication behind the tree says it is stale: {answer:?}"
-        );
-        assert_eq!(server.published.read().await.current.epoch, 0);
         Ok(())
     }
 
@@ -10896,7 +10366,7 @@ done
             .expect_err("an unpublished configuration must not answer from the old policy");
 
         assert!(
-            error.message.contains("filesystem events behind the tree"),
+            error.message.contains("index") && error.message.contains("1000ms"),
             "{error:?}"
         );
         let wire = error.data.ok_or("typed refusal")?;
@@ -11690,238 +11160,6 @@ done
     /// ends at: the remainder of the deadline the request carries.
     const STALLED_PUBLICATION_BUDGET: Duration = Duration::from_secs(1);
 
-    /// A publication wait over a complete publication behind the tree does not run into
-    /// the answer reserve the request's deadline carries: a request with less than the
-    /// reserve left answers from that publication at once, marked stale.
-    #[tokio::test]
-    async fn a_publication_wait_keeps_the_answer_reserve_of_the_deadline_the_request_carries()
-    -> TestResult {
-        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
-            .capture("debug")
-            .install()?;
-        let (directory, assembled) = unsupervised_fixture().await?;
-        let server = &assembled.server;
-        // The tree moves past the publication, so the read waits for a rebuild that the
-        // stopped supervisor never runs.
-        fs::write(directory.path().join("lantern.rs"), "pub fn lantern() {}\n")?;
-        server
-            .validation
-            .observed_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let deadline = RequestDeadline::starting(STALLED_PUBLICATION_BUDGET);
-        // An earlier wait in the same request took half of it.
-        tokio::time::sleep(STALLED_PUBLICATION_BUDGET / 2).await;
-
-        let started = std::time::Instant::now();
-        let resolved = server
-            .published_workspace(
-                rift_protocol::error::ErrorPhase::Read,
-                deadline,
-                crate::server::HistoryRead::Skipped,
-            )
-            .await?;
-        let waited = started.elapsed();
-
-        assert!(
-            waited < STALLED_PUBLICATION_BUDGET / 2,
-            "the wait keeps the request's answer reserve, not a fresh budget: {waited:?}"
-        );
-        assert_eq!(resolved.published.epoch, 0);
-        assert!(
-            matches!(
-                &resolved.stale,
-                Some(ReadWarning::StaleIndex { detail, .. }) if detail.contains("lantern.rs")
-            ),
-            "the answer names the publication behind the tree: {:?}",
-            resolved.stale
-        );
-        let records = drain.queued_records();
-        for event in [
-            "request capture compared with publication",
-            "request capture requested a rebuild",
-            "request waiting for publication",
-            "request answers from the publication behind the tree",
-        ] {
-            assert!(
-                records.iter().any(|record| record.message() == event),
-                "the wait records its active stage: {event}\n{records:#?}"
-            );
-        }
-        let waiting = records
-            .iter()
-            .find(|record| record.message() == "request waiting for publication")
-            .ok_or("the request records its publication wait before the deadline")?;
-        let fields: serde_json::Value = serde_json::from_str(waiting.fields())?;
-        assert_eq!(fields["published_epoch"], "0", "{waiting:?}");
-        assert!(
-            fields.get("observed_epoch").is_some() && fields.get("superseded_epoch").is_some(),
-            "{waiting:?}"
-        );
-        Ok(())
-    }
-
-    /// A request budget far past the freshness window and the answer reserve.
-    const PENDING_REBUILD_BUDGET: Duration = Duration::from_secs(30);
-
-    /// How long one read under `budget` takes to answer stale from the first publication,
-    /// naming `lantern.rs` ahead of it.
-    async fn stale_read_elapsed(server: &RiftMcp, budget: Duration) -> TestResult<Duration> {
-        let started = std::time::Instant::now();
-        let resolved = server
-            .published_workspace(
-                rift_protocol::error::ErrorPhase::Read,
-                RequestDeadline::starting(budget),
-                crate::server::HistoryRead::Skipped,
-            )
-            .await?;
-        assert_eq!(resolved.published.epoch, 0);
-        assert!(
-            matches!(
-                &resolved.stale,
-                Some(ReadWarning::StaleIndex { detail, .. }) if detail.contains("lantern.rs")
-            ),
-            "the answer names the publication behind the tree: {:?}",
-            resolved.stale
-        );
-        Ok(started.elapsed())
-    }
-
-    /// A read whose answer reserve left no room to wait says nothing about the pending
-    /// rebuild, so a later read with room still gives it the freshness window.
-    #[tokio::test]
-    async fn a_read_that_could_not_wait_leaves_the_freshness_window_to_a_later_read() -> TestResult
-    {
-        let (directory, assembled) = unsupervised_fixture().await?;
-        let server = &assembled.server;
-        fs::write(directory.path().join("lantern.rs"), "pub fn lantern() {}\n")?;
-
-        let unwaited = stale_read_elapsed(server, Duration::from_secs(1)).await?;
-        assert!(
-            unwaited < super::STALE_FRESHNESS_WAIT,
-            "a budget inside the answer reserve does not wait: {unwaited:?}"
-        );
-        let waited = stale_read_elapsed(server, PENDING_REBUILD_BUDGET).await?;
-        assert!(
-            waited >= super::STALE_FRESHNESS_WAIT,
-            "the first read with room gives the rebuild its window: {waited:?}"
-        );
-        Ok(())
-    }
-
-    /// Whether the watcher has reported an edit by the time the next read captures it.
-    #[derive(Clone, Copy)]
-    enum EditReport {
-        /// The read sees the edit through its own capture alone.
-        Unreported,
-        /// An observation naming the edited path came first.
-        Reported,
-    }
-
-    /// An edit made after a read fell back asks for a rebuild of its own, so the next read
-    /// waits one freshness window again, and the read after that does not.
-    async fn an_edit_after_a_stale_fallback_waits_one_window(report: EditReport) -> TestResult {
-        let (directory, assembled) = unsupervised_fixture().await?;
-        let server = &assembled.server;
-        let stale_read = || stale_read_elapsed(server, PENDING_REBUILD_BUDGET);
-        fs::write(directory.path().join("lantern.rs"), "pub fn lantern() {}\n")?;
-        stale_read().await?;
-
-        fs::write(directory.path().join("ember.rs"), "pub fn ember() {}\n")?;
-        if matches!(report, EditReport::Reported) {
-            server
-                .validation
-                .observe_paths([CoreProjectPath::new("ember.rs")?])?;
-        }
-        let after_edit = stale_read().await?;
-        assert!(
-            after_edit >= super::STALE_FRESHNESS_WAIT,
-            "the rebuild the new edit asked for gets its window: {after_edit:?}"
-        );
-        assert!(
-            after_edit < super::STALE_FRESHNESS_WAIT + UNWAITED_READ_MAX,
-            "the wait is one window, not the request budget: {after_edit:?}"
-        );
-        let repeated = stale_read().await?;
-        assert!(
-            repeated < super::STALE_FRESHNESS_WAIT,
-            "a later read of the same pending rebuild does not wait again: {repeated:?}"
-        );
-        Ok(())
-    }
-
-    /// The read's own capture is enough to tell a new edit from the pending rebuild an
-    /// earlier read gave up on: no watcher report names the edit.
-    #[tokio::test]
-    async fn an_unreported_edit_after_a_stale_fallback_gets_its_own_freshness_window() -> TestResult
-    {
-        an_edit_after_a_stale_fallback_waits_one_window(EditReport::Unreported).await
-    }
-
-    /// A watcher report of the new edit changes nothing: the edit still gets one window.
-    #[tokio::test]
-    async fn a_reported_edit_after_a_stale_fallback_gets_its_own_freshness_window() -> TestResult {
-        an_edit_after_a_stale_fallback_waits_one_window(EditReport::Reported).await
-    }
-
-    /// A read during an unpublished rename answers from the publication before it, with
-    /// the hit at the old path and a `stale_index` warning naming both paths, and does not
-    /// fail.
-    #[tokio::test]
-    async fn a_read_during_an_unpublished_rename_answers_stale_from_the_old_path() -> TestResult {
-        let (directory, assembled) = unsupervised_fixture().await?;
-        let server = &assembled.server;
-        fs::rename(
-            directory.path().join("lib.rs"),
-            directory.path().join("moved.rs"),
-        )?;
-        let answer = search_symbols(server, "beacon").await?;
-        let paths: Vec<_> = answer
-            .results
-            .iter()
-            .map(|hit| hit.path.as_ref().map(|path| path.0.clone()))
-            .collect();
-        assert_eq!(paths, [Some("lib.rs".to_owned())], "{answer:?}");
-        assert!(
-            answer.warnings.iter().any(|warning| matches!(
-                warning,
-                ReadWarning::StaleIndex { detail, .. }
-                    if detail.contains("lib.rs") && detail.contains("moved.rs")
-            )),
-            "{:?}",
-            answer.warnings
-        );
-        Ok(())
-    }
-
-    /// The first read that meets a pending rebuild over a complete publication waits its
-    /// freshness window, far short of the request budget, and every later read of the same
-    /// pending rebuild answers stale without waiting.
-    #[tokio::test]
-    async fn a_second_read_of_one_pending_rebuild_answers_stale_without_waiting() -> TestResult {
-        let (directory, assembled) = unsupervised_fixture().await?;
-        let server = &assembled.server;
-        // The tree moves past the publication, so each read waits for a rebuild that the
-        // stopped supervisor never runs.
-        fs::write(directory.path().join("lantern.rs"), "pub fn lantern() {}\n")?;
-        let stale_read = || stale_read_elapsed(server, PENDING_REBUILD_BUDGET);
-
-        let first = stale_read().await?;
-        assert!(
-            first >= super::STALE_FRESHNESS_WAIT,
-            "the first read gives the pending rebuild its freshness window: {first:?}"
-        );
-        assert!(
-            first < super::STALE_FRESHNESS_WAIT + UNWAITED_READ_MAX,
-            "the first read waits the freshness window, not the request budget: {first:?}"
-        );
-        let second = stale_read().await?;
-        assert!(
-            second < super::STALE_FRESHNESS_WAIT,
-            "a later read of the same pending rebuild does not wait again: {second:?}"
-        );
-        Ok(())
-    }
-
     /// A publication wait with no publication to answer from ends at the request's own
     /// deadline, and its refusal names the whole budget the request was given.
     #[tokio::test]
@@ -11980,63 +11218,6 @@ done
         Ok(())
     }
 
-    /// A project whose rebuild has not published answers every tool from its last
-    /// complete publication, and each answer carries the `stale_index` warning.
-    #[tokio::test]
-    async fn a_preparing_project_answers_from_its_last_publication_marked_stale() -> TestResult {
-        use rift_protocol::query::{QueryAnswer, RdfTerm};
-
-        let directory = tempfile::tempdir()?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-        fs::write(
-            directory.path().join("Cargo.toml"),
-            "[package]\nname = 'stale_fixture'\nversion = '1.0.0'\n[lib]\npath = 'lib.rs'\n",
-        )?;
-        super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = \"1s\"\n")?;
-        let assembled = unsupervised_server(directory.path()).await?;
-        let server = &assembled.server;
-        let published = current_publication(server).await;
-        let beacon = captured_traversal_seed(&published.reads, "beacon")?;
-        fs::write(directory.path().join("lib.rs"), "pub fn replacement() {}\n")?;
-        server
-            .validation
-            .observe_paths([CoreProjectPath::new("lib.rs")?])?;
-        let is_stale = |warning: &ReadWarning| matches!(warning, ReadWarning::StaleIndex { .. });
-
-        let search = tokio::time::timeout(UNWAITED_READ_MAX, search_symbols(server, "beacon"))
-            .await
-            .map_err(|_| "a stale read must resolve inside the readiness bound")??;
-        assert_eq!(search.results.len(), 1, "{search:?}");
-        assert!(
-            format!("{:?}", search.results[0]).contains("\"beacon\""),
-            "the answer holds the published beacon: {search:?}"
-        );
-        assert!(search.warnings.iter().any(is_stale), "{search:?}");
-
-        let answer = super::LIST_DEADLINE
-            .scope(
-                RequestDeadline::starting(Duration::from_secs(1)),
-                server.graph_query(serde_json::from_value(json!({
-                    "query": format!("SELECT ?name {{ <{beacon}> :name ?name }}")
-                }))?),
-            )
-            .await?
-            .0;
-        let rift_protocol::query::QueryReadResult::Results(result) = &answer.result else {
-            return Err("a stale publication still answers graph reads".into());
-        };
-        assert!(
-            matches!(&result.answer, QueryAnswer::Bindings { bindings, .. }
-                if bindings.len() == 1
-                    && matches!(&bindings[0]["name"], RdfTerm::Literal { value, .. }
-                        if value == "beacon")),
-            "the graph answer holds the published beacon: {result:?}"
-        );
-        assert!(result.warnings.iter().any(is_stale), "{result:?}");
-        assert_eq!(server.published.read().await.current.epoch, 0);
-        Ok(())
-    }
-
     #[tokio::test]
     async fn a_read_answers_matching_content_while_publication_is_stalled() -> TestResult {
         let (_directory, assembled) = unsupervised_fixture().await?;
@@ -12061,20 +11242,19 @@ done
     /// The server watches no path, so the epoch the detail names is the one the initial
     /// build published.
     #[tokio::test]
-    async fn a_stall_after_the_epoch_settled_names_unfinished_validation() -> TestResult {
+    async fn a_stall_reports_the_published_index_progress() -> TestResult {
         let (_directory, assembled) = unsupervised_fixture().await?;
 
         let detail = assembled
             .server
             .readiness_stall(Duration::from_millis(25))
             .await;
-
-        assert!(detail.contains("the index settled at epoch 0"), "{detail}");
-        assert!(
-            detail.contains("workspace validation did not finish"),
-            "{detail}"
-        );
-        assert!(detail.contains("capture and rebuild records"), "{detail}");
+        let progress = assembled
+            .server
+            .index_status()
+            .await
+            .progress_text(|count| count.to_string());
+        assert!(detail.contains(&progress), "{detail}");
         assert!(detail.contains("25ms"), "{detail}");
         Ok(())
     }
@@ -12325,14 +11505,22 @@ done
         )
         .await
         .map_err(|_| "a rebuild waits for the publication behind the compaction")??;
-        let answer = tokio::time::timeout(Duration::from_secs(5), run_search(&server, "beacon"))
+        let waiting = run_search(&server, "beacon");
+        tokio::pin!(waiting);
+        std::future::poll_fn(|context| {
+            use std::future::Future as _;
+            assert!(waiting.as_mut().poll(context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        release.send(())?;
+        compaction.await??;
+        let answer = tokio::time::timeout(Duration::from_secs(5), waiting)
             .await
-            .map_err(|_| "a search waits behind the compaction")??;
+            .map_err(|_| "the released compaction must let the read answer")??;
         let answer = serde_json::to_value(answer)?;
         assert!(hit_paths(&answer).contains(&"src/lib.rs"), "{answer:#}");
 
-        release.send(())?;
-        compaction.await??;
         Ok(())
     }
 
