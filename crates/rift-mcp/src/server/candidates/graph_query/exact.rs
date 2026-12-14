@@ -12,8 +12,7 @@ use rift_protocol::symbol_read::{
     SYMBOL_MAX_RESULTS, SymbolCandidate, SymbolCandidatesResult, SymbolUnavailableReason,
 };
 use rift_search::sparql::{
-    GraphDatasetBuilder, GraphFact, GraphLimits, GraphQuery, RevisionIri, SymbolAddress,
-    SymbolSelection,
+    GraphDatasetBuilder, GraphFact, GraphQuery, RevisionIri, SymbolAddress, SymbolSelection,
 };
 
 pub(super) struct ExactFacts {
@@ -60,7 +59,6 @@ impl RiftMcp {
         &self,
         resolved: &ResolvedWorkspace,
         query: &GraphQuery,
-        limits: GraphLimits,
         requested_revision: Option<&Revision>,
     ) -> Result<Result<Option<ExactFacts>, SearchUnavailable>, RiftError> {
         let Some(id) = selected_symbol(query) else {
@@ -144,11 +142,6 @@ impl RiftMcp {
                     facts.kinds =
                         crate::global::candidate_syntax(&client, candidate, &mut facts.publication)
                             .await?;
-                    if crate::proxy::encode_bounded(&facts.kinds, limits.literal_bytes_max())
-                        .is_err()
-                    {
-                        return Ok(Err(unavailable(SymbolUnavailableReason::ResultBound)));
-                    }
                 }
             }
         }

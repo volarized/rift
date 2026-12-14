@@ -195,37 +195,16 @@ impl SelectedEdges {
         }
     }
 
-    fn finish(mut self, params: &EdgesParams) -> Result<EdgesResult, RiftError> {
+    fn finish(self, params: &EdgesParams) -> Result<EdgesResult, RiftError> {
         let result = EdgesResult {
-            revision: self.revision.clone(),
-            symbols: std::mem::take(&mut self.symbols),
+            revision: self.revision,
+            symbols: self.symbols,
             warnings: Vec::new(),
         };
         if !result.is_valid_for_request(params) {
             return Err(invalid());
         }
-        if rift_protocol::message::encode_bounded(
-            &result,
-            crate::global::candidates::CANDIDATE_BYTES_MAX,
-        )
-        .is_ok()
-        {
-            return Ok(result);
-        }
-        Ok(EdgesResult {
-            revision: self.revision,
-            symbols: params
-                .fqdn
-                .iter()
-                .map(|fqdn| {
-                    SymbolEdgesResult::unavailable(
-                        &params.candidate(fqdn),
-                        SymbolUnavailableReason::ResultBound,
-                    )
-                })
-                .collect(),
-            warnings: Vec::new(),
-        })
+        Ok(result)
     }
 }
 
