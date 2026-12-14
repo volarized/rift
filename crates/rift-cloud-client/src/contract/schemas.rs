@@ -132,11 +132,6 @@ fn publication() -> [(&'static str, Value); 3] {
                         "minimum": 1,
                         "maximum": crate::PAGE_LIMIT_MAX,
                     },
-                    "candidate_pool_max": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 1000,
-                    },
                     "warnings_max": {
                         "type": "integer",
                         "minimum": 1,
@@ -161,7 +156,6 @@ fn publication() -> [(&'static str, Value); 3] {
                     "page_limit_min",
                     "page_limit_max",
                     "page_limit_default",
-                    "candidate_pool_max",
                     "warnings_max",
                     "source_bytes_max",
                 ],

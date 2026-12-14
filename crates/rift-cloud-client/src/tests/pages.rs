@@ -94,8 +94,8 @@ async fn a_short_page_above_its_reported_total_refuses() {
 }
 
 /// Symbol page assembly refuses a page that changes revision, repeats a declaration, or
-/// repeats a page, and records the refusal a later request answers; it stops at the
-/// advertised candidate bound.
+/// repeats a page, and records the refusal a later request answers; otherwise it reads
+/// every page of the captured publication.
 #[tokio::test]
 async fn test_fixture_search_page_assembly_records_refusals() {
     let refusals = [
@@ -119,13 +119,13 @@ async fn test_fixture_search_page_assembly_records_refusals() {
         assert_eq!(server.state.requests.load(Ordering::SeqCst), 3, "{field}");
     }
 
-    let (server, client) = operation_client(OperationFixture::CandidateBound).await;
+    let (server, client) = operation_client(OperationFixture::SearchPages).await;
     let pages = client
         .search_packages_pages(&search_request(), 1)
         .await
-        .expect("candidate bound page");
-    assert_eq!(pages.items.len(), 1);
-    assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
+        .expect("all published pages");
+    assert_eq!(pages.items.len(), 2);
+    assert_eq!(server.state.requests.load(Ordering::SeqCst), 3);
 }
 
 /// Exact declaration reads send the requested page and count unchanged.

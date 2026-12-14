@@ -505,8 +505,7 @@ fn capabilities(options: &FixtureOptions) -> Value {
             "packages_max": 20000,
             "page_limit_min": 1,
             "page_limit_max": options.page_limit_max,
-            "page_limit_default": 10,
-            "candidate_pool_max": 1000,
+            "page_limit_default": options.page_limit_max.min(10),
             "warnings_max": 32,
             "source_bytes_max": 1_048_576
         }

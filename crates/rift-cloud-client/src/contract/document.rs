@@ -595,7 +595,6 @@ fn bounds_value() -> Value {
             "page_limit_min": 1,
             "page_limit_max": 200,
             "page_limit_default": 10,
-            "candidate_pool_max": 1000,
             "warnings_max": 32,
             "source_bytes_max": 33_554_432,
         },

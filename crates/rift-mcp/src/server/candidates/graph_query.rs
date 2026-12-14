@@ -361,11 +361,10 @@ impl RiftMcp {
         let mut retrieved = Vec::new();
         let mut acquisition = FlowAcquisition::new(self, resolved, limits, deadline);
         for selection in query.retrieval_requests() {
-            let (result, publication) =
-                match Box::pin(self.query_retrieval(selection, limits)).await? {
-                    Ok(result) => result,
-                    Err(reason) => return Ok(Err(reason)),
-                };
+            let (result, publication) = match Box::pin(self.query_retrieval(selection)).await? {
+                Ok(result) => result,
+                Err(reason) => return Ok(Err(reason)),
+            };
             let flows = if let Some(limit) = selection.flow_limit {
                 let ranked = result.as_ref();
                 let ranked_rows = ranked.results.len();
@@ -1713,7 +1712,7 @@ mod tests {
                         "dependency_entries_max": 100, "query_bytes_max": 4096, "query_terms_max": 32,
                         "query_term_bytes_max": 256, "identifiers_max": 16, "identifier_bytes_max": 4096,
                         "packages_max": 100, "page_limit_min": 1, "page_limit_max": 100,
-                        "page_limit_default": 10, "candidate_pool_max": 100,
+                        "page_limit_default": 10,
                         "warnings_max": 32, "source_bytes_max": 1_048_576
                     },
                     "edge_features": edges

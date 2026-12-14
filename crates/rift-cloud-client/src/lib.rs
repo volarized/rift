@@ -190,8 +190,6 @@ pub const WARNING_DETAIL_CHARS_MAX: usize = rift_protocol::read::GLOBAL_WARNING_
 #[allow(clippy::cast_possible_truncation)]
 pub const SOURCE_BYTES_MAX: usize =
     rift_protocol::configuration::GLOBAL_SOURCE_BYTES_DEFAULT as usize;
-/// Most candidates one page assembly retains.
-pub const CANDIDATE_POOL_MAX: usize = 1_000;
 /// Most UTF-8 bytes one retained response header carries.
 pub const RESPONSE_HEADER_BYTES_MAX: usize = 256;
 
@@ -397,7 +395,7 @@ struct RawResponse {
     meta: ResponseMeta,
 }
 
-/// Search pages assembled under one capability and candidate bound.
+/// Search pages assembled from one captured publication.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PackageSearchPages {
     /// Ordered, duplicate-free candidates.
@@ -648,7 +646,7 @@ impl GlobalClient {
         .await
     }
 
-    /// Reads package search pages through the active candidate bound, asking each page for the
+    /// Reads every package search page, asking each page for the
     /// smaller of `limit` and the advertised `page_limit_max`.
     ///
     /// # Errors
@@ -669,7 +667,6 @@ impl GlobalClient {
                 let capabilities = self.capabilities().await?;
                 let limit = advertised_page_limit(limit, &capabilities);
                 validate_search_request_for_capabilities(request, limit, &capabilities)?;
-                let candidate_max = bounded_candidate_pool(&capabilities);
                 let mut page_number = 1;
                 let mut hits = Vec::new();
                 let mut warnings = Vec::new();
@@ -720,9 +717,6 @@ impl GlobalClient {
                                 .await;
                         }
                         hits.push(hit);
-                        if hits.len() >= candidate_max {
-                            return search_pages(hits, warnings, revisions, captured_view);
-                        }
                     }
                     if page_number >= pages {
                         return search_pages(hits, warnings, revisions, captured_view);
@@ -1066,7 +1060,6 @@ fn capabilities_bounds_valid(value: &Capabilities) -> bool {
         && (PAGE_LIMIT_MIN..=PAGE_LIMIT_MAX).contains(&bounds.page_limit_min)
         && (PAGE_LIMIT_MIN..=PAGE_LIMIT_MAX).contains(&bounds.page_limit_max)
         && (PAGE_LIMIT_MIN..=PAGE_LIMIT_MAX).contains(&bounds.page_limit_default)
-        && positive_within(bounds.candidate_pool_max, CANDIDATE_POOL_MAX)
         && positive_within(bounds.warnings_max, WARNINGS_MAX)
         && usize::try_from(rift_protocol::configuration::GLOBAL_SOURCE_BYTES_MAX)
             .is_ok_and(|maximum| positive_within(bounds.source_bytes_max, maximum))
@@ -2163,10 +2156,6 @@ fn package_key(package: &PackageIdentity) -> (String, String, String, String) {
         package.name.clone(),
         package.version.clone(),
     )
-}
-
-fn bounded_candidate_pool(capabilities: &Capabilities) -> usize {
-    smaller_bound(capabilities.bounds.candidate_pool_max, CANDIDATE_POOL_MAX)
 }
 
 fn smaller_bound(value: i64, local: usize) -> usize {

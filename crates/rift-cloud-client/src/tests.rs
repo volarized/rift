@@ -111,6 +111,7 @@ enum OperationFixture {
         source_bytes_max: usize,
     },
     SearchPages,
+    SearchMany,
     RepeatedPage,
     PageRevisionChange,
     UnrequestedPackage,
@@ -122,7 +123,6 @@ enum OperationFixture {
         source_bytes: usize,
         source_bytes_max: usize,
     },
-    CandidateBound,
     PartialFailure,
     RetrySearch,
     RepeatedItem,
@@ -583,9 +583,6 @@ fn operation_capabilities_value(mode: &OperationFixture) -> serde_json::Value {
                 serde_json::json!(rift_protocol::configuration::GLOBAL_RESPONSE_BYTES_MAX);
             value["bounds"]["source_bytes_max"] = serde_json::json!(source_bytes_max);
         }
-        OperationFixture::CandidateBound => {
-            value["bounds"]["candidate_pool_max"] = serde_json::json!(1);
-        }
         OperationFixture::AdditiveResponse => {
             value["future_field"] = serde_json::json!("ignored by this client");
         }
@@ -707,8 +704,8 @@ fn operation_search_response(
             search_page_json("demo", None, "analyzer-v2", "second"),
             page,
         ),
+        OperationFixture::SearchMany => many_search_response(page),
         OperationFixture::SearchPages
-        | OperationFixture::CandidateBound
         | OperationFixture::PartialFailure
         | OperationFixture::RepeatedItem => paged_search_response(mode, page),
         _ => search_page_json("demo", None, "analyzer-v2", "first"),
@@ -716,20 +713,36 @@ fn operation_search_response(
     let multiple = matches!(
         mode,
         OperationFixture::SearchPages
-            | OperationFixture::CandidateBound
             | OperationFixture::PartialFailure
             | OperationFixture::RepeatedItem
             | OperationFixture::RepeatedPage
             | OperationFixture::PageRevisionChange
             | OperationFixture::BodyBoundStop
     );
-    let total = if multiple {
+    let total = if matches!(mode, OperationFixture::SearchMany) {
+        1001
+    } else if multiple {
         2
     } else {
         body["items"].as_array().expect("items").len() as u64
     };
     numbered_page(&mut body, query, total);
     json_response(&body, None)
+}
+
+fn many_search_response(page: Option<&str>) -> serde_json::Value {
+    let (start, end) = if page.is_some() {
+        (1000, 1001)
+    } else {
+        (0, 1000)
+    };
+    let mut value = search_page_json("demo", None, "analyzer-v2", "first");
+    value["items"] = serde_json::Value::Array(
+        (start..end)
+            .map(|index| search_hit_json("demo", &format!("item{index}")))
+            .collect(),
+    );
+    value
 }
 
 fn paged_search_response(mode: &OperationFixture, page: Option<&str>) -> serde_json::Value {
@@ -907,7 +920,6 @@ fn capabilities_json() -> String {
             "page_limit_min": PAGE_LIMIT_MIN,
             "page_limit_max": PAGE_LIMIT_MAX,
             "page_limit_default": 20,
-            "candidate_pool_max": CANDIDATE_POOL_MAX,
             "warnings_max": WARNINGS_MAX,
             "source_bytes_max": SOURCE_BYTES_MAX
         }
@@ -2524,10 +2536,10 @@ async fn test_fixture_page_assembly_handles_page_and_revisions() {
         "revision",
     );
 
-    let (server, client) = operation_client(OperationFixture::CandidateBound).await;
-    let pages = client.search_packages_pages(&search_request(), 1).await;
-    assert_eq!(pages.ok().map(|value| value.items.len()), Some(1));
-    assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
+    let (server, client) = operation_client(OperationFixture::SearchMany).await;
+    let pages = client.search_packages_pages(&search_request(), 1000).await;
+    assert_eq!(pages.ok().map(|value| value.items.len()), Some(1001));
+    assert_eq!(server.state.requests.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]

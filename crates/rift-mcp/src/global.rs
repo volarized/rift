@@ -859,8 +859,7 @@ pub(crate) async fn captured_package_search(
         .into_iter()
         .map(PackageSearchCandidate::try_from)
         .collect::<Result<Vec<_>, _>>()?;
-    let broad = if query.has_broad_phase() && precise.len() < rift_cloud_client::CANDIDATE_POOL_MAX
-    {
+    let broad = if query.has_broad_phase() {
         let mut request = search_request(params, query, packages, QueryPhase::Broad);
         request.view = Some(view.id.as_str().to_owned());
         let broad_page = client.search_packages_pages(&request, page_limit).await?;
@@ -917,7 +916,7 @@ pub(crate) struct GlobalSearchCandidates {
     pub(crate) warnings: Vec<ReadWarning>,
 }
 
-/// Reads one bounded page of package matches for an accepted `pattern` search.
+/// Reads every page of package matches for an accepted `pattern` search.
 /// The request uses the advertised maximum result count.
 pub(crate) async fn package_patterns(
     client: &GlobalClient,
@@ -927,7 +926,7 @@ pub(crate) async fn package_patterns(
     let Some(pattern) = params.pattern.clone() else {
         return Ok(GlobalPatternMatches::default());
     };
-    let request = PackagePatternRequest {
+    let mut request = PackagePatternRequest {
         context: None,
         registry: params.registry.clone(),
         revision: None,
@@ -936,32 +935,39 @@ pub(crate) async fn package_patterns(
         include: includes_source(params)
             .then_some(PackagePatternRequestInclude { source: Some(true) }),
     };
-    let page = client
-        .search_package_patterns(
-            &request,
-            rift_cloud_client::PAGE_LIMIT_MAX
-                .min(client.capabilities().await?.bounds.page_limit_max),
-            1,
-        )
-        .await?;
-    let warnings = page_warnings(page.warnings);
-    let matches = page
-        .items
-        .iter()
-        .map(PackagePatternMatch::try_from)
-        .collect::<Result<Vec<_>, _>>()?;
-    let publication = Some(
-        rift_protocol::context::PublicationEvidence::new(
+    let limit =
+        rift_cloud_client::PAGE_LIMIT_MAX.min(client.capabilities().await?.bounds.page_limit_max);
+    let mut result = GlobalPatternMatches::default();
+    let mut view = None;
+    let mut number = 1;
+    loop {
+        let page = client
+            .search_package_patterns(&request, limit, number)
+            .await?;
+        view = Some(page.captured_view(view.as_ref())?);
+        let publication = rift_protocol::context::PublicationEvidence::new(
             &page.analyzer_revision,
             &page.corpus_revision,
         )
-        .map_err(publication_failure)?,
-    );
-    Ok(GlobalPatternMatches {
-        publication,
-        matches,
-        warnings,
-    })
+        .map_err(publication_failure)?;
+        if let Some(previous) = &result.publication {
+            previous.accept(&publication).map_err(publication_failure)?;
+        } else {
+            result.publication = Some(publication);
+            request.revision = Some(page.revision.clone());
+        }
+        extend_page_warnings(&mut result.warnings, page.warnings);
+        result.matches.extend(
+            page.items
+                .iter()
+                .map(PackagePatternMatch::try_from)
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        if number >= page.pagination.pages {
+            return Ok(result);
+        }
+        number += 1;
+    }
 }
 
 /// Package pattern matches and page warnings returned by one remote read.

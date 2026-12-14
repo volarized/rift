@@ -943,6 +943,48 @@ fn helper_beacon_pattern_hits() -> Value {
     ])
 }
 
+/// A package pattern spanning producer pages keeps every match and pins the revision.
+#[tokio::test]
+async fn package_pattern_reads_every_published_page() -> TestResult {
+    let fixture = GlobalFixture::start_with(FixtureOptions {
+        page_limit_max: 1,
+        ..FixtureOptions::default()
+    })
+    .await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n{DEMO_PACKAGE}",
+        fixture.endpoint
+    );
+    let workspace = served_dependent_workspace(Some(&configuration)).await?;
+    let (directory, client, server_task) = workspace.served;
+    let answer = call_tool(
+        &client,
+        "search",
+        json!({
+            "pattern": r"fn \w*beacon", "scope":"global", "target":"file"
+        }),
+    )
+    .await?;
+    assert_eq!(
+        answer["results"].as_array().map(Vec::len),
+        Some(2),
+        "{answer:#}"
+    );
+    let requests = pattern_requests(&fixture).await;
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+    assert_eq!(
+        requests[1]
+            .body
+            .as_ref()
+            .and_then(|body| body.get("revision")),
+        Some(&json!("corpus-v1"))
+    );
+    drop(directory);
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
 /// A `pattern` whose `scope` reaches packages answers the package matches from one page of
 /// the global API's pattern search: `global` alone, `all` after the project's own. A package
 /// match answers a file hit addressed by `unit` and a symbol hit for the declaration holding

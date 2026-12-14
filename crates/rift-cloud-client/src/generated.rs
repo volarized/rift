@@ -3668,7 +3668,6 @@ pub struct ReadBounds {
     pub page_limit_min: i64,
     pub page_limit_max: i64,
     pub page_limit_default: i64,
-    pub candidate_pool_max: i64,
     pub warnings_max: i64,
     pub source_bytes_max: i64,
     /// Additional properties not defined in the schema.
