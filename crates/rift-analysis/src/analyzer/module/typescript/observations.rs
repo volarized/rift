@@ -411,6 +411,7 @@ mod tests {
                     SyntaxSource {
                         path: &path,
                         text: source,
+                        identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                     },
                     rift_syntax::SyntaxLimits::default(),
                 )
@@ -420,6 +421,7 @@ mod tests {
                 path: &path,
                 source,
                 syntax: &facts,
+                identity: rift_core::FileDigest::of(source.as_bytes()),
             };
             assert_eq!(
                 ambient_containers(&selected, "fs").len(),

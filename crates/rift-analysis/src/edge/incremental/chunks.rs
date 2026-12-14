@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 
 use get_size2::{GetSize as _, GetSizeTracker};
 use rift_core::SourceUnitId;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_provider::NormalizedTarget;
 
 use super::{
@@ -15,14 +15,14 @@ use super::{
 use crate::EnclosingDefinitions;
 
 type Rows = Arc<Vec<StaticOccurrence>>;
-type Definitions = EnclosingDefinitions<SymbolFqdn>;
+type Definitions = EnclosingDefinitions<SymbolAddress>;
 
 #[derive(Debug, Clone)]
 struct Receipt {
     // Keeping the allocation's Weak excludes address reuse after the rows are released.
     rows: Weak<Vec<StaticOccurrence>>,
     definitions: Option<Weak<Definitions>>,
-    module: Option<SymbolFqdn>,
+    module: Option<SymbolAddress>,
     mode: FileModuleReference,
     lane: u8,
     candidates: Range<usize>,
@@ -75,7 +75,7 @@ impl Receipts {
 pub(super) struct ChunkObserver<'pass, 'rows> {
     pub(super) definitions: &'pass mut DefinitionCursor<'rows>,
     pub(super) spans: &'rows DefinitionSpans,
-    pub(super) modules: &'rows BTreeMap<SourceUnitId, SymbolFqdn>,
+    pub(super) modules: &'rows BTreeMap<SourceUnitId, SymbolAddress>,
     pub(super) mode: FileModuleReference,
     pub(super) lane: u8,
     pub(super) previous: Option<&'pass Receipts>,

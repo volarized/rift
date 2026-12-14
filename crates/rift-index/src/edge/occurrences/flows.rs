@@ -335,7 +335,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
     /// Refuses unreadable candidate metadata of the language of `fqdn`.
     pub fn fqdn_visits(
         &mut self,
-        fqdn: &rift_protocol::identity::SymbolFqdn,
+        fqdn: &rift_protocol::identity::SymbolAddress,
     ) -> Result<Vec<OccurrenceTarget>, SymbolUnavailableReason> {
         let language = fqdn.language();
         let members = self.members(&language)?;

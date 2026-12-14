@@ -199,8 +199,17 @@ SELECT ?symbol ?name {
 }
 ```
 
-It answers with `rift://symbol/local:backend/~/python/app/main#health`. The same connection
-accepts these scopes:
+It answers with `rift://symbol/python/app/main#health`. Read that symbol in the backend profile
+with this `symbols` request:
+
+```json
+{
+  "fqdn": "rift://symbol/python/app/main#health",
+  "context": { "kind": "profile_local", "name": "backend" }
+}
+```
+
+The same connection accepts these scopes:
 
 | Scope | Reads |
 | --- | --- |

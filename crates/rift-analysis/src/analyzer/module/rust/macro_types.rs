@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use rift_protocol::identity::{SymbolFqdn, SymbolPath};
+use rift_protocol::identity::{SymbolAddress, SymbolPath};
 use rift_syntax::{
     ByteRange, RustGrammarSyntaxKind as K, RustKeyword, RustSymbolKind, RustSyntaxProvider,
     SyntaxElement, SyntaxLimits, SyntaxProvider, SyntaxSource, SyntaxSymbol,
@@ -228,8 +228,8 @@ fn declarations(
     let document = RustSyntaxProvider::default()
         .analyze(
             SyntaxSource {
-                path: file.path,
                 text: &source,
+                ..file.syntax_source()
             },
             limits,
         )
@@ -421,13 +421,8 @@ pub(super) fn collect(
     {
         return Vec::new();
     }
-    let Ok(document) = RustSyntaxProvider::default().analyze(
-        SyntaxSource {
-            path: file.path,
-            text: file.source,
-        },
-        limits,
-    ) else {
+    let source = file.syntax_source();
+    let Ok(document) = RustSyntaxProvider::default().analyze(source, limits) else {
         return Vec::new();
     };
     let rows = document.syntax_elements();
@@ -603,8 +598,8 @@ pub(super) fn retain(
     file: &SelectedFile<'_>,
     symbols: Vec<Generated>,
     (declared, expansions): (
-        &mut BTreeMap<String, SymbolFqdn>,
-        &mut BTreeMap<SymbolFqdn, RustMacroExpansion>,
+        &mut BTreeMap<String, SymbolAddress>,
+        &mut BTreeMap<SymbolAddress, RustMacroExpansion>,
     ),
 ) -> Vec<SyntaxSymbol> {
     let written = file
@@ -632,9 +627,11 @@ pub(super) fn retain(
         let mut module = namespace.to_vec();
         module.extend(names.by_ref().take(depth));
         let path = SymbolPath::declaration(module, names.collect());
-        if let Ok(identity) =
-            SymbolFqdn::new(input.namespace().clone(), file.syntax.language(), &path)
-        {
+        if let Ok(identity) = crate::PackageAnalyzer::symbol_address(
+            &(input.namespace().clone()),
+            file.syntax.language(),
+            &path,
+        ) {
             expansions.insert(
                 identity.clone(),
                 RustMacroExpansion {

@@ -23,7 +23,7 @@ enum Name<'source> {
     Refused,
     Declared(Target<'source>),
     /// A declaration of a dependency or the standard library.
-    External(rift_protocol::identity::SymbolFqdn),
+    External(super::super::external::ExternalTarget),
 }
 
 impl Name<'_> {
@@ -813,7 +813,7 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         range: ByteRange,
-        target: rift_protocol::identity::SymbolFqdn,
+        target: super::super::external::ExternalTarget,
     ) -> Option<ExternalOccurrence> {
         let mut external = Self::external_site(file, range, range, ReferenceRole::Read, target)?;
         external.edge_from = file

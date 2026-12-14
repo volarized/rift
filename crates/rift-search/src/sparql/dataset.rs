@@ -5,8 +5,11 @@ use oxrdf::{
     BlankNode, Dataset, Graph, GraphNameRef, Literal, NamedNode, NamedOrBlankNode, Term, Triple,
 };
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{NAMESPACE_URI_PREFIX, SymbolAddressNamespace, SymbolNamespace};
-use rift_protocol::read::{Language, SourceUnitId, SymbolFqdn, TextRange};
+use rift_protocol::identity::{
+    NAMESPACE_URI_PREFIX, SourceAddress, SymbolAddressNamespace, SymbolNamespace,
+};
+use rift_protocol::read::{Language, SymbolAddress as LogicalSymbolAddress, TextRange};
+use rift_protocol::source_bytes::{SourceContent, SourceRead};
 use sha2::{Digest as _, Sha256};
 
 use super::limits::GraphLimits;
@@ -20,8 +23,8 @@ pub use flows::QueryFlows;
 
 /// IRI prefix of a symbol FQDN.
 const SYMBOL_PREFIX: &str = "rift://symbol/";
-/// IRI prefix of a source unit identity.
-const SOURCE_UNIT_PREFIX: &str = "rift://source/";
+/// IRI prefix of a source file address.
+const SOURCE_UNIT_PREFIX: &str = rift_protocol::identity::SOURCE_ADDRESS_PREFIX;
 /// IRI prefix of a revision identity.
 const REVISION_PREFIX: &str = "rift://revision/";
 /// IRI prefix of a git commit revision, which the dataset also types `Commit`.
@@ -62,7 +65,7 @@ pub enum SyntaxAddress<'a> {
     /// A syntax element inside a symbol contribution.
     Contribution {
         /// The symbol the contribution belongs to.
-        symbol: &'a SymbolFqdn,
+        symbol: &'a LogicalSymbolAddress,
         /// The contribution's item extent.
         span: SyntaxLocation<'a>,
         /// The revision at which the contribution was read.
@@ -73,7 +76,7 @@ pub enum SyntaxAddress<'a> {
     /// A syntax element outside every declaration, such as a file's outermost syntax element.
     Unit {
         /// The source unit holding it.
-        unit: &'a SourceUnitId,
+        unit: &'a SourceAddress,
         /// The syntax element's preorder position among the unit's syntax elements outside every declaration.
         index: u64,
     },
@@ -83,7 +86,7 @@ pub enum SyntaxAddress<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct SyntaxLocation<'a> {
     /// The source unit holding the syntax element.
-    pub unit: &'a SourceUnitId,
+    pub unit: &'a SourceAddress,
     /// The syntax element's bytes in that unit.
     pub range: &'a TextRange,
 }
@@ -149,9 +152,9 @@ pub enum HistoryEvent {
 
 /// The address of a logical symbol in one captured publication.
 #[derive(Clone, Copy, Debug)]
-pub enum SymbolAddress<'a> {
+pub enum SymbolNode<'a> {
     /// An established canonical symbol address.
-    Established(&'a SymbolFqdn),
+    Established(&'a LogicalSymbolAddress),
     /// The original contribution of a symbol without an established identity.
     Unestablished(&'a rift_core::ContributionReference),
 }
@@ -163,7 +166,7 @@ pub enum GraphFact<'a> {
     /// A symbol with its kind and language.
     Symbol {
         /// The symbol FQDN.
-        symbol: &'a SymbolFqdn,
+        symbol: &'a LogicalSymbolAddress,
         /// The declaration kind.
         kind: &'a str,
         /// The symbol's language.
@@ -172,7 +175,7 @@ pub enum GraphFact<'a> {
     /// The portable presentation of a captured logical symbol.
     SymbolDetails {
         /// The symbol's address in this selection.
-        address: SymbolAddress<'a>,
+        address: SymbolNode<'a>,
         /// The symbol's name, as written in source.
         name: &'a str,
         /// The declaration kind.
@@ -187,16 +190,16 @@ pub enum GraphFact<'a> {
     /// An edge between two symbols.
     Relation {
         /// The edge's source symbol.
-        source: &'a SymbolFqdn,
+        source: &'a LogicalSymbolAddress,
         /// What the edge states.
         relation: SymbolRelation,
         /// The edge's target symbol.
-        target: &'a SymbolFqdn,
+        target: &'a LogicalSymbolAddress,
     },
     /// A syntax element that uses a symbol.
     Usage {
         /// The used symbol.
-        symbol: &'a SymbolFqdn,
+        symbol: &'a LogicalSymbolAddress,
         /// The syntax element using it.
         syntax_element: SyntaxAddress<'a>,
     },
@@ -214,7 +217,7 @@ pub enum GraphFact<'a> {
     /// A revision's effect on a symbol.
     History {
         /// The symbol.
-        symbol: &'a SymbolFqdn,
+        symbol: &'a LogicalSymbolAddress,
         /// What the revision did.
         event: HistoryEvent,
         /// The revision.
@@ -223,9 +226,9 @@ pub enum GraphFact<'a> {
     /// Two symbols changed in the same commits.
     CoChange {
         /// One symbol.
-        symbol: &'a SymbolFqdn,
+        symbol: &'a LogicalSymbolAddress,
         /// The symbol it changed with.
-        other: &'a SymbolFqdn,
+        other: &'a LogicalSymbolAddress,
         /// How many commits changed both.
         commit_count: u64,
     },
@@ -370,40 +373,82 @@ impl GraphDatasetBuilder {
         Ok(())
     }
 
-    /// Adds one syntax element from the existing revision-pinned syntax read.
+    /// Adds the syntax elements a source read places in one contribution of `symbol`, numbered in
+    /// pre-order from the contribution's own element at 0.
     ///
     /// # Errors
-    /// Returns a graph admission refusal for an invalid or oversized syntax element.
-    pub fn insert_declared_syntax_element(
+    /// Returns `search_coverage_unavailable` when the read carries no text or syntax, or no element
+    /// spans the contribution, and a graph admission refusal for an oversized element.
+    pub fn insert_contribution_syntax(
         &mut self,
-        symbol: &SymbolFqdn,
+        symbol: &LogicalSymbolAddress,
         revision: &RevisionIri,
-        syntax_element: &rift_protocol::read::SyntaxElement,
+        contribution: SyntaxLocation<'_>,
+        read: &SourceRead,
         include_source: bool,
     ) -> Result<(), RiftError> {
-        let Some(contribution) = &syntax_element.contribution else {
-            return Ok(());
+        let unavailable = || {
+            errors::server::search_coverage_unavailable()
+                .operation("source syntax")
+                .error()
         };
+        let [SourceContent::Text { uri, text, .. }] = read.contents.as_slice() else {
+            return Err(unavailable());
+        };
+        let offset = uri.range().map_or(0, |range| range.start);
+        let held = read
+            .syntax
+            .as_deref()
+            .ok_or_else(unavailable)?
+            .iter()
+            .filter(|element| {
+                element
+                    .contribution
+                    .as_ref()
+                    .and_then(SourceAddress::range)
+                    .is_some_and(|range| range == contribution.range)
+            })
+            .collect::<Vec<_>>();
+        if held
+            .first()
+            .is_none_or(|root| &root.range != contribution.range)
+        {
+            return Err(unavailable());
+        }
         let address = |index| SyntaxAddress::Contribution {
             symbol,
-            span: SyntaxLocation {
-                unit: &contribution.unit,
-                range: &contribution.range,
-            },
+            span: contribution,
             revision,
             index,
         };
-        self.insert(GraphFact::SyntaxElement(SyntaxFact {
-            address: address(syntax_element.index),
-            kind: &syntax_element.kind.0,
-            language: &syntax_element.language,
-            parent: syntax_element.parent.map(address),
-            location: Some(SyntaxLocation {
-                unit: &syntax_element.unit,
-                range: &syntax_element.range,
-            }),
-            source: include_source.then_some(syntax_element.source.as_str()),
-        }))
+        let mut positions = std::collections::BTreeMap::new();
+        for (position, element) in (0_u64..).zip(&held) {
+            let source = element
+                .range
+                .start
+                .checked_sub(offset)
+                .zip(element.range.end.checked_sub(offset))
+                .and_then(|(start, end)| {
+                    text.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
+                })
+                .ok_or_else(unavailable)?;
+            let parent = element
+                .parent
+                .and_then(|parent| positions.get(&parent).copied());
+            positions.insert(element.index, position);
+            self.insert(GraphFact::SyntaxElement(SyntaxFact {
+                address: address(position),
+                kind: &element.kind.0,
+                language: &element.language,
+                parent: parent.map(address),
+                location: Some(SyntaxLocation {
+                    unit: contribution.unit,
+                    range: &element.range,
+                }),
+                source: include_source.then_some(source),
+            }))?;
+        }
+        Ok(())
     }
 
     /// Adds the item extent and optional excerpt of a captured contribution.
@@ -412,7 +457,7 @@ impl GraphDatasetBuilder {
     /// Returns an identity or graph admission refusal.
     pub fn insert_contribution_excerpt(
         &mut self,
-        id: &SymbolFqdn,
+        id: &LogicalSymbolAddress,
         revision: &RevisionIri,
         location: SyntaxLocation<'_>,
         source: Option<&str>,
@@ -501,8 +546,8 @@ impl GraphFact<'_> {
                 revision,
             } => {
                 let subject: NamedOrBlankNode = match address {
-                    SymbolAddress::Established(symbol) => out.symbol(symbol)?.into(),
-                    SymbolAddress::Unestablished(reference) => out
+                    SymbolNode::Established(symbol) => out.symbol(symbol)?.into(),
+                    SymbolNode::Unestablished(reference) => out
                         .typed(
                             content_blank_node(&[
                                 "symbol",
@@ -656,8 +701,8 @@ impl TripleWriter {
         resource
     }
 
-    fn unit(&mut self, unit: &SourceUnitId) -> Result<NamedNode, RiftError> {
-        let iri = identity_iri(&unit.0, SOURCE_UNIT_PREFIX)?;
+    fn unit(&mut self, unit: &SourceAddress) -> Result<NamedNode, RiftError> {
+        let iri = identity_iri(unit.as_str(), SOURCE_UNIT_PREFIX)?;
         Ok(self.typed(iri, VocabularyClass::SourceUnit))
     }
 
@@ -679,7 +724,7 @@ impl TripleWriter {
         Ok(self.typed(iri, VocabularyClass::Namespace))
     }
 
-    fn symbol(&mut self, symbol: &SymbolFqdn) -> Result<NamedNode, RiftError> {
+    fn symbol(&mut self, symbol: &LogicalSymbolAddress) -> Result<NamedNode, RiftError> {
         let iri = identity_iri(symbol.as_str(), SYMBOL_PREFIX)?;
         Ok(self.typed(iri, VocabularyClass::Symbol))
     }
@@ -742,7 +787,7 @@ impl TripleWriter {
     fn location(
         &mut self,
         subject: &BlankNode,
-        unit: &SourceUnitId,
+        unit: &SourceAddress,
         range: &TextRange,
     ) -> Result<(), RiftError> {
         self.location_with(subject, Property::Range, unit, range)
@@ -752,7 +797,7 @@ impl TripleWriter {
         &mut self,
         subject: &BlankNode,
         property: Property,
-        unit: &SourceUnitId,
+        unit: &SourceAddress,
         range: &TextRange,
     ) -> Result<(), RiftError> {
         let unit = self.unit(unit)?;

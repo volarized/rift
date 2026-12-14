@@ -40,6 +40,10 @@ pub enum QueryLanguage {
     }
 ]))]
 pub struct QueryParams {
+    /// Source owner selected independently of the query's symbol addresses.
+    #[serde(default, deserialize_with = "crate::identity::deserialize_mcp_context")]
+    #[schemars(with = "crate::identity::SymbolNamespace<crate::identity::KnownRegistry>")]
+    pub context: crate::identity::SymbolNamespace,
     /// Optional sections to attach to the query result. Omitted adds none.
     #[serde(
         default,
@@ -140,6 +144,7 @@ fn default_max_results() -> u64 {
 impl Default for QueryParams {
     fn default() -> Self {
         Self {
+            context: crate::identity::SymbolNamespace::Local,
             query: String::new(),
             include: QueryInclude::default(),
             language: QueryLanguage::default(),

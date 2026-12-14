@@ -22,6 +22,7 @@ async fn answer(client: &Client, query: &str) -> TestResult<Value> {
 
 async fn answer_with_warnings(client: &Client, query: &str) -> TestResult<(Value, Vec<Value>)> {
     let params = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         query: query.to_owned(),
         max_results: 100,
         ..QueryParams::default()
@@ -104,23 +105,23 @@ async fn test_rust_edges_name_crates_and_the_standard_library() -> TestResult {
     ];
     let (_directory, client, task) = served_workspace(&files, None).await?;
     captured_seed(&client, "encode", "src/lib.rs").await?;
-    let display = "rift://symbol/stdlib/rust/~/rust/std/fmt#Display";
-    let to_string = "rift://symbol/cargo/serde_json/~/rust/serde_json#to_string";
+    let display = "rift://symbol/rust/std/fmt#Display";
+    let to_string = "rift://symbol/rust/serde_json#to_string";
     for (seed, predicate, expected) in [
         ("fixture#Task", "implements", display),
         ("fixture#encode", "calls", to_string),
         (
             "fixture#build",
             "calls",
-            "rift://symbol/stdlib/rust/~/rust/alloc/vec#Vec/new",
+            "rift://symbol/rust/alloc/vec#Vec/new",
         ),
         (
             "fixture/globbed",
             "imports",
-            "rift://symbol/cargo/serde_json/~/rust/serde_json",
+            "rift://symbol/rust/serde_json",
         ),
     ] {
-        let seed = format!("rift://symbol/local/~/rust/{seed}");
+        let seed = format!("rift://symbol/rust/{seed}");
         assert_edges(&client, &seed, predicate, &[expected]).await?;
     }
     let (inventory, warnings) =
@@ -132,7 +133,7 @@ async fn test_rust_edges_name_crates_and_the_standard_library() -> TestResult {
     assert!(warns_of(&warnings, "calls"), "{warnings:?}");
     let under = answer(
         &client,
-        "ASK { <rift://symbol/local/~/rust/fixture/globbed#under> :calls ?to }",
+        "ASK { <rift://symbol/rust/fixture/globbed#under> :calls ?to }",
     )
     .await?;
     assert_eq!(under["reason"], "no_results_found", "{under}");
@@ -156,36 +157,28 @@ async fn test_python_edges_name_distributions_and_builtins() -> TestResult {
     ];
     let (_directory, client, task) = served_workspace(&files, None).await?;
     captured_seed(&client, "encode", "app.py").await?;
-    let greet = "rift://symbol/pypi/greeting/~/python/greeting/core#greet";
-    let base = "rift://symbol/pypi/greeting/~/python/greeting/core#Base";
-    let join = "rift://symbol/stdlib/cpython/~/python/os/path#join";
+    let greet = "rift://symbol/python/greeting/core#greet";
+    let base = "rift://symbol/python/greeting/core#Base";
+    let join = "rift://symbol/python/os/path#join";
     let cases: [(&str, &str, &[&str]); 4] = [
         ("app#Child", "extends", &[base]),
         (
             "app#encode",
             "calls",
-            &[
-                greet,
-                join,
-                "rift://symbol/stdlib/cpython/~/python/builtins#len",
-            ],
+            &[greet, join, "rift://symbol/python/builtins#len"],
         ),
         ("app#encode", "hasType", &[base]),
-        (
-            "app#encode",
-            "reads",
-            &["rift://symbol/stdlib/cpython/~/python/os/path"],
-        ),
+        ("app#encode", "reads", &["rift://symbol/python/os/path"]),
     ];
     for (seed, predicate, expected) in cases {
-        let seed = format!("rift://symbol/local/~/python/{seed}");
+        let seed = format!("rift://symbol/python/{seed}");
         assert_edges(&client, &seed, predicate, expected).await?;
     }
     assert_edges(
         &client,
-        "rift://symbol/local/~/python/app",
+        "rift://symbol/python/app",
         "imports",
-        &[greet, base, "rift://symbol/stdlib/cpython/~/python/os/path"],
+        &[greet, base, "rift://symbol/python/os/path"],
     )
     .await?;
     client.cancel().await?;
@@ -214,13 +207,13 @@ async fn test_typescript_edges_name_packages_and_node_modules() -> TestResult {
     ];
     let (_directory, client, task) = served_workspace(&files, None).await?;
     captured_seed(&client, "encode", "src/app.ts").await?;
-    let zod = "rift://symbol/npm/zod/~/typescript/zod";
-    let read_file = "rift://symbol/stdlib/node/~/javascript/fs#readFileSync";
+    let zod = "rift://symbol/typescript/zod";
+    let read_file = "rift://symbol/javascript/fs#readFileSync";
     let types = format!("{zod}#ZodType");
     let cases: [(&str, &str, &[&str]); 4] = [
-        ("typescript/@file/src/app.ts#Shape", "implements", &[&types]),
+        ("typescript/src/app#Shape", "implements", &[&types]),
         (
-            "typescript/@file/src/app.ts#encode",
+            "typescript/src/app#encode",
             "calls",
             &[
                 &format!("{zod}#z/string"),
@@ -228,9 +221,9 @@ async fn test_typescript_edges_name_packages_and_node_modules() -> TestResult {
                 read_file,
             ],
         ),
-        ("javascript/@file/src/plain.mjs#load", "calls", &[read_file]),
+        ("javascript/src/plain#load", "calls", &[read_file]),
         (
-            "typescript/@file/src/app.ts",
+            "typescript/src/app",
             "imports",
             &[
                 zod,
@@ -242,7 +235,7 @@ async fn test_typescript_edges_name_packages_and_node_modules() -> TestResult {
         ),
     ];
     for (seed, predicate, expected) in cases {
-        let seed = format!("rift://symbol/local/~/{seed}");
+        let seed = format!("rift://symbol/{seed}");
         assert_edges(&client, &seed, predicate, expected).await?;
     }
     let (_, warnings) = answer_with_warnings(&client, "SELECT ?to { ?from :imports ?to }").await?;

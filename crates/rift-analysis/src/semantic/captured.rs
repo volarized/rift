@@ -67,7 +67,7 @@ impl AdmittedSources {
         &self,
         owner: &rift_protocol::identity::SymbolNamespace,
         file: &SelectedFile<'_>,
-    ) -> Option<Arc<BTreeMap<String, rift_protocol::identity::SymbolFqdn>>> {
+    ) -> Option<Arc<BTreeMap<String, rift_protocol::identity::SymbolAddress>>> {
         // An errorful document may need validation under the current syntax limits.
         if file.syntax.has_errors() || self.owner.as_ref() != Some(owner) {
             return None;
@@ -170,6 +170,7 @@ impl SourceAdmission {
             replay_facts: Some(document.syntax_facts()),
             replay_placement: Some(placement),
             replay_content: Some(document.source_content()),
+            identity: document.digest(),
         }
     }
 }
@@ -624,6 +625,7 @@ fn selected_sources<'source>(
         path: document.path(),
         source: document.source(),
         syntax: document.syntax(),
+        identity: document.digest(),
     };
     if input.files().len() == documents.len()
         && documents

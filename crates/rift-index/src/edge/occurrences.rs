@@ -7,7 +7,7 @@ use rift_analysis::EnclosingDefinitions;
 use rift_core::{ContributionReference, DeclarationBinding, ProviderId, SourceUnitId};
 use rift_protocol::{
     context::LocalContext,
-    identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolFqdn},
+    identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolAddress},
     index::StoredEdge,
     occurrence::{OccurrenceCandidate, OccurrenceOwner, OccurrenceTarget, StoredOccurrence},
     read::{EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, TextRange, TraversalDirection},
@@ -128,7 +128,7 @@ pub(crate) struct OccurrenceMembers {
     coordinates: Vec<Coordinate>,
     members: BTreeMap<Coordinate, Vec<usize>>,
     scopes: Owners,
-    by_owner: BTreeMap<SymbolFqdn, Vec<usize>>,
+    by_owner: BTreeMap<SymbolAddress, Vec<usize>>,
     by_reference: BTreeMap<ContributionReference, Vec<usize>>,
     locals: BTreeMap<Coordinate, Coordinate>,
 }
@@ -175,7 +175,7 @@ impl OccurrenceMembers {
             }
         }
         let mut members = BTreeMap::<Coordinate, Vec<usize>>::new();
-        let mut by_owner = BTreeMap::<SymbolFqdn, Vec<usize>>::new();
+        let mut by_owner = BTreeMap::<SymbolAddress, Vec<usize>>::new();
         let mut by_reference = BTreeMap::<ContributionReference, Vec<usize>>::new();
         for (position, contribution) in contributions.iter().enumerate() {
             members
@@ -245,7 +245,7 @@ impl OccurrenceMembers {
     }
 
     /// Positions of the contributions whose candidate owner is `fqdn`.
-    pub(crate) fn owned_by(&self, fqdn: &SymbolFqdn) -> &[usize] {
+    pub(crate) fn owned_by(&self, fqdn: &SymbolAddress) -> &[usize] {
         self.by_owner.get(fqdn).map_or(&[], Vec::as_slice)
     }
 
@@ -261,7 +261,7 @@ impl OccurrenceMembers {
     /// Positions of the owner a relation names: the ones enclosing `at` when any do, else its
     /// contributions in the unit of `at`, else all of them. A Rust module file names its module,
     /// whose contribution is the `mod` declaration in the parent file.
-    fn named(&self, owner: &SymbolFqdn, (unit, start, end): &Coordinate) -> Vec<usize> {
+    fn named(&self, owner: &SymbolAddress, (unit, start, end): &Coordinate) -> Vec<usize> {
         let named = self.owned_by(owner);
         let local = named
             .iter()
@@ -366,14 +366,21 @@ impl OccurrenceMembers {
         row: &StoredEdge,
         context: &LocalContext,
     ) -> Result<Option<Use>, SymbolUnavailableReason> {
-        let Some(unit) = row.occurrence.as_ref().and_then(span_coordinate) else {
+        let Some(unit) = row
+            .occurrence
+            .as_ref()
+            .and_then(|span| span_coordinate(span, context))
+        else {
             return Ok(None);
         };
         let mut owners = self.named(&row.from, &unit);
         if owners.is_empty() {
             owners = self.owning(&unit).to_vec();
         }
-        let target = row.target_source.as_ref().and_then(span_coordinate);
+        let target = row
+            .target_source
+            .as_ref()
+            .and_then(|span| span_coordinate(span, context));
         let targets = self.normalized_targets(
             &NormalizedTarget::Symbol(row.to.clone()),
             target.as_ref(),
@@ -593,9 +600,13 @@ fn number_use(
 }
 
 /// The coordinate of a span in a workspace unit, absent for another source.
-fn span_coordinate(span: &rift_protocol::read::SourceUnitSpan) -> Option<Coordinate> {
-    let unit = span.unit.0.parse::<SourceUnitId>().ok()?;
-    Some((unit, span.range.start, span.range.end))
+fn span_coordinate(
+    span: &rift_protocol::read::SourceUnitSpan,
+    context: &LocalContext,
+) -> Option<Coordinate> {
+    context.accept_source(&span.unit).ok()?;
+    let source = span.unit.with_range(span.range.clone()).ok()?;
+    local_coordinate(&source).ok().flatten()
 }
 
 fn coordinate(binding: &DeclarationBinding) -> Coordinate {

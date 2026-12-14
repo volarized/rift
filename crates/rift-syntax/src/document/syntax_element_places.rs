@@ -118,6 +118,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
+                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )

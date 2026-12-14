@@ -3,7 +3,7 @@
 use super::*;
 use rift_syntax::{RustGrammarSyntaxKind as K, RustSymbolKind};
 
-const ROOT: &str = "rift://symbol/cargo/neutral-enum-pair/~/rust/neutral_enum_pair";
+const ROOT: &str = "rift://symbol/rust/neutral_enum_pair";
 
 const MACRO: &str = r"macro_rules! define_pair {
     ($($variant:ident),+ $(,)?) => {

@@ -1717,6 +1717,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
+                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -1726,6 +1727,7 @@ mod tests {
             path: &path,
             source,
             syntax: &facts,
+            identity: rift_core::FileDigest::of(source.as_bytes()),
         };
         let tokens = Tokens::new(&file, None).expect("original complete source ranges");
         check(&tokens);
@@ -2010,6 +2012,7 @@ mod tests {
                     SyntaxSource {
                         path: &path,
                         text: source,
+                        identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                     },
                     SyntaxLimits::default(),
                 )
@@ -2019,6 +2022,7 @@ mod tests {
                 path: &path,
                 source,
                 syntax: &facts,
+                identity: rift_core::FileDigest::of(source.as_bytes()),
             };
             let allowed = Tokens::new(&file, None).is_some_and(|tokens| {
                 let (range, _, _) = facts

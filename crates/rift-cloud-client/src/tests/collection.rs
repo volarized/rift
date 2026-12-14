@@ -14,7 +14,7 @@ async fn test_collection_documentation_source_uses_smaller_configured_and_advert
         .supported_features
         .push("documentation_search".to_owned());
     capabilities.documentation_revision = Some("0123abcd".to_owned());
-    let owner = json!({"source":{"kind":"package","unit":"rift://source/cargo/demo/~/README.md"}});
+    let owner = json!({"source":{"kind":"package","unit":"rift://source?namespace=cargo&package=demo&path=README.md"}});
     let mut value = search_page_json("demo", None, "analyzer-v1", "first");
     value["documentation_revision"] = json!("0123abcd");
     value["items"] = json!([{
@@ -68,7 +68,7 @@ async fn test_collection_documentation_source_uses_smaller_configured_and_advert
     value["declarations"] = json!([]);
     let request = symbol_request();
     value["documentation"] = json!({
-        "documentation_revision": "0123abcd", "truncated": false,
+        "documentation_revision": "0123abcd",
         "references": [{"reference": {"identity": "5".repeat(64), "block": "1".repeat(64),
             "target": request.fqdn, "evidence": "unique_name", "authored": "demo", "range": {"start": 1, "end": 5}},
             "documentation": documentation, "excerpt": "guide"}]

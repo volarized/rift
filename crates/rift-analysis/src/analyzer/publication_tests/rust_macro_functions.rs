@@ -4,7 +4,7 @@ use super::*;
 use rift_protocol::read::{EdgeKind, ExtensionKey, SymbolKind};
 use rift_syntax::{RustGrammarSyntaxKind as K, RustSymbolKind};
 
-const ROOT: &str = "rift://symbol/cargo/neutral-callbacks/~/rust/neutral_callbacks";
+const ROOT: &str = "rift://symbol/rust/neutral_callbacks";
 const PRELUDE: &str = "extern crate proc_macro;\nuse proc_macro::TokenStream;\n";
 
 fn analyze(source: &str) -> PackagePublication {
@@ -64,12 +64,12 @@ fn assert_function(
         .filter(|row| row.kind.0 == RustSymbolKind::FUNCTION)
         .map(|row| {
             (
-                row.fqdn.as_ref().map(SymbolFqdn::as_str),
+                row.fqdn.as_ref().map(SymbolAddress::as_str),
                 row.name.as_str(),
                 row.kind.0.as_str(),
                 row.kinds.clone(),
                 row.visibility.as_deref(),
-                row.container.as_ref().map(SymbolFqdn::as_str),
+                row.container.as_ref().map(SymbolAddress::as_str),
             )
         })
         .collect::<Vec<_>>();

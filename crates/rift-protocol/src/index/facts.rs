@@ -62,8 +62,17 @@ impl PackagePublication {
                 .iter()
                 .any(|coverage| &coverage.language == language && coverage.covers(kind, producer))
         };
+        let units = self
+            .units
+            .iter()
+            .map(|unit| (&unit.unit, unit))
+            .collect::<BTreeMap<_, _>>();
         for edge in &self.edges {
-            let language = edge.from.language();
+            let language = edge
+                .occurrence
+                .as_ref()
+                .and_then(|span| units.get(&span.unit))
+                .map_or_else(|| edge.from.language(), |unit| unit.language.clone());
             if !covered(&language, FactKind::Edges, edge.producer.as_ref()) {
                 return Err(FactViolation::Uncovered.error("edges"));
             }
@@ -75,11 +84,6 @@ impl PackagePublication {
                 return Err(FactViolation::Target.error("edges.target"));
             }
         }
-        let units = self
-            .units
-            .iter()
-            .map(|unit| (&unit.unit, unit))
-            .collect::<BTreeMap<_, _>>();
         for pair in self.occurrences.windows(2) {
             if !pair[0].stored_order(&pair[1]).is_lt() {
                 return Err(FactViolation::Order.error("occurrences"));

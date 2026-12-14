@@ -5,7 +5,7 @@
 use crate::dependencies::RequestedPackage;
 use crate::read::{
     CommitAuthor, Edge, EdgeKind, Language, PAGE_DEFAULT, PAGE_LIMIT_MAX, Pagination, ProjectPath,
-    ReadWarning, RevisionId, SearchScope, SourceUnitId, Symbol, SymbolFqdn, SymbolVersionKind,
+    ReadWarning, RevisionId, SearchScope, SourceAddress, Symbol, SymbolAddress, SymbolVersionKind,
     TextRange,
 };
 use crate::schema;
@@ -223,7 +223,7 @@ pub struct SearchHit {
     /// declaration, or a `pattern` match. A hit in a file carries exactly one of `path` and
     /// `unit`; a commit hit carries neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<SourceUnitId>,
+    pub unit: Option<SourceAddress>,
     /// Shortest edge path to this hit, present when a traversal reached it,
     /// including a hit also matched lexically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,25 +279,14 @@ pub enum SearchHitTarget {
     },
 }
 
-/// Most bytes of a commit message one [`CommitHit`] carries; a longer message is cut at
-/// the last character boundary within the bound.
-pub const COMMIT_MESSAGE_BYTES_MAX: usize = 4_096;
-
-/// Most changed paths one [`CommitHit`] lists.
-pub const COMMIT_PATHS_MAX: usize = 32;
-
 /// One commit whose message matched a commit search, as the history store holds it.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommitHit {
     /// The commit id, as the workspace's version control spells it.
     pub revision: RevisionId,
-    /// The commit message, cut at `COMMIT_MESSAGE_BYTES_MAX` bytes on a character boundary.
-    #[schemars(length(max = COMMIT_MESSAGE_BYTES_MAX))]
+    /// The full commit message.
     pub message: String,
-    /// Whether the message ran past `COMMIT_MESSAGE_BYTES_MAX` bytes, so `message` holds
-    /// its first bytes alone.
-    pub message_truncated: bool,
     /// Who authored the commit, as the version control records it.
     pub author: CommitAuthor,
     /// When the commit was committed, as RFC 3339 date-time carrying the recorded offset:
@@ -305,12 +294,9 @@ pub struct CommitHit {
     #[schemars(length(max = 64))]
     pub timestamp: String,
     /// The paths the commit changed against the commit it was compared with, in path order,
-    /// at most `COMMIT_PATHS_MAX`. A path `[source]` leaves out of the index, or a lockfile
+    /// excluding a path `[source]` leaves out of the index, or a lockfile
     /// `[search.text] excluded_lockfiles` names, is not listed.
-    #[schemars(length(max = COMMIT_PATHS_MAX))]
     pub paths: Vec<ProjectPath>,
-    /// Whether the commit changed more paths than `paths` lists.
-    pub paths_truncated: bool,
 }
 
 /// Most characters one search `pattern` may hold, the unit the schema's `maxLength`
@@ -475,7 +461,7 @@ impl SearchInclude {
     {
         "target": "symbol",
         "traversal": {
-            "seed": "rift://symbol/local/~/rust/rift_server/read#ReadService",
+            "seed": "rift://symbol/rust/rift_server/read#ReadService",
             "direction": "in",
             "depth": 2,
             "kinds": [
@@ -487,7 +473,7 @@ impl SearchInclude {
     {
         "target": "symbol",
         "traversal": {
-            "seed": "rift://symbol/local/~/rust/rift_server/engine_read#resolve_symbol_callees",
+            "seed": "rift://symbol/rust/rift_server/engine_read#resolve_symbol_callees",
             "direction": "out",
             "kinds": [
                 "calls"
@@ -706,7 +692,7 @@ pub enum SearchParamsTarget {
                 "hit": {
                     "target": "symbol",
                     "symbol": {
-                        "fqdn": "rift://symbol/local/~/rust/app/config#load_config",
+                        "fqdn": "rift://symbol/rust/app/config#load_config",
                         "language": "rust",
                         "name": "load_config",
                         "kind": "function",
@@ -735,7 +721,7 @@ pub enum SearchParamsTarget {
                                             "start": 42,
                                             "end": 48
                                         },
-                                        "symbol": "rift://symbol/local/~/rust/app/config#Config"
+                                        "symbol": "rift://symbol/rust/app/config#Config"
                                     }
                                 ],
                                 "language": "rust",
@@ -822,7 +808,7 @@ pub enum SearchParamsTarget {
                     "commit": {
                         "revision": "9c1d4e7a2b8f03d5e6a1c4b7d9e2f0a3b5c8d1e4",
                         "message": "Bound comparisons at 512 changed paths\n\nA comparison that reaches the bound answers from the paths that fit and warns change_truncated.\n",
-                        "message_truncated": false,
+
                         "author": {
                             "name": "Alice",
                             "email": "alice@example.com"
@@ -832,7 +818,7 @@ pub enum SearchParamsTarget {
                             "crates/rift-protocol/src/search.rs",
                             "crates/rift-server/src/change.rs"
                         ],
-                        "paths_truncated": false
+
                     }
                 }
             }
@@ -888,7 +874,7 @@ pub const SEARCH_TRAVERSAL_KINDS_MAX: usize = EdgeKind::VARIANTS.len();
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [
     {
-        "seed": "rift://symbol/local/~/rust/rift_server/read#ReadService",
+        "seed": "rift://symbol/rust/rift_server/read#ReadService",
         "direction": "in",
         "depth": 1
     }
@@ -896,7 +882,7 @@ pub const SEARCH_TRAVERSAL_KINDS_MAX: usize = EdgeKind::VARIANTS.len();
 pub struct SearchTraversal {
     /// The declaration the walk starts at. The seed itself is never a hit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed: Option<SymbolFqdn>,
+    pub seed: Option<SymbolAddress>,
     /// Which edges the walk follows from each visited symbol: `in` reaches the
     /// declarations referencing it, `out` the declarations it calls. Omitted, `in`.
     #[serde(default = "default_search_traversal_direction")]
@@ -916,7 +902,7 @@ pub struct SearchTraversal {
     /// path is the shortest one the walk found. A `to` the walk cannot reach within `depth`
     /// answers empty, not refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to: Option<SymbolFqdn>,
+    pub to: Option<SymbolAddress>,
 }
 
 fn default_search_traversal_direction() -> TraversalDirection {
@@ -1298,7 +1284,7 @@ mod tests {
     #[test]
     fn search_traversal_rejects_an_unknown_field() {
         let result: Result<SearchTraversal, _> = serde_json::from_value(json!({
-            "seed": "rift://symbol/local/~/rust/app#beacon",
+            "seed": "rift://symbol/rust/app#beacon",
             "intent": "trace"
         }));
         assert!(
@@ -1311,7 +1297,7 @@ mod tests {
     fn search_params_with_traversal_and_no_query_parses() {
         let params: SearchParams = serde_json::from_value(json!({
             "traversal": {
-                "seed": "rift://symbol/local/~/rust/app#beacon"
+                "seed": "rift://symbol/rust/app#beacon"
             }
         }))
         .expect("a traversal-only request must parse");

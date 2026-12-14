@@ -76,11 +76,7 @@ async fn travelled_identity(
     let id = row["hit"]["symbol"]["fqdn"]
         .as_str()
         .ok_or("travelled has an established identity")?;
-    let identity = rift_protocol::identity::SymbolFqdn::parse(id)?;
-    assert!(matches!(
-        identity.namespace(),
-        rift_protocol::identity::SymbolNamespace::Local
-    ));
+    rift_protocol::identity::SymbolAddress::parse(id)?;
     Ok(id.to_owned())
 }
 
