@@ -746,7 +746,7 @@ impl AcquiredGraph {
             if selected.is_some() {
                 return Ok(query_unavailable(SymbolUnavailableReason::NoResultsFound).into());
             }
-            dataset.publish_local_graph()?;
+            dataset.publish_local_graph();
         }
         let answer = evaluate_acquired_query(&dataset.build(), query, cancellation)?;
         let views = views.get().ok_or_else(retention_failure)?;
@@ -1142,7 +1142,7 @@ mod tests {
         let root = directory.path().canonicalize()?;
         let server =
             RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
-        let limits = GraphLimits::builder().triples_max(16).build()?;
+        let limits = GraphLimits::default();
         let query = GraphQuery::parse(
             "SELECT (COUNT(*) AS ?n) { ?target :usages ?usage }",
             &limits,

@@ -1,9 +1,7 @@
-//! The bounded in-memory dataset one graph query is evaluated over.
+//! The in-memory dataset one graph query is evaluated over.
 
 use oxrdf::vocab::rdf;
-use oxrdf::{
-    BlankNode, Dataset, Graph, GraphNameRef, Literal, NamedNode, NamedOrBlankNode, Term, Triple,
-};
+use oxrdf::{BlankNode, Dataset, GraphNameRef, Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 use rift_error::{RiftError, errors};
 use rift_protocol::identity::{NAMESPACE_URI_PREFIX, SymbolAddressNamespace, SymbolNamespace};
 use rift_protocol::read::{Language, SourceUnitId, SymbolFqdn, TextRange};
@@ -238,7 +236,7 @@ pub enum GraphFact<'a> {
     },
 }
 
-/// The bounded set of triples one graph query is evaluated over.
+/// The triples one graph query is evaluated over.
 #[derive(Debug)]
 pub struct GraphDataset {
     dataset: Dataset,
@@ -246,12 +244,11 @@ pub struct GraphDataset {
 }
 
 impl GraphDataset {
-    /// Starts an empty dataset bounded by `limits`.
+    /// Starts an empty dataset evaluated within `limits`.
     pub fn builder(limits: GraphLimits) -> GraphDatasetBuilder {
         GraphDatasetBuilder {
             dataset: Dataset::new(),
             limits,
-            literal_bytes: 0,
             edge_reifiers: std::collections::HashMap::new(),
         }
     }
@@ -262,7 +259,7 @@ impl GraphDataset {
         self.dataset.len()
     }
 
-    /// The bounds this dataset was built and is evaluated within.
+    /// The bounds this dataset is evaluated within.
     #[must_use]
     pub const fn limits(&self) -> &GraphLimits {
         &self.limits
@@ -287,13 +284,12 @@ impl GraphDataset {
     }
 }
 
-/// Accumulates [`GraphFact`]s within the triple and literal byte bounds.
+/// Accumulates [`GraphFact`]s.
 #[derive(Debug)]
 #[must_use]
 pub struct GraphDatasetBuilder {
     dataset: Dataset,
     limits: GraphLimits,
-    literal_bytes: usize,
     edge_reifiers: std::collections::HashMap<reified_edges::EdgeEvidence, usize>,
 }
 
@@ -333,41 +329,23 @@ impl GraphDatasetBuilder {
 
     /// Adds one fact's triples, all or none.
     ///
-    /// A triple the dataset already holds costs nothing, so repeating a fact is free.
+    /// A triple the dataset already holds is not added again, so repeating a fact is free.
     ///
     /// # Errors
     ///
-    /// - `graph_identity_invalid` when an identity is not an IRI of its expected form.
-    /// - `graph_dataset_limit` when the new triples would pass the triple or literal byte bound;
-    ///   the dataset then holds none of them.
+    /// Returns `graph_identity_invalid` when an identity is not an IRI of its expected form; the
+    /// dataset then holds none of the fact's triples.
     pub fn insert(&mut self, fact: GraphFact<'_>) -> Result<(), RiftError> {
         let mut written = TripleWriter::default();
         fact.write_triples(&mut written)?;
-        self.insert_triples(written.0, GraphNameRef::DefaultGraph)
+        self.insert_triples(written.0, GraphNameRef::DefaultGraph);
+        Ok(())
     }
 
-    fn insert_triples(
-        &mut self,
-        triples: Vec<Triple>,
-        graph: GraphNameRef<'_>,
-    ) -> Result<(), RiftError> {
-        let mut added = Graph::new();
+    fn insert_triples(&mut self, triples: Vec<Triple>, graph: GraphNameRef<'_>) {
         for triple in triples {
-            let held = self.dataset.contains(triple.as_ref().in_graph(graph));
-            if !held {
-                added.insert(triple);
-            }
+            self.dataset.insert(triple.as_ref().in_graph(graph));
         }
-        let literal_bytes = added
-            .iter()
-            .map(|triple| literal_bytes(&triple))
-            .sum::<usize>();
-        self.admit(added.len(), literal_bytes)?;
-        self.literal_bytes += literal_bytes;
-        for triple in &added {
-            self.dataset.insert(triple.in_graph(graph));
-        }
-        Ok(())
     }
 
     /// Adds one syntax element from the existing revision-pinned syntax read.
@@ -428,21 +406,19 @@ impl GraphDatasetBuilder {
         if let Some(source) = source {
             out.literal(&syntax_element, Property::Source, source);
         }
-        self.insert_triples(out.0, GraphNameRef::DefaultGraph)
+        self.insert_triples(out.0, GraphNameRef::DefaultGraph);
+        Ok(())
     }
 
     /// Publishes the default local facts under their named graph.
-    ///
-    /// # Errors
-    /// Refuses a named graph that exceeds the shared dataset bounds.
-    pub fn publish_local_graph(&mut self) -> Result<(), RiftError> {
+    pub fn publish_local_graph(&mut self) {
         let graph = NamedNode::new_unchecked(super::LOCAL_GRAPH);
         let triples = self
             .dataset
             .quads_for_graph_name(GraphNameRef::DefaultGraph)
             .map(|quad| Triple::new(quad.subject, quad.predicate, quad.object))
             .collect();
-        self.insert_triples(triples, (&graph).into())
+        self.insert_triples(triples, (&graph).into());
     }
 
     /// Accepts the dataset.
@@ -451,31 +427,6 @@ impl GraphDatasetBuilder {
         GraphDataset {
             dataset: self.dataset,
             limits: self.limits,
-        }
-    }
-
-    /// Refuses `triples` new triples carrying `literal_bytes` past either bound.
-    fn admit(&self, triples: usize, literal_bytes: usize) -> Result<(), RiftError> {
-        let required_triples = self.dataset.len().saturating_add(triples);
-        let required_bytes = self.literal_bytes.saturating_add(literal_bytes);
-        let crossed = [
-            ("triples", required_triples, self.limits.triples_max()),
-            (
-                "literal bytes",
-                required_bytes,
-                self.limits.literal_bytes_max(),
-            ),
-        ];
-        match crossed
-            .into_iter()
-            .find(|(_, required, limit)| required > limit)
-        {
-            Some((bound, required, limit)) => errors::search::graph_dataset_limit()
-                .bound(bound)
-                .limit(limit)
-                .required(required)
-                .fail(),
-            None => Ok(()),
         }
     }
 }
@@ -823,18 +774,6 @@ fn content_blank_node(parts: &[&str]) -> BlankNode {
         "b{}",
         data_encoding::HEXLOWER.encode(&digest.finalize())
     ))
-}
-
-/// The literal text bytes one triple carries.
-fn literal_bytes(triple: &Triple) -> usize {
-    let mut object = &triple.object;
-    loop {
-        match object {
-            Term::Literal(literal) => return literal.value().len(),
-            Term::NamedNode(_) | Term::BlankNode(_) => return 0,
-            Term::Triple(triple) => object = &triple.object,
-        }
-    }
 }
 
 /// Accepts `value` as an IRI under `prefix`.

@@ -14,7 +14,7 @@ impl GraphDatasetBuilder {
     /// The first row supplies evidence; each analysis retains its `:provider` fact.
     ///
     /// # Errors
-    /// Refuses an edge that exceeds the dataset bounds or fails its RDF projection.
+    /// Refuses an edge that fails its RDF projection.
     pub fn insert_edge(&mut self, edge: &rift_protocol::read::Edge) -> Result<(), RiftError> {
         let identity = serde_json::to_string(&(&edge.from, &edge.kind, &edge.to, &edge.occurrence))
             .map_err(|_| projection_failure())?;
@@ -35,12 +35,7 @@ impl GraphDatasetBuilder {
                 object.remove(field);
             }
             triples.push(class);
-            project_fields(
-                id.clone().into(),
-                fields,
-                &mut triples,
-                self.limits.triples_max(),
-            )?;
+            project_fields(id.clone().into(), fields, &mut triples)?;
         }
         for provider in &edge.providers {
             triples.push(Triple::new(
@@ -49,13 +44,14 @@ impl GraphDatasetBuilder {
                 Literal::from(provider.as_ref()),
             ));
         }
-        self.insert_triples(triples, oxrdf::GraphNameRef::DefaultGraph)
+        self.insert_triples(triples, oxrdf::GraphNameRef::DefaultGraph);
+        Ok(())
     }
 
     /// Adds the original producer rows to the graph selected by this service.
     ///
     /// # Errors
-    /// Refuses a result that exceeds the shared dataset bounds or fails its RDF projection.
+    /// Refuses a result that fails its RDF projection.
     pub fn insert_retrieval(
         &mut self,
         selection: &RetrievalSelection,
@@ -78,12 +74,7 @@ impl GraphDatasetBuilder {
                 Triple::new(id.clone(), vocabulary("index"), Literal::from(index)),
             ];
             let fields = serde_json::to_value(hit).map_err(|_| projection_failure())?;
-            project_fields(
-                id.clone().into(),
-                fields,
-                &mut triples,
-                self.limits.triples_max(),
-            )?;
+            project_fields(id.clone().into(), fields, &mut triples)?;
             if let Some(view) = &result.view {
                 let view_syntax_element = child(&id.clone().into(), "view", 0);
                 triples.push(Triple::new(
@@ -130,7 +121,7 @@ impl GraphDatasetBuilder {
                         vocabulary("Symbol"),
                     ));
                     let fields = serde_json::to_value(symbol).map_err(|_| projection_failure())?;
-                    project_fields(symbol_fqdn, fields, &mut triples, self.limits.triples_max())?;
+                    project_fields(symbol_fqdn, fields, &mut triples)?;
                 }
                 SearchHitTarget::Commit { commit } => {
                     let commit_id = named(&format!(
@@ -140,16 +131,11 @@ impl GraphDatasetBuilder {
                     ))?;
                     triples.push(Triple::new(id, vocabulary("commit"), commit_id.clone()));
                     let fields = serde_json::to_value(commit).map_err(|_| projection_failure())?;
-                    project_fields(
-                        commit_id.into(),
-                        fields,
-                        &mut triples,
-                        self.limits.triples_max(),
-                    )?;
+                    project_fields(commit_id.into(), fields, &mut triples)?;
                 }
                 _ => {}
             }
-            self.insert_triples(triples, (&selection.graph).into())?;
+            self.insert_triples(triples, (&selection.graph).into());
         }
         Ok(())
     }
@@ -159,7 +145,6 @@ fn project_fields(
     subject: NamedOrBlankNode,
     fields: Value,
     triples: &mut Vec<Triple>,
-    maximum: usize,
 ) -> Result<(), RiftError> {
     let mut pending = vec![(subject, fields)];
     while let Some((subject, value)) = pending.pop() {
@@ -195,7 +180,6 @@ fn project_fields(
                                 triples,
                             )?;
                         }
-                        check_size(triples.len(), pending.len(), maximum)?;
                     }
                 }
                 value => {
@@ -207,22 +191,9 @@ fn project_fields(
                         &mut pending,
                         triples,
                     )?;
-                    check_size(triples.len(), pending.len(), maximum)?;
                 }
             }
         }
-    }
-    Ok(())
-}
-
-fn check_size(triples: usize, pending: usize, maximum: usize) -> Result<(), RiftError> {
-    let required = triples.saturating_add(pending);
-    if required > maximum {
-        return errors::search::graph_dataset_limit()
-            .bound("retrieval triples")
-            .limit(maximum)
-            .required(required)
-            .fail();
     }
     Ok(())
 }

@@ -69,8 +69,7 @@ pub use inventory::{
 };
 pub use limits::{
     ALGEBRA_DEPTH_MAX, BRACKETS_MAX, COMPUTED_BYTES_MAX, EVALUATION_TIMEOUT, EXPRESSION_BYTES_MAX,
-    GraphLimits, GraphLimitsBuilder, LITERAL_BYTES_MAX, OPERATORS_MAX, PATTERNS_MAX,
-    QUERY_BYTES_MAX, TRIPLES_MAX,
+    GraphLimits, GraphLimitsBuilder, OPERATORS_MAX, PATTERNS_MAX, QUERY_BYTES_MAX,
 };
 pub use presentation::{QueryField, QueryPresentation};
 pub use query::GraphQuery;

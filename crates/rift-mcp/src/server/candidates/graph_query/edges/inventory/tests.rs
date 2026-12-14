@@ -2,6 +2,9 @@ use super::*;
 use rift_protocol::read::{SourceUnitId, SourceUnitSpan, TextRange};
 use rift_search::sparql::GraphLimits;
 
+/// Records an inventory read already holds before the tested admission.
+const RECORDS_HELD: usize = 100;
+
 #[test]
 fn engine_inventory_propagates_readiness_failures() {
     let error = EngineCoverage::default()
@@ -105,13 +108,13 @@ fn references() -> (SymbolFqdn, Vec<QueryOccurrence>) {
 fn reference_pairs_charge_each_caller_once() {
     let (target, occurrences) = references();
     let mut read = InventoryRead {
-        records: GraphLimits::default().triples_max() - 1,
+        records: RECORDS_HELD - 1,
         ..InventoryRead::default()
     };
     read.admit_references(&target, occurrences);
     assert_eq!(read.local_edges.len(), 1);
     assert_eq!(read.local.len(), 1);
-    assert_eq!(read.records, GraphLimits::default().triples_max());
+    assert_eq!(read.records, RECORDS_HELD);
 }
 
 #[test]
@@ -161,15 +164,14 @@ async fn package_calls_keep_all_records_before_naming()
     assert_eq!(calls.packages[0].1.len(), 1);
     calls.local.clear();
     calls.edges.clear();
-    let maximum = GraphLimits::default().triples_max();
     let mut read = InventoryRead {
-        records: maximum - 2,
+        records: RECORDS_HELD - 2,
         ..Default::default()
     };
     read.admit_calls(&seed, calls.clone(), true);
-    assert_eq!(read.records, maximum);
+    assert_eq!(read.records, RECORDS_HELD);
     read.admit_calls(&seed, calls.clone(), false);
-    assert_eq!(read.records, maximum + 2);
+    assert_eq!(read.records, RECORDS_HELD + 2);
     let (callee, occurrences) = calls.packages.pop().ok_or("package target")?;
     calls.name_package_call(
         &callee,
@@ -209,7 +211,7 @@ fn repeated_reference_provider_records_survive_inventory_collection() {
         })
         .collect();
     let mut read = InventoryRead {
-        records: GraphLimits::default().triples_max() - 1,
+        records: RECORDS_HELD - 1,
         ..InventoryRead::default()
     };
     let answer = rift_server::EngineInventory {
@@ -233,5 +235,5 @@ fn repeated_reference_provider_records_survive_inventory_collection() {
         .expect("every provider record");
     assert_eq!(read.edge_facts.len(), 2);
     assert_eq!(read.local.len(), 1);
-    assert_eq!(read.records, GraphLimits::default().triples_max() + 2);
+    assert_eq!(read.records, RECORDS_HELD + 2);
 }

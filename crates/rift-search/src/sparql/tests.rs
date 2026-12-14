@@ -354,11 +354,8 @@ fn edge_records_alone_select_the_captured_edge_inventory() {
 }
 
 #[test]
-fn reified_edge_preserves_the_plain_triple_bound() {
-    let limits = GraphLimits::builder()
-        .triples_max(3)
-        .build()
-        .expect("valid triple bound");
+fn reified_edge_adds_annotations_only_when_the_query_asks() {
+    let limits = GraphLimits::default();
     let plain = "SELECT ?caller { ?caller :calls ?target }";
     let plain = GraphQuery::parse(plain, &limits).expect("plain call query parses");
     assert!(plain.edge_reification().is_empty());
@@ -370,16 +367,15 @@ fn reified_edge_preserves_the_plain_triple_bound() {
     let revision = Revision::parse(RELEASE).expect("valid release");
     let edge = edge_use(MAIN, "static", 0);
     let mut graph = GraphDataset::builder(limits);
-    assert_eq!(
-        refusal(graph.insert_reified_edge(
+    graph
+        .insert_reified_edge(
             &edge,
             SymbolRelation::Calls,
             metadata.edge_reification(),
-            (None, Some(&revision))
-        )),
-        errors::search::graph_dataset_limit::SLUG,
-    );
-    assert!(graph.build().triples().is_empty());
+            (None, Some(&revision)),
+        )
+        .expect("an annotated call is inserted");
+    assert!(graph.build().triples().len() > 3);
     let mut graph = GraphDataset::builder(limits);
     graph
         .insert_reified_edge(
@@ -577,11 +573,7 @@ fn test_rdf12_triple_terms_preserve_nested_terms_and_literal_direction() {
 
 #[test]
 fn test_co_change_reifier_spends_one_triple_and_deduplicates() {
-    let limits = GraphLimits::builder()
-        .triples_max(5)
-        .build()
-        .expect("valid bound");
-    let mut dataset = GraphDataset::builder(limits);
+    let mut dataset = GraphDataset::builder(GraphLimits::default());
     let (main, parse) = (symbol(MAIN), symbol(PARSE));
     let fact = GraphFact::CoChange {
         symbol: &main,
@@ -647,23 +639,7 @@ fn test_graph_dataset_construct_and_describe_preserve_rdf_terms() {
 }
 
 #[test]
-fn test_graph_dataset_repeated_fact_costs_no_triples() {
-    let dataset = model(GraphLimits::default()).expect("model builds");
-    let count = dataset.triple_count();
-    let limits = GraphLimits::builder()
-        .triples_max(count)
-        .build()
-        .expect("nonzero");
-    let exact = model(limits).expect("a model of exactly the bound builds");
-    assert_eq!(
-        exact.triple_count(),
-        count,
-        "repeated syntax elements and types add no triple"
-    );
-}
-
-#[test]
-fn package_namespace_link_has_one_edge_and_two_types_within_the_graph_bound() {
+fn package_namespace_link_has_one_edge_and_two_types() {
     use rift_protocol::identity::SymbolNamespace;
 
     let package = SymbolNamespace::Package {
@@ -672,74 +648,10 @@ fn package_namespace_link_has_one_edge_and_two_types_within_the_graph_bound() {
         name: "@types/node".into(),
     };
     let fact = GraphFact::PackageNamespace(&package);
-    let bounds = |triples| {
-        GraphLimits::builder()
-            .triples_max(triples)
-            .build()
-            .expect("bounds")
-    };
-    let mut limited = GraphDataset::builder(bounds(2));
-    assert!(limited.insert(fact).is_err());
-    assert_eq!(limited.build().triple_count(), 0);
-
-    let mut accepted = GraphDataset::builder(bounds(3));
+    let mut accepted = GraphDataset::builder(GraphLimits::default());
     accepted.insert(fact).expect("package namespace link");
     accepted.insert(fact).expect("duplicate costs no triples");
     assert_eq!(accepted.build().triple_count(), 3);
-}
-
-#[test]
-fn test_graph_dataset_refuses_fact_past_triple_bound_without_partial_insert() {
-    let limits = GraphLimits::builder()
-        .triples_max(4)
-        .build()
-        .expect("nonzero");
-    let (main, parse) = (symbol(MAIN), symbol(PARSE));
-    let mut graph: GraphDatasetBuilder = GraphDataset::builder(limits);
-    let language = rust();
-    graph
-        .insert(GraphFact::Symbol {
-            symbol: &main,
-            kind: "function",
-            language: &language,
-        })
-        .expect("three triples fit");
-    let relation = GraphFact::Relation {
-        source: &main,
-        relation: SymbolRelation::Calls,
-        target: &parse,
-    };
-    let error = graph
-        .insert(relation)
-        .expect_err("two new triples pass four");
-    assert_eq!(error.slug(), errors::search::graph_dataset_limit::SLUG);
-    assert!(error.to_string().contains("needs 5 triples"), "{error}");
-    assert_eq!(
-        graph.build().triple_count(),
-        3,
-        "a refused fact inserts nothing"
-    );
-}
-
-#[test]
-fn test_graph_dataset_refuses_fact_past_literal_byte_bound() {
-    let limits = GraphLimits::builder()
-        .literal_bytes_max(8)
-        .build()
-        .expect("nonzero");
-    let main = symbol(MAIN);
-    let language = rust();
-    let mut graph = GraphDataset::builder(limits);
-    let fact = GraphFact::Symbol {
-        symbol: &main,
-        kind: "function",
-        language: &language,
-    };
-    let error = graph
-        .insert(fact)
-        .expect_err("twelve literal bytes pass eight");
-    assert_eq!(error.slug(), errors::search::graph_dataset_limit::SLUG);
-    assert!(error.to_string().contains("literal bytes"), "{error}");
 }
 
 #[test]

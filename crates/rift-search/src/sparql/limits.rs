@@ -1,4 +1,4 @@
-//! Bounds on one graph query: its text, its dataset, its answer, and its evaluation time.
+//! Bounds on one graph query: its text, its computed values, and its evaluation time.
 
 use std::time::Duration;
 
@@ -22,11 +22,6 @@ pub const PATTERNS_MAX: usize = 128;
 pub const EXPRESSION_BYTES_MAX: usize = 1024 * 1024;
 /// Default most bytes every computed string of one evaluation may hold together, 64 MiB.
 pub const COMPUTED_BYTES_MAX: usize = 64 * 1024 * 1024;
-/// Default most triples one dataset materializes. An in-memory dataset indexes each triple
-/// six ways, so 200,000 triples hold tens of MiB.
-pub const TRIPLES_MAX: usize = 200_000;
-/// Default most bytes of literal text one dataset holds, 32 MiB: syntax element source dominates it.
-pub const LITERAL_BYTES_MAX: usize = 32 * 1024 * 1024;
 /// Default evaluation time before the query is cancelled.
 pub const EVALUATION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -41,8 +36,6 @@ pub struct GraphLimits {
     algebra_depth_max: usize,
     expression_bytes_max: usize,
     computed_bytes_max: usize,
-    triples_max: usize,
-    literal_bytes_max: usize,
     evaluation_timeout: Duration,
 }
 
@@ -56,8 +49,6 @@ impl Default for GraphLimits {
             algebra_depth_max: ALGEBRA_DEPTH_MAX,
             expression_bytes_max: EXPRESSION_BYTES_MAX,
             computed_bytes_max: COMPUTED_BYTES_MAX,
-            triples_max: TRIPLES_MAX,
-            literal_bytes_max: LITERAL_BYTES_MAX,
             evaluation_timeout: EVALUATION_TIMEOUT,
         }
     }
@@ -111,18 +102,6 @@ impl GraphLimits {
     #[must_use]
     pub const fn computed_bytes_max(&self) -> usize {
         self.computed_bytes_max
-    }
-
-    /// Most triples one dataset materializes.
-    #[must_use]
-    pub const fn triples_max(&self) -> usize {
-        self.triples_max
-    }
-
-    /// Most bytes of literal text one dataset holds.
-    #[must_use]
-    pub const fn literal_bytes_max(&self) -> usize {
-        self.literal_bytes_max
     }
 
     /// Evaluation time before the query is cancelled.
@@ -182,18 +161,6 @@ impl GraphLimitsBuilder {
         self
     }
 
-    /// Sets the most triples one dataset materializes.
-    pub const fn triples_max(mut self, value: usize) -> Self {
-        self.limits.triples_max = value;
-        self
-    }
-
-    /// Sets the most bytes of literal text one dataset holds.
-    pub const fn literal_bytes_max(mut self, value: usize) -> Self {
-        self.limits.literal_bytes_max = value;
-        self
-    }
-
     /// Sets the evaluation time before the query is cancelled.
     pub const fn evaluation_timeout(mut self, value: Duration) -> Self {
         self.limits.evaluation_timeout = value;
@@ -216,8 +183,6 @@ impl GraphLimitsBuilder {
             ("algebra_depth_max", limits.algebra_depth_max),
             ("expression_bytes_max", limits.expression_bytes_max),
             ("computed_bytes_max", limits.computed_bytes_max),
-            ("triples_max", limits.triples_max),
-            ("literal_bytes_max", limits.literal_bytes_max),
         ];
         match counts.iter().find(|(_, value)| *value == 0) {
             Some((bound, _)) => errors::search::graph_limit_zero().bound(*bound).fail(),
@@ -241,8 +206,6 @@ mod tests {
             .algebra_depth_max(12)
             .expression_bytes_max(8)
             .computed_bytes_max(11)
-            .triples_max(2)
-            .literal_bytes_max(3)
             .evaluation_timeout(Duration::from_millis(6))
             .build()
             .expect("nonzero bounds are accepted");
@@ -255,11 +218,9 @@ mod tests {
                 limits.algebra_depth_max(),
                 limits.expression_bytes_max(),
                 limits.computed_bytes_max(),
-                limits.triples_max(),
-                limits.literal_bytes_max(),
                 limits.evaluation_timeout(),
             ),
-            (1, 7, 9, 10, 12, 8, 11, 2, 3, Duration::from_millis(6))
+            (1, 7, 9, 10, 12, 8, 11, Duration::from_millis(6))
         );
         assert_eq!(
             GraphLimits::builder().build().ok(),

@@ -75,7 +75,7 @@ impl GraphDatasetBuilder {
             out.0
                 .push(Triple::new(node, rdf::REIFIES, evidence.relation.clone()));
         }
-        self.insert_triples(out.0, GraphNameRef::DefaultGraph)?;
+        self.insert_triples(out.0, GraphNameRef::DefaultGraph);
         if annotated && known.is_none() {
             self.edge_reifiers.insert(evidence, ordinal);
         }
