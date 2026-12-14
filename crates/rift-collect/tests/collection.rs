@@ -495,7 +495,7 @@ async fn a_stale_target_digest_cannot_checkpoint_a_plausible_range() {
 }
 
 #[tokio::test]
-async fn recollecting_an_old_dependency_promotes_it_into_the_reuse_window() {
+async fn earlier_dependency_selections_remain_reusable() {
     let cache = CollectionCache::open(std::path::Path::new(":memory:"))
         .await
         .expect("open");
@@ -527,8 +527,8 @@ async fn recollecting_an_old_dependency_promotes_it_into_the_reuse_window() {
         Category::Calls,
     )
     .await
-    .expect("recollect original");
-    assert_eq!(stats.collected, 1);
+    .expect("reuse original dependency selection");
+    assert_eq!(stats.reused, 1);
     let (stats, _) = collect(
         &cache,
         &id,
@@ -543,7 +543,7 @@ async fn recollecting_an_old_dependency_promotes_it_into_the_reuse_window() {
 }
 
 #[test]
-fn inventory_rejects_duplicate_and_oversized_sources() {
+fn inventory_retains_large_sources_and_rejects_duplicates() {
     let id = unit("entry.py");
     let mut sources = Inventory::default();
     let source = CollectionSource::new(id.clone(), None, None, "entry.py".into(), "f()".into(), 7)
@@ -558,8 +558,8 @@ fn inventory_rejects_duplicate_and_oversized_sources() {
             .expect("admit");
     assert!(sources.insert(duplicate).is_err());
     assert!(CollectionSource::new(id.clone(), None, None, String::new(), "f()".into(), 0).is_err());
-    let too_long = " ".repeat(rift_collect::SOURCE_BYTES_MAX + 1);
-    assert!(CollectionSource::new(id, None, None, "entry.py".into(), too_long.into(), 0).is_err());
+    let too_long = " ".repeat((1 << 20) + 1);
+    assert!(CollectionSource::new(id, None, None, "entry.py".into(), too_long.into(), 0).is_ok());
     assert!(CollectionInput::new(&sources, &unit("other.py")).is_err());
 }
 
@@ -578,10 +578,6 @@ fn evidence_and_coverage_must_match_admitted_occurrences() {
     let invalid = [
         (Coverage::Unsupported, vec![syntax.clone()]),
         (Coverage::Complete, vec![syntax.clone(); 2]),
-        (
-            Coverage::Complete,
-            vec![syntax.clone(); rift_collect::OBSERVATIONS_MAX + 1],
-        ),
         (
             Coverage::Complete,
             vec![Observation {
@@ -646,21 +642,8 @@ async fn invalid_selection_runs_no_collector() {
             .is_err()
         );
     }
-    let oversized = producer(b"one", &[0; rift_collect::PRODUCER_CONTEXT_BYTES_MAX + 1]);
-    assert!(
-        collect(
-            &cache,
-            &oversized,
-            &mut worker,
-            &inputs,
-            &[unit("entry.py")],
-            Category::Calls
-        )
-        .await
-        .is_err()
-    );
     assert!(worker.requests.is_empty());
-    let exact = producer(b"one", &[0; rift_collect::PRODUCER_CONTEXT_BYTES_MAX]);
+    let exact = producer(b"one", &vec![0; 1 << 20]);
     let (stats, _) = collect(
         &cache,
         &exact,
@@ -670,7 +653,7 @@ async fn invalid_selection_runs_no_collector() {
         Category::Calls,
     )
     .await
-    .expect("exact context bound");
+    .expect("large resolver context");
     assert_eq!(stats.collected, 1);
     assert_eq!(worker.requests, [unit("entry.py")]);
 }
@@ -902,4 +885,25 @@ async fn partial_sources_warn_once_per_collection_run() {
     assert_eq!(stats.partial, 2);
     let records = logs.queued_records();
     assert_eq!(records.len(), 1);
+}
+
+#[test]
+fn admitted_batches_retain_every_distinct_observation() {
+    let sources = inventory(None, "entry.py");
+    let mut input = CollectionInput::new(&sources, &unit("entry.py")).expect("selection");
+    let batch = Batch {
+        bindings: None,
+        coverage: Coverage::Complete,
+        observations: (0..20_000)
+            .map(|id| Observation {
+                id: id.to_string(),
+                occurrence: ByteRange { start: 4, end: 7 },
+                enclosing: None,
+                evidence: Evidence::Syntax,
+                target: None,
+            })
+            .collect(),
+    };
+    input.validate(&batch).expect("all observations admitted");
+    assert_eq!(batch.observations.len(), 20_000);
 }

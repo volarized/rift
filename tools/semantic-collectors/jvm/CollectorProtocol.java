@@ -25,7 +25,6 @@ final class CollectorProtocol {
         .serializeNulls()
         .create();
 
-    private static final int MESSAGE_BYTES_MAX = 8 << 20;
     private static final int HEADER_BYTES_MAX = 4 << 10;
     private static final Pattern CONTENT_LENGTH = Pattern.compile("(?i)Content-Length: ([0-9]{1,8})\r\n");
     private static final String JSON_RPC = "2.0";
@@ -34,7 +33,7 @@ final class CollectorProtocol {
     private long supportId;
 
     record Source(String unit, String filename, String sha256, String text, String key) {}
-    record Extraction(Facts.Category category, Integer observationsMax, Source source) {}
+    record Extraction(Facts.Category category, Source source) {}
     record Request(String jsonrpc, JsonElement id, String method, Extraction params) {}
     private record Support(String unit) {}
     private record SupportRequest(String jsonrpc, String id, String method, Support params) {}
@@ -118,7 +117,7 @@ final class CollectorProtocol {
                     throw new IOException("invalid Content-Length header");
                 }
                 int length = Integer.parseInt(header.group(1));
-                if (length == 0 || length > MESSAGE_BYTES_MAX) {
+                if (length == 0) {
                     throw new IOException("invalid frame size");
                 }
                 return length;
@@ -128,7 +127,7 @@ final class CollectorProtocol {
     }
 
     private void send(Object message) throws IOException {
-        var body = new FrameBody();
+        var body = new ByteArrayOutputStream();
         try (var writer = new OutputStreamWriter(body, StandardCharsets.UTF_8)) {
             JSON.toJson(message, writer);
         }
@@ -137,23 +136,5 @@ final class CollectorProtocol {
         output.flush();
     }
 
-    private static final class FrameBody extends ByteArrayOutputStream {
-        @Override
-        public synchronized void write(int value) {
-            limit(1);
-            super.write(value);
-        }
 
-        @Override
-        public synchronized void write(byte[] bytes, int offset, int size) {
-            limit(size);
-            super.write(bytes, offset, size);
-        }
-
-        private void limit(int size) {
-            if (size > MESSAGE_BYTES_MAX - count) {
-                throw new IllegalArgumentException("response exceeds frame bound");
-            }
-        }
-    }
 }

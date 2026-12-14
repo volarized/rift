@@ -19,10 +19,6 @@ import java.util.TreeSet;
 import javax.lang.model.SourceVersion;
 
 public final class JvmCollector {
-    private static final int SOURCE_BYTES_MAX = 1 << 20;
-    private static final int SUPPORT_BYTES_MAX = 4 << 20;
-    private static final int SUPPORT_COUNT_MAX = 512;
-    private static final int OBSERVATIONS_MAX = 16_384;
 
     enum Coverage {
         @SerializedName("complete") COMPLETE,
@@ -92,9 +88,7 @@ public final class JvmCollector {
     }
 
     private Batch extract(CollectorProtocol.Extraction request) throws Exception {
-        Integer limit = request.observationsMax();
-        if (request.category() == null || limit == null
-            || limit < 0 || limit > OBSERVATIONS_MAX || request.source() == null) {
+        if (request.category() == null || request.source() == null) {
             throw new IOException("invalid extraction parameters");
         }
         var selected = request.source();
@@ -118,16 +112,11 @@ public final class JvmCollector {
         classpath.addAll(options.classpath());
         var libraries = List.copyOf(classpath);
         try (var staging = new Staging(Files.createTempDirectory("rift-jvm-"), language)) {
-            var input = AdmitSource.from(selected, language);
+            var input = AdmitSource.from(selected);
             staging.add(input, true);
-            int supportBytes = 0;
-            int supportCount = 0;
             boolean partial = false;
             for (String unit : supports) {
-                if (++supportCount > SUPPORT_COUNT_MAX) {
-                    partial = true;
-                    break;
-                }
+
                 var source = protocol.supportingSource(unit);
                 if (source == null) {
                     partial = true;
@@ -139,16 +128,12 @@ public final class JvmCollector {
                     continue;
                 }
 
-                var supporting = AdmitSource.from(source, language);
-                supportBytes += supporting.offsets().bytes();
-                if (supportBytes > SUPPORT_BYTES_MAX) {
-                    partial = true;
-                    break;
-                }
+                var supporting = AdmitSource.from(source);
+
                 staging.add(supporting, compilationSources.contains(unit));
             }
 
-            var facts = new Facts(request.category(), limit, staging.paths);
+            var facts = new Facts(request.category(), staging.paths);
             for (var artifact : scope.artifacts()) {
                 var linked = new ArrayList<Path>();
                 for (String unit : artifact.sources()) {
@@ -165,7 +150,7 @@ public final class JvmCollector {
                         var units = paths.stream().map(path -> staging.sources.get(facts.source(path)).source().unit()).toList();
                         var key = new KotlinBinaryCache.Key(scope, units, libraries);
                         return linkedKotlin.index(key, facts, staging.units, staging.sources.stream().map(AdmitSource::source).toList(), () -> {
-                            var compiled = new Facts(request.category(), limit, staging.paths);
+                            var compiled = new Facts(request.category(), staging.paths);
                             compiled.captureBinary = true;
                             kotlin.collect(compiled, paths, libraries, options.modulepath(), options.rootModules(), options.kotlinHome(),
                                 Files.createTempDirectory(staging.root, "linked-"), false, scope.kotlin(), List.of());
@@ -198,7 +183,7 @@ public final class JvmCollector {
     }
 
     private record AdmitSource(CollectorProtocol.Source source, String filename, SourceOffsets offsets) {
-        static AdmitSource from(CollectorProtocol.Source source, Language language) throws IOException {
+        static AdmitSource from(CollectorProtocol.Source source) throws IOException {
             String name = JvmCollector.filename(source);
             if (name.indexOf(':') >= 0 || name.chars().anyMatch(character -> character < 32)) {
                 throw new IOException("invalid compiler source filename");
@@ -207,9 +192,7 @@ public final class JvmCollector {
                 throw new IOException("missing source content or identity");
             }
             var offsets = new SourceOffsets(source.text(), Language.KOTLIN.matches(name));
-            if (offsets.bytes() > SOURCE_BYTES_MAX) {
-                throw new IOException("source exceeds its byte bound");
-            }
+
             return new AdmitSource(source, name, offsets);
         }
 
@@ -367,9 +350,7 @@ public final class JvmCollector {
             support.addAll(moduleSources);
             support.addAll(sourceModules.keySet());
             support.addAll(commonSources);
-            if (support.size() > SUPPORT_COUNT_MAX) {
-                throw new IllegalArgumentException("supporting source count exceeds its bound");
-            }
+
             return new Options(List.copyOf(classpath), List.copyOf(modulepath), List.copyOf(rootModules),
                 List.copyOf(support), Set.copyOf(moduleSources), Map.copyOf(sourceModules), Set.copyOf(commonSources),
                 kotlinHome, kotlinStdlib, javaModule, jvmContext);

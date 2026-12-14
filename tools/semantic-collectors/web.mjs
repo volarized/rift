@@ -6,8 +6,6 @@ import { resolve, dirname } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { serve, offsets } from "./javascript.mjs";
 
-const MAX_BYTES = 8 << 20;
-const MAX_FACTS = 100_000;
 const Language = Object.freeze({ Vue: "vue", Svelte: "svelte", Css: "css", TypeScript: "typescript", JavaScript: "javascript", Tailwind: "tailwind" });
 const Member = Object.freeze({ Default: "default", Instance: "<instance>", Setup: "setup", Render: "render" });
 const Directive = Object.freeze({ Import: "import" });
@@ -29,7 +27,6 @@ const typeChecker = (ts, ast) => {
 
 async function json(path) {
   const data = await readFile(path);
-  if (data.length > MAX_BYTES) throw new Error("build input exceeds byte bound");
   return JSON.parse(data);
 }
 
@@ -45,13 +42,12 @@ export function engines(entry) {
 
 /** Compile only selected files and their admitted stylesheet imports for one build revision. */
 export async function exportBuild(engine, manifest, build, root) {
-  if (!Number.isSafeInteger(build.revision) || build.revision < 1 || !build.id || manifest.sources.length > 512) {
-    throw new Error("invalid selected build or source bound");
+  if (!Number.isSafeInteger(build.revision) || build.revision < 1 || !build.id) {
+    throw new Error("invalid selected build");
   }
   const sources = new Map(manifest.sources.map(source => [resolve(root, source.path), source]));
   const loaded = new Map();
   let activeInputs;
-  let capturedBytes = 0;
   const load = async path => {
     path = resolve(path);
     activeInputs?.add(path);
@@ -59,22 +55,13 @@ export async function exportBuild(engine, manifest, build, root) {
     if (!loaded.has(path)) {
       const before = selectedStat(await stat(path, { bigint: true }));
       const text = await readFile(path, "utf8");
-      if (Buffer.byteLength(text) > MAX_BYTES) throw new Error("source exceeds byte bound");
       const after = selectedStat(await stat(path, { bigint: true }));
       if (before.some((value, index) => value !== after[index])) throw new Error("source changed during compilation");
-      capturedBytes += Buffer.byteLength(text);
-      if (capturedBytes > (64 << 20)) throw new Error("build source bytes exceeded");
       loaded.set(path, { ...sources.get(path), path, text, bytes: offsets(text), state: before });
     }
     return loaded.get(path);
   };
   const records = {};
-  let factBytes = 0;
-  const admitFact = value => {
-    factBytes += Buffer.byteLength(JSON.stringify(value));
-    if (factBytes > MAX_BYTES / 2) throw new Error("build fact byte bound exceeded");
-    return value;
-  };
   for (const [path, original] of sources) {
     original.path = path;
     if (original.selected === false) continue;
@@ -93,9 +80,8 @@ export async function exportBuild(engine, manifest, build, root) {
     const claims = [];
     const contribution = selected => ({ candidate: selected.candidate, symbol: selected.symbol, provider: "web", member: selected.candidate.member, source: selected.scope ?? selected.source });
     const claim = (category, kind, source, owner, target, kinds = [kind]) => {
-      if (claims.length === MAX_FACTS) throw new Error("compiler claim bound exceeded");
-      claims.push(admitFact({ category, occurrence: { source, key: `${kind}.${claims.length}`, owner, target, kind, kinds,
-        provider: "engine", provider_revision: build.revision, producer: { name: "web.compiler", revision: build.producer_revision }, derivation: "resolution" } }));
+      claims.push({ category, occurrence: { source, key: `${kind}.${claims.length}`, owner, target, kind, kinds,
+        provider: "engine", provider_revision: build.revision, producer: { name: "web.compiler", revision: build.producer_revision }, derivation: "resolution" } });
     };
     const target = (language, name, physical, scope, extra = {}, targetFile = source.filename) => ({
       candidate: { owner: `rift://symbol/local/~/${language}/${targetFile.replace(/\.[^.]+$/, "").split("/").map(fragment).join("/")}#${memberName(language, name)}`,
@@ -108,19 +94,16 @@ export async function exportBuild(engine, manifest, build, root) {
       const existing = anchors.get(key);
       if (existing && JSON.stringify(existing.target) !== JSON.stringify(selected)) throw new Error("compiler anchor has conflicting targets");
       if (!existing) {
-        if (declarations.length === MAX_FACTS) throw new Error("build fact bound exceeded");
-        const entry = admitFact({ unit, range: anchor, target: selected }); anchors.set(key, entry); declarations.push(entry);
+        const entry = { unit, range: anchor, target: selected }; anchors.set(key, entry); declarations.push(entry);
       }
     };
     const add = (category, occurrence, selected, anchor = occurrence, unit = source.unit) => {
-      if (observations.length === MAX_FACTS) throw new Error("build fact bound exceeded");
       bind(unit, anchor, selected);
-      observations.push(admitFact({ id: String(observations.length), category, occurrence, target: { unit, range: anchor }, evidence: "resolution" }));
+      observations.push({ id: String(observations.length), category, occurrence, target: { unit, range: anchor }, evidence: "resolution" });
     };
     const unresolvedClass = (start, end) => {
       if (!selection.tailwind) return;
-      if (observations.length === MAX_FACTS) throw new Error("build fact bound exceeded");
-      observations.push(admitFact({ id: String(observations.length), category: "references", occurrence: range(sourceBytes, start, end), target: null, evidence: "unresolved" }));
+      observations.push({ id: String(observations.length), category: "references", occurrence: range(sourceBytes, start, end), target: null, evidence: "unresolved" });
     };
     const authored = span => `${address}#${span.start}-${span.end}`;
     let styleBlocks = [];
@@ -239,8 +222,7 @@ export async function exportBuild(engine, manifest, build, root) {
           const generatedSource = `rift://source?namespace=local&key=${keyValue(key)}`;
           const mapped = originalOffset(node.name ?? node);
           if (node === entry || mapped === null || !scopeAt(mapped)) {
-            if (generatedFunctions.size === MAX_FACTS) throw new Error("generated scope bound exceeded");
-            const selected = admitFact(target(selection.language, Member.Default, generatedSource, generatedSource, { "component.generated": key }));
+            const selected = target(selection.language, Member.Default, generatedSource, generatedSource, { "component.generated": key });
             generatedFunctions.set(node, selected); owners.push(contribution(selected));
           }
         }
@@ -295,12 +277,10 @@ export async function exportBuild(engine, manifest, build, root) {
       if (defaultTarget) claim("imports", "exports", authored(fullSpan), componentOwner, defaultTarget, ["exports", "aliases"]);
       const pending = [hostAst];
       const seen = new WeakSet();
-      let visited = 0;
       while (pending.length) {
         const node = pending.pop();
         if (!node || typeof node !== "object" || seen.has(node)) continue;
         seen.add(node);
-        if (++visited > MAX_FACTS) throw new Error("component AST bound exceeded");
         if (selection.language === Language.Vue && node.type === 6 && node.name === "class" && node.value) {
           const written = node.value.loc.source;
           classValues.push({ text: node.value.content, start: node.value.loc.start.offset + (written.startsWith('"') || written.startsWith("'") ? 1 : 0) });
@@ -343,7 +323,6 @@ export async function exportBuild(engine, manifest, build, root) {
       await engine.tailwind.compile(sheet.text, { base: dirname(entry), from: entry, onDependency: path => dependencies.push(path) });
       const design = await engine.tailwind.__unstable__loadDesignSystem(sheet.text, { base: dirname(entry) });
       for (const dependency of dependencies) {
-        if (activeInputs.size === 512) throw new Error("build dependency bound exceeded");
         activeInputs.add(dependency);
         if (!loaded.has(dependency)) loaded.set(dependency, { state: selectedStat(await stat(dependency, { bigint: true })) });
       }
@@ -425,8 +404,7 @@ export async function exportBuild(engine, manifest, build, root) {
             return tokens;
           }
         }
-        const processed = await engine.postcss([engine.modules({ Loader, ...(build.files[sheet.unit]?.modulesOptions ?? selection.modulesOptions), resolve: resolver, getJSON: (_file, tokens) => { modules = tokens; } })]).process(block.text, { from: sheet.path });
-        if (processed.css.length > MAX_BYTES) throw new Error("compiled stylesheet exceeds byte bound");
+        await engine.postcss([engine.modules({ Loader, ...(build.files[sheet.unit]?.modulesOptions ?? selection.modulesOptions), resolve: resolver, getJSON: (_file, tokens) => { modules = tokens; } })]).process(block.text, { from: sheet.path });
       }
       root.walkRules(rule => {
         const selectors = engine.selectors().astSync(rule.selector);
@@ -569,7 +547,6 @@ export async function collectBuild(exported, request, readSource) {
   const observations = [];
   for (const row of retained.observations) {
     if (row.category !== request.category) continue;
-    if (observations.length === request.observations_max) return { coverage: "partial", observations };
     if (!row.target) {
       const { category: _category, ...observation } = row;
       observations.push(observation); continue;
@@ -588,7 +565,6 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   if (mode === "export" && first && second && third && fourth) {
     const exported = await exportBuild(engines(first), await json(third), await json(second), dirname(resolve(third)));
     const manifest = JSON.stringify(exported.manifest), facts = JSON.stringify(exported);
-    if (Buffer.byteLength(manifest) > MAX_BYTES || Buffer.byteLength(facts) > MAX_BYTES) throw new Error("build output exceeds byte bound");
     await writeFile(fourth, manifest);
     await writeFile(fourth + ".facts.json", facts);
   } else if (mode === "collect" && first && !second) {

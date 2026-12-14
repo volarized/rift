@@ -11,30 +11,16 @@ use rift_core::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Maximum UTF-8 bytes in one admitted source.
-pub const SOURCE_BYTES_MAX: usize = 1 << 20;
-/// Maximum number of units in one inventory or selection.
-pub const SOURCE_COUNT_MAX: usize = 20_000;
-/// Maximum observations in one batch.
-pub const OBSERVATIONS_MAX: usize = 16_384;
-/// Maximum distinct supporting units read by one batch.
-pub const DEPENDENCIES_MAX: usize = 512;
-
-const INVENTORY_BYTES_MAX: usize = 128 << 20;
-
 /// A source or observation failed admission.
 #[derive(Debug, thiserror::Error)]
 pub enum CollectionError {
-    /// A source inventory limit or invariant was violated.
+    /// A source inventory invariant was violated.
     #[error("collection input: {0}")]
     Input(String),
     /// A batch or its source dependencies failed validation.
     #[error("collection observation: {0}")]
     Observation(String),
 }
-
-/// Maximum bytes identifying resolver selectors outside the source inventory.
-pub const PRODUCER_CONTEXT_BYTES_MAX: usize = 128;
 
 /// Stable collector identity and exact implementation and context revisions.
 #[derive(Clone, Debug)]
@@ -211,7 +197,7 @@ impl CollectionSource {
     /// Admits source bytes with their parser filename and selected release.
     ///
     /// # Errors
-    /// Returns an input error for an invalid release coordinate, origin, filename or source length.
+    /// Returns an input error for an invalid release coordinate, origin or filename.
     pub fn new(
         unit: SourceUnitId,
         release: Option<Revision>,
@@ -234,10 +220,8 @@ impl CollectionSource {
                 "source has an invalid release selection".into(),
             ));
         }
-        if text.len() > SOURCE_BYTES_MAX || filename.is_empty() || filename.len() > 1_000 {
-            return Err(CollectionError::Input(
-                "source exceeds its byte or filename bound".into(),
-            ));
+        if filename.is_empty() {
+            return Err(CollectionError::Input("source filename is empty".into()));
         }
         let digest = FileDigest::of(text.as_bytes());
         let mut key = digest.as_bytes().to_vec();
@@ -328,11 +312,10 @@ impl CollectionSource {
     }
 }
 
-/// A bounded inventory of immutable source units.
+/// An inventory of immutable source units.
 #[derive(Debug, Default)]
 pub struct Inventory {
     sources: BTreeMap<SourceUnitId, CollectionSource>,
-    bytes: usize,
 }
 
 impl Inventory {
@@ -340,7 +323,7 @@ impl Inventory {
     ///
     /// # Errors
     ///
-    /// Returns an input error for duplicate units or an exhausted inventory bound.
+    /// Returns an input error for duplicate units.
     pub fn insert(&mut self, source: CollectionSource) -> Result<(), CollectionError> {
         if self.sources.contains_key(source.unit()) {
             return Err(CollectionError::Input(format!(
@@ -348,13 +331,6 @@ impl Inventory {
                 source.unit()
             )));
         }
-        let bytes = self.bytes + source.text.len();
-        if self.sources.len() == SOURCE_COUNT_MAX || bytes > INVENTORY_BYTES_MAX {
-            return Err(CollectionError::Input(
-                "source inventory exceeds its bound".into(),
-            ));
-        }
-        self.bytes = bytes;
         self.sources.insert(source.unit.clone(), source);
         Ok(())
     }
@@ -414,7 +390,7 @@ impl<'a> CollectionInput<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an error for an exhausted dependency bound.
+    /// Returns an error when a source cannot be read.
     pub fn read(
         &mut self,
         unit: &SourceUnitId,
@@ -422,13 +398,6 @@ impl<'a> CollectionInput<'a> {
         let source = self.inventory.get(unit);
         if unit != self.selected.unit() {
             let address = unit.to_string();
-            if self.dependencies.len() == DEPENDENCIES_MAX
-                && !self.dependencies.contains_key(&address)
-            {
-                return Err(CollectionError::Observation(
-                    "collector exceeded its source dependency bound".into(),
-                ));
-            }
             self.dependencies
                 .insert(address, source.map(|source| *source.revision().as_bytes()));
         }
@@ -442,11 +411,6 @@ impl<'a> CollectionInput<'a> {
     /// Returns an observation error for invalid coordinates, evidence, IDs or coverage.
     pub fn validate(&mut self, batch: &Batch) -> Result<(), CollectionError> {
         use std::collections::BTreeSet;
-        if batch.observations.len() > OBSERVATIONS_MAX {
-            return Err(CollectionError::Observation(
-                "collector exceeded its observation bound".into(),
-            ));
-        }
         if batch.coverage == Coverage::Unsupported && !batch.observations.is_empty() {
             return Err(CollectionError::Observation(
                 "unsupported batch contains observations".into(),
@@ -454,10 +418,7 @@ impl<'a> CollectionInput<'a> {
         }
         let mut ids = BTreeSet::new();
         for observation in &batch.observations {
-            if observation.id.is_empty()
-                || observation.id.len() > 256
-                || !ids.insert(&observation.id)
-            {
+            if observation.id.is_empty() || !ids.insert(&observation.id) {
                 return Err(CollectionError::Observation(
                     "invalid or duplicate observation ID".into(),
                 ));

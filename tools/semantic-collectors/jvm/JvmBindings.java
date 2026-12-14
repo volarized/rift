@@ -10,9 +10,6 @@ import java.util.List;
 import java.util.Map;
 
 final class JvmBindings {
-    private static final int CHAIN_MAX = 64;
-    private static final int DESCRIPTOR_BYTES_MAX = 1_000;
-    private static final int FACTS_MAX = 16_384;
     private static final String DESCRIPTOR_FACT = "jvm.descriptor";
     private static final String GENERATED_SCOPE = "jvm/";
     private static String encoded(String value) {
@@ -77,7 +74,6 @@ final class JvmBindings {
         }
         var contributions = new ArrayList<Object>(owners.values());
         contributions.addAll(generated.values());
-        if (contributions.size() > FACTS_MAX) throw new IOException("compiler owner bound exceeded");
         return CollectorProtocol.JSON.toJsonTree(Map.of("unit", selected.unit(), "source", source(selected, null),
             "provider", "engine", "provider_revision", 1, "producer", Map.of("name", "jvm.compiler", "revision", "1"),
             "owners", contributions, "declarations", declarations.values(), "claims", claims)).getAsJsonObject();
@@ -93,8 +89,8 @@ final class JvmBindings {
     }
     private static void chain(List<String> descriptors, JsonObject implementation, CollectorProtocol.Source selected,
             Facts.Range occurrence, Object authoredOwner, int id, Map<String, Object> generated, List<Object> claims) throws IOException {
-        if (descriptors.size() < 2 || descriptors.size() > CHAIN_MAX || new HashSet<>(descriptors).size() != descriptors.size()
-            || descriptors.stream().anyMatch(value -> value.isEmpty() || value.length() > DESCRIPTOR_BYTES_MAX || value.chars().anyMatch(Character::isISOControl)))
+        if (descriptors.size() < 2 || new HashSet<>(descriptors).size() != descriptors.size()
+            || descriptors.stream().anyMatch(value -> value.isEmpty() || value.chars().anyMatch(Character::isISOControl)))
             throw new IOException("invalid emitted JVM call chain");
         var targets = new ArrayList<JsonObject>();
         String language = java.net.URI.create(implementation.get("symbol").getAsString()).getPath().split("/")[1];
@@ -121,7 +117,6 @@ final class JvmBindings {
         }
         targets.add(implementation);
         for (int index = 0; index < targets.size(); index++) {
-            if (claims.size() == FACTS_MAX || generated.size() > FACTS_MAX) throw new IOException("compiler claim bound exceeded");
             Object selectedOwner = index == 0 ? authoredOwner : owner(targets.get(index - 1));
             String at = index == 0 ? source(selected, occurrence) : targets.get(index - 1).get("scope").getAsString();
             var row = Map.of("source", at, "key", "jvm." + id + "." + index, "owner", selectedOwner, "target", targets.get(index),

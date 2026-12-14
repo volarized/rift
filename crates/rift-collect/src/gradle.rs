@@ -11,11 +11,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use tokio::process::Command;
 
-use crate::read_bounded;
-
 const GRADLE_TIMEOUT: Duration = Duration::from_secs(180);
-const REPORT_BYTES_MAX: u64 = 8 << 20;
-const BUILD_INPUTS_MAX: usize = 16_384;
 const INIT_SCRIPT: &str = include_str!("gradle.init.gradle");
 
 #[derive(Serialize, Deserialize)]
@@ -79,10 +75,10 @@ impl GradleSources {
         let mut retained_path = cache.as_os_str().to_os_string();
         retained_path.push(".gradle.json");
         let retained_path = PathBuf::from(retained_path);
-        let retained: Option<Export> = match read_bounded(&retained_path, REPORT_BYTES_MAX) {
+        let retained: Option<Export> = match std::fs::read(&retained_path) {
             Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
-            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
         };
         let reusable = retained.as_ref().filter(|previous| {
             previous.root == root
@@ -101,10 +97,8 @@ impl GradleSources {
                 serde_json::from_value(model.get("build_inputs").cloned().ok_or_else(|| {
                     Error::Input("Gradle export requires build input paths".into())
                 })?)?;
-            if paths.is_empty() || paths.len() > BUILD_INPUTS_MAX {
-                return Err(Error::Input(
-                    "Gradle build input path bound exceeded".into(),
-                ));
+            if paths.is_empty() {
+                return Err(Error::Input("Gradle reported no build inputs".into()));
             }
             let inputs = paths
                 .into_iter()
@@ -134,11 +128,7 @@ impl GradleSources {
                 report: model,
             };
             let bytes = serde_json::to_vec(&current)?;
-            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > REPORT_BYTES_MAX {
-                return Err(Error::Input(
-                    "retained Gradle export exceeds its byte bound".into(),
-                ));
-            }
+
             std::io::Write::write_all(temporary.as_file_mut(), &bytes)?;
             temporary
                 .persist(&retained_path)
@@ -200,5 +190,5 @@ async fn export_report(
         )));
     }
 
-    serde_json::from_slice(&read_bounded(report, REPORT_BYTES_MAX)?).map_err(Error::from)
+    serde_json::from_slice(&std::fs::read(report)?).map_err(Error::from)
 }

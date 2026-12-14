@@ -12,8 +12,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Batch, ByteRange, Category, CollectionError, CollectionInput, Coverage, Evidence,
-    OBSERVATIONS_MAX, Observation,
+    Batch, ByteRange, Category, CollectionError, CollectionInput, Coverage, Evidence, Observation,
 };
 
 /// One compiler-selected declaration or source-map anchor and its candidate target.
@@ -97,11 +96,8 @@ impl CompilerPublication {
         if compilation.provider_revision == 0
             || !source_matches
             || compilation.source.range().is_some()
-            || compilation.declarations.len() > OBSERVATIONS_MAX
-            || compilation.owners.len() > OBSERVATIONS_MAX
-            || compilation.claims.len() > OBSERVATIONS_MAX
         {
-            return Err(invalid("invalid compilation bounds or source selection"));
+            return Err(invalid("invalid compilation source selection"));
         }
         let mut declarations = BTreeMap::new();
         for (index, declaration) in compilation.declarations.iter().enumerate() {
@@ -215,16 +211,11 @@ impl CompilerPublication {
             if !row.has_valid_evidence() {
                 return Err(invalid("invalid compiler occurrence evidence"));
             }
-            if result.occurrences.len() == OBSERVATIONS_MAX {
-                return Err(invalid("compiler occurrence bound exceeded"));
-            }
+
             result.occurrences.push(row);
         }
         for claim in &self.compilation.claims {
             if claim.category == category {
-                if result.occurrences.len() == OBSERVATIONS_MAX {
-                    return Err(invalid("compiler occurrence bound exceeded"));
-                }
                 result.occurrences.push(claim.occurrence.clone());
             }
         }

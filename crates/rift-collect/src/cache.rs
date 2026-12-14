@@ -1,17 +1,14 @@
 use std::path::Path;
 
-use crate::{DEPENDENCIES_MAX, SOURCE_COUNT_MAX, SourceDependencies};
+use crate::SourceDependencies;
 use rift_core::{FileDigest, SourceUnitId};
 use toasty::{Db, db::Connection};
 use toasty_driver_sqlite::Sqlite;
 
 use crate::{
     Batch, Category, CollectionInput, CollectionSource, Collector, Coverage, Error, Inventory,
-    MESSAGE_BYTES_MAX, Producer,
+    Producer,
 };
-
-// A source whose dependencies have changed many times may fall out of the reuse window.
-const CHECKPOINT_CANDIDATES_MAX: usize = 16;
 
 // The cache's layout. A file whose stored statements differ is dropped and created again.
 const CREATE_CHECKPOINTS: &str = "CREATE TABLE collection_checkpoints (
@@ -163,14 +160,6 @@ impl CollectionCache {
     where
         Error: From<C::Error>,
     {
-        if producer.context().len() > crate::PRODUCER_CONTEXT_BYTES_MAX {
-            return Err(Error::Input(
-                "resolver selectors exceed their byte bound".into(),
-            ));
-        }
-        if selection.len() > SOURCE_COUNT_MAX {
-            return Err(Error::Input("selection exceeds its source bound".into()));
-        }
         let mut selected = std::collections::BTreeSet::new();
         for unit in selection {
             if !selected.insert(unit) || inventory.get(unit).is_none() {
@@ -233,27 +222,24 @@ impl CollectionCache {
         let candidates = key
             .query()
             .order_by(fields.sequence().desc())
-            .limit(CHECKPOINT_CANDIDATES_MAX)
             .select((fields.sequence(), fields.witness(), fields.dependencies()))
             .exec(&mut transaction)
             .await?;
         for (sequence, witness, bytes) in candidates {
-            if bytes.len() > MESSAGE_BYTES_MAX || witness != FileDigest::of(&bytes).as_bytes() {
+            if witness != FileDigest::of(&bytes).as_bytes() {
                 continue;
             }
             let Ok(dependencies) = serde_json::from_slice::<SourceDependencies>(&bytes) else {
                 continue;
             };
-            if dependencies.len() > DEPENDENCIES_MAX
-                || !dependencies.iter().all(|(address, expected)| {
-                    SourceUnitId::parse(address).is_ok_and(|unit| {
-                        let actual = inventory
-                            .get(&unit)
-                            .map(|source| *source.revision().as_bytes());
-                        actual == *expected
-                    })
+            if !dependencies.iter().all(|(address, expected)| {
+                SourceUnitId::parse(address).is_ok_and(|unit| {
+                    let actual = inventory
+                        .get(&unit)
+                        .map(|source| *source.revision().as_bytes());
+                    actual == *expected
                 })
-            {
+            }) {
                 continue;
             }
             if let Some((checksum, record)) = Checkpoint::filter_by_sequence(sequence)
@@ -261,7 +247,6 @@ impl CollectionCache {
                 .first()
                 .exec(&mut transaction)
                 .await?
-                && record.len() <= MESSAGE_BYTES_MAX
                 && checksum == FileDigest::of(&record).as_bytes()
                 && let Ok(batch) = serde_json::from_slice::<Batch>(&record)
                 && batch.coverage != Coverage::Partial
@@ -282,9 +267,7 @@ impl CollectionCache {
     ) -> Result<(), Error> {
         let bytes = serde_json::to_vec(batch)?;
         let dependencies = serde_json::to_vec(dependencies)?;
-        if bytes.len() > MESSAGE_BYTES_MAX || dependencies.len() > MESSAGE_BYTES_MAX {
-            return Err(Error::Protocol("checkpoint exceeds its byte bound".into()));
-        }
+
         let checksum = FileDigest::of(&bytes);
         let witness = FileDigest::of(&dependencies).as_bytes().to_vec();
         let unit = key.source.unit().to_string();
@@ -325,7 +308,6 @@ async fn configure(connection: &mut Connection) -> Result<(), Error> {
     for pragma in [
         "PRAGMA busy_timeout = 5000",
         "PRAGMA page_size = 4096",
-        "PRAGMA max_page_count = 262144",
         "PRAGMA synchronous = FULL",
     ] {
         toasty::sql::query(pragma).exec(&mut *connection).await?;

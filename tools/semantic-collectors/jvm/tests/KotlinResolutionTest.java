@@ -9,7 +9,7 @@ public final class KotlinResolutionTest {
         String implementation = "package sample\nactual fun load(): Int = 7\n";
         Path platform = JvmResolutionTest.write(root, "Jvm.kt", implementation);
         var paths = actual ? List.of(common, platform) : List.of(common);
-        var facts = new Facts(Facts.Category.CALLS, 20, paths);
+        var facts = new Facts(Facts.Category.CALLS, paths);
         new KotlinFacts().collect(facts, paths, List.of(), List.of(), List.of(), home, root.resolve("classes"), false,
             KotlinLanguageSettings.DEFAULT, List.of(common));
         JvmResolutionTest.require(facts.partial != actual, "actual availability controls compilation coverage");
@@ -29,7 +29,7 @@ public final class KotlinResolutionTest {
             + "get() = field\nset(v) { field = v } }\n"
             + "fun run(box: Box) { val x = box.value; box.value = x }\n";
         Path source = JvmResolutionTest.write(root, "Access.kt", text);
-        var facts = new Facts(Facts.Category.CALLS, 20, List.of(source));
+        var facts = new Facts(Facts.Category.CALLS, List.of(source));
         new KotlinFacts().collect(facts, List.of(source), List.of(), List.of(), List.of(), home, root.resolve("classes"), false,
             KotlinLanguageSettings.DEFAULT, List.of());
         JvmResolutionTest.require(!facts.partial, "accessors compile");
@@ -53,7 +53,7 @@ public final class KotlinResolutionTest {
         }
         Path source = JvmResolutionTest.write(root, "Client.kt", "fun run(): Int = com.acme.Value.marker()\n");
         for (String selected : List.of("first", "second")) {
-            var facts = new Facts(Facts.Category.CALLS, 20, List.of(source));
+            var facts = new Facts(Facts.Category.CALLS, List.of(source));
             new KotlinFacts().collect(facts, List.of(source), List.of(), modules, List.of(selected), home,
                 root.resolve(selected + "-output"), false, KotlinLanguageSettings.DEFAULT, List.of());
             JvmResolutionTest.require(facts.partial != selected.equals("first"), "Kotlin root module selects the visible candidate");
@@ -66,7 +66,7 @@ public final class KotlinResolutionTest {
         Path first = JvmResolutionTest.write(root, "First.kt", firstText), second = JvmResolutionTest.write(root, "Second.kt", secondText);
         var kotlinPaths = List.of(first, second);
         Path classes = root.resolve("classes");
-        var library = new Facts(Facts.Category.CALLS, 20, kotlinPaths);
+        var library = new Facts(Facts.Category.CALLS, kotlinPaths);
         library.captureBinary = true;
         new KotlinFacts().collect(library, kotlinPaths, List.of(), List.of(), List.of(), home, classes, false, KotlinLanguageSettings.DEFAULT, List.of());
         JvmResolutionTest.require(!library.partial, "multifile facade compiles");
@@ -85,9 +85,9 @@ public final class KotlinResolutionTest {
             locations.put(unit, path);
         }
         int[] compilations = {0};
-        var original = new Facts(Facts.Category.CALLS, 20, kotlinPaths);
+        var original = new Facts(Facts.Category.CALLS, kotlinPaths);
         var retained = cache.index(key, original, locations, inputs, () -> { compilations[0]++; return library; });
-        var reversed = new Facts(Facts.Category.CALLS, 20, List.of(second, first));
+        var reversed = new Facts(Facts.Category.CALLS, List.of(second, first));
         var rebound = cache.index(key, reversed, locations, inputs, () -> { compilations[0]++; return library; });
         JvmResolutionTest.require(compilations[0] == 1, "linked Kotlin artifact compiles once per worker inventory");
         JvmResolutionTest.require(retained.get("sample/Entry/load()I").source() == 0 && rebound.get("sample/Entry/load()I").source() == 1, "retained target rebinds source indices for the selected Java compilation");
@@ -118,10 +118,10 @@ public final class KotlinResolutionTest {
         var admitted = new java.util.ArrayList<Path>();
         admitted.add(client); attachments.forEach(admitted::addAll);
         for (int selected = 0; selected < 2; selected++) {
-            var moduleFacts = new Facts(Facts.Category.CALLS, 20, admitted);
+            var moduleFacts = new Facts(Facts.Category.CALLS, admitted);
             for (int index = 0; index < 2; index++) moduleFacts.linkedSources.put(modulePaths.get(index), attachments.get(index));
             moduleFacts.kotlinIndexer = selectedSources -> {
-                var compiled = new Facts(Facts.Category.CALLS, 20, admitted);
+                var compiled = new Facts(Facts.Category.CALLS, admitted);
                 compiled.captureBinary = true;
                 new KotlinFacts().collect(compiled, selectedSources, classpath, List.of(), List.of(), home,
                     root.resolve("module-linked"), false, KotlinLanguageSettings.DEFAULT, List.of());

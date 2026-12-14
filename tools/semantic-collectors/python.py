@@ -7,7 +7,6 @@ import re
 import sys
 from typing import BinaryIO
 
-FRAME_BYTES_MAX = 8 << 20
 HEADER_BYTES_MAX = 4 << 10
 OWNERS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 
@@ -43,8 +42,6 @@ def collect(request, _read_source):
     while pending:
         syntax_element, owner = pending.pop()
         if isinstance(syntax_element, ast.Call):
-            if len(observations) == request["observations_max"]:
-                return batch("partial")
             observations.append({
                 "occurrence": span(syntax_element),
                 "enclosing": owner,
@@ -73,7 +70,7 @@ def read_message(stream: BinaryIO):
     if match is None or stream.readline(3) != b"\r\n":
         raise ValueError("invalid Content-Length header")
     length = int(match[1])
-    if not 0 < length <= FRAME_BYTES_MAX:
+    if not 0 < length:
         raise ValueError("invalid frame size")
     body = stream.read(length)
     if len(body) != length:
@@ -83,8 +80,6 @@ def read_message(stream: BinaryIO):
 
 def send_message(stream: BinaryIO, message):
     body = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode()
-    if len(body) > FRAME_BYTES_MAX:
-        raise ValueError("response exceeds frame bound")
     stream.write(f"Content-Length: {len(body)}\r\n\r\n".encode())
     stream.write(body)
     stream.flush()

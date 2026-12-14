@@ -13,13 +13,11 @@ import org.gradle.internal.operations.BuildOperationListener
 import org.gradle.internal.operations.BuildOperationListenerManager
 import java.lang.reflect.Proxy
 
-final int BUILD_INPUTS_MAX = 16_384
 def buildInputs = Collections.synchronizedSortedSet(new TreeSet<String>())
 def exportDirectory = new File(System.getenv('RIFT_GRADLE_SOURCES')).parentFile.toPath().toAbsolutePath().normalize()
 def remember = { File file ->
     if (file != null && !file.toPath().toAbsolutePath().normalize().startsWith(exportDirectory)) synchronized (buildInputs) {
         buildInputs.add(file.toPath().toAbsolutePath().normalize().toString())
-        if (buildInputs.size() > BUILD_INPUTS_MAX) throw new GradleException('Gradle build input path bound exceeded')
     }
 }
 def previousInputs = InstrumentedInputs.listener()
@@ -60,9 +58,8 @@ def property = { object, name -> object?.hasProperty(name) ? object."$name" : nu
 
 def languageSettings = { task ->
     def options = property(task, 'compilerOptions')
-    def legacy = property(task, 'kotlinOptions')
-    def arguments = property(options, 'freeCompilerArgs')?.getOrElse([]) ?:
-        property(legacy, 'freeCompilerArgs') ?: []
+    if (options == null) throw new GradleException('Kotlin compilerOptions API is required')
+    def arguments = property(options, 'freeCompilerArgs')?.getOrElse([]) ?: []
     def optIns = new LinkedHashSet(property(options, 'optIn')?.getOrElse([]) ?: [])
     def flags = ['-opt-in', '-Xopt-in']
     for (int index = 0; index < arguments.size(); index++) {
@@ -76,10 +73,9 @@ def languageSettings = { task ->
     }
     [
         opt_ins: optIns.toList(),
-        language_version: property(options, 'languageVersion')?.orNull?.version ?:
-            property(legacy, 'languageVersion'),
-        api_version: property(options, 'apiVersion')?.orNull?.version ?: property(legacy, 'apiVersion'),
-        jvm_target: property(options, 'jvmTarget')?.orNull?.target ?: property(legacy, 'jvmTarget'),
+        language_version: property(options, 'languageVersion')?.orNull?.version,
+        api_version: property(options, 'apiVersion')?.orNull?.version,
+        jvm_target: property(options, 'jvmTarget')?.orNull?.target,
         friend_paths: paths(property(task, 'friendPaths')?.files ?: []),
     ]
 }
@@ -98,8 +94,6 @@ gradle.projectsEvaluated {
             def compilations = []
             def javaByArtifact = [:]
             def coordinates = [:]
-            def javaClasspaths = [:]
-            def javaClasspath = { task -> javaClasspaths.computeIfAbsent(task) { paths(task.classpath.files) } }
             def inputs = { files, language ->
                 paths(files).findAll { language.matches(it) }.collectMany { sources[it] ?: [] }
             }
@@ -145,13 +139,13 @@ gradle.projectsEvaluated {
                                 artifacts.addAll(paths([jar.archiveFile.get().asFile]))
                             }
                         }
-                        def dependency = [task: java, units: units(javaInputs)]
+                        def dependency = [units: units(javaInputs)]
                         artifacts.each { artifact ->
                             javaByArtifact.computeIfAbsent(artifact) { [] }.add(dependency)
                         }
                     }
                     if (!selectedJava.isEmpty()) {
-                        add(java, selectedJava, javaInputs, javaClasspath(java), null)
+                        add(java, selectedJava, javaInputs, paths(java.classpath.files), null)
                     }
                     if (!selectedKotlin.isEmpty()) {
                         def libraries = property(kotlin, 'libraries')?.files ?: sourceSet.compileClasspath.files
@@ -176,9 +170,7 @@ gradle.projectsEvaluated {
             def model = [gradle_version: gradle.gradleVersion,
                 java_version: System.getProperty('java.version'), compilations: compilations]
             def report = JsonOutput.toJson(model + [build_inputs: buildInputs.toList()]).getBytes('UTF-8')
-            if (report.length > (8 << 20)) {
-                throw new GradleException('Gradle context exceeds its byte bound')
-            }
+
             Files.write(new File(System.getenv('RIFT_GRADLE_CONTEXT')).toPath(), report)
         }
     }

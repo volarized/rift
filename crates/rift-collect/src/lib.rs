@@ -19,9 +19,7 @@ pub use compiler_bindings::{
 pub use jvm::JvmSyntaxCollector;
 pub use model::{
     Batch, ByteRange, Category, CollectionError, CollectionInput, CollectionSource, Collector,
-    Coverage, DEPENDENCIES_MAX, Evidence, Inventory, OBSERVATIONS_MAX, Observation,
-    PRODUCER_CONTEXT_BYTES_MAX, Producer, SOURCE_BYTES_MAX, SOURCE_COUNT_MAX, SourceAnchor,
-    SourceDependencies,
+    Coverage, Evidence, Inventory, Observation, Producer, SourceAnchor, SourceDependencies,
 };
 #[cfg(feature = "runtime")]
 pub use stdio::{StdioCollector, contract_schema};
@@ -30,7 +28,7 @@ pub use stdio::{StdioCollector, contract_schema};
 #[cfg(feature = "runtime")]
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The source inventory or collection request exceeded a bound or was invalid.
+    /// The source inventory or collection request was invalid.
     #[error("collection input: {0}")]
     Input(String),
     /// Source or batch admission failed.
@@ -55,6 +53,3 @@ pub enum Error {
     #[error(transparent)]
     Cache(#[from] toasty::Error),
 }
-
-#[cfg(feature = "runtime")]
-const MESSAGE_BYTES_MAX: usize = 8 << 20;

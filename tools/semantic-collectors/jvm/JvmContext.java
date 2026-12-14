@@ -9,7 +9,6 @@ import java.util.Map;
 import java.util.regex.Pattern;
 
 final class JvmContext {
-    private static final int BYTES_MAX = 8 << 20;
     private static final Pattern VERSION = Pattern.compile("[0-9]+(?:\\.[0-9]+)?");
     private static final String IDENTIFIER = "[\\p{L}_][\\p{L}\\p{Nd}_]*";
     private static final Pattern OPT_IN = Pattern.compile(IDENTIFIER + "(?:\\." + IDENTIFIER + ")*");
@@ -19,7 +18,7 @@ final class JvmContext {
     record Coordinate(String group, String name, String version, String extension, String classifier) {
         Coordinate {
             for (String value : List.of(group, name, version, extension, classifier)) {
-                if (value.length() > 1024 || value.chars().anyMatch(Character::isISOControl)) {
+                if (value.chars().anyMatch(Character::isISOControl)) {
                     throw new IllegalArgumentException("invalid artifact coordinate");
                 }
             }
@@ -61,29 +60,23 @@ final class JvmContext {
         }
         Report report;
         try (var input = Files.newInputStream(path)) {
-            byte[] bytes = input.readNBytes(BYTES_MAX + 1);
-            if (bytes.length > BYTES_MAX) {
-                throw new IOException("JVM context exceeds its byte bound");
-            }
+            byte[] bytes = input.readAllBytes();
+
             String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
             report = CollectorProtocol.JSON.fromJson(text, Report.class);
         }
         var scopes = new HashMap<String, Scope>();
         for (Compilation compilation : report.compilations()) {
-            if (compilation.artifacts() == null || compilation.artifacts().size() > 4096 || compilation.classpath().size() > 4096) {
+            if (compilation.artifacts() == null) {
                 throw new IOException("invalid JVM artifact selection");
             }
             var binaries = new java.util.HashSet<Path>();
-            int linkCount = 0;
-            var sourceUnits = new java.util.HashSet<String>();
             var classpath = paths(compilation.classpath());
             var classpathEntries = new java.util.HashSet<Path>();
             for (Path entry : classpath) classpathEntries.add(entry.toRealPath());
             for (var artifact : compilation.artifacts()) {
                 Path binary = Path.of(artifact.binary()).toRealPath();
-                linkCount = Math.addExact(linkCount, artifact.sources().size());
-                sourceUnits.addAll(artifact.sources());
-                if (!binaries.add(binary) || sourceUnits.size() > 512 || linkCount > 16_384 ||
+                if (!binaries.add(binary) ||
                     !classpathEntries.contains(binary)) {
                     throw new IOException("artifact does not belong to one selected classpath entry");
                 }

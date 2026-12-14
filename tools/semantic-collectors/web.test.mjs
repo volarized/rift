@@ -71,7 +71,7 @@ test("real Tailwind builds select the same TSX utility and variant occurrence in
       const rows = JSON.parse(output.stdout).batch.occurrences;
       assert.deepEqual(rows.map(row => row.target), entries.map(entry => entry.target));
       assert.ok(rows.every(row => row.provider_revision === 1 && row.target.scope.includes("&key=")));
-      const request = { source: { unit: f.sources[0].unit, sha256: "c".repeat(64) }, category: "references", observations_max: 100 };
+      const request = { source: { unit: f.sources[0].unit, sha256: "c".repeat(64) }, category: "references" };
       assert.equal((await collectBuild(f.exported, request, unit => ({ unit, sha256: "d".repeat(64) }))).observations.length, 3);
       await writeFile(join(f.root, "theme.css"), "@utility changed{color:red}");
       await assert.rejects(collectBuild(f.exported, request, unit => ({unit, sha256: "d".repeat(64)})), /inputs changed/);
@@ -136,7 +136,7 @@ test("selected CSS Module imports bind TSX properties to each stylesheet export"
     }
     assert.equal(record.observations.filter(row => row.category === "imports").length, 3);
     const read = [];
-    await collectBuild(f.exported, {source:{unit:f.sources[0].unit,sha256:"c".repeat(64)},category:"references",observations_max:10}, unit => {read.push(unit);return {unit,sha256:"d".repeat(64)};});
+    await collectBuild(f.exported, {source:{unit:f.sources[0].unit,sha256:"c".repeat(64)},category:"references"}, unit => {read.push(unit);return {unit,sha256:"d".repeat(64)};});
     assert.deepEqual(read.sort(), f.sources.slice(1).map(source => source.unit).sort());
     const manifest = join(f.root, "manifest.json"), facts = join(f.root, "facts.json");
     await writeFile(manifest, JSON.stringify(f.exported.manifest)); await writeFile(facts, JSON.stringify(f.exported));
@@ -202,7 +202,7 @@ test("Tailwind retains dynamic class expressions unresolved and resolves complet
   const text = '<><p className={"beacon"}/><p className={`beacon ${tone}`}/><p className={on ? "beacon" : "other"}/></>';
   const f = await fixture({"Panel.tsx":text,"theme.css":"@utility beacon {color:red}"}, {"Panel.tsx":{language:"typescript",tailwind:"rift://source/project/theme.css"}});
   try {
-    const request = {source:{unit:f.sources[0].unit,sha256:"c".repeat(64)},category:"references",observations_max:10};
+    const request = {source:{unit:f.sources[0].unit,sha256:"c".repeat(64)},category:"references"};
     const batch = await collectBuild(f.exported,request,unit => ({unit,sha256:"d".repeat(64)}));
     const unresolved = batch.observations.filter(row => row.evidence === "unresolved");
     assert.deepEqual(unresolved.map(row => Buffer.from(text).subarray(row.occurrence.start,row.occurrence.end).toString()), ['{`beacon ${tone}`}','{on ? "beacon" : "other"}']);
@@ -219,7 +219,7 @@ for (const specifier of ["./base.module.css", "@base"]) test(`CSS Modules compos
   const text = `.card { composes: base from "${specifier}"; color:red }`;
   const f = await fixture({"style.module.css":text,"base.module.css":".\\62 ase{color:blue}"}, {"style.module.css":{language:"css",modules:true,scope:"style",imports:{"@base":"rift://source/project/base.module.css"},modulesOptions:{generateScopedName:"[name]__[local]"}},"base.module.css":{selected:false,language:"css",modules:true,scope:"base"}});
   try {
-    const request = {source:{unit:f.sources[0].unit,sha256:"c".repeat(64)},category:"references",observations_max:10};
+    const request = {source:{unit:f.sources[0].unit,sha256:"c".repeat(64)},category:"references"};
     const batch = await collectBuild(f.exported,request,unit => ({unit,sha256:"d".repeat(64)}));
     assert.equal(batch.observations.length,1);
     const use = batch.observations[0];
@@ -308,4 +308,17 @@ test("Vue instance callable and module default member retain distinct containers
     const use = record.observations.find(row => row.occurrence.start > text.indexOf("<template>"));
     assert.equal(selected.declarations.find(entry => entry.range.start === use.target.range.start).target.candidate.member, "<instance>/run");
   } finally { await rm(f.root,{recursive:true}); }
+});
+
+
+test("retained compiler publication returns every selected observation", async () => {
+  const unit = "rift://source/project/entry.tsx";
+  const observations = Array.from({ length: 20_000 }, (_, index) => ({
+    id: String(index), category: "references", occurrence: { start: 0, end: 1 },
+    target: null, evidence: "unresolved",
+  }));
+  const exported = { records: { [unit]: { inputs: [], coverage: "complete", observations } } };
+  const result = await collectBuild(exported, { source: { unit }, category: "references" }, () => assert.fail("unexpected support"));
+  assert.equal(result.observations.length, 20_000);
+  assert.deepEqual(result.observations.map(row => row.id), observations.map(row => row.id));
 });

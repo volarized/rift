@@ -75,14 +75,18 @@ public final class JvmResolutionTest {
         try {
             try (var output = process.getOutputStream()) {
                 frame(output, Map.of("jsonrpc", "2.0", "id", 1, "method", "extractor/extract",
-                    "params", new CollectorProtocol.Extraction(Facts.Category.CALLS, 20, sources.getFirst())));
+                    "params", new CollectorProtocol.Extraction(Facts.Category.CALLS, sources.getFirst())));
                 for (int index = 1; index < sources.size(); index++) {
                     frame(output, Map.of("jsonrpc", "2.0", "id", "source-" + index, "result", sources.get(index)));
                 }
             }
+            var received = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                try { return process.getInputStream().readAllBytes(); }
+                catch (java.io.IOException error) { throw new java.io.UncheckedIOException(error); }
+            });
             require(process.waitFor(30, TimeUnit.SECONDS), "worker completes before deadline");
             require(process.exitValue() == 0, "worker accepts module source selection");
-            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            String output = new String(received.get(), StandardCharsets.UTF_8);
             var response = CollectorProtocol.JSON.fromJson(output.substring(output.lastIndexOf("{\"jsonrpc\":")),
                 com.google.gson.JsonObject.class).getAsJsonObject("result");
             require(response.get("coverage").getAsString().equals("complete"), "worker compiles selected graph");
@@ -136,7 +140,7 @@ public final class JvmResolutionTest {
             "class Client { int run() { return com.acme.Value.marker(); } }");
         Path output = Files.createDirectories(root.resolve("output"));
         for (boolean selected : List.of(true, false)) {
-            var facts = new Facts(Facts.Category.CALLS, 20, List.of(client));
+            var facts = new Facts(Facts.Category.CALLS, List.of(client));
             JavacFacts.collect(facts, List.of(client), selected ? List.of(first, second) : List.of(second, first),
                 List.of(), List.of(), null, output, null);
             require(facts.partial != selected, "classpath order selects the classified archive");
@@ -175,18 +179,18 @@ public final class JvmResolutionTest {
                 "complete Maven classifier selection survives context export");
         }
         Path classes = root.resolve("linux/classes");
-        var directory = new Facts(Facts.Category.CALLS, 20, paths);
+        var directory = new Facts(Facts.Category.CALLS, paths);
         directory.linkedSources.put(classes.toRealPath(), List.of(linux));
         JavacFacts.collect(directory, List.of(client), List.of(classes, second), List.of(), List.of(), null,
             output, null);
         require(!directory.partial && directory.observations().getFirst().target().source() == 1,
             "class directory retains its own source attachment");
-        var facts = new Facts(Facts.Category.CALLS, 20, paths);
+        var facts = new Facts(Facts.Category.CALLS, paths);
         facts.linkedSources.put(second.toRealPath(), List.of(windows));
         JavacFacts.collect(facts, List.of(client), List.of(first, second), List.of(), List.of(), null,
             output, null);
         require(!facts.partial && facts.observations().getFirst().target() == null, "unlinked selected binary remains unresolved");
-        var mismatch = new Facts(Facts.Category.CALLS, 20, paths);
+        var mismatch = new Facts(Facts.Category.CALLS, paths);
         mismatch.linkedSources.put(first.toRealPath(), List.of(windows));
         JavacFacts.collect(mismatch, List.of(client), List.of(first, second), List.of(), List.of(), null,
             output, null);
@@ -197,6 +201,12 @@ public final class JvmResolutionTest {
     public static void main(String[] args) throws Exception {
         Path root = Files.createTempDirectory("jvm-resolution-test-");
         try {
+            var retained = new Facts(Facts.Category.CALLS, List.of());
+            for (int index = 0; index < 20_000; index++) retained.add(new Facts.Range(index, index + 1), null, null);
+            require(retained.observations().size() == 20_000, "all distinct compiler observations retained");
+            retained.binaryDeclarations.put("target", new Facts.Anchor(0, new Facts.Range(0, 1)));
+            for (int index = 100; index >= 0; index--) retained.binaryAlias("alias" + index, index == 100 ? "target" : "alias" + (index + 1));
+            require(retained.binaryTargets().get("alias0").jvmCalls().size() == 102, "entire acyclic alias chain retained");
             modules(root.resolve("first"), "first");
             modules(root.resolve("second"), "second");
             classpath(root.resolve("classpath"));

@@ -64,9 +64,8 @@ impl JvmLanguage {
         source: SyntaxSource<'_>,
         limits: SyntaxLimits,
         kind: JvmOccurrenceKind,
-        maximum: usize,
     ) -> Result<JvmOccurrences, RiftError> {
-        occurrences::collect(&Rules::new(self), source, limits, kind, maximum)
+        occurrences::collect(&Rules::new(self), source, limits, kind)
     }
 }
 

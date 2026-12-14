@@ -5,23 +5,20 @@ mod gradle;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::fs::File;
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rift_collect::{
     Category, CollectionCache, CollectionInput, CollectionSource, CollectionStats, Collector,
     CompilationBindings, CompilerPublication, Error, Inventory, JvmSyntaxCollector, Producer,
-    SOURCE_BYTES_MAX, StdioCollector, contract_schema,
+    StdioCollector, contract_schema,
 };
 use rift_core::{FileDigest, ProviderId, SourceUnitId};
 use serde::Deserialize;
 use serde_json::json;
 
 use gradle::GradleSources;
-
-const MANIFEST_BYTES_MAX: u64 = 8 << 20;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,18 +65,6 @@ fn requires_bindings(filename: &str) -> bool {
 
 const fn selected_by_default() -> bool {
     true
-}
-
-fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, Error> {
-    let mut bytes = Vec::new();
-    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(Error::Input(format!(
-            "{} exceeds its byte bound",
-            path.display()
-        )));
-    }
-    Ok(bytes)
 }
 
 fn parse_digest(value: &str) -> Result<FileDigest, Error> {
@@ -141,8 +126,7 @@ impl CollectionRun {
     ) -> Result<Self, Error> {
         let root = manifest_root(manifest_path);
         let mut gradle = gradle;
-        let mut manifest: Manifest =
-            serde_json::from_slice(&read_bounded(manifest_path, MANIFEST_BYTES_MAX)?)?;
+        let mut manifest: Manifest = serde_json::from_slice(&std::fs::read(manifest_path)?)?;
         let id = ProviderId::new(manifest.producer.clone())
             .map_err(|error| Error::Input(error.to_string()))?;
         let revision = parse_digest(&manifest.revision)?;
@@ -164,7 +148,7 @@ impl CollectionRun {
             if let Some(gradle) = &mut gradle {
                 gradle.add(unit.clone(), path.canonicalize()?, source.selected);
             }
-            let text = String::from_utf8(read_bounded(&path, SOURCE_BYTES_MAX as u64)?)
+            let text = String::from_utf8(std::fs::read(&path)?)
                 .map_err(|error| Error::Input(error.to_string()))?;
             if source.selected {
                 selection.push(unit.clone());

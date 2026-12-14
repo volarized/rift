@@ -7,7 +7,6 @@ import java.util.Map;
 
 // One worker serves an immutable admitted inventory; source indices change with the selected file.
 final class KotlinBinaryCache {
-    private static final int COMPILATIONS_MAX = 512;
     record Key(JvmContext.Scope scope, List<String> units, List<Path> classpath) {}
     private record Entry(String descriptor, String unit, Facts.Range range, List<String> calls, Facts.Declaration declaration) {}
     private record Compilation(List<Entry> entries, boolean partial) {}
@@ -18,7 +17,6 @@ final class KotlinBinaryCache {
             List<CollectorProtocol.Source> sources, Compiler compiler) throws Exception {
         var retained = compiled.get(key);
         if (retained == null) {
-            if (compiled.size() == COMPILATIONS_MAX) throw new IOException("linked Kotlin compilation bound exceeded");
             var result = compiler.compile();
             var entries = new ArrayList<Entry>();
             for (var entry : result.binaryTargets().entrySet()) {

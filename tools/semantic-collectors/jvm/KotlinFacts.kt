@@ -208,7 +208,6 @@ private class BinaryDeclarations(private val facts: Facts) : ClassGeneratorExten
                 val unit = path?.let { facts.source(Path.of(it)) }
                 val method = "$owner/$name$desc"
                 if (unit != null && declaration.startOffset >= 0 && declaration.endOffset > declaration.startOffset) {
-                    check(facts.binaryDeclarations.size < 16_384) { "binary declaration bound exceeded" }
                     val anchor = Facts.Anchor(unit, Facts.Range(declaration.startOffset, declaration.endOffset))
                     facts.binaryDeclarations[method] = anchor
                     irDeclaration(facts, anchor, declaration)
