@@ -32,7 +32,7 @@ use crate::callee::{
 };
 use crate::engine::{EnginePool, EngineSlot, EngineWalkDeadline, OutgoingAnswer, SessionFuture};
 use crate::read::{ReadService, RiftError, symbol_fqdn};
-use crate::traversal::{engine_kind, reach_symbols, resolve_graph_symbol, validate_traversal};
+use crate::traversal::{engine_kind, graph_bindings, reach_symbols, validate_traversal};
 
 /// References and calls resolved from one published source revision.
 #[derive(Debug, Default)]
@@ -264,7 +264,7 @@ pub fn uses_engine_references(
     };
     validate_traversal(traversal)?;
     reachable_reference_source(reads, seed, traversal, |identity| {
-        Ok(reference_source(reads, engines, identity)?.is_some())
+        Ok(!reference_sources(reads, engines, identity)?.is_empty())
     })
 }
 
@@ -314,18 +314,18 @@ type ReferenceSource<'source> = (
     &'source SyntaxSymbol,
 );
 
-fn reference_source<'source>(
+fn reference_sources<'source>(
     reads: &'source ReadService,
     engines: &'source EnginePool,
     identity: &SymbolAddress,
-) -> Result<Option<ReferenceSource<'source>>, RiftError> {
-    Ok(
-        resolve_graph_symbol(reads.index(), identity)?.and_then(|(file, symbol)| {
-            symbol.name_range?;
-            let slot = engines.engine_for(file.syntax().language())?;
-            Some((slot, file, symbol))
-        }),
-    )
+) -> Result<Vec<ReferenceSource<'source>>, RiftError> {
+    Ok(edge_declarations(reads, identity)?
+        .into_iter()
+        .filter_map(|matched| {
+            let slot = engines.engine_for(matched.file.syntax().language())?;
+            Some((slot, matched.file, matched.symbol))
+        })
+        .collect())
 }
 
 /// Resolves incoming references or outgoing calls while retaining every indexed
@@ -478,8 +478,8 @@ enum SymbolReferences {
     Resolved {
         /// Incoming edges the engine named, mapped into the served tree.
         edges: Vec<GraphHop>,
-        /// The engine's name when the read took its answer unconfirmed.
-        unconfirmed: Option<String>,
+        /// Engines whose answers the read took unconfirmed.
+        unconfirmed: BTreeSet<String>,
     },
     /// No engine serves this seed, or the one that does advertises no references
     /// capability. The indexed answer stands unchanged, and carries no warning: the
@@ -617,17 +617,14 @@ async fn extend_callees(
         let resolved = resolve_symbol_callees(reads, engines, &identity, walk).await?;
         let (edges, held) = match resolved {
             SymbolCallees::Resolved {
-                callees,
-                corroborated,
+                edges,
                 held,
                 dropped,
                 unconfirmed,
-                provider,
             } => {
                 references.dropped_callees = references.dropped_callees.saturating_add(dropped);
                 references.unconfirmed.extend(unconfirmed);
-                let seed = SymbolAddress::parse(identity.as_str()).expect("canonical symbol FQDN");
-                (callee_hops(&seed, callees, provider, corroborated), held)
+                (edges, held)
             }
             SymbolCallees::NotServed => continue,
             SymbolCallees::Unprepared { kind } if identity == *walk.seed => {
@@ -663,23 +660,19 @@ async fn extend_callees(
     Ok(None)
 }
 
-/// What one declaration's outgoing calls request contributed to a walk.
+/// What one symbol's outgoing calls contributed to a walk.
 enum SymbolCallees {
     /// The callees the engine named inside this tree and in package files, and the count
     /// it named under no root.
     Resolved {
-        /// The analysis selected for the declaration.
-        provider: EdgeProvider,
-        /// Callee declarations, one per call the engine named, repeats included.
-        callees: Vec<SymbolAddress>,
-        /// Exact stored occurrences independently reported at the selected caller.
-        corroborated: BTreeMap<SymbolAddress, SourceUnitSpan>,
+        /// Mapped calls retaining each report's provider and occurrence evidence.
+        edges: Vec<GraphHop>,
         /// Callees in package files, waiting for the global API to name them.
         held: Vec<PackageCallee>,
         /// Callees under no root, or outside every declaration of a project file.
         dropped: u64,
-        /// The engine's name when the walk took its answer unconfirmed.
-        unconfirmed: Option<String>,
+        /// Engines whose answers the walk took unconfirmed.
+        unconfirmed: BTreeSet<String>,
     },
     /// No engine serves this declaration, or the one that does advertises no call
     /// hierarchy.
@@ -711,9 +704,61 @@ async fn resolve_symbol_callees(
     identity: &SymbolAddress,
     walk: OutgoingWalk<'_>,
 ) -> Result<SymbolCallees, RiftError> {
-    let Some((slot, file, symbol)) = reference_source(reads, engines, identity)? else {
-        return Ok(SymbolCallees::NotServed);
-    };
+    let mut edges = Vec::new();
+    let mut held = Vec::new();
+    let mut dropped = 0_u64;
+    let mut unconfirmed = BTreeSet::new();
+    let mut served = false;
+    let mut unprepared = None;
+    for source in reference_sources(reads, engines, identity)? {
+        match Box::pin(resolve_binding_callees(reads, identity, source, walk)).await? {
+            SymbolCallees::Resolved {
+                edges: calls,
+                held: packages,
+                dropped: missing,
+                unconfirmed: processes,
+            } => {
+                served = true;
+                edges.extend(calls);
+                held.extend(packages);
+                dropped = dropped.saturating_add(missing);
+                unconfirmed.extend(processes);
+            }
+            SymbolCallees::NotServed => {}
+            SymbolCallees::Unprepared { kind } => unprepared = Some(kind),
+            failure => return Ok(failure),
+        }
+    }
+    if served {
+        deduplicate_engine_hops(&mut edges);
+        held.sort_by_key(|callee| {
+            (
+                callee.caller().clone(),
+                callee.path().clone(),
+                callee.position().line,
+                callee.position().character,
+            )
+        });
+        held.dedup();
+        Ok(SymbolCallees::Resolved {
+            edges,
+            held,
+            dropped,
+            unconfirmed,
+        })
+    } else if let Some(kind) = unprepared {
+        Ok(SymbolCallees::Unprepared { kind })
+    } else {
+        Ok(SymbolCallees::NotServed)
+    }
+}
+
+async fn resolve_binding_callees(
+    reads: &ReadService,
+    identity: &SymbolAddress,
+    (slot, file, symbol): ReferenceSource<'_>,
+    walk: OutgoingWalk<'_>,
+) -> Result<SymbolCallees, RiftError> {
     let language = file.syntax().language().clone();
     let target = ReferenceTarget::new(slot.workspace_root(), reads.index().root(), file, symbol)?;
     let answered = Box::pin(calls_on_engine(
@@ -753,12 +798,10 @@ async fn resolve_symbol_callees(
             held,
             dropped,
         }) => Ok(SymbolCallees::Resolved {
-            provider: slot.edge_provider(),
-            callees,
-            corroborated,
+            edges: callee_hops(identity, callees, slot.edge_provider(), corroborated),
             held,
             dropped,
-            unconfirmed,
+            unconfirmed: unconfirmed.into_iter().collect(),
         }),
         Err(error) if error.slug() == errors::server::read_engine_answer::SLUG => {
             Ok(SymbolCallees::Unmapped {
@@ -1734,9 +1777,58 @@ async fn resolve_symbol_references(
     identity: &SymbolAddress,
     deadline: Instant,
 ) -> Result<SymbolReferences, RiftError> {
-    let Some((slot, file, symbol)) = reference_source(reads, engines, identity)? else {
+    let mut edges = Vec::new();
+    let mut unconfirmed = BTreeSet::new();
+    let mut served = false;
+    for source in reference_sources(reads, engines, identity)? {
+        match Box::pin(resolve_binding_references(
+            reads, identity, source, deadline,
+        ))
+        .await?
+        {
+            SymbolReferences::Resolved {
+                edges: references,
+                unconfirmed: processes,
+            } => {
+                served = true;
+                edges.extend(references);
+                unconfirmed.extend(processes);
+            }
+            SymbolReferences::NotServed => {}
+            failure => return Ok(failure),
+        }
+    }
+    if !served {
         return Ok(SymbolReferences::NotServed);
-    };
+    }
+    deduplicate_engine_hops(&mut edges);
+    Ok(SymbolReferences::Resolved { edges, unconfirmed })
+}
+
+fn deduplicate_engine_hops(edges: &mut Vec<GraphHop>) {
+    edges.sort_by(|left, right| {
+        (
+            &left.edge.from,
+            &left.edge.to,
+            &left.edge.occurrence,
+            &left.edge.providers,
+        )
+            .cmp(&(
+                &right.edge.from,
+                &right.edge.to,
+                &right.edge.occurrence,
+                &right.edge.providers,
+            ))
+    });
+    edges.dedup();
+}
+
+async fn resolve_binding_references(
+    reads: &ReadService,
+    identity: &SymbolAddress,
+    (slot, file, symbol): ReferenceSource<'_>,
+    deadline: Instant,
+) -> Result<SymbolReferences, RiftError> {
     let language = file.syntax().language().clone();
     let target = ReferenceTarget::new(slot.workspace_root(), reads.index().root(), file, symbol)?;
     let sources = DocumentSources::default();
@@ -1788,7 +1880,10 @@ fn symbol_references(
     unconfirmed: Option<String>,
 ) -> Result<SymbolReferences, RiftError> {
     match mapped {
-        Ok(edges) => Ok(SymbolReferences::Resolved { edges, unconfirmed }),
+        Ok(edges) => Ok(SymbolReferences::Resolved {
+            edges,
+            unconfirmed: unconfirmed.into_iter().collect(),
+        }),
         Err(error) if error.slug() == errors::server::read_engine_answer::SLUG => {
             Ok(SymbolReferences::Unmapped {
                 language,
@@ -2529,32 +2624,8 @@ fn edge_declarations<'read>(
     reads: &'read ReadService,
     identity: &SymbolAddress,
 ) -> Result<Vec<rift_index::SymbolMatch<'read>>, RiftError> {
-    let mut declarations = all_edge_declarations(reads, identity)?;
+    let mut declarations = graph_bindings(reads.index(), identity)?;
     declarations.retain(|declaration| declaration.symbol.name_range.is_some());
-    Ok(declarations)
-}
-
-fn all_edge_declarations<'read>(
-    reads: &'read ReadService,
-    identity: &SymbolAddress,
-) -> Result<Vec<rift_index::SymbolMatch<'read>>, RiftError> {
-    let limit = reads.index().results_max();
-    let (mut declarations, total) = reads.index().symbols_by_identity_page(identity, 0, limit)?;
-    if declarations.len() != total.min(limit) {
-        return Err(graph_reference_coverage());
-    }
-    while declarations.len() < total {
-        let remaining = total - declarations.len();
-        let (page, _) = reads.index().symbols_by_identity_page(
-            identity,
-            declarations.len(),
-            remaining.min(limit),
-        )?;
-        if page.len() != remaining.min(limit) {
-            return Err(graph_reference_coverage());
-        }
-        declarations.extend(page);
-    }
     Ok(declarations)
 }
 
@@ -2825,7 +2896,7 @@ mod process_lifecycle;
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
 
     use lsp_types::{Location, Position, Range};
@@ -3033,7 +3104,7 @@ mod tests {
         let language = rift_protocol::read::Language::from_identity_segment("typescript")?;
         assert!(!reads.index().identity_coverage_complete(&language)?);
         for name in ["caller", "target"] {
-            assert!(!super::all_edge_declarations(&reads, &symbol(&reads, name))?.is_empty());
+            assert!(!super::graph_bindings(reads.index(), &symbol(&reads, name))?.is_empty());
         }
         assert!(reads.static_edges_complete()?);
         assert!(reads.edge_identity_warning().is_some());
@@ -4157,6 +4228,229 @@ pub fn unlocated() {}
     }
 
     #[cfg(unix)]
+    #[test]
+    fn engine_sources_select_later_configured_bindings_across_pages() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        fs::write(
+            directory.path().join("package.json"),
+            r#"{"name":"beacon","version":"1.0.0","main":"index.js","types":"index.d.ts"}"#,
+        )?;
+        fs::write(
+            directory.path().join("index.js"),
+            "export function open(path) {}\n",
+        )?;
+        fs::write(
+            directory.path().join("index.d.ts"),
+            "export declare function open(path: string): void;\n",
+        )?;
+        let reads = ReadService::build(
+            directory.path(),
+            WorkspaceIndexLimits::default().with_read_bounds(32, 1)?,
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+            HistoryConfiguration::default(),
+        )?;
+        let identity = SymbolAddress::parse("rift://symbol/javascript/beacon#open")?;
+        let bindings = super::graph_bindings(reads.index(), &identity)?;
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0].file.path().as_str(), "index.d.ts");
+        let configuration: LspConfiguration =
+            serde_json::from_value(json!({"command":"/unstarted-engine"}))?;
+        let javascript = pool(directory.path(), "javascript", configuration.clone());
+        let sources = super::reference_sources(&reads, &javascript, &identity)?;
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].1.path().as_str(), "index.js");
+        let key = LspProcessKey::named("test");
+        let engines = EnginePool::new(
+            directory.path(),
+            BTreeMap::from([(key.clone(), configuration)]),
+            BTreeMap::from([
+                ("typescript".to_owned(), key.clone()),
+                ("javascript".to_owned(), key),
+            ]),
+        );
+        assert_eq!(
+            super::reference_sources(&reads, &engines, &identity)?.len(),
+            2
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn binding_engine_payloads(
+        root: &std::path::Path,
+        source: &str,
+        name: &str,
+        encoding: PositionEncoding,
+    ) -> Result<(String, String), Box<dyn std::error::Error>> {
+        let at = |needle: &str, encoding| -> Result<Location, Box<dyn std::error::Error>> {
+            let start = source.find(needle).ok_or("fixture token")?;
+            let name = needle.split('(').next().ok_or("fixture name")?;
+            let lines = rift_lsp::position::LineIndex::new(source);
+            let mut at = location(root, "index.js", 0, 0, 0);
+            at.range = Range::new(
+                lines.position(encoding, start)?,
+                lines.position(encoding, start + name.len())?,
+            );
+            Ok(at)
+        };
+        let references = |name: &str, encoding| -> Result<String, Box<dyn std::error::Error>> {
+            let line = format!("function {name}() {{ beacon();");
+            let start =
+                source.find(&line).ok_or("fixture caller")? + line.len() - "beacon();".len();
+            let lines = rift_lsp::position::LineIndex::new(source);
+            let mut named = location(root, "index.js", 0, 0, 0);
+            named.range = Range::new(
+                lines.position(encoding, start)?,
+                lines.position(encoding, start + 6)?,
+            );
+            let shared = source.rfind("beacon();").ok_or("shared reference")?;
+            let mut common = named.clone();
+            common.range = Range::new(
+                lines.position(encoding, shared)?,
+                lines.position(encoding, shared + 6)?,
+            );
+            Ok(serde_json::to_string(&[named, common])?)
+        };
+        let calls = |name: &str, encoding| -> Result<String, Box<dyn std::error::Error>> {
+            Ok(serde_json::to_string(&[
+                item(at(&format!("{name}()"), encoding)?, name),
+                item(at("shared()", encoding)?, "shared"),
+            ])?)
+        };
+        Ok((references(name, encoding)?, calls(name, encoding)?))
+    }
+
+    #[cfg(unix)]
+    fn binding_engine_fixture() -> Result<
+        (
+            tempfile::TempDir,
+            tempfile::TempDir,
+            ReadService,
+            EnginePool,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        let directory = tempfile::tempdir()?;
+        fs::write(
+            directory.path().join("package.json"),
+            r#"{"name":"beacon","version":"1.0.0","main":"index.js","types":"index.d.ts"}"#,
+        )?;
+        let source = "export function beacon() {}\n/* 🦀 */ export function first() { beacon(); }\n/* 🦀 */ export function second() { beacon(); }\n/* 🦀 */ export function shared() { beacon(); }\n";
+        fs::write(directory.path().join("index.js"), source)?;
+        fs::write(
+            directory.path().join("index.d.ts"),
+            "export declare function beacon(): void;\n",
+        )?;
+        let reads = ReadService::build(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+            HistoryConfiguration::default(),
+        )?;
+        let seed = symbol(&reads, "beacon");
+        assert_eq!(super::graph_bindings(reads.index(), &seed)?.len(), 2);
+        let engine = tempfile::tempdir()?;
+        let script = engine.path().join("bindings.sh");
+        let (first_references, first_calls) =
+            binding_engine_payloads(directory.path(), source, "first", PositionEncoding::Utf8)?;
+        let (second_references, second_calls) =
+            binding_engine_payloads(directory.path(), source, "second", PositionEncoding::Utf16)?;
+        let text = r#"first_references='FIRST_REFERENCES'
+second_references='SECOND_REFERENCES'
+first_calls='FIRST_CALLS'
+second_calls='SECOND_CALLS'
+encoding=$1
+case "$encoding" in utf-8) references=$first_references; calls=$first_calls ;; *) references=$second_references; calls=$second_calls ;; esac
+frame() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
+while IFS= read -r header; do
+  IFS= read -r blank
+  length=${header%?}; length=${length##*[!0-9]}
+  body=$(dd bs=1 count="$length" 2>/dev/null)
+  case "$body" in *'"id":'*) id=${body#*\"id\":}; id=${id%%[!0-9]*} ;; *) id= ;; esac
+  case "$body" in
+    *'"method":"initialize"'*) frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{\"positionEncoding\":\"$encoding\",\"referencesProvider\":true,\"callHierarchyProvider\":true}}}" ;;
+    *'"method":"textDocument/references"'*)
+      result=$references
+      frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" ;;
+    *'"method":"textDocument/prepareCallHierarchy"'*)
+      case "$encoding" in utf-8) start=24; end=30 ;; *) start=16; end=22 ;; esac
+      line=0
+      uri=${body#*\"uri\":\"}; uri=${uri%%\"*}
+      frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":[{\"name\":\"beacon\",\"kind\":12,\"uri\":\"$uri\",\"range\":{\"start\":{\"line\":$line,\"character\":$start},\"end\":{\"line\":$line,\"character\":$end}},\"selectionRange\":{\"start\":{\"line\":$line,\"character\":$start},\"end\":{\"line\":$line,\"character\":$end}}}]}" ;;
+    *'"method":"callHierarchy/outgoingCalls"'*)
+      result=$calls
+      frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" ;;
+    *'"method":"exit"'*) break ;;
+    *'"id":'*) frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":null}" ;;
+  esac
+done
+"#
+            .replace("FIRST_REFERENCES", &first_references)
+            .replace("SECOND_REFERENCES", &second_references)
+            .replace("FIRST_CALLS", &first_calls)
+            .replace("SECOND_CALLS", &second_calls);
+        fs::write(&script, text)?;
+        let configuration = |encoding| {
+            serde_json::from_value(json!({
+                "command": ["sh", script.display().to_string(), encoding], "settle_delay": "1ms",
+                "retry": {"attempts": 2, "delay": "1ms", "delay_limit": "1ms"}
+            }))
+        };
+        let typescript = LspProcessKey::named("typescript");
+        let javascript = LspProcessKey::named("javascript");
+        let engines = EnginePool::new(
+            directory.path(),
+            BTreeMap::from([
+                (typescript.clone(), configuration("utf-8")?),
+                (javascript.clone(), configuration("utf-16")?),
+            ]),
+            BTreeMap::from([
+                ("typescript".to_owned(), typescript),
+                ("javascript".to_owned(), javascript),
+            ]),
+        );
+        Ok((directory, engine, reads, engines))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn engine_walks_merge_every_binding_and_deduplicate_shared_facts() -> TestResult {
+        let (_directory, _engine, reads, engines) = binding_engine_fixture()?;
+        let seed = symbol(&reads, "beacon");
+        for (params, incoming) in [(request(&seed), true), (outgoing_request(&seed), false)] {
+            let answer =
+                Box::pin(resolve_engine_references(&reads, &engines, &params, walk())).await;
+            let answer = answer?;
+            assert!(answer.analysis_unavailable().is_none());
+            let hops = if incoming {
+                &answer.incoming[&seed]
+            } else {
+                &answer.outgoing[&seed]
+            };
+            let neighbors = hops
+                .iter()
+                .map(|hop| {
+                    if incoming {
+                        hop.edge.from.clone()
+                    } else {
+                        hop.edge.to.clone()
+                    }
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                neighbors,
+                ["first", "second", "shared"]
+                    .map(|name| symbol(&reads, name))
+                    .into()
+            );
+            assert_eq!(hops.len(), 3, "a shared fact occurs once");
+        }
+        engines.shutdown().await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn engine_reference_locations_are_deduplicated_without_a_cut() -> TestResult {
         let directory = tempfile::tempdir()?;

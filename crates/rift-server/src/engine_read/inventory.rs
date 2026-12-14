@@ -19,9 +19,10 @@ use tokio::time::Instant;
 
 use super::{
     CallGraphSource, CalleeReport, CapturedCalls, GraphCalls, GraphReferences, ReferenceReport,
-    ReferenceTarget, all_edge_declarations, graph_call_coverage, map_graph_calls,
+    ReferenceTarget, graph_call_coverage, map_graph_calls,
 };
 use crate::engine::{EngineWalkDeadline, OutgoingAnswer};
+use crate::traversal::graph_bindings;
 use crate::{CalleeRoots, EnginePool, ReadService};
 
 /// The edge kinds an engine inventory reads from each declaration.
@@ -78,7 +79,7 @@ impl ReadService {
         let mut declared_types = BTreeMap::new();
         for seed in seeds {
             let identity = SymbolAddress::parse(seed.as_str())?;
-            for declaration in all_edge_declarations(self, &identity)? {
+            for declaration in graph_bindings(self.index(), &identity)? {
                 let file = declaration.file;
                 let symbol = declaration.symbol;
                 let group = inventory_file(&mut grouped, file, self.index().root())?;

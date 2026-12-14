@@ -77,7 +77,7 @@ pub(crate) fn collect_traversal_hits(
     results: &mut Vec<SearchHit>,
 ) -> Result<(), RiftError> {
     let reached = reach_symbols(reads, seed, traversal, references)?;
-    if !reached.seeded && resolve_graph_symbol(reads.index(), seed)?.is_none() {
+    if !reached.seeded && graph_bindings(reads.index(), seed)?.is_empty() {
         return errors::server::read_not_found()
             .path(seed.as_str().to_owned())
             .fail();
@@ -297,7 +297,8 @@ pub(crate) fn merge_walk_hits(
         if merge.to.is_some_and(|to| to.as_str() != identity.as_str()) {
             continue;
         }
-        let Some((file, symbol)) = resolve_graph_symbol(reads.index(), &identity)? else {
+        let bindings = graph_bindings(reads.index(), &identity)?;
+        if bindings.is_empty() {
             if let Some(declaration) = merge.references.package_declaration(&identity)
                 && merge.matcher.is_none()
             {
@@ -307,11 +308,19 @@ pub(crate) fn merge_walk_hits(
             // outlived the file it was built from. Skipping it is the same choice
             // `merge_symbol_hit` makes for a ranked unit whose declaration is likewise gone.
             continue;
-        };
-        if !includes(merge.matcher, merge.root, file.path()) {
-            continue;
         }
-        merge_traversal_hit(reads.index(), results, file, symbol, path, merge)?;
+        for binding in bindings {
+            if includes(merge.matcher, merge.root, binding.file.path()) {
+                merge_traversal_hit(
+                    reads.index(),
+                    results,
+                    binding.file,
+                    binding.symbol,
+                    path.clone(),
+                    merge,
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -325,18 +334,33 @@ pub(crate) fn engine_kind(direction: TraversalDirection) -> EdgeKind {
     }
 }
 
-/// Resolves a graph identity through the captured canonical declaration inventory.
+/// Every captured declaration bound to one graph identity, in inventory order.
 ///
 /// # Errors
-/// Returns [`RiftError`] when captured declarations cannot be assembled.
-pub(crate) fn resolve_graph_symbol<'a>(
-    index: &'a WorkspaceIndex,
+/// Refuses a binding page that disagrees with the captured declaration inventory.
+pub(crate) fn graph_bindings<'read>(
+    index: &'read WorkspaceIndex,
     identity: &SymbolAddress,
-) -> Result<Option<(&'a IndexedFile, &'a SyntaxSymbol)>, RiftError> {
-    Ok(index
-        .symbols_by_identity(identity, 1)?
-        .first()
-        .map(|matched| (matched.file, matched.symbol)))
+) -> Result<Vec<rift_index::SymbolMatch<'read>>, RiftError> {
+    let limit = index.results_max();
+    let (mut declarations, total) = index.symbols_by_identity_page(identity, 0, limit)?;
+    if declarations.len() != total.min(limit) {
+        return Err(errors::server::search_coverage_unavailable()
+            .operation("graph bindings")
+            .error());
+    }
+    while declarations.len() < total {
+        let remaining = total - declarations.len();
+        let (page, _) =
+            index.symbols_by_identity_page(identity, declarations.len(), remaining.min(limit))?;
+        if page.len() != remaining.min(limit) {
+            return Err(errors::server::search_coverage_unavailable()
+                .operation("graph bindings")
+                .error());
+        }
+        declarations.extend(page);
+    }
+    Ok(declarations)
 }
 
 /// A reached symbol's `relevance` score: a closer hit (`distance` 1) scores higher than a
@@ -562,6 +586,52 @@ pub(crate) mod tests {
             rift_protocol::dependencies::DependenciesConfiguration::default(),
         )?;
         Ok((directory, service))
+    }
+
+    #[test]
+    fn traversal_hits_include_a_later_binding_selected_by_path() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        fs::write(
+            directory.path().join("package.json"),
+            r#"{"name":"beacon","version":"1.0.0","main":"index.js","types":"index.d.ts"}"#,
+        )?;
+        fs::write(
+            directory.path().join("index.js"),
+            "export function open(path) {}\n",
+        )?;
+        fs::write(
+            directory.path().join("index.d.ts"),
+            "export declare function open(path: string): void;\n",
+        )?;
+        let service = ReadService::build(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+            HistoryConfiguration::default(),
+        )?;
+        let identity = SymbolAddress::parse("rift://symbol/javascript/beacon#open")?;
+        let caller = SymbolAddress::parse("rift://symbol/javascript/beacon#caller")?;
+        let matcher =
+            rift_index::PathMatcher::build(directory.path(), &["index.js".to_owned()], &[])?;
+        let references = EngineReferences::default();
+        let merge = super::WalkMerge {
+            matcher: Some(&matcher),
+            root: directory.path(),
+            to: None,
+            payloads: crate::search::HitPayloads::default(),
+            references: &references,
+        };
+        let path = vec![engine_hop(identity.as_str(), caller.as_str())];
+        let mut hits = Vec::new();
+        super::merge_walk_hits(&service, vec![(identity, path.clone())], merge, &mut hits)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].path.as_ref().map(|path| path.0.as_str()),
+            Some("index.js")
+        );
+        assert_eq!(hits[0].traversal_path.as_ref(), Some(&path));
+        Ok(())
     }
 
     #[test]
