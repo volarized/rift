@@ -410,10 +410,9 @@ syntax bounds, and whether the provider treats the path as a declaration file. W
 validate the source bytes before restoring those facts. Persisted static resolution results also
 check observed paths and targets before reuse, including lookups that previously found nothing.
 
-No request waits for the task. A symbol history and a
-[commit search](/docs/mcp#search-commits) answer from what the store holds: a history whose
-served revision the store has not analyzed yet answers `complete: false`. For a commit search
-before the fill lands, the server logs `history_store_filling` with the analyzed and total counts.
+History reads wait for the selected fill plan under the request's readiness deadline.
+Once every selected commit is stored, the read answers from that store. If the deadline
+expires first, the read fails with indexing progress and the analyzed/total commit counts.
 
 The task follows a declaration across files as it analyzes each commit. A deletion and an
 addition carrying one blob id are a rename, and a declaration an added file holds with the exact
@@ -528,19 +527,11 @@ behind that publication. The store records which bytes each file's rows were der
 write, startup's included, touches only the files that moved. The first load of a large workspace
 still runs for longer than a read is willing to wait, so the publication never waits for it.
 
-A search that captures the publication before its transaction lands is ranked by identifier
-matching alone. The server logs `lexical_ranking_unavailable` with the tree revision the store
-is still committing. The store's ranking joins the answer once the transaction ends. A
-transaction that refuses leaves the previous rows and stamp intact and is recorded in
-[`rift server logs`](/docs/developer/implementation#server-logs), and the next publication compares every file with
-what the store recorded rather than applying its change on top of rows the store missed.
-
-The full-text store reads its tree revision and its rows in one transaction. A store
-that has moved past the tree a request captured returns nothing, and the request captures the
-publication the store already answers for. What `lexical_ranking_unavailable` tells a caller
-about is a store that has not yet committed the captured tree, one that missed a commit, one
-whose every database connection stayed in use past `[search] busy_timeout`, or one that will not
-answer at all because it refused to load or holds no indexed tree.
+A search waits for the captured tree's lexical transaction and trigram batches to land.
+The store reads its tree revision and rows in one transaction. If the store has moved
+past the captured tree, the read captures the matching publication again within its original
+readiness deadline. A rejected commit, unavailable connection or pending write keeps the
+read waiting until that deadline; expiration fails the read with indexing progress.
 
 <VersionBadge version="v0.0.32" />
 
@@ -714,10 +705,9 @@ The pattern's query plan derives the trigrams any match must contain - `load_con
 the rows holding them. The pattern's matcher then verifies those rows over the text the
 published index holds, line by line as ripgrep reads it.
 
-The trigram index is filled in the background after the rows it covers are written, so no search
-waits for it. A row it doesn't hold yet is verified beside the rows it selects, and when those rows
-pass the search's bounds, the answer covers the rows the index holds. The server logs
-[`pattern_index_preparing`](/docs/mcp#search-pattern).
+The trigram index is filled in the background after its text rows are written. A pattern
+read waits for those batches within the same readiness deadline as workspace preparation
+and lexical commits. If the deadline expires first, it fails with indexing progress.
 
 The plan never rules out a row that could hold a match: a class too large to expand, a
 repetition that can match nothing, and a literal shorter than three characters each require

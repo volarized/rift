@@ -261,7 +261,7 @@ fn source_less_success_stays_distinct_from_missing_and_unavailable() {
         serde_json::to_value(result).expect("valid fixture"),
         missing
     );
-    let unavailable = json!({"outcome": "unavailable", "fqdn": ID, "reason": "index_preparing"});
+    let unavailable = json!({"outcome": "unavailable", "fqdn": ID, "reason": "no_results_found"});
     let result: ExactSymbolResult =
         serde_json::from_value(unavailable.clone()).expect("valid fixture");
     assert!(result.is_valid_for(&requested));

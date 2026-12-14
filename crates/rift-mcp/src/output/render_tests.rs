@@ -3890,20 +3890,16 @@ fn canonical_read_render_keeps_missing_and_unavailable_distinct() {
     };
     let unavailable = SymbolCandidatesResult::Unavailable {
         fqdn,
-        reason: SymbolUnavailableReason::IndexPreparing,
+        reason: SymbolUnavailableReason::NoResultsFound,
     };
     assert_eq!(rendered(&missing), "rift://symbol/rust/app/a#A\n");
     let text = rendered(&unavailable);
-    assert!(text.contains("Indexing in progress, please try again in several seconds."));
+    assert!(text.contains("unavailable | NoResultsFound"));
     assert!(!text.contains("revision "));
 }
 
-fn pattern_preparation(prepared: u64, total: u64) -> ReadWarning {
-    ReadWarning::PatternIndexPreparing {
-        prepared,
-        total,
-        detail: "rows of file text are still entering the trigram index".to_owned(),
-    }
+fn narrowed_query() -> ReadWarning {
+    ReadWarning::QueryNarrowed { terms_max: 8 }
 }
 
 fn unavailable_search(
@@ -3918,79 +3914,63 @@ fn unavailable_search(
 }
 
 #[test]
-fn a_preparing_symbol_read_keeps_the_reason_and_clears_progress_warnings() {
+fn a_symbol_read_renders_no_results_found_with_operator_diagnostics() {
     let mut unavailable = rift_protocol::mcp_symbol::SymbolsResult {
         revision: rift_protocol::revision::Revision::tree("aaaaaaaaaaaaaaaa.1").expect("tree"),
         symbols: vec![
             rift_protocol::symbol_read::SymbolCandidatesResult::Unavailable {
                 fqdn: rift_protocol::identity::SymbolAddress::parse("rift://symbol/rust/app/a#A")
                     .expect("public address"),
-                reason: rift_protocol::symbol_read::SymbolUnavailableReason::IndexPreparing,
+                reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
             },
         ],
-        warnings: vec![
-            ReadWarning::GlobalAccessDisabled,
-            pattern_preparation(2048, 3951),
-        ],
+        warnings: vec![ReadWarning::GlobalAccessDisabled, narrowed_query()],
     };
     unavailable.log_warnings();
     let text = rendered(&unavailable);
-    assert!(text.contains("Indexing in progress, please try again in several seconds."));
-    assert!(unavailable.warnings.is_empty());
+    assert!(text.contains("unavailable | NoResultsFound"));
 }
 
 #[test]
-fn a_preparing_search_renders_the_typed_outcome() {
+fn a_search_renders_no_results_found() {
     use rift_protocol::symbol_read::SymbolUnavailableReason;
-    let reason = SymbolUnavailableReason::IndexPreparing;
-    let mut unavailable = unavailable_search(reason, vec![pattern_preparation(17, 40)]);
+    let reason = SymbolUnavailableReason::NoResultsFound;
+    let mut unavailable = unavailable_search(reason, vec![narrowed_query()]);
     unavailable.log_warnings();
     let text = rendered(&unavailable);
-    assert_eq!(
-        text,
-        "Indexing in progress, please try again in several seconds.\n"
-    );
+    assert_eq!(text, "unavailable | NoResultsFound\n");
 }
 
 #[test]
-fn a_preparing_query_leaves_progress_in_the_logs() {
+fn a_query_renders_no_results_found_with_operator_diagnostics() {
     use rift_protocol::query::QueryReadResult;
     use rift_protocol::symbol_read::SymbolUnavailableReason;
-    let reason = SymbolUnavailableReason::IndexPreparing;
-    let warnings = vec![pattern_preparation(12_000, 17_500)];
+    let reason = SymbolUnavailableReason::NoResultsFound;
+    let warnings = vec![narrowed_query()];
     let answer = QueryReadResult::Unavailable(unavailable_search(reason, warnings));
     let mut output = super::QueryOutput::from(answer);
     output.log_warnings();
     let text = rendered(&output);
-    let expected = "Indexing in progress, please try again in several seconds.\n";
+    let expected = "unavailable | NoResultsFound\n";
     assert_eq!(text, expected);
 }
 
 #[test]
-fn a_preparing_read_without_counts_still_says_indexing_is_in_progress() {
+fn a_read_renders_no_results_found_with_a_global_diagnostic() {
     use rift_protocol::symbol_read::SymbolUnavailableReason;
-    let reason = SymbolUnavailableReason::IndexPreparing;
+    let reason = SymbolUnavailableReason::NoResultsFound;
     let mut unavailable = unavailable_search(reason, vec![ReadWarning::GlobalAccessDisabled]);
     unavailable.log_warnings();
-    assert_eq!(
-        rendered(&unavailable),
-        "Indexing in progress, please try again in several seconds.\n"
-    );
+    assert_eq!(rendered(&unavailable), "unavailable | NoResultsFound\n");
 }
 
 #[test]
-fn another_unavailable_reason_keeps_its_name_and_no_progress() {
-    use rift_protocol::search_read::SearchUnavailable;
+fn a_search_renders_no_results_found_with_a_narrowed_query() {
     use rift_protocol::symbol_read::SymbolUnavailableReason;
     let reason = SymbolUnavailableReason::NoResultsFound;
-    let mut unavailable = unavailable_search(reason, vec![pattern_preparation(1, 2)]);
+    let mut unavailable = unavailable_search(reason, vec![narrowed_query()]);
     unavailable.log_warnings();
     assert_eq!(rendered(&unavailable), "unavailable | NoResultsFound\n");
-    let SearchUnavailable::Unavailable { warnings, .. } = unavailable;
-    assert!(
-        warnings.is_empty(),
-        "no progress warning survives: {warnings:?}"
-    );
 }
 
 fn tree_revision() -> rift_protocol::revision::Revision {

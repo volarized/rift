@@ -274,38 +274,17 @@ pub(crate) fn resource_text<'a>(answer: &'a ReadResourceResult, uri: &str) -> Te
 pub(crate) async fn await_workspace_ready(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
 ) -> TestResult<()> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-    let probe = tool_request("search", &json!({"query": "ASK {}"}));
-    loop {
-        let body =
-            tokio::time::timeout_at(deadline, call_retrying_acceptance(client, probe.clone()))
-                .await??;
-        if body["reason"] != "index_preparing" {
-            assert!(
-                body["answer"]["value"] == true,
-                "graph readiness probe: {body}"
-            );
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("workspace graph remained in preparation: {body}").into());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let body =
+        call_retrying_acceptance(client, tool_request("search", &json!({"query": "ASK {}"})))
+            .await?;
+    assert!(
+        body["answer"]["value"] == true,
+        "graph readiness probe: {body}"
+    );
+    Ok(())
 }
 
-/// Calls `search` until the lexical population pass has landed.
-///
-/// Workspace map readiness covers local file preparation. The lexical lane commits its
-/// initial write behind that publication, so a search can still return identifier matches
-/// with `lexical_ranking_unavailable` or `stale_index` while the store catches up.
-///
-/// # Errors
-///
-/// Returns an error containing the last answer after 60 polling delays and up to 60
-/// follow-up requests if the store does not rank the answer. The 50 ms delays total at
-/// most three seconds; request time is additional. Each request allows up to eight
-/// attempts for acceptance refusals and has no elapsed-time deadline.
+/// Calls the public search route after the shared readiness gate admits the read.
 pub(crate) async fn search_after_population(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     arguments: &Value,
@@ -327,9 +306,7 @@ pub(crate) async fn query_after_population(
 
 /// The settled answer and its request warnings from the server log.
 ///
-/// Retries while the answer reports `index_preparing` or the request logs a warning of a
-/// store still catching up: the lexical lane, the pattern index, or the background
-/// history store fill that commit search reads.
+/// Retries a stale captured index while readiness waits remain inside each request.
 pub(crate) async fn populated_answer(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     tool: &'static str,
@@ -342,14 +319,11 @@ pub(crate) async fn populated_answer(
     let mut warnings = diagnostics.take()?;
     for _attempt in 0..ATTEMPTS {
         assert!(answer.get("warnings").is_none(), "{answer:#}");
-        let mut pending = answer["reason"] == "index_preparing";
+        let mut pending = false;
         for warning in &warnings {
             pending |= matches!(
                 serde_json::from_value::<ReadWarning>(warning.clone())?,
-                ReadWarning::LexicalRankingUnavailable { .. }
-                    | ReadWarning::StaleIndex { .. }
-                    | ReadWarning::PatternIndexPreparing { .. }
-                    | ReadWarning::HistoryStoreFilling { .. }
+                ReadWarning::StaleIndex { .. }
             );
         }
         if !pending {

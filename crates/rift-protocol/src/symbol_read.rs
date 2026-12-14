@@ -539,8 +539,6 @@ pub struct SymbolNotFound {
 pub enum SymbolUnavailableReason {
     /// The selected release has no accepted publication.
     ExactRelease,
-    /// The selected index is preparing.
-    IndexPreparing,
     /// The serving read failed.
     ReadFailed,
     /// The publication failed validation.

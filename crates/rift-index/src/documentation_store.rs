@@ -797,9 +797,7 @@ mod tests {
     /// the batches and never the files.
     ///
     /// Every statement is one exchange between the writer's task and the database thread.
-    /// A write that ran six statements for each file spent a thousand files on six
-    /// thousand exchanges, and a search answered `lexical_ranking_unavailable` for as long
-    /// as they took: past the two seconds a caller polls for on a slow machine.
+    /// Batching bounds those exchanges while reads wait for the committed revision.
     #[tokio::test]
     async fn a_write_runs_statements_for_each_batch_of_files_never_for_each_file()
     -> Result<(), Box<dyn std::error::Error>> {

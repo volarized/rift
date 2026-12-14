@@ -90,8 +90,8 @@ readiness_timeout = "10s"
   the deadline once, where it enters. While the index is still being prepared, a read waits for
   it; when the wait ends first, the read fails with `temporarily_unavailable` and reports the
   indexing progress that `rift index info` shows. Workspace index validation and language-engine
-  reference waits spend what is left of that one budget. A search that meets a pending lexical commit uses identifier matching.
-  The server logs `lexical_ranking_unavailable`
+  reference waits, lexical commits, trigram batches and selected history fills spend
+  what is left of that one budget.
 - `port` pins the exact loopback port, 1024 or above. When `port` is omitted, the server picks
   the first free port from `port_range`, which defaults to `{ min = 12000, max = 13000 }`.
   The two keys exclude each other.
@@ -1375,9 +1375,8 @@ pattern_matches_per_file = 1000
 A search that would pass one of the first three refuses naming the key. The server stops
 collecting matches in a file at `pattern_matches_per_file` and logs `pattern_matches_truncated`.
 
-While the trigram index catches up after a write, the rows it lacks are verified within what the
-selection leaves of `pattern_candidate_rows` and `pattern_verified_size`. Past either, the search
-answers from the rows the index holds. The server logs `pattern_index_preparing`.
+A pattern read waits for pending trigram batches within `[server] readiness_timeout`.
+If the deadline expires first, the read fails with indexing progress.
 
 <VersionBadge
   version="v0.0.16"
@@ -1417,9 +1416,9 @@ transaction_size = "16mb"
 mmap_size = "1gb"
 ```
 
-A workspace past it publishes its index without lexical ranking. The store refuses the commit,
-and `search` answers from identifier matching. The server logs `lexical_ranking_unavailable`
-with `units_max`, the observed count, and the maximum. Raise the key, or narrow
+A workspace past it cannot publish a matching lexical revision. Reads wait until their
+readiness deadline, then fail with indexing progress. The server records the rejected
+commit in its operator log. Raise the key, or narrow
 [`[source]`](/docs/developer/configuration#source) so fewer files reach the index.
 
 `transaction_units`, 100 to 1000000, and `transaction_size`, 1mb to 1gb, bound one

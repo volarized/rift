@@ -1798,12 +1798,9 @@ class Corpus:
                                 f"direct source bound has unexpected causes: {error.causes}",
                             )
                             break
-                        require(
-                            answer.get("outcome") == "unavailable"
-                            and answer.get("reason") == "index_preparing",
-                            f"source.files overflow returned an unexpected answer: {answer}",
+                        raise AssertionError(
+                            f"source.files overflow returned an answer: {answer}"
                         )
-                        await asyncio.sleep(POLL_SECONDS)
                     await observed(
                         server,
                         "index",
@@ -1838,33 +1835,29 @@ class Corpus:
                     ),
                 )
                 count = lexical_breach(failure_records, 20000)
-                answer = await client.call(
-                    "search", corpus_request({"query": "test", "max_results": 1})
-                )
-                require(
-                    answer.get("outcome") == "unavailable"
-                    and answer.get("reason") == "insufficient_coverage",
-                    "incomplete lexical ranking reported a complete answer",
-                )
-                anchor = "rift://symbol/local/~/rust/bun_bundler/defines#const_default_define_value/TEST"
-                captured = await client.call(
-                    "search",
-                    {"query": f"SELECT ?name {{ <{anchor}> a :Symbol; :name ?name }}"},
-                )
-                require(
-                    [literal(row, "name") for row in bindings(captured)] == ["TEST"],
-                    "Bun lost its established Rust TEST identity",
-                )
-                exact = await client.call("symbols", {"fqdn": symbol_address(anchor)})
-                require(
-                    bool(candidate_sources(exact, symbol_address(anchor))),
-                    "lexical overflow removed symbol reads",
-                )
+                try:
+                    await client.call(
+                        "search", corpus_request({"query": "test", "max_results": 1})
+                    )
+                except ToolFailure as failure:
+                    require(
+                        failure.code == "temporarily_unavailable",
+                        f"lexical bound failure: {failure}",
+                    )
+                    require(
+                        failure.retry == "same_request",
+                        f"lexical bound retry: {failure}",
+                    )
+                else:
+                    raise AssertionError(
+                        "a rejected lexical commit must fail at the readiness deadline"
+                    )
+
             self.stop(server)
         self.configure()
         self.record(
             "lexical_bound",
-            warning="lexical_ranking_unavailable",
+            failure="temporarily_unavailable",
             observed=count,
             maximum=20000,
         )
@@ -1953,7 +1946,7 @@ async def observed_state(
 
 
 async def settled_local(client: Client, name: str, request: JsonObject) -> JsonObject:
-    """Resend partial current reads until local index preparation completes.
+    """Retry typed current-read failures under the caller's existing deadline.
 
     The wait is bounded by `LOCAL_PREPARATION_SECONDS`. Captured selections use
     `read_settled_local` with its captured selection instead.

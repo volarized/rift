@@ -998,8 +998,7 @@ impl LocalSymbolViews {
     ///
     /// # Errors
     /// Returns `view_expired` for a view that expired by `now`, `view_context` for an unknown
-    /// view or another root or owner, and `index_preparing` for a view captured while the
-    /// index prepared.
+    /// view or another root or owner.
     pub fn captured_view_at(
         &self,
         id: &CapturedViewId,

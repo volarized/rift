@@ -244,8 +244,7 @@ fn symbol_page_validation_rejects_incomplete_or_invalid_misses() -> TestResult {
     validate_symbol_page(&miss, "Absent", &current_ids, &current_names)?;
     let wire = serde_json::to_value(&miss)?;
     let preparing = serde_json::json!({
-        "code": "pattern_index_preparing", "prepared": 0, "total": 1,
-        "detail": "rows of file text are still entering the trigram index"
+        "code": "query_narrowed", "terms_max": 8
     });
     let mut wrong_name = wire["warnings"].clone();
     wrong_name[0]["name"] = serde_json::json!("Other");

@@ -6,9 +6,8 @@
 //! A workspace past `workspace_size` refuses to build naming the key and its maximum, and
 //! the same workspace under the default serves; lowering `workspace_size` on a served
 //! workspace fails the rebuild, and the next request answers from the last snapshot with
-//! `stale_index` naming the key. A workspace past `units_max` serves, and `search` answers
-//! from identifier matching with `lexical_ranking_unavailable` naming the key and its
-//! maximum. A workspace holding one file past the syntax depth bound still answers
+//! `stale_index` naming the key. A workspace past `units_max` refuses reads after
+//! the readiness deadline and recovers once its input fits the accepted bound. A workspace holding one file past the syntax depth bound still answers
 //! `search` from its other file, with the deep file absent, and raising
 //! `[providers.syntax] max_depth` indexes it; a force-included file the
 //! Contribution contract refuses is left out the same way, and the answer names it. A
@@ -24,7 +23,7 @@ use rift_core::constants::{FORCE_INCLUDE_FILES_MAX, READ_RESULTS_MAX_DEFAULT};
 use rift_protocol::error::{ErrorCode, RetryDirective};
 use serde_json::{Value, json};
 use workspace_client::{
-    ReadDiagnostics, TestResult, failed_call, served_root, served_root_unsettled, served_workspace,
+    ReadDiagnostics, TestResult, failed_call, served_root_unsettled, served_workspace,
     tool_failure, tool_request,
 };
 
@@ -138,7 +137,8 @@ async fn search_until_under(
 }
 
 #[tokio::test]
-async fn a_workspace_past_units_max_serves_and_search_names_the_key() -> TestResult {
+async fn a_workspace_past_units_max_refuses_then_answers_after_excess_input_is_removed()
+-> TestResult {
     let directory = tempfile::tempdir()?;
     for (name, source) in unit_files() {
         fs::write(directory.path().join(name), source)?;
@@ -146,37 +146,30 @@ async fn a_workspace_past_units_max_serves_and_search_names_the_key() -> TestRes
     let mut configuration = hermetic_search::HERMETIC_TABLES.to_owned();
     configuration.push_str(UNITS_MAX_CONFIGURATION);
     fs::write(directory.path().join("rift.toml"), configuration)?;
-    let (client, server_task) = served_root(directory.path()).await?;
-
-    // The lexical commit runs behind the publication, so the store's refusal reaches the
-    // answer once the lane has run it; until then the answer names the commit it waits on.
-    let answer = search_until(
-        &client,
-        "beacon",
-        "the refused commit never reached search",
-        |_, warnings| {
-            warning_detail(warnings, "lexical_ranking_unavailable").is_some_and(|detail| {
-                detail.ends_with(
-                    "lexical index received more units than its accepted limit of 1000: field units_max, observed 1107; resend the same request after a short delay",
-                )
-            })
-        },
-    )
-    .await?;
-    assert!(
-        hit_paths(&answer).contains(&"lib.rs"),
-        "identifier matching still answers: {answer:#}"
+    let (client, server_task) = served_root_unsettled(directory.path()).await?;
+    let refused = failed_call(
+        client
+            .call_tool(tool_request(
+                "search_retrieval",
+                &json!({"query": "beacon"}),
+            ))
+            .await,
+    )?;
+    assert_eq!(
+        refused.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{refused:?}"
     );
+    assert_eq!(refused.retry, RetryDirective::SameRequest, "{refused:?}");
+    assert!(refused.text.contains("index"), "{refused:?}");
 
     // Issue #623: removing excess input restores the lexical ranking without a restart.
     for index in 0..200 {
         fs::remove_file(directory.path().join(format!("note-{index:04}.txt")))?;
     }
-    let recovered = search_until(
+    let recovered = workspace_client::call_retrying_acceptance(
         &client,
-        "beacon",
-        "the lexical ranking never recovered after removing excess input",
-        |_, warnings| warning_detail(warnings, "lexical_ranking_unavailable").is_none(),
+        tool_request("search_retrieval", &json!({"query": "beacon"})),
     )
     .await?;
     assert!(hit_paths(&recovered).contains(&"lib.rs"), "{recovered:#}");

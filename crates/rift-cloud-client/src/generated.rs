@@ -2962,11 +2962,6 @@ pub struct ReadWarning {
     pub matches_per_file: Option<u64>,
     /// The files cut at the bound.
     pub files: Option<Vec<String>>,
-    /// Rows of stored file text the trigram index holds: one per file, or one per
-    /// chunk of a file split under `[search.text]`.
-    pub prepared: Option<u64>,
-    /// Rows of stored file text the store holds.
-    pub total: Option<u64>,
     /// The files past `max_chunk` the request's `paths` reach.
     pub skipped: Option<u64>,
     /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
@@ -2986,8 +2981,6 @@ pub struct ReadWarning {
     /// The engines the walk took unconfirmed, by accepted process key, sorted. Inline
     /// processes use the exact language identity segment.
     pub processes: Option<Vec<String>>,
-    /// Commits the history store holds of the ones its latest fill selects.
-    pub analyzed: Option<u64>,
     /// Changed paths the comparison stopped at, equal to the bound it reached.
     pub paths_max: Option<u64>,
     /// Bounded classes a global API failure can carry in a read warning.
@@ -3292,8 +3285,6 @@ pub enum SymbolUnavailableReason {
     /// The selected release has no accepted publication.
     #[default]
     ExactRelease,
-    /// The selected index is preparing.
-    IndexPreparing,
     /// The serving read failed.
     ReadFailed,
     /// The publication failed validation.
@@ -3313,7 +3304,6 @@ impl core::fmt::Display for SymbolUnavailableReason {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::ExactRelease => write!(f, "exact_release"),
-            Self::IndexPreparing => write!(f, "index_preparing"),
             Self::ReadFailed => write!(f, "read_failed"),
             Self::CorruptPublication => write!(f, "corrupt_publication"),
             Self::NoResultsFound => write!(f, "no_results_found"),
@@ -3332,7 +3322,6 @@ impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
         let s = String::deserialize(deserializer)?;
         match s.to_ascii_lowercase().as_str() {
             "exact_release" => Ok(SymbolUnavailableReason::ExactRelease),
-            "index_preparing" => Ok(SymbolUnavailableReason::IndexPreparing),
             "read_failed" => Ok(SymbolUnavailableReason::ReadFailed),
             "corrupt_publication" => Ok(SymbolUnavailableReason::CorruptPublication),
             "no_results_found" => Ok(SymbolUnavailableReason::NoResultsFound),
@@ -3346,7 +3335,6 @@ impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
                         &s,
                         &[
                             "exact_release",
-                            "index_preparing",
                             "read_failed",
                             "corrupt_publication",
                             "no_results_found",

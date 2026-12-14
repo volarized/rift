@@ -1460,17 +1460,6 @@ pub enum ReadWarning {
     /// The query requires a local symbol inventory that the server does not offer.
     /// Use `SERVICE :search` to select package facts.
     LocalSymbolInventoryUnavailable,
-    /// The full-text tier did not rank this answer, so it came from identifier matching
-    /// alone: a query phrased as prose finds nothing. The tier is still committing the
-    /// captured tree, missed a commit, holds no indexed tree, failed to load, got no
-    /// database connection within `[search] busy_timeout`, or still answers for a newer
-    /// publication after the request's capture attempts; `detail` names which, and what
-    /// clears it.
-    LexicalRankingUnavailable {
-        /// Why the warning was raised - prose for a reader; nothing keys on it.
-        #[schemars(length(max = 4096))]
-        detail: String,
-    },
     /// The query carried more terms and quoted phrases than `terms_max`, so the server
     /// dropped the shortest unquoted terms and ranked the answer by the rest. Every
     /// quoted phrase is kept. Shorten `query`, or quote the terms that must be matched.
@@ -1505,22 +1494,6 @@ pub enum ReadWarning {
         /// The files cut at the bound.
         #[schemars(length(max = 8))]
         files: Vec<SourceUnitId>,
-    },
-    /// The trigram index `pattern` selects its files through lacks rows of stored file
-    /// text, and verifying those rows beside the selected ones would pass the `[search]`
-    /// key `pattern_candidate_rows` or `pattern_verified_size`, so the answer covers the
-    /// rows the index holds and a match in the other rows is missing from it. The server
-    /// indexes those rows in the background after each write; `prepared` and `total` state
-    /// how far it has got. Resend the request once the index has caught up.
-    PatternIndexPreparing {
-        /// Rows of stored file text the trigram index holds: one per file, or one per
-        /// chunk of a file split under `[search.text]`.
-        prepared: u64,
-        /// Rows of stored file text the store holds.
-        total: u64,
-        /// Why the warning was raised - prose for a reader; nothing keys on it.
-        #[schemars(length(max = 4096))]
-        detail: String,
     },
     /// A file answers nothing from its bytes. Either the index left the claimed file out -
     /// its bytes are not valid UTF-8, or, for a file the request names through
@@ -1665,19 +1638,6 @@ pub enum ReadWarning {
         /// processes use the exact language identity segment.
         #[schemars(length(min = 1))]
         processes: Vec<String>,
-        /// Why the warning was raised - prose for a reader; nothing keys on it.
-        #[schemars(length(max = 4096))]
-        detail: String,
-    },
-    /// The history store the server fills in the background has not analyzed every commit
-    /// `[providers.history]` selects, so a commit search answers from the `analyzed` ones
-    /// alone and a commit the store has not reached answers nothing. The fill runs newest
-    /// first and continues without a request; a later search answers the rest.
-    HistoryStoreFilling {
-        /// Commits the history store holds of the ones its latest fill selects.
-        analyzed: u64,
-        /// Commits the history store's latest fill selects.
-        total: u64,
         /// Why the warning was raised - prose for a reader; nothing keys on it.
         #[schemars(length(max = 4096))]
         detail: String,
@@ -3845,28 +3805,6 @@ mod tests {
     fn every_tier_warning_round_trips_under_its_code_tag() {
         let cases = [
             (
-                ReadWarning::HistoryStoreFilling {
-                    analyzed: 40,
-                    total: 100,
-                    detail: "the history store has analyzed 40 of 100 commits".to_owned(),
-                },
-                json!({
-                    "code": "history_store_filling",
-                    "analyzed": 40,
-                    "total": 100,
-                    "detail": "the history store has analyzed 40 of 100 commits",
-                }),
-            ),
-            (
-                ReadWarning::LexicalRankingUnavailable {
-                    detail: "the full-text index did not open".to_owned(),
-                },
-                json!({
-                    "code": "lexical_ranking_unavailable",
-                    "detail": "the full-text index did not open",
-                }),
-            ),
-            (
                 ReadWarning::SourceUnavailable {
                     unit: Some(SourceUnitId(
                         "rift://source/project/src/invalid.rs".to_owned(),
@@ -4157,24 +4095,6 @@ mod tests {
     }
 
     #[test]
-    fn the_pattern_index_preparation_warning_round_trips_under_its_code_tag() {
-        let warning = ReadWarning::PatternIndexPreparing {
-            prepared: 12_000,
-            total: 17_500,
-            detail: "12000 of 17500 rows of file text are in the trigram index".to_owned(),
-        };
-        let wire = json!({
-            "code": "pattern_index_preparing",
-            "prepared": 12_000,
-            "total": 17_500,
-            "detail": "12000 of 17500 rows of file text are in the trigram index",
-        });
-        assert_eq!(serde_json::to_value(&warning).expect("serialize"), wire);
-        let parsed: ReadWarning = serde_json::from_value(wire).expect("deserialize");
-        assert_eq!(parsed, warning);
-    }
-
-    #[test]
     fn the_large_file_warnings_round_trip_under_their_code_tags() {
         let cases = [
             (
@@ -4222,12 +4142,10 @@ mod tests {
             .collect();
         for code in [
             "stale_index",
-            "lexical_ranking_unavailable",
             "query_narrowed",
             "lexical_ranking_truncated",
             "results_truncated",
             "pattern_matches_truncated",
-            "pattern_index_preparing",
             "source_unavailable",
             "large_file_skipped",
             "large_file_unparsed",
@@ -4242,7 +4160,6 @@ mod tests {
             "package_unavailable",
             "package_context_degraded",
             "edge_coverage_missing",
-            "history_store_filling",
         ] {
             assert!(
                 codes.contains(&json!({ "const": code, "type": "string" })),

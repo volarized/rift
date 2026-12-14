@@ -586,7 +586,6 @@ async fn successful_resolution_reports_unserved_entries_and_missing_packages() -
     );
     let (warnings, page_warnings): (Vec<&Value>, Vec<&Value>) = logged_warnings
         .iter()
-        .filter(|warning| warning["code"] != "lexical_ranking_unavailable")
         .partition(|warning| warning["code"] != "global_page_warning");
     let codes: Vec<&str> = warnings
         .iter()
@@ -1882,10 +1881,7 @@ fn assert_unserved_dependency_warnings(answer: &Value, warnings: &[Value]) {
     assert_eq!(disabled, [&json!({"code": "global_access_disabled"})]);
     let unavailable: Vec<(String, String, String)> = warnings
         .iter()
-        .filter(|warning| {
-            warning["code"] != "global_access_disabled"
-                && warning["code"] != "lexical_ranking_unavailable"
-        })
+        .filter(|warning| warning["code"] != "global_access_disabled")
         .map(|warning| {
             (
                 warning["entry"]["name"]

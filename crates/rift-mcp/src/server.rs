@@ -13368,24 +13368,19 @@ done
     /// Wait between two reads of a search tier still catching up.
     const SEARCH_TIER_POLL: Duration = Duration::from_millis(50);
 
-    /// Whether the search index itself ranked this answer, rather than the revision guard
-    /// degrading it to identifier matching while a pass is still pending.
+    /// Whether this answer comes from the current captured index.
     fn store_ranked(answer: &SearchResult) -> bool {
-        !answer.warnings.iter().any(|warning| {
-            matches!(
-                warning,
-                ReadWarning::LexicalRankingUnavailable { .. } | ReadWarning::StaleIndex { .. }
-            )
-        })
+        !answer
+            .warnings
+            .iter()
+            .any(|warning| matches!(warning, ReadWarning::StaleIndex { .. }))
     }
 
     /// Polls one in-process search until the population lane's pass has landed, and answers
     /// with the first answer the store itself ranked.
     ///
-    /// The lane runs every pass off the request path, so neither [`RiftMcp::build`] nor a
-    /// landed change hands back an already-populated store. Until the pass lands the
-    /// revision guard ranks by identifier matching alone and says so, which is exactly the
-    /// condition polled here.
+    /// The shared gate waits for lexical writes. A retained stale publication can still
+    /// require another capture before this fixture observes the current index.
     ///
     /// # Errors
     ///

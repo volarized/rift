@@ -737,19 +737,17 @@ start's comparison writes only the files the stopped write did not reach.
 
 Between writes, the lane fills the trigram index behind regex search. Each batch indexes the
 oldest rows the index lacks, under the same `transaction_units` and `transaction_size` bounds, and
-a write handed meanwhile runs before the next batch. A search never waits for a batch: it reads
-the rows the index lacks beside the index.
+a write handed meanwhile runs before the next batch. Reads wait for pending batches within
+their shared readiness deadline.
 
 Each database uses WAL with `synchronous=NORMAL`. Read-only connections use committed WAL
 snapshots. In the index database, `search.busy_timeout` bounds a lock wait caused by
 another process, and a wait for a pooled connection when every one of the `search.pool_slots` is
 checked out.
 
-Past that wait, a `search` ranks by identifier matching. The server logs
-`lexical_ranking_unavailable` with the slot wait in `detail`. A regex search verifies every file
-its `paths` select in place of the rows the trigram index would select.
-Every other checkout refuses, a write among them, with `index.database_failed`, which names the
-database and its path, as a failed open does.
+A read that cannot acquire its connection retries within its original readiness deadline.
+If that deadline expires first, the read fails with indexing progress. Other operations,
+including writes, refuse with `index.database_failed`, naming the database and its path.
 
 Every checkout sets its pragmas again. `mmap_size` comes from
 [`[search.lexical]`](/docs/developer/configuration#search) `mmap_size` on the index database, and

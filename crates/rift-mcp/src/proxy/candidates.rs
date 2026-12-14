@@ -849,10 +849,6 @@ mod tests {
             assert_eq!(view_refusal(&answer(reason), true), Some(reason));
             assert_eq!(view_refusal(&answer(reason), false), None);
         }
-        assert_eq!(
-            view_refusal(&answer(SymbolUnavailableReason::IndexPreparing), true),
-            None
-        );
     }
 
     #[test]

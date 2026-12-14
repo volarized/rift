@@ -6,7 +6,6 @@ use serde_json::json;
 fn search_selection_failures_preserve_existing_typed_causes() {
     for reason in [
         SymbolUnavailableReason::ExactRelease,
-        SymbolUnavailableReason::IndexPreparing,
         SymbolUnavailableReason::ReadFailed,
         SymbolUnavailableReason::CorruptPublication,
         SymbolUnavailableReason::NoResultsFound,
@@ -43,13 +42,13 @@ fn search_unavailability_does_not_accept_service_errors_or_exact_selectors() {
         assert!(serde_json::from_value::<SearchUnavailable>(value).is_err());
     }
     let result = serde_json::from_value::<SearchUnavailable>(
-        json!({"outcome":"unavailable","reason":"index_preparing"}),
+        json!({"outcome":"unavailable","reason":"no_results_found"}),
     )
     .expect("selection without an admitted view");
     assert!(matches!(
         result,
         SearchUnavailable::Unavailable {
-            reason: SymbolUnavailableReason::IndexPreparing,
+            reason: SymbolUnavailableReason::NoResultsFound,
             view: None,
             warnings
         } if warnings.is_empty()

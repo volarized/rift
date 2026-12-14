@@ -48,7 +48,7 @@ class CorpusSyntaxTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "fqdn": address,
                     "outcome": "unavailable",
-                    "reason": "insufficient_coverage",
+                    "reason": "no_results_found",
                 },
                 {"fqdn": address + "_other", "candidates": []},
             ]:
