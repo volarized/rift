@@ -1076,7 +1076,7 @@ impl ReadService {
                         .violation("a source state selects a revision, the index or a submodule")
                         .fail();
                 };
-                let visible = rift_index::RevisionPaths::build(root, visibility)?.below(child);
+                let visible = rift_index::RevisionPaths::build(root, visibility)?.below(child)?;
                 let (repository, state) = repository.child_checkout(child)?;
                 return Self::in_source_state(
                     (&repository, owner),
@@ -1101,7 +1101,7 @@ impl ReadService {
         };
         let mut visible = rift_index::RevisionPaths::build(root, visibility)?;
         if let Some(child) = submodule {
-            visible = visible.below(child);
+            visible = visible.below(child)?;
         }
         let (repository, state) = repository.selected_state(state, submodule)?;
         Self::in_source_state(

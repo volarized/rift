@@ -116,15 +116,10 @@ impl Repository {
     /// the child repository that stores it. The child's own working files are not read.
     ///
     /// # Errors
-    /// Refuses invalid paths, a path that is not an initialized child checkout, and a
-    /// child whose `HEAD` names no commit.
+    /// Refuses invalid paths, a path whose gitlink this checkout's index does not record,
+    /// and a child whose `HEAD` names no commit.
     pub fn child_checkout(self, submodule: &str) -> Result<(Self, GitSourceState), RiftError> {
-        validate_path(submodule)?;
-        check_directories(self.root(), submodule)?;
-        let repository = Self::open(&self.root().join(submodule))?;
-        if repository.worktree_root() != repository.root() {
-            return Err(unavailable(submodule));
-        }
+        let (repository, _) = self.selected_state(GitSourceState::Index, Some(submodule))?;
         let head = repository.resolve("HEAD")?;
         Ok((repository, GitSourceState::Commit(head)))
     }
@@ -366,18 +361,21 @@ mod tests {
     }
 
     #[test]
-    fn a_child_checkout_selects_its_head_and_refuses_a_plain_directory() {
+    fn a_child_checkout_selects_its_head_and_refuses_an_unrecorded_repository() {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();
         fixture::init(root);
         fs::create_dir_all(root.join("plain")).expect("plain directory");
         fs::write(root.join("plain/file.rs"), "pub fn plain() {}\n").expect("plain file");
-        fixture::commit_all(root, "initial");
-        let child = root.join("child");
-        fs::create_dir_all(&child).expect("child directory");
-        fixture::init(&child);
-        fs::write(child.join("lib.rs"), "pub fn child() {}\n").expect("child file");
-        fixture::commit_all(&child, "child");
+        for name in ["child", "stray"] {
+            let child = root.join(name);
+            fs::create_dir_all(&child).expect("child directory");
+            fixture::init(&child);
+            fs::write(child.join("lib.rs"), "pub fn child() {}\n").expect("child file");
+            fixture::commit_all(&child, "child");
+        }
+        fixture::git(root, &["add", "plain", "child"]);
+        fixture::git(root, &["commit", "-q", "-m", "record child"]);
         let (repository, state) = Repository::open(root)
             .expect("repository")
             .child_checkout("child")
@@ -390,13 +388,13 @@ mod tests {
             files.iter().map(crate::TreeFile::path).collect::<Vec<_>>(),
             ["lib.rs"]
         );
-        for path in ["plain", "absent", "plain/file.rs"] {
+        for path in ["stray", "plain", "absent", "plain/file.rs"] {
             assert!(
                 Repository::open(root)
                     .expect("repository")
                     .child_checkout(path)
                     .is_err(),
-                "{path} is no child checkout"
+                "{path} is no recorded child checkout"
             );
         }
     }

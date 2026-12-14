@@ -428,26 +428,41 @@ impl RevisionPaths {
     }
 
     /// The same policy for the files of the child checkout at `submodule`, whose paths
-    /// are relative to the child: the hard floor applies below the child, and the
-    /// `[source]` policy at the file's path below the workspace root.
-    #[must_use]
-    pub fn below(mut self, submodule: &str) -> Self {
+    /// are relative to the child and checked at their path below the workspace root.
+    ///
+    /// # Errors
+    /// Refuses a child below a hard-floor directory or outside the `[source]` policy.
+    pub fn below(mut self, submodule: &str) -> Result<Self, RiftError> {
+        if floored(submodule)
+            || !self
+                .matcher
+                .may_include_descendant(&self.root.join(submodule))
+        {
+            return errors::server::read_source_unavailable()
+                .path(submodule)
+                .fail();
+        }
         self.submodule = Some(submodule.to_owned());
-        self
+        Ok(self)
     }
 
-    /// Whether one committed workspace-relative path is visible: its first
-    /// segment stays outside the hard floor - `.git`, `.rift`, and `target`
-    /// are never indexed - and the `[source]` policy keeps it.
+    /// Whether one committed path is visible: no component of its workspace-relative
+    /// path is a hard-floor directory - `.git`, `.rift`, and `target` are never indexed -
+    /// and the `[source]` policy keeps it.
     #[must_use]
     pub fn includes(&self, path: &str) -> bool {
-        let first_segment = path.split('/').next().unwrap_or(path);
-        let parent = self.submodule.as_ref().map_or_else(
-            || self.root.join(path),
-            |child| self.root.join(child).join(path),
-        );
-        !WORKSPACE_IGNORED_DIRECTORIES.contains(&first_segment) && self.matcher.includes(&parent)
+        let path = self
+            .submodule
+            .as_ref()
+            .map_or_else(|| path.to_owned(), |child| format!("{child}/{path}"));
+        !floored(&path) && self.matcher.includes(&self.root.join(path))
     }
+}
+
+/// Whether any component of a workspace-relative path is a hard-floor directory.
+fn floored(path: &str) -> bool {
+    path.split('/')
+        .any(|component| WORKSPACE_IGNORED_DIRECTORIES.contains(&component))
 }
 
 /// The number of directories above a workspace-relative file path - the
@@ -658,6 +673,23 @@ mod tests {
             "a force_include match needs no include match at a revision either"
         );
         assert!(!visible.includes("other.txt"));
+    }
+
+    #[test]
+    fn revision_paths_refuse_hard_floor_components_at_any_depth() {
+        let directory = committed_workspace();
+        let visible = || {
+            RevisionPaths::build(directory.path(), &SourceVisibility::default())
+                .expect("visible paths")
+        };
+        assert!(visible().includes("vendor/lib/src/lib.rs"));
+        assert!(!visible().includes("src/target/lib.rs"));
+        for child in ["target/lib", "vendor/.git/lib"] {
+            assert!(visible().below(child).is_err(), "{child}");
+        }
+        let child = visible().below("vendor/lib").expect("visible child");
+        assert!(child.includes("src/lib.rs"));
+        assert!(!child.includes("src/.rift/lib.rs"));
     }
 
     fn committed_module_workspace() -> tempfile::TempDir {
