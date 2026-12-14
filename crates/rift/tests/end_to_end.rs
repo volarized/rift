@@ -211,10 +211,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         .current_dir(root)
         .output()?;
     let probed = String::from_utf8(probed.stdout)?;
-    let version = probed
-        .split_whitespace()
-        .nth(1)
-        .ok_or("`rustc --version` prints a version")?;
+    let version = probed.split_whitespace().nth(1).ok_or("rustc version")?;
     let rust = map["packages"]
         .as_array()
         .ok_or("the map lists packages")?
@@ -256,30 +253,30 @@ async fn declaration_pages(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
 ) -> TestResult {
     let id = "rift://symbol/local/~/rust/rift_live_fixture#Point/x";
-    let mut request = crate::workspace_client::symbol_request(id)?;
-    request["page"] = json!(1);
+    let mut request = crate::workspace_client::symbol_source_request(id, "lib.rs")?;
     request["max_results"] = json!(1);
-    let result = harness::proxied_result(client, "symbols", &request).await?;
-    let root = result.structured_content.ok_or("structured symbols")?;
-    let symbol = &root["symbols"][0];
-    let revision = root["revision"].as_str().ok_or("symbol revision")?;
+    let symbol = harness::proxied_result(client, "symbols", &request)
+        .await?
+        .structured_content
+        .ok_or("symbol candidate result")?;
+    let selected = &symbol["symbols"][0];
+    let revision = symbol["revision"].as_str().ok_or("symbol revision")?;
     assert_eq!(
-        symbol["pagination"],
+        selected["pagination"],
         json!({"page":1,"pages":1,"max_results":1,"total":1})
     );
     assert!(
-        symbol["candidates"][0]["symbol"]["kinds"]
+        selected["candidates"][0]["symbol"]["kinds"]
             .as_array()
             .ok_or("symbol kinds")?
             .contains(&json!("member"))
     );
-    let public_id = request["fqdn"].clone();
     let query = format!(
         "SELECT ?kind {{ ?element a :SyntaxElement; :of <{id}>; :index 0; :kind ?kind }} ORDER BY ?kind"
     );
-    let request = json!({"query":query,"revision":revision,"page":1,"max_results":1});
-    let syntax = proxied_call(client, "search", &request).await?;
-    assert_eq!(syntax["pagination"], symbol["pagination"]);
+    let syntax_request = json!({"query":query,"revision":revision,"page":1,"max_results":1});
+    let syntax = proxied_call(client, "search", &syntax_request).await?;
+    assert_eq!(syntax["pagination"], selected["pagination"]);
     assert_eq!(syntax["revision"], revision);
     let rows = crate::workspace_client::query::rows(&syntax)?;
     assert_eq!(rows.len(), 1);
@@ -290,7 +287,11 @@ async fn declaration_pages(
     for (tool, request, field) in [
         (
             "symbols",
-            json!({"fqdn":public_id,"revision":revision,"page":2,"max_results":1}),
+            {
+                request["revision"] = json!(revision);
+                request["page"] = json!(2);
+                request
+            },
             "candidates",
         ),
         (
@@ -299,24 +300,26 @@ async fn declaration_pages(
             "bindings",
         ),
     ] {
-        let result = harness::proxied_result(client, tool, &request).await?;
-        let root = result.structured_content.ok_or("structured page")?;
-        let answer = if tool == "symbols" {
-            &root["symbols"][0]
+        let answer = harness::proxied_result(client, tool, &request)
+            .await?
+            .structured_content
+            .ok_or("paged structured result")?;
+        let selected = if tool == "symbols" {
+            &answer["symbols"][0]
         } else {
-            &root
+            &answer
         };
         let rows = if tool == "search" {
-            &answer["answer"][field]
+            &selected["answer"][field]
         } else {
-            &answer[field]
+            &selected[field]
         };
         assert_eq!(rows, &json!([]), "{answer}");
         assert_eq!(
-            answer["pagination"],
+            selected["pagination"],
             json!({"page":2,"pages":1,"max_results":1,"total":1})
         );
-        assert_eq!(root["revision"], revision);
+        assert_eq!(answer["revision"], revision);
     }
 
     Ok(())

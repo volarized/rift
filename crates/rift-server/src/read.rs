@@ -1673,8 +1673,7 @@ fn requested_packages_violation(
 
 /// Cuts one page out of a fully collected result set and states where the page sits.
 ///
-/// Work follows the complete selected match set; every caller collects the index's
-/// results before paging. `limit` is positive - `accepted_limit` refuses zero - so
+/// `limit` is positive, as `accepted_limit` refuses zero, so
 /// `pages` is `results.len().div_ceil(limit)`, zero for an empty set. A
 /// `page` past the last page yields an empty page carrying the requested index
 /// and the true page count.
@@ -2913,7 +2912,7 @@ pub(crate) mod tests {
         );
         assert!(refused.is_err());
         assert!(
-            serde_json::from_value::<rift_protocol::symbol_read::ExactSymbolParams>(
+            serde_json::from_value::<rift_protocol::symbol_read::SymbolCandidatesParams>(
                 json!({"fqdn": raw_address})
             )
             .is_err()

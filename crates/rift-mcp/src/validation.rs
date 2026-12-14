@@ -12665,7 +12665,7 @@ pub(crate) mod tests {
             .prefilter()
             .ok_or("`beacon` requires its trigrams")?;
         let read = index
-            .pattern_candidates(tree_revision, prefilter, true, 10_000)
+            .pattern_candidates(tree_revision, prefilter, true)
             .await?;
         let RevisionScoped::Matched(candidates) = read else {
             return Err(format!("the store holds {tree_revision}: {read:?}").into());

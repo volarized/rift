@@ -234,7 +234,6 @@ impl RiftMcp {
         params: &SearchParams,
         ranking: &rift_protocol::configuration::RankingConfiguration,
         view: CapturedView,
-
         pools: &[crate::global::candidates::SearchCandidatePool],
     ) -> Result<rift_protocol::search_read::SearchReadResult, ToolFailure> {
         let weights = rift_ranking::RankingWeights::new(

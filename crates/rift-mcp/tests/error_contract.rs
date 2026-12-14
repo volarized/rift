@@ -132,7 +132,11 @@ async fn observed_symbol_call(
     )?;
     let (client, server_task) = workspace_client::served_root(root).await?;
     let id = workspace_client::captured_seed(&client, "beacon", "lib.rs").await?;
-    request["fqdn"] = workspace_client::symbol_request(&id)?["fqdn"].clone();
+    let internal = rift_protocol::identity::SymbolFqdn::parse(&id)?;
+    request["fqdn"] = serde_json::to_value(rift_protocol::identity::SymbolAddress::new(
+        &internal.language(),
+        &internal.path(),
+    )?)?;
     let outcome = client
         .call_tool(workspace_client::tool_request("symbols", &request))
         .await;
@@ -158,7 +162,13 @@ async fn assert_symbol_found(root: &std::path::Path) -> TestResult {
         answer["candidates"][0]["symbol"]["fqdn"].is_string(),
         "{answer}"
     );
-    assert!(answer.get("warnings").is_none(), "{answer}");
+    assert!(
+        !answer["candidates"][0]["sources"]
+            .as_array()
+            .ok_or("candidate sources")?
+            .is_empty(),
+        "{answer}"
+    );
     Ok(())
 }
 

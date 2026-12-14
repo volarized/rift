@@ -16,12 +16,6 @@ use std::collections::BTreeMap;
 use crate::document::{DocumentIdentity, FieldSet, SearchableField};
 use crate::fusion::{RankedIdentity, RankingInput, RankingInputKind};
 
-/// Identifier candidates one query may contribute.
-///
-/// A question carries a handful of names at most. The bound stops a pathological
-/// query from turning one search into a scan per token.
-pub const IDENTIFIER_CANDIDATES_MAX: usize = 16;
-
 /// Characters that continue an identifier token inside prose, beyond the
 /// alphanumerics every language shares.
 ///
@@ -232,8 +226,7 @@ impl IdentifierCandidate {
     }
 }
 
-/// Extracts the identifiers a query carries, best first, at most
-/// [`IDENTIFIER_CANDIDATES_MAX`] of them.
+/// Extracts every identifier a query carries, best first.
 ///
 /// Four shapes qualify, in this order:
 ///
@@ -256,9 +249,6 @@ pub fn identifier_candidates(query: &str) -> Vec<IdentifierCandidate> {
         push_candidate(&mut candidates, trimmed);
     }
     for token in trimmed.split(|character: char| !is_identifier_character(character)) {
-        if candidates.len() >= IDENTIFIER_CANDIDATES_MAX {
-            break;
-        }
         let token = token.trim_matches(|character| IDENTIFIER_JOINERS.contains(&character));
         if token.is_empty() {
             continue;
@@ -274,15 +264,13 @@ pub fn identifier_candidates(query: &str) -> Vec<IdentifierCandidate> {
             push_candidate(&mut candidates, token);
         }
     }
-    candidates.truncate(IDENTIFIER_CANDIDATES_MAX);
     candidates
 }
 
 /// Whether another query token or qualified-name final segment differs only in case.
 ///
 /// No tokens are retained beside the candidates. Parsed queries bound this scan at
-/// [`crate::QUERY_BYTES_MAX`] bytes, and extraction stops at
-/// [`IDENTIFIER_CANDIDATES_MAX`] candidates.
+/// [`crate::QUERY_BYTES_MAX`] bytes.
 fn has_case_counterpart(query: &str, token: &str) -> bool {
     let normalized = token.to_lowercase();
     query
@@ -497,9 +485,8 @@ impl Placement {
 #[cfg(test)]
 mod tests {
     use super::{
-        IDENTIFIER_CANDIDATES_MAX, IdentifierMatchClass, IdentifierMatcher, IdentifierRanking,
-        identifier_candidates, identifier_match, identifier_terms, match_class,
-        split_identifier_words,
+        IdentifierMatchClass, IdentifierMatcher, IdentifierRanking, identifier_candidates,
+        identifier_match, identifier_terms, match_class, split_identifier_words,
     };
     use crate::document::{DocumentIdentity, SearchableField};
 
@@ -645,12 +632,12 @@ mod tests {
     }
 
     #[test]
-    fn test_candidates_are_bounded() {
-        let query = (0..IDENTIFIER_CANDIDATES_MAX * 2)
+    fn every_identifier_is_a_candidate() {
+        let query = (0..40)
             .map(|index| format!("someName{index}"))
             .collect::<Vec<_>>()
             .join(" ");
-        assert_eq!(candidate_texts(&query).len(), IDENTIFIER_CANDIDATES_MAX);
+        assert_eq!(candidate_texts(&query).len(), 40);
     }
 
     #[test]
@@ -687,12 +674,12 @@ mod tests {
         assert!(candidate_texts("Find foo here").is_empty());
         assert_eq!(candidate_texts("pkg::Foo foo"), ["pkg::Foo", "Foo", "foo"]);
         assert_eq!(candidate_texts("foo pkg::Foo"), ["foo", "pkg::Foo", "Foo"]);
-        let query = (0..IDENTIFIER_CANDIDATES_MAX)
+        let query = (0..40)
             .map(|index| format!("Name{index} name{index}"))
             .collect::<Vec<_>>()
             .join(" ");
         let candidates = identifier_candidates(&query);
-        assert_eq!(candidates.len(), IDENTIFIER_CANDIDATES_MAX);
+        assert_eq!(candidates.len(), 80);
         assert!(
             candidates
                 .iter()

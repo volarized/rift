@@ -1932,8 +1932,7 @@ impl LexicalSearchIndex {
     /// and each candidate carries the spans of its selected rows. A formula nested past
     /// [`rift_ranking::ROW_EXPRESSION_DEPTH_MAX`], and any pattern that may cross a line,
     /// runs one `MATCH` per literal and combines their files instead, each file a whole
-    /// candidate. At most `rows_max` rows are read, counted over every `MATCH` the formula
-    /// runs; past it the answer says so and carries no candidate.
+    /// candidate. Every matching row is retained.
     ///
     /// The index holds the rows [`Self::index_trigrams`] has reached, so a row a write
     /// stored since then selects nothing. The answer counts those rows in
@@ -1952,7 +1951,6 @@ impl LexicalSearchIndex {
         tree_revision: &str,
         prefilter: &Prefilter,
         line_bound: bool,
-        rows_max: u32,
     ) -> Result<RevisionScoped<PatternCandidates>, RiftError> {
         let mut connection = self.database.connection().await?;
         let mut transaction = connection
@@ -1963,7 +1961,7 @@ impl LexicalSearchIndex {
         if let Some(scoped) = stamp_scope(stored, tree_revision) {
             return Ok(scoped);
         }
-        crate::trigram_store::candidates(&mut transaction, prefilter, line_bound, rows_max)
+        crate::trigram_store::candidates(&mut transaction, prefilter, line_bound)
             .await
             .map(RevisionScoped::Matched)
     }

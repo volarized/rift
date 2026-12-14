@@ -1253,21 +1253,10 @@ A lockfile search leaves out answers no search and no symbol lookup, while
 `lockfile_excluded` when a search selects the file through `paths.include`. Naming it in
 `paths.force_include` searches it for one request.
 
-A regex [`pattern`](/docs/mcp#search-pattern) search runs under these `[search]` keys:
-
-```toml
-[search]
-pattern_compiled_size = "1mb"
-pattern_candidate_rows = 10000
-pattern_verified_size = "128mb"
-```
-
-- `pattern_compiled_size` bounds the bytes one pattern's matcher compiles to, 64kb to 64mb
-- `pattern_candidate_rows` bounds the trigram index rows one search reads to select the files it
-  verifies, 100 to 1000000. A file split into chunks counts once per chunk
-- `pattern_verified_size` bounds the file text one search verifies, 1mb to 64gb
-
-A search that would pass one of them refuses naming the key.
+A regex [`pattern`](/docs/mcp#search-pattern) search limits the compiled matcher with
+`[search] pattern_compiled_size`, 64kb to 64mb, default `"1mb"`. A pattern whose compiled
+matcher exceeds this guard is refused. Every matching file and range reaches the result set;
+`page` and `max_results` select the displayed page.
 
 A pattern read waits for pending trigram batches within `[server] readiness_timeout`.
 If the deadline expires first, the read fails with indexing progress.

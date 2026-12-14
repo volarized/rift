@@ -102,16 +102,26 @@ impl ReadService {
             ));
         };
         let answer = catalog.read(request);
-        if !catalog.is_complete() && matches!(answer, SymbolCandidatesResult::Candidates { .. }) {
-            // Found candidates answer; the coverage gap behind them is an operator condition.
-            rift_tracing::warn!(
-                component = "server",
-                operation = "symbols",
-                fqdn = request.fqdn.as_str(),
-                "declarations of this language lack identity, so other candidates may exist"
-            );
+        if catalog.is_complete() {
+            return Ok(answer);
         }
-        Ok(answer)
+        // The coverage gap is an operator condition: found candidates answer, and an empty
+        // selection is no answer rather than a definite miss.
+        rift_tracing::warn!(
+            component = "server",
+            operation = "symbols",
+            fqdn = request.fqdn.as_str(),
+            "declarations of this language lack identity, so other candidates may exist"
+        );
+        Ok(match answer {
+            SymbolCandidatesResult::Candidates { pagination, .. } if pagination.total == 0 => {
+                SymbolCandidatesResult::unavailable(
+                    request,
+                    SymbolUnavailableReason::NoResultsFound,
+                )
+            }
+            answer => answer,
+        })
     }
 
     /// Establishes whether the served project tree holds `id`, at `revision` when named.

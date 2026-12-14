@@ -59,7 +59,7 @@ impl<'store> BodyMatching<'store> {
 
     /// `ranked` with the declarations found inside its file rows placed at the first
     /// file row's place, and its file rows dropped when the request names declarations
-    /// alone. The joined answer retains every declaration.
+    /// alone.
     pub(super) fn placed(
         &self,
         index: &WorkspaceIndex,

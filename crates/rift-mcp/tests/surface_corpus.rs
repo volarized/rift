@@ -500,7 +500,6 @@ impl SurfaceFixture {
         edit: impl FnOnce(String) -> Result<String, Box<dyn std::error::Error>>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let global = GlobalFixture::start_with(crate::global_api::FixtureOptions {
-            query_narrowed: false,
             ..crate::global_api::FixtureOptions::default()
         })
         .await?;

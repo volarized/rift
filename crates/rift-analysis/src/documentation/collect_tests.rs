@@ -704,7 +704,7 @@ fn context_coalesces_source_unavailable_warnings_per_source() {
 }
 
 #[test]
-fn context_reports_captured_source_truncated_before_block_range() {
+fn context_names_source_unavailable_before_block_range() {
     let text = "`Compass` is documented here.\n";
     let (collection, symbol) = compass_collection(text);
     let context = documentation_context(&collection, &symbol, |_| Some("short"));
@@ -714,7 +714,7 @@ fn context_reports_captured_source_truncated_before_block_range() {
     assert_eq!(context.warnings.len(), 1);
     assert_eq!(
         context.warnings[0].kind,
-        DocumentationWarningKind::SourceTruncated
+        DocumentationWarningKind::SourceUnavailable
     );
 }
 

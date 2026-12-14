@@ -51,25 +51,19 @@ pub(crate) fn package_candidate_pool(
         .as_deref()
         .map(rift_ranking::ParsedQuery::parse)
         .transpose()?;
-    let project = |candidates: Vec<rift_cloud_client::PackageSearchCandidate>| {
+    let project = |candidates: Vec<SearchHit>| {
         candidates
             .into_iter()
-            .map(|candidate| {
-                let mut ranked = super::ranked_search_hit(
-                    candidate.identity,
-                    super::candidate_fields(&candidate.hit),
+            .map(|hit| {
+                let ranked = super::ranked_search_hit(
+                    rift_cloud_client::search_hit_identity(&hit)?,
+                    super::candidate_fields(&hit),
                     query.as_ref(),
-                    &candidate.hit,
+                    &hit,
                 );
-                if let Some(class) = candidate.match_class {
-                    ranked = ranked.with_identifier_match(class.into());
-                }
-                rift_server::SearchCandidateItem {
-                    ranked,
-                    hit: candidate.hit,
-                }
+                Ok(rift_server::SearchCandidateItem { ranked, hit })
             })
-            .collect::<Vec<_>>()
+            .collect::<Result<Vec<_>, RiftError>>()
     };
     Ok(Some(SearchCandidatePool {
         backend: "global".to_owned(),
@@ -81,11 +75,11 @@ pub(crate) fn package_candidate_pool(
         inputs: rift_server::SearchCandidateInputs {
             precise: vec![rift_server::SearchCandidateInput {
                 kind: RankingInputKind::Lexical,
-                order: project(captured.candidates.precise),
+                order: project(captured.candidates.precise)?,
             }],
             broad: vec![rift_server::SearchCandidateInput {
                 kind: RankingInputKind::Lexical,
-                order: project(captured.candidates.broad),
+                order: project(captured.candidates.broad)?,
             }],
             history: Vec::new(),
             warnings: captured.candidates.warnings,
@@ -129,10 +123,8 @@ pub(crate) fn merge_candidate_pools(
         }
     }
     let mut ranked = fuse(&precise, weights, QueryPhase::Precise);
-    {
-        ranked.append_phase(fuse(&broad, weights, QueryPhase::Broad));
-    }
-    // Rows only retained revisions hold take the slots both current phases left.
+    ranked.append_phase(fuse(&broad, weights, QueryPhase::Broad));
+    // Retained history follows both current phases.
     if !history.is_empty() {
         ranked.append_phase(fuse(&history, weights, QueryPhase::Precise));
     }

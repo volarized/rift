@@ -2,31 +2,7 @@
 
 use rift_error::RiftError;
 
-use std::collections::BTreeMap;
-use std::sync::LazyLock;
-
-use serde_json::Value;
-
-use crate::{
-    HitLocation, PackageDocumentationHit, PackageIdentity, PackagePatternDeclaration,
-    PackagePatternHit, PackageSearchHit, PackageSearchHitContributingField, PackageSearchItem,
-    SourceKind, SourceLocationKind, Symbol, SymbolKind, SymbolOrigin, TextRange, TypeBinding,
-    TypeBindingOrigin, TypeBindingRole, TypeExpression, failure,
-};
-
-/// One package declaration returned by global search in the local read model.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PackageSearchCandidate {
-    /// Defining package, when the canonical owner is a package. Runtime owners carry none.
-    pub package: Option<rift_protocol::read::PackageIdentity>,
-    /// Ranking identity for declaration.
-    pub identity: rift_ranking::DocumentIdentity,
-    /// Search hit carrying declaration.
-    pub hit: rift_protocol::read::SearchHit,
-    /// Identifier match class established by global index. Absent for a documentation
-    /// block, and for a declaration matching none of the requested identifiers.
-    pub match_class: Option<rift_ranking::IdentifierMatchClass>,
-}
+use crate::{PackageIdentity, PackagePatternHit, TextRange, failure};
 
 /// One package pattern match in the local read model: the file hit for the match, and the
 /// symbol hit for the smallest declaration holding it, when one does.
@@ -82,187 +58,114 @@ impl TryFrom<&PackagePatternHit> for PackagePatternMatch {
     }
 }
 
-/// The symbol hit for the declaration holding one pattern match, tagged `content` as a
-/// project declaration holding a match is.
-fn declaration_hit(
+/// Validates and retains the shared hit for the declaration holding one pattern match.
+pub(crate) fn declaration_hit(
     package: &PackageIdentity,
     unit: &str,
-    declaration: &PackagePatternDeclaration,
+    declaration: &rift_protocol::read::SearchHit,
 ) -> Result<rift_protocol::read::SearchHit, RiftError> {
-    let source_bytes_max = usize::try_from(rift_protocol::configuration::GLOBAL_SOURCE_BYTES_MAX)
-        .map_err(|source| invalid_source("source", source))?;
-    let registry = crate::validate_canonical_hit(
-        package,
-        &declaration.symbol,
-        HitLocation {
-            unit,
-            range: &declaration.range,
-            line: declaration.line,
-            source: declaration.source.as_deref(),
-        },
-        None,
-        source_bytes_max,
-    )?;
-    let line =
-        u64::try_from(declaration.line).map_err(|source| invalid_source("location", source))?;
-    Ok(rift_protocol::read::SearchHit {
-        hit: rift_protocol::read::SearchHitTarget::Symbol {
-            symbol: Box::new(convert_symbol(&declaration.symbol, registry)?),
-        },
-        score: None,
-        matched_by: vec![rift_protocol::read::MatchedField::Content],
-        source: declaration.source.clone(),
-        range: Some(text_range(&declaration.range)),
-        line: Some(line),
-        path: None,
-        unit: Some(protocol_unit(unit)?),
-        traversal_path: None,
-        distance: None,
-        change: None,
-        last_revision: None,
-    })
-}
-
-impl TryFrom<PackageSearchHit> for PackageSearchCandidate {
-    type Error = RiftError;
-
-    fn try_from(value: PackageSearchHit) -> Result<Self, Self::Error> {
-        Self::try_from(&value)
-    }
-}
-
-impl TryFrom<PackageSearchItem> for PackageSearchCandidate {
-    type Error = RiftError;
-
-    fn try_from(value: PackageSearchItem) -> Result<Self, Self::Error> {
-        match value {
-            PackageSearchItem::Search(hit) => Self::try_from(*hit),
-            PackageSearchItem::Documentation(hit) => documentation_candidate(*hit),
-            PackageSearchItem::Symbol(hit) => canonical_candidate(*hit),
-        }
-    }
-}
-
-impl TryFrom<&PackageSearchHit> for PackageSearchCandidate {
-    type Error = RiftError;
-
-    fn try_from(value: &PackageSearchHit) -> Result<Self, Self::Error> {
-        let source_bytes_max =
-            usize::try_from(rift_protocol::configuration::GLOBAL_SOURCE_BYTES_MAX)
-                .map_err(|source| invalid_source("source", source))?;
-        let registry = crate::validate_canonical_hit(
-            &value.package,
-            &value.symbol,
-            HitLocation {
-                unit: &value.unit,
-                range: &value.range,
-                line: value.line,
-                source: value.source.as_deref(),
-            },
-            None,
-            source_bytes_max,
-        )?;
-        crate::validate_ranked_qualified_name(&value.qualified_name)?;
-        let line =
-            u64::try_from(value.line).map_err(|source| invalid_source("location", source))?;
-        let symbol = convert_symbol(&value.symbol, registry)?;
-        let hit = rift_protocol::read::SearchHit {
-            hit: rift_protocol::read::SearchHitTarget::Symbol {
-                symbol: Box::new(symbol),
-            },
-            score: None,
-            matched_by: matched_fields(&value.contributing_fields),
-            source: value.source.clone(),
-            range: Some(text_range(&value.range)),
-            line: Some(line),
-            path: None,
-            unit: Some(protocol_unit(&value.unit)?),
-            traversal_path: None,
-            distance: None,
-            change: None,
-            last_revision: None,
-        };
-        let mut candidate = canonical_candidate(hit)?;
-        candidate.match_class = crate::search_match_class(&value.match_class)?;
-        Ok(candidate)
-    }
-}
-
-fn documentation_candidate(
-    value: PackageDocumentationHit,
-) -> Result<PackageSearchCandidate, RiftError> {
-    if value.target != "documentation" {
+    use rift_protocol::read::{SearchHitTarget, SourceLocationKind};
+    let SearchHitTarget::Symbol { symbol } = &declaration.hit else {
         return Err(invalid("target"));
+    };
+    let owner = package_identity(package)
+        .namespace()
+        .map_err(|source| invalid_source("package", source))?;
+    let identity = symbol.fqdn.as_ref().ok_or_else(|| invalid("symbol.fqdn"))?;
+    if !identity.matches_namespace(&owner) || identity.language() != symbol.language {
+        return Err(invalid("symbol.fqdn"));
     }
-    let documentation = protocol_documentation_hit(value.documentation)?;
-    let package = package_identity(&value.package);
-    rift_analysis::documentation::validate_documentation_hit(&documentation)
+    if symbol.registry.as_ref() != owner.registry().as_ref() {
+        return Err(invalid("registry"));
+    }
+    if symbol.origin.location != Some(SourceLocationKind::Dependency)
+        || symbol.origin.package.as_ref() != Some(&package_identity(package))
+        || symbol.origin.runtime.is_some()
+    {
+        return Err(invalid("origin"));
+    }
+    if declaration.path.is_some()
+        || declaration
+            .unit
+            .as_ref()
+            .map(rift_protocol::read::SourceAddress::as_str)
+            != Some(unit)
+    {
+        return Err(invalid("source_identity"));
+    }
+    if declaration
+        .range
+        .as_ref()
+        .is_none_or(|range| range.end < range.start)
+        || declaration.line.is_none_or(|line| line == 0)
+    {
+        return Err(invalid("location"));
+    }
+    if declaration.source.as_ref().is_some_and(|source| {
+        source.len() as u64 > rift_protocol::configuration::GLOBAL_SOURCE_BYTES_MAX
+    }) {
+        return Err(invalid("source"));
+    }
+    Ok(declaration.clone())
+}
+
+/// Validates one shared package/runtime search hit and returns its ranking identity.
+///
+/// # Errors
+///
+/// Returns a registered response error if the hit names an invalid owner, kind or source.
+pub fn search_hit_identity(
+    hit: &rift_protocol::read::SearchHit,
+) -> Result<rift_ranking::DocumentIdentity, RiftError> {
+    if matches!(
+        hit.hit,
+        rift_protocol::read::SearchHitTarget::Documentation { .. }
+    ) {
+        documentation_identity(hit)
+    } else {
+        canonical_identity(hit)
+    }
+}
+
+fn documentation_identity(
+    hit: &rift_protocol::read::SearchHit,
+) -> Result<rift_ranking::DocumentIdentity, RiftError> {
+    use rift_protocol::{documentation::DocumentationSourceIdentity, read::SearchHitTarget};
+    let SearchHitTarget::Documentation { documentation } = &hit.hit else {
+        return Err(invalid("target"));
+    };
+    rift_analysis::documentation::validate_documentation_hit(documentation)
         .map_err(|source| invalid_source("documentation", source))?;
-    if documentation.source.origin.package.as_ref() != Some(&package)
-        || value.contributing_fields.is_empty()
-        || value.contributing_fields.len() > 16
-        || value.source.as_ref().is_some_and(|source| {
-            source.len() > rift_protocol::documentation::DOCUMENTATION_EXCERPT_BYTES_MAX as usize
-                || source.len() as u64
-                    > documentation.block.range.end - documentation.block.range.start
+    let package = documentation
+        .source
+        .origin
+        .package
+        .clone()
+        .ok_or_else(|| invalid("documentation"))?;
+    let DocumentationSourceIdentity::Package { unit } = &documentation.block.source.source else {
+        return Err(invalid("source_identity"));
+    };
+    package_source_unit_prefix(&package, unit)?;
+    if hit.path.is_some()
+        || hit.unit.as_ref() != Some(unit)
+        || hit.range.as_ref() != Some(&documentation.block.range)
+        || hit.line != Some(documentation.block.line)
+        || hit.matched_by.is_empty()
+        || hit.source.as_ref().is_some_and(|source| {
+            source.len() as u64 > documentation.block.range.end - documentation.block.range.start
         })
     {
         return Err(invalid("documentation"));
     }
-    let (path, unit) = match &documentation.block.source.source {
-        rift_protocol::documentation::DocumentationSourceIdentity::Project { .. } => {
-            return Err(invalid("source_identity"));
-        }
-        rift_protocol::documentation::DocumentationSourceIdentity::Package { unit } => {
-            package_source_unit_prefix(&package, unit)?;
-            (None, Some(unit.clone()))
-        }
-    };
     let identity =
         rift_ranking::DocumentIdentity::for_documentation_block(&documentation.block.identity.0)
             .map_err(|source| invalid_source("documentation.identity", source))?;
-    let matched_by = value
-        .contributing_fields
-        .iter()
-        .map(|field| match field {
-            crate::PackageDocumentationHitContributingField::Documentation => {
-                rift_protocol::read::MatchedField::Documentation
-            }
-            crate::PackageDocumentationHitContributingField::Content => {
-                rift_protocol::read::MatchedField::Content
-            }
-            crate::PackageDocumentationHitContributingField::Unknown => {
-                rift_protocol::read::MatchedField::Ranked
-            }
-        })
-        .collect();
-    let hit = rift_protocol::read::SearchHit {
-        hit: rift_protocol::read::SearchHitTarget::Documentation {
-            documentation: Box::new(documentation.clone()),
-        },
-        score: None,
-        matched_by,
-        source: value.source,
-        range: Some(protocol_range(&documentation.block.range)),
-        line: Some(documentation.block.line),
-        path,
-        unit,
-        traversal_path: None,
-        distance: None,
-        change: None,
-        last_revision: None,
-    };
-    Ok(PackageSearchCandidate {
-        package: Some(package),
-        identity,
-        hit,
-        match_class: None,
-    })
+    Ok(identity)
 }
 
-fn canonical_candidate(
-    hit: rift_protocol::read::SearchHit,
-) -> Result<PackageSearchCandidate, RiftError> {
+fn canonical_identity(
+    hit: &rift_protocol::read::SearchHit,
+) -> Result<rift_ranking::DocumentIdentity, RiftError> {
     use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
     let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &hit.hit else {
         return Err(invalid("target"));
@@ -270,6 +173,9 @@ fn canonical_candidate(
     let id = symbol.fqdn.as_ref().ok_or_else(|| invalid("symbol.fqdn"))?;
     let parsed =
         SymbolFqdn::parse(id.as_str()).map_err(|source| invalid_source("symbol.fqdn", source))?;
+    if !symbol.kind.is_valid() {
+        return Err(invalid("symbol.kind"));
+    }
     if !symbol.name_is_public() || parsed.language() != symbol.language {
         return Err(invalid("symbol"));
     }
@@ -306,18 +212,25 @@ fn canonical_candidate(
             return Err(invalid("symbol.fqdn"));
         }
     };
+    if let Some(package) = &package
+        && let Some(unit) = &hit.unit
+    {
+        package_source_unit_prefix(package, unit)?;
+        let owner = PackageIdentity {
+            manager: package.manager.clone(),
+            registry: package.registry.clone(),
+            name: package.name.clone(),
+            version: package.version.clone(),
+        };
+        declaration_hit(&owner, unit.as_str(), hit)?;
+    }
     let identity = rift_ranking::DocumentIdentity::new(id.as_str().to_owned())
         .map_err(|source| invalid_source("symbol.fqdn", source))?;
     let identity = match &symbol.registry {
         Some(registry) => identity.scoped(&[registry.as_str()]),
         None => identity,
     };
-    Ok(PackageSearchCandidate {
-        package,
-        identity,
-        hit,
-        match_class: None,
-    })
+    Ok(identity)
 }
 
 fn package_source_unit_prefix(
@@ -333,203 +246,6 @@ fn package_source_unit_prefix(
         return Err(invalid("source_identity"));
     }
     Ok(unit.to_string())
-}
-
-fn protocol_documentation_hit(
-    value: crate::DocumentationHit,
-) -> Result<rift_protocol::documentation::DocumentationHit, RiftError> {
-    Ok(rift_protocol::documentation::DocumentationHit {
-        block: protocol_documentation_block(value.block)?,
-        source: protocol_documentation_source(value.source)?,
-        documentation_revision: rift_protocol::read::Digest(value.documentation_revision),
-    })
-}
-
-fn protocol_documentation_block(
-    value: crate::DocumentationBlock,
-) -> Result<rift_protocol::documentation::DocumentationBlock, RiftError> {
-    use rift_protocol::documentation as protocol;
-    Ok(protocol::DocumentationBlock {
-        identity: rift_protocol::documentation::DocumentationDigest(value.identity),
-        source: protocol_content_identity(value.source)?,
-        content_digest: rift_protocol::documentation::DocumentationDigest(value.content_digest),
-        heading_path: value
-            .heading_path
-            .unwrap_or_default()
-            .into_iter()
-            .map(|heading| protocol::DocumentationHeading {
-                level: heading.level,
-                name: heading.name,
-            })
-            .collect(),
-        range: text_range(&value.range),
-        line: value.line,
-        kind: match value.kind {
-            crate::DocumentationBlockKind::Prose => protocol::DocumentationBlockKind::Prose,
-            crate::DocumentationBlockKind::Code => protocol::DocumentationBlockKind::Code,
-        },
-        language: value.language,
-        chunks: value
-            .chunks
-            .unwrap_or_default()
-            .into_iter()
-            .map(|chunk| protocol::DocumentationChunk {
-                identity: chunk.identity,
-                range: text_range(&chunk.range),
-            })
-            .collect(),
-        symbol: value
-            .symbol
-            .map(|value| rift_protocol::read::SymbolFqdn::parse(&value))
-            .transpose()?,
-    })
-}
-
-fn protocol_documentation_source(
-    value: crate::DocumentationSource,
-) -> Result<rift_protocol::documentation::DocumentationSource, RiftError> {
-    use rift_protocol::documentation as protocol;
-    Ok(protocol::DocumentationSource {
-        identity: protocol_content_identity(value.identity)?,
-        revision: rift_protocol::documentation::DocumentationDigest(value.revision),
-        content_digest: rift_protocol::documentation::DocumentationDigest(value.content_digest),
-        origin: convert_origin(Some(&value.origin)),
-        format: match value.format {
-            crate::DocumentationSourceFormat::Markdown => {
-                protocol::DocumentationSourceFormat::Markdown
-            }
-            crate::DocumentationSourceFormat::Mdx => protocol::DocumentationSourceFormat::Mdx,
-            crate::DocumentationSourceFormat::RestructuredText => {
-                protocol::DocumentationSourceFormat::RestructuredText
-            }
-            crate::DocumentationSourceFormat::Text => protocol::DocumentationSourceFormat::Text,
-            crate::DocumentationSourceFormat::Notebook => {
-                protocol::DocumentationSourceFormat::Notebook
-            }
-            crate::DocumentationSourceFormat::AttachedComment => {
-                protocol::DocumentationSourceFormat::AttachedComment
-            }
-        },
-        media_type: value.media_type,
-        selection: match value.selection {
-            crate::DocumentationSelectionReason::Workspace => {
-                protocol::DocumentationSelectionReason::Workspace
-            }
-            crate::DocumentationSelectionReason::PackageArchive => {
-                protocol::DocumentationSelectionReason::PackageArchive
-            }
-            crate::DocumentationSelectionReason::AttachedComment => {
-                protocol::DocumentationSelectionReason::AttachedComment
-            }
-            crate::DocumentationSelectionReason::CloudResolver => {
-                protocol::DocumentationSelectionReason::CloudResolver
-            }
-        },
-        byte_length: value.byte_length,
-        language: value
-            .language
-            .map(|source_language| language(source_language.as_str()))
-            .transpose()?,
-        physical_ranges: value
-            .physical_ranges
-            .unwrap_or_default()
-            .iter()
-            .map(text_range)
-            .collect(),
-        license: value
-            .license
-            .map(protocol_documentation_license)
-            .transpose()?,
-    })
-}
-
-fn protocol_documentation_license(
-    value: crate::DocumentationLicense,
-) -> Result<rift_protocol::documentation::DocumentationLicense, RiftError> {
-    Ok(rift_protocol::documentation::DocumentationLicense {
-        expression: value.expression,
-        files: value
-            .files
-            .unwrap_or_default()
-            .into_iter()
-            .map(|file| {
-                Ok(rift_protocol::documentation::DocumentationLicenseFile {
-                    path: protocol_project_path(file.path, "documentation.license.path")?,
-                    digest: rift_protocol::documentation::DocumentationDigest(file.digest),
-                })
-            })
-            .collect::<Result<_, RiftError>>()?,
-    })
-}
-
-fn protocol_content_identity(
-    value: crate::DocumentationContentIdentity,
-) -> Result<rift_protocol::documentation::DocumentationContentIdentity, RiftError> {
-    use rift_protocol::documentation as protocol;
-    let source = match value.source {
-        crate::DocumentationSourceIdentity::ProjectPath(project) => {
-            protocol::DocumentationSourceIdentity::Project {
-                path: protocol_project_path(project.path, "documentation.source.path")?,
-            }
-        }
-        crate::DocumentationSourceIdentity::SourceAddress(unit) => {
-            rift_core::SourceUnitId::parse(&unit.unit)
-                .map_err(|source| invalid_source("documentation.source.unit", source))?;
-            protocol::DocumentationSourceIdentity::Package {
-                unit: protocol_unit(&unit.unit)?,
-            }
-        }
-    };
-    let cell = value.cell.map(|cell| protocol::NotebookCell {
-        identity: match cell.identity {
-            crate::NotebookCellIdentity::Object(identity) => {
-                protocol::NotebookCellIdentity::Authored { id: identity.id }
-            }
-            crate::NotebookCellIdentity::Object2(identity) => {
-                protocol::NotebookCellIdentity::Indexed {
-                    index: identity.index,
-                }
-            }
-        },
-        kind: match cell.kind {
-            crate::NotebookCellKind::Markdown => protocol::NotebookCellKind::Markdown,
-            crate::NotebookCellKind::Code => protocol::NotebookCellKind::Code,
-        },
-    });
-    Ok(protocol::DocumentationContentIdentity { source, cell })
-}
-
-pub(crate) fn validate_documentation_context(
-    context: &rift_protocol::documentation::DocumentationContext,
-    target: &rift_protocol::read::SymbolFqdn,
-    package: &rift_protocol::read::PackageIdentity,
-) -> Result<(), RiftError> {
-    rift_analysis::documentation::validate_documentation_context(context, target)
-        .map_err(|_| invalid("documentation"))?;
-    for reference in &context.references {
-        let source = &reference.documentation.source;
-        if source.origin.package.as_ref() != Some(package) {
-            return Err(invalid("documentation"));
-        }
-        validate_package_content_identity(&source.identity, package)?;
-    }
-    for warning in &context.warnings {
-        validate_package_content_identity(&warning.source, package)?;
-    }
-    Ok(())
-}
-
-fn validate_package_content_identity(
-    identity: &rift_protocol::documentation::DocumentationContentIdentity,
-    package: &rift_protocol::read::PackageIdentity,
-) -> Result<(), RiftError> {
-    let rift_protocol::documentation::DocumentationSourceIdentity::Package { unit } =
-        &identity.source
-    else {
-        return Err(invalid("source_identity"));
-    };
-    package_source_unit_prefix(package, unit)?;
-    Ok(())
 }
 
 pub(crate) fn package_identity(value: &PackageIdentity) -> rift_protocol::read::PackageIdentity {
@@ -553,359 +269,6 @@ fn text_range(value: &TextRange) -> rift_protocol::read::TextRange {
     }
 }
 
-fn protocol_range(value: &rift_protocol::read::TextRange) -> rift_protocol::read::TextRange {
-    rift_protocol::read::TextRange {
-        start: value.start,
-        end: value.end,
-    }
-}
-
-fn protocol_project_path(
-    value: String,
-    field: &'static str,
-) -> Result<rift_protocol::read::ProjectPath, RiftError> {
-    let validated =
-        rift_core::ProjectPath::new(value).map_err(|source| invalid_source(field, source))?;
-    Ok(rift_protocol::read::ProjectPath(validated.to_string()))
-}
-
-fn matched_fields(
-    values: &[PackageSearchHitContributingField],
-) -> Vec<rift_protocol::read::MatchedField> {
-    let mut fields = Vec::new();
-    for value in values {
-        let field = match value {
-            PackageSearchHitContributingField::Name
-            | PackageSearchHitContributingField::QualifiedName => {
-                rift_protocol::read::MatchedField::Name
-            }
-            PackageSearchHitContributingField::Documentation => {
-                rift_protocol::read::MatchedField::Documentation
-            }
-            PackageSearchHitContributingField::Signature => {
-                rift_protocol::read::MatchedField::Signature
-            }
-            PackageSearchHitContributingField::FileContent => {
-                rift_protocol::read::MatchedField::Content
-            }
-            PackageSearchHitContributingField::Unknown => rift_protocol::read::MatchedField::Ranked,
-        };
-        if !fields.contains(&field) {
-            fields.push(field);
-        }
-    }
-    if fields.is_empty() {
-        fields.push(rift_protocol::read::MatchedField::Ranked);
-    }
-    fields
-}
-
-fn convert_symbol(
-    value: &Symbol,
-    registry: rift_protocol::identity::Registry,
-) -> Result<rift_protocol::read::Symbol, RiftError> {
-    let origin = convert_origin(value.origin.as_ref());
-    Ok(rift_protocol::read::Symbol {
-        fqdn: value
-            .fqdn
-            .clone()
-            .map(|value| rift_protocol::read::SymbolFqdn::parse(&value))
-            .transpose()?,
-        registry: Some(registry),
-        language: language(&value.language)?,
-        name: value.name.clone(),
-        kind: rift_protocol::read::ExactKind::try_from(value.kind.clone())
-            .map_err(|source| invalid_source("kind", source))?,
-        kinds: value
-            .kinds
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(convert_symbol_kind)
-            .collect(),
-        origin,
-        container: value
-            .container
-            .clone()
-            .map(|value| rift_protocol::read::SymbolFqdn::parse(&value))
-            .transpose()?,
-        modifiers: value.modifiers.clone().unwrap_or_default(),
-        visibility: value.visibility.clone(),
-        types: value
-            .types
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(convert_type_binding)
-            .collect::<Result<_, _>>()?,
-        signatures: value
-            .signatures
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(convert_signature)
-            .collect::<Result<_, _>>()?,
-        documentation: value
-            .documentation
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(convert_documentation)
-            .collect(),
-        extensions: convert_extensions(value.extensions.as_ref())?,
-        document_local: value.document_local.unwrap_or(false),
-    })
-}
-
-fn convert_origin(value: Option<&SymbolOrigin>) -> rift_protocol::read::SymbolOrigin {
-    let Some(value) = value else {
-        return rift_protocol::read::SymbolOrigin {
-            location: Some(rift_protocol::read::SourceLocationKind::Project),
-            package: None,
-            runtime: None,
-            source_kind: rift_protocol::read::SourceKind::Authored,
-        };
-    };
-    rift_protocol::read::SymbolOrigin {
-        location: value.location.as_ref().map(convert_location),
-        package: value.package.as_ref().map(package_identity),
-        runtime: value
-            .runtime
-            .as_ref()
-            .map(|runtime| rift_protocol::read::RuntimeIdentity {
-                runtime: runtime.runtime.clone(),
-                version: runtime.version.clone(),
-            }),
-        source_kind: convert_source_kind(&value.source_kind),
-    }
-}
-
-fn convert_source_kind(value: &SourceKind) -> rift_protocol::read::SourceKind {
-    match value {
-        SourceKind::Authored => rift_protocol::read::SourceKind::Authored,
-        SourceKind::Generated => rift_protocol::read::SourceKind::Generated,
-        SourceKind::Synthetic => rift_protocol::read::SourceKind::Synthetic,
-    }
-}
-
-fn convert_location(value: &SourceLocationKind) -> rift_protocol::read::SourceLocationKind {
-    match value {
-        SourceLocationKind::Project => rift_protocol::read::SourceLocationKind::Project,
-        SourceLocationKind::Dependency => rift_protocol::read::SourceLocationKind::Dependency,
-        SourceLocationKind::Stdlib => rift_protocol::read::SourceLocationKind::Stdlib,
-        SourceLocationKind::External => rift_protocol::read::SourceLocationKind::External,
-    }
-}
-
-fn convert_symbol_kind(value: &SymbolKind) -> rift_protocol::read::SymbolKind {
-    use rift_protocol::read::SymbolKind as Protocol;
-    match value {
-        SymbolKind::Namespace => Protocol::Namespace,
-        SymbolKind::Module => Protocol::Module,
-        SymbolKind::TypeType => Protocol::Type,
-        SymbolKind::Value => Protocol::Value,
-        SymbolKind::Callable => Protocol::Callable,
-        SymbolKind::Member => Protocol::Member,
-        SymbolKind::MemberContainer => Protocol::MemberContainer,
-        SymbolKind::Parameter => Protocol::Parameter,
-        SymbolKind::TypeParameter => Protocol::TypeParameter,
-        SymbolKind::Constructible => Protocol::Constructible,
-        SymbolKind::Extensible => Protocol::Extensible,
-        SymbolKind::Implementable => Protocol::Implementable,
-        SymbolKind::Macro => Protocol::Macro,
-        SymbolKind::Test => Protocol::Test,
-        SymbolKind::Annotation => Protocol::Annotation,
-        SymbolKind::Extension => Protocol::Extension,
-        SymbolKind::Variant => Protocol::Variant,
-        SymbolKind::Enumeration => Protocol::Enumeration,
-        SymbolKind::Alias => Protocol::Alias,
-        SymbolKind::Property => Protocol::Property,
-        SymbolKind::Abstract => Protocol::Abstract,
-        SymbolKind::Constructor => Protocol::Constructor,
-        SymbolKind::Static => Protocol::Static,
-        SymbolKind::Mutable => Protocol::Mutable,
-        SymbolKind::Deprecated => Protocol::Deprecated,
-        SymbolKind::Public => Protocol::Public,
-        SymbolKind::Entrypoint => Protocol::Entrypoint,
-        SymbolKind::Operator => Protocol::Operator,
-        SymbolKind::Async => Protocol::Async,
-        SymbolKind::Generator => Protocol::Generator,
-    }
-}
-
-fn convert_documentation(
-    value: &crate::generated::Documentation,
-) -> rift_protocol::read::Documentation {
-    rift_protocol::read::Documentation {
-        format: match value.format {
-            crate::generated::DocumentationFormat::Plain => {
-                rift_protocol::read::DocumentationFormat::Plain
-            }
-            crate::generated::DocumentationFormat::Markdown => {
-                rift_protocol::read::DocumentationFormat::Markdown
-            }
-        },
-        text: value.text.clone(),
-    }
-}
-
-fn convert_signature(
-    value: &crate::generated::Signature,
-) -> Result<rift_protocol::read::Signature, RiftError> {
-    Ok(rift_protocol::read::Signature {
-        display: value.display.clone(),
-        links: value
-            .links
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(convert_signature_link)
-            .collect::<Result<_, _>>()?,
-        language: language(&value.language)?,
-        receiver: value.receiver.as_ref().map(convert_parameter).transpose()?,
-        parameters: value
-            .parameters
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(convert_parameter)
-            .collect::<Result<_, _>>()?,
-        returns: value
-            .returns
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(convert_type_binding)
-            .collect::<Result<_, _>>()?,
-        type_parameters: value
-            .type_parameters
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(|value| rift_protocol::read::SymbolFqdn::parse(value))
-            .collect::<Result<_, _>>()?,
-        throws: value
-            .throws
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(convert_type_expression)
-            .collect::<Result<_, _>>()?,
-        effects: value.effects.clone().unwrap_or_default(),
-        extensions: convert_extensions(value.extensions.as_ref())?,
-    })
-}
-
-fn convert_signature_link(
-    value: &crate::generated::SignatureLink,
-) -> Result<rift_protocol::read::SignatureLink, RiftError> {
-    Ok(rift_protocol::read::SignatureLink {
-        range: text_range(&value.range),
-        symbol: rift_protocol::read::SymbolFqdn::parse(&value.symbol)
-            .map_err(|source| invalid_source("symbol.signatures.links.symbol", source))?,
-    })
-}
-
-fn convert_parameter(
-    value: &crate::generated::Parameter,
-) -> Result<rift_protocol::read::Parameter, RiftError> {
-    Ok(rift_protocol::read::Parameter {
-        name: value.name.clone(),
-        types: value
-            .types
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(convert_type_binding)
-            .collect::<Result<_, _>>()?,
-        optional: value.optional,
-        variadic: value.variadic,
-        default: value.default.clone(),
-        extensions: convert_extensions(value.extensions.as_ref())?,
-    })
-}
-
-fn convert_type_binding(
-    value: &TypeBinding,
-) -> Result<rift_protocol::read::TypeBinding, RiftError> {
-    Ok(rift_protocol::read::TypeBinding {
-        role: match value.role {
-            TypeBindingRole::Receiver => rift_protocol::read::TypeBindingRole::Receiver,
-            TypeBindingRole::Parameter => rift_protocol::read::TypeBindingRole::Parameter,
-            TypeBindingRole::Return => rift_protocol::read::TypeBindingRole::Return,
-            TypeBindingRole::Field => rift_protocol::read::TypeBindingRole::Field,
-            TypeBindingRole::Bound => rift_protocol::read::TypeBindingRole::Bound,
-            TypeBindingRole::Element => rift_protocol::read::TypeBindingRole::Element,
-            TypeBindingRole::Key => rift_protocol::read::TypeBindingRole::Key,
-            TypeBindingRole::Error => rift_protocol::read::TypeBindingRole::Error,
-            TypeBindingRole::Underlying => rift_protocol::read::TypeBindingRole::Underlying,
-            TypeBindingRole::Yielded => rift_protocol::read::TypeBindingRole::Yielded,
-            TypeBindingRole::Awaited => rift_protocol::read::TypeBindingRole::Awaited,
-            TypeBindingRole::Discriminant => rift_protocol::read::TypeBindingRole::Discriminant,
-        },
-        origin: match value.origin {
-            TypeBindingOrigin::Declared => rift_protocol::read::TypeBindingOrigin::Declared,
-            TypeBindingOrigin::Inferred => rift_protocol::read::TypeBindingOrigin::Inferred,
-            TypeBindingOrigin::Expected => rift_protocol::read::TypeBindingOrigin::Expected,
-        },
-        r#type: convert_type_expression(&value.r#type)?,
-    })
-}
-
-fn convert_type_expression(
-    value: &TypeExpression,
-) -> Result<rift_protocol::read::TypeExpression, RiftError> {
-    Ok(rift_protocol::read::TypeExpression {
-        language: language(&value.language)?,
-        source: value.source.clone(),
-        resolved: value
-            .resolved
-            .clone()
-            .map(|value| rift_protocol::read::SymbolFqdn::parse(&value))
-            .transpose()?,
-        extensions: convert_extensions(value.extensions.as_ref())?,
-    })
-}
-
-fn language(value: &str) -> Result<rift_protocol::read::Language, RiftError> {
-    rift_protocol::read::Language::from_identity_segment(value)
-        .map_err(|source| invalid_source("language", source))
-}
-
-fn convert_extensions(value: Option<&Value>) -> Result<rift_protocol::read::Extensions, RiftError> {
-    static EXTENSION_KEY: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"^[a-z0-9]+(?:[.-][a-z0-9]+)+\.[A-Za-z][A-Za-z0-9_-]*$")
-            .expect("extension key pattern")
-    });
-    let Some(value) = value else {
-        return Ok(rift_protocol::read::Extensions::default());
-    };
-    let Value::Object(entries) = value else {
-        return Err(invalid("extensions"));
-    };
-    let mut extensions = BTreeMap::new();
-    for (key, value) in entries {
-        if !EXTENSION_KEY.is_match(key) {
-            return Err(invalid("extensions"));
-        }
-        let Value::Object(fields) = value else {
-            return Err(invalid("extensions"));
-        };
-        let data = fields
-            .get("data")
-            .cloned()
-            .ok_or_else(|| invalid("extensions"))?;
-        if fields.keys().any(|field| field != "data") {
-            return Err(invalid("extensions"));
-        }
-        extensions.insert(
-            rift_protocol::read::ExtensionKey(key.clone()),
-            rift_protocol::read::ExtensionValue { data },
-        );
-    }
-    Ok(rift_protocol::read::Extensions(extensions))
-}
-
 fn invalid(field: &'static str) -> RiftError {
     failure::response_invalid("invalid", field, "field failed validation", None)
 }
@@ -927,8 +290,6 @@ mod tests {
         }));
     }
 
-    use std::collections::HashMap;
-
     use super::*;
 
     fn package() -> PackageIdentity {
@@ -940,27 +301,14 @@ mod tests {
         }
     }
 
-    fn symbol(package: &PackageIdentity) -> Symbol {
-        let id = "rift://symbol/cargo/helper/~/rust/helper#helper_beacon".to_owned();
-        Symbol {
-            fqdn: Some(id),
-            registry: Some(package.registry.clone()),
-            language: "rust".to_owned(),
-            name: "helper_beacon".to_owned(),
-            kind: "function".to_owned(),
-            origin: Some(SymbolOrigin {
-                location: Some(SourceLocationKind::Dependency),
-                package: Some(package.clone()),
-                runtime: None,
-                source_kind: SourceKind::Authored,
-            }),
-            documentation: Some(vec![crate::generated::Documentation {
-                format: crate::generated::DocumentationFormat::Markdown,
-                text: "Beacon docs".to_owned(),
-            }]),
-            kinds: Some(vec![SymbolKind::Callable]),
-            ..Default::default()
-        }
+    fn symbol(package: &PackageIdentity) -> rift_protocol::read::Symbol {
+        serde_json::from_value(serde_json::json!({
+            "fqdn":"rift://symbol/cargo/helper/~/rust/helper#helper_beacon",
+            "registry":package.registry,"language":"rust","name":"helper_beacon","kind":"function",
+            "origin":{"location":"dependency","source_kind":"authored","package":package},
+            "documentation":[{"format":"markdown","text":"Beacon docs"}],"kinds":["callable"]
+        }))
+        .expect("shared symbol")
     }
 
     fn unit() -> String {
@@ -986,63 +334,36 @@ mod tests {
 
     fn documentation_item(
         hit: &rift_protocol::documentation::DocumentationHit,
-    ) -> PackageSearchItem {
-        serde_json::from_value(serde_json::json!({
-            "target":"documentation", "package":package(), "documentation":hit,
-            "contributing_fields":["content"], "source":"guide"
-        }))
-        .expect("generated documentation fixture")
-    }
-
-    fn documentation_context_and_target() -> (
-        rift_protocol::documentation::DocumentationContext,
-        rift_protocol::read::SymbolFqdn,
-    ) {
-        use rift_protocol::documentation as docs;
-        use rift_protocol::read::{Digest, SymbolFqdn, TextRange as Range};
-
-        let target = SymbolFqdn::parse("rift://symbol/cargo/helper/~/rust/helper#helper_beacon")
-            .expect("canonical symbol FQDN");
-        let context = docs::DocumentationContext {
-            documentation_revision: Digest("0123abcd".to_owned()),
-            references: vec![docs::DocumentationReferenceHit {
-                reference: docs::DocumentationReference {
-                    identity: rift_protocol::documentation::DocumentationDigest("5".repeat(64)),
-                    block: rift_protocol::documentation::DocumentationDigest("1".repeat(64)),
-                    target: target.clone(),
-                    evidence: docs::DocumentationReferenceEvidence::UniqueName,
-                    authored: "helper_beacon".to_owned(),
-                    range: Range { start: 1, end: 14 },
-                },
-                documentation: documentation(),
-                excerpt: Some("guide".to_owned()),
-            }],
-            warnings: Vec::new(),
+    ) -> rift_protocol::read::SearchHit {
+        let unit = match &hit.block.source.source {
+            rift_protocol::documentation::DocumentationSourceIdentity::Package { unit } => {
+                Some(unit.clone())
+            }
+            rift_protocol::documentation::DocumentationSourceIdentity::Project { .. } => None,
         };
-        (context, target)
+        serde_json::from_value(serde_json::json!({"hit":{"target":"documentation","documentation":hit},
+            "unit":unit,"range":hit.block.range,"line":hit.block.line,"matched_by":["content"],"source":"guide"})).expect("shared documentation fixture")
     }
 
     #[test]
     fn signature_link_refuses_an_invalid_symbol_fqdn() {
-        let link = serde_json::from_value(serde_json::json!({
-            "range": {"start": 0, "end": 6},
-            "symbol": "beacon"
-        }))
-        .expect("generated signature link");
-        assert_response_field(
-            &super::convert_signature_link(&link).expect_err("registered refusal"),
-            "symbol.signatures.links.symbol",
-        );
+        let link = serde_json::json!({"range":{"start":0,"end":6},"symbol":"beacon"});
+        assert!(serde_json::from_value::<rift_protocol::read::SignatureLink>(link).is_err());
     }
 
     #[test]
     fn documentation_candidate_validates_package_ranges_and_excerpt() {
         use rift_protocol::documentation::DocumentationSourceIdentity;
         let original = documentation();
-        let candidate = PackageSearchCandidate::try_from(documentation_item(&original))
-            .expect("valid documentation");
-        assert_eq!(candidate.hit.source.as_deref(), Some("guide"));
-        assert!(candidate.hit.path.is_none());
+        let item = documentation_item(&original);
+        let identity = search_hit_identity(&item).expect("valid documentation");
+        assert_eq!(item.source.as_deref(), Some("guide"));
+        assert!(item.path.is_none());
+        assert_eq!(
+            identity,
+            rift_ranking::DocumentIdentity::for_documentation_block(&original.block.identity.0)
+                .expect("block identity")
+        );
         for invalid_hit in [
             {
                 let mut hit = original.clone();
@@ -1076,207 +397,117 @@ mod tests {
                 hit
             },
         ] {
-            assert!(PackageSearchCandidate::try_from(documentation_item(&invalid_hit)).is_err());
+            assert!(search_hit_identity(&documentation_item(&invalid_hit)).is_err());
         }
         let mut item = documentation_item(&original);
-        let PackageSearchItem::Documentation(hit) = &mut item else {
-            panic!("documentation item")
-        };
-        hit.source = Some("x".repeat(41));
-        assert!(PackageSearchCandidate::try_from(item).is_err());
+        item.source = Some("x".repeat(41));
+        assert!(search_hit_identity(&item).is_err());
     }
 
     #[test]
     fn documentation_candidate_refuses_wrong_target() {
         let mut item = documentation_item(&documentation());
-        let PackageSearchItem::Documentation(hit) = &mut item else {
-            panic!("documentation item")
+        item.hit = rift_protocol::read::SearchHitTarget::File {
+            size: 40,
+            languages: Vec::new(),
         };
-        hit.target = "symbol".to_owned();
 
         assert_response_field(
-            &(PackageSearchCandidate::try_from(item)).expect_err("registered refusal"),
+            &(search_hit_identity(&item)).expect_err("registered refusal"),
             "target",
-        );
-    }
-
-    #[test]
-    fn documentation_context_refuses_forged_reference_and_other_package_warning() {
-        use rift_protocol::documentation as docs;
-        let (mut context, target) = documentation_context_and_target();
-        let package = package_identity(&package());
-        validate_documentation_context(&context, &target, &package).expect("valid context");
-        context.references[0].reference.range.end = 41;
-        assert!(validate_documentation_context(&context, &target, &package).is_err());
-        context.references[0].reference.range.end = 14;
-        context.references[0].reference.block =
-            rift_protocol::documentation::DocumentationDigest("6".repeat(64));
-        assert!(validate_documentation_context(&context, &target, &package).is_err());
-        context.references[0].reference.block =
-            rift_protocol::documentation::DocumentationDigest("1".repeat(64));
-        let mut omitted = documentation().source.identity;
-        omitted.source = docs::DocumentationSourceIdentity::Package {
-            unit: rift_protocol::read::SourceAddress::parse(
-                "rift://source?namespace=cargo&package=other&path=README.md",
-            )
-            .expect("source address"),
-        };
-        context.warnings.push(docs::DocumentationWarning {
-            source: omitted,
-            stage: docs::DocumentationStage::Index,
-            kind: docs::DocumentationWarningKind::LimitExceeded,
-            count: 1,
-        });
-        assert!(validate_documentation_context(&context, &target, &package).is_err());
-    }
-
-    #[test]
-    fn documentation_context_refuses_reference_from_another_hit_package() {
-        let (context, target) = documentation_context_and_target();
-        let other_package = rift_protocol::read::PackageIdentity {
-            manager: "cargo".to_owned(),
-            registry: "crates.io".to_owned(),
-            name: "other".to_owned(),
-            version: "1.0.0".to_owned(),
-        };
-
-        assert_response_field(
-            &(validate_documentation_context(&context, &target, &other_package))
-                .expect_err("registered refusal"),
-            "documentation",
-        );
-    }
-
-    #[test]
-    fn documentation_context_refuses_project_warning_source_for_package_hit() {
-        use rift_protocol::documentation as docs;
-        use rift_protocol::read::ProjectPath;
-
-        let (mut context, target) = documentation_context_and_target();
-        let package = package_identity(&package());
-        context.warnings.push(docs::DocumentationWarning {
-            source: docs::DocumentationContentIdentity {
-                source: docs::DocumentationSourceIdentity::Project {
-                    path: ProjectPath("docs/guide.md".to_owned()),
-                },
-                cell: None,
-            },
-            stage: docs::DocumentationStage::Index,
-            kind: docs::DocumentationWarningKind::SourceUnavailable,
-            count: 1,
-        });
-
-        assert_response_field(
-            &(validate_documentation_context(&context, &target, &package))
-                .expect_err("registered refusal"),
-            "source_identity",
         );
     }
 
     #[test]
     fn search_candidate_maps_protocol_fields_and_identity() {
         let package = package();
-        let hit = PackageSearchHit {
-            qualified_name: "helper_beacon".to_owned(),
-            package: package.clone(),
-            symbol: symbol(&package),
-            unit: unit(),
-            range: TextRange { start: 8, end: 24 },
-            line: 3,
-            contributing_fields: vec![
-                PackageSearchHitContributingField::QualifiedName,
-                PackageSearchHitContributingField::Signature,
+        let hit = rift_protocol::read::SearchHit {
+            hit: rift_protocol::read::SearchHitTarget::Symbol {
+                symbol: Box::new(symbol(&package)),
+            },
+            unit: Some(protocol_unit(&unit()).expect("unit")),
+            range: Some(text_range(&TextRange { start: 8, end: 24 })),
+            line: Some(3),
+            matched_by: vec![
+                rift_protocol::read::MatchedField::Name,
+                rift_protocol::read::MatchedField::Signature,
             ],
-            match_class: crate::generated::IdentifierMatchClass::NameExact,
             source: Some("pub fn helper_beacon() {}".to_owned()),
-            additional_properties: HashMap::new(),
+            score: None,
+            path: None,
+            distance: None,
+            traversal_path: None,
+            change: None,
+            last_revision: None,
         };
-        let candidate = PackageSearchCandidate::try_from(hit).expect("valid package hit");
+        let identity = search_hit_identity(&hit).expect("valid package hit");
         assert_eq!(
-            candidate.package.as_ref().expect("package owner").name,
-            "helper"
-        );
-        assert_eq!(
-            candidate.match_class,
-            Some(rift_ranking::IdentifierMatchClass::NameExact)
-        );
-        assert_eq!(
-            candidate.identity,
+            identity,
             rift_ranking::DocumentIdentity::new(
                 "rift://symbol/cargo/helper/~/rust/helper#helper_beacon"
             )
             .expect("document identity")
             .scoped(&["crates.io"])
         );
-        assert_eq!(candidate.hit.line, Some(3));
-        assert_eq!(candidate.hit.matched_by.len(), 2);
+        assert_eq!(hit.line, Some(3));
+        assert_eq!(hit.matched_by.len(), 2);
         assert!(matches!(
-            candidate.hit.hit,
+            hit.hit,
             rift_protocol::read::SearchHitTarget::Symbol { .. }
         ));
     }
 
-    /// A declaration matched inside its body reports `file_content` and the `unknown`
-    /// match class: it answers as a content match claiming no identifier class.
+    /// A declaration matched inside its body retains content evidence.
     #[test]
     fn search_candidate_maps_a_body_match_to_content() {
         let package = package();
-        let hit = PackageSearchHit {
-            qualified_name: "helper_beacon".to_owned(),
-            package: package.clone(),
-            symbol: symbol(&package),
-            unit: unit(),
-            range: TextRange { start: 8, end: 24 },
-            line: 3,
-            contributing_fields: vec![PackageSearchHitContributingField::FileContent],
-            match_class: crate::generated::IdentifierMatchClass::Unknown,
+        let hit = rift_protocol::read::SearchHit {
+            hit: rift_protocol::read::SearchHitTarget::Symbol {
+                symbol: Box::new(symbol(&package)),
+            },
+            unit: Some(protocol_unit(&unit()).expect("unit")),
+            range: Some(text_range(&TextRange { start: 8, end: 24 })),
+            line: Some(3),
+            matched_by: vec![rift_protocol::read::MatchedField::Content],
             source: None,
-            additional_properties: HashMap::new(),
+            score: None,
+            path: None,
+            distance: None,
+            traversal_path: None,
+            change: None,
+            last_revision: None,
         };
-        let candidate = PackageSearchCandidate::try_from(hit).expect("valid body match");
-        assert_eq!(
-            candidate.hit.matched_by,
-            [rift_protocol::read::MatchedField::Content]
-        );
-        assert_eq!(candidate.match_class, None);
+        search_hit_identity(&hit).expect("valid body match");
+        assert_eq!(hit.matched_by, [rift_protocol::read::MatchedField::Content]);
     }
 
     #[test]
     fn symbol_candidate_maps_nested_symbol_without_json_roundtrip() {
         let package = package();
         let mut symbol = symbol(&package);
-        symbol.extensions = Some(serde_json::json!({
-            "org.example.fact": {"data": {"stable": true}}
-        }));
-        symbol.signatures = Some(vec![crate::generated::Signature {
-            display: "helper_beacon(value: Value)".to_owned(),
-            language: "rust".to_owned(),
-            parameters: Some(vec![crate::generated::Parameter {
-                name: Some("value".to_owned()),
-                optional: false,
-                variadic: false,
-                ..Default::default()
-            }]),
-            ..Default::default()
-        }]);
-        let hit = PackageSearchHit {
-            qualified_name: "helper_beacon".to_owned(),
-            package,
-            symbol,
-            unit: unit(),
-            range: TextRange { start: 8, end: 24 },
-            line: 3,
-            match_class: crate::generated::IdentifierMatchClass::QualifiedExact,
+        symbol.extensions = serde_json::from_value(
+            serde_json::json!({"org.example.fact":{"data":{"stable":true}}}),
+        )
+        .expect("extensions");
+        symbol.signatures = serde_json::from_value(serde_json::json!([{"display":"helper_beacon(value: Value)","language":"rust","parameters":[{"name":"value","optional":false,"variadic":false}]}])).expect("signature");
+        let hit = rift_protocol::read::SearchHit {
+            hit: rift_protocol::read::SearchHitTarget::Symbol {
+                symbol: Box::new(symbol),
+            },
+            unit: Some(protocol_unit(&unit()).expect("unit")),
+            range: Some(text_range(&TextRange { start: 8, end: 24 })),
+            line: Some(3),
+            matched_by: vec![rift_protocol::read::MatchedField::Name],
             source: None,
-            contributing_fields: vec![PackageSearchHitContributingField::QualifiedName],
-            additional_properties: HashMap::new(),
+            score: None,
+            path: None,
+            distance: None,
+            traversal_path: None,
+            change: None,
+            last_revision: None,
         };
-        let candidate = PackageSearchCandidate::try_from(hit).expect("valid package symbol");
-        assert_eq!(
-            candidate.match_class,
-            Some(rift_ranking::IdentifierMatchClass::QualifiedExact)
-        );
-        let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &candidate.hit.hit else {
+        search_hit_identity(&hit).expect("valid package symbol");
+        let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &hit.hit else {
             panic!("symbol candidate");
         };
         assert_eq!(
@@ -1319,15 +550,15 @@ mod tests {
         };
         let package_id = "rift://symbol/cargo/demo/~/rust/demo#beacon";
         let runtime_id = "rift://symbol/stdlib/cpython/~/python/builtins#beacon";
-        assert!(canonical_candidate(hit(package_id, "rust", package("demo"))).is_ok());
-        assert!(canonical_candidate(hit(runtime_id, "python", runtime("cpython"))).is_ok());
+        assert!(canonical_identity(&hit(package_id, "rust", package("demo"))).is_ok());
+        assert!(canonical_identity(&hit(runtime_id, "python", runtime("cpython"))).is_ok());
         for (id, language, origin) in [
             (package_id, "rust", package("other")),
             (runtime_id, "python", runtime("pypy")),
             (runtime_id, "python", package("demo")),
         ] {
             assert_response_field(
-                &canonical_candidate(hit(id, language, origin)).expect_err("another owner"),
+                &canonical_identity(&hit(id, language, origin)).expect_err("another owner"),
                 "symbol.origin",
             );
         }
@@ -1335,45 +566,39 @@ mod tests {
 
     #[test]
     fn candidate_rejects_a_malformed_kind() {
-        let package = package();
-        let mut symbol = symbol(&package);
-        symbol.kind = "9struct".to_owned();
-        let hit = PackageSearchHit {
-            qualified_name: "helper_beacon".to_owned(),
-            package,
-            symbol,
-            unit: unit(),
-            range: TextRange { start: 8, end: 24 },
-            line: 3,
-            match_class: crate::generated::IdentifierMatchClass::NameExact,
-            source: None,
-            contributing_fields: vec![PackageSearchHitContributingField::QualifiedName],
-            additional_properties: HashMap::new(),
-        };
-        assert_response_field(
-            &PackageSearchCandidate::try_from(hit).expect_err("registered refusal"),
-            "kind",
-        );
+        let mut value = serde_json::to_value(symbol(&package())).expect("symbol");
+        value["kind"] = serde_json::json!("9struct");
+        let hit =
+            serde_json::from_value(serde_json::json!({"hit":{"target":"symbol","symbol":value}}))
+                .expect("shared hit");
+        assert!(super::search_hit_identity(&hit).is_err());
     }
 
     #[test]
     fn candidate_rejects_invalid_source_identity() {
         let package = package();
-        let mut hit = PackageSearchHit {
-            qualified_name: "helper_beacon".to_owned(),
-            package: package.clone(),
-            symbol: symbol(&package),
-            unit: unit(),
-            range: TextRange { start: 8, end: 24 },
-            line: 3,
-            match_class: crate::generated::IdentifierMatchClass::NameExact,
+        let mut hit = rift_protocol::read::SearchHit {
+            hit: rift_protocol::read::SearchHitTarget::Symbol {
+                symbol: Box::new(symbol(&package)),
+            },
+            unit: Some(protocol_unit(&unit()).expect("unit")),
+            range: Some(text_range(&TextRange { start: 8, end: 24 })),
+            line: Some(3),
+            matched_by: vec![rift_protocol::read::MatchedField::Name],
             source: None,
-            contributing_fields: vec![PackageSearchHitContributingField::QualifiedName],
-            additional_properties: HashMap::new(),
+            score: None,
+            path: None,
+            distance: None,
+            traversal_path: None,
+            change: None,
+            last_revision: None,
         };
-        hit.unit = "rift://source?namespace=cargo&package=other&path=src/lib.rs".to_owned();
+        hit.unit = Some(
+            protocol_unit("rift://source?namespace=cargo&package=other&path=src/lib.rs")
+                .expect("unit"),
+        );
         assert_response_field(
-            &(PackageSearchCandidate::try_from(hit)).expect_err("registered refusal"),
+            &(search_hit_identity(&hit)).expect_err("registered refusal"),
             "source_identity",
         );
     }

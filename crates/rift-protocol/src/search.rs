@@ -293,7 +293,7 @@ pub struct CommitHit {
     #[schemars(length(max = 64))]
     pub timestamp: String,
     /// The paths the commit changed against the commit it was compared with, in path order,
-    /// A path `[source]` leaves out of the index, or a lockfile
+    /// including every indexed path. A path `[source]` leaves out of the index, or a lockfile
     /// `[search.text] excluded_lockfiles` names, is not listed.
     pub paths: Vec<ProjectPath>,
 }
@@ -513,7 +513,7 @@ pub struct SearchParams {
     #[serde(default, skip_serializing_if = "SearchInclude::is_empty")]
     pub include: SearchInclude,
     /// Most hits to return in one page, at most 10,000; the server refuses a larger
-    /// `max_results` naming the field. Pages divide the complete ordered match set.
+    /// `max_results` naming the field. Every match is available through paging.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1_u64, max = PAGE_LIMIT_MAX))]
     pub max_results: Option<u64>,
@@ -710,7 +710,6 @@ pub enum SearchParamsTarget {
                     "commit": {
                         "revision": "9c1d4e7a2b8f03d5e6a1c4b7d9e2f0a3b5c8d1e4",
                         "message": "Page comparisons over every changed path\n\nA comparison keeps every changed path and pages the results.\n",
-
                         "author": {
                             "name": "Alice",
                             "email": "alice@example.com"
@@ -720,7 +719,6 @@ pub enum SearchParamsTarget {
                             "crates/rift-protocol/src/search.rs",
                             "crates/rift-server/src/change.rs"
                         ],
-
                     }
                 }
             }

@@ -185,7 +185,7 @@ async fn a_result_count_past_the_advertised_bound_and_a_disabled_client_refuse()
     let mut request = super::symbol_request();
     request.max_results = rift_protocol::symbol_read::SYMBOL_MAX_RESULTS + 1;
     let error = client
-        .symbol_with_evidence(&request)
+        .symbols_with_evidence(&request)
         .await
         .map(|read| read.value)
         .expect_err("result count past the bound");
@@ -299,12 +299,12 @@ async fn a_page_over_the_advertised_declaration_bound_refuses() {
         .page_limit_max;
     let count = usize::try_from(advertised).expect("bound fits usize") + 1;
     let mut value = super::symbol_result_json("demo", "beacon");
-    let declaration = value["declarations"][0].clone();
-    value["declarations"] = json!(vec![declaration; count]);
-    value["pagination"]["total"] = json!(count);
+    let candidate = value["symbols"][0]["candidates"][0].clone();
+    value["symbols"][0]["candidates"] = json!(vec![candidate; count]);
+    value["symbols"][0]["pagination"]["total"] = json!(count);
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(value)).await;
     let error = client
-        .symbol_with_evidence(&super::symbol_request())
+        .symbols_with_evidence(&super::symbol_request())
         .await
         .map(|read| read.value)
         .expect_err("page over the declaration bound");
@@ -426,4 +426,116 @@ async fn invalid_source_publication_evidence_refuses_bytes_and_unavailable_resul
             assert_registered_field(&error, "rift.client.response_invalid", "corpus_revision");
         }
     }
+}
+
+#[tokio::test]
+async fn source_without_an_answer_returns_a_typed_unavailable_result() {
+    let value = json!({"outcome":"unavailable","reason":"no_results_found"});
+    let result = source_answer(value.clone(), &source_request())
+        .await
+        .expect("typed unavailable");
+    assert_eq!(serde_json::to_value(result).expect("source result"), value);
+}
+
+#[tokio::test]
+async fn source_ranges_preserve_utf8_bytes_crlf_and_empty_eof() {
+    for (fragment, text) in [("4-10", "😀\r\n"), ("10-10", "")] {
+        let uri = format!("{UNIT}#{fragment}");
+        let request = ReadSourceParams::bytes(SourceAddress::parse(&uri).expect("source range"));
+        let value = json!({"contents":[{"uri":uri,"mimeType":"text/plain","text":text}]});
+        let result = source_answer(value.clone(), &request)
+            .await
+            .expect("exact source bytes");
+        assert_eq!(serde_json::to_value(result).expect("source result"), value);
+    }
+}
+
+#[tokio::test]
+async fn bytes_and_position_reads_require_one_publication_including_misses() {
+    use rift_protocol::context::{PublicationAgreement, SelectionUnavailable};
+    use rift_protocol::source_read::{FindDeclarationsParams, PositionEncoding, SourcePosition};
+
+    let request = ReadSourceParams::bytes(SourceAddress::parse(UNIT).expect("source unit"));
+    let mut bytes =
+        json!({"contents":[{"uri":UNIT,"mimeType":"text/plain","text":"// comment\n"}]});
+    bytes["analyzer_revision"] = json!("analyzer-v1");
+    bytes["corpus_revision"] = json!("corpus-v1");
+    let (_source_server, source_client) =
+        operation_client(OperationFixture::Sources(bytes, StatusCode::OK)).await;
+    let bytes = source_client
+        .read_source_with_evidence(&request)
+        .await
+        .expect("source bytes");
+    let mut agreement = PublicationAgreement::default();
+    agreement
+        .observe(&bytes.evidence)
+        .expect("source publication");
+    let position = SourcePosition {
+        unit: request.uri,
+        line: 0,
+        character: 7,
+    };
+    let request = FindDeclarationsParams {
+        position_encoding: PositionEncoding::Utf8,
+        positions: vec![position.clone()],
+    };
+    for (corpus, expected) in [
+        ("corpus-v1", Ok(())),
+        ("corpus-v2", Err(SelectionUnavailable::Stale)),
+    ] {
+        let response = json!({
+            "results":[{"outcome":"missing","position":position}],
+            "analyzer_revision":"analyzer-v1", "corpus_revision":corpus
+        });
+        let (_position_server, position_client) = operation_client(
+            OperationFixture::SourceDeclarations(response, StatusCode::OK),
+        )
+        .await;
+        let positions = position_client
+            .find_declarations_with_evidence(&request)
+            .await
+            .expect("position miss");
+        assert_eq!(agreement.observe(&positions.evidence), expected);
+    }
+}
+
+#[tokio::test]
+async fn source_reads_send_importer_package_repository_and_runtime_selections() {
+    let context = json!({
+        "packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}],
+        "repositories":[{"host":"github.com","repository":"acme/demo","revision":"main"}],
+        "runtimes":[{"runtime":"cpython","version":"3.12.9"}]
+    });
+    let selection: crate::ReadContext = serde_json::from_value(context.clone()).expect("context");
+    let (server, client) = operation_client(OperationFixture::Sources(
+        json!({"contents":[{"uri":UNIT,"mimeType":"text/plain","text":"source"}]}),
+        StatusCode::OK,
+    ))
+    .await;
+    let selected = client
+        .with_read_context(selection)
+        .expect("importer selection");
+    let request = ReadSourceParams::bytes(SourceAddress::parse(UNIT).expect("source"));
+    selected
+        .read_source_with_evidence(&request)
+        .await
+        .expect("source answer");
+    let requests = server.state.request_log.lock().await;
+    let stats = requests
+        .iter()
+        .find(|sent| sent.path.ends_with("/stats"))
+        .expect("catalog capabilities");
+    assert_eq!(stats.method, reqwest::Method::GET);
+    let source = requests
+        .iter()
+        .find(|sent| sent.path.ends_with("/sources"))
+        .expect("source request");
+    let body: Value = serde_json::from_slice(&source.body).expect("source body");
+    assert_eq!(body["context"], context);
+    let conflict = serde_json::to_vec(&json!({"context":{"runtimes":[{"runtime":"node"}]}}))
+        .expect("conflicting request");
+    selected
+        .contextual_body(Some(conflict))
+        .await
+        .expect_err("conflicting contexts are refused");
 }

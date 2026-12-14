@@ -1,16 +1,19 @@
+mod remote_edges;
+
 use super::RiftMcp;
 use super::read_failure;
 use crate::output::Json;
 use rift_error::{RiftError, errors};
 use rift_index::ProviderClaims;
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+#[cfg(test)]
+use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult};
 use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsToolParams, FlowsToolResult};
 use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
-use rift_protocol::symbol_read::{ExactSymbolResult, ExactSymbolsParams, SymbolUnavailableReason};
+use rift_protocol::symbol_read::SymbolUnavailableReason;
 
 mod release;
-mod release_edges;
 
 impl RiftMcp {
     /// Reads selected candidates from one accepted workspace publication or released source.
@@ -36,10 +39,13 @@ impl RiftMcp {
                 .revision
                 .as_ref()
                 .and_then(rift_protocol::revision::Revision::git_revision);
+            let remote_source = params.source.as_ref().is_some_and(|source| {
+                source.namespace() != rift_protocol::identity::SourceNamespace::Local
+            });
             let answer = if let Some(selection) = git_state(params.source.as_ref(), git.as_ref()) {
                 self.read_in_source_state(selection, move |reads| candidate_read(reads, &params))
                     .await?
-            } else if git.is_some() {
+            } else if git.is_some() && !remote_source {
                 self.read_at(git, move |reads| candidate_read(reads, &params))
                     .await?
             } else {
@@ -60,60 +66,20 @@ impl RiftMcp {
     }
 
     /// Reads the candidates of package or runtime symbols from the one release the request's
-    /// source selects, with one exact read in that release's publication.
+    /// source selects, after the workspace's registry defaults and dependency pins fill what
+    /// the source leaves open.
     async fn release_symbols(
         &self,
         owner: &rift_protocol::identity::SymbolAddressNamespace,
-        params: SymbolsParams,
+        mut params: SymbolsParams,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
-        let deadline = self.request_deadline().await;
-        let ReleaseRead {
-            client,
-            exact,
-            answer,
-            revision,
-            resolved,
-        } = self
-            .release_read(
-                owner,
-                params.source.as_ref(),
-                params.fqdn.as_slice(),
-                params.revision.as_ref(),
-                deadline,
-            )
-            .await?;
-        let mut symbols = Vec::with_capacity(params.fqdn.as_slice().len());
-        for ((address, identity), first) in params
-            .fqdn
-            .iter()
-            .zip(exact.fqdn.iter())
-            .zip(answer.value.symbols)
-        {
-            let pages = release_symbol_pages(&client, deadline, &exact, identity, first).await?;
-            symbols.push(
-                release::candidates(&params.candidate(address), pages).map_err(read_failure)?,
-            );
-        }
-        Ok(Json(SymbolsResult {
-            revision,
-            symbols,
-            warnings: resolved.context_pending.clone().into_iter().collect(),
-        }))
-    }
-
-    async fn release_read(
-        &self,
-        owner: &rift_protocol::identity::SymbolAddressNamespace,
-        source: Option<&rift_protocol::identity::SourceAddress>,
-        addresses: &[rift_protocol::identity::SymbolAddress],
-        requested: Option<&rift_protocol::revision::Revision>,
-        deadline: crate::server::RequestDeadline,
-    ) -> Result<ReleaseRead, super::ToolFailure> {
-        let Some(source) = source else {
+        let Some(source) = params.source.as_ref() else {
             return Err(unavailable_release());
         };
         let (mut registry, mut revision) =
-            release::source_release(owner, source, requested).map_err(read_failure)?;
+            release::source_release(owner, source, params.revision.as_ref())
+                .map_err(read_failure)?;
+        let deadline = self.request_deadline().await;
         let resolved = self
             .published_workspace(
                 super::wire::ErrorPhase::Read,
@@ -135,27 +101,10 @@ impl RiftMcp {
             &mut revision,
         )
         .map_err(read_failure)?;
-        let exact = release::exact_request(addresses, owner, source, registry, revision.clone())
-            .map_err(read_failure)?;
-        let client =
-            within_deadline(deadline, "symbols", self.global.client(&configuration)).await?;
-        let answer =
-            within_deadline(deadline, "symbols", client.symbols_with_evidence(&exact)).await?;
-        let revision = answer
-            .value
-            .symbols
-            .iter()
-            .find_map(ExactSymbolResult::revision)
-            .cloned()
-            .or(revision)
-            .ok_or_else(unavailable_release)?;
-        Ok(ReleaseRead {
-            client,
-            exact,
-            answer,
-            revision,
-            resolved,
-        })
+        params.revision = Some(revision.ok_or_else(unavailable_release)?);
+        let Json(mut answer) = self.symbols_in_publication(&resolved, params).await?;
+        answer.warnings.extend(resolved.context_pending.clone());
+        Ok(Json(answer))
     }
 
     async fn symbols_in_publication(
@@ -163,26 +112,36 @@ impl RiftMcp {
         resolved: &super::super::ResolvedWorkspace,
         params: SymbolsParams,
     ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
+        let remote = params.source.as_ref().is_some_and(|source| {
+            source.namespace() != rift_protocol::identity::SourceNamespace::Local
+        });
+        if remote {
+            let configuration = resolved.published.configuration.global_configuration();
+            let client = self
+                .global
+                .client(&configuration)
+                .await
+                .map_err(read_failure)?
+                .with_read_context(
+                    crate::global::importer_context(resolved.published.reads.dependency_context())
+                        .map_err(read_failure)?,
+                )
+                .map_err(read_failure)?;
+            let deadline = self.request_deadline().await;
+            let answer =
+                within_deadline(deadline, "symbols", client.symbols_with_evidence(&params)).await?;
+            return Ok(Json(answer.value));
+        }
         self.current_tree_read(resolved, move |reads| candidate_read(reads, &params))
             .await
     }
 
-    /// Reads candidate edges from one accepted workspace publication or released source.
+    /// Reads the edges of each selected candidate from its accepted publication.
     pub(in crate::server) async fn read_edges(
         &self,
         mut params: EdgesParams,
     ) -> Result<Json<EdgesResult>, super::ToolFailure> {
         self.under_one_deadline(Box::pin(async {
-            if let Some(owner) = params
-                .source
-                .as_ref()
-                .map(release::release_owner)
-                .transpose()
-                .map_err(read_failure)?
-                .flatten()
-            {
-                return Box::pin(self.release_edges(&owner, params)).await;
-            }
             if params.revision.is_none() {
                 params.revision = source_revision(params.source.as_ref()).map_err(read_failure)?;
             }
@@ -190,6 +149,14 @@ impl RiftMcp {
                 .revision
                 .as_ref()
                 .and_then(rift_protocol::revision::Revision::git_revision);
+            let remote = params.source.as_ref().is_some_and(|source| {
+                source.namespace() != rift_protocol::identity::SourceNamespace::Local
+            });
+            let remote = remote
+                || params
+                    .revision
+                    .as_ref()
+                    .is_some_and(|revision| revision.release_version().is_some());
             if let Some(selection) = git_state(params.source.as_ref(), git.as_ref()) {
                 return self
                     .read_in_source_state(selection, move |reads| {
@@ -197,7 +164,7 @@ impl RiftMcp {
                     })
                     .await;
             }
-            if git.is_some() {
+            if git.is_some() && !remote {
                 return self
                     .read_at(git, move |reads| {
                         edge_read(reads, &params, &rift_index::ProviderClaims::default())
@@ -213,6 +180,11 @@ impl RiftMcp {
                 )
                 .await?;
             let resolved = self.with_known_dependency_context(resolved, deadline).await;
+            if remote {
+                return remote_edges::read(self, &resolved, params, deadline)
+                    .await
+                    .map(Json);
+            }
             let requests = params
                 .fqdn
                 .iter()
@@ -242,24 +214,11 @@ impl RiftMcp {
             ));
         }
         self.under_one_deadline(Box::pin(async {
-            use rift_protocol::mcp_flows::{
-                CandidateFlow, CandidateFlowStep, FlowsParams,
-            };
-            if let (Some((from, registry, revision)), Some((to, other_registry, other_revision))) = (remote_endpoint(&params.from).map_err(read_failure)?, remote_endpoint(&params.to).map_err(read_failure)?) {
-                if registry != other_registry || revision != other_revision || params.revision.as_ref().is_some_and(|requested| Some(requested) != revision.as_ref()) {
-                    return Err(read_failure(errors::server::read_invalid().field("to").violation("a flow selects one registry and revision").error()));
-                }
-                let mut remote = FlowsParams { from, to, registry, revision: params.revision.clone().or(revision), max_results: params.max_results };
-                if remote.from.namespace() != remote.to.namespace() || params.cursor.is_some() {
-                    return Err(read_failure(
-                        errors::server::read_invalid()
-                            .field("to")
-                            .violation(
-                                "a global flow joins symbols of one owner without a local cursor",
-                            )
-                            .error(),
-                    ));
-                }
+            if [&params.from, &params.to].iter().any(|endpoint| {
+                endpoint.source().is_some_and(|source| {
+                    source.namespace() != rift_protocol::identity::SourceNamespace::Local
+                })
+            }) {
                 let deadline = self.request_deadline().await;
                 let resolved = self
                     .published_workspace(
@@ -274,34 +233,22 @@ impl RiftMcp {
                     .configuration
                     .accepted_for_tool(super::wire::ErrorPhase::Read)?;
                 let configuration = resolved.published.configuration.global_configuration();
-                select_package_release(
-                    &configuration.registries,
-                    resolved.published.reads.dependency_context(),
-                    &remote.from.namespace(),
-                    &mut remote.registry,
-                    &mut remote.revision,
-                )
-                .map_err(read_failure)?;
                 let client =
                     within_deadline(deadline, "flows", self.global.client(&configuration)).await?;
-                let mut answer = within_deadline(deadline, "flows", client.flows(&remote)).await?;
-                answer.warnings.extend(resolved.context_pending.clone());
-                let flows = answer.flows.into_iter().map(|flow| {
-                    let steps = flow.steps.into_iter().map(|step| Ok(CandidateFlowStep {
-                        symbol: rift_protocol::identity::SymbolAddress::new(&step.symbol.language(), &step.symbol.path())?,
-                        kind: step.kind.map(|kind| rift_protocol::read::ExactKind(kind.as_ref().to_owned())), source: None, binding: None,
-                    })).collect::<Result<Vec<_>, RiftError>>()?;
-                    Ok(CandidateFlow { steps })
-                }).collect::<Result<Vec<_>, RiftError>>().map_err(read_failure)?;
-                return Ok(Json(FlowsToolResult::Flows {
-                    from: params.from,
-                    to: params.to,
-                    revision: answer.revision,
-                    flows,
-                    next_cursor: None,
-                    unresolved: Vec::new(),
-                    warnings: answer.warnings,
-                }));
+                let client = client
+                    .with_read_context(
+                        crate::global::importer_context(
+                            resolved.published.reads.dependency_context(),
+                        )
+                        .map_err(read_failure)?,
+                    )
+                    .map_err(read_failure)?;
+                let mut answer = within_deadline(deadline, "flows", client.flows(&params)).await?;
+                answer
+                    .warnings_mut()
+                    .extend(resolved.context_pending.clone());
+                answer.echo(&params);
+                return Ok(Json(answer));
             }
             if params.revision.is_none() {
                 let from = source_revision(params.from.source()).map_err(read_failure)?;
@@ -314,7 +261,9 @@ impl RiftMcp {
                 .and_then(rift_protocol::revision::Revision::git_revision);
             if git.is_some() {
                 return self
-                    .read_at(git, move |reads| flow_read(reads, &params, &ProviderClaims::default()))
+                    .read_at(git, move |reads| {
+                        flow_read(reads, &params, &ProviderClaims::default())
+                    })
                     .await;
             }
             let deadline = self.request_deadline().await;
@@ -326,122 +275,15 @@ impl RiftMcp {
                 )
                 .await?;
             let resolved = self.with_known_dependency_context(resolved, deadline).await;
-            let claims = self.flow_provider_claims(&resolved, &params, deadline.at()).await.map_err(read_failure)?;
+            let claims = self
+                .flow_provider_claims(&resolved, &params, deadline.at())
+                .await
+                .map_err(read_failure)?;
             self.current_tree_read(&resolved, move |reads| flow_read(reads, &params, &claims))
                 .await
         }))
         .await
     }
-}
-
-type RemoteEndpoint = (
-    SymbolFqdn,
-    Option<rift_protocol::identity::Registry>,
-    Option<rift_protocol::revision::Revision>,
-);
-
-/// Resolves an explicitly selected package or runtime source to its internal owner.
-fn remote_endpoint(
-    endpoint: &rift_protocol::mcp_flows::FlowEndpoint,
-) -> Result<Option<RemoteEndpoint>, RiftError> {
-    use rift_protocol::{identity::SourceNamespace, mcp_flows::FlowEndpoint};
-    let FlowEndpoint::Selection(selection) = endpoint else {
-        return Ok(None);
-    };
-    let Some(source) = selection.source.as_ref() else {
-        return Ok(None);
-    };
-    let owner = match source.namespace() {
-        SourceNamespace::Cargo
-        | SourceNamespace::Npm
-        | SourceNamespace::Pypi
-        | SourceNamespace::Maven => SymbolNamespace::Package {
-            manager: source.namespace().as_str().to_owned(),
-            registry: source.selector("registry").unwrap_or_default().to_owned(),
-            name: source.selector("package").unwrap_or_default().to_owned(),
-        },
-        SourceNamespace::Stdlib => SymbolNamespace::Runtime {
-            runtime: source.selector("runtime").unwrap_or_default().to_owned(),
-        },
-        _ => return Ok(None),
-    };
-    if selection.binding.is_some() {
-        return errors::server::read_invalid()
-            .field("binding")
-            .violation("a global flow selects its owner and revision through the source")
-            .fail();
-    }
-    let identity = SymbolFqdn::new(owner, &selection.fqdn.language(), &selection.fqdn.path())?;
-    let namespace = match identity.namespace() {
-        SymbolNamespace::Package { manager, name, .. } => format!("{manager}/{name}"),
-        SymbolNamespace::Runtime { runtime } => format!("stdlib/{runtime}"),
-        _ => unreachable!(),
-    };
-    let revision = source
-        .selector("revision")
-        .map(|revision| {
-            rift_protocol::revision::Revision::parse(&format!(
-                "rift://revision/{namespace}@{revision}"
-            ))
-        })
-        .transpose()?;
-    let registry = source
-        .selector("registry")
-        .map(rift_protocol::identity::Registry::parse)
-        .transpose()?;
-    Ok(Some((identity, registry, revision)))
-}
-
-struct ReleaseRead {
-    client: rift_cloud_client::GlobalClient,
-    exact: ExactSymbolsParams,
-    answer: rift_protocol::context::PublicationRead<rift_protocol::symbol_read::ExactSymbolsResult>,
-    revision: rift_protocol::revision::Revision,
-    resolved: crate::server::ResolvedWorkspace,
-}
-
-async fn release_symbol_pages(
-    client: &rift_cloud_client::GlobalClient,
-    deadline: crate::server::RequestDeadline,
-    exact: &ExactSymbolsParams,
-    identity: &SymbolFqdn,
-    first: ExactSymbolResult,
-) -> Result<Vec<ExactSymbolResult>, super::ToolFailure> {
-    let ExactSymbolResult::Found {
-        revision,
-        pagination,
-        ..
-    } = &first
-    else {
-        return Ok(vec![first]);
-    };
-    let expected = rift_protocol::read::Pagination::new(1, exact.max_results, pagination.total);
-    let mut collected =
-        release::accept_page(&first, identity, revision, &expected).map_err(read_failure)?;
-    let mut pages = Vec::new();
-    for page in 2..=expected.pages {
-        let request = release::exact_page(exact, identity, revision, page);
-        let more =
-            within_deadline(deadline, "symbols", client.symbols_with_evidence(&request)).await?;
-        let [answer] = more.value.symbols.as_slice() else {
-            return Err(read_failure(release::invalid_page()));
-        };
-        let pagination = rift_protocol::read::Pagination {
-            page,
-            ..expected.clone()
-        };
-        let count =
-            release::accept_page(answer, identity, revision, &pagination).map_err(read_failure)?;
-        collected = collected
-            .checked_add(count)
-            .ok_or_else(|| read_failure(release::invalid_page()))?;
-        pages.extend(more.value.symbols);
-    }
-    if collected != expected.total {
-        return Err(read_failure(release::invalid_page()));
-    }
-    pages.insert(0, first);
-    Ok(pages)
 }
 
 fn select_package_release(
@@ -727,25 +569,6 @@ mod tests {
     use std::time::Duration;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-    #[test]
-    fn global_flow_endpoints_select_the_source_owner_and_release() -> TestResult {
-        let endpoint = serde_json::from_value(json!({
-            "fqdn": "rift://symbol/rust/demo#parse",
-            "source": "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&artifact=demo.crate&path=src/lib.rs"
-        }))?;
-        let (symbol, registry, revision) = remote_endpoint(&endpoint)?.ok_or("package endpoint")?;
-        assert_eq!(
-            symbol.as_str(),
-            "rift://symbol/cargo/demo/~/rust/demo#parse"
-        );
-        assert_eq!(registry.ok_or("registry")?.as_str(), "crates.io");
-        assert_eq!(
-            revision.ok_or("release")?.to_string(),
-            "rift://revision/cargo/demo@1.0.0"
-        );
-        Ok(())
-    }
 
     #[test]
     fn exact_reads_use_the_configured_registry_when_unselected() -> TestResult {

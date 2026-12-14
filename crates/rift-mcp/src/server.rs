@@ -1200,7 +1200,6 @@ fn ranking_of(
 ) -> Option<SearchRanking> {
     match searched {
         RevisionScoped::Matched(phased) => {
-            let warnings = Vec::new();
             let answer = StoreAnswer::new(phased.precise, phased.broad, weights)
                 .with_file_rows(phased.file_rows);
             Some(SearchRanking {
@@ -1208,7 +1207,7 @@ fn ranking_of(
                     Some(history) => answer.with_history(history.0, history.1),
                     None => answer,
                 },
-                warnings,
+                warnings: Vec::new(),
             })
         }
         _ => None,
@@ -2625,7 +2624,7 @@ impl RiftMcp {
                 },
             )
             .await;
-        let publication = if route.client.is_some() && !route.remote_packages.is_empty() {
+        let publication = if route.client.is_some() && route.has_remote_owners {
             remote
                 .publication
                 .take()
@@ -2680,7 +2679,7 @@ impl RiftMcp {
                 package_patterns(&client, requested, &packages).await
             })
             .await;
-        let publication = if route.client.is_some() && !route.remote_packages.is_empty() {
+        let publication = if route.client.is_some() && route.has_remote_owners {
             remote
                 .publication
                 .clone()
@@ -2703,7 +2702,7 @@ impl RiftMcp {
         &self,
         deadline: RequestDeadline,
         configuration: &rift_protocol::configuration::GlobalConfiguration,
-        read_context: &ReadContext<'_>,
+        read_context: &ReadContext,
         read: Read,
     ) -> (GlobalRoute, T)
     where
@@ -2723,7 +2722,7 @@ impl RiftMcp {
             Ok(route) => route,
             Err(source) => self.global.deadline_exceeded(read_context, source),
         };
-        let (Some(client), false) = (route.client.clone(), route.remote_packages.is_empty()) else {
+        let (Some(client), false) = (route.client.clone(), !route.has_remote_owners) else {
             return (route, T::default());
         };
         let packages = route.remote_packages.clone();
@@ -3058,7 +3057,6 @@ impl RiftMcp {
         };
         let line_bound = pattern.is_line_bound();
         let tree_revision = published.reads.tree_revision();
-        let rows_max = self.pattern_bounds.candidate_rows_max();
         let generation = self
             .repository_read(published)
             .await
@@ -3071,13 +3069,13 @@ impl RiftMcp {
                     return self
                         .blocking
                         .run("repository trigram query", move || {
-                            view.pattern_candidates(&prefilter, line_bound, rows_max)
+                            view.pattern_candidates(&prefilter, line_bound)
                         })
                         .await
                         .map(RevisionScoped::Matched);
                 }
                 index
-                    .pattern_candidates(tree_revision, &prefilter, line_bound, rows_max)
+                    .pattern_candidates(tree_revision, &prefilter, line_bound)
                     .await
             }
         )
@@ -3100,10 +3098,8 @@ impl RiftMcp {
 
     /// Every store match for `tree_revision` in both query phases.
     ///
-    /// The broad phase runs whenever the query has one, before anything knows whether
-    /// the precise answer will fill the candidate pool. The read layer fuses first and
-    /// uses these only when it comes up short, so a broad hit never displaces a precise
-    /// one; what the eager run costs is one more full-text query.
+    /// The broad phase runs whenever the query has one. Its matches follow precise
+    /// matches in the fused order.
     async fn read_store(
         &self,
         index: &SearchIndex,
@@ -3238,7 +3234,7 @@ impl RiftMcp {
     /// One phase of the store's ranking for `tree_revision`.
     ///
     /// The record this raises carries the query's shape and never its text: the
-    /// byte length, how many members the parser kept, whether it narrowed, and
+    /// byte length, how many members the parser parsed, and
     /// which phase ran. It is a `debug` record, so an operator who wants it
     /// widens the `[logs]` capture filter; the default keeps `info`.
     async fn run_phase(
@@ -3255,7 +3251,6 @@ impl RiftMcp {
             phase = phase.label(),
             query_bytes = query.source().len(),
             members = query.members().len(),
-            narrowed = query.is_narrowed(),
             "ranking the full-text store for one query phase"
         );
         if let Some(view) = generation.cloned() {
@@ -9433,7 +9428,7 @@ done
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         captured_rust_traversal_metadata(directory.path())?;
-        super::hermetic_workspace(directory.path(), "")?;
+        super::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
         let mut assembled = RiftMcp::assemble(
             super::absolute_root(directory.path())?,
             WorkspaceIndexLimits::default(),
@@ -10891,11 +10886,7 @@ done
     #[tokio::test(start_paused = true)]
     async fn a_pattern_search_deadline_reports_the_held_trigram_batches() -> TestResult {
         let directory = tempfile::tempdir()?;
-        let (server, double) = Box::pin(server_with_trigrams_held(
-            directory.path(),
-            "[search]\npattern_candidate_rows = 100\n",
-        ))
-        .await?;
+        let (server, double) = Box::pin(server_with_trigrams_held(directory.path(), "")).await?;
         let params: SearchParams =
             serde_json::from_value(json!({"pattern": r"harbor note 1\d\b", "target": "file"}))?;
         let progress = server
@@ -12089,16 +12080,26 @@ done
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let answer = search_after_population(&server, "beacon").await?;
         assert_eq!(answer.results.len(), 6);
-        assert_eq!(
-            answer
-                .results
-                .iter()
-                .filter(|hit| matches!(
+        let symbols = answer
+            .results
+            .iter()
+            .filter(|hit| {
+                matches!(
                     hit.hit,
                     rift_protocol::search::SearchHitTarget::Symbol { .. }
-                ))
-                .count(),
-            3
+                )
+            })
+            .count();
+        assert_eq!(symbols, 3);
+        let paths = answer
+            .results
+            .iter()
+            .filter_map(|hit| hit.path.as_ref())
+            .map(|path| path.0.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            paths,
+            std::collections::BTreeSet::from(["beacon_0.rs", "beacon_1.rs", "beacon_2.rs"])
         );
         Ok(())
     }
@@ -12472,14 +12473,14 @@ done
         let server = RiftMcp::build_settled(root, WorkspaceIndexLimits::default()).await?;
         search_after_population(&server, "beacon").await?;
 
-        let query = |terms: &str, selector: &str| {
+        let query = |terms: &str, selector: &str, page, revision| {
             server.search_query(Parameters(QueryParams {
                 include: rift_protocol::query::QueryInclude::default(),
                 language: QueryLanguage::Sparql,
-                page: 1, max_results: 10, revision: None,
+                page, max_results: 2, revision,
                 query: format!(
                     "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> \
-                     SELECT ?path {{ SERVICE :search {{ ?hit :query '{terms}'; :target 'symbol'; {selector} :path ?path }} }}"
+                     SELECT ?hit ?path {{ SERVICE :search {{ ?hit :query '{terms}'; :target 'symbol'; {selector} :path ?path }} }} ORDER BY ?hit"
                 ),
             }))
         };
@@ -12493,7 +12494,7 @@ done
                 "witness.rs",
             ),
         ] {
-            let answer = serde_json::to_value(query("beacon", selector).await?.0)?;
+            let answer = serde_json::to_value(query("beacon", selector, 1, None).await?.0)?;
             let rows = answer["answer"]["bindings"]
                 .as_array()
                 .ok_or_else(|| format!("complete bindings expected: {answer}"))?;
@@ -12534,26 +12535,42 @@ done
             rows: rows_expected,
         } in cases
         {
-            let answer = serde_json::to_value(query(terms, selector).await?.0)?;
-            assert_ne!(answer["outcome"], "unavailable", "{answer}");
-            let rows = answer["answer"]["bindings"]
-                .as_array()
-                .ok_or_else(|| format!("bindings expected: {answer}"))?;
-            assert!(!rows.is_empty(), "{answer}");
+            let mut rows = Vec::new();
+            let mut page = 1;
+            let mut revision = None;
+            loop {
+                let answer =
+                    serde_json::to_value(query(terms, selector, page, revision.clone()).await?.0)?;
+                assert_ne!(answer["outcome"], "unavailable", "{answer}");
+                let bindings = answer["answer"]["bindings"]
+                    .as_array()
+                    .ok_or_else(|| format!("bindings expected: {answer}"))?;
+                assert!(bindings.len() <= 2, "{answer}");
+                rows.extend(bindings.iter().cloned());
+                revision = serde_json::from_value(answer["revision"].clone())?;
+                if page == answer["pagination"]["pages"].as_u64().ok_or("page count")? {
+                    assert_eq!(
+                        rows.len() as u64,
+                        answer["pagination"]["total"].as_u64().ok_or("total")?
+                    );
+                    break;
+                }
+                page += 1;
+            }
+            assert!(!rows.is_empty());
             assert!(
                 rows.iter()
                     .all(|row| row["path"]["value"].as_str().is_some_and(selected)),
-                "{answer}"
+                "{rows:?}"
             );
             if let Some(expected) = rows_expected {
-                assert_eq!(rows.len(), expected, "{answer}");
+                assert_eq!(rows.len(), expected);
             }
         }
         Ok(())
     }
 
-    /// The store reads every match before response paging, so `pages`
-    /// reflects the same candidate pool whatever page size the caller asks for: a `limit: 1` request
+    /// Every matched row reaches pagination, so a `limit: 1` request
     /// reports as many pages as the pool a `limit` wide enough to fit it all serves on one
     /// page.
     #[tokio::test]

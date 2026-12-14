@@ -339,20 +339,11 @@ pub(crate) fn graph_bindings<'a>(
     index: &'a WorkspaceIndex,
     identity: &SymbolFqdn,
 ) -> Result<Vec<(&'a IndexedFile, &'a SyntaxSymbol)>, RiftError> {
-    let page = rift_core::constants::READ_RESULTS_MAX_DEFAULT;
-    let mut bindings = Vec::new();
-    loop {
-        let (matches, total) = index.symbols_by_identity_page(identity, bindings.len(), page)?;
-        let read = matches.len();
-        bindings.extend(
-            matches
-                .into_iter()
-                .map(|matched| (matched.file, matched.symbol)),
-        );
-        if read == 0 || bindings.len() >= total {
-            return Ok(bindings);
-        }
-    }
+    let (matches, _) = index.symbols_by_identity_page(identity, 0, usize::MAX)?;
+    Ok(matches
+        .into_iter()
+        .map(|matched| (matched.file, matched.symbol))
+        .collect())
 }
 
 /// A reached symbol's `relevance` score: a closer hit (`distance` 1) scores higher than a

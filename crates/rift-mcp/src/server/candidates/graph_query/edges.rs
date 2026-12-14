@@ -4,17 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rift_error::{RiftError, errors};
-use rift_protocol::edge_read::{
-    EdgeInclude, EdgeSearchPage, EdgeSearchRequest, EdgeSearchResult, EdgeSelection,
-    QueryOccurrence,
-};
+use rift_protocol::edge_read::QueryOccurrence;
+
 use rift_protocol::identity::{Registry, SymbolAddressNamespace, SymbolFqdn, SymbolNamespace};
 use rift_protocol::read::{
     EdgeKind, PackageIdentity, ReadWarning, RuntimeIdentity, Symbol, TraversalDirection,
 };
 use rift_protocol::revision::RevisionPoint;
 use rift_protocol::search_read::SearchUnavailable;
-use rift_protocol::symbol_read::{CapturedView, SymbolUnavailableReason};
+use rift_protocol::symbol_read::CapturedView;
 use rift_search::sparql::{
     AdjacencySelection, AdjacencyStep, EdgeReification, GraphDatasetBuilder, GraphFact,
     OccurrenceSelection, ReachedContributions, RevisionIri, SymbolAddress, SymbolRelation,
@@ -22,9 +20,11 @@ use rift_search::sparql::{
 };
 
 use super::super::super::{RequestDeadline, ResolvedWorkspace, RiftMcp};
-use super::exact::exact_request;
+use super::exact::{candidate_pages, candidate_request, candidate_symbol};
 use super::installed::{InstalledAnalyses, InstalledTarget};
 
+mod remote;
+use remote::RemotePage;
 mod claims;
 mod flows;
 mod inventory;
@@ -44,7 +44,7 @@ type RemoteRevisions = BTreeMap<SymbolAddressNamespace, Option<RemoteRevision>>;
 
 #[derive(Default)]
 pub(super) struct AcquiredAdjacency {
-    pages: Vec<(EdgeSearchPage, SymbolRelation)>,
+    pages: Vec<(RemotePage, SymbolRelation)>,
     local: Vec<QueryOccurrence>,
     local_edges: Vec<(SymbolFqdn, SymbolRelation, SymbolFqdn)>,
     edge_facts: Vec<rift_protocol::index::StoredEdge>,
@@ -518,7 +518,7 @@ impl AcquiredAdjacency {
 
     fn admit_remote(
         &mut self,
-        mut page: EdgeSearchPage,
+        mut page: RemotePage,
         step: AdjacencyStep,
         frontier: &mut BTreeSet<SymbolFqdn>,
     ) -> Result<(), RiftError> {
@@ -543,7 +543,6 @@ impl AcquiredAdjacency {
                 endpoint((&record.edge.from, &record.edge.to), step.direction).clone()
             }));
         }
-        self.view.get_or_insert_with(|| page.view.clone());
         for warning in page.warnings.drain(..) {
             if !self.warnings.contains(&warning) {
                 self.warnings.push(warning);
@@ -1172,7 +1171,14 @@ impl<'request> AdjacencyWalk<'request> {
             if domain.packages.is_empty() && domain.runtimes.is_empty() {
                 return Err(coverage_failure());
             }
-            let client = self.server.global.client(&self.configuration).await?;
+            let client = self
+                .server
+                .global
+                .client(&self.configuration)
+                .await?
+                .with_read_context(crate::global::importer_context(
+                    self.resolved.published.reads.dependency_context(),
+                )?)?;
             let capabilities = client.capabilities().await?;
             self.acquired.revisions = std::mem::take(&mut domain.revisions);
             self.remote = Some(RemoteSelection {
@@ -1234,53 +1240,34 @@ impl<'request> AdjacencyWalk<'request> {
                 .edge_bounds(&remote.capabilities, step.direction, &[step.kind])?;
         let needs_source = selected.syntax_elements.is_some()
             || selected.occurrences.is_some_and(|usage| usage.source);
-        let include = EdgeInclude {
-            source: needs_source,
-            providers: true,
-        };
         let ids_max = usize::try_from(bounds.max_ids)
             .unwrap_or(usize::MAX)
             .min(rift_protocol::symbol_read::SYMBOL_FQDNS_MAX);
-        for seeds in distinct_seeds(remote_seeds).chunks(ids_max) {
+        let mut releases = BTreeMap::<_, Vec<_>>::new();
+        for seed in distinct_seeds(remote_seeds) {
+            releases.entry(seed.namespace()).or_default().push(seed);
+        }
+        for seeds in releases.values().flat_map(|seeds| seeds.chunks(ids_max)) {
             let remote = self.remote.as_ref().ok_or_else(coverage_failure)?;
             for seed in seeds {
                 self.acquired
                     .remote_revision(&SymbolFqdn::parse(seed.as_str())?)?;
             }
-            let request = EdgeSearchRequest {
-                edges: EdgeSelection {
-                    fqdn: seed_ids(seeds)?,
-                    direction: step.direction,
-                    kinds: vec![step.kind],
-                },
-                packages: remote.domain.packages.clone(),
-                runtimes: remote.domain.runtimes.clone(),
-                include,
-                view: self.acquired.view.as_ref().map(|view| view.id.clone()),
-            };
-            let page = remote.client.edge_pages(&request).await?;
-            let page = match page {
-                EdgeSearchResult::Page(page) => page,
-                EdgeSearchResult::Unavailable(reason) => return Ok(Some(reason)),
-            };
-            let evidence = rift_protocol::context::PublicationEvidence::new(
-                &page.analyzer_revision,
-                &page.corpus_revision,
+            let page = tokio::time::timeout_at(
+                self.deadline.at(),
+                remote::acquire(
+                    &remote.client,
+                    seeds,
+                    step,
+                    &rift_protocol::revision::Revision::parse(
+                        self.acquired.remote_revision(&seeds[0])?.iri.as_str(),
+                    )?,
+                    needs_source,
+                    &mut self.acquired.publication,
+                ),
             )
-            .map_err(crate::global::publication_failure)?;
-            if let Err(reason) = self.acquired.publication.observe(&evidence) {
-                return Ok(Some(super::unavailable(reason.reason())));
-            }
-            if self
-                .acquired
-                .view
-                .as_ref()
-                .is_some_and(|view| view != &page.view)
-            {
-                return Ok(Some(super::unavailable(
-                    SymbolUnavailableReason::ViewContext,
-                )));
-            }
+            .await
+            .map_err(|_| coverage_failure())??;
             self.acquired.admit_remote(page, step, frontier)?;
             if incoming {
                 Box::pin(self.acquire_local_reverse()).await?;
@@ -1392,7 +1379,7 @@ fn endpoint<'edge>(
 struct RemoteSelection {
     client: rift_cloud_client::GlobalClient,
     domain: ExactDomain,
-    capabilities: rift_cloud_client::ContextBounds,
+    capabilities: rift_cloud_client::Capabilities,
 }
 
 #[derive(Default)]
@@ -1501,16 +1488,6 @@ fn distinct_seeds(seeds: &[SymbolFqdn]) -> Vec<SymbolFqdn> {
         .filter(|seed| distinct.insert(*seed))
         .cloned()
         .collect()
-}
-
-/// `seeds` as one edge request's subject list.
-fn seed_ids(seeds: &[SymbolFqdn]) -> Result<rift_protocol::symbol_read::SymbolFqdns, RiftError> {
-    rift_protocol::symbol_read::SymbolFqdns::new(seeds.to_vec()).map_err(|violation| {
-        errors::server::read_invalid()
-            .field("edges.id")
-            .violation(violation.to_string())
-            .error()
-    })
 }
 
 /// Usage content that tells one usage apart from every other of an answer. Equal locations

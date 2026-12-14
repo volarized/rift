@@ -372,7 +372,6 @@ fn a_reader_answers_commits_declarations_renames_and_message_terms() -> TestResu
 
     assert_eq!(reads.search_messages("lexical")?, ["c3", "c1"]);
     assert_eq!(reads.search_messages("release")?, ["c2"]);
-    assert_eq!(reads.search_messages("lexical")?, ["c3", "c1"]);
     assert_eq!(reads.chain_head()?.as_deref(), Some("c3"));
     Ok(())
 }

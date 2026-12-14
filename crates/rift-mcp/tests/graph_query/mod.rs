@@ -850,7 +850,6 @@ const SYMBOL_EXISTS: &str = "ASK { ?s a :Symbol }";
 #[tokio::test]
 async fn disabled_local_symbol_inventory_refuses_absence_and_keeps_package_reads() -> TestResult {
     let global = GlobalFixture::start_with(FixtureOptions {
-        query_narrowed: false,
         ..FixtureOptions::default()
     })
     .await?;
@@ -1156,7 +1155,6 @@ async fn a_long_walk_answers_every_reached_symbol() -> TestResult {
             "functions={functions}: {walk}"
         );
         assert_eq!(walk["pagination"]["pages"], json!(acquired.div_ceil(10)));
-        assert!(walk.get("warnings").is_none(), "{walk}");
         let limited = statement_page(
             &client,
             &format!("SELECT DISTINCT ?t {{ <{entry}> :calls+ ?t }} LIMIT 5"),

@@ -165,8 +165,7 @@ fn weights() -> RankingWeights {
     RankingWeights::new(0.5, 0.5, 0.0).expect("the shipped shares must fuse")
 }
 
-/// Fuses one query's identifier and full-text inputs, widening when the precise phase
-/// left the pool short, exactly as the read path does.
+/// Fuses every precise and broad input in the same order as the read path.
 async fn ranked<Lexical, Run>(
     index: &WorkspaceIndex,
     query: &ParsedQuery,
@@ -181,7 +180,7 @@ where
     let precise_count = precise_input.order().len();
     let mut fused = fuse(&[identifier, precise_input], weights(), QueryPhase::Precise);
     let mut broad_count = 0;
-    if fused.len() < KEEP_MAX && query.has_broad_phase() {
+    if query.has_broad_phase() {
         let widened = lexical(QueryPhase::Broad).await?;
         broad_count = widened.order().len();
         let widened = fuse(&[widened], weights(), QueryPhase::Broad);

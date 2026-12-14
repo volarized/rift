@@ -26,7 +26,7 @@ pub fn document() -> Value {
         "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
         "info": {
             "title": "Rift Global Package API",
-            "description": "REST contract for the package context, declaration search, and symbol, edge, flow, and source reads, with namespace statistics. Callers send `Rift-Api-Version: 2` to select versionless identities and revision-based exact reads.",
+            "description": "REST contract for declaration search and symbol, edge, flow, and source reads, with namespace statistics.",
             "version": "0.0.73",
         },
         "security": security(),
@@ -112,7 +112,6 @@ fn components() -> Value {
 fn operation(endpoint: Endpoint) -> Value {
     let mut operation = match endpoint {
         Endpoint::Stats => stats(),
-        Endpoint::Context => context(),
         Endpoint::Search => search(),
         Endpoint::Symbols => symbols(),
         Endpoint::Edges => edges(),
@@ -141,7 +140,6 @@ fn operation(endpoint: Endpoint) -> Value {
         operation["x-rift-response-body-bytes-max"] = json!(crate::RESPONSE_BODY_BYTES_MAX);
     }
     if endpoint == Endpoint::Search {
-        operation["x-rift-page-files-max"] = json!(crate::PATTERN_PAGE_FILES_MAX);
         operation["x-rift-page-text-bytes-max"] = json!(8_388_608);
     }
     operation
@@ -209,7 +207,7 @@ fn problem_response(status: StatusCode) -> Value {
 fn stats() -> Value {
     json!({
         "summary": "Read the collected facts of each namespace.",
-        "description": "Returns the namespaces the global API serves and, per namespace, the features it serves and the count of collected packages, symbols, and edges. No read depends on it: a read takes its bounds from `/v1/context`.",
+        "description": "Returns the namespaces the global API serves and, per namespace, the features it serves and the count of collected packages, symbols, and edges. Reads learn their bounds and features from this endpoint.",
         "responses": {
             "200": {
                 "description": "Namespaces and their collected facts.",
@@ -220,172 +218,23 @@ fn stats() -> Value {
                             "valid": {
                                 "summary": "Valid response",
                                 "value": {
+                                    "capabilities": bounds_value(),
                                     "namespaces": [
                                         {
                                             "namespace": "cargo",
-                                            "features": ["context", "search", "symbols", "sources", "edges"],
+                                            "features": ["search", "symbols", "sources", "edges"],
                                             "packages": 1200,
                                             "symbols": 2_450_000,
                                             "edges": 9_800_000,
                                         },
                                         {
                                             "namespace": "stdlib",
-                                            "features": ["context", "search", "symbols"],
+                                            "features": ["search", "symbols"],
                                             "packages": 3,
                                             "symbols": 98_000,
                                             "edges": 410_000,
                                         },
                                     ],
-                                },
-                            },
-                        },
-                    },
-                },
-            },
-        },
-    })
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "the operation specifies complete wire examples"
-)]
-fn context() -> Value {
-    json!({
-        "summary": "Resolve package context.",
-        "description": "Answers the bounds and features every read respects, and each canonical entry with a collected release of its package. A caller sends this one request before its reads; an empty context reads the bounds alone. An exact version answers with that release and a requirement with the newest release it admits; when the package holds no such release, the entry answers with the release nearest the version it names, for a requirement the lowest version it admits. An entry whose package holds no collected release answers as missing.",
-        "requestBody": {
-            "description": "Canonical package context.",
-            "required": true,
-            "content": {
-                "application/json": {
-                    "schema": { "$ref": "#/components/schemas/ContextRequest" },
-                    "examples": {
-                        "valid": {
-                            "summary": "Valid request",
-                            "value": {
-                                "entries": [
-                                    {
-                                        "manager": "cargo",
-                                        "name": "serde",
-                                        "availability": "canonical",
-                                        "version": "1.0.219",
-                                        "registry": "crates.io",
-                                    },
-                                    {
-                                        "manager": "npm",
-                                        "name": "typescript",
-                                        "availability": "canonical",
-                                        "requirement": "^5.7.2",
-                                        "registry": "npmjs.org",
-                                    },
-                                ],
-                            },
-                        },
-                        "nearest": {
-                            "summary": "Entries no collected release answers exactly",
-                            "value": {
-                                "entries": [
-                                    {
-                                        "manager": "npm",
-                                        "name": "typescript",
-                                        "availability": "canonical",
-                                        "requirement": "~5.7.2",
-                                        "registry": "npmjs.org",
-                                    },
-                                    {
-                                        "manager": "pypi",
-                                        "name": "sqlalchemy",
-                                        "availability": "canonical",
-                                        "version": "2.0.30",
-                                        "registry": "pypi.org",
-                                    },
-                                ],
-                            },
-                        },
-                    },
-                },
-            },
-        },
-        "responses": {
-            "200": {
-                "description": "Resolution result accounting for every submitted entry.",
-                "content": {
-                    "application/json": {
-                        "schema": { "$ref": "#/components/schemas/ContextResponse" },
-                        "examples": {
-                            "valid": {
-                                "summary": "Valid response",
-                                "value": {
-                                    "bounds": bounds_value(),
-                                    "available_exact": [
-                                        {
-                                            "manager": "cargo",
-                                            "registry": "crates.io",
-                                            "name": "serde",
-                                            "version": "1.0.219",
-                                        },
-                                    ],
-                                    "resolved_requirements": [
-                                        {
-                                            "entry": {
-                                                "manager": "npm",
-                                                "name": "typescript",
-                                                "registry": "npmjs.org",
-                                                "requirement": "^5.7.2",
-                                                "availability": "canonical",
-                                            },
-                                            "package": {
-                                                "manager": "npm",
-                                                "registry": "npmjs.org",
-                                                "name": "typescript",
-                                                "version": "5.9.3",
-                                            },
-                                        },
-                                    ],
-                                    "missing_exact": [],
-                                    "missing_requirements": [],
-                                },
-                            },
-                            "nearest": {
-                                "summary": "Answers from the nearest collected release",
-                                "value": {
-                                    "bounds": bounds_value(),
-                                    "available_exact": [],
-                                    "resolved_requirements": [
-                                        {
-                                            "entry": {
-                                                "manager": "npm",
-                                                "name": "typescript",
-                                                "registry": "npmjs.org",
-                                                "requirement": "~5.7.2",
-                                                "availability": "canonical",
-                                            },
-                                            "package": {
-                                                "manager": "npm",
-                                                "registry": "npmjs.org",
-                                                "name": "typescript",
-                                                "version": "5.7.3",
-                                            },
-                                        },
-                                        {
-                                            "entry": {
-                                                "manager": "pypi",
-                                                "name": "sqlalchemy",
-                                                "registry": "pypi.org",
-                                                "version": "2.0.30",
-                                                "availability": "canonical",
-                                            },
-                                            "package": {
-                                                "manager": "pypi",
-                                                "registry": "pypi.org",
-                                                "name": "sqlalchemy",
-                                                "version": "2.0.48",
-                                            },
-                                        },
-                                    ],
-                                    "missing_exact": [],
-                                    "missing_requirements": [],
                                 },
                             },
                         },
@@ -517,7 +366,7 @@ fn search() -> Value {
                         "schema": { "$ref": "#/components/schemas/SearchUnavailable" },
                         "examples": {
                             "no_results_found": {
-                                "summary": "Required edge coverage is unavailable",
+                                "summary": "No answer for the selected publication",
                                 "value": {
                                     "outcome": "unavailable",
                                     "reason": "no_results_found",
@@ -538,99 +387,40 @@ fn search() -> Value {
 
 fn edges() -> Value {
     json!({
-        "summary": "Read the edges of package symbols.",
-        "description": "Returns one complete page of the raw edges of the selected seed symbols in the selected exact package versions, in one direction and of the selected kinds. The caller pins a later read to the same view with the returned `view`.",
-        "parameters": [
-            { "$ref": "#/components/parameters/Page" },
-            { "$ref": "#/components/parameters/MaxResults" },
-        ],
-        "requestBody": {
-            "description": "Exact edge request.",
-            "required": true,
-            "content": {
-                "application/json": {
-                    "schema": { "$ref": "#/components/schemas/EdgeSearchRequest" },
-                    "examples": {
-                        "edges": {
-                            "summary": "Exact edge request",
-                            "value": {
-                                "edges": {
-                                    "fqdn": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
-                                    "direction": "out",
-                                    "kinds": ["contains"],
-                                },
-                                "packages": [
-                                    {
-                                        "manager": "pypi",
-                                        "name": "idna",
-                                        "version": "3.12",
-                                        "registry": "pypi.org",
-                                    },
-                                ],
-                            },
-                        },
-                    },
-                },
-            },
-        },
-        "responses": {
-            "200": {
-                "description": "One complete edge page.",
-                "content": {
-                    "application/json": {
-                        "schema": { "$ref": "#/components/schemas/EdgeSearchPage" },
-                        "examples": {
-                            "edges": edges_200(),
-                        },
-                    },
-                },
-            },
-            "503": {
-                "description": "The service is temporarily unavailable.",
-                "content": {
-                    "application/problem+json": {
-                        "schema": { "$ref": "#/components/schemas/ProblemDetails" },
-                    },
-                    "application/json": {
-                        "schema": { "$ref": "#/components/schemas/SearchUnavailable" },
-                        "examples": {
-                            "no_results_found": {
-                                "summary": "Required edge coverage is unavailable",
-                                "value": {
-                                    "outcome": "unavailable",
-                                    "reason": "no_results_found",
-                                },
-                            },
-                        },
-                    },
-                },
-                "headers": {
-                    "Retry-After": {
-                        "schema": { "$ref": "#/components/schemas/RetryAfter" },
-                    },
-                },
-            },
-        },
+        "summary": "Read candidate edge occurrences.",
+        "description": "Selects candidate contributions and resolver bindings before grouping and paging. The result uses the same occurrence records as MCP edges. Importer-selected owners and releases travel in context.",
+        "requestBody": {"required":true,"content":{"application/json":{
+            "schema":{"$ref":"#/components/schemas/EdgesParams"},
+            "examples":{"edges":{"value":{"fqdn":"rift://symbol/rust/demo#entry","direction":"out","context":{"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]}}}}
+        }}},
+        "responses":{
+            "200":{"description":"Candidate occurrences or typed unavailable entries.","content":{"application/json":{
+                "schema":{"$ref":"#/components/schemas/EdgesResult"},"examples":{"edges":edges_200(),"unavailable":{"value":{
+                    "revision":"rift://revision/cargo/demo@1.0.0","analyzer_revision":"analyzer-v1","corpus_revision":"corpus-v1",
+                    "symbols":[{"fqdn":"rift://symbol/rust/demo#entry","outcome":"unavailable","reason":"no_results_found"}]
+                }}}
+            }}},
+            "503":{"description":"The service is temporarily unavailable.","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/ProblemDetails"}}}}
+        }
     })
 }
 
 fn flows() -> Value {
     json!({
-        "summary": "Read the flows between two package symbols.",
-        "description": "Returns the paths of call edges that lead from `from` to `to`, two symbols of one package or runtime owner, in the release `revision` names. Each flow lists its steps in call order, `from` first and `to` last, each step after the first with the `kind` of the edge that reaches it; flows come shortest first.",
+        "summary": "Read flows between selected endpoints.",
+        "description": "Returns paths of edges between the symbol or source endpoints selected by `from` and `to` in one importer context. Source and binding selectors identify candidate contributions; `cursor` continues the same read. Each flow lists its steps in call order, `from` first and `to` last, each step after the first with the `kind` of the edge that reaches it; flows come shortest first.",
         "requestBody": {
             "description": "The pair of symbols and the release to read.",
             "required": true,
             "content": {
                 "application/json": {
-                    "schema": { "$ref": "#/components/schemas/FlowsParams" },
+                    "schema": { "$ref": "#/components/schemas/FlowsToolParams" },
                     "examples": {
                         "pair": {
                             "summary": "Flows between two package symbols",
                             "value": {
-                                "from": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode",
-                                "to": "rift://symbol/pypi/idna/~/python/idna/core#encode",
-                                "registry": "pypi.org",
+                                "from": {"fqdn": "rift://symbol/python/idna/codec#Codec/encode", "source": "rift://source?namespace=pypi&registry=pypi.org&package=idna&revision=3.12&path=idna/codec.py"},
+                                "to": {"fqdn": "rift://symbol/python/idna/core#encode", "source": "rift://source?namespace=pypi&registry=pypi.org&package=idna&revision=3.12&path=idna/core.py"},
                                 "revision": "rift://revision/pypi/idna@3.12",
                             },
                         },
@@ -643,17 +433,17 @@ fn flows() -> Value {
                 "description": "The flows between the pair.",
                 "content": {
                     "application/json": {
-                        "schema": { "$ref": "#/components/schemas/FlowsResult" },
+                        "schema": { "$ref": "#/components/schemas/FlowsToolResult" },
                         "examples": {
                             "pair": {
                                 "summary": "One flow",
                                 "value": {
-                                    "from": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode",
-                                    "to": "rift://symbol/pypi/idna/~/python/idna/core#encode",
+                                    "from": {"fqdn": "rift://symbol/python/idna/codec#Codec/encode", "source": "rift://source?namespace=pypi&registry=pypi.org&package=idna&revision=3.12&path=idna/codec.py"},
+                                    "to": {"fqdn": "rift://symbol/python/idna/core#encode", "source": "rift://source?namespace=pypi&registry=pypi.org&package=idna&revision=3.12&path=idna/core.py"},
                                     "revision": "rift://revision/pypi/idna@3.12",
                                     "flows": [{"steps": [
-                                        {"symbol": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode"},
-                                        {"symbol": "rift://symbol/pypi/idna/~/python/idna/core#encode", "kind": "calls"},
+                                        {"symbol": "rift://symbol/python/idna/codec#Codec/encode"},
+                                        {"symbol": "rift://symbol/python/idna/core#encode", "kind": "calls"},
                                     ]}],
                                 },
                             },
@@ -667,19 +457,19 @@ fn flows() -> Value {
 
 fn symbols() -> Value {
     json!({
-        "summary": "Read one logical symbol or a list.",
-        "description": "Reads one exact logical symbol, or each of a list of distinct symbols, obtained from discovery or another read. The answer holds one entry per requested address, in request order: `found`, `missing` when the completely searched release holds no such symbol, or `unavailable` with its reason. The caller selects each entry's declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `no_results_found` when it cannot establish that history.",
+        "summary": "Read independent symbol candidates.",
+        "description": "Returns candidates in requested address order after source and full binding selection. Each candidate retains its source addresses, language, origin and requested signatures or documentation. Candidate paging follows selection. Syntax and bytes are read through sources. An unavailable selection returns its typed reason; an unanswered read uses no_results_found.",
         "requestBody": {
-            "description": "Reads one exact logical symbol, or each of a list, obtained from discovery or another read.",
+            "description": "Selects language-qualified addresses, source and full binding before candidate paging.",
             "required": true,
             "content": {
                 "application/json": {
-                    "schema": { "$ref": "#/components/schemas/ExactSymbolsParams" },
+                    "schema": { "$ref": "#/components/schemas/SymbolsParams" },
                     "examples": {
                         "exact": {
                             "value": {
-                                "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
-                                "registry": "crates.io",
+                                "fqdn": "rift://symbol/rust/itoa#Buffer",
+                                "context": {"packages": [{"manager":"cargo","registry":"crates.io","name":"itoa","version":"1.0.18"}]},
                                 "revision": "rift://revision/cargo/itoa@1.0.18",
                                 "max_results": 5,
                             },
@@ -693,7 +483,7 @@ fn symbols() -> Value {
                 "description": "One entry per requested address, in request order.",
                 "content": {
                     "application/json": {
-                        "schema": { "$ref": "#/components/schemas/ExactSymbolsResult" },
+                        "schema": { "$ref": "#/components/schemas/SymbolsResult" },
                         "examples": {
                             "exact": symbols_200_exact(),
                         },
@@ -721,9 +511,9 @@ fn sources() -> Value {
     let unit = "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs";
     let uri = format!("{unit}#0-12");
     let position = json!({"unit":unit,"line":0,"character":7});
-    json!({
+    let mut operation = json!({
         "summary": "Read selected source bytes and syntax, or find declarations at source positions.",
-        "description": "The server reads the exact source address in `uri`. With `include: [\"syntax\"]`, metadata identifies the established declaration holding each element. Offsets refer to the full file. Each position names a whole collected file in `unit`; origin and state are part of that address. Found results carry a logical symbol and exact target source. Missing requires complete coverage; competing innermost declarations yield unavailable.",
+        "description": "The server reads the exact source address in `uri`. With `include: [\"syntax\"]`, metadata identifies the established declaration holding each element. Offsets refer to the full file. Each position names a whole collected file in `unit`; origin and state are part of that address. Found results carry a logical symbol and exact target source. Positions count UTF-8 bytes or UTF-16 code units within decoded lines ending at LF, CRLF or EOF. A position must end at a character boundary. Malformed batches are rejected before lookup; invalid positions in a valid batch yield unavailable. Proven absence yields missing; competing innermost declarations yield unavailable. Results retain request order. Found results carry target_binding when addresses leave several candidates.",
         "requestBody": {
             "required": true,
             "content": {"application/json": {
@@ -750,19 +540,34 @@ fn sources() -> Value {
                         "contents": [{"uri":uri,"mimeType":"text/plain","text":"pub fn f(){}"}],
                         "syntax": [{"unit":unit,"contribution":uri,"range":{"start":0,"end":12},"language":"rust","kind":"function_item","kinds":["declaration","definition"],"index":0}]
                     }},
-                    "positions": {"value": {"results":[{"outcome":"found","position":position,"fqdn":"rift://symbol/rust/demo#f","kind":"function","target_source":uri}]}},
+                    "positions": {"value": {"results":[{"outcome":"found","position":position,"fqdn":"rift://symbol/rust/demo#f","kind":"function","target_source":uri,"target_binding":{"module":"demo"}}]}},
                     "unavailable": {"value": {"outcome":"unavailable","reason":"no_results_found"}}
                 }
             }}
         }}
-    })
+    });
+    let evidence = serde_json::to_value(
+        rift_protocol::context::PublicationEvidence::new("analyzer-v1", "corpus-v1")
+            .expect("fixed publication evidence"),
+    )
+    .expect("publication evidence JSON");
+    for example in operation["responses"]["200"]["content"]["application/json"]["examples"]
+        .as_object_mut()
+        .expect("source response examples")
+        .values_mut()
+    {
+        example["value"]
+            .as_object_mut()
+            .expect("source response object")
+            .extend(evidence.as_object().expect("evidence object").clone());
+    }
+    operation
 }
 
 fn bounds_value() -> Value {
     json!({
         "supported_package_managers": ["cargo", "npm", "pypi"],
         "supported_features": [
-            "context",
             "search",
             "symbols",
             "documentation_search",
@@ -788,7 +593,6 @@ fn bounds_value() -> Value {
             "page_limit_min": 1,
             "page_limit_max": 200,
             "page_limit_default": 10,
-            "candidate_pool_max": 1000,
             "warnings_max": 32,
             "source_bytes_max": 33_554_432,
         },
@@ -824,13 +628,7 @@ fn bounds_value() -> Value {
 
 fn search_200_valid_value_items_1() -> Value {
     json!({
-        "package": {
-            "manager": "cargo",
-            "registry": "crates.io",
-            "name": "itoa",
-            "version": "1.0.18",
-        },
-        "symbol": {
+        "hit": { "target": "symbol", "symbol": {
             "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
             "registry": "crates.io",
             "language": "rust",
@@ -858,28 +656,20 @@ fn search_200_valid_value_items_1() -> Value {
                 },
             ],
             "document_local": false,
-        },
+        } },
         "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
         "range": {
             "start": 2357,
             "end": 2427,
         },
         "line": 72,
-        "contributing_fields": ["name", "qualified_name", "documentation", "file_content"],
-        "match_class": "qualified_exact",
-        "qualified_name": "Buffer",
+        "matched_by": ["name", "documentation", "content"],
     })
 }
 
 fn search_200_valid_value_items_2() -> Value {
     json!({
-        "package": {
-            "manager": "cargo",
-            "registry": "crates.io",
-            "name": "itoa",
-            "version": "1.0.18",
-        },
-        "symbol": {
+        "hit": { "target": "symbol", "symbol": {
             "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer/format",
             "registry": "crates.io",
             "language": "rust",
@@ -919,28 +709,20 @@ fn search_200_valid_value_items_2() -> Value {
                 },
             ],
             "document_local": false,
-        },
+        } },
         "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
         "range": {
             "start": 3181,
             "end": 3484,
         },
         "line": 106,
-        "contributing_fields": ["qualified_name", "documentation", "file_content"],
-        "match_class": "substring",
-        "qualified_name": "Buffer::format",
+        "matched_by": ["name", "documentation", "content"],
     })
 }
 
 fn search_200_valid_value_items_3() -> Value {
     json!({
-        "package": {
-            "manager": "cargo",
-            "registry": "crates.io",
-            "name": "itoa",
-            "version": "1.0.18",
-        },
-        "symbol": {
+        "hit": { "target": "symbol", "symbol": {
             "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer/new",
             "registry": "crates.io",
             "language": "rust",
@@ -980,28 +762,20 @@ fn search_200_valid_value_items_3() -> Value {
                 },
             ],
             "document_local": false,
-        },
+        } },
         "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
         "range": {
             "start": 2881,
             "end": 3006,
         },
         "line": 98,
-        "contributing_fields": ["qualified_name", "signature", "file_content"],
-        "match_class": "substring",
-        "qualified_name": "Buffer::new",
+        "matched_by": ["name", "signature", "content"],
     })
 }
 
 fn search_200_valid_value_items_4() -> Value {
     json!({
-        "package": {
-            "manager": "cargo",
-            "registry": "crates.io",
-            "name": "itoa",
-            "version": "1.0.18",
-        },
-        "symbol": {
+        "hit": { "target": "symbol", "symbol": {
             "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa/private#Sealed/write",
             "registry": "crates.io",
             "language": "rust",
@@ -1036,28 +810,20 @@ fn search_200_valid_value_items_4() -> Value {
             ],
             "documentation": [],
             "document_local": false,
-        },
+        } },
         "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
         "range": {
             "start": 4029,
             "end": 4076,
         },
         "line": 131,
-        "contributing_fields": ["signature", "file_content"],
-        "match_class": "unknown",
-        "qualified_name": "private::Sealed::write",
+        "matched_by": ["signature", "content"],
     })
 }
 
 fn search_200_valid_value_items_5() -> Value {
     json!({
-        "package": {
-            "manager": "cargo",
-            "registry": "crates.io",
-            "name": "itoa",
-            "version": "1.0.18",
-        },
-        "symbol": {
+        "hit": { "target": "symbol", "symbol": {
             "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Integer",
             "registry": "crates.io",
             "language": "rust",
@@ -1085,28 +851,20 @@ fn search_200_valid_value_items_5() -> Value {
                 },
             ],
             "document_local": false,
-        },
+        } },
         "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
         "range": {
             "start": 3639,
             "end": 3836,
         },
         "line": 119,
-        "contributing_fields": ["documentation"],
-        "match_class": "unknown",
-        "qualified_name": "Integer",
+        "matched_by": ["documentation"],
     })
 }
 
 fn search_200_valid_value_items_6() -> Value {
     json!({
-        "package": {
-            "manager": "cargo",
-            "registry": "crates.io",
-            "name": "itoa",
-            "version": "1.0.18",
-        },
-        "symbol": {
+        "hit": { "target": "symbol", "symbol": {
             "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa/private#Sealed",
             "registry": "crates.io",
             "language": "rust",
@@ -1130,16 +888,14 @@ fn search_200_valid_value_items_6() -> Value {
             "signatures": [],
             "documentation": [],
             "document_local": false,
-        },
+        } },
         "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
         "range": {
             "start": 3943,
             "end": 4082,
         },
         "line": 128,
-        "contributing_fields": ["file_content"],
-        "match_class": "unknown",
-        "qualified_name": "private::Sealed",
+        "matched_by": ["content"],
     })
 }
 
@@ -1243,18 +999,17 @@ fn search_200_documentation_value_items_1_documentation() -> Value {
     })
 }
 
-fn search_200_documentation_value_items_1() -> Value {
+fn documentation_search_hit(documentation: &Value) -> Value {
     json!({
-        "target": "documentation",
-        "package": {
-            "manager": "cargo",
-            "registry": "crates.io",
-            "name": "itoa",
-            "version": "1.0.18",
-        },
-        "documentation": search_200_documentation_value_items_1_documentation(),
-        "contributing_fields": ["content"],
+        "hit":{"target":"documentation","documentation":documentation},
+        "unit":documentation["block"]["source"]["source"]["unit"],
+        "range":documentation["block"]["range"],"line":documentation["block"]["line"],
+        "matched_by":["content"]
     })
+}
+
+fn search_200_documentation_value_items_1() -> Value {
+    documentation_search_hit(&search_200_documentation_value_items_1_documentation())
 }
 
 fn search_200_documentation_value_items_2_documentation() -> Value {
@@ -1315,17 +1070,7 @@ fn search_200_documentation_value_items_2_documentation() -> Value {
 }
 
 fn search_200_documentation_value_items_2() -> Value {
-    json!({
-        "target": "documentation",
-        "package": {
-            "manager": "cargo",
-            "registry": "crates.io",
-            "name": "itoa",
-            "version": "1.0.18",
-        },
-        "documentation": search_200_documentation_value_items_2_documentation(),
-        "contributing_fields": ["documentation"],
-    })
+    documentation_search_hit(&search_200_documentation_value_items_2_documentation())
 }
 
 fn search_200_documentation_value_items_3_documentation() -> Value {
@@ -1386,17 +1131,7 @@ fn search_200_documentation_value_items_3_documentation() -> Value {
 }
 
 fn search_200_documentation_value_items_3() -> Value {
-    json!({
-        "target": "documentation",
-        "package": {
-            "manager": "cargo",
-            "registry": "crates.io",
-            "name": "itoa",
-            "version": "1.0.18",
-        },
-        "documentation": search_200_documentation_value_items_3_documentation(),
-        "contributing_fields": ["documentation", "content"],
-    })
+    documentation_search_hit(&search_200_documentation_value_items_3_documentation())
 }
 
 fn search_200_documentation_value_items() -> Value {
@@ -1435,295 +1170,31 @@ fn search_200_documentation() -> Value {
     })
 }
 
-fn edges_200_value_symbols_1() -> Value {
-    json!({
-        "symbol": {
-            "fqdn": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
-            "registry": "pypi.org",
-            "language": "python",
-            "name": "Codec",
-            "kind": "class",
-            "kinds": ["type"],
-            "origin": {
-                "location": "dependency",
-                "package": {
-                    "manager": "pypi",
-                    "registry": "pypi.org",
-                    "name": "idna",
-                    "version": "3.12",
-                },
-                "source_kind": "authored",
-            },
-        },
-        "declarations": [
-            {
-                "origin": {
-                    "location": "dependency",
-                    "package": {
-                        "manager": "pypi",
-                        "registry": "pypi.org",
-                        "name": "idna",
-                        "version": "3.12",
-                    },
-                    "source_kind": "authored",
-                },
-                "unit": "rift://source?namespace=pypi&package=idna&path=idna/codec.py",
-                "range": {
-                    "start": 188,
-                    "end": 764,
-                },
-                "line": 10,
-                "signature_indices": [],
-                "type_indices": [],
-                "documentation_indices": [],
-            },
-        ],
-    })
-}
-
-fn edges_200_value_symbols_2() -> Value {
-    json!({
-        "symbol": {
-            "fqdn": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/decode",
-            "registry": "pypi.org",
-            "language": "python",
-            "name": "decode",
-            "kind": "function",
-            "kinds": ["value", "callable"],
-            "origin": {
-                "location": "dependency",
-                "package": {
-                    "manager": "pypi",
-                    "registry": "pypi.org",
-                    "name": "idna",
-                    "version": "3.12",
-                },
-                "source_kind": "authored",
-            },
-            "container": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
-            "signatures": [
-                {
-                    "display": "def decode(self, data: bytes, errors: str = \"strict\") -> Tuple[str, int]:",
-                    "language": "python",
-                },
-            ],
-        },
-        "declarations": [
-            {
-                "origin": {
-                    "location": "dependency",
-                    "package": {
-                        "manager": "pypi",
-                        "registry": "pypi.org",
-                        "name": "idna",
-                        "version": "3.12",
-                    },
-                    "source_kind": "authored",
-                },
-                "unit": "rift://source?namespace=pypi&package=idna&path=idna/codec.py",
-                "range": {
-                    "start": 495,
-                    "end": 764,
-                },
-                "line": 20,
-                "signature_indices": [0],
-                "type_indices": [],
-                "documentation_indices": [],
-            },
-        ],
-    })
-}
-
-fn edges_200_value_symbols_3() -> Value {
-    json!({
-        "symbol": {
-            "fqdn": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode",
-            "registry": "pypi.org",
-            "language": "python",
-            "name": "encode",
-            "kind": "function",
-            "kinds": ["value", "callable"],
-            "origin": {
-                "location": "dependency",
-                "package": {
-                    "manager": "pypi",
-                    "registry": "pypi.org",
-                    "name": "idna",
-                    "version": "3.12",
-                },
-                "source_kind": "authored",
-            },
-            "container": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
-            "signatures": [
-                {
-                    "display": "def encode(self, data: str, errors: str = \"strict\") -> Tuple[bytes, int]:",
-                    "language": "python",
-                },
-            ],
-        },
-        "declarations": [
-            {
-                "origin": {
-                    "location": "dependency",
-                    "package": {
-                        "manager": "pypi",
-                        "registry": "pypi.org",
-                        "name": "idna",
-                        "version": "3.12",
-                    },
-                    "source_kind": "authored",
-                },
-                "unit": "rift://source?namespace=pypi&package=idna&path=idna/codec.py",
-                "range": {
-                    "start": 219,
-                    "end": 489,
-                },
-                "line": 11,
-                "signature_indices": [0],
-                "type_indices": [],
-                "documentation_indices": [],
-            },
-        ],
-    })
-}
-
-fn edges_200_value_symbols() -> Value {
-    json!([
-        edges_200_value_symbols_1(),
-        edges_200_value_symbols_2(),
-        edges_200_value_symbols_3(),
-    ])
-}
-
-fn edges_200_value() -> Value {
-    json!({
-        "groups": [
-            {
-                "seed": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
-                "edges": [
-                    {
-                        "id": "158b56c8",
-                        "edge": {
-                            "from": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
-                            "kind": "contains",
-                            "kinds": ["contains"],
-                            "to": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/decode",
-                            "derivation": "resolution",
-                            "producer": {
-                                "name": "canonical-containment",
-                                "revision": "1",
-                            },
-                        },
-                    },
-                    {
-                        "id": "31fe0ffe",
-                        "edge": {
-                            "from": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
-                            "kind": "contains",
-                            "kinds": ["contains"],
-                            "to": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode",
-                            "derivation": "resolution",
-                            "producer": {
-                                "name": "canonical-containment",
-                                "revision": "1",
-                            },
-                        },
-                    },
-                ],
-                },
-        ],
-        "symbols": edges_200_value_symbols(),
-        "sources": [
-            {
-                "unit": "rift://source?namespace=pypi&package=idna&path=idna/codec.py",
-                "digest": "33648658dedcb3fe81df6426293c9337ac50199798420436c225f7fc347a9681",
-            },
-        ],
-        "analyzer_revision": "8f3371e3",
-        "corpus_revision": "9ed97ad7",
-        "view": {
-            "id": "eyJ2ZXJzaW9uIjo0LCJzbG90Ijo0MiwiZGVzY3JpcHRvcl9kaWdlc3QiOiI1OWMxOTFlZjJlNWNiYmFkNDQ2ZWMzODc3ZGVhYjg4ZGNkODU4MmVmZGI4ZWI4MDExMTVkYzFmN2ZiODA2MjEzIiwiY29sbGVjdGlvbl9jb250ZXh0IjoiZDJkODI0YjMyMDk1NzM0MzgzZTgwZmYyZjdmNGM3NDM2ZGJkYzQ0MWQzZGU5NmU0YzE3OWQyOWMyOTMzYmU5MiIsImV4cGlyZXNfYXQiOjE3OTQ5MTg5NzN9.zXcYE4XqU0zS0KCFfZXH4cWmq8hvIltc2uMea-5Pu8s",
-            "expires_at": "2026-11-17T12:36:13Z",
-        },
-    })
-}
-
 fn edges_200() -> Value {
-    json!({
-        "summary": "Edge page",
-        "value": edges_200_value(),
-    })
-}
-
-fn symbols_200_exact_value() -> Value {
-    json!({
-        "outcome": "found",
-        "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
-            "registry": "crates.io",
-            "language": "rust",
-            "name": "Buffer",
-            "kind": "struct",
-            "kinds": ["type", "public"],
-            "origin": {
-                "location": "dependency",
-                "package": {
-                    "manager": "cargo",
-                    "registry": "crates.io",
-                    "name": "itoa",
-                    "version": "1.0.18",
-                },
-                "source_kind": "authored",
-            },
-            "visibility": "pub",
-            "documentation": [
-                {
-                    "format": "markdown",
-                    "text": "A correctly sized stack allocation for the formatted integer to be written\ninto.\n\n# Example\n\n```\nlet mut buffer = itoa::Buffer::new();\nlet printed = buffer.format(1234);\nassert_eq!(printed, \"1234\");\n```",
-                },
-            ],
-        },
-        "revision": "rift://revision/cargo/itoa@1.0.18",
-        "declarations": [
-            {
-                "origin": {
-                    "location": "dependency",
-                    "package": {
-                        "manager": "cargo",
-                        "registry": "crates.io",
-                        "name": "itoa",
-                        "version": "1.0.18",
-                    },
-                    "source_kind": "authored",
-                },
-                "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
-                "range": {
-                    "start": 2357,
-                    "end": 2427,
-                },
-                "line": 72,
-                "signature_indices": [],
-                "type_indices": [],
-                "documentation_indices": [0],
-            },
-        ],
-        "pagination": {
-            "page": 1,
-            "pages": 1,
-            "max_results": 10,
-            "total": 1,
-        },
-    })
+    json!({"value":{
+        "analyzer_revision":"analyzer-v1","corpus_revision":"corpus-v1",
+        "revision":"rift://revision/cargo/demo@1.0.0",
+        "symbols":[{"fqdn":"rift://symbol/rust/demo#entry","candidates":[{
+            "sources":["rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#0-25"],
+            "edges":[{"from":"rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#0-25", "to":"rift://symbol/rust/demo#helper", "kind":"call","kinds":["calls"],
+            "entries":[{"range":{"start":10,"end":16},"derivation":"resolution"}]}]
+        }],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]
+    }})
 }
 
 fn symbols_200_exact() -> Value {
-    json!({
-        "value": {"symbols": [symbols_200_exact_value()]},
-    })
+    json!({"value": {
+        "analyzer_revision":"analyzer-v1", "corpus_revision":"corpus-v1",
+        "revision":"rift://revision/cargo/itoa@1.0.18",
+        "symbols":[{"fqdn":"rift://symbol/rust/itoa#Buffer",
+            "candidates":[{"symbol":{"fqdn":"rift://symbol/rust/itoa#Buffer","name":"Buffer","kind":"struct","kinds":["type"]},
+                "sources":[{"uri":"rift://source?namespace=cargo&registry=crates.io&package=itoa&revision=1.0.18&path=src/lib.rs#2357-2427","language":"rust","origin":{"location":"dependency","source_kind":"authored","package":{"manager":"cargo","registry":"crates.io","name":"itoa","version":"1.0.18"}}}]}],
+            "pagination":{"page":1,"pages":1,"max_results":5,"total":1}}]
+    }})
 }
 
 fn patterns_200_valid_value_items_1_declaration() -> Value {
-    json!({
+    let mut value = json!({
         "symbol": {
             "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer/format",
             "registry": "crates.io",
@@ -1771,7 +1242,16 @@ fn patterns_200_valid_value_items_1_declaration() -> Value {
         },
         "line": 106,
         "source": "pub fn format<I: Integer>(&mut self, i: I) -> &str {\n        let buf_ptr = self.bytes.as_mut_ptr().cast::<I::Buffer>();\n        let string = i.write(unsafe { &mut *buf_ptr });\n        if string.len() > I::MAX_STR_LEN {\n            unsafe { hint::unreachable_unchecked() };\n        }\n        string\n    }",
-    })
+    });
+    let symbol = value
+        .as_object_mut()
+        .expect("declaration")
+        .remove("symbol")
+        .expect("symbol");
+    value["hit"] = json!({"target":"symbol", "symbol":symbol});
+    value["unit"] = json!("rift://source?namespace=cargo&package=itoa&path=src/lib.rs");
+    value["matched_by"] = json!(["content"]);
+    value
 }
 
 fn patterns_200_valid_value_items_1() -> Value {
@@ -1839,6 +1319,7 @@ mod source_example_tests {
             let value = example["value"].clone();
             if name == "source" {
                 let request = crate::generated::ReadSourceParams {
+                    context: None,
                     uri: value["uri"].as_str().expect("source URI").to_owned(),
                     include: Some(vec![rift_protocol::source_bytes::SourceInclude::Syntax]),
                 };
@@ -1849,6 +1330,7 @@ mod source_example_tests {
                 );
             } else {
                 let request = crate::generated::FindDeclarationsParams {
+                    context: None,
                     position_encoding: serde_json::from_value(value["position_encoding"].clone())
                         .expect("encoding"),
                     positions: serde_json::from_value(value["positions"].clone())

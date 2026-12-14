@@ -2481,7 +2481,7 @@ fn all_edge_declarations<'read>(
     reads: &'read ReadService,
     identity: &SymbolFqdn,
 ) -> Result<Vec<rift_index::SymbolMatch<'read>>, RiftError> {
-    let limit = rift_core::constants::READ_RESULTS_MAX_DEFAULT;
+    let limit = usize::MAX;
     let (mut declarations, total) = reads.index().symbols_by_identity_page(identity, 0, limit)?;
     if declarations.len() != total.min(limit) {
         return Err(graph_reference_coverage());

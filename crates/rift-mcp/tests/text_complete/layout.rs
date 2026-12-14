@@ -608,11 +608,9 @@ mod tests {
                         "commit": {
                             "revision": "9c1d4e7a1b2c3d4e5f60",
                             "message": "Bound comparisons\n\nA body line",
-
                             "author": { "name": "Alice", "email": "alice@example.com" },
                             "timestamp": "2026-09-22T14:03:00+02:00",
                             "paths": ["a.rs", "b.rs"],
-
                         }
                     }
                 },

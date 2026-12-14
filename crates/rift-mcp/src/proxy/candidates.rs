@@ -516,7 +516,6 @@ impl RiftProxy {
     ) -> Result<Result<CandidateAnswer, rmcp::ErrorData>, RiftError> {
         let mut pools = Vec::new();
         let mut ranking = None;
-
         for (name, backend) in self.candidate_backends(params)? {
             let root = backend
                 .accepted_root
@@ -556,7 +555,6 @@ impl RiftProxy {
             super::identity::qualify_warnings(&mut response.inputs.warnings, name)?;
             if ranking.is_none() {
                 ranking = Some(response.ranking);
-
                 if let Some(global) = response.global {
                     validate_global_pool(&global)?;
                     pools.push(global);

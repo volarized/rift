@@ -241,7 +241,7 @@ fn populate_sources_from<'a>(
                 warn(
                     &mut warnings,
                     &documentation.block.source,
-                    DocumentationWarningKind::SourceTruncated,
+                    DocumentationWarningKind::SourceUnavailable,
                 );
                 continue;
             };

@@ -1,5 +1,5 @@
 use rift_error::RiftError;
-use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsParams, FlowsResult};
+use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsToolParams, FlowsToolResult};
 
 use crate::{
     GlobalClient, active_response_body_bytes_max, contract, failure, response, serialize_body,
@@ -7,14 +7,13 @@ use crate::{
 };
 
 impl GlobalClient {
-    /// Reads the flows from one package or runtime symbol to another of the same owner, in
-    /// its exact release.
+    /// Reads flows between selected endpoints in the importer context.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when the request or answer breaks the contract or the endpoint is
     /// unavailable.
-    pub async fn flows(&self, request: &FlowsParams) -> Result<FlowsResult, RiftError> {
+    pub async fn flows(&self, request: &FlowsToolParams) -> Result<FlowsToolResult, RiftError> {
         rift_tracing::traced!(component = "global", operation = "flows", async {
             if !self.inner.enabled {
                 return Err(failure::configuration_invalid(
@@ -36,7 +35,7 @@ impl GlobalClient {
                 .await;
             let raw = self.observed(raw).await?;
             let parsed = self
-                .observed(response::exact_response::<FlowsResult>(
+                .observed(response::exact_response::<FlowsToolResult>(
                     raw,
                     contract::Endpoint::Flows.operation_id(),
                     &[200],
@@ -59,28 +58,8 @@ impl GlobalClient {
     }
 }
 
-/// Accepts the one form the global API serves: two package or runtime symbols of one owner,
-/// no `revision` other than a release of that owner, and a bounded `max_results`.
-fn validate_request(request: &FlowsParams) -> Result<(), RiftError> {
-    let from = crate::symbol::validate_release_selector(
-        &request.from,
-        "from",
-        request.registry.as_ref(),
-        request.revision.as_ref(),
-    )?;
-    let to = crate::symbol::validate_release_selector(
-        &request.to,
-        "to",
-        request.registry.as_ref(),
-        request.revision.as_ref(),
-    )?;
-    if from.namespace() != to.namespace() {
-        return Err(failure::request_invalid(
-            "validate_request",
-            "to",
-            "a flow joins symbols of one owner",
-        ));
-    }
+/// Validates the shared flow page size before sending the selected read context.
+fn validate_request(request: &FlowsToolParams) -> Result<(), RiftError> {
     if !(1..=FLOWS_MAX_RESULTS).contains(&request.max_results) {
         return Err(failure::request_invalid(
             "validate_request",

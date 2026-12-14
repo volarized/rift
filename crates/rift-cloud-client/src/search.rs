@@ -1,56 +1,16 @@
-//! Search results admitted through the shared symbol model or the lexical package model.
+//! Search pages carrying the shared read hit model.
 
-use std::collections::HashMap;
-
-use rift_protocol::{
-    read::{SearchHit, SearchHitTarget},
-    symbol_read::CapturedView,
-};
-use serde::{Deserialize, Deserializer};
+use crate::generated::Warning;
+use rift_protocol::{read::SearchHit, symbol_read::CapturedView};
+use serde::Deserialize;
 use serde_json::Value;
-
-use crate::generated::{PackageDocumentationHit, PackageSearchHit, Warning};
-
-/// One symbol or documentation result from the global index.
-#[derive(Clone, Debug, PartialEq)]
-pub enum PackageSearchItem {
-    /// A lexical package declaration with its contributing fields and match class.
-    Search(Box<PackageSearchHit>),
-    /// A lexical documentation block with its contributing fields.
-    Documentation(Box<PackageDocumentationHit>),
-    /// A canonical symbol, including a runtime symbol without readable source.
-    Symbol(Box<SearchHit>),
-}
-
-impl<'de> Deserialize<'de> for PackageSearchItem {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        if value
-            .as_object()
-            .is_some_and(|fields| fields.contains_key("hit"))
-        {
-            let hit: SearchHit = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-            if !matches!(hit.hit, SearchHitTarget::Symbol { .. }) {
-                return Err(serde::de::Error::custom(
-                    "global search hit must target a symbol",
-                ));
-            }
-            return Ok(Self::Symbol(Box::new(hit)));
-        }
-        if let Ok(hit) = serde_json::from_value::<PackageSearchHit>(value.clone()) {
-            return Ok(Self::Search(Box::new(hit)));
-        }
-        serde_json::from_value::<PackageDocumentationHit>(value)
-            .map(|hit| Self::Documentation(Box::new(hit)))
-            .map_err(serde::de::Error::custom)
-    }
-}
+use std::collections::HashMap;
 
 /// One global search page from an immutable captured view.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct PackageSearchPage {
     /// Ordered symbol and documentation results.
-    pub items: Vec<PackageSearchItem>,
+    pub items: Vec<SearchHit>,
     /// Page counts for the selected answer list.
     pub pagination: rift_protocol::read::Pagination,
     /// The indexed revision this answer read.
@@ -65,14 +25,14 @@ pub struct PackageSearchPage {
     pub documentation_revision: Option<String>,
     /// Original captured view and expiry, including for an empty page.
     pub view: CapturedView,
-    /// Additional properties retained from the lexical page contract.
+    /// Additional page metadata.
     #[serde(flatten)]
     pub additional_properties: HashMap<String, Value>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PackageSearchItem, PackageSearchPage};
+    use super::{PackageSearchPage, SearchHit};
     use rift_protocol::read::SearchHitTarget;
     use serde_json::{Value, json};
 
@@ -87,11 +47,7 @@ mod tests {
 
     #[test]
     fn source_less_runtime_retains_canonical_object_without_physical_fields() {
-        let item: PackageSearchItem =
-            serde_json::from_value(runtime_hit()).expect("runtime fixture");
-        let PackageSearchItem::Symbol(hit) = item else {
-            panic!("shared symbol branch");
-        };
+        let hit: SearchHit = serde_json::from_value(runtime_hit()).expect("runtime fixture");
         assert!(hit.distance.is_none());
         assert!(hit.unit.is_none());
         assert!(hit.path.is_none());
@@ -123,11 +79,8 @@ mod tests {
         }]);
         let expected: rift_protocol::read::SearchHit =
             serde_json::from_value(value.clone()).expect("shared traversal fixture");
-        let item: PackageSearchItem = serde_json::from_value(value).expect("traversal fixture");
-        let PackageSearchItem::Symbol(hit) = item else {
-            panic!("shared symbol branch");
-        };
-        assert_eq!(*hit, expected);
+        let hit: SearchHit = serde_json::from_value(value).expect("traversal fixture");
+        assert_eq!(hit, expected);
         assert_eq!(hit.distance, Some(1));
         assert_eq!(hit.traversal_path.expect("edge path").len(), 1);
         assert!(hit.unit.is_none());
@@ -135,48 +88,23 @@ mod tests {
     }
 
     #[test]
-    fn malformed_shared_hit_refuses_lexical_fields() {
-        for hit in [Value::Null, json!({}), json!({"target": "documentation"})] {
-            let value = json!({"hit": hit, "target": "documentation"});
-            assert!(serde_json::from_value::<PackageSearchItem>(value).is_err());
-        }
-        for field in [
-            "package",
-            "symbol",
-            "contributing_fields",
-            "match_class",
-            "target",
-        ] {
-            let mut mixed = runtime_hit();
-            mixed[field] = json!("lexical");
-            assert!(
-                serde_json::from_value::<PackageSearchItem>(mixed).is_err(),
-                "{field}"
-            );
+    fn malformed_shared_hit_refuses_missing_target() {
+        for hit in [Value::Null, json!({}), json!({"target":"documentation"})] {
+            assert!(serde_json::from_value::<SearchHit>(json!({"hit":hit})).is_err());
         }
     }
 
     #[test]
-    fn lexical_branches_preserve_ranking_fields() {
-        let value = json!({
-            "package": {"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"},
-            "symbol": {"fqdn": "rift://symbol/local/~/rust/demo/parse", "language": "rust",
-                "name": "parse", "kind": "function"},
-            "unit": "rift://source?namespace=cargo&package=demo&path=src/lib.rs",
-            "range": {"start": 0, "end": 4}, "line": 1,
-            "contributing_fields": ["qualified_name"], "match_class": "qualified_exact",
-            "qualified_name": "demo"
-        });
-        let lexical: crate::generated::PackageSearchHit =
-            serde_json::from_value(value.clone()).expect("lexical fixture");
-        let item: PackageSearchItem = serde_json::from_value(value).expect("lexical fixture");
-        assert_eq!(item, PackageSearchItem::Search(Box::new(lexical)));
-        let documentation = json!({"target": "documentation"});
-        let lexical: crate::generated::PackageDocumentationHit =
-            serde_json::from_value(documentation.clone()).expect("lexical defaults");
+    fn shared_hit_preserves_ranking_fields() {
+        let mut value = runtime_hit();
+        value["matched_by"] = json!(["name", "signature"]);
+        let hit: SearchHit = serde_json::from_value(value).expect("shared ranking evidence");
         assert_eq!(
-            serde_json::from_value::<PackageSearchItem>(documentation).expect("lexical defaults"),
-            PackageSearchItem::Documentation(Box::new(lexical))
+            hit.matched_by,
+            [
+                rift_protocol::read::MatchedField::Name,
+                rift_protocol::read::MatchedField::Signature
+            ]
         );
     }
 

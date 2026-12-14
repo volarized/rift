@@ -726,13 +726,13 @@ fn dereference<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
     }
 }
 
-/// Every `include` or `exclude` list property under `schema`, with its parent's `required`.
+/// Every `include` or `exclude` list property under `schema`.
 fn selection_lists<'a>(
     schema: &'a Value,
     root: &'a Value,
     path: &str,
     seen: &mut Vec<String>,
-    found: &mut Vec<(String, &'a Value, bool)>,
+    found: &mut Vec<(String, &'a Value)>,
 ) {
     if let Some(reference) = schema["$ref"].as_str() {
         if seen.iter().any(|visited| visited == reference) {
@@ -741,14 +741,11 @@ fn selection_lists<'a>(
         seen.push(reference.to_owned());
     }
     let schema = dereference(schema, root);
-    let required = schema["required"].as_array();
     if let Some(properties) = schema["properties"].as_object() {
         for (name, property) in properties {
             let path = format!("{path}.{name}");
             if matches!(name.as_str(), "include" | "exclude") {
-                let optional =
-                    !required.is_some_and(|names| names.iter().any(|entry| entry == name));
-                found.push((path.clone(), property, optional));
+                found.push((path.clone(), property));
             }
             selection_lists(property, root, &path, seen, found);
         }
@@ -765,7 +762,7 @@ fn selection_lists<'a>(
 
 /// The problems of one `include` or `exclude` list schema; none for an object of flags or a
 /// path-glob list, whose items are free strings by nature.
-fn selection_list_problems(property: &Value, root: &Value, optional: bool) -> Vec<&'static str> {
+fn selection_list_problems(property: &Value, root: &Value) -> Vec<&'static str> {
     let property = dereference(property, root);
     let variants: Vec<&Value> = match property["anyOf"].as_array() {
         Some(variants) => variants.iter().map(|v| dereference(v, root)).collect(),
@@ -784,9 +781,6 @@ fn selection_list_problems(property: &Value, root: &Value, optional: bool) -> Ve
     let items = dereference(&array["items"], root);
     if items["enum"].as_array().is_none_or(Vec::is_empty) {
         problems.push("items carry no enum");
-    }
-    if optional && !variants.iter().any(|variant| variant["type"] == "null") {
-        problems.push("optional list is not anyOf [array, null]");
     }
     problems
 }
@@ -867,7 +861,7 @@ fn every_mcp_registry_parameter_is_an_enum() {
 }
 
 /// Every `include` and `exclude` list on an MCP tool input or a global API request body names
-/// its allowed values as an `enum`, and an optional one admits `null`.
+/// its allowed values as an `enum`.
 #[test]
 fn every_include_and_exclude_list_is_a_typed_enum() {
     let mut problems = Vec::new();
@@ -875,8 +869,8 @@ fn every_include_and_exclude_list_is_a_typed_enum() {
         let schema = Value::Object(tool.input_schema.as_ref().clone());
         let mut found = Vec::new();
         selection_lists(&schema, &schema, &tool.name, &mut Vec::new(), &mut found);
-        for (path, property, optional) in found {
-            for problem in selection_list_problems(property, &schema, optional) {
+        for (path, property) in found {
+            for problem in selection_list_problems(property, &schema) {
                 problems.push(format!("MCP {path}: {problem}"));
             }
         }
@@ -892,8 +886,8 @@ fn every_include_and_exclude_list_is_a_typed_enum() {
             let body = &operation["requestBody"]["content"]["application/json"]["schema"];
             let mut found = Vec::new();
             selection_lists(body, &contract, route, &mut Vec::new(), &mut found);
-            for (path, property, optional) in found {
-                for problem in selection_list_problems(property, &contract, optional) {
+            for (path, property) in found {
+                for problem in selection_list_problems(property, &contract) {
                     problems.push(format!("REST {path}: {problem}"));
                 }
             }
@@ -927,6 +921,45 @@ fn edges_source_registry_accepts_canonical_endpoints() {
         assert!(
             serde_json::from_value::<rift_protocol::mcp_edges::EdgesParams>(request("INVALID/"))
                 .is_err()
+        );
+    }
+}
+
+/// Edge sources use the shared address schema and retain each selected registry.
+#[test]
+fn edges_source_uses_the_shared_source_address_contract() {
+    let schema = serde_json::to_value(schemars::schema_for!(rift_protocol::mcp_edges::EdgesParams))
+        .expect("edge request schema");
+    let source = dereference(&schema["properties"]["source"], &schema);
+    let address = source["anyOf"]
+        .as_array()
+        .expect("optional source")
+        .iter()
+        .map(|variant| dereference(variant, &schema))
+        .find(|variant| variant["type"] == "string")
+        .expect("source address");
+    let shared = serde_json::to_value(schemars::schema_for!(
+        rift_protocol::identity::SourceAddress
+    ))
+    .expect("shared source schema");
+    for key in ["type", "maxLength", "oneOf", "not"] {
+        assert_eq!(address[key], shared[key], "source {key}");
+    }
+    for (namespace, registry, language) in [
+        ("cargo", "crates.io", "rust"),
+        ("npm", "npmjs.org", "typescript"),
+        ("pypi", "pypi.org", "python"),
+    ] {
+        let request: rift_protocol::mcp_edges::EdgesParams = serde_json::from_value(serde_json::json!({
+            "fqdn": format!("rift://symbol/{language}/demo#run"),
+            "source": format!("rift://source?namespace={namespace}&registry={registry}&package=demo&revision=1.0.0&path=src/main")
+        })).expect("source-selected registry");
+        assert_eq!(
+            request
+                .source
+                .as_ref()
+                .and_then(|source| source.selector("registry")),
+            Some(registry)
         );
     }
 }

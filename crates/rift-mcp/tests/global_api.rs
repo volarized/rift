@@ -1,17 +1,15 @@
 //! A fixture global API on a loopback port.
 //!
-//! It answers the context, symbol, edge, syntax elements, search, and pattern endpoints
+//! It answers the stats, symbol, edge, source, search, and pattern endpoints
 //! `rift-cloud-client` reads, and records every request it receives. Its collection holds
 //! one package, [`COLLECTED`], whose `src/lib.rs` declares [`DECLARATIONS`]; a symbol
 //! request answers the declaration it names, a syntax elements request that declaration's syntax
 //! syntax elements, a search request the declarations its
 //! identifiers match, and a pattern request the matches of its pattern in that file, so
 //! each answer passes the client's own validation. The
-//! collected release also answers, as the nearest release, an exact `demo` entry at another
-//! version and every `demo` requirement.
+//! collected release answers reads selected by importer context.
 //!
-//! A fixture started with [`FixtureOptions::python_collection`] also holds
-//! [`PYTHON_STANDARD_LIBRARY`] and [`GREETING`], and names the declarations
+//! The collection also holds [`PYTHON_STANDARD_LIBRARY`] and [`GREETING`], and names the declarations
 //! [`NAMED_POSITIONS`] lists at a position in their files, as the declaration endpoint does
 //! for the callees an outgoing walk meets.
 
@@ -33,10 +31,6 @@ use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
 
 /// The package the fixture collection holds, as `manager`, `name`, and `version`.
 pub(crate) const COLLECTED: (&str, &str, &str) = ("cargo", "demo", "1.0.0");
-
-/// The oldest release of [`COLLECTED`] whose history the fixture answers: the one that
-/// introduced each collected declaration.
-pub(crate) const INTRODUCING_RELEASE: &str = "rift://revision/cargo/demo@0.9.0";
 
 /// The source unit every collected declaration lives in.
 pub(crate) const COLLECTED_UNIT: &str =
@@ -63,10 +57,6 @@ const CASE_DECLARATIONS: [&str; 8] = [
 /// The declarations [`COLLECTED_SOURCE`] carries, in source order.
 pub(crate) const DECLARATIONS: [&str; 2] = ["helper_beacon", "beacon"];
 
-/// The one `demo` requirement the collected release lies outside: the resolution answers
-/// it with that release and a `requirement_unsatisfied` warning.
-pub(crate) const UNSATISFIED_REQUIREMENT: &str = ">=2";
-
 /// The `page_limit_max` the fixture's capabilities advertise unless a test sets another.
 pub(crate) const PAGE_LIMIT_ADVERTISED: u64 = 200;
 
@@ -81,8 +71,7 @@ pub(crate) const BODY_MATCH_QUERY: &str = "handshake";
 /// The prose query the fixture answers only in the broad phase, in full-text order.
 pub(crate) const BROAD_BODY_MATCH_QUERY: &str = "network handshake";
 
-/// The Python standard library release a Python collection holds: every `stdlib/cpython`
-/// entry resolves to it, as the nearest release when it names another.
+/// The Python standard library release whose positions the collection answers.
 pub(crate) const PYTHON_STANDARD_LIBRARY: (&str, &str, &str) =
     ("stdlib", "cpython", python_runtime::VERSION);
 
@@ -161,8 +150,8 @@ pub(crate) enum EdgeFixture {
 /// An answer the fixture holds before it sends it, and for how long.
 #[derive(Clone, Copy)]
 pub(crate) enum Hold {
-    /// The resolution endpoint's answer.
-    Resolution(Duration),
+    /// The stats endpoint's capability answer.
+    Capabilities(Duration),
     /// The symbol, syntax elements, and search endpoints' answers.
     Read(Duration),
     /// The declarations endpoint's answer.
@@ -184,20 +173,18 @@ pub(crate) struct FixtureOptions {
     pub(crate) page_limit_max: u64,
     /// The `dependency_entries_max` the capabilities advertise.
     pub(crate) dependency_entries_max: u64,
-    /// Whether the precise search page stops at the response body bound: it answers its
-    /// declarations with a `result_truncated` warning.
-    pub(crate) stopped_at_body_bound: bool,
-    /// Whether precise search answers carry the incomplete-query warning.
-    pub(crate) query_narrowed: bool,
+    /// Whether the precise search page stops after a publication change: it answers its
+    /// declarations with a `publication_changed` warning.
+    pub(crate) publication_changed: bool,
     /// The features the capabilities leave out of `supported_features`. Without both
     /// documentation features they carry no `documentation_revision` either.
     pub(crate) withheld_features: &'static [&'static str],
     /// Raw edge operations the fixture advertises.
     pub(crate) edges: EdgeFixture,
-    /// Whether the collection also holds [`PYTHON_STANDARD_LIBRARY`] and [`GREETING`].
-    pub(crate) python_collection: bool,
-    /// The status of the problem the resolution endpoint answers in place of a resolution.
-    pub(crate) resolution_problem: Option<StatusCode>,
+    /// Maximum seeds accepted in one edge request.
+    pub(crate) edge_ids_max: u64,
+    /// The status of the problem the stats endpoint answers.
+    pub(crate) capabilities_problem: Option<StatusCode>,
 }
 
 impl Default for FixtureOptions {
@@ -209,12 +196,11 @@ impl Default for FixtureOptions {
             hold: None,
             page_limit_max: PAGE_LIMIT_ADVERTISED,
             dependency_entries_max: DEPENDENCY_ENTRIES_ADVERTISED,
-            stopped_at_body_bound: false,
-            query_narrowed: true,
+            publication_changed: false,
             withheld_features: &[],
             edges: EdgeFixture::Unavailable,
-            python_collection: false,
-            resolution_problem: None,
+            edge_ids_max: 16,
+            capabilities_problem: None,
         }
     }
 }
@@ -256,9 +242,9 @@ impl FixtureState {
 }
 
 impl FixtureState {
-    /// Waits out the resolution hold, when the fixture holds resolutions.
-    async fn hold_resolution(&self) {
-        if let Some(Hold::Resolution(delay)) = self.options.hold {
+    /// Waits out the capabilities hold.
+    async fn hold_capabilities(&self) {
+        if let Some(Hold::Capabilities(delay)) = self.options.hold {
             tokio::time::sleep(delay).await;
         }
     }
@@ -392,26 +378,12 @@ async fn global_handler(
     });
     let body = body.unwrap_or(Value::Null);
     let options = state.options;
-    if path.ends_with("/context") {
-        let entries = body["entries"].as_array().map_or(0, Vec::len);
-        // The fixture refuses a context past the entry bound it advertises.
-        if u64::try_from(entries).is_ok_and(|entries| entries > options.dependency_entries_max) {
-            return problem_response(StatusCode::PAYLOAD_TOO_LARGE);
+    if path.ends_with("/stats") {
+        state.hold_capabilities().await;
+        if let Some(status) = options.capabilities_problem {
+            return problem_response(status);
         }
-        let mut answer = if entries == 0 {
-            json!({
-                "available_exact": [], "resolved_requirements": [],
-                "missing_exact": [], "missing_requirements": []
-            })
-        } else {
-            state.hold_resolution().await;
-            if let Some(status) = options.resolution_problem {
-                return problem_response(status);
-            }
-            resolution(&body, options.python_collection)
-        };
-        answer["bounds"] = capabilities(&options);
-        return json_response(&answer);
+        return json_response(&json!({"namespaces": [], "capabilities": capabilities(&options)}));
     }
     if path.ends_with("/sources") && body.get("positions").is_some() {
         state.hold_declarations().await;
@@ -440,24 +412,19 @@ async fn global_handler(
     }
     if path.ends_with("/search") {
         state.hold_read().await;
-        let mut page = search_page(
-            options.symbol,
-            &body,
-            options.stopped_at_body_bound,
-            options.query_narrowed,
-        );
+        let mut page = search_page(options.symbol, &body, options.publication_changed);
         page = numbered_result(page, "items", page_number, max_results);
         return state.response(page);
     }
     if path.ends_with("/symbols") {
         state.hold_read().await;
         if options.refused_symbol.is_some_and(|named| {
-            let id = json!(named_identity(named));
-            requested_ids(&body["fqdn"]).contains(&id)
+            let id = named_address(named);
+            requested_ids(&body["fqdn"]).as_slice() == [id]
         }) {
             return problem_response(StatusCode::BAD_REQUEST);
         }
-        return symbols_response(&state, options.symbol, &body);
+        return symbols_response(&state, options.symbol, options.refused_symbol, &body);
     }
     if path.ends_with("/sources") {
         state.hold_read().await;
@@ -497,7 +464,6 @@ fn problem_response(status: StatusCode) -> Response {
 fn capabilities(options: &FixtureOptions) -> Value {
     let withheld = options.withheld_features;
     let features: Vec<&str> = [
-        "context",
         "search",
         "symbols",
         "documentation_search",
@@ -532,8 +498,7 @@ fn capabilities(options: &FixtureOptions) -> Value {
             "packages_max": 20000,
             "page_limit_min": 1,
             "page_limit_max": options.page_limit_max,
-            "page_limit_default": 10,
-            "candidate_pool_max": 1000,
+            "page_limit_default": options.page_limit_max.min(10),
             "warnings_max": 32,
             "source_bytes_max": 1_048_576
         }
@@ -548,7 +513,7 @@ fn capabilities(options: &FixtureOptions) -> Value {
         advertised["edge_features"] = json!([{
             "direction": "out", "kinds": ["contains"],
             "bounds": {
-                "max_ids": 16, "max_kinds": 16, "max_edges": 100,
+                "max_ids": options.edge_ids_max, "max_kinds": 16, "max_edges": 100,
                 "max_occurrences": 100, "max_symbols": 100, "max_sources": 100
             }
         }]);
@@ -567,115 +532,26 @@ fn requested_ids(selection: &Value) -> Vec<Value> {
 /// One group per requested subject, each with one `contains` edge to `helper_beacon` that
 /// occurs in the subject's collected declaration.
 fn symbol_edges(request: &Value) -> Value {
-    let seeds = requested_ids(&request["edges"]["fqdn"]);
-    let target = collected_identity(SymbolFixture::Valid, "helper_beacon");
-    let symbol = |id: &Value, name: &str| {
-        json!({
-            "symbol": {"fqdn": id, "name": name, "language": "rust", "kind": "function", "registry": "crates.io",
-                       "origin": {"source_kind": "synthetic"}},
-            "declarations": []
-        })
-    };
-    let groups = seeds
-        .iter()
-        .enumerate()
-        .map(|(index, seed)| {
-            let mut edge = json!({"from": seed, "to": target,
-                "kind": "contains", "kinds": ["contains"], "derivation": "resolution"});
-            if request
-                .pointer("/include/providers")
-                .and_then(Value::as_bool)
-                == Some(true)
-            {
-                edge["providers"] = json!(["static"]);
-            }
-            if let Some(name) = DECLARATIONS
-                .iter()
-                .find(|name| json!(collected_identity(SymbolFixture::Valid, name)) == *seed)
-            {
-                let hit = collected_hit(SymbolFixture::Valid, name, false);
-                edge["occurrence"] = json!({"unit": hit["unit"], "range": hit["range"]});
-            }
-            json!({"seed": seed, "edges": [{
-                "id": index.to_string().repeat(8), "edge": edge
-            }]})
-        })
-        .collect::<Vec<_>>();
-    let mut symbols = seeds
-        .iter()
-        .map(|seed| {
-            let name = seed
-                .as_str()
-                .and_then(|id| id.rsplit('#').next())
-                .unwrap_or_default();
-            symbol(seed, name)
-        })
-        .collect::<Vec<_>>();
-    if !seeds.contains(&json!(target)) {
-        symbols.push(symbol(&json!(target), "helper_beacon"));
-    }
-    json!({
-        "groups": groups,
-        "symbols": symbols,
-        "sources": [{"unit": COLLECTED_UNIT, "digest": "c".repeat(64)}],
-        "analyzer_revision": "analyzer-v1", "corpus_revision": "corpus-v1",
-        "view": {"id": "a".repeat(64), "expires_at": "2099-10-10T10:05:00Z"}
-    })
-}
-
-/// The resolution of `requested`. The collected release answers an exact `demo` entry at
-/// its own version as available, and one at another version, or a `demo` requirement, as
-/// the nearest release, warning `requirement_unsatisfied` for [`UNSATISFIED_REQUIREMENT`].
-/// With `python_collection`, [`PYTHON_STANDARD_LIBRARY`] and [`GREETING`] answer their
-/// entries the same way. Every other exact entry and requirement is missing, so each entry
-/// the request carries, the standard library entries included, is accounted for once.
-fn resolution(requested: &Value, python_collection: bool) -> Value {
-    let held: &[(&str, &str, &str)] = if python_collection {
-        &[COLLECTED, PYTHON_STANDARD_LIBRARY, GREETING]
-    } else {
-        &[COLLECTED]
-    };
-    let (mut available, mut resolved, mut missing_exact, mut missing_requirements) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut warnings = Vec::new();
-    for entry in requested["entries"].as_array().into_iter().flatten() {
-        let manager = entry["manager"].as_str().unwrap_or_default();
-        let name = entry["name"].as_str().unwrap_or_default();
-        let release = held
-            .iter()
-            .find(|(held_manager, held_name, _)| (*held_manager, *held_name) == (manager, name));
-        match (&entry["version"], release) {
-            (Value::String(version), Some(release)) if version == release.2 => {
-                available.push(package_value(*release));
-            }
-            (Value::String(version), None) => missing_exact.push(json!({
-                "manager": manager, "registry": entry["registry"], "name": name, "version": version
-            })),
-            (_, None) => missing_requirements.push(entry.clone()),
-            (_, Some(release)) => {
-                resolved.push(json!({"entry": entry, "package": package_value(*release)}));
-                if entry["requirement"] == UNSATISFIED_REQUIREMENT {
-                    warnings.push(json!({
-                        "code": "requirement_unsatisfied",
-                        "detail": format!(
-                            "{manager}/{name} {UNSATISFIED_REQUIREMENT} answered by {}",
-                            release.2
-                        )
-                    }));
-                }
-            }
-        }
-    }
-    let mut body = json!({
-        "available_exact": available,
-        "resolved_requirements": resolved,
-        "missing_exact": missing_exact,
-        "missing_requirements": missing_requirements
-    });
-    if !warnings.is_empty() {
-        body["warnings"] = json!(warnings);
-    }
-    body
+    let target = "rift://symbol/rust/demo#helper_beacon";
+    let symbols=requested_ids(&request["fqdn"]).into_iter().map(|seed| {
+        let found=DECLARATIONS.iter().find(|name| json!(format!("rift://symbol/rust/demo#{name}")) == seed);
+        let candidates=found.map(|name| {
+            let hit=collected_hit(SymbolFixture::Valid,name,false);
+            let range:rift_protocol::read::TextRange=serde_json::from_value(hit["range"].clone()).expect("range");
+            let selected=syntax_fixture(SymbolFixture::Valid,&json!({"fqdn":collected_identity(SymbolFixture::Valid,name)})).expect("selected source");
+            let span=serde_json::from_value(selected["declarations"][0]["span"].clone()).expect("contribution");
+            let state=rift_protocol::revision::Revision::parse("rift://revision/cargo/demo@1.0.0").expect("revision");
+            let origin=serde_json::from_value(selected["origin"].clone()).expect("origin");
+            let at=rift_protocol::source_bytes::selected_source_address(&span,&state,Some(&origin)).expect("source").to_string();
+            let mut edge=json!({"from":at,"to":target,"kind":"contains","kinds":["contains"],"entries":[{"range":range,"derivation":"resolution"}]});
+            if request.pointer("/include/providers").and_then(Value::as_bool)==Some(true){edge["providers"]=json!(["static"]);}
+            vec![json!({"sources":[at],"edges":[edge]})]
+        }).unwrap_or_default();
+        let page=request["page"].as_u64().unwrap_or(1);let max=request["max_results"].as_u64().unwrap_or(10);
+        let pagination=rift_protocol::read::Pagination::new(page,max,candidates.len() as u64);
+        json!({"fqdn":seed,"candidates":candidates,"pagination":pagination})
+    }).collect::<Vec<_>>();
+    json!({"revision":"rift://revision/cargo/demo@1.0.0","symbols":symbols,"analyzer_revision":"analyzer-v1","corpus_revision":"corpus-v1"})
 }
 
 fn package_value((manager, name, version): (&str, &str, &str)) -> Value {
@@ -812,75 +688,63 @@ fn page(items: &[Value], warnings: &Value) -> Value {
     })
 }
 
-/// The `/v1/symbols` answer to `body`: one entry per requested symbol, in request order, a
-/// found symbol with its page of declarations.
-fn symbols_response(state: &FixtureState, fixture: SymbolFixture, body: &Value) -> Response {
-    let entries = requested_ids(&body["fqdn"])
-        .into_iter()
-        .map(|id| {
-            let mut single = body.clone();
-            single["fqdn"] = id;
-            numbered_result(
-                symbols(fixture, &single),
-                "declarations",
-                body["page"].as_u64().unwrap_or(1),
-                body["max_results"].as_u64().unwrap_or(10),
-            )
-        })
-        .collect::<Vec<_>>();
-    state.response(json!({ "symbols": entries }))
+fn named_address(named: &NamedPosition) -> Value {
+    let id = rift_protocol::identity::SymbolFqdn::parse(&named_identity(named))
+        .expect("fixture identity");
+    json!(rift_analysis::PackageAnalyzer::owner_address(&id).expect("public address"))
 }
 
-/// The exact result for the canonical object named by `request`, retaining its original
-/// location.
-fn symbols(fixture: SymbolFixture, request: &Value) -> Value {
-    let id = request["fqdn"].as_str().unwrap_or_default();
+fn symbols_response(
+    state: &FixtureState,
+    fixture: SymbolFixture,
+    refused: Option<&NamedPosition>,
+    body: &Value,
+) -> Response {
+    use rift_protocol::identity::{SymbolAddress, SymbolFqdn};
+    let mut revision = body["revision"].as_str().map(str::to_owned);
+    let entries=requested_ids(&body["fqdn"]).into_iter().map(|logical| {
+        if refused.is_some_and(|named| named_address(named) == logical) {
+            return json!({"fqdn":logical,"outcome":"unavailable","reason":"read_failed"});
+        }
+        let internal=fixture_declarations(fixture).iter().map(|name|collected_identity(fixture,name)).chain(NAMED_POSITIONS.iter().map(named_identity)).find(|id| {
+            SymbolFqdn::parse(id).ok().and_then(|id|SymbolAddress::new(&id.language(),&id.path()).ok()).is_some_and(|id|json!(id)==logical)
+        });
+        let candidates=internal.map(|id| {
+            let request=json!({"fqdn":id});let symbol=symbol_metadata(fixture,&id);
+            revision=Some(release_revision(&id).as_str().expect("release").to_owned());
+            let selected=syntax_fixture(fixture,&request).expect("source fixture");
+            let origin:Option<rift_protocol::identity::ReleaseOrigin>=selected.get("origin").cloned().map(serde_json::from_value).transpose().expect("origin");
+            let state=rift_protocol::revision::Revision::parse(revision.as_deref().expect("revision")).expect("revision");
+            let sources=selected["declarations"].as_array().expect("declarations").iter().map(|entry| {
+                let span=serde_json::from_value(entry["span"].clone()).expect("span");
+                let uri=rift_protocol::source_bytes::selected_source_address(&span,&state,origin.as_ref()).expect("source");
+                json!({"uri":uri,"language":symbol["language"],"origin":symbol["origin"]})
+            }).collect::<Vec<_>>();
+            vec![json!({"symbol":{"fqdn":logical,"name":symbol["name"],"kind":symbol["kind"]},"sources":sources})]
+        }).unwrap_or_default();
+        let page=body["page"].as_u64().unwrap_or(1);let max=body["max_results"].as_u64().unwrap_or(10);let pagination=rift_protocol::read::Pagination::new(page,max,candidates.len() as u64);let candidates=candidates.into_iter().skip(pagination.offset()).take(usize::try_from(max).expect("fixture page size fits usize")).collect::<Vec<_>>();
+        json!({"fqdn":logical,"candidates":candidates,"pagination":pagination})
+    }).collect::<Vec<_>>();
+    state.response(json!({"revision":revision.unwrap_or_else(||"rift://revision/cargo/demo@1.0.0".into()),"symbols":entries}))
+}
+
+/// Metadata of an established package or runtime declaration.
+fn symbol_metadata(fixture: SymbolFixture, id: &str) -> Value {
+    if id == named_identity(&NAMED_POSITIONS[0]) {
+        return json!({"language":"python", "name":"len", "kind":"function",
+            "origin":{"location":"stdlib", "source_kind":"authored",
+                "runtime":{"runtime":PYTHON_STANDARD_LIBRARY.1,"version":PYTHON_STANDARD_LIBRARY.2}}});
+    }
+    if id == named_identity(&NAMED_POSITIONS[1]) {
+        return json!({"language":"python", "name":"greet", "kind":"function",
+            "origin":{"location":"dependency","source_kind":"authored","package":package_value(GREETING)}});
+    }
     let declaration = fixture_declarations(fixture)
         .iter()
         .copied()
-        .find(|name| collected_identity(fixture, name) == id);
-    if id == named_identity(&NAMED_POSITIONS[0]) {
-        return runtime_symbol();
-    }
-    if id == named_identity(&NAMED_POSITIONS[1]) {
-        return greeting_symbol();
-    }
-    let Some(declaration) = declaration else {
-        let mut answer = json!({"outcome":"missing", "symbol_not_found":{"fqdn":id,"alternatives":[]},"revision":release_revision(id)});
-        if let Some(origin) = release_origin(id) {
-            answer["origin"] = origin;
-        }
-        return answer;
-    };
-    let hit = collected_hit(fixture, declaration, false);
-    let binding = json!({"origin":hit["symbol"]["origin"],"unit":hit["unit"],"range":hit["range"],"line":hit["line"],"signature_indices":[],"type_indices":[],"documentation_indices":[]});
-    let mut found = json!({"outcome":"found", "symbol":hit["symbol"], "declarations":[binding],"revision":release_revision(id)});
-    if request["include"]["documentation"] == json!(true) {
-        found["documentation"] = json!({
-            "documentation_revision": "0123abcd",
-            "references": [],
-        });
-    }
-    if request["include"]["history"] == json!(true) {
-        found["history"] = release_history(id);
-    }
-    found
-}
-
-/// The release history of a collected `demo` symbol `fqdn`: [`COLLECTED`] changed its body,
-/// and [`INTRODUCING_RELEASE`], the oldest release the fixture collected, introduced it.
-fn release_history(id: &str) -> Value {
-    let (manager, name, version) = COLLECTED;
-    json!({
-        "symbol": id,
-        "edges": [
-            {
-                "edge": "changed_in_release",
-                "revision": format!("rift://revision/{manager}/{name}@{version}")
-            },
-            {"edge": "introduced_in_release", "revision": INTRODUCING_RELEASE}
-        ]
-    })
+        .find(|name| collected_identity(fixture, name) == id)
+        .expect("established fixture identity");
+    collected_hit(fixture, declaration, false)["symbol"].clone()
 }
 
 /// The release revision the global API answers a package or runtime symbol `fqdn` at: the one
@@ -1164,68 +1028,28 @@ fn runtime_syntax_fixture(request: &Value) -> Value {
     answer
 }
 
-/// The runtime `len` declaration at its range in the embedded standard library stub.
-fn runtime_symbol() -> Value {
-    let builtins = python_runtime::builtins();
-    let (start, end) = runtime_declaration();
-    let line = builtins[..start].matches('\n').count() + 1;
-    let origin = json!({
-        "location":"stdlib", "source_kind":"authored",
-        "runtime":{"runtime":PYTHON_STANDARD_LIBRARY.1, "version":PYTHON_STANDARD_LIBRARY.2}
-    });
-    let declaration = json!({
-        "origin":origin, "unit":named_unit(&NAMED_POSITIONS[0]),
-        "range":{"start":start,"end":end}, "line":line,
-        "signature_indices":[], "type_indices":[], "documentation_indices":[]
-    });
-    json!({
-        "outcome":"found",
-        "revision":release_revision(&named_identity(&NAMED_POSITIONS[0])),
-        "symbol":{
-            "fqdn":named_identity(&NAMED_POSITIONS[0]), "language":"python",
-            "name":"len", "kind":"function", "origin":origin
-        },
-        "declarations":[declaration]
-    })
-}
-
-fn greeting_symbol() -> Value {
-    let source = GREETING_SOURCE
-        .split("\n\n")
-        .next()
-        .expect("greet declaration");
-    let origin = json!({
-        "location":"dependency", "package":package_value(GREETING),
-        "source_kind":"authored"
-    });
-    let declaration = json!({
-        "origin":origin, "unit":named_unit(&NAMED_POSITIONS[1]),
-        "range":{"start":0,"end":source.len()}, "line":1,
-        "signature_indices":[], "type_indices":[], "documentation_indices":[]
-    });
-    json!({
-        "outcome":"found",
-        "revision":release_revision(&named_identity(&NAMED_POSITIONS[1])),
-        "symbol":{
-            "fqdn":named_identity(&NAMED_POSITIONS[1]), "language":"python", "registry":origin["package"]["registry"],
-            "name":"greet", "kind":"function", "origin":origin
-        },
-        "declarations":[declaration]
-    })
-}
-
 /// The search page for `request`: in the precise phase, each collected declaration one of
-/// its identifiers matches, at the best class any of them reaches, with a `query_narrowed`
-/// page warning; the broad phase answers no further declaration unless the query is
+/// its identifiers matches, at the best class any of them reaches. The broad phase
+/// answers no further declaration unless the query is
 /// [`BROAD_BODY_MATCH_QUERY`]. That query answers every declaration as a body match in
-/// source order. [`BODY_MATCH_QUERY`] answers `beacon` as a body match. A page stopped
-/// at the response body bound adds `result_truncated`.
-fn search_page(
-    fixture: SymbolFixture,
-    request: &Value,
-    stopped_at_body_bound: bool,
-    query_narrowed: bool,
-) -> Value {
+/// source order. [`BODY_MATCH_QUERY`] answers `beacon` as a body match. A publication
+/// change adds `publication_changed`.
+fn search_page(fixture: SymbolFixture, request: &Value, publication_changed: bool) -> Value {
+    if request
+        .pointer("/context/packages")
+        .and_then(Value::as_array)
+        .is_some_and(|packages| {
+            packages.iter().any(|package| {
+                package["name"] == COLLECTED.1
+                    && package
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .is_some_and(|version| version != COLLECTED.2)
+            })
+        })
+    {
+        return page(&[], &json!([]));
+    }
     if request["query"] == BROAD_BODY_MATCH_QUERY {
         let items = if request["phase"] == "broad" {
             DECLARATIONS
@@ -1257,20 +1081,13 @@ fn search_page(
             canonical_search_hit(fixture, declaration, with_source, field)
         })
         .collect();
-    let narrowed = json!({
-        "code": "query_narrowed",
-        "detail": "query exceeded the active term bound"
-    });
     let mut warnings = Vec::new();
-    if query_narrowed {
-        warnings.push(narrowed);
-    }
-    if !stopped_at_body_bound {
+    if !publication_changed {
         return page(&items, &json!(warnings));
     }
     let truncated = json!({
-        "code": "result_truncated",
-        "detail": "the page stopped at response_body_bytes_max"
+        "code": "publication_changed",
+        "detail": "the publication changed during the read"
     });
     warnings.push(truncated);
     page(&items, &json!(warnings))
@@ -1349,7 +1166,8 @@ fn pattern_hit(matched: &std::ops::Range<usize>, with_source: bool) -> Value {
     if let Some(declaration) = holding {
         let located = collected_hit(SymbolFixture::Valid, declaration, with_source);
         let mut held = json!({
-            "symbol": located["symbol"],
+            "hit": {"target":"symbol", "symbol": located["symbol"]},
+            "unit": COLLECTED_UNIT, "matched_by":["content"],
             "range": located["range"],
             "line": located["line"]
         });

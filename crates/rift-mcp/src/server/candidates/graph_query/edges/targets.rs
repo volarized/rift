@@ -9,7 +9,9 @@ use rift_protocol::revision::Revision;
 use rift_search::sparql::RevisionIri;
 use rift_server::{CalleePackage, PackageCallee};
 
-use super::{AdjacencyWalk, coverage_failure, exact_request};
+use super::{
+    AdjacencyWalk, candidate_pages, candidate_request, candidate_symbol, coverage_failure,
+};
 
 #[derive(Clone)]
 pub(super) struct NamedTarget {
@@ -103,6 +105,9 @@ impl AdjacencyWalk<'_> {
         lookup_details: bool,
     ) -> Result<Vec<Option<NamedTarget>>, RiftError> {
         let client = self.server.global.client(&self.configuration).await?;
+        let client = client.with_read_context(crate::global::importer_context(
+            self.resolved.published.reads.dependency_context(),
+        )?)?;
         let declarations = crate::global::callee_declarations(&client, callees).await?;
         self.acquired
             .publication
@@ -138,24 +143,26 @@ impl AdjacencyWalk<'_> {
                 continue;
             }
             if (lookup_details || type_target(kind)) && held.is_none() {
-                let answer = client
-                    .symbol_with_evidence(&exact_request(
-                        &declaration.id,
-                        &declaration.revision,
-                        registry.cloned(),
-                    ))
-                    .await?;
-                self.acquired
-                    .publication
-                    .observe(&answer.evidence)
-                    .map_err(crate::global::publication_failure)?;
-                let rift_protocol::symbol_read::ExactSymbolResult::Found {
-                    symbol, revision, ..
-                } = answer.value
+                let answer = candidate_pages(
+                    &client,
+                    &candidate_request(&declaration.id, &declaration.revision, registry)?,
+                    &mut self.acquired.publication,
+                )
+                .await?;
+                let revision = answer.revision;
+                let Some(rift_protocol::symbol_read::SymbolCandidatesResult::Candidates {
+                    mut candidates,
+                    ..
+                }) = answer.symbols.into_iter().next()
                 else {
                     named.push(None);
                     continue;
                 };
+                if candidates.len() != 1 {
+                    named.push(None);
+                    continue;
+                }
+                let symbol = candidate_symbol(&candidates.remove(0), registry.cloned())?;
                 if revision != declaration.revision
                     || type_target(kind) && !symbol.kinds.contains(&SymbolKind::Type)
                 {
@@ -167,7 +174,7 @@ impl AdjacencyWalk<'_> {
                 self.acquired
                     .named_package_symbols
                     .entry(declaration.id.clone())
-                    .or_insert((*symbol, selected_revision));
+                    .or_insert((symbol, selected_revision));
             } else if type_target(kind)
                 && held.is_none_or(|(symbol, _)| !symbol.kinds.contains(&SymbolKind::Type))
             {

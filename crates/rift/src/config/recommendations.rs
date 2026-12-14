@@ -798,15 +798,12 @@ mod tests {
         let root = tempfile::tempdir()?;
         let registered = root.path().join("app");
         std::fs::create_dir_all(registered.join(".git"))?;
-        std::fs::write(
-            registered.join("rift.toml"),
-            "[search]\npool_slots = false\n",
-        )?;
+        std::fs::write(registered.join("rift.toml"), "[server]\nport = 65536\n")?;
         std::fs::write(
             root.path().join("rift.toml"),
             "[projects]\napp = 'app'\n[source]\nexclude = ['app/**']\n",
         )?;
-        assert_eq!(refused_location(root.path())?, "app/rift.toml:2:14");
+        assert_eq!(refused_location(root.path())?, "app/rift.toml:2:8");
         Ok(())
     }
 }

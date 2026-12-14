@@ -1245,8 +1245,7 @@ pub fn declare_search_ranges(schema: &mut Schema) {
     use crate::configuration::{
         ByteSize, Duration, SEARCH_BUSY_TIMEOUT_MS_MAX, SEARCH_BUSY_TIMEOUT_MS_MIN,
         SEARCH_JOURNAL_SIZE_LIMIT_BYTES_MAX, SEARCH_JOURNAL_SIZE_LIMIT_BYTES_MIN,
-        SEARCH_PATTERN_COMPILED_BYTES_MAX, SEARCH_PATTERN_COMPILED_BYTES_MIN,
-        SEARCH_PATTERN_VERIFIED_BYTES_MAX, SEARCH_PATTERN_VERIFIED_BYTES_MIN, SearchConfiguration,
+        SEARCH_PATTERN_COMPILED_BYTES_MAX, SEARCH_PATTERN_COMPILED_BYTES_MIN, SearchConfiguration,
     };
     annotate_property(
         schema,
@@ -1273,15 +1272,6 @@ pub fn declare_search_ranges(schema: &mut Schema) {
         range(
             &ByteSize::from_bytes(SEARCH_PATTERN_COMPILED_BYTES_MIN),
             &ByteSize::from_bytes(SEARCH_PATTERN_COMPILED_BYTES_MAX),
-        ),
-    );
-    annotate_property(
-        schema,
-        property!(SearchConfiguration, pattern_verified_size),
-        RIFT_RANGE,
-        range(
-            &ByteSize::from_bytes(SEARCH_PATTERN_VERIFIED_BYTES_MIN),
-            &ByteSize::from_bytes(SEARCH_PATTERN_VERIFIED_BYTES_MAX),
         ),
     );
 }

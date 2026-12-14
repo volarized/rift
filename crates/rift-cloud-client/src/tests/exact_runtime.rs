@@ -1,117 +1,34 @@
 use super::{OperationFixture, StatusCode, assert_registered_field, operation_client};
-use rift_protocol::symbol_read::ExactSymbolParams;
+use rift_protocol::mcp_symbol::SymbolsParams;
 use serde_json::{Value, json};
 
-const ID: &str = "rift://symbol/stdlib/cpython/~/python/json/dumps";
-const RELEASE: &str = "rift://revision/stdlib/cpython@3.13.0";
-const IMPLEMENTATION: &str = "rift://source?namespace=stdlib&runtime=cpython&path=json/__init__.py";
-const STUB: &str = "rift://source?namespace=stdlib&runtime=cpython&path=typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/json/__init__.pyi";
 const OTHER_RESOLVER: &str = "rift://source?namespace=local&path=typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/json/__init__.pyi";
 const UNPINNED: &str =
     "rift://source?namespace=stdlib&runtime=cpython&path=typeshed-main/stdlib/json/__init__.pyi";
 const OTHER_PATH: &str = "rift://source?namespace=stdlib&runtime=cpython&path=typeshed-0123456789abcdef0123456789abcdef01234567/stubs/json/__init__.pyi";
 
-fn declaration(origin: &Value, unit: &str) -> Value {
-    json!({
-        "origin": origin, "unit": unit, "range": {"start":0,"end":5}, "line":1,
-        "signature_indices":[], "type_indices":[], "documentation_indices":[],
-    })
-}
-
-fn symbol_response() -> Value {
-    let runtime = json!({
-        "location":"stdlib", "source_kind":"authored",
-        "runtime":{"runtime":"cpython", "version":"3.13.0"},
-    });
-    let external = json!({"location":"external", "source_kind":"authored"});
-    json!({
-        "outcome":"found", "revision":RELEASE, "pagination":{"page":1,"pages":1,"max_results":10,"total":2},
-        "symbol":{"fqdn":ID,"name":"dumps","kind":"function","language":"python","origin":runtime},
-        "declarations":[declaration(&runtime, IMPLEMENTATION), declaration(&external, STUB)],
-    })
-}
-
-/// Puts the declarations in the source address order a valid answer keeps, so a refusal names
-/// the mutated field rather than the order.
-fn sort_declarations(answer: &mut Value) {
-    answer["declarations"]
-        .as_array_mut()
-        .expect("fixture declarations")
-        .sort_by(|left, right| left["unit"].as_str().cmp(&right["unit"].as_str()));
-}
-
 #[tokio::test]
-async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
-    let request: ExactSymbolParams = serde_json::from_value(json!({"fqdn":ID,"revision":RELEASE}))
-        .expect("exact runtime request");
-    let expected = symbol_response();
-    let (_server, client) = operation_client(OperationFixture::ExactSymbol(expected.clone())).await;
+async fn runtime_candidates_keep_the_selected_release_and_source() {
+    let request:SymbolsParams=serde_json::from_value(json!({"fqdn":"rift://symbol/python/json#dumps","revision":"rift://revision/stdlib/cpython@3.13.0"})).expect("request");
+    let value = json!({"revision":"rift://revision/stdlib/cpython@3.13.0","symbols":[{"fqdn":"rift://symbol/python/json#dumps","candidates":[{"symbol":{"fqdn":"rift://symbol/python/json#dumps","name":"dumps","kind":"function"},"sources":[{"uri":"rift://source?namespace=stdlib&runtime=cpython&revision=3.13.0&path=json/__init__.py#0-5","language":"python","origin":{"location":"stdlib","source_kind":"authored","runtime":{"runtime":"cpython","version":"3.13.0"}}}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]});
+    let (_server, client) = operation_client(OperationFixture::ExactSymbol(value.clone())).await;
     let answer = client
-        .symbol_with_evidence(&request)
+        .symbols_with_evidence(&request)
         .await
-        .map(|read| read.value)
-        .expect("paired declarations");
-    assert_eq!(serde_json::to_value(answer).expect("answer"), expected);
-
-    let mut reversed = expected.clone();
-    reversed["declarations"]
-        .as_array_mut()
-        .expect("fixture contributions")
-        .reverse();
-    let (_server, client) = operation_client(OperationFixture::ExactSymbol(reversed)).await;
-    let error = client
-        .symbol_with_evidence(&request)
-        .await
-        .map(|read| read.value)
-        .expect_err("reversed contribution order");
-    assert_registered_field(&error, "rift.client.response_invalid", "body");
-
-    for (field, value) in [
-        ("/declarations/1/unit", json!(OTHER_RESOLVER)),
-        ("/declarations/1/unit", json!(UNPINNED)),
-        ("/declarations/1/unit", json!(OTHER_PATH)),
-        (
-            "/declarations/1/origin",
-            expected["symbol"]["origin"].clone(),
-        ),
-        ("/revision", json!("rift://revision/stdlib/cpython@3.12.0")),
-        (
-            "/symbol/fqdn",
-            json!("rift://symbol/stdlib/pypy/~/python/json/dumps"),
-        ),
-    ] {
-        let mut invalid = expected.clone();
-        *invalid.pointer_mut(field).expect("fixture field") = value;
-        sort_declarations(&mut invalid);
-        let (_server, client) = operation_client(OperationFixture::ExactSymbol(invalid)).await;
-        let error = client
-            .symbol_with_evidence(&request)
+        .expect("runtime candidate")
+        .value;
+    assert_eq!(serde_json::to_value(answer).expect("answer"), value);
+    let mut wrong = value;
+    wrong["revision"] = json!("rift://revision/stdlib/cpython@3.12.0");
+    let (_server, client) = operation_client(OperationFixture::ExactSymbol(wrong)).await;
+    assert_registered_field(
+        &client
+            .symbols_with_evidence(&request)
             .await
-            .map(|read| read.value)
-            .expect_err(field);
-        assert_registered_field(&error, "rift.client.response_invalid", "body");
-    }
-
-    let other_id = "rift://symbol/stdlib/pypy/~/python/json/dumps";
-    let other_release = "rift://revision/stdlib/pypy@3.13.0";
-    let other_request: ExactSymbolParams =
-        serde_json::from_value(json!({"fqdn":other_id,"revision":other_release}))
-            .expect("different runtime request");
-    let mut other = expected;
-    other["revision"] = json!(other_release);
-    other["symbol"]["fqdn"] = json!(other_id);
-    other["symbol"]["origin"]["runtime"]["runtime"] = json!("pypy");
-    other["declarations"][0]["origin"] = other["symbol"]["origin"].clone();
-    other["declarations"][0]["unit"] =
-        json!("rift://source?namespace=stdlib&runtime=pypy&path=json/__init__.py");
-    sort_declarations(&mut other);
-    let (_server, client) = operation_client(OperationFixture::ExactSymbol(other)).await;
-    let error = client
-        .symbol_with_evidence(&other_request)
-        .await
-        .map(|read| read.value)
-        .expect_err("unrelated runtime with stub");
-    assert_registered_field(&error, "rift.client.response_invalid", "body");
+            .expect_err("selected revision"),
+        "rift.client.response_invalid",
+        "body",
+    );
 }
 
 const STUB_SOURCE: &str = "rift://source?namespace=stdlib&runtime=cpython&revision=3.13.0&path=typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/json/__init__.pyi";

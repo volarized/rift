@@ -260,11 +260,11 @@ impl WorkspaceIndexLimits {
 
 impl WorkspaceIndexLimits {
     pub(super) fn validate_result_limit(limit: usize) -> Result<(), RiftError> {
-        if limit == 0 || limit > rift_core::constants::READ_RESULTS_MAX_DEFAULT {
+        if limit == 0 {
             return errors::index::workspace_result_limit()
                 .field("results")
                 .observed(limit as u64)
-                .maximum(rift_core::constants::READ_RESULTS_MAX_DEFAULT as u64)
+                .maximum(usize::MAX as u64)
                 .fail();
         }
         Ok(())
@@ -5275,9 +5275,6 @@ impl WorkspaceIndex {
     /// rather than by whichever was written first. `included` is the caller's own path
     /// selector; a declaration it excludes contributes nothing.
     ///
-    /// The query contributes at most its configured number of candidates; each observes
-    /// every matching declaration.
-    ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when a matched declaration cannot be read.
@@ -5990,7 +5987,7 @@ impl WorkspaceIndex {
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when limit exceeds configured maximum.
+    /// Returns [`RiftError`] when the page size is zero.
     pub fn source_matches(
         &self,
         query: &str,
@@ -6005,7 +6002,7 @@ impl WorkspaceIndex {
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when limit exceeds configured maximum.
+    /// Returns [`RiftError`] when the page size is zero.
     pub fn text_matches(
         &self,
         query: &str,
@@ -9696,15 +9693,6 @@ mod tests {
             assert!(page.is_empty());
         }
         assert!(index.symbols_by_identity_page(identity, 0, 0).is_err());
-        assert!(
-            index
-                .symbols_by_identity_page(
-                    identity,
-                    0,
-                    rift_core::constants::READ_RESULTS_MAX_DEFAULT + 1
-                )
-                .is_err()
-        );
     }
 
     /// Commits every one of `files` below `root` with modification times a minute back, so
@@ -16284,11 +16272,6 @@ mod tests {
             1
         );
         assert!(index.symbols_by_identity(id, 0).is_err());
-        assert!(
-            index
-                .symbols_by_identity(id, rift_core::constants::READ_RESULTS_MAX_DEFAULT + 1)
-                .is_err()
-        );
     }
 
     #[test]
@@ -16662,11 +16645,6 @@ mod tests {
             examples[..1]
         );
         assert!(index.canonical_examples(0).is_err());
-        assert!(
-            index
-                .canonical_examples(rift_core::constants::READ_RESULTS_MAX_DEFAULT + 1)
-                .is_err()
-        );
         let (_, foreign) = crate::documentation::declarations(
             &index.files,
             &index.semantics,

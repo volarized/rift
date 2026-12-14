@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::SourceDigest;
@@ -16,11 +17,25 @@ pub struct PublicationEvidence {
     corpus_revision: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct EvidenceInput {
+    /// Analyzer revision supplied by the operation that read the publication.
+    #[schemars(length(min = 1, max = crate::revision::REVISION_BYTES_MAX))]
     analyzer_revision: String,
+    /// Corpus revision covering the selected releases, artifacts and resolver inputs.
+    #[schemars(length(min = 1, max = crate::revision::REVISION_BYTES_MAX))]
     corpus_revision: String,
+}
+
+impl JsonSchema for PublicationEvidence {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "PublicationEvidence".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        EvidenceInput::json_schema(generator)
+    }
 }
 
 impl TryFrom<EvidenceInput> for PublicationEvidence {
@@ -56,6 +71,18 @@ impl PublicationEvidence {
             analyzer_revision: analyzer_revision.to_owned(),
             corpus_revision: corpus_revision.to_owned(),
         })
+    }
+
+    /// Analyzer revision supplied by the selected publication.
+    #[must_use]
+    pub fn analyzer_revision(&self) -> &str {
+        &self.analyzer_revision
+    }
+
+    /// Corpus revision covering the selected releases and resolver inputs.
+    #[must_use]
+    pub fn corpus_revision(&self) -> &str {
+        &self.corpus_revision
     }
 
     /// Requires agreement with another operation's publication, including empty results.

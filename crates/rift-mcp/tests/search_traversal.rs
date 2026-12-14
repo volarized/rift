@@ -1971,7 +1971,6 @@ fn global_table(endpoint: &str) -> String {
 async fn python_global_api() -> TestResult<global_api::GlobalFixture> {
     Ok(
         global_api::GlobalFixture::start_with(global_api::FixtureOptions {
-            python_collection: true,
             ..global_api::FixtureOptions::default()
         })
         .await?,
@@ -2456,7 +2455,6 @@ async fn search_calls_keep_local_and_captured_runtime_targets_without_a_global_c
 async fn search_traversal_outgoing_over_a_global_api_without_declarations_drops_package_callees()
 -> TestResult {
     let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
-        python_collection: true,
         withheld_features: &["declarations"],
         ..global_api::FixtureOptions::default()
     })

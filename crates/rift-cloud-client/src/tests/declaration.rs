@@ -88,7 +88,7 @@ async fn test_fixture_declarations_require_the_advertised_capability() {
     );
     assert_eq!(
         server.state.last_path.lock().await.as_deref(),
-        Some("/rift/rest/v1/context"),
+        Some("/rift/rest/v1/stats"),
         "refusal sends no declaration request"
     );
     let client = GlobalClient::new(Config {
@@ -186,13 +186,12 @@ async fn test_declaration_requests_stay_within_the_advertised_package_bound() {
     client.capabilities().await.expect("capabilities");
     client
         .inner
-        .context
+        .capabilities
         .write()
         .await
         .as_mut()
         .expect("cached context")
         .value
-        .bounds
         .bounds
         .packages_max = 1;
     let mut request = declaration_request();
@@ -342,4 +341,43 @@ async fn incomplete_or_invalid_publication_evidence_refuses_before_using_positio
             .expect_err("evidence refusal");
         assert_registered_field(&error, "rift.client.response_invalid", "corpus_revision");
     }
+}
+
+#[tokio::test]
+async fn mixed_position_outcomes_keep_binding_and_publication_evidence() {
+    let mut request = declaration_request();
+    request.positions.push(position(1));
+    let mut value = declaration_response_json();
+    value["results"][0]["target_binding"] = json!({"artifact":"demo-1.0.0"});
+    value["results"]
+        .as_array_mut()
+        .expect("results")
+        .push(json!({
+            "outcome":"unavailable", "position":position_json(1), "reason":"no_results_found"
+        }));
+    let (_server, client) =
+        operation_client(OperationFixture::SourceDeclarations(value, StatusCode::OK)).await;
+    let answer = client
+        .find_declarations_with_evidence(&request)
+        .await
+        .expect("mixed source outcomes");
+    assert!(answer.value.is_valid_for(&request));
+    let DeclarationPositionResult::Found {
+        target_binding: Some(binding),
+        ..
+    } = &answer.value.results[0]
+    else {
+        panic!("bound declaration")
+    };
+    assert_eq!(
+        binding.facts().get("artifact").map(String::as_str),
+        Some("demo-1.0.0")
+    );
+    assert!(matches!(
+        answer.value.results[2],
+        DeclarationPositionResult::Unavailable {
+            reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
+            ..
+        }
+    ));
 }

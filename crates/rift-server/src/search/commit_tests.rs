@@ -11,7 +11,7 @@ use rift_history::fixture::{commit_all, commit_all_at, git, init};
 use rift_history_store::{HistoryStore, StoreLocation};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::{HistoryConfiguration, HistoryStrategy};
-use rift_protocol::read::{CommitHit, ReadWarning, SearchHitTarget, SearchParams, SearchResult};
+use rift_protocol::read::{CommitHit, SearchHitTarget, SearchParams, SearchResult};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -189,7 +189,6 @@ fn a_commit_hit_carries_its_message_author_time_and_changed_paths() -> TestResul
         .commit_id();
     assert_eq!(commit.revision.0, head);
     assert_eq!(commit.message, "Grow the beacon body\n");
-
     assert_eq!(commit.author.name, "Rift Fixture");
     assert_eq!(commit.author.email, "fixture@rift.invalid");
     assert_eq!(commit.timestamp, "2026-01-01T00:02:00+00:00");
@@ -199,7 +198,6 @@ fn a_commit_hit_carries_its_message_author_time_and_changed_paths() -> TestResul
         ["src/lib.rs", "src/ping.rs"],
         "the lockfile the commit changed is not listed"
     );
-
     let hit = &answer.results[0];
     assert!(hit.path.is_none() && hit.unit.is_none() && hit.range.is_none());
     assert!(hit.score.is_none() && hit.matched_by.is_empty());
@@ -232,10 +230,7 @@ fn a_long_message_and_many_paths_are_returned_in_full() -> TestResult {
     let [commit] = commits(&answer)[..] else {
         return Err(format!("one commit matches: {answer:?}").into());
     };
-
     assert_eq!(commit.message, message);
-    assert!(message.starts_with(&commit.message));
-
     assert_eq!(commit.paths.len(), 33);
     assert_eq!(commit.paths[0].0, "notes/000.txt");
     Ok(())
@@ -284,11 +279,17 @@ fn a_commit_search_keeps_precise_and_broad_matches() -> TestResult {
     let limits = WorkspaceIndexLimits::new(10_000, 1 << 20, 64 << 20, 64)?;
     let service = service(directory.path(), limits, history, Some(&store))?;
 
-    // Two commits carry both terms, one past the bound of one, so the release notes
-    // commit carrying `the` alone is never read into the answer.
+    // Precise matches precede the release-notes commit carrying only `the`.
     let answer = service.search_commits(&commit_search("the beacon")?)?;
 
-    assert_eq!(answer.pagination.total, 3);
+    assert_eq!(
+        summaries(&answer),
+        [
+            "Grow the beacon body",
+            "Introduce the beacon",
+            "Fix the release notes"
+        ]
+    );
     assert!(answer.warnings.is_empty());
     Ok(())
 }
@@ -511,28 +512,6 @@ fn search_routes_a_commit_target_to_the_history_store() -> TestResult {
     let answer = service.search(&commit_search("release")?, &super::StoreAnswer::default())?;
 
     assert_eq!(answer.pagination.total, 1);
-    Ok(())
-}
-
-#[test]
-fn a_commit_query_past_the_member_bound_narrows_and_warns() -> TestResult {
-    let directory = three_commits()?;
-    let folder = tempfile::tempdir()?;
-    let service = searchable(directory.path(), folder.path())?;
-    let mut query = "release".to_owned();
-    for index in 0..40 {
-        write!(query, " filler{index:02}")?;
-    }
-
-    let answer = service.search_commits(&commit_search(&query)?)?;
-
-    assert!(
-        answer
-            .warnings
-            .iter()
-            .any(|warning| matches!(warning, ReadWarning::QueryNarrowed { .. })),
-        "{answer:?}"
-    );
     Ok(())
 }
 

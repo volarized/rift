@@ -26,22 +26,8 @@ use crate::read::{ReadService, RiftError, page, project_path};
 
 /// The `[search]` bounds one `pattern` search runs under.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "each field is one bound, named for the quantity it caps"
-)]
 pub struct PatternBounds {
     compiled_bytes_max: usize,
-    candidate_rows_max: u32,
-    verified_bytes_max: u64,
-}
-
-impl PatternBounds {
-    /// Rows of the trigram index one pattern's candidate selection reads at most.
-    #[must_use]
-    pub const fn candidate_rows_max(self) -> u32 {
-        self.candidate_rows_max
-    }
 }
 
 impl From<&SearchConfiguration> for PatternBounds {
@@ -51,8 +37,6 @@ impl From<&SearchConfiguration> for PatternBounds {
         Self {
             compiled_bytes_max: usize::try_from(search.pattern_compiled_size.bytes())
                 .unwrap_or(usize::MAX),
-            candidate_rows_max: u32::try_from(search.pattern_candidate_rows).unwrap_or(u32::MAX),
-            verified_bytes_max: search.pattern_verified_size.bytes(),
         }
     }
 }
@@ -194,44 +178,25 @@ fn text_span(span: &Range<u64>) -> Range<usize> {
     offset(span.start)..offset(span.end)
 }
 
-/// What one verification pass gathered: the hits and the bytes it read.
+/// The hits of one verification pass.
 struct Verification {
     target: SearchParamsTarget,
     payloads: HitPayloads,
-    bounds: PatternBounds,
     results: Vec<SearchHit>,
-    verified_bytes: u64,
 }
 
 impl Verification {
-    fn new(target: SearchParamsTarget, payloads: HitPayloads, bounds: PatternBounds) -> Self {
+    fn new(target: SearchParamsTarget, payloads: HitPayloads) -> Self {
         Self {
             target,
             payloads,
-            bounds,
             results: Vec::new(),
-            verified_bytes: 0,
         }
     }
 
-    /// Verifies one candidate's spans, refusing once the pass has read past the
-    /// `[search]` key `pattern_verified_size`.
+    /// Verifies every selected span of one candidate.
     fn verify(&mut self, candidate: &Candidate<'_>, pattern: &Pattern) -> Result<(), RiftError> {
         let spans = candidate.spans();
-        let bytes: usize = spans.iter().map(ExactSizeIterator::len).sum();
-        self.verified_bytes = self
-            .verified_bytes
-            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
-        if self.verified_bytes > self.bounds.verified_bytes_max {
-            return errors::server::read_invalid()
-                .field("pattern")
-                .violation(format!(
-                    "more than {} bytes to verify, the [search] pattern_verified_size bound; \
-                     narrow `pattern` or `paths`",
-                    self.bounds.verified_bytes_max
-                ))
-                .fail();
-        }
         let text = candidate.file.content();
         let found = spans
             .into_iter()
@@ -429,7 +394,6 @@ impl ReadService {
         store: &StoreAnswer,
     ) -> Result<SearchResult, RiftError> {
         self.accept_search_revision(params)?;
-        let bounds = store.pattern_bounds();
         let limit = super::search_page_limit(params)?;
         let selected = self.selected_paths(params.paths.as_ref())?;
         let candidates = if params.scope == SearchScope::Global {
@@ -437,8 +401,7 @@ impl ReadService {
         } else {
             self.pattern_candidates(pattern, store.pattern_candidates(), &selected)?
         };
-        let mut verification =
-            Verification::new(params.target, HitPayloads::requested(params), bounds);
+        let mut verification = Verification::new(params.target, HitPayloads::requested(params));
         for candidate in &candidates {
             verification.verify(candidate, pattern)?;
         }
@@ -475,15 +438,6 @@ impl ReadService {
                 .collect();
             return Ok(self.screened(every, selected));
         };
-        if let Some(rows_max) = selection.truncated_at() {
-            return errors::server::read_invalid()
-                .field("pattern")
-                .violation(format!(
-                    "more than {rows_max} candidate rows, the [search] pattern_candidate_rows \
-                     bound; narrow `pattern` or `paths`"
-                ))
-                .fail();
-        }
         if let Some(unindexed) = selection.unindexed() {
             return errors::server::read_unavailable()
                 .operation("pattern search")

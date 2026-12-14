@@ -81,7 +81,6 @@ impl QueryPhase {
 pub struct ParsedQuery {
     source: String,
     members: Vec<QueryMember>,
-    narrowed: bool,
 }
 
 impl ParsedQuery {
@@ -91,12 +90,6 @@ impl ParsedQuery {
     /// non-alphanumeric boundaries, matching how the `unicode61` tokenizer
     /// divides the stored text. Members deduplicate case-insensitively,
     /// keeping the first spelling and source order.
-    ///
-    /// A query carrying more members than [`PARSED_QUERY_MEMBERS_MAX`]
-    /// narrows rather than failing: every quoted phrase is kept, the longest
-    /// unquoted terms fill the remaining slots with source order breaking
-    /// ties, and source order is restored before rendering. The result says
-    /// it narrowed, so an answer can report it.
     ///
     /// # Errors
     ///
@@ -127,11 +120,9 @@ impl ParsedQuery {
                 .required(phrases)
                 .fail();
         }
-        let members = narrow(scanned);
         Ok(Self {
             source: query.to_owned(),
-            narrowed: members.narrowed,
-            members: members.members,
+            members: scanned,
         })
     }
 
@@ -145,12 +136,6 @@ impl ParsedQuery {
     #[must_use]
     pub fn members(&self) -> &[QueryMember] {
         &self.members
-    }
-
-    /// Whether the bound dropped an unquoted term the caller wrote.
-    #[must_use]
-    pub const fn is_narrowed(&self) -> bool {
-        self.narrowed
     }
 
     /// Whether the query carries no member at all: all punctuation, or an
@@ -335,54 +320,6 @@ fn deduplicate(members: Vec<QueryMember>) -> Vec<QueryMember> {
         kept.push(member);
     }
     kept
-}
-
-/// What narrowing produced.
-struct Narrowed {
-    members: Vec<QueryMember>,
-    narrowed: bool,
-}
-
-/// Cuts a query to [`PARSED_QUERY_MEMBERS_MAX`] members.
-///
-/// Every quoted phrase survives; the longest unquoted terms fill what is left,
-/// with source order breaking a length tie. Source order is restored before
-/// rendering, so the expression reads in the order the caller wrote.
-fn narrow(members: Vec<QueryMember>) -> Narrowed {
-    if members.len() <= PARSED_QUERY_MEMBERS_MAX {
-        return Narrowed {
-            members,
-            narrowed: false,
-        };
-    }
-    let phrases = members.iter().filter(|member| member.is_phrase()).count();
-    let slots = PARSED_QUERY_MEMBERS_MAX.saturating_sub(phrases);
-    let mut ordered: Vec<(usize, &QueryMember)> = members
-        .iter()
-        .enumerate()
-        .filter(|(_, member)| !member.is_phrase())
-        .collect();
-    ordered.sort_by(|left, right| {
-        right
-            .1
-            .text()
-            .len()
-            .cmp(&left.1.text().len())
-            .then(left.0.cmp(&right.0))
-    });
-    ordered.truncate(slots);
-    let mut retained: Vec<usize> = ordered.into_iter().map(|(position, _)| position).collect();
-    retained.sort_unstable();
-    let kept = members
-        .into_iter()
-        .enumerate()
-        .filter(|(position, member)| member.is_phrase() || retained.binary_search(position).is_ok())
-        .map(|(_, member)| member)
-        .collect();
-    Narrowed {
-        members: kept,
-        narrowed: true,
-    }
 }
 
 #[cfg(test)]
@@ -589,35 +526,13 @@ mod tests {
     }
 
     #[test]
-    fn test_narrowing_keeps_every_phrase_and_the_longest_terms_in_source_order() {
-        let mut written = vec!["\"held phrase\"".to_owned(), "zz".to_owned()];
-        for index in 0..PARSED_QUERY_MEMBERS_MAX + 8 {
-            written.push(format!("term{index:02}"));
-        }
+    fn every_term_survives_parsing_in_source_order() {
+        let written = (0..40)
+            .map(|index| format!("term{index:02}"))
+            .collect::<Vec<_>>();
         let query = parsed(&written.join(" "));
-        assert!(query.is_narrowed());
-        assert_eq!(query.members().len(), PARSED_QUERY_MEMBERS_MAX);
-        assert!(query.members()[0].is_phrase());
-        assert_eq!(query.members()[1].text(), "term00");
-        assert_eq!(
-            query.members()[PARSED_QUERY_MEMBERS_MAX - 1].text(),
-            "term30"
-        );
-        assert!(
-            !texts(&query).contains(&"zz"),
-            "the shortest term is the one the bound drops"
-        );
-    }
-
-    #[test]
-    fn test_a_query_at_the_member_bound_does_not_narrow() {
-        let written = (0..PARSED_QUERY_MEMBERS_MAX)
-            .map(|index| format!("t{index}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let query = parsed(&written);
-        assert!(!query.is_narrowed());
-        assert_eq!(query.members().len(), PARSED_QUERY_MEMBERS_MAX);
+        assert_eq!(query.terms().collect::<Vec<_>>(), written);
+        assert_eq!(query.members().len(), 40);
     }
 
     #[test]

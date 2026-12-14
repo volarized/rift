@@ -12,7 +12,7 @@ use rift_protocol::read::{
 };
 use rift_ranking::{ParsedQuery, QueryPhase};
 
-use super::{parsed_query, query_narrowing_warning, required_query, search_page_limit};
+use super::{parsed_query, required_query, search_page_limit};
 use crate::history::StoredHistory;
 use crate::read::{ReadService, RiftError, page};
 
@@ -97,7 +97,6 @@ impl ReadService {
         let stored = self.commit_store()?;
         let reads = stored.connect()?;
         stored.require_ready(&reads, self.index().root())?;
-        let mut warnings = Vec::new();
         let matched = rift_tracing::traced!(component = "search", operation = "search.commits", {
             matched_commits(&reads, &parsed)
         })?;
@@ -106,15 +105,12 @@ impl ReadService {
         for id in &ids {
             results.extend(commit_hit(&reads, id)?);
         }
-        if parsed.is_narrowed() {
-            warnings.push(query_narrowing_warning());
-        }
         Ok(SearchResult {
             view: None,
             revision: Some(self.served_revision()?),
             results,
             pagination,
-            warnings,
+            warnings: Vec::new(),
         })
     }
 

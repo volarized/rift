@@ -55,34 +55,25 @@ async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {
     let (_directory, client, task) = served_workspace(&files, None).await?;
     for (path, source, name) in cases {
         let id = captured_seed(&client, name, path).await?;
-        let elements = workspace_client::syntax_rows(&client, &id, None).await?;
+        let request = workspace_client::symbol_source_request(&id, path)
+            .map_err(|error| format!("{path} ({id}): {error}"))?;
+        let logical = request["fqdn"].clone();
+        let symbol = call_retrying_acceptance(&client, tool_request("symbols", &request)).await?;
+        let candidate = &symbol["symbols"][0]["candidates"][0];
+        assert_eq!(candidate["symbol"]["name"], name, "{symbol}");
+        assert_eq!(candidate["symbol"]["fqdn"], logical, "{symbol}");
+        assert_eq!(
+            candidate["sources"].as_array().map(Vec::len),
+            Some(1),
+            "{symbol}"
+        );
+        let elements =
+            workspace_client::syntax_rows(&client, &id, symbol["revision"].as_str()).await?;
         assert!(
             elements.iter().any(|element| element["source"]["value"]
                 .as_str()
                 .is_some_and(|text| source.contains(text) && text.contains(name))),
             "{elements:?}"
-        );
-        // Document keys are file-scoped and carry no public symbol address.
-        if [".md", ".json", ".yaml", ".toml"]
-            .iter()
-            .any(|suffix| path.ends_with(suffix))
-        {
-            continue;
-        }
-        let request = workspace_client::symbol_request(&id)?;
-        let read = call_retrying_acceptance(&client, tool_request("symbols", &request)).await?;
-        let symbol = &read["symbols"][0];
-        assert_eq!(symbol["fqdn"], request["fqdn"], "{symbol}");
-        assert_eq!(symbol["pagination"]["total"], 1, "{symbol}");
-        // The broken Python file leaves Python coverage incomplete; found Python
-        // candidates still answer in full.
-        let candidate = &symbol["candidates"][0];
-        assert_eq!(candidate["symbol"]["name"], name, "{symbol}");
-        assert_eq!(candidate["symbol"]["fqdn"], request["fqdn"], "{symbol}");
-        assert_eq!(
-            candidate["sources"].as_array().map(Vec::len),
-            Some(1),
-            "{symbol}"
         );
     }
     client.cancel().await?;

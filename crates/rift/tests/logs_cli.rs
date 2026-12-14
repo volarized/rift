@@ -608,47 +608,49 @@ async fn repository_beacon(
     let Some(RdfTerm::Iri { value: revision }) = row.get("revision") else {
         return Err("captured revision".into());
     };
-    let mut request = crate::workspace_client::symbol_request(identity)?;
+    let mut request = crate::workspace_client::symbol_source_request(identity, "lib.rs")?;
     request["revision"] = serde_json::json!(revision);
-    let result = harness::proxied_result(client, "symbols", &request).await?;
-    let lookup = result.structured_content.ok_or("structured symbols")?;
+    let lookup = harness::proxied_result(client, "symbols", &request)
+        .await?
+        .structured_content
+        .ok_or("candidate result")?;
     let candidate = &lookup["symbols"][0]["candidates"][0];
     assert_eq!(candidate["symbol"]["fqdn"], request["fqdn"], "{lookup}");
     assert_eq!(candidate["symbol"]["name"], "beacon", "{lookup}");
     assert_eq!(lookup["revision"], revision.as_str(), "{lookup}");
-    let sources = candidate["sources"].as_array().ok_or("source candidates")?;
-    assert_eq!(sources.len(), 1, "{lookup}");
-    let uri = sources[0]["uri"].as_str().ok_or("source URI")?;
-    let address = rift_protocol::identity::SourceAddress::parse(uri)?;
+    let [declaration] = candidate["sources"]
+        .as_array()
+        .ok_or("source declarations")?
+        .as_slice()
+    else {
+        return Err(format!("one original seed binding: {lookup}").into());
+    };
+    let uri = rift_protocol::identity::SourceAddress::parse(
+        declaration["uri"].as_str().ok_or("original source URI")?,
+    )?;
     assert_eq!(
-        address.target(),
+        uri.target(),
         &rift_protocol::identity::SourceTarget::Path("lib.rs".into())
     );
-    let range = address.range().ok_or("captured range")?;
-    for (field, offset) in [("start", range.start), ("end", range.end)] {
+    let range = uri.range().ok_or("captured byte range")?;
+    for (field, actual) in [("start", range.start), ("end", range.end)] {
         let Some(RdfTerm::Literal { value, .. }) = row.get(field) else {
             return Err("captured byte range".into());
         };
-        assert_eq!(offset, value.parse::<u64>()?, "{lookup}");
+        assert_eq!(actual, value.parse::<u64>()?, "{lookup}");
     }
     let Some(RdfTerm::Literal { value: source, .. }) = row.get("source") else {
         return Err("captured source bytes".into());
     };
     let resource = client
-        .read_resource(ReadResourceRequestParams::new(uri))
+        .read_resource(ReadResourceRequestParams::new(uri.to_string()))
         .await?;
-    let text = resource
-        .contents
-        .iter()
-        .find_map(|content| match content {
-            rmcp::model::ResourceContents::TextResourceContents {
-                text, mime_type, ..
-            } if mime_type.as_deref() == Some("text/plain") => Some(text),
-            _ => None,
-        })
-        .ok_or("source text")?;
-    assert_eq!(text, source);
-
+    let [rmcp::model::ResourceContents::TextResourceContents { text, .. }] =
+        resource.contents.as_slice()
+    else {
+        return Err(format!("text bytes at {uri}").into());
+    };
+    assert_eq!(text, source, "{uri}");
     Ok(())
 }
 

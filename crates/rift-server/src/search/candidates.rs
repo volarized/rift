@@ -21,7 +21,7 @@ pub struct SearchCandidateItem {
     pub hit: SearchHit,
 }
 
-/// One bounded input order before combined ranking.
+/// One input order before combined ranking.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchCandidateInput {
@@ -42,16 +42,16 @@ pub struct SearchCandidateInputs {
     /// Orders of rows only retained revisions hold. They rank after both current phases.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<SearchCandidateInput>,
-    /// Refusals and cuts recorded by this publication.
+    /// Warnings recorded by this publication.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReadWarning>,
 }
 
 impl ReadService {
-    /// Collects bounded lexical candidate inputs without combining or paging them.
+    /// Collects lexical candidate inputs without combining or paging them.
     ///
-    /// Every input retains every match admitted by the request's path and target
-    /// filters. The caller binds these inputs to this publication before final ranking.
+    /// Every input retains the request's path and target filters. The caller binds
+    /// these inputs to this publication before final ranking.
     ///
     /// # Errors
     ///
@@ -126,9 +126,6 @@ impl ReadService {
             warnings: self.initial_search_warnings(&selected, params.target, references),
             ..SearchCandidateInputs::default()
         };
-        if query.is_narrowed() {
-            answer.warnings.push(super::query_narrowing_warning());
-        }
         if let Some(documentation) = &documentation {
             answer
                 .warnings

@@ -63,8 +63,6 @@ pub const WORKSPACE_FILES_MAX_DEFAULT: usize = 100_000;
 pub const WORKSPACE_BYTES_MAX_DEFAULT: usize = 512 * 1_024 * 1_024;
 /// Default maximum directory depth scanned from one workspace.
 pub const WORKSPACE_DIRECTORY_DEPTH_MAX_DEFAULT: usize = 64;
-/// Default maximum results returned by one read query.
-pub const READ_RESULTS_MAX_DEFAULT: usize = 1_000;
 /// Directories excluded from current-workspace indexing.
 pub const WORKSPACE_IGNORED_DIRECTORIES: &[&str] = &[".git", ".rift", "target"];
 /// Default maximum results returned by one search call.

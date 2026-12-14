@@ -97,7 +97,12 @@ async fn test_static_inventory_projects_every_repeated_occurrence() -> TestResul
         "function leaf() {{}}\nexport function root() {{ {} }}\n",
         "leaf();".repeat(count)
     );
-    let (_directory, client, task) = served_workspace(&[("entry.ts", &source)], None).await?;
+    // Inventory projection shares the request budget for this large dataset.
+    let (_directory, client, task) = served_workspace(
+        &[("entry.ts", &source)],
+        Some("[server]\nreadiness_timeout = '1m'\n".to_owned()),
+    )
+    .await?;
     // Each invocation contributes a call occurrence and a callee read.
     for (predicate, expected) in [("calls", 1), ("references", 1), ("usages", 2 * count)] {
         let params = QueryParams {

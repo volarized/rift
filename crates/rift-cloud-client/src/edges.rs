@@ -1,18 +1,9 @@
-//! Raw adjacency through the bounded global edge transport.
-
-use std::collections::HashSet;
+//! Candidate occurrence reads through the bounded global transport.
 
 use rift_error::RiftError;
-use rift_protocol::edge_read::{
-    EdgeBounds, EdgeFeature, EdgeGroup, EdgeSearchPage, EdgeSearchRequest, EdgeSearchResult,
-    EdgeSelection,
-};
-use rift_protocol::identity::SymbolFqdn;
-use rift_protocol::read::ReadWarning;
+use rift_protocol::edge_read::{EdgeBounds, EdgeFeature};
 
 use crate::{GlobalClient, contract, failure, response};
-
-mod facts;
 
 impl GlobalClient {
     /// Reads the exact direction and kinds supported by the advertised reader.
@@ -20,7 +11,7 @@ impl GlobalClient {
     /// # Errors
     /// Returns invalid response metadata for duplicate directions, empty or repeated kinds.
     pub fn edge_features(
-        capabilities: &crate::ContextBounds,
+        capabilities: &crate::Capabilities,
     ) -> Result<Vec<EdgeFeature>, RiftError> {
         let supported = capabilities
             .edge_features
@@ -88,7 +79,7 @@ impl GlobalClient {
     /// Returns unsupported when the exact raw operation or its count policy is absent.
     pub fn edge_bounds(
         &self,
-        capabilities: &crate::ContextBounds,
+        capabilities: &crate::Capabilities,
         direction: rift_protocol::read::TraversalDirection,
         kinds: &[rift_protocol::read::EdgeKind],
     ) -> Result<EdgeBounds, RiftError> {
@@ -120,375 +111,130 @@ impl GlobalClient {
         })
     }
 
-    /// Reads one raw adjacency batch without ranking, endpoint deduplication or shortest paths.
+    /// Reads candidate occurrences under the request's selected publication.
     ///
     /// # Errors
-    /// Returns request, capability, transport or strict response validation failure.
-    pub async fn edge_page(
+    /// Returns request, capability, transport or response validation failures.
+    pub async fn edges_with_evidence(
         &self,
-        request: &EdgeSearchRequest,
-        limit: i64,
-    ) -> Result<EdgeSearchResult, RiftError> {
-        validate_request(request, &self.inner.config)?;
-        crate::validate_numbered_page(limit, 1)?;
-        let capabilities = self.capabilities().await?;
-        let bounds =
-            self.edge_bounds(&capabilities, request.edges.direction, &request.edges.kinds)?;
-        if !count_within(request.edges.fqdn.as_slice().len(), bounds.max_ids)
-            || !count_within(request.edges.kinds.len(), bounds.max_kinds)
+        request: &rift_protocol::mcp_edges::EdgesParams,
+    ) -> Result<
+        rift_protocol::context::PublicationRead<rift_protocol::mcp_edges::EdgesResult>,
+        RiftError,
+    > {
+        if !(1..=rift_protocol::symbol_read::SYMBOL_MAX_RESULTS).contains(&request.max_results)
+            || request.page == 0
         {
             return Err(failure::request_invalid(
-                "edge_page",
                 "edges",
-                "edge selection exceeds its advertised count bound",
+                "page",
+                "candidate page exceeds its bound",
             ));
         }
-        let packages = request
-            .packages
-            .len()
-            .saturating_add(request.runtimes.len());
-        crate::validate_read_bounds(packages, limit, &capabilities)?;
-        // Larger counts cannot lower the accepted i64 transport page limit.
-        let limit = limit
-            .min(i64::try_from(bounds.max_edges).unwrap_or(i64::MAX))
-            .min(i64::try_from(bounds.max_occurrences).unwrap_or(i64::MAX))
-            .max(capabilities.bounds.page_limit_min);
-        crate::validate_read_bounds(packages, limit, &capabilities)?;
-        let body = serialize_request(
-            request,
-            crate::smaller_bound(
-                capabilities.bounds.request_body_bytes_max,
-                self.inner.config.max_request,
-            ),
-        )?;
-        let query = rift_protocol::read::GlobalPageParams {
-            page: 1,
-            max_results: limit.cast_unsigned(),
-        };
-        let raw = match self
-            .request_with_query(
+        let capabilities = self.capabilities().await?;
+        crate::require_feature(&capabilities, crate::Feature::Edges)?;
+        for direction in request.directions() {
+            let features = Self::edge_features(&capabilities)?;
+            let selected = features
+                .iter()
+                .find(|feature| feature.direction == direction)
+                .ok_or_else(|| invalid("the selected direction is unavailable"))?;
+            let bounds = self.edge_bounds(&capabilities, direction, &selected.kinds)?;
+            if request.fqdn.as_slice().len() as u64 > bounds.max_ids {
+                return Err(failure::request_invalid(
+                    "edges",
+                    "fqdn",
+                    "subject count exceeds the advertised bound",
+                ));
+            }
+        }
+        let body = crate::serialize_body(request, self.inner.config.max_request)?;
+        crate::validate_body_for_capabilities(&body, &capabilities, self.inner.config.max_request)?;
+        let raw = self
+            .request(
                 contract::Endpoint::Edges,
-                body,
-                &query,
+                Some(body),
                 crate::active_response_body_bytes_max(
                     &capabilities,
                     self.inner.config.max_response,
                 ),
             )
-            .await
-        {
-            Ok(raw) => raw,
-            Err(error) => return self.observed(Err(error)).await,
-        };
-        let parsed = match response::exact_response(
-            raw,
-            contract::Endpoint::Edges.operation_id(),
-            &[200, 503],
-            |status, value| {
-                matches!(
-                    (status, value),
-                    (200, EdgeSearchResult::Page(_)) | (503, EdgeSearchResult::Unavailable(_))
-                )
-            },
-        ) {
-            Ok(parsed) => parsed,
-            Err(error) => return self.observed(Err(error)).await,
-        };
-        if let EdgeSearchResult::Page(page) = &parsed.value {
-            if let Err(error) = validate_page(request, page, limit, &bounds) {
-                return self.observed(Err(error)).await;
-            }
-            if let Err(error) = facts::validate_page(
-                request,
-                page,
-                crate::smaller_bound(
-                    capabilities.bounds.source_bytes_max,
-                    self.inner.config.max_source,
+            .await;
+        let parsed = self.observed(raw.and_then(response::edges)).await?;
+        let valid = request
+            .revision
+            .as_ref()
+            .is_none_or(|revision| match revision.point() {
+                rift_protocol::revision::RevisionPoint::Reference(_) => matches!(
+                    parsed.value.revision.point(),
+                    rift_protocol::revision::RevisionPoint::Commit(_)
                 ),
-                usize::try_from(bounds.max_symbols)
-                    .map_err(|_| invalid("edge symbol count exceeds the platform bound"))?,
-                usize::try_from(bounds.max_sources)
-                    .map_err(|_| invalid("edge source count exceeds the platform bound"))?,
-            ) {
-                return self.observed(Err(error)).await;
-            }
+                _ => revision == &parsed.value.revision,
+            })
+            && valid_occurrences(&parsed.value, request.include.unwrap_or_default().providers)
+            && parsed.value.is_valid_for_request(request)
+            && parsed.value.symbols.iter().all(|entry| match entry {
+                rift_protocol::mcp_edges::SymbolEdgesResult::Unavailable { reason, .. } => {
+                    crate::symbol::PUBLIC_SYMBOL_REASONS.contains(reason)
+                }
+                rift_protocol::mcp_edges::SymbolEdgesResult::Candidates { .. } => true,
+            });
+        if !valid {
+            return self
+                .observed(Err(failure::response_invalid(
+                    "edges",
+                    "body",
+                    "candidate occurrences differ from their selection",
+                    Some(parsed.meta.status),
+                )))
+                .await;
         }
-        Ok(parsed.value)
-    }
-
-    /// Acquires one complete batch under the original context.
-    ///
-    /// # Errors
-    /// Returns unavailable or strict response validation failure.
-    pub async fn edge_pages(
-        &self,
-        request: &EdgeSearchRequest,
-    ) -> Result<EdgeSearchResult, RiftError> {
-        validate_request(request, &self.inner.config)?;
-        let capabilities = self.capabilities().await?;
-        let limit = crate::advertised_page_limit(crate::PAGE_LIMIT_MAX, &capabilities);
-        let result = self.edge_page(request, limit).await?;
-        if let EdgeSearchResult::Page(page) = &result {
-            facts::validate_complete(request, page)?;
+        if parsed.value.symbols.iter().any(|entry| {
+            matches!(
+                entry,
+                rift_protocol::mcp_edges::SymbolEdgesResult::Unavailable {
+                    reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
+                    ..
+                }
+            )
+        }) {
+            rift_tracing::warn!(
+                component = "global",
+                operation = "edges",
+                "the edge read has no established answer"
+            );
         }
-        Ok(result)
+        Ok(rift_protocol::context::PublicationRead {
+            value: parsed.value,
+            evidence: parsed.evidence,
+        })
     }
-}
-
-fn serialize_request(request: &EdgeSearchRequest, limit: usize) -> Result<Vec<u8>, RiftError> {
-    let mut buffer = rift_protocol::message::MessageBuffer::new(limit);
-    if let Err(error) = serde_json::to_writer(&mut buffer, request) {
-        return Err(match buffer.rejected_bytes() {
-            Some(bytes) => failure::body_limit("serialize_body", "request", bytes, limit),
-            None => failure::request_invalid_source(
-                "serialize_body",
-                "body",
-                "JSON serialization failed",
-                error,
-            ),
-        });
-    }
-    Ok(buffer.into_bytes())
-}
-
-fn validate_request(request: &EdgeSearchRequest, config: &crate::Config) -> Result<(), RiftError> {
-    let selection = &request.edges;
-    if selection.fqdn.as_slice().len() > config.max_ids
-        || selection.kinds.len() > config.max_kinds
-        || (request.packages.is_empty() && request.runtimes.is_empty() && request.view.is_none())
-        || request
-            .packages
-            .len()
-            .saturating_add(request.runtimes.len())
-            > crate::PACKAGES_MAX
-    {
-        return Err(failure::request_invalid(
-            "edge_page",
-            "edges",
-            "raw adjacency requires bounded subjects and an exact package domain or retained view",
-        ));
-    }
-    validate_runtimes(request)?;
-    if selection
-        .kinds
-        .iter()
-        .enumerate()
-        .any(|(index, kind)| selection.kinds[..index].contains(kind))
-    {
-        return Err(failure::request_invalid(
-            "edge_page",
-            "edges.kinds",
-            "kinds must be distinct",
-        ));
-    }
-    for seed in &selection.fqdn {
-        if !matches!(
-            seed.namespace(),
-            rift_protocol::identity::SymbolNamespace::Package { .. }
-                | rift_protocol::identity::SymbolNamespace::Runtime { .. }
-        ) {
-            return Err(failure::request_invalid(
-                "edge_page",
-                "edges.fqdn",
-                "subject must have package or runtime ownership",
-            ));
-        }
-    }
-    validate_packages(request)
-}
-
-fn validate_runtimes(request: &EdgeSearchRequest) -> Result<(), RiftError> {
-    let mut runtimes = HashSet::new();
-    for runtime in &request.runtimes {
-        runtime.namespace()?;
-        if !runtimes.insert(&runtime.runtime) {
-            return Err(failure::request_invalid(
-                "edge_page",
-                "runtimes",
-                "exact runtimes must be distinct",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_packages(request: &EdgeSearchRequest) -> Result<(), RiftError> {
-    let mut packages = HashSet::new();
-    for package in &request.packages {
-        let owner = package.namespace()?;
-        for (value, maximum) in [
-            (&package.manager, crate::PACKAGE_MANAGER_CHARS_MAX),
-            (&package.registry, crate::PACKAGE_REGISTRY_CHARS_MAX),
-            (&package.name, crate::PACKAGE_NAME_CHARS_MAX),
-            (&package.version, crate::PACKAGE_VERSION_CHARS_MAX),
-        ] {
-            if !crate::within_characters(value, maximum) {
-                return Err(failure::request_invalid(
-                    "edge_page",
-                    "packages",
-                    "exact package identity exceeds the accepted bound",
-                ));
-            }
-        }
-        if !packages.insert(owner) {
-            return Err(failure::request_invalid(
-                "edge_page",
-                "packages",
-                "exact packages must be distinct",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_page(
-    request: &EdgeSearchRequest,
-    page: &EdgeSearchPage,
-    limit: i64,
-    bounds: &EdgeBounds,
-) -> Result<(), RiftError> {
-    if page.groups.len() != request.edges.fqdn.as_slice().len()
-        || page.analyzer_revision.is_empty()
-        || page.analyzer_revision.len() > crate::LABEL_CHARS_MAX
-        || page.corpus_revision.is_empty()
-        || page.corpus_revision.len() > crate::LABEL_CHARS_MAX
-        || page.warnings.len() > crate::WARNINGS_MAX
-    {
-        return Err(invalid("edge page metadata or requested groups differ"));
-    }
-    if page.warnings.iter().any(|warning| {
-        matches!(
-            warning,
-            ReadWarning::ObjectUnavailable(_)
-                | ReadWarning::GlobalPageWarning { .. }
-                | ReadWarning::PackageAbsent { .. }
-                | ReadWarning::SourceUnavailable { .. }
-        )
-    }) {
-        return Err(invalid("edge page reports incomplete coverage"));
-    }
-    let count = page_record_count(page)?;
-    for (seed, group) in request.edges.fqdn.iter().zip(&page.groups) {
-        if seed != &group.seed {
-            return Err(invalid(
-                "edge page omitted or reordered a requested subject",
-            ));
-        }
-        if !count_within(group.edges.len(), bounds.max_edges)
-            || !count_within(group.occurrences.len(), bounds.max_occurrences)
-        {
-            return Err(invalid("edge projections exceed their page bound"));
-        }
-        validate_group(group, &request.edges, request.include)?;
-    }
-    if i64::try_from(count).map_or(true, |count| count > limit) {
-        return Err(invalid("edge page exceeds the record bound"));
-    }
-    for warning in &page.warnings {
-        rift_tracing::warn!(
-            component = "global",
-            operation = "edges.read",
-            ?warning,
-            "edge read condition"
-        );
-    }
-    if request
-        .view
-        .as_ref()
-        .is_some_and(|view| view != &page.view.id)
-    {
-        return Err(invalid("edge page changed the selected view"));
-    }
-    let expiry = chrono::DateTime::parse_from_rfc3339(&page.view.expires_at)
-        .map_err(|_| invalid("edge view expiry is invalid"))?;
-    if expiry <= chrono::Utc::now() {
-        return Err(invalid("edge view expired before acquisition completed"));
-    }
-    Ok(())
-}
-
-fn validate_group(
-    group: &EdgeGroup,
-    selection: &EdgeSelection,
-    include: rift_protocol::edge_read::EdgeInclude,
-) -> Result<(), RiftError> {
-    let seed = &group.seed;
-    for record in &group.occurrences {
-        let occurrence = &record.occurrence;
-        SymbolFqdn::parse(occurrence.target.as_str())?;
-        if let Some(enclosing) = &occurrence.enclosing {
-            SymbolFqdn::parse(enclosing.as_str())?;
-        }
-        rift_core::SourceUnitId::parse(occurrence.source.unit.as_str())?;
-        let matches = match selection.direction {
-            rift_protocol::read::TraversalDirection::In => &occurrence.target == seed,
-            rift_protocol::read::TraversalDirection::Out => {
-                occurrence.enclosing.as_ref() == Some(seed)
-            }
-        };
-        if !matches
-            || !occurrence.has_valid_target_evidence()
-            || occurrence.source.range.start > occurrence.source.range.end
-            || occurrence.source.range.end > 9_007_199_254_740_991
-            || (!selection.kinds.is_empty() && !selection.kinds.contains(&occurrence.kind))
-        {
-            return Err(invalid(
-                "occurrence does not match the selected subject or source range",
-            ));
-        }
-    }
-    let mut identities = std::collections::BTreeSet::new();
-    for record in &group.edges {
-        let edge = &record.edge;
-        if !identities.insert(edge.identity()) {
-            return Err(invalid("edge page repeats a merged edge"));
-        }
-        if include.providers == edge.providers.is_empty() {
-            return Err(invalid(
-                "edge providers differ from the requested projection",
-            ));
-        }
-        SymbolFqdn::parse(edge.from.as_str())
-            .map_err(|_| invalid("edge endpoint is not canonical"))?;
-        SymbolFqdn::parse(edge.to.as_str())
-            .map_err(|_| invalid("edge endpoint is not canonical"))?;
-        let matches = match selection.direction {
-            rift_protocol::read::TraversalDirection::In => &edge.to == seed,
-            rift_protocol::read::TraversalDirection::Out => &edge.from == seed,
-        };
-        if !matches
-            || !edge.has_valid_target_evidence()
-            || edge.kinds.is_empty()
-            || (!selection.kinds.is_empty()
-                && !edge.kinds.iter().any(|kind| selection.kinds.contains(kind)))
-        {
-            return Err(invalid(
-                "edge record does not match the selected subject, direction or kinds",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn count_within(count: usize, maximum: u64) -> bool {
-    u64::try_from(count).is_ok_and(|count| count <= maximum)
-}
-
-/// Counts the page's records by content: each merged edge once, and each usage once across
-/// its projections. Short record identities can collide, so they decide nothing here.
-fn page_record_count(page: &EdgeSearchPage) -> Result<usize, RiftError> {
-    let edges: usize = page.groups.iter().map(|group| group.edges.len()).sum();
-    let mut usages = std::collections::BTreeMap::new();
-    for record in page.groups.iter().flat_map(|group| &group.occurrences) {
-        if let Some(previous) = usages.insert(record.occurrence.identity(), record.edge.as_ref())
-            && previous != record.edge.as_ref()
-        {
-            return Err(invalid("original usage record changed its edge link"));
-        }
-    }
-    Ok(edges + usages.len())
 }
 
 fn invalid(detail: &str) -> RiftError {
-    failure::response_invalid("edge_page", "edges", detail, None)
+    failure::response_invalid("edges", "capabilities", detail, None)
+}
+
+fn valid_occurrences(result: &rift_protocol::mcp_edges::EdgesResult, providers: bool) -> bool {
+    result.symbols.iter().all(|result| match result {
+        rift_protocol::mcp_edges::SymbolEdgesResult::Unavailable { .. } => true,
+        rift_protocol::mcp_edges::SymbolEdgesResult::Candidates { candidates, .. } => candidates
+            .iter()
+            .flat_map(|candidate| &candidate.edges)
+            .all(|edge| {
+                (providers || edge.providers.is_empty())
+                    && edge.entries.iter().all(|entry| {
+                        (entry.range.is_some() || entry.source.is_some())
+                            && entry
+                                .range
+                                .as_ref()
+                                .is_none_or(|range| range.start <= range.end)
+                            && entry.confidence.is_none_or(|confidence| {
+                                entry.derivation == rift_protocol::read::EdgeDerivation::Heuristic
+                                    && confidence.is_finite()
+                                    && (0.0..=1.0).contains(&confidence)
+                            })
+                    })
+            }),
+    })
 }

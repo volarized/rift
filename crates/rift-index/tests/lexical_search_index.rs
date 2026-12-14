@@ -392,22 +392,22 @@ async fn test_lexical_search_index_search_keeps_matches_after_replacement() -> T
         limits,
     );
 
-    let at_the_bound = [
+    let initial = [
         text_document("docs/0.md", "shared token")?,
         text_document("docs/1.md", "shared token")?,
     ];
-    index.replace_all(&at_the_bound, "revision-1").await?;
+    index.replace_all(&initial, "revision-1").await?;
     let whole = search_ranking(&index, "revision-1", "shared").await?;
     assert_eq!(whole.matches().len(), 2);
 
-    let past_the_bound = [
+    let expanded = [
         text_document("docs/0.md", "shared token")?,
         text_document("docs/1.md", "shared token")?,
         text_document("docs/2.md", "shared token")?,
     ];
-    index.replace_all(&past_the_bound, "revision-2").await?;
+    index.replace_all(&expanded, "revision-2").await?;
     let cut = search_ranking(&index, "revision-2", "shared").await?;
-    assert_eq!(cut.matches().len(), past_the_bound.len());
+    assert_eq!(cut.matches().len(), 3);
 
     Ok(())
 }

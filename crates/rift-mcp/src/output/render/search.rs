@@ -321,8 +321,6 @@ fn split_message(message: &str) -> (&str, &str) {
 }
 
 /// Writes the changed paths under a counted label. No paths write nothing.
-///
-/// A truncated list says so in its label and ends with a line of dots.
 fn path_lines(lines: &mut Lines<'_>, paths: &[ProjectPath]) -> Result<(), TextError> {
     let count = paths.len();
     if count == 0 {

@@ -31,19 +31,27 @@ const FOLLOWED_PAGES_MAX: usize = 16;
 mod surface_corpus;
 use surface_corpus::corpus;
 
-/// Keeps release metadata coverage on the supported HTTP client contract.
+/// Keeps released candidate metadata on the supported HTTP client contract.
 async fn release_symbol(fixture: &surface_corpus::SurfaceFixture) -> TestResult<Value> {
+    let context = serde_json::from_value(
+        json!({"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]}),
+    )?;
     let client = rift_cloud_client::GlobalClient::new(rift_cloud_client::Config {
         endpoint: fixture.global.endpoint.clone(),
         token_env: "RIFT_TEST_UNUSED_SURFACE_TOKEN".into(),
         ..Default::default()
-    })?;
-    let request = serde_json::from_value(json!({
-        "fqdn": crate::global_api::collected_identity(crate::global_api::SymbolFixture::Valid, "helper_beacon"),
-        "registry":"crates.io", "include":{"history":true,"documentation":true}
-    }))?;
+    })?
+    .with_read_context(context)?;
+    let internal =
+        rift_protocol::identity::SymbolFqdn::parse(&crate::global_api::collected_identity(
+            crate::global_api::SymbolFixture::Valid,
+            "helper_beacon",
+        ))?;
+    let logical =
+        rift_protocol::identity::SymbolAddress::new(&internal.language(), &internal.path())?;
+    let request = serde_json::from_value(json!({"fqdn":logical}))?;
     Ok(serde_json::to_value(
-        client.symbol_with_evidence(&request).await?.value,
+        client.symbols_with_evidence(&request).await?.value,
     )?)
 }
 
@@ -552,16 +560,14 @@ async fn symbols_captures_requested_revision_and_keeps_remote_matches() -> TestR
     }
 
     let remote = release_symbol(&fixture).await?;
+    let candidates = remote["symbols"][0]["candidates"]
+        .as_array()
+        .ok_or("released candidates")?;
+    assert!(!candidates.is_empty());
     assert!(
-        remote["symbol"]["fqdn"]
+        candidates[0]["sources"][0]["uri"]
             .as_str()
-            .is_some_and(|id| id.contains("/cargo/"))
-    );
-    assert!(
-        !remote["declarations"]
-            .as_array()
-            .ok_or("released declarations")?
-            .is_empty()
+            .is_some_and(|uri| uri.starts_with("rift://source?namespace=cargo&"))
     );
     for request in [
         json!({"query":"helper_beacon","scope":"global","include":{}}),
@@ -592,7 +598,7 @@ struct CorpusArms {
     search_dependency_units: usize,
     literal_at_identities: usize,
     escaped_identities: usize,
-    release_history_edges: usize,
+    release_candidates: usize,
     query_forms: BTreeSet<String>,
     query_terms: BTreeSet<String>,
 }
@@ -601,19 +607,21 @@ impl CorpusArms {
     fn observe(&mut self, structured: &Value) {
         self.dependency_units += dependency_unit_count(&structured["declarations"]);
         self.search_dependency_units += dependency_unit_count(&structured["answer"]["bindings"]);
-        self.release_history_edges +=
-            structured["history"]["edges"]
-                .as_array()
-                .map_or(0, |edges| {
-                    edges
-                        .iter()
-                        .filter(|edge| {
-                            edge["edge"]
-                                .as_str()
-                                .is_some_and(|name| name.ends_with("_in_release"))
-                        })
-                        .count()
-                });
+        for entry in structured["symbols"].as_array().into_iter().flatten() {
+            for candidate in entry["candidates"].as_array().into_iter().flatten() {
+                self.release_candidates += 1;
+                self.dependency_units += candidate["sources"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|source| {
+                        source["uri"]
+                            .as_str()
+                            .is_some_and(|uri| !uri.starts_with("rift://source?namespace=local&"))
+                    })
+                    .count();
+            }
+        }
         for identity in source_units(structured) {
             if identity.contains('@') && !identity.contains("%40") {
                 self.literal_at_identities += 1;
@@ -656,8 +664,8 @@ impl CorpusArms {
             "query bindings retain package source units"
         );
         assert!(
-            self.release_history_edges > 0,
-            "a package symbol's history carries release edges"
+            self.release_candidates > 0,
+            "released symbol candidates retain their source addresses"
         );
         assert!(
             self.literal_at_identities > 0 && self.escaped_identities > 0,
@@ -1114,7 +1122,6 @@ async fn outgoing_walks_over_scripted_engines_match_the_served_schemas() -> Test
 #[tokio::test]
 async fn a_runtime_walk_with_captured_sources_matches_the_served_schema() -> TestResult {
     let global = GlobalFixture::start_with(global_api::FixtureOptions {
-        python_collection: true,
         ..global_api::FixtureOptions::default()
     })
     .await?;

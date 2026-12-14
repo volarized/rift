@@ -848,14 +848,6 @@ pub enum ReadWarning {
     /// The query requires a local symbol inventory that the server does not offer.
     /// Use `SERVICE :search` to select package facts.
     LocalSymbolInventoryUnavailable,
-    /// The query carried more terms and quoted phrases than `terms_max`, so the server
-    /// dropped the shortest unquoted terms and ranked the answer by the rest. Every
-    /// quoted phrase is kept. Shorten `query`, or quote the terms that must be matched.
-    QueryNarrowed {
-        /// Terms and quoted phrases the query was cut to: the server's bound on one
-        /// parsed query.
-        terms_max: u64,
-    },
     /// A file answers nothing from its bytes. Either the index left the claimed file out -
     /// its bytes are not valid UTF-8, or, for a file the request names through
     /// `paths.force_include` or a comparison, it crosses a per-file bound - so it answers no
@@ -1113,16 +1105,10 @@ pub enum GlobalFailureClass {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum GlobalPageWarningCode {
-    /// The service narrowed a query before ranking.
-    QueryNarrowed,
-    /// The service omitted source content at its source bound.
-    SourceTruncated,
     /// The publication changed while pages were assembled.
     PublicationChanged,
     /// A requested feature was unavailable.
     FeatureUnavailable,
-    /// The service stopped before its result bound.
-    ResultTruncated,
     /// The service returned a code this client does not know.
     Unknown,
 }
@@ -2995,12 +2981,12 @@ mod tests {
             ),
             (
                 ReadWarning::GlobalPageWarning {
-                    warning_code: GlobalPageWarningCode::SourceTruncated,
+                    warning_code: GlobalPageWarningCode::PublicationChanged,
                     detail: Some("source exceeded the active bound".to_owned()),
                 },
                 json!({
                     "code": "global_page_warning",
-                    "warning_code": "source_truncated",
+                    "warning_code": "publication_changed",
                     "detail": "source exceeded the active bound",
                 }),
             ),
@@ -3118,15 +3104,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_query_narrowing_warning_round_trips_under_its_code_tag() {
-        let warning = ReadWarning::QueryNarrowed { terms_max: 32 };
-        let wire = json!({ "code": "query_narrowed", "terms_max": 32 });
-        assert_eq!(serde_json::to_value(&warning).expect("serialize"), wire);
-        let parsed: ReadWarning = serde_json::from_value(wire).expect("deserialize");
-        assert_eq!(parsed, warning);
-    }
-
     /// An empty kind list is omitted, so absence is the signal a caller reads.
     #[test]
     fn the_edge_coverage_warning_omits_an_empty_kind_list() {
@@ -3202,7 +3179,6 @@ mod tests {
             .collect();
         for code in [
             "stale_index",
-            "query_narrowed",
             "source_unavailable",
             "large_file_skipped",
             "large_file_unparsed",

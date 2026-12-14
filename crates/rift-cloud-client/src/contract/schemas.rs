@@ -2,13 +2,9 @@
 
 use rift_protocol::{
     configuration::{GLOBAL_REQUEST_BYTES_MAX, GLOBAL_RESPONSE_BYTES_MAX, GLOBAL_SOURCE_BYTES_MAX},
-    dependencies::DEPENDENCIES_PACKAGES_MAX,
-    documentation::DOCUMENTATION_EXCERPT_BYTES_MAX,
     read::SEARCH_PATTERN_CHARS_MAX,
 };
-use rift_ranking::{
-    IDENTIFIER_CANDIDATES_MAX, PARSED_QUERY_MEMBERS_MAX, QUERY_BYTES_MAX, QUERY_TERM_BYTES_MAX,
-};
+use rift_ranking::{QUERY_BYTES_MAX, QUERY_TERM_BYTES_MAX};
 use serde_json::{Map, Value, json};
 
 pub(super) fn schemas() -> Map<String, Value> {
@@ -16,7 +12,6 @@ pub(super) fn schemas() -> Map<String, Value> {
     schemas.extend(
         publication()
             .into_iter()
-            .chain(resolution())
             .chain(stats())
             .chain(search())
             .chain(patterns())
@@ -24,6 +19,9 @@ pub(super) fn schemas() -> Map<String, Value> {
             .chain(selectors())
             .map(|(name, schema)| (name.to_owned(), schema)),
     );
+    for name in ["PackageSearchRequest", "PackagePatternRequest"] {
+        schemas[name]["properties"]["context"] = json!({"$ref":"#/components/schemas/ReadContext"});
+    }
     schemas
 }
 
@@ -45,11 +43,8 @@ fn publication() -> [(&'static str, Value); 3] {
                         "minLength": 1,
                         "maxLength": 128,
                         "enum": [
-                            "query_narrowed",
-                            "source_truncated",
                             "publication_changed",
                             "feature_unavailable",
-                            "result_truncated",
                             "requirement_unsatisfied",
                             "unknown",
                         ],
@@ -131,11 +126,6 @@ fn publication() -> [(&'static str, Value); 3] {
                         "minimum": 1,
                         "maximum": crate::PAGE_LIMIT_MAX,
                     },
-                    "candidate_pool_max": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 1000,
-                    },
                     "warnings_max": {
                         "type": "integer",
                         "minimum": 1,
@@ -160,7 +150,6 @@ fn publication() -> [(&'static str, Value); 3] {
                     "page_limit_min",
                     "page_limit_max",
                     "page_limit_default",
-                    "candidate_pool_max",
                     "warnings_max",
                     "source_bytes_max",
                 ],
@@ -168,10 +157,10 @@ fn publication() -> [(&'static str, Value); 3] {
             }),
         ),
         (
-            "ContextBounds",
+            "Capabilities",
             json!({
                 "additionalProperties": true,
-                "description": "The bounds and features every read of the package API respects.",
+                "description": "The bounds and features every read of the global API respects.",
                 "properties": {
                     "supported_package_managers": {
                         "description": "Supported package managers.",
@@ -182,8 +171,8 @@ fn publication() -> [(&'static str, Value); 3] {
                             "maxLength": 128,
                         },
                         "type": "array",
-                        "minItems": 1,
-                        "maxItems": 3,
+                        "uniqueItems": true,
+                        "maxItems": 32,
                     },
                     "supported_features": {
                         "description": "Supported API features.",
@@ -194,7 +183,7 @@ fn publication() -> [(&'static str, Value); 3] {
                             "maxLength": 128,
                         },
                         "type": "array",
-                        "minItems": 1,
+                        "uniqueItems": true,
                         "maxItems": 32,
                     },
                     "analyzer_revision": {
@@ -218,7 +207,6 @@ fn publication() -> [(&'static str, Value); 3] {
                             "maxLength": 128,
                         },
                         "type": "array",
-                        "minItems": 1,
                         "maxItems": 32,
                     },
                     "bounds": { "$ref": "#/components/schemas/ReadBounds" },
@@ -251,94 +239,11 @@ fn publication() -> [(&'static str, Value); 3] {
     ]
 }
 
-fn resolution() -> [(&'static str, Value); 3] {
-    [
-        (
-            "ContextRequest",
-            json!({
-                "additionalProperties": false,
-                "description": "Canonical dependency context submitted for package resolution. An empty context reads the bounds alone.",
-                "properties": {
-                    "entries": {
-                        "description": "Canonical dependency context entries.",
-                        "items": { "$ref": "#/components/schemas/PackageContextEntry" },
-                        "type": "array",
-                        "maxItems": DEPENDENCIES_PACKAGES_MAX,
-                    },
-                },
-                "required": ["entries"],
-                "type": "object",
-            }),
-        ),
-        (
-            "ResolvedRequirement",
-            json!({
-                "additionalProperties": true,
-                "description": "One submitted entry paired with the package that answers it: a requirement with the release it resolves to, or an exact version with the nearest collected release.",
-                "properties": {
-                    "entry": { "$ref": "#/components/schemas/PackageContextEntry" },
-                    "package": { "$ref": "#/components/schemas/PackageIdentity" },
-                },
-                "required": ["entry", "package"],
-                "type": "object",
-            }),
-        ),
-        (
-            "ContextResponse",
-            json!({
-                "additionalProperties": true,
-                "description": "The bounds and features every read respects, and the resolution of each submitted entry.",
-                "properties": {
-                    "bounds": { "$ref": "#/components/schemas/ContextBounds" },
-                    "available_exact": {
-                        "description": "Exact packages available in the global index.",
-                        "items": { "$ref": "#/components/schemas/PackageIdentity" },
-                        "type": "array",
-                        "maxItems": 20000,
-                    },
-                    "resolved_requirements": {
-                        "description": "Requirements resolved to exact packages, and exact versions the global index answers from the nearest collected release.",
-                        "items": { "$ref": "#/components/schemas/ResolvedRequirement" },
-                        "type": "array",
-                        "maxItems": 20000,
-                    },
-                    "missing_exact": {
-                        "description": "Exact packages absent from the global index.",
-                        "items": { "$ref": "#/components/schemas/PackageIdentity" },
-                        "type": "array",
-                        "maxItems": 20000,
-                    },
-                    "missing_requirements": {
-                        "description": "Requirements absent from the global index.",
-                        "items": { "$ref": "#/components/schemas/PackageContextEntry" },
-                        "type": "array",
-                        "maxItems": 20000,
-                    },
-                    "warnings": {
-                        "description": "Conditions the caller must account for, absent when none applies. A `requirement_unsatisfied` warning names a requirement of `resolved_requirements` whose package lies outside the range the requirement states, since no collected release satisfies it; its `detail` reads `<manager>/<name> <requirement> answered by <version>`, as in `npm/typescript ~5.7.2 answered by 5.9.3`.",
-                        "items": { "$ref": "#/components/schemas/Warning" },
-                        "type": "array",
-                        "maxItems": crate::DEPENDENCY_ENTRIES_MAX,
-                    },
-                },
-                "required": [
-                    "bounds",
-                    "available_exact",
-                    "resolved_requirements",
-                    "missing_exact",
-                    "missing_requirements",
-                ],
-                "type": "object",
-            }),
-        ),
-    ]
-}
-
 #[expect(
     clippy::too_many_lines,
     reason = "the schemas list the wire fields and bounds"
 )]
-fn search() -> [(&'static str, Value); 8] {
+fn search() -> [(&'static str, Value); 4] {
     [
         (
             "QueryTerm",
@@ -401,7 +306,6 @@ fn search() -> [(&'static str, Value); 8] {
                         "items": { "$ref": "#/components/schemas/QueryTerm" },
                         "type": "array",
                         "minItems": 1,
-                        "maxItems": PARSED_QUERY_MEMBERS_MAX,
                     },
                     "identifiers": {
                         "description": "Identifier candidates of `query`, in the order Rift extracts them. The server refuses a request whose list differs from the candidates it extracts from `query`.",
@@ -412,7 +316,6 @@ fn search() -> [(&'static str, Value); 8] {
                             "maxLength": 4096,
                         },
                         "type": "array",
-                        "maxItems": IDENTIFIER_CANDIDATES_MAX,
                     },
                     "include": {
                         "$ref": "#/components/schemas/EdgeInclude",
@@ -502,73 +405,6 @@ fn search() -> [(&'static str, Value); 8] {
             }),
         ),
         (
-            "IdentifierMatchClass",
-            json!({
-                "description": "Match class established for one declaration identifier. A search hit that matches none of the requested identifiers reports `unknown`; a symbol lookup hit never does.",
-                "type": "string",
-                "enum": ["qualified_exact", "name_exact", "name_prefix", "substring", "unknown"],
-            }),
-        ),
-        (
-            "PackageSearchHit",
-            json!({
-                "additionalProperties": true,
-                "description": "One public package declaration returned by search.",
-                "properties": {
-                    "package": { "$ref": "#/components/schemas/PackageIdentity" },
-                    "symbol": { "$ref": "#/components/schemas/Symbol" },
-                    "qualified_name": {
-                        "description": "The provider's qualified declaration name used for identifier ranking, with its original spelling.",
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 8192,
-                    },
-                    "unit": { "$ref": "#/components/schemas/SourceAddress" },
-                    "range": { "$ref": "#/components/schemas/TextRange" },
-                    "line": {
-                        "description": "One-based source line containing the declaration.",
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 9_007_199_254_740_991_u64,
-                    },
-                    "contributing_fields": {
-                        "description": "Fields that contributed to ranking. `file_content` names a match inside the declaration, which the file's text holds.",
-                        "items": {
-                            "type": "string",
-                            "enum": [
-                                "name",
-                                "qualified_name",
-                                "documentation",
-                                "signature",
-                                "file_content",
-                                "unknown",
-                            ],
-                        },
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 16,
-                    },
-                    "match_class": { "$ref": "#/components/schemas/IdentifierMatchClass" },
-                    "source": {
-                        "description": "Optional declaration source excerpt.",
-                        "type": "string",
-                        "maxLength": GLOBAL_SOURCE_BYTES_MAX,
-                    },
-                },
-                "required": [
-                    "package",
-                    "symbol",
-                    "qualified_name",
-                    "unit",
-                    "range",
-                    "line",
-                    "contributing_fields",
-                    "match_class",
-                ],
-                "type": "object",
-            }),
-        ),
-        (
             "PackageSearchPage",
             json!({
                 "additionalProperties": true,
@@ -577,7 +413,7 @@ fn search() -> [(&'static str, Value); 8] {
                 "properties": {
                     "items": {
                         "description": "Ranked package declarations.",
-                        "items": { "$ref": "#/components/schemas/PackageSearchItem" },
+                        "items": { "$ref": "#/components/schemas/SearchHit" },
                         "type": "array",
                         "maxItems": crate::PAGE_LIMIT_MAX,
                     },
@@ -627,82 +463,6 @@ fn search() -> [(&'static str, Value); 8] {
                 "type": "object",
             }),
         ),
-        (
-            "PackageDocumentationHit",
-            json!({
-                "additionalProperties": true,
-                "description": "One documentation block returned by search.",
-                "properties": {
-                    "target": {
-                        "const": "documentation",
-                        "type": "string",
-                    },
-                    "package": { "$ref": "#/components/schemas/PackageIdentity" },
-                    "documentation": { "$ref": "#/components/schemas/DocumentationHit" },
-                    "contributing_fields": {
-                        "description": "Fields that contributed to ranking.",
-                        "items": {
-                            "type": "string",
-                            "enum": ["documentation", "content", "unknown"],
-                        },
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 16,
-                    },
-                    "source": {
-                        "description": "The block source excerpt when requested, bounded across the response page.",
-                        "type": "string",
-                        "maxLength": DOCUMENTATION_EXCERPT_BYTES_MAX,
-                    },
-                },
-                "required": ["target", "package", "documentation", "contributing_fields"],
-                "type": "object",
-            }),
-        ),
-        (
-            "PackageSearchItem",
-            json!({
-                "description": "One symbol or documentation result.",
-                "oneOf": [
-                    {
-                        "allOf": [
-                            { "$ref": "#/components/schemas/PackageSearchHit" },
-                            {
-                                "not": {
-                                    "required": ["hit"],
-                                },
-                            },
-                        ],
-                    },
-                    {
-                        "allOf": [
-                            { "$ref": "#/components/schemas/PackageDocumentationHit" },
-                            {
-                                "not": {
-                                    "required": ["hit"],
-                                },
-                            },
-                        ],
-                    },
-                    {
-                        "allOf": [
-                            { "$ref": "#/components/schemas/SearchHit" },
-                            {
-                                "properties": {
-                                    "hit": {
-                                        "properties": {
-                                            "target": {
-                                                "const": "symbol",
-                                            },
-                                        },
-                                    },
-                                },
-                            },
-                        ],
-                    },
-                ],
-            }),
-        ),
     ]
 }
 
@@ -710,7 +470,7 @@ fn search() -> [(&'static str, Value); 8] {
     clippy::too_many_lines,
     reason = "the schemas list the wire fields and bounds"
 )]
-fn patterns() -> [(&'static str, Value); 4] {
+fn patterns() -> [(&'static str, Value); 3] {
     [
         (
             "PackagePatternRequest",
@@ -757,30 +517,6 @@ fn patterns() -> [(&'static str, Value); 4] {
             }),
         ),
         (
-            "PackagePatternDeclaration",
-            json!({
-                "additionalProperties": true,
-                "description": "The smallest declaration whose range holds a match. A match no declaration holds carries none.",
-                "properties": {
-                    "symbol": { "$ref": "#/components/schemas/Symbol" },
-                    "range": { "$ref": "#/components/schemas/TextRange" },
-                    "line": {
-                        "description": "One-based source line containing the declaration.",
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 9_007_199_254_740_991_u64,
-                    },
-                    "source": {
-                        "description": "The declaration's source, when `include.source` is `true`.",
-                        "type": "string",
-                        "maxLength": GLOBAL_SOURCE_BYTES_MAX,
-                    },
-                },
-                "required": ["symbol", "range", "line"],
-                "type": "object",
-            }),
-        ),
-        (
             "PackagePatternHit",
             json!({
                 "additionalProperties": true,
@@ -801,7 +537,7 @@ fn patterns() -> [(&'static str, Value); 4] {
                         "minimum": 0,
                         "maximum": 9_007_199_254_740_991_u64,
                     },
-                    "declaration": { "$ref": "#/components/schemas/PackagePatternDeclaration" },
+                    "declaration": { "$ref": "#/components/schemas/SearchHit" },
                     "source": {
                         "description": "The line where the match begins, without its line ending, when `include.source` is `true`.",
                         "type": "string",
@@ -882,7 +618,7 @@ fn headers() -> [(&'static str, Value); 6] {
             "ProblemDetails",
             json!({
                 "additionalProperties": true,
-                "description": "RFC 9457 problem details for an application error.",
+                "description": "One typed HTTP failure. After the readiness wait, code rift.server.read_unavailable reports indexing progress in detail.",
                 "properties": {
                     "type": {
                         "type": "string",
@@ -1188,10 +924,10 @@ fn stats() -> [(&'static str, Value); 2] {
             "NamespaceStats",
             json!({
                 "additionalProperties": false,
-                "description": "The collected facts of one namespace: a package manager or a runtime.",
+                "description": "The collected facts of one catalog namespace.",
                 "properties": {
                     "namespace": {
-                        "description": "The namespace: a package manager such as `cargo`, or `stdlib`.",
+                        "description": "The catalog namespace, such as `git`, `cargo`, or `stdlib`.",
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 128,
@@ -1205,10 +941,11 @@ fn stats() -> [(&'static str, Value); 2] {
                             "maxLength": 128,
                         },
                         "type": "array",
+                        "uniqueItems": true,
                         "maxItems": 32,
                     },
                     "packages": {
-                        "description": "Collected packages or runtimes.",
+                        "description": "Collected package, repository, or runtime owners.",
                         "type": "integer",
                         "format": "uint64",
                         "minimum": 0,
@@ -1236,6 +973,7 @@ fn stats() -> [(&'static str, Value); 2] {
                 "additionalProperties": false,
                 "description": "The namespaces the global API serves and the collected facts of each.",
                 "properties": {
+                    "capabilities": { "$ref": "#/components/schemas/Capabilities" },
                     "namespaces": {
                         "description": "One entry per served namespace, in name order.",
                         "items": { "$ref": "#/components/schemas/NamespaceStats" },
@@ -1243,7 +981,7 @@ fn stats() -> [(&'static str, Value); 2] {
                         "maxItems": 32,
                     },
                 },
-                "required": ["namespaces"],
+                "required": ["namespaces", "capabilities"],
                 "type": "object",
             }),
         ),

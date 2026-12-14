@@ -21,8 +21,6 @@ pub struct DocumentationDigest(
     pub String,
 );
 
-/// Bytes one documentation excerpt retains.
-pub const DOCUMENTATION_EXCERPT_BYTES_MAX: u32 = 16 << 10;
 /// Bytes an authored notebook cell identifier may carry.
 pub const NOTEBOOK_CELL_ID_BYTES_MAX: u32 = 64;
 
@@ -407,8 +405,6 @@ pub enum DocumentationStage {
 pub enum DocumentationWarningKind {
     /// Source bytes or their format are unavailable.
     SourceUnavailable,
-    /// Retained source ends before an addressed range.
-    SourceTruncated,
     /// Format and extension do not select a supported parser.
     UnsupportedFormat,
     /// Parser refused malformed source.
@@ -475,9 +471,8 @@ pub struct DocumentationReferenceHit {
     pub reference: DocumentationReference,
     /// Source block and its origin facts.
     pub documentation: DocumentationHit,
-    /// Bytes read from the existing content owner within the response bound.
+    /// Bytes read from the existing content owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(max = 16_384))]
     pub excerpt: Option<String>,
 }
 
@@ -487,11 +482,10 @@ pub struct DocumentationReferenceHit {
 pub struct DocumentationContext {
     /// Documentation revision used for the reverse reference lookup.
     pub documentation_revision: Digest,
-    /// Every reference to the declaration, ordered by evidence, source, block range, and
-    /// identity.
+    /// References ordered by evidence, source, block range, and identity.
     pub references: Vec<DocumentationReferenceHit>,
-    /// Incomplete source conditions for requested excerpts.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Source conditions sent to the operator log.
+    #[serde(skip)]
     pub warnings: Vec<DocumentationWarning>,
 }
 

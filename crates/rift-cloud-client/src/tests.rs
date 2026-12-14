@@ -1,8 +1,5 @@
 use super::*;
-use rift_protocol::{
-    read::SymbolInclude,
-    symbol_read::{ExactSymbolParams, ExactSymbolResult},
-};
+use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
 use serde_json::json;
 
 fn assert_registered_field(error: &rift_error::RiftError, slug: &str, field: &str) {
@@ -51,7 +48,7 @@ mod documentation;
 mod exact_runtime;
 mod pages;
 mod pattern;
-mod resolution;
+mod search_response;
 mod sources;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -67,7 +64,9 @@ use tokio::{net::TcpListener, sync::Mutex as AsyncMutex, task::JoinHandle};
 
 #[derive(Clone)]
 enum FixtureMode {
-    ContextBounds,
+    Catalog(serde_json::Value),
+    SearchRefusal(serde_json::Value, Option<&'static str>),
+    Capabilities,
     CapabilitiesDelay(Duration),
     Redirect,
     WrongMedia,
@@ -113,9 +112,8 @@ enum OperationFixture {
         symbols: serde_json::Value,
         source_bytes_max: usize,
     },
-    EchoResolution,
-    InvalidResolutionAccounting,
     SearchPages,
+    SearchMany,
     RepeatedPage,
     PageRevisionChange,
     UnrequestedPackage,
@@ -127,24 +125,18 @@ enum OperationFixture {
         source_bytes: usize,
         source_bytes_max: usize,
     },
-    CandidateBound,
     PartialFailure,
     RetrySearch,
     RepeatedItem,
     InvalidOrigin,
     InvalidSource,
     InvalidSourceIdentity,
-    InvalidMatchClass,
-    UnknownMatchClass,
     PageLimitMax(i64),
-    NamedSubstitution,
-    UnnamedSubstitution,
-    SubstitutionAtRequestedVersion,
-    RequirementOutsideRange,
     BodyBoundStop,
     Patterns,
     Declarations,
     Problem(StatusCode),
+    Readiness,
     AdditiveResponse,
 }
 
@@ -162,7 +154,6 @@ struct FixtureState {
 
 #[derive(Debug, Eq, PartialEq)]
 struct CapturedRequest {
-    api_version: Option<String>,
     method: Method,
     path: String,
     query: Option<String>,
@@ -245,11 +236,6 @@ async fn fixture_handler(
     *state.last_path.lock().await = Some(path.clone());
     *state.last_query.lock().await = query.clone();
     state.request_log.lock().await.push(CapturedRequest {
-        api_version: parts
-            .headers
-            .get("rift-api-version")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned),
         method: parts.method,
         path: path.clone(),
         query: query.clone(),
@@ -278,7 +264,19 @@ async fn fixture_handler(
         operation_response(&mode, &path, query.as_deref(), request_number, &body).await
     } else {
         match &state.mode {
-            FixtureMode::ContextBounds | FixtureMode::CapabilitiesDelay(_) => {
+            FixtureMode::SearchRefusal(value, media) => {
+                let mut response = json_response(value, None);
+                *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                response.headers_mut().remove(header::CONTENT_TYPE);
+                if let Some(media) = media {
+                    response
+                        .headers_mut()
+                        .insert(header::CONTENT_TYPE, HeaderValue::from_static(media));
+                }
+                response
+            }
+            FixtureMode::Catalog(value) => json_response(value, Some("max-age=60")),
+            FixtureMode::Capabilities | FixtureMode::CapabilitiesDelay(_) => {
                 if let FixtureMode::CapabilitiesDelay(delay) = &state.mode {
                     tokio::time::sleep(*delay).await;
                 }
@@ -293,7 +291,7 @@ async fn fixture_handler(
             }
             FixtureMode::Redirect => (
                 StatusCode::TEMPORARY_REDIRECT,
-                [(header::LOCATION, "/rift/rest/v1/context")],
+                [(header::LOCATION, "/rift/rest/v1/stats")],
                 Body::empty(),
             )
                 .into_response(),
@@ -424,22 +422,26 @@ fn operation_answer(
     request_number: usize,
     request_body: &[u8],
 ) -> Response {
-    if path.ends_with("/context") && context_entries(request_body) == 0 {
+    if path.ends_with("/stats") {
         return operation_capabilities_response(mode);
+    }
+    if matches!(mode, OperationFixture::Readiness) {
+        let mut response = json_response(
+            &json!({
+                "type":"about:blank", "title":"Index unavailable", "status":503,
+                "code":"rift.server.read_unavailable", "detail":stats::INDEXING_PROGRESS
+            }),
+            None,
+        );
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/problem+json"),
+        );
+        return response;
     }
     if let OperationFixture::Problem(status) = mode {
         return problem_response(*status);
-    }
-    if path.ends_with("/context") {
-        // The fixture refuses a context past the entry bound it advertises.
-        let advertised = operation_capabilities_value(mode)["bounds"]["dependency_entries_max"]
-            .as_u64()
-            .and_then(|bound| usize::try_from(bound).ok())
-            .unwrap_or(usize::MAX);
-        if context_entries(request_body) > advertised {
-            return problem_response(StatusCode::PAYLOAD_TOO_LARGE);
-        }
-        return operation_resolution_response(mode, request_body);
     }
     if path.ends_with("/search") && request_names(request_body, "pattern") {
         return operation_pattern_response(mode, query, request_body);
@@ -449,10 +451,7 @@ fn operation_answer(
     }
     if path.ends_with("/symbols") {
         if let OperationFixture::ExactSymbol(value) = mode {
-            return json_response(
-                &symbol_list(declaration_page(value.clone(), request_body)),
-                None,
-            );
+            return json_response(value, None);
         }
         return operation_symbol_response(mode, request_body);
     }
@@ -514,11 +513,6 @@ fn operation_pattern_response(
 /// The `page_limit_max` the pattern fixture advertises, below the client's own bound.
 const PATTERN_PAGE_LIMIT_ADVERTISED: i64 = 200;
 
-/// A `/v1/sources` or `/v1/symbols` answer holding the entry of the one requested symbol.
-fn symbol_list(symbol: serde_json::Value) -> serde_json::Value {
-    serde_json::json!({ "symbols": serde_json::Value::Array(vec![symbol]) })
-}
-
 /// Whether a request body names `field`: a pattern request on `/v1/search`, a positions
 /// request on `/v1/sources`.
 fn request_names(request_body: &[u8], field: &str) -> bool {
@@ -526,36 +520,9 @@ fn request_names(request_body: &[u8], field: &str) -> bool {
         .is_ok_and(|request| request.get(field).is_some())
 }
 
-/// The count of entries a `/v1/context` request names; none reads the capabilities alone.
-fn context_entries(request_body: &[u8]) -> usize {
-    serde_json::from_slice::<serde_json::Value>(request_body)
-        .ok()
-        .and_then(|request| request["entries"].as_array().map(Vec::len))
-        .unwrap_or(0)
-}
-
-/// A `/v1/context` answer: `resolution` with the capabilities the operation fixture advertises.
-fn with_capabilities(
-    mode: &OperationFixture,
-    mut resolution: serde_json::Value,
-) -> serde_json::Value {
-    resolution["bounds"] = operation_capabilities_value(mode);
-    resolution
-}
-
-/// The resolution of an empty dependency context.
-fn empty_resolution() -> serde_json::Value {
-    serde_json::json!({
-        "available_exact": [],
-        "resolved_requirements": [],
-        "missing_exact": [],
-        "missing_requirements": []
-    })
-}
-
 fn operation_capabilities_response(mode: &OperationFixture) -> Response {
     json_response(
-        &with_capabilities(mode, empty_resolution()),
+        &serde_json::json!({"namespaces":[],"capabilities":operation_capabilities_value(mode)}),
         Some("max-age=60"),
     )
 }
@@ -567,8 +534,7 @@ fn operation_capabilities_value(mode: &OperationFixture) -> serde_json::Value {
         }
         | OperationFixture::EdgeBounds { .. }
         | OperationFixture::EdgeRefusal { .. } => {
-            value["supported_features"] =
-                serde_json::json!(["context", "search", "symbols", "edges"]);
+            value["supported_features"] = serde_json::json!(["search", "symbols", "edges"]);
             value["edge_features"] = operation_edge_capabilities(mode);
             if let OperationFixture::EdgeBounds {
                 page_limit_min,
@@ -583,7 +549,6 @@ fn operation_capabilities_value(mode: &OperationFixture) -> serde_json::Value {
         }
         OperationFixture::Documentation { .. } | OperationFixture::DocumentationBounds { .. } => {
             value["supported_features"] = serde_json::json!([
-                "context",
                 "search",
                 "symbols",
                 "documentation_search",
@@ -616,15 +581,12 @@ fn operation_capabilities_value(mode: &OperationFixture) -> serde_json::Value {
             source_bytes_max, ..
         } => {
             value["supported_features"] =
-                serde_json::json!(["context", "search", "symbols", "patterns", "sources"]);
+                serde_json::json!(["search", "symbols", "patterns", "sources"]);
             value["bounds"]["request_body_bytes_max"] =
                 serde_json::json!(rift_protocol::configuration::GLOBAL_REQUEST_BYTES_MAX);
             value["bounds"]["response_body_bytes_max"] =
                 serde_json::json!(rift_protocol::configuration::GLOBAL_RESPONSE_BYTES_MAX);
             value["bounds"]["source_bytes_max"] = serde_json::json!(source_bytes_max);
-        }
-        OperationFixture::CandidateBound => {
-            value["bounds"]["candidate_pool_max"] = serde_json::json!(1);
         }
         OperationFixture::AdditiveResponse => {
             value["future_field"] = serde_json::json!("ignored by this client");
@@ -633,27 +595,18 @@ fn operation_capabilities_value(mode: &OperationFixture) -> serde_json::Value {
             value["bounds"]["page_limit_max"] = serde_json::json!(advertised);
         }
         OperationFixture::Sources(_, _) => {
-            value["supported_features"] =
-                serde_json::json!(["context", "search", "symbols", "sources"]);
+            value["supported_features"] = serde_json::json!(["search", "symbols", "sources"]);
         }
         OperationFixture::Declarations | OperationFixture::SourceDeclarations(_, _) => {
-            value["supported_features"] =
-                serde_json::json!(["context", "search", "symbols", "declarations"]);
+            value["supported_features"] = serde_json::json!(["search", "symbols", "declarations"]);
         }
         OperationFixture::Patterns => {
-            value["supported_features"] =
-                serde_json::json!(["context", "search", "symbols", "patterns"]);
+            value["supported_features"] = serde_json::json!(["search", "symbols", "patterns"]);
             value["bounds"]["page_limit_max"] = serde_json::json!(PATTERN_PAGE_LIMIT_ADVERTISED);
         }
         OperationFixture::Problem(_) => {
-            value["supported_features"] = serde_json::json!([
-                "context",
-                "search",
-                "symbols",
-                "patterns",
-                "declarations",
-                "sources"
-            ]);
+            value["supported_features"] =
+                serde_json::json!(["search", "symbols", "patterns", "declarations", "sources"]);
         }
         _ => {}
     })
@@ -676,63 +629,6 @@ fn operation_edge_capabilities(mode: &OperationFixture) -> serde_json::Value {
         }
     }
     operations
-}
-
-fn operation_resolution_response(mode: &OperationFixture, request_body: &[u8]) -> Response {
-    if matches!(mode, OperationFixture::EchoResolution) {
-        let request: serde_json::Value =
-            serde_json::from_slice(request_body).expect("resolution request fixture");
-        let entries = request["entries"]
-            .as_array()
-            .expect("resolution entries fixture");
-        let mut available_exact = Vec::new();
-        let mut missing_requirements = Vec::new();
-        for entry in entries {
-            if let Some(version) = entry["version"].as_str() {
-                available_exact.push(serde_json::json!({
-                    "manager": entry["manager"],
-                    "registry": entry["registry"],
-                    "name": entry["name"],
-                    "version": version,
-                }));
-            } else {
-                missing_requirements.push(entry.clone());
-            }
-        }
-        return json_response(
-            &with_capabilities(
-                mode,
-                serde_json::json!({
-                    "available_exact": available_exact,
-                    "resolved_requirements": [],
-                    "missing_exact": [],
-                    "missing_requirements": missing_requirements,
-                }),
-            ),
-            Some("max-age=60"),
-        );
-    }
-    if let Some(body) = resolution::substitution_response(mode) {
-        return json_response(&with_capabilities(mode, body), Some("max-age=60"));
-    }
-    let body = match mode {
-        OperationFixture::InvalidResolutionAccounting => serde_json::json!({
-            "available_exact": [],
-            "resolved_requirements": [],
-            "missing_exact": [],
-            "missing_requirements": []
-        }),
-        _ => serde_json::json!({
-            "available_exact": [],
-            "resolved_requirements": [{
-                "entry": {"availability":"canonical","manager":"cargo","registry":"crates.io","name":"demo","requirement":"^1","version":null},
-                "package": {"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}
-            }],
-            "missing_exact": [],
-            "missing_requirements": []
-        }),
-    };
-    json_response(&with_capabilities(mode, body), Some("max-age=60"))
 }
 
 fn operation_search_response(
@@ -774,13 +670,7 @@ fn operation_search_response(
         }
         OperationFixture::InvalidOrigin
         | OperationFixture::InvalidSource
-        | OperationFixture::InvalidSourceIdentity
-        | OperationFixture::InvalidMatchClass => invalid_search_page(mode),
-        OperationFixture::UnknownMatchClass => {
-            let mut page = search_page_json("demo", None, "analyzer-v1", "first");
-            page["items"][0]["match_class"] = serde_json::json!("unknown");
-            page
-        }
+        | OperationFixture::InvalidSourceIdentity => invalid_search_page(mode),
         OperationFixture::TightSourceBound => {
             let mut page = search_page_json("demo", None, "analyzer-v1", "first");
             page["items"][0]["source"] = serde_json::json!("too large");
@@ -793,7 +683,7 @@ fn operation_search_response(
         }
         OperationFixture::AdditiveResponse => {
             let mut page = search_page_json("demo", None, "analyzer-v2", "first");
-            page["items"][0]["symbol"]["future_field"] =
+            page["items"][0]["hit"]["symbol"]["future_field"] =
                 serde_json::json!("ignored by this client");
             page
         }
@@ -813,8 +703,8 @@ fn operation_search_response(
             search_page_json("demo", None, "analyzer-v2", "second"),
             page,
         ),
+        OperationFixture::SearchMany => many_search_response(page),
         OperationFixture::SearchPages
-        | OperationFixture::CandidateBound
         | OperationFixture::PartialFailure
         | OperationFixture::RepeatedItem => paged_search_response(mode, page),
         _ => search_page_json("demo", None, "analyzer-v2", "first"),
@@ -822,20 +712,36 @@ fn operation_search_response(
     let multiple = matches!(
         mode,
         OperationFixture::SearchPages
-            | OperationFixture::CandidateBound
             | OperationFixture::PartialFailure
             | OperationFixture::RepeatedItem
             | OperationFixture::RepeatedPage
             | OperationFixture::PageRevisionChange
             | OperationFixture::BodyBoundStop
     );
-    let total = if multiple {
+    let total = if matches!(mode, OperationFixture::SearchMany) {
+        1001
+    } else if multiple {
         2
     } else {
         body["items"].as_array().expect("items").len() as u64
     };
     numbered_page(&mut body, query, total);
     json_response(&body, None)
+}
+
+fn many_search_response(page: Option<&str>) -> serde_json::Value {
+    let (start, end) = if page.is_some() {
+        (1000, 1001)
+    } else {
+        (0, 1000)
+    };
+    let mut value = search_page_json("demo", None, "analyzer-v2", "first");
+    value["items"] = serde_json::Value::Array(
+        (start..end)
+            .map(|index| search_hit_json("demo", &format!("item{index}")))
+            .collect(),
+    );
+    value
 }
 
 fn paged_search_response(mode: &OperationFixture, page: Option<&str>) -> serde_json::Value {
@@ -854,7 +760,7 @@ fn operation_symbol_response(mode: &OperationFixture, request_body: &[u8]) -> Re
         | OperationFixture::DocumentationBounds { symbols, .. } => symbols.clone(),
         _ => symbol_result_json("demo", "first"),
     };
-    json_response(&symbol_list(declaration_page(value, request_body)), None)
+    json_response(&candidate_page(value, request_body), None)
 }
 
 fn query_page(query: Option<&str>) -> Option<&str> {
@@ -946,9 +852,9 @@ fn symbol_json(package: &str, suffix: &str) -> serde_json::Value {
 
 fn search_hit_json(package: &str, suffix: &str) -> serde_json::Value {
     serde_json::json!({
-        "package":package_json(package), "symbol":symbol_json(package, suffix), "qualified_name":"demo",
+        "hit":{"target":"symbol", "symbol":symbol_json(package, suffix)},
         "unit":format!("rift://source?namespace=cargo&package={package}&path=src/{suffix}.rs"), "range":{"start":0,"end":4}, "line":1,
-        "contributing_fields":["qualified_name"], "match_class":"qualified_exact"
+        "matched_by":["name"]
     })
 }
 
@@ -970,23 +876,19 @@ fn search_page_json(
 fn invalid_search_page(mode: &OperationFixture) -> serde_json::Value {
     let mut page = search_page_json("demo", None, "analyzer-v1", "first");
     if matches!(mode, OperationFixture::InvalidOrigin) {
-        page["items"][0]["symbol"]["origin"]["location"] = serde_json::json!("project");
+        page["items"][0]["hit"]["symbol"]["origin"]["location"] = serde_json::json!("project");
     } else if matches!(mode, OperationFixture::InvalidSource) {
         page["items"][0]["source"] = serde_json::json!("unexpected source");
     } else if matches!(mode, OperationFixture::InvalidSourceIdentity) {
         page["items"][0]["unit"] =
             serde_json::json!("rift://source?namespace=cargo&package=other&path=src/first.rs");
-    } else {
-        page["items"][0]["match_class"] = serde_json::json!("substring");
     }
     page
 }
 
-/// The `/v1/context` answer to an empty dependency context: the fixture capabilities alone.
+/// The stats answer carrying the fixture capabilities.
 fn capabilities_response() -> Response {
-    let mut value = empty_resolution();
-    value["bounds"] =
-        serde_json::from_str(&capabilities_json()).expect("capabilities fixture JSON");
+    let value = serde_json::json!({"namespaces":[],"capabilities":serde_json::from_str::<serde_json::Value>(&capabilities_json()).expect("capabilities fixture JSON")});
     json_response(&value, Some("max-age=0"))
 }
 
@@ -994,7 +896,7 @@ fn capabilities_json() -> String {
     serde_json::json!({
         "supported_package_managers": ["cargo"],
         "edge_features": [],
-        "supported_features": ["context", "search", "symbols"],
+        "supported_features": ["search", "symbols"],
         "analyzer_revision": "analyzer-v1",
         "corpus_revision": "corpus-v1",
         "required_search_fields": [
@@ -1016,7 +918,6 @@ fn capabilities_json() -> String {
             "page_limit_min": PAGE_LIMIT_MIN,
             "page_limit_max": PAGE_LIMIT_MAX,
             "page_limit_default": 20,
-            "candidate_pool_max": CANDIDATE_POOL_MAX,
             "warnings_max": WARNINGS_MAX,
             "source_bytes_max": SOURCE_BYTES_MAX
         }
@@ -1088,8 +989,8 @@ fn test_config_rejects_every_out_of_range_setting_and_token_name() {
         }),
         ("attempts", |value| value.attempts = 0),
         ("max_in_flight", |value| value.max_in_flight = 0),
-        ("resolution_ttl", |value| {
-            value.resolution_ttl = Duration::from_hours(25);
+        ("capabilities_ttl", |value| {
+            value.capabilities_ttl = Duration::from_hours(25);
         }),
         ("failure_ttl", |value| {
             value.failure_ttl = Duration::from_millis(999);
@@ -1259,72 +1160,6 @@ fn test_client_response_errors_use_bounded_messages() {
 }
 
 #[test]
-fn test_request_edges_are_validated_before_transport() {
-    let mut resolution = resolution_request();
-    resolution.entries[0].availability = PackageAvailability::Path;
-    assert_registered_field(
-        &(validate_resolution_request(&resolution)).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "availability",
-    );
-    let mut resolution = resolution_request();
-    resolution.entries[0].version = Some("1.0.0".to_owned());
-    assert_registered_field(
-        &(validate_resolution_request(&resolution)).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "version_or_requirement",
-    );
-    let mut resolution = resolution_request();
-    resolution.entries.push(resolution.entries[0].clone());
-    assert_registered_field(
-        &(validate_resolution_request(&resolution)).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "duplicate_entry",
-    );
-
-    let mut search = search_request();
-    search.terms.as_mut().expect("lexical terms")[0].phrase = true;
-    search.terms.as_mut().expect("lexical terms")[0].prefix = true;
-    assert_registered_field(
-        &(validate_search_request(&search)).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "phrase_prefix",
-    );
-    let mut search = search_request();
-    search.terms.as_mut().expect("lexical terms")[0].text = "ab".to_owned();
-    search.terms.as_mut().expect("lexical terms")[0].prefix = true;
-    assert_registered_field(
-        &(validate_search_request(&search)).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "prefix",
-    );
-    let mut search = search_request();
-    search.phase = Some(PackageSearchRequestPhase::Broad);
-    assert_registered_field(
-        &(validate_search_request(&search)).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "broad_phase",
-    );
-    let mut search = search_request();
-    search.packages = Some(vec![package_request(), package_request()]);
-    assert_registered_field(
-        &(validate_search_request(&search)).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "duplicate_package",
-    );
-    assert_registered_field(
-        &(validate_numbered_page(0, 1)).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "max_results",
-    );
-    assert_registered_field(
-        &(validate_numbered_page(1, 0)).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "page",
-    );
-}
-
-#[test]
 fn test_disabled_client_makes_no_request() {
     let config = Config {
         enabled: false,
@@ -1351,7 +1186,7 @@ fn test_generated_requests_serialize_only_declared_fields() {
 
 #[tokio::test]
 async fn test_documentation_request_requires_advertised_capability() {
-    let mut capabilities: ContextBounds =
+    let mut capabilities: Capabilities =
         serde_json::from_str(&capabilities_json()).expect("capabilities fixture");
     let mut request = search_request();
     request.target = Some(PackageSearchRequestTarget::Documentation);
@@ -1368,10 +1203,12 @@ async fn test_documentation_request_requires_advertised_capability() {
     assert!(validate_search_request_for_capabilities(&request, 20, &capabilities).is_ok());
 
     let mut symbol = symbol_request();
-    symbol.include.documentation = true;
+    symbol
+        .include
+        .insert(rift_protocol::symbol_read::SymbolSourceInclude::Documentation);
     let (server, client) = operation_client(OperationFixture::Valid).await;
     let error = client
-        .symbol_with_evidence(&symbol)
+        .symbols_with_evidence(&symbol)
         .await
         .map(|read| read.value)
         .expect_err("documentation capability");
@@ -1401,10 +1238,6 @@ async fn test_documentation_request_requires_advertised_capability() {
 #[test]
 fn test_generated_unit_enums_use_wire_strings() {
     assert_eq!(
-        serde_json::to_string(&PackageAvailability::Canonical).ok(),
-        Some("\"canonical\"".to_owned())
-    );
-    assert_eq!(
         serde_json::to_string(&PackageSearchRequestPhase::Broad).ok(),
         Some("\"broad\"".to_owned())
     );
@@ -1419,8 +1252,8 @@ fn test_generated_values_allow_response_additions_and_reject_request_additions()
     let mut value = serde_json::from_str::<serde_json::Value>(&capabilities_json())
         .expect("capabilities fixture JSON");
     value["future_field"] = serde_json::json!("ignored by this client");
-    let capabilities = serde_json::from_value::<ContextBounds>(value)
-        .expect("additive response field must decode");
+    let capabilities =
+        serde_json::from_value::<Capabilities>(value).expect("additive response field must decode");
     assert_eq!(
         capabilities.additional_properties.get("future_field"),
         Some(&serde_json::json!("ignored by this client"))
@@ -1467,10 +1300,10 @@ async fn test_fixture_accepts_additive_nested_symbol_field() {
         .await
         .expect("additive symbol field");
     assert_eq!(page.items.len(), 1);
-    let PackageSearchItem::Search(hit) = &page.items[0] else {
-        panic!("lexical search item must remain symbol hit");
+    let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &page.items[0].hit else {
+        panic!("symbol hit");
     };
-    assert_eq!(hit.symbol.name, "demo");
+    assert_eq!(symbol.name, "demo");
 }
 
 #[test]
@@ -1545,7 +1378,7 @@ fn test_token_construction_cases_do_not_touch_environment() {
 
 #[tokio::test]
 async fn test_fixture_sends_valid_authorization_header() {
-    let server = FixtureServer::start(FixtureMode::ContextBounds)
+    let server = FixtureServer::start(FixtureMode::Capabilities)
         .await
         .expect("fixture server");
     let client = GlobalClient::new_with_token(server.config(), Some("secret".to_owned()))
@@ -1559,7 +1392,7 @@ async fn test_fixture_sends_valid_authorization_header() {
 
 #[tokio::test]
 async fn test_fixture_capabilities_cache_headers_and_anonymous_auth() {
-    let server = FixtureServer::start(FixtureMode::ContextBounds)
+    let server = FixtureServer::start(FixtureMode::Capabilities)
         .await
         .expect("fixture server");
     let mut config = server.config();
@@ -1585,13 +1418,13 @@ async fn test_fixture_capabilities_cache_headers_and_anonymous_auth() {
     );
     assert_eq!(
         server.state.last_path.lock().await.as_deref(),
-        Some("/rift/rest/v1/context")
+        Some("/rift/rest/v1/stats")
     );
 }
 
 #[tokio::test]
 async fn test_fixture_new_clients_replace_capability_and_credential_cache_state() {
-    let first_server = FixtureServer::start(FixtureMode::ContextBounds)
+    let first_server = FixtureServer::start(FixtureMode::Capabilities)
         .await
         .expect("first fixture server");
     let first_client =
@@ -1609,7 +1442,7 @@ async fn test_fixture_new_clients_replace_capability_and_credential_cache_state(
         Some("Bearer first-secret")
     );
 
-    let second_server = FixtureServer::start(FixtureMode::ContextBounds)
+    let second_server = FixtureServer::start(FixtureMode::Capabilities)
         .await
         .expect("second fixture server");
     let second_client =
@@ -1810,29 +1643,21 @@ async fn operation_failure(
     use crate::contract::Endpoint;
     match endpoint {
         Endpoint::Stats => client.stats().await.err(),
-        Endpoint::Context => client
-            .resolve_package_context(&resolution_request())
-            .await
-            .err(),
         Endpoint::Search => client
             .search_packages(&search_request(), OPERATION_PAGE_LIMIT, 1)
             .await
             .err(),
         Endpoint::Symbols => client
-            .symbol_with_evidence(&symbol_request())
+            .symbols_with_evidence(&symbol_request())
             .await
             .map(|read| read.value)
             .err(),
-        Endpoint::Edges => client
-            .edge_page(&edges::request(), OPERATION_PAGE_LIMIT)
-            .await
-            .err(),
+        Endpoint::Edges => client.edges_with_evidence(&edges::request()).await.err(),
         Endpoint::Flows => client
             .flows(
                 &serde_json::from_value(serde_json::json!({
-                    "from": "rift://symbol/cargo/demo/~/rust/demo#entry",
-                    "to": "rift://symbol/cargo/demo/~/rust/demo#helper",
-                    "registry": "crates.io",
+                    "from": {"fqdn":"rift://symbol/rust/demo#entry","source":"rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs"},
+                    "to": {"fqdn":"rift://symbol/rust/demo#helper","source":"rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs"},
                     "revision": "rift://revision/cargo/demo@1.0.0"
                 }))
                 .expect("flows request"),
@@ -1958,12 +1783,7 @@ const DOCUMENTED_PROBLEM_STATUSES: [StatusCode; 11] = [
 #[tokio::test]
 async fn test_fixture_every_operation_answers_problem_statuses() {
     use crate::contract::Endpoint;
-    let operations = [
-        Endpoint::Context,
-        Endpoint::Search,
-        Endpoint::Symbols,
-        Endpoint::Sources,
-    ];
+    let operations = [Endpoint::Search, Endpoint::Symbols, Endpoint::Sources];
     let statuses = DOCUMENTED_PROBLEM_STATUSES
         .map(|status| (status, true))
         .into_iter()
@@ -2174,8 +1994,8 @@ async fn test_fixture_capabilities_single_flight() {
 }
 
 #[tokio::test]
-async fn test_fixture_context_flight_records_the_wait_and_its_holder() {
-    let server = FixtureServer::start(FixtureMode::ContextBounds)
+async fn test_fixture_capabilities_flight_records_the_wait_and_its_holder() {
+    let server = FixtureServer::start(FixtureMode::Capabilities)
         .await
         .expect("fixture server");
     let client = GlobalClient::new(server.config()).expect("fixture client");
@@ -2184,8 +2004,8 @@ async fn test_fixture_context_flight_records_the_wait_and_its_holder() {
         .expect("the default filter parses");
     let holding =
         rift_tracing::traced!(component = "global", operation = "global.request", async {
-            rift_tracing::lock(CONTEXT_FLIGHT_LOCK)
-                .acquire(client.inner.context_flight.lock())
+            rift_tracing::lock(CAPABILITIES_FLIGHT_LOCK)
+                .acquire(client.inner.capabilities_flight.lock())
                 .await
         })
         .await;
@@ -2202,7 +2022,7 @@ async fn test_fixture_context_flight_records_the_wait_and_its_holder() {
     drop(recorder);
 
     let flight = [
-        ("lock.name", CONTEXT_FLIGHT_LOCK),
+        ("lock.name", CAPABILITIES_FLIGHT_LOCK),
         ("lock.mode", "exclusive"),
     ];
     for name in ["lock.wait.duration", "lock.held.duration"] {
@@ -2223,7 +2043,7 @@ async fn test_fixture_context_flight_records_the_wait_and_its_holder() {
         })
         .expect("the waiting caller opened a wait span");
     let wait: serde_json::Value = serde_json::from_str(wait.fields()).expect("fields");
-    assert_eq!(wait["lock.name"], CONTEXT_FLIGHT_LOCK, "{wait}");
+    assert_eq!(wait["lock.name"], CAPABILITIES_FLIGHT_LOCK, "{wait}");
     assert_eq!(wait["outcome"], "acquired", "{wait}");
     assert_eq!(wait["holder"], "global.request", "{wait}");
 }
@@ -2265,19 +2085,6 @@ async fn test_fixture_in_flight_bound() {
     assert!(first.await.is_ok());
     assert!(second.await.is_ok());
     assert_eq!(server.state.max_current.load(Ordering::SeqCst), 1);
-}
-
-fn resolution_request() -> ContextRequest {
-    ContextRequest {
-        entries: vec![PackageContextEntry {
-            availability: PackageAvailability::Canonical,
-            manager: "cargo".to_owned(),
-            registry: Some("crates.io".to_owned()),
-            name: "demo".to_owned(),
-            requirement: Some("^1".to_owned()),
-            version: None,
-        }],
-    }
 }
 
 fn package_request() -> PackageIdentity {
@@ -2331,6 +2138,7 @@ fn test_query_term_and_name_bounds_count_characters() {
 
 fn traversal_request() -> PackageSearchRequest {
     PackageSearchRequest {
+        context: None,
         revision: None,
         registry: None,
         query: None,
@@ -2405,7 +2213,7 @@ fn traversal_only_request_refuses_lexical_members_and_documentation_target() {
 fn empty_search_page_requires_original_captured_view() {
     let mut value = search_page_json("demo", None, "analyzer-v1", "demo");
     value["items"] = serde_json::json!([]);
-    let capabilities: ContextBounds =
+    let capabilities: Capabilities =
         serde_json::from_str(&capabilities_json()).expect("capabilities");
     let mut request = traversal_request();
     request.view = Some("a".repeat(64));
@@ -2423,6 +2231,7 @@ fn empty_search_page_requires_original_captured_view() {
 
 fn search_request() -> PackageSearchRequest {
     PackageSearchRequest {
+        context: None,
         revision: None,
         registry: None,
         query: Some("demo".to_owned()),
@@ -2441,44 +2250,29 @@ fn search_request() -> PackageSearchRequest {
     }
 }
 
-fn symbol_request() -> ExactSymbolParams {
-    serde_json::from_value(serde_json::json!({
-        "fqdn": "rift://symbol/cargo/demo/~/rust/demo"
-    }))
-    .expect("canonical symbol request")
+fn symbol_request() -> SymbolsParams {
+    serde_json::from_value(json!({"fqdn":"rift://symbol/rust/demo"})).expect("candidate request")
 }
 
 fn symbol_result_json(package: &str, suffix: &str) -> serde_json::Value {
-    serde_json::json!({
-        "outcome": "found", "symbol": {
-            "fqdn": format!("rift://symbol/cargo/{package}/~/rust/{package}"),
-            "language": "rust", "name": package, "kind": "function", "registry": "crates.io",
-            "origin": {"location": "dependency", "package": package_json(package), "source_kind": "authored"}
-        },
-        "revision": format!("rift://revision/cargo/{package}@1.0.0"),
-        "pagination": {"page":1,"pages":1,"max_results":10,"total":1}, "declarations": [{
-            "origin": {"location": "dependency", "package": package_json(package), "source_kind": "authored"},
-            "unit": format!("rift://source?namespace=cargo&package={package}&path=src/{suffix}.rs"),
-            "range": {"start": 0, "end": 4}, "line": 1,
-            "signature_indices": [], "type_indices": [], "documentation_indices": []
-        }]
-    })
+    json!({
+ "revision":format!("rift://revision/cargo/{package}@1.0.0"),"symbols":[{"fqdn":format!("rift://symbol/rust/{package}"),"candidates":[{"symbol":{"fqdn":format!("rift://symbol/rust/{package}"),"name":package,"kind":"function"},"sources":[{"uri":format!("rift://source?namespace=cargo&registry=crates.io&package={package}&revision=1.0.0&path=src/{suffix}.rs#0-4"),"language":"rust","origin":{"location":"dependency","package":package_json(package),"source_kind":"authored"}}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]})
 }
 
 async fn canonical_symbol_response(
     value: serde_json::Value,
-    request: &ExactSymbolParams,
+    request: &SymbolsParams,
     source_bytes_max: usize,
-) -> Result<ExactSymbolResult, RiftError> {
+) -> Result<SymbolsResult, RiftError> {
     canonical_symbol_response_with_bounds(value, request, source_bytes_max, SOURCE_BYTES_MAX).await
 }
 
 async fn canonical_symbol_response_with_bounds(
     value: serde_json::Value,
-    request: &ExactSymbolParams,
+    request: &SymbolsParams,
     configured_source_bytes_max: usize,
     advertised_source_bytes_max: usize,
-) -> Result<ExactSymbolResult, RiftError> {
+) -> Result<SymbolsResult, RiftError> {
     let (server, _) = operation_client(OperationFixture::DocumentationBounds {
         search: documentation::page(),
         symbols: value,
@@ -2489,7 +2283,7 @@ async fn canonical_symbol_response_with_bounds(
     config.max_source = configured_source_bytes_max;
     let client = GlobalClient::new(config).expect("canonical client");
     client
-        .symbol_with_evidence(request)
+        .symbols_with_evidence(request)
         .await
         .map(|read| read.value)
 }
@@ -2505,32 +2299,13 @@ async fn operation_client(mode: OperationFixture) -> (FixtureServer, GlobalClien
 
 #[test]
 fn generated_source_range_preserves_exact_integer_bound() {
-    use validator::Validate;
-    let bound = 9_007_199_254_740_991;
-    assert!(
-        crate::generated::TextRange {
-            start: bound,
-            end: bound
-        }
-        .validate()
-        .is_ok()
-    );
-    assert!(
-        crate::generated::TextRange {
-            start: 0,
-            end: bound + 1
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        crate::generated::TextRange {
-            start: bound + 1,
-            end: bound + 1
-        }
-        .validate()
-        .is_err()
-    );
+    let bound = 9_007_199_254_740_991_u64;
+    let document = contract::document();
+    let schema = &document["components"]["schemas"]["TextRange"];
+    let validator = jsonschema::validator_for(schema).expect("shared range schema");
+    assert!(validator.is_valid(&json!({"start":bound,"end":bound})));
+    assert!(!validator.is_valid(&json!({"start":0,"end":bound+1})));
+    assert!(!validator.is_valid(&json!({"start":bound+1,"end":bound+1})));
 }
 
 #[tokio::test]
@@ -2568,7 +2343,7 @@ async fn source_declaration_batch_preserves_runtime_and_stub_owners_in_request_o
     let value = serde_json::json!({"results":[
         {"outcome":"found","position":positions[0],"fqdn":"rift://symbol/python/pathlib#Path","kind":"class","target_source":"rift://source?namespace=stdlib&runtime=cpython&revision=3.12.9&path=Lib/pathlib.py#0-20"},
         {"outcome":"unavailable","position":positions[1],"reason":"no_results_found"}
-    ],"warnings":[]});
+    ]});
     let (server, client) = operation_client(OperationFixture::SourceDeclarations(
         value.clone(),
         StatusCode::OK,
@@ -2592,11 +2367,6 @@ async fn source_declaration_batch_preserves_runtime_and_stub_owners_in_request_o
         serde_json::from_slice::<serde_json::Value>(&sent.body).expect("request JSON"),
         serde_json::to_value(request).expect("request")
     );
-    assert!(
-        !requests
-            .iter()
-            .any(|sent| sent.path.ends_with("/context") && context_entries(&sent.body) > 0)
-    );
 }
 
 #[tokio::test]
@@ -2610,7 +2380,7 @@ async fn source_declaration_batch_refuses_reordering_views_and_whole_batch_missi
         serde_json::json!({"position_encoding":"utf-8","positions":positions}),
     )
     .expect("position request");
-    let value = serde_json::json!({"results":[{"outcome":"missing","position":positions[0]},{"outcome":"missing","position":positions[1]}],"warnings":[]});
+    let value = serde_json::json!({"results":[{"outcome":"missing","position":positions[0]},{"outcome":"missing","position":positions[1]}]});
     let mut reordered = value.clone();
     reordered["results"]
         .as_array_mut()
@@ -2637,130 +2407,30 @@ async fn source_declaration_batch_refuses_reordering_views_and_whole_batch_missi
 }
 
 #[tokio::test]
-async fn exact_symbol_request_carries_one_immutable_id_and_no_query_selectors() {
-    use rift_protocol::read::SymbolFqdn;
-    use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult};
-    let id =
-        SymbolFqdn::parse("rift://symbol/cargo/demo/~/rust/demo#Thing").expect("canonical fixture");
-    let request: ExactSymbolParams =
-        serde_json::from_value(serde_json::json!({"fqdn":id})).expect("request");
-    for answer in [
-        serde_json::json!({"outcome":"found","symbol":{"fqdn":id,"registry":"crates.io","language":"rust","name":"Thing","kind":"struct","origin":{"source_kind":"synthetic"}},"revision":"rift://revision/cargo/demo@1.0.0","declarations":[],"warnings":[]}),
-        serde_json::json!({"outcome":"missing","symbol_not_found":{"fqdn":id,"alternatives":[]},"revision":"rift://revision/cargo/demo@1.0.0","origin":{"kind":"registry","endpoint":"crates.io"},"warnings":[]}),
-        serde_json::json!({"outcome":"unavailable","fqdn":id,"reason":"exact_release","warnings":[]}),
-    ] {
-        let (server, client) = operation_client(OperationFixture::ExactSymbol(answer)).await;
-        assert!(matches!(
-            client
-                .symbol_with_evidence(&request)
-                .await
-                .map(|read| read.value)
-                .expect("typed exact outcome"),
-            ExactSymbolResult::Found { .. }
-                | ExactSymbolResult::Missing { .. }
-                | ExactSymbolResult::Unavailable { .. }
-        ));
-        let requests = server.state.request_log.lock().await;
-        let sent = requests
-            .iter()
-            .find(|sent| sent.path.ends_with("/symbols"))
-            .expect("symbol request");
-        assert_eq!(sent.method, reqwest::Method::POST);
-        assert_eq!(sent.path, "/rift/rest/v1/symbols");
-        assert_eq!(sent.query, None);
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|sent| sent.path.ends_with("/symbols"))
-                .count(),
-            1
-        );
-        let body: serde_json::Value = serde_json::from_slice(&sent.body).expect("JSON request");
-        assert_eq!(body["fqdn"], serde_json::to_value(&id).expect("ID"));
-        assert_eq!(body["max_results"], 10);
-        assert_eq!(
-            body.get("include"),
-            None,
-            "an omitted include requests no projection"
-        );
-        for removed in ["name", "packages", "language", "scope", "limit"] {
-            assert!(body.get(removed).is_none());
-        }
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|sent| sent.path.ends_with("/context") && context_entries(&sent.body) > 0)
-                .count(),
-            0
-        );
-    }
-}
-
-#[tokio::test]
-async fn test_fixture_resolution_valid_and_cache_control() {
-    let (server, client) = operation_client(OperationFixture::Valid).await;
-    let request = resolution_request();
-    let first = client.resolve_package_context(&request).await;
-    let second = client.resolve_package_context(&request).await;
-    assert!(first.is_ok());
-    assert_eq!(first.ok(), second.ok());
-    // Cold: an empty context learns the bounds, then the context; the second read is cached.
-    assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn test_fixture_resolution_single_flight() {
-    let (server, client) = operation_client(OperationFixture::Valid).await;
-    let request = resolution_request();
-    let mut tasks = Vec::new();
-    for _ in 0..3 {
-        let client = client.clone();
-        let request = request.clone();
-        tasks.push(tokio::spawn(async move {
-            client.resolve_package_context(&request).await
-        }));
-    }
-    for task in tasks {
-        assert!(task.await.is_ok_and(|result| result.is_ok()));
-    }
-    // One flight: an empty context learns the bounds, then one request answers the context.
-    assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn test_fixture_new_client_does_not_reuse_resolution_cache() {
-    let first_server = FixtureServer::start(FixtureMode::Operations(OperationFixture::Valid))
+async fn symbols_request_keeps_candidate_selection_and_order() {
+    let request = symbol_request();
+    let (server, client) = operation_client(OperationFixture::ExactSymbol(symbol_result_json(
+        "demo", "first",
+    )))
+    .await;
+    let result = client
+        .symbols_with_evidence(&request)
         .await
-        .expect("first fixture server");
-    let first_client = GlobalClient::new(first_server.config()).expect("first fixture client");
-    let request = resolution_request();
-    assert!(first_client.resolve_package_context(&request).await.is_ok());
-    assert!(first_client.resolve_package_context(&request).await.is_ok());
-    assert_eq!(first_server.state.requests.load(Ordering::SeqCst), 2);
-
-    let second_server = FixtureServer::start(FixtureMode::Operations(OperationFixture::Valid))
-        .await
-        .expect("second fixture server");
-    let second_client = GlobalClient::new(second_server.config()).expect("second fixture client");
-    assert!(
-        second_client
-            .resolve_package_context(&request)
-            .await
-            .is_ok()
-    );
-    assert_eq!(second_server.state.requests.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn test_fixture_resolution_rejects_bad_accounting() {
-    let (server, client) = operation_client(OperationFixture::InvalidResolutionAccounting).await;
-    let result = client.resolve_package_context(&resolution_request()).await;
-    assert_registered_field(
-        &(result).expect_err("registered refusal"),
-        "rift.client.response_invalid",
-        "resolution_accounting",
-    );
-    assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
+        .expect("candidate page")
+        .value;
+    assert!(result.is_valid_for_request(&request));
+    let requests = server.state.request_log.lock().await;
+    let sent = requests
+        .iter()
+        .find(|sent| sent.path.ends_with("/symbols"))
+        .expect("symbols request");
+    assert_eq!(sent.method, reqwest::Method::POST);
+    assert_eq!(sent.path, "/rift/rest/v1/symbols");
+    assert_eq!(sent.query, None);
+    let body: serde_json::Value = serde_json::from_slice(&sent.body).expect("body");
+    assert_eq!(body["fqdn"], json!("rift://symbol/rust/demo"));
+    assert_eq!(body["page"], 1);
+    assert_eq!(body["max_results"], 10);
 }
 
 #[tokio::test]
@@ -2774,7 +2444,7 @@ async fn test_fixture_search_and_symbol_pages() {
     );
     assert!(
         client
-            .symbol_with_evidence(&symbol_request())
+            .symbols_with_evidence(&symbol_request())
             .await
             .map(|read| read.value)
             .is_ok()
@@ -2800,10 +2470,13 @@ async fn test_discovery_search_accepts_omitted_or_empty_package_selection() {
             .await
             .expect("discovery page");
         assert_eq!(page.items.len(), 1);
-        let PackageSearchItem::Search(hit) = &page.items[0] else {
-            panic!("symbol search hit")
+        let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &page.items[0].hit else {
+            panic!("symbol hit");
         };
-        assert_eq!(hit.package.name, "other");
+        assert_eq!(
+            symbol.origin.package.as_ref().expect("package owner").name,
+            "other"
+        );
     }
     let (_server, client) = operation_client(OperationFixture::UnrequestedPackage).await;
     assert_registered_field(
@@ -2823,12 +2496,12 @@ async fn test_fixture_page_assembly_handles_page_and_revisions() {
 
     let (server, client) = operation_client(OperationFixture::Valid).await;
     let result = client
-        .symbol_with_evidence(&symbol_request())
+        .symbols_with_evidence(&symbol_request())
         .await
         .map(|read| read.value)
         .expect("canonical result");
     assert!(
-        matches!(result, ExactSymbolResult::Found { ref declarations, .. } if declarations.len() == 1)
+        matches!(&result.symbols[0], rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { candidates, .. } if candidates.len() == 1)
     );
     assert_eq!(
         server.state.requests.load(Ordering::SeqCst),
@@ -2844,10 +2517,10 @@ async fn test_fixture_page_assembly_handles_page_and_revisions() {
         "revision",
     );
 
-    let (server, client) = operation_client(OperationFixture::CandidateBound).await;
-    let pages = client.search_packages_pages(&search_request(), 1).await;
-    assert_eq!(pages.ok().map(|value| value.items.len()), Some(1));
-    assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
+    let (server, client) = operation_client(OperationFixture::SearchMany).await;
+    let pages = client.search_packages_pages(&search_request(), 1000).await;
+    assert_eq!(pages.ok().map(|value| value.items.len()), Some(1001));
+    assert_eq!(server.state.requests.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -2936,12 +2609,11 @@ async fn test_fixture_rejects_unrequested_package() {
 }
 
 #[tokio::test]
-async fn test_fixture_rejects_invalid_origin_source_and_match_class() {
+async fn test_fixture_rejects_invalid_origin_and_source() {
     let cases = [
         (OperationFixture::InvalidOrigin, "origin"),
         (OperationFixture::InvalidSource, "source"),
         (OperationFixture::InvalidSourceIdentity, "source_identity"),
-        (OperationFixture::InvalidMatchClass, "match_class"),
     ];
     for (mode, field) in cases {
         let (_server, client) = operation_client(mode).await;
@@ -2954,86 +2626,28 @@ async fn test_fixture_rejects_invalid_origin_source_and_match_class() {
     }
 }
 
-/// Original name matching chooses the reported class before a qualified case fallback.
-#[test]
-fn test_search_match_class_uses_original_spelling_before_class() {
-    let mut request = search_request();
-    request.query = Some("module::searchhit SearchHit".to_owned());
-    let mut value = search_hit_json("demo", "first");
-    value["symbol"]["name"] = serde_json::json!("SearchHit");
-    value["qualified_name"] = serde_json::json!("Module::SearchHit");
-    value["match_class"] = serde_json::json!("name_exact");
-    let hit: PackageSearchHit = serde_json::from_value(value).expect("search hit fixture");
-    request.identifiers = Some(vec!["module::searchhit".to_owned(), "SearchHit".to_owned()]);
-    assert!((super::validate_search_match_class(&request, &hit)).is_ok());
-    request.identifiers = Some(Vec::new());
-    assert_registered_field(
-        &(super::validate_search_match_class(&request, &hit)).expect_err("registered refusal"),
-        "rift.client.response_invalid",
-        "match_class",
-    );
-}
-
-/// A hit reporting `unknown` reaches the caller when it matches none of the requested
-/// identifiers; `unknown` on a hit spelling a requested identifier contradicts it (#389).
-#[tokio::test]
-async fn test_fixture_accepts_unknown_match_class_on_a_hit_matching_no_identifier() {
-    for identifiers in [Vec::new(), vec!["absent".to_owned()]] {
-        let (_server, client) = operation_client(OperationFixture::UnknownMatchClass).await;
-        let mut request = search_request();
-        request.identifiers = Some(identifiers);
-        let page = client
-            .search_packages(&request, 20, 1)
-            .await
-            .expect("an unknown hit matching no identifier is valid");
-        assert_eq!(page.items.len(), 1);
-    }
-
-    let (_server, client) = operation_client(OperationFixture::UnknownMatchClass).await;
-    assert_registered_field(
-        &(client.search_packages(&search_request(), 20, 1).await).expect_err("registered refusal"),
-        "rift.client.response_invalid",
-        "match_class",
-    );
-}
-
-/// Exact identity selection preserves the declaration's original displayed spelling.
 #[tokio::test]
 async fn test_symbol_lookup_keeps_original_names() {
     for name in ["SearchHit", "searchHit"] {
         let mut value = symbol_result_json("demo", "first");
-        value["symbol"]["name"] = serde_json::json!(name);
+        value["symbols"][0]["candidates"][0]["symbol"]["name"] = json!(name);
         let result = canonical_symbol_response(value, &symbol_request(), SOURCE_BYTES_MAX)
             .await
-            .expect("canonical symbol");
-        let ExactSymbolResult::Found {
-            symbol,
-            declarations,
-            ..
-        } = result
+            .expect("candidate");
+        let rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { candidates, .. } =
+            &result.symbols[0]
         else {
-            panic!("found symbol")
+            panic!("candidate")
         };
-        assert_eq!(symbol.name, name);
-        assert_eq!(declarations.len(), 1);
-        assert_eq!(
-            declarations[0]
-                .unit
-                .as_ref()
-                .map(rift_protocol::identity::SourceAddress::as_str),
-            Some("rift://source?namespace=cargo&package=demo&path=src/first.rs")
-        );
+        assert_eq!(candidates[0].symbol.name, name);
+        assert_eq!(candidates[0].sources.len(), 1);
     }
-    let request = symbol_request();
-    let malformed = format!(" \t{}\n ", request.fqdn.as_str());
-    assert!(rift_protocol::identity::SymbolFqdn::parse(&malformed).is_err());
-    assert!(serde_json::from_value::<ExactSymbolParams>(json!({"fqdn": malformed})).is_err());
 }
 
 #[tokio::test]
 async fn test_symbol_lookup_refuses_discovery_match_class() {
     let mut value = symbol_result_json("demo", "first");
-    value["match_class"] = serde_json::json!("unknown");
+    value["symbols"][0]["match_class"] = serde_json::json!("unknown");
     assert_registered_field(
         &canonical_symbol_response(value, &symbol_request(), SOURCE_BYTES_MAX)
             .await
@@ -3048,61 +2662,28 @@ async fn test_symbol_lookup_refuses_discovery_match_class() {
 async fn test_hits_accept_the_symbol_fqdn_package_analysis_mints() {
     let hit = |id: &str| {
         let mut value = search_hit_json("demo", "first");
-        value["symbol"]["fqdn"] = serde_json::json!(id);
-        serde_json::from_value::<PackageSearchHit>(value).expect("search hit fixture")
+        value["hit"]["symbol"]["fqdn"] = serde_json::json!(id);
+        serde_json::from_value::<SearchHit>(value).expect("search hit fixture")
     };
     let minted = "rift://symbol/cargo/demo/~/rust/demo/surface/demo";
-    let candidate = PackageSearchCandidate::try_from(&hit(minted));
+    let candidate = domain::search_hit_identity(&hit(minted));
     assert!(candidate.is_ok(), "{minted}: {candidate:?}");
-    let refused = [
-        "rift://symbol/local/~/rust/demo/demo",
-        "rift://symbol/cargo/other/~/rust/demo/demo",
-        "rift://symbol/npm/demo/~/typescript/demo/demo",
-        "rift://symbol/cargo/demo/~/python/demo/demo",
-        "rift://symbol/rust/cargo/demo/src/first.rs/demo",
-    ];
-    for id in refused {
-        let error = PackageSearchCandidate::try_from(&hit(id)).expect_err("identity refusal");
-        assert_registered_field(&error, "rift.client.response_invalid", "symbol.fqdn");
-    }
-
-    let result = canonical_symbol_response(
-        symbol_result_json("demo", "first"),
-        &symbol_request(),
-        SOURCE_BYTES_MAX,
-    )
-    .await
-    .expect("canonical owner and source unit");
-    let ExactSymbolResult::Found {
-        symbol,
-        declarations,
-        ..
-    } = result
-    else {
-        panic!("found symbol")
-    };
-    assert_eq!(symbol.fqdn.as_ref(), Some(&symbol_request().fqdn));
-    assert_eq!(
-        declarations[0]
-            .unit
-            .as_ref()
-            .map(rift_protocol::identity::SourceAddress::as_str),
-        Some("rift://source?namespace=cargo&package=demo&path=src/first.rs")
-    );
-    for unit in [
-        "rift://source?namespace=cargo&package=other&path=src/first.rs",
-        "rift://source?namespace=npm&package=demo&path=src/first.rs",
+    for (id, field) in [
+        ("rift://symbol/local/~/rust/demo/demo", "symbol.fqdn"),
+        (
+            "rift://symbol/cargo/other/~/rust/demo/demo",
+            "symbol.origin",
+        ),
+        ("rift://symbol/npm/demo/~/typescript/demo/demo", "symbol"),
+        ("rift://symbol/cargo/demo/~/python/demo/demo", "symbol"),
     ] {
-        let mut value = symbol_result_json("demo", "first");
-        value["declarations"][0]["unit"] = serde_json::json!(unit);
-        assert_registered_field(
-            &canonical_symbol_response(value, &symbol_request(), SOURCE_BYTES_MAX)
-                .await
-                .expect_err("foreign source owner"),
-            "rift.client.response_invalid",
-            "body",
-        );
+        let error = domain::search_hit_identity(&hit(id)).expect_err("identity refusal");
+        assert_registered_field(&error, "rift.client.response_invalid", field);
     }
+    let mut malformed = search_hit_json("demo", "first");
+    malformed["hit"]["symbol"]["fqdn"] =
+        serde_json::json!("rift://symbol/rust/cargo/demo/src/first.rs/demo");
+    assert!(serde_json::from_value::<SearchHit>(malformed).is_err());
 }
 
 #[test]
@@ -3166,87 +2747,19 @@ async fn test_fixture_rejects_invalid_capabilities() {
 fn test_capabilities_still_searching_declaration_source_are_refused() {
     let mut value: serde_json::Value =
         serde_json::from_str(&capabilities_json()).expect("capabilities fixture");
-    let current: ContextBounds =
+    let current: Capabilities =
         serde_json::from_value(value.clone()).expect("current capabilities");
     assert!((validate_capabilities(&current)).is_ok());
     value["required_search_fields"]
         .as_array_mut()
         .expect("required_search_fields is an array")
         .push(serde_json::json!("declaration_source"));
-    let previous: ContextBounds = serde_json::from_value(value).expect("previous capabilities");
+    let previous: Capabilities = serde_json::from_value(value).expect("previous capabilities");
     assert_registered_field(
         &(validate_capabilities(&previous)).expect_err("registered refusal"),
         "rift.client.response_invalid",
         "required_search_fields",
     );
-}
-
-#[tokio::test]
-async fn test_fixture_enforces_active_server_bounds() {
-    let (_server, client) = operation_client(OperationFixture::TightBounds).await;
-    assert_registered_field(
-        &(client.search_packages(&search_request(), 3, 1).await).expect_err("registered refusal"),
-        "rift.client.request_invalid",
-        "max_results",
-    );
-    assert!(matches!(
-        client.resolve_package_context(&resolution_request()).await,
-        Err(ref error) if error.slug().as_str() == "rift.client.body_limit"
-            && error_text_field(error, "direction") == "response"
-    ));
-
-    // Each page read meets the advertised response body bound on its own request, refusing
-    // the page by its declared length, and records the failure a later request answers.
-    let mut search_page = search_page_json("demo", None, "analyzer-v2", "first");
-    numbered_page(&mut search_page, Some("page=1&max_results=2"), 1);
-    let search_page = search_page.to_string();
-    let mut symbol_page = symbol_list(symbol_result_json("demo", "first"));
-    symbol_page["analyzer_revision"] = json!("analyzer-v1");
-    symbol_page["corpus_revision"] = json!("corpus-v1");
-    let symbol_page = symbol_page.to_string();
-    for (endpoint, page) in [
-        (crate::contract::Endpoint::Search, search_page),
-        (crate::contract::Endpoint::Symbols, symbol_page),
-    ] {
-        let (server, client) = operation_client(OperationFixture::TightBounds).await;
-        let error = operation_failure(&client, endpoint)
-            .await
-            .expect("body bound refusal");
-        assert_eq!(error.slug().as_str(), "rift.client.body_limit");
-        assert_eq!(error_text_field(&error, "direction"), "response");
-        assert_eq!(error_text_field(&error, "bytes"), page.len().to_string());
-        assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
-        let cached = client
-            .capabilities()
-            .await
-            .expect_err("recorded body refusal");
-        assert_eq!(cached.to_string(), error.to_string());
-        assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
-    }
-
-    // A request bound a previous context answer advertised refuses the next context before
-    // it is sent.
-    let (server, client) = operation_client(OperationFixture::TightRequestBound).await;
-    client.capabilities().await.expect("advertised bounds");
-    assert!(matches!(
-        client.resolve_package_context(&resolution_request()).await,
-        Err(ref error) if error.slug().as_str() == "rift.client.body_limit"
-            && error_text_field(error, "direction") == "request"
-    ));
-    assert_eq!(server.state.requests.load(Ordering::SeqCst), 1);
-
-    let (server, client) = operation_client(OperationFixture::TightSourceBound).await;
-    let mut request = search_request();
-    request.include = Some(crate::PackageSearchRequestInclude {
-        source: Some(true),
-        providers: None,
-    });
-    assert_registered_field(
-        &(client.search_packages(&request, 20, 1).await).expect_err("registered refusal"),
-        "rift.client.response_invalid",
-        "source",
-    );
-    assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -3271,97 +2784,24 @@ fn generated_read_warning_preserves_bound_and_source_evidence() {
 }
 
 #[test]
-fn generated_exact_symbol_shapes_keep_shared_requests_and_typed_outcomes() {
-    use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult, ExactSymbolsParams};
-    const ID: &str = "rift://symbol/cargo/tokio/~/rust/tokio#Beacon";
-    let request: ExactSymbolParams = serde_json::from_value(json!({
-        "fqdn": ID, "include": {"history": true, "documentation": true}, "max_results": 5,
-    }))
-    .expect("shared request");
-    let wire = serde_json::to_value(ExactSymbolsParams::from(request.clone()))
-        .expect("shared request encoding");
-    let generated = crate::generated::ExactSymbolsParams {
-        fqdn: crate::generated::ExactSymbolsParamsFqdn::SymbolFqdn(
-            request.fqdn.as_str().to_owned(),
-        ),
-        include: Some(crate::generated::SymbolInclude {
-            documentation: Some(true),
-            history: Some(true),
-        }),
-        max_results: Some(request.max_results),
-        page: Some(request.page),
-        registry: request.registry.as_ref().map(ToString::to_string),
-        revision: request.revision.as_ref().map(ToString::to_string),
+fn generated_candidate_symbol_shapes_keep_shared_requests_and_results() {
+    let request = symbol_request();
+    let wire = serde_json::to_value(&request).expect("request");
+    let generated = crate::generated::SymbolsParams {
+        fqdn: crate::generated::SymbolsParamsFqdn::SymbolAddress("rift://symbol/rust/demo".into()),
+        ..Default::default()
     };
     assert_eq!(
-        serde_json::to_value(&generated).expect("generated request wire"),
+        serde_json::to_value(generated).expect("generated request"),
         wire
     );
-    assert_eq!(
-        generated.fqdn,
-        crate::generated::ExactSymbolsParamsFqdn::SymbolFqdn(request.fqdn.as_str().to_owned())
-    );
-    assert_eq!(generated.max_results, Some(5));
-    assert_eq!(
-        generated.include,
-        Some(crate::generated::SymbolInclude {
-            documentation: Some(true),
-            history: Some(true),
-        })
-    );
-    for value in [
-        json!({"outcome": "found", "symbol": {"fqdn": ID, "language": "rust", "name": "Beacon", "kind": "struct"}, "revision": "rift://revision/cargo/tokio@1.50.0", "pagination": {"page":1,"pages":1,"max_results":10,"total":1}, "declarations": []}),
-        json!({"outcome": "missing", "symbol_not_found": {"fqdn": ID, "alternatives": []}, "revision": "rift://revision/cargo/tokio@1.50.0", "origin": {"kind":"registry","endpoint":"crates.io"}}),
-        json!({"outcome": "unavailable", "fqdn": ID, "reason": "exact_release"}),
-    ] {
-        let shared: ExactSymbolResult =
-            serde_json::from_value(value.clone()).expect("shared outcome");
-        assert!(shared.is_valid_for(&request.fqdn));
-        let generated: crate::generated::ExactSymbolResult =
-            serde_json::from_value(value).expect("generated outcome shape");
-        match (shared, generated) {
-            (
-                ExactSymbolResult::Found { symbol, .. },
-                crate::generated::ExactSymbolResult::Object(result),
-            ) => {
-                assert_eq!(result.outcome, "found");
-                assert_eq!(
-                    result.symbol.fqdn.as_deref(),
-                    symbol
-                        .fqdn
-                        .as_ref()
-                        .map(rift_protocol::read::SymbolFqdn::as_str)
-                );
-                assert!(result.declarations.is_empty());
-            }
-            (
-                ExactSymbolResult::Missing {
-                    symbol_not_found, ..
-                },
-                crate::generated::ExactSymbolResult::Object2(result),
-            ) => {
-                assert_eq!(result.outcome, "missing");
-                assert_eq!(result.symbol_not_found.fqdn, symbol_not_found.fqdn.as_str());
-            }
-            (
-                ExactSymbolResult::Unavailable { fqdn: id, .. },
-                crate::generated::ExactSymbolResult::Object3(result),
-            ) => {
-                assert_eq!(result.outcome, "unavailable");
-                assert_eq!(result.fqdn, id.as_str());
-            }
-            _ => panic!("generated outcome must keep the shared branch"),
-        }
-    }
-    assert!(
-        serde_json::from_value::<ExactSymbolParams>(json!({"fqdn": ID, "name": "Beacon"})).is_err()
-    );
-    assert!(
-        serde_json::from_value::<ExactSymbolResult>(
-            json!({"outcome": "unavailable", "reason": "exact_release"})
-        )
-        .is_err()
-    );
+    let mut value = symbol_result_json("demo", "first");
+    let shared: SymbolsResult = serde_json::from_value(value.clone()).expect("shared response");
+    assert!(shared.is_valid_for_request(&request));
+    value["analyzer_revision"] = json!("analyzer-v1");
+    value["corpus_revision"] = json!("corpus-v1");
+    let _: crate::generated::SymbolsResult =
+        serde_json::from_value(value).expect("generated response");
 }
 
 #[path = "edges/tests.rs"]
@@ -3389,51 +2829,27 @@ fn numbered_page(value: &mut serde_json::Value, query: Option<&str>, total: u64)
 }
 
 fn edge_response(pages: &[serde_json::Value]) -> Response {
-    let Some(mut answer) = pages.first().cloned() else {
-        return json_response(&serde_json::Value::Null, None);
-    };
-    for page in pages.iter().skip(1) {
-        for key in ["symbols", "sources"] {
-            for value in page[key].as_array().into_iter().flatten() {
-                let target = answer
-                    .as_object_mut()
-                    .expect("batch")
-                    .entry(key)
-                    .or_insert_with(|| serde_json::json!([]))
-                    .as_array_mut()
-                    .expect("catalog");
-                if !target.contains(value) {
-                    target.push(value.clone());
-                }
-            }
-        }
-        for (index, group) in page["groups"].as_array().into_iter().flatten().enumerate() {
-            for key in ["edges", "occurrences"] {
-                let values = group[key].as_array().cloned().unwrap_or_default();
-                answer["groups"][index]
-                    .as_object_mut()
-                    .expect("group")
-                    .entry(key)
-                    .or_insert_with(|| serde_json::json!([]))
-                    .as_array_mut()
-                    .expect("group records")
-                    .extend(values);
-            }
-        }
-    }
-    json_response(&answer, None)
+    json_response(pages.first().unwrap_or(&serde_json::Value::Null), None)
 }
 
-fn declaration_page(mut value: serde_json::Value, request_body: &[u8]) -> serde_json::Value {
+fn candidate_page(mut value: serde_json::Value, request_body: &[u8]) -> serde_json::Value {
     let request: serde_json::Value =
-        serde_json::from_slice(request_body).expect("declaration request");
-    let Some(items) = value["declarations"].as_array() else {
-        return value;
-    };
-    let page = request["page"].as_u64().unwrap_or(1);
-    let max_results = request["max_results"].as_u64().unwrap_or(10);
-    let pagination = rift_protocol::read::Pagination::new(page, max_results, items.len() as u64);
-    value["pagination"] = serde_json::to_value(pagination).expect("pagination");
+        serde_json::from_slice(request_body).expect("candidate request");
+    for entry in value["symbols"].as_array_mut().expect("candidate batch") {
+        if let Some(items) = entry["candidates"].as_array() {
+            let page = request["page"].as_u64().unwrap_or(1);
+            let max = request["max_results"].as_u64().unwrap_or(10);
+            let pagination = rift_protocol::read::Pagination::new(page, max, items.len() as u64);
+            let items = items
+                .iter()
+                .skip(pagination.offset())
+                .take(usize::try_from(max).expect("fixture page size fits usize"))
+                .cloned()
+                .collect::<Vec<_>>();
+            entry["candidates"] = json!(items);
+            entry["pagination"] = serde_json::to_value(pagination).expect("page");
+        }
+    }
     value
 }
 
@@ -3445,7 +2861,174 @@ fn capabilities_require_edge_features() {
         .as_object_mut()
         .expect("capabilities")
         .remove("edge_features");
-    let error = serde_json::from_value::<ContextBounds>(value)
+    let error = serde_json::from_value::<Capabilities>(value)
         .expect_err("capabilities require edge_features");
     assert!(error.to_string().contains("edge_features"), "{error}");
 }
+
+#[test]
+fn test_request_edges_are_validated_before_transport() {
+    let mut search = search_request();
+    search.terms.as_mut().expect("lexical terms")[0].phrase = true;
+    search.terms.as_mut().expect("lexical terms")[0].prefix = true;
+    assert_registered_field(
+        &(validate_search_request(&search)).expect_err("registered refusal"),
+        "rift.client.request_invalid",
+        "phrase_prefix",
+    );
+    let mut search = search_request();
+    search.terms.as_mut().expect("lexical terms")[0].text = "ab".to_owned();
+    search.terms.as_mut().expect("lexical terms")[0].prefix = true;
+    assert_registered_field(
+        &(validate_search_request(&search)).expect_err("registered refusal"),
+        "rift.client.request_invalid",
+        "prefix",
+    );
+    let mut search = search_request();
+    search.phase = Some(PackageSearchRequestPhase::Broad);
+    assert_registered_field(
+        &(validate_search_request(&search)).expect_err("registered refusal"),
+        "rift.client.request_invalid",
+        "broad_phase",
+    );
+    let mut search = search_request();
+    search.packages = Some(vec![package_request(), package_request()]);
+    assert_registered_field(
+        &(validate_search_request(&search)).expect_err("registered refusal"),
+        "rift.client.request_invalid",
+        "duplicate_package",
+    );
+    assert_registered_field(
+        &(validate_numbered_page(0, 1)).expect_err("registered refusal"),
+        "rift.client.request_invalid",
+        "max_results",
+    );
+    assert_registered_field(
+        &(validate_numbered_page(1, 0)).expect_err("registered refusal"),
+        "rift.client.request_invalid",
+        "page",
+    );
+}
+
+#[tokio::test]
+async fn test_fixture_enforces_active_server_bounds() {
+    let (_server, client) = operation_client(OperationFixture::TightBounds).await;
+    assert_registered_field(
+        &(client.search_packages(&search_request(), 3, 1).await).expect_err("registered refusal"),
+        "rift.client.request_invalid",
+        "max_results",
+    );
+    // Each page read meets the advertised response body bound on its own request, refusing
+    // the page by its declared length, and records the failure a later request answers.
+    let mut search_page = search_page_json("demo", None, "analyzer-v2", "first");
+    numbered_page(&mut search_page, Some("page=1&max_results=2"), 1);
+    let search_page = search_page.to_string();
+    let mut symbol_page = symbol_result_json("demo", "first");
+    symbol_page["analyzer_revision"] = json!("analyzer-v1");
+    symbol_page["corpus_revision"] = json!("corpus-v1");
+    let symbol_page = symbol_page.to_string();
+    for (endpoint, page) in [
+        (crate::contract::Endpoint::Search, search_page),
+        (crate::contract::Endpoint::Symbols, symbol_page),
+    ] {
+        let (server, client) = operation_client(OperationFixture::TightBounds).await;
+        let error = operation_failure(&client, endpoint)
+            .await
+            .expect("body bound refusal");
+        assert_eq!(error.slug().as_str(), "rift.client.body_limit");
+        assert_eq!(error_text_field(&error, "direction"), "response");
+        assert_eq!(error_text_field(&error, "bytes"), page.len().to_string());
+        assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
+        let cached = client
+            .capabilities()
+            .await
+            .expect_err("recorded body refusal");
+        assert_eq!(cached.to_string(), error.to_string());
+        assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
+    }
+
+    let (server, client) = operation_client(OperationFixture::TightRequestBound).await;
+    client.capabilities().await.expect("advertised bounds");
+    let error = client
+        .search_packages(&search_request(), 2, 1)
+        .await
+        .expect_err("request body bound");
+    assert_eq!(error.slug().as_str(), "rift.client.body_limit");
+    assert_eq!(error_text_field(&error, "direction"), "request");
+    assert_eq!(server.state.requests.load(Ordering::SeqCst), 1);
+
+    let (server, client) = operation_client(OperationFixture::TightSourceBound).await;
+    let mut request = search_request();
+    request.include = Some(crate::PackageSearchRequestInclude {
+        source: Some(true),
+        providers: None,
+    });
+    assert_registered_field(
+        &(client.search_packages(&request, 20, 1).await).expect_err("registered refusal"),
+        "rift.client.response_invalid",
+        "source",
+    );
+    assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn candidate_transport_keeps_order_binding_context_and_publication() {
+    let mut value = symbol_result_json("demo", "first");
+    value["symbols"][0]["candidates"][0]["binding"] = json!({"java.module":"reader"});
+    value["symbols"].as_array_mut().expect("batch").extend([
+        json!({"fqdn":"rift://symbol/rust/demo#Missing","candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}),
+        json!({"fqdn":"rift://symbol/rust/demo#Unanswered","outcome":"unavailable","reason":"no_results_found"})
+    ]);
+    let request:SymbolsParams=serde_json::from_value(json!({"fqdn":["rift://symbol/rust/demo","rift://symbol/rust/demo#Missing","rift://symbol/rust/demo#Unanswered"]})).expect("batch request");
+    let (server, client) = operation_client(OperationFixture::ExactSymbol(value)).await;
+    let context:crate::ReadContext=serde_json::from_value(json!({"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]})).expect("importer selection");
+    let answer = client
+        .with_read_context(context)
+        .expect("selected client")
+        .symbols_with_evidence(&request)
+        .await
+        .expect("candidate batch");
+    assert!(answer.value.is_valid_for_request(&request));
+    assert_eq!(
+        answer.evidence,
+        rift_protocol::context::PublicationEvidence::new("analyzer-v1", "corpus-v1")
+            .expect("publication")
+    );
+    let rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { candidates, .. } =
+        &answer.value.symbols[0]
+    else {
+        panic!("candidate")
+    };
+    assert!(candidates[0].binding.is_some());
+    let requests = server.state.request_log.lock().await;
+    let sent = requests
+        .iter()
+        .find(|sent| sent.path.ends_with("/symbols"))
+        .expect("symbols request");
+    let body: serde_json::Value = serde_json::from_slice(&sent.body).expect("body");
+    assert_eq!(body["context"]["packages"][0]["version"], "1.0.0");
+    assert_eq!(
+        body["fqdn"],
+        serde_json::to_value(&request.fqdn).expect("ordered addresses")
+    );
+}
+
+#[tokio::test]
+async fn candidate_transport_preserves_public_unavailability_causes() {
+    for reason in crate::symbol::PUBLIC_SYMBOL_REASONS {
+        let value = json!({
+            "revision":"rift://revision/cargo/demo@1.0.0",
+            "symbols":[{"fqdn":"rift://symbol/rust/demo", "outcome":"unavailable", "reason":reason}]
+        });
+        let (_server, client) = operation_client(OperationFixture::ExactSymbol(value)).await;
+        let answer = client
+            .symbols_with_evidence(&symbol_request())
+            .await
+            .expect("typed unavailable answer");
+        assert!(matches!(answer.value.symbols.as_slice(),
+            [rift_protocol::symbol_read::SymbolCandidatesResult::Unavailable { reason: actual, .. }] if *actual == reason));
+    }
+}
+
+#[path = "tests/stats.rs"]
+mod stats;

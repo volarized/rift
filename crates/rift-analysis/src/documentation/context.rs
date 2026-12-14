@@ -62,7 +62,7 @@ fn read_excerpt(
         warn(
             result,
             &block.source,
-            DocumentationWarningKind::SourceTruncated,
+            DocumentationWarningKind::SourceUnavailable,
         );
         return None;
     };

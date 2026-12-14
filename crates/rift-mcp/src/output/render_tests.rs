@@ -221,7 +221,6 @@ fn commit_hit() -> CommitHit {
     CommitHit {
         revision: RevisionId("1f2080e49da12fee4431e6872630509355cd62d1".to_owned()),
         message: "Fix the cache\n\nBody line".to_owned(),
-
         author: author(),
         timestamp: "2026-08-21T14:03:22+00:00".to_owned(),
         paths: vec![project_path("src/a.rs"), project_path("src/b.rs")],
@@ -2174,7 +2173,6 @@ fn a_full_commit_message_ends_directly_after_its_body() {
     };
     let subject_only = CommitHit {
         message: "Fix the cache".to_owned(),
-
         paths: Vec::new(),
         ..commit_hit()
     };
@@ -2196,7 +2194,6 @@ fn a_full_commit_message_ends_directly_after_its_body() {
 fn all_commit_paths_are_labelled_and_missing_paths_write_no_label() {
     let truncated = CommitHit {
         message: "Fix".to_owned(),
-
         ..commit_hit()
     };
     golden(
@@ -2214,11 +2211,16 @@ fn all_commit_paths_are_labelled_and_missing_paths_write_no_label() {
     let none = CommitHit {
         message: "Fix".to_owned(),
         paths: Vec::new(),
-
         ..commit_hit()
     };
-    let output = rendered(&commit_answer(none));
-    assert!(!output.contains("paths"), "{output}");
+    golden(
+        &commit_answer(none),
+        &[
+            "1 result",
+            "\t1f2080e4 | Alice <alice@example.com> | 2026-08-21 14:03 +00:00",
+            "\tFix",
+        ],
+    );
 }
 
 #[test]
@@ -3370,10 +3372,6 @@ fn canonical_read_render_keeps_missing_and_unavailable_distinct() {
     assert!(!text.contains("revision "));
 }
 
-fn narrowed_query() -> ReadWarning {
-    ReadWarning::QueryNarrowed { terms_max: 8 }
-}
-
 fn unavailable_search(
     reason: rift_protocol::symbol_read::SymbolUnavailableReason,
     warnings: Vec<ReadWarning>,
@@ -3396,7 +3394,7 @@ fn a_symbol_read_renders_no_results_found_with_operator_diagnostics() {
                 reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
             },
         ],
-        warnings: vec![ReadWarning::GlobalAccessDisabled, narrowed_query()],
+        warnings: vec![ReadWarning::GlobalAccessDisabled],
     };
     unavailable.log_warnings();
     let text = rendered(&unavailable);
@@ -3407,7 +3405,7 @@ fn a_symbol_read_renders_no_results_found_with_operator_diagnostics() {
 fn a_search_renders_no_results_found() {
     use rift_protocol::symbol_read::SymbolUnavailableReason;
     let reason = SymbolUnavailableReason::NoResultsFound;
-    let mut unavailable = unavailable_search(reason, vec![narrowed_query()]);
+    let mut unavailable = unavailable_search(reason, vec![ReadWarning::DependencyContextPending]);
     unavailable.log_warnings();
     let text = rendered(&unavailable);
     assert_eq!(text, "unavailable | no_results_found\n");
@@ -3418,7 +3416,7 @@ fn a_query_renders_no_results_found_with_operator_diagnostics() {
     use rift_protocol::query::QueryReadResult;
     use rift_protocol::symbol_read::SymbolUnavailableReason;
     let reason = SymbolUnavailableReason::NoResultsFound;
-    let warnings = vec![narrowed_query()];
+    let warnings = vec![ReadWarning::DependencyContextPending];
     let answer = QueryReadResult::Unavailable(unavailable_search(reason, warnings));
     let mut output = super::QueryOutput::from(answer);
     output.log_warnings();
@@ -3432,15 +3430,6 @@ fn a_read_renders_no_results_found_with_a_global_diagnostic() {
     use rift_protocol::symbol_read::SymbolUnavailableReason;
     let reason = SymbolUnavailableReason::NoResultsFound;
     let mut unavailable = unavailable_search(reason, vec![ReadWarning::GlobalAccessDisabled]);
-    unavailable.log_warnings();
-    assert_eq!(rendered(&unavailable), "unavailable | no_results_found\n");
-}
-
-#[test]
-fn a_search_renders_no_results_found_with_a_narrowed_query() {
-    use rift_protocol::symbol_read::SymbolUnavailableReason;
-    let reason = SymbolUnavailableReason::NoResultsFound;
-    let mut unavailable = unavailable_search(reason, vec![narrowed_query()]);
     unavailable.log_warnings();
     assert_eq!(rendered(&unavailable), "unavailable | no_results_found\n");
 }
