@@ -1,9 +1,12 @@
 //! The in-memory dataset one graph query is evaluated over.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use oxrdf::vocab::rdf;
 use oxrdf::{BlankNode, Dataset, GraphNameRef, Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 use rift_error::{RiftError, errors};
 use rift_protocol::identity::{NAMESPACE_URI_PREFIX, SymbolAddressNamespace, SymbolNamespace};
+use rift_protocol::occurrence::OccurrenceCandidate;
 use rift_protocol::read::{Language, SourceUnitId, SymbolFqdn, TextRange};
 use sha2::{Digest as _, Sha256};
 
@@ -15,6 +18,11 @@ mod reified_edges;
 mod retrieval;
 
 pub use flows::QueryFlows;
+
+/// IRI prefix of the graph holding the facts of one set of candidates.
+const CHOICE_GRAPH_PREFIX: &str = "urn:rift:graph:choice:";
+/// The graph of every set of candidates facts were written under.
+pub(super) type ChoiceGraphs = BTreeMap<BTreeSet<OccurrenceCandidate>, NamedNode>;
 
 /// IRI prefix of a symbol FQDN.
 const SYMBOL_PREFIX: &str = "rift://symbol/";
@@ -241,6 +249,7 @@ pub enum GraphFact<'a> {
 pub struct GraphDataset {
     dataset: Dataset,
     limits: GraphLimits,
+    choices: ChoiceGraphs,
 }
 
 impl GraphDataset {
@@ -250,6 +259,8 @@ impl GraphDataset {
             dataset: Dataset::new(),
             limits,
             edge_reifiers: std::collections::HashMap::new(),
+            choices: ChoiceGraphs::new(),
+            under: None,
         }
     }
 
@@ -270,6 +281,11 @@ impl GraphDataset {
         &self.dataset
     }
 
+    /// The graph of every set of candidates facts were written under.
+    pub(super) const fn choices(&self) -> &ChoiceGraphs {
+        &self.choices
+    }
+
     /// A dataset holding arbitrary triples, for conformance cases outside the vocabulary.
     #[cfg(test)]
     pub(super) fn from_triples(
@@ -280,7 +296,11 @@ impl GraphDataset {
             .into_iter()
             .map(|triple| triple.in_graph(oxrdf::GraphName::DefaultGraph))
             .collect();
-        Self { dataset, limits }
+        Self {
+            dataset,
+            limits,
+            choices: ChoiceGraphs::new(),
+        }
     }
 }
 
@@ -291,6 +311,9 @@ pub struct GraphDatasetBuilder {
     dataset: Dataset,
     limits: GraphLimits,
     edge_reifiers: std::collections::HashMap<reified_edges::EdgeEvidence, usize>,
+    choices: ChoiceGraphs,
+    /// The graph facts are written to while [`Self::insert_under`] runs.
+    under: Option<NamedNode>,
 }
 
 impl GraphDatasetBuilder {
@@ -342,7 +365,29 @@ impl GraphDatasetBuilder {
         Ok(())
     }
 
+    /// Writes the facts `write` inserts under `candidates`: they hold only where the symbol
+    /// IRI of each candidate's owner stands for that candidate. Facts of a named graph keep it.
+    pub fn insert_under<T>(
+        &mut self,
+        candidates: BTreeSet<OccurrenceCandidate>,
+        write: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let next = self.choices.len();
+        let graph = self
+            .choices
+            .entry(candidates)
+            .or_insert_with(|| NamedNode::new_unchecked(format!("{CHOICE_GRAPH_PREFIX}{next}")));
+        let outer = self.under.replace(graph.clone());
+        let written = write(self);
+        self.under = outer;
+        written
+    }
+
     fn insert_triples(&mut self, triples: Vec<Triple>, graph: GraphNameRef<'_>) {
+        let graph = match (&self.under, graph) {
+            (Some(under), GraphNameRef::DefaultGraph) => under.as_ref().into(),
+            _ => graph,
+        };
         for triple in triples {
             self.dataset.insert(triple.as_ref().in_graph(graph));
         }
@@ -427,6 +472,7 @@ impl GraphDatasetBuilder {
         GraphDataset {
             dataset: self.dataset,
             limits: self.limits,
+            choices: self.choices,
         }
     }
 }

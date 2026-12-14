@@ -299,7 +299,13 @@ impl RiftProxy {
                     }
                 }
                 let dataset = dataset.build();
-                let mut answer: QueryAnswer = dataset.evaluate(&query, &cancellation)?.into();
+                let mut answer: QueryAnswer = match dataset.evaluate(&query, &cancellation)? {
+                    Ok(answer) => answer.into(),
+                    Err(reason) => {
+                        let limits = RetainedViewLimits::from(&configuration);
+                        return Ok((unavailable(reason).into(), None, limits));
+                    }
+                };
                 dataset.annotate_providers(&mut answer)?;
                 let view = proxy_view(selected.iter().filter_map(|result| result.view.as_ref()))?;
                 if cancellation.is_cancelled() {

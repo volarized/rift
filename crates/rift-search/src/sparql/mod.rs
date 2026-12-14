@@ -29,7 +29,7 @@
 //! let dataset = graph.build();
 //!
 //! let query = GraphQuery::parse("SELECT ?callee { ?caller :kind \"function\" ; :calls ?callee }", &limits)?;
-//! let GraphAnswer::Solutions(table) = dataset.evaluate(&query, &QueryCancellation::new())? else {
+//! let Ok(GraphAnswer::Solutions(table)) = dataset.evaluate(&query, &QueryCancellation::new())? else {
 //!     unreachable!("a SELECT answers solutions");
 //! };
 //! assert_eq!(table.rows, vec![vec![Some(GraphTerm::Iri(parse.as_str().to_owned()))]]);
@@ -47,6 +47,7 @@ mod presentation;
 mod query;
 mod query_thread;
 mod requirements;
+mod resolution;
 mod retrieval;
 mod vocabulary;
 

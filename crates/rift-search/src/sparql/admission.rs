@@ -42,6 +42,9 @@ pub(super) struct Admission {
     pub(super) embedded_patterns: usize,
     pub(super) semantics: Option<SemanticInventory>,
     pub(super) reification: EdgeReification,
+    /// Whether the answer must hold in every resolution: any form but a `SELECT` of positive
+    /// patterns under at most an outer slice.
+    pub(super) exact: bool,
     reifier: ReifierReads,
 }
 
@@ -79,6 +82,7 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
         return refused("a FROM or FROM NAMED clause outside the selected local dataset");
     }
     let describes = matches!(query, Query::Describe(_));
+    let selects = matches!(query, Query::Select(_));
     let describes_namespace = matches!(query, Query::Describe(describe) if matches!(
         &describe.pattern,
         QueryExpression::Extend { expression: Expression::NamedNode(iri), .. }
@@ -106,18 +110,29 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
         },
         semantics: (!describes).then(SemanticInventory::default),
         named_local,
+        exact: !selects,
         ..Admission::default()
     };
+    let mut outer = true;
     let mut pending = Pending::from(Visit::Pattern(root));
     while let Some(visit) = pending.next(limits)? {
         match visit {
             Visit::Pattern(pattern) => {
+                let outer = std::mem::take(&mut outer);
+                admission.exact |= match pattern {
+                    QueryExpression::Slice { .. } => !outer,
+                    QueryExpression::LeftJoin { .. }
+                    | QueryExpression::Minus { .. }
+                    | QueryExpression::Group { .. } => true,
+                    _ => false,
+                };
                 joined.count(pattern);
                 admit_pattern(pattern, &mut admission, &mut pending)?;
             }
             Visit::Expression(expression) => {
-                admission.embedded_patterns +=
-                    usize::from(matches!(expression, Expression::Exists(_)));
+                let exists = matches!(expression, Expression::Exists(_));
+                admission.exact |= exists;
+                admission.embedded_patterns += usize::from(exists);
                 push_expression_children(expression, &mut pending);
             }
         }

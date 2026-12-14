@@ -748,7 +748,10 @@ impl AcquiredGraph {
             }
             dataset.publish_local_graph();
         }
-        let answer = evaluate_acquired_query(&dataset.build(), query, cancellation)?;
+        let answer = match evaluate_acquired_query(&dataset.build(), query, cancellation)? {
+            Ok(answer) => answer,
+            Err(reason) => return Ok(query_unavailable(reason).into()),
+        };
         let views = views.get().ok_or_else(retention_failure)?;
         let retention = QueryRetention {
             key,
@@ -879,10 +882,13 @@ fn evaluate_acquired_query(
     dataset: &GraphDataset,
     query: &GraphQuery,
     cancellation: &QueryCancellation,
-) -> Result<QueryAnswer, RiftError> {
-    let mut answer: QueryAnswer = dataset.evaluate(query, cancellation)?.into();
+) -> Result<Result<QueryAnswer, SymbolUnavailableReason>, RiftError> {
+    let mut answer: QueryAnswer = match dataset.evaluate(query, cancellation)? {
+        Ok(answer) => answer.into(),
+        Err(reason) => return Ok(Err(reason)),
+    };
     dataset.annotate_providers(&mut answer)?;
-    Ok(answer)
+    Ok(Ok(answer))
 }
 
 /// Selects one fixed-size answer page within the accepted response byte bound.

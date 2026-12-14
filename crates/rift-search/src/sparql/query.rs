@@ -2,6 +2,7 @@
 
 use rift_error::{RiftError, errors};
 use rift_protocol::read::SearchScope;
+use spargebra::algebra::QueryExpression;
 use spargebra::{Query, SparqlParser};
 
 use super::admission::{Admission, admit};
@@ -125,6 +126,35 @@ impl GraphQuery {
     /// Whether the algebra can be answered by the complete local symbol inventory.
     pub(super) const fn symbol_only(&self) -> bool {
         self.admission.symbol_only
+    }
+
+    /// Whether the answer must hold in every candidate resolution.
+    pub(super) const fn is_exact(&self) -> bool {
+        self.admission.exact
+    }
+
+    /// The query without its outer slice, and that slice's offset and limit.
+    pub(super) fn unsliced(&self) -> (Query, u64, Option<u64>) {
+        let mut query = self.query.clone();
+        let Query::Select(select) = &mut query else {
+            return (query, 0, None);
+        };
+        let pattern = std::mem::replace(
+            &mut select.expression,
+            QueryExpression::Bgp {
+                patterns: Vec::new(),
+            },
+        );
+        let (inner, offset, limit) = match pattern {
+            QueryExpression::Slice {
+                inner,
+                offset,
+                limit,
+            } => (*inner, offset, limit),
+            pattern => (pattern, 0, None),
+        };
+        select.expression = inner;
+        (query, offset, limit)
     }
 
     /// Whether the algebra selects the accepted local named graph.

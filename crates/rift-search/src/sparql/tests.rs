@@ -164,7 +164,9 @@ fn insert_syntax_elements(
 
 fn answer(dataset: &GraphDataset, text: &str) -> Result<GraphAnswer, RiftError> {
     let query = GraphQuery::parse(text, dataset.limits())?;
-    dataset.evaluate(&query, &QueryCancellation::new())
+    Ok(dataset
+        .evaluate(&query, &QueryCancellation::new())?
+        .expect("one resolution"))
 }
 
 /// The rows of a `SELECT`, each value rendered as its IRI or lexical form.

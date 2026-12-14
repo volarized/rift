@@ -3198,6 +3198,7 @@ fn syntax_query(page: &SyntaxFixture) -> super::QueryOutput {
         .build()
         .evaluate(&query, &QueryCancellation::new())
         .expect("syntax query answer")
+        .expect("one resolution")
         .into();
     let QueryAnswer::Bindings { bindings, .. } = &answer else {
         panic!("syntax rows")

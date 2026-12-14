@@ -153,8 +153,10 @@ mod tests {
             "SELECT ?edge { ?edge a :Edge; :provider 'lsp' }",
         ] {
             let query = GraphQuery::parse(statement, &GraphLimits::default())?;
-            let mut answer: QueryAnswer =
-                dataset.evaluate(&query, &QueryCancellation::new())?.into();
+            let mut answer: QueryAnswer = dataset
+                .evaluate(&query, &QueryCancellation::new())?
+                .expect("one resolution")
+                .into();
             dataset.annotate_providers(&mut answer)?;
             let included = answer
                 .clone()
@@ -179,7 +181,10 @@ mod tests {
             "SELECT ?derivation { ?edge a :Edge; :derivation ?derivation }",
             &GraphLimits::default(),
         )?;
-        let evidence: QueryAnswer = dataset.evaluate(&query, &QueryCancellation::new())?.into();
+        let evidence: QueryAnswer = dataset
+            .evaluate(&query, &QueryCancellation::new())?
+            .expect("one resolution")
+            .into();
         let QueryAnswer::Bindings { bindings, .. } = evidence else {
             panic!("SELECT bindings")
         };
@@ -191,7 +196,10 @@ mod tests {
             }
         );
         let query = GraphQuery::parse("DESCRIBE ?edge { ?edge a :Edge }", &GraphLimits::default())?;
-        let mut answer: QueryAnswer = dataset.evaluate(&query, &QueryCancellation::new())?.into();
+        let mut answer: QueryAnswer = dataset
+            .evaluate(&query, &QueryCancellation::new())?
+            .expect("one resolution")
+            .into();
         dataset.annotate_providers(&mut answer)?;
         let default = answer.clone().project(QueryInclude::default());
         let included = answer

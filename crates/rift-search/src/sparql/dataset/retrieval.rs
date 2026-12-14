@@ -303,6 +303,7 @@ mod tests {
         let answer: QueryAnswer = builder
             .build()
             .evaluate(&query, &QueryCancellation::new())?
+            .expect("one resolution")
             .into();
         let QueryAnswer::Bindings { bindings, .. } = answer else {
             return Err("SELECT answers bindings".into());
@@ -345,6 +346,7 @@ mod tests {
             let answer: QueryAnswer = builder
                 .build()
                 .evaluate(&query, &QueryCancellation::new())?
+                .expect("one resolution")
                 .into();
             let QueryAnswer::Bindings { bindings, .. } = answer else {
                 return Err("SELECT answers bindings".into());
