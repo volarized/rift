@@ -1233,9 +1233,9 @@ fn engine_claims_compare_with_static_uses_at_one_call_site() -> TestResult {
     Ok(())
 }
 
-/// A static call occurrence publishes one claim, with its most specific kind.
+/// A static call occurrence retains each established kind at its physical source.
 #[test]
-fn a_static_call_publishes_one_claim_of_kind_calls() -> TestResult {
+fn a_static_call_preserves_distinct_claim_kinds() -> TestResult {
     use rift_protocol::{
         context::{LocalContext, ResolverInputs},
         identity::SourceAddress,
@@ -1285,16 +1285,28 @@ fn a_static_call_publishes_one_claim_of_kind_calls() -> TestResult {
         .iter()
         .filter(|portable| portable.target.candidate.owner.as_str().ends_with("#parse"))
         .collect::<Vec<_>>();
-    assert_eq!(parse.len(), 1, "{parse:?}");
-    assert_eq!(parse[0].kind, EdgeKind::Calls);
-    let claims = parse[0]
-        .records
+    let kinds = parse
         .iter()
+        .map(|portable| portable.kind)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        kinds,
+        BTreeSet::from([EdgeKind::Calls, EdgeKind::Reads, EdgeKind::References])
+    );
+    let claims = parse
+        .iter()
+        .flat_map(|portable| &portable.records)
         .map(|index| &candidate.records[*index])
         .filter(|row| row.provider == EdgeProvider::Static)
-        .map(|row| (row.key.clone(), row.kind.clone()))
-        .collect::<BTreeSet<_>>();
-    assert_eq!(claims.len(), 1, "{claims:?}");
+        .collect::<Vec<_>>();
+    assert!(claims.iter().all(|row| row.key == claims[0].key));
+    assert_eq!(
+        claims
+            .iter()
+            .map(|row| row.kind.0.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["calls", "reads", "references"])
+    );
     Ok(())
 }
 

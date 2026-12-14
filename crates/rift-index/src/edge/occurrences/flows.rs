@@ -14,14 +14,14 @@ use rift_core::{ProviderId, SourceUnitId};
 use rift_protocol::{
     context::LocalContext,
     identity::{SourceAddress, SourceTarget, SymbolAddress},
-    occurrence::{OccurrenceCandidate, StoredOccurrence},
+    occurrence::{OccurrenceCandidate, OccurrenceTarget, StoredOccurrence},
     read::{EdgeProvider, Language},
     search::TraversalDirection,
     symbol_read::{SymbolBinding, SymbolCandidatesParams, SymbolUnavailableReason},
 };
 use rift_provider::{
     CandidateContribution,
-    traversal::{FlowEvidence, FlowVisit, VisitClaims},
+    traversal::{FlowEvidence, VisitClaims},
 };
 
 use super::{Coordinate, OccurrenceMembers, Use, local_coordinate, produces_calls};
@@ -71,9 +71,9 @@ impl LanguageMembers {
     }
 
     /// The visit of the contribution at `position`.
-    fn visit(&self, position: usize) -> FlowVisit {
+    fn visit(&self, position: usize) -> OccurrenceTarget {
         let contribution = &self.shared.contributions()[position];
-        FlowVisit {
+        OccurrenceTarget {
             candidate: OccurrenceCandidate::from(contribution.identity()),
             symbol: contribution.address().clone(),
             source: Some(contribution.source().uri.clone()),
@@ -297,7 +297,6 @@ impl<'index> OccurrenceFlowEvidence<'index> {
                 .records
                 .extend(members.records(found, self.provider_revision));
         }
-        claims.records = super::most_specific(claims.records);
         self.units.insert(key, claims);
         Ok(())
     }
@@ -311,7 +310,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
     pub fn symbol_visits(
         &mut self,
         request: &SymbolCandidatesParams,
-    ) -> Result<Vec<FlowVisit>, SymbolUnavailableReason> {
+    ) -> Result<Vec<OccurrenceTarget>, SymbolUnavailableReason> {
         let catalog = self
             .index
             .symbol_candidates(&request.fqdn)
@@ -321,7 +320,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
         let selected = catalog.selected_contributions(request)?;
         Ok(selected
             .into_iter()
-            .map(|contribution| FlowVisit {
+            .map(|contribution| OccurrenceTarget {
                 candidate: OccurrenceCandidate::from(contribution.identity()),
                 symbol: contribution.address().clone(),
                 source: Some(contribution.source().uri.clone()),
@@ -337,7 +336,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
     pub fn fqdn_visits(
         &mut self,
         fqdn: &rift_protocol::identity::SymbolFqdn,
-    ) -> Result<Vec<FlowVisit>, SymbolUnavailableReason> {
+    ) -> Result<Vec<OccurrenceTarget>, SymbolUnavailableReason> {
         let language = fqdn.language();
         let members = self.members(&language)?;
         Ok(members
@@ -360,7 +359,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
     pub fn source_visits(
         &mut self,
         source: &SourceAddress,
-    ) -> Result<Vec<FlowVisit>, SymbolUnavailableReason> {
+    ) -> Result<Vec<OccurrenceTarget>, SymbolUnavailableReason> {
         let source = self
             .context
             .qualify_source(source)
@@ -384,7 +383,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
 
     /// How many contributions and bindings share the address of `visit` in its language.
     #[must_use]
-    pub fn choices(&self, visit: &FlowVisit) -> AddressChoices {
+    pub fn choices(&self, visit: &OccurrenceTarget) -> AddressChoices {
         self.languages
             .get(&String::from(visit.symbol.language()))
             .and_then(|members| members.addresses.get(&visit.symbol))
@@ -409,7 +408,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
 impl FlowEvidence for OccurrenceFlowEvidence<'_> {
     fn claims(
         &mut self,
-        visit: &FlowVisit,
+        visit: &OccurrenceTarget,
         direction: TraversalDirection,
     ) -> Result<VisitClaims, SymbolUnavailableReason> {
         let language = visit.symbol.language();
@@ -478,7 +477,7 @@ impl OccurrenceFlowEvidence<'_> {
     /// inside it.
     fn owned(
         &mut self,
-        visit: &FlowVisit,
+        visit: &OccurrenceTarget,
         position: usize,
         source: &SourceAddress,
         coordinate: &Coordinate,
@@ -512,7 +511,7 @@ impl OccurrenceFlowEvidence<'_> {
     /// scopes recorded there. A use without a target in one of those units can hide a claim.
     fn entering(
         &mut self,
-        visit: &FlowVisit,
+        visit: &OccurrenceTarget,
         source: &SourceAddress,
         coordinate: &Coordinate,
         claims: &mut VisitClaims,

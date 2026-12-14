@@ -14,29 +14,22 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rift_protocol::{
     identity::{SourceAddress, SourceTarget, SymbolAddress},
-    occurrence::{OccurrenceCandidate, StoredOccurrence},
+    occurrence::{OccurrenceCandidate, OccurrenceTarget, StoredOccurrence},
     read::{EdgeDerivation, EdgeKind, EdgeProvider, ExactKind},
     search::TraversalDirection,
     symbol_read::SymbolUnavailableReason,
 };
 
-/// One place a flow stands: a candidate, an exact contribution, and a callable scope.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FlowVisit {
-    /// Established candidate, including its complete binding.
-    pub candidate: OccurrenceCandidate,
-    /// Public address of the candidate.
-    pub symbol: SymbolAddress,
-    /// Exact contribution. Absent selects every contribution of the candidate.
-    pub source: Option<SourceAddress>,
-    /// Exact callable scope inside `source`, including generated fileless scopes.
-    pub scope: Option<SourceAddress>,
-}
-
 /// Identity of a visit: candidate, contribution and callable scope.
 type VisitKey = (OccurrenceCandidate, Option<String>, Option<String>);
 
-impl FlowVisit {
+trait Visit {
+    fn key(&self) -> VisitKey;
+    fn owns(&self, record: &StoredOccurrence) -> bool;
+    fn entered_by(&self, record: &StoredOccurrence) -> bool;
+}
+
+impl Visit for OccurrenceTarget {
     fn key(&self) -> VisitKey {
         (
             self.candidate.clone(),
@@ -47,8 +40,7 @@ impl FlowVisit {
 
     /// Whether `record` is a claim this visit owns: its owner is this candidate at this
     /// contribution, and its use lies inside this callable scope.
-    #[must_use]
-    pub fn owns(&self, record: &StoredOccurrence) -> bool {
+    fn owns(&self, record: &StoredOccurrence) -> bool {
         let Some(owner) = &record.owner else {
             return false;
         };
@@ -139,7 +131,7 @@ pub trait FlowEvidence {
     /// Returns the typed cause when the visit's publication cannot be read.
     fn claims(
         &mut self,
-        visit: &FlowVisit,
+        visit: &OccurrenceTarget,
         direction: TraversalDirection,
     ) -> Result<VisitClaims, SymbolUnavailableReason>;
 }
@@ -156,7 +148,7 @@ pub struct FlowEnd {
 impl FlowEnd {
     /// Whether a flow reaching `visit` ends at this endpoint.
     #[must_use]
-    pub fn accepts(&self, visit: &FlowVisit) -> bool {
+    pub fn accepts(&self, visit: &OccurrenceTarget) -> bool {
         let candidate = self.candidates.contains(&visit.candidate);
         let source = self.source.as_ref().is_none_or(|source| {
             visit.scope.as_ref() == Some(source)
@@ -179,7 +171,7 @@ pub struct FlowWalkLimits<'cursor> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct WalkStep {
     /// The visit of this step.
-    pub visit: FlowVisit,
+    pub visit: OccurrenceTarget,
     /// Exact kind of the claim from the step before. Absent on the first step.
     pub kind: Option<ExactKind>,
 }
@@ -188,7 +180,7 @@ pub struct WalkStep {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoppedOccurrence {
     /// The visit the branch stopped at: the owner outgoing, the target incoming.
-    pub visit: FlowVisit,
+    pub visit: OccurrenceTarget,
     /// The competing or unresolved claims, in publication order.
     pub claims: Vec<StoredOccurrence>,
 }
@@ -208,14 +200,6 @@ pub struct FlowWalk {
     pub visited: usize,
 }
 
-impl FlowWalk {
-    /// Whether a coverage gap or stopped branch can change `flows`.
-    #[must_use]
-    pub fn is_interrupted(&self) -> bool {
-        !self.covered || !self.stopped.is_empty()
-    }
-}
-
 /// One established hop from a visit, with the admitted claims that establish it.
 #[derive(Clone, Debug)]
 struct Hop {
@@ -225,7 +209,7 @@ struct Hop {
 }
 
 struct Node {
-    visit: FlowVisit,
+    visit: OccurrenceTarget,
     hops: Vec<Hop>,
 }
 
@@ -240,7 +224,7 @@ struct Reach {
 
 impl Reach {
     /// A reach holding the distinct `starts`, and their node indices in order.
-    fn from_starts(starts: Vec<FlowVisit>) -> (Self, Vec<usize>) {
+    fn from_starts(starts: Vec<OccurrenceTarget>) -> (Self, Vec<usize>) {
         let mut reach = Self {
             covered: true,
             ..Self::default()
@@ -273,7 +257,7 @@ impl Reach {
     }
 
     /// The node of `visit`, added when new.
-    fn node(&mut self, visit: FlowVisit) -> usize {
+    fn node(&mut self, visit: OccurrenceTarget) -> usize {
         let key = visit.key();
         if let Some(index) = self.index.get(&key) {
             return *index;
@@ -288,7 +272,7 @@ impl Reach {
     }
 
     /// Keeps every claim of a stopped branch.
-    fn stop(&mut self, visit: &FlowVisit, claims: Vec<StoredOccurrence>) {
+    fn stop(&mut self, visit: &OccurrenceTarget, claims: Vec<StoredOccurrence>) {
         self.stopped.push(StoppedOccurrence {
             visit: visit.clone(),
             claims,
@@ -306,7 +290,7 @@ impl Reach {
 /// # Errors
 /// Returns the typed cause when a reached visit's claims cannot be read.
 pub fn walk(
-    starts: Vec<FlowVisit>,
+    starts: Vec<OccurrenceTarget>,
     end: &FlowEnd,
     evidence: &mut impl FlowEvidence,
     limits: FlowWalkLimits<'_>,
@@ -350,9 +334,9 @@ pub struct FlowReachLimits {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReachedStep {
     /// The visit the hop leaves.
-    pub from: FlowVisit,
+    pub from: OccurrenceTarget,
     /// The visit the hop arrives at.
-    pub to: FlowVisit,
+    pub to: OccurrenceTarget,
     /// Exact kind of the followed claims.
     pub kind: ExactKind,
     /// The admitted claims of the physical occurrence that establish the hop.
@@ -363,7 +347,7 @@ pub struct ReachedStep {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReachedVisit {
     /// The reached visit.
-    pub visit: FlowVisit,
+    pub visit: OccurrenceTarget,
     /// Hops from a start to `visit`, at least one.
     pub path: Vec<ReachedStep>,
 }
@@ -389,7 +373,7 @@ pub struct FlowReach {
 /// # Errors
 /// Returns the typed cause when a reached visit's claims cannot be read.
 pub fn reach(
-    starts: Vec<FlowVisit>,
+    starts: Vec<OccurrenceTarget>,
     evidence: &mut impl FlowEvidence,
     limits: FlowReachLimits,
     filter: &FlowFilter,
@@ -463,7 +447,7 @@ impl Reach {
 
 /// Whether `record` runs inside a recorded callable scope nested in `visit`, which only a
 /// claim entering that scope reaches.
-fn deferred(visit: &FlowVisit, scopes: &[SourceAddress], record: &StoredOccurrence) -> bool {
+fn deferred(visit: &OccurrenceTarget, scopes: &[SourceAddress], record: &StoredOccurrence) -> bool {
     scopes.iter().any(|scope| {
         let nested = visit
             .scope
@@ -490,7 +474,7 @@ fn occurrences(
 
 /// Outgoing hops from `visit` over its owned claims, one group per physical occurrence.
 fn hops(
-    visit: &FlowVisit,
+    visit: &OccurrenceTarget,
     claims: VisitClaims,
     filter: &FlowFilter,
     reach: &mut Reach,
@@ -503,7 +487,6 @@ fn hops(
     });
     let mut hops = Vec::new();
     for claims in occurrences(owned).into_values() {
-        let claims = subsumed(claims);
         match established(&claims) {
             Some(targets) => {
                 for (kind, target) in targets {
@@ -511,7 +494,7 @@ fn hops(
                     let establishing = claims
                         .iter()
                         .filter(|claim| {
-                            admitted(claim) && claim.kind == kind && target_key(claim) == key
+                            admitted(claim) && claim.kind == kind && claim.target.key() == key
                         })
                         .cloned()
                         .collect();
@@ -532,7 +515,7 @@ fn hops(
 /// Incoming hops to `visit`: from the owner of each physical occurrence whose established
 /// targets include the visit. The owner stands in the innermost recorded scope around the use.
 fn callers(
-    visit: &FlowVisit,
+    visit: &OccurrenceTarget,
     claims: VisitClaims,
     filter: &FlowFilter,
     reach: &mut Reach,
@@ -546,7 +529,6 @@ fn callers(
         if !claims.iter().any(|record| visit.entered_by(record)) {
             continue;
         }
-        let claims = subsumed(claims);
         let Some(targets) = established(&claims) else {
             reach.stop(visit, claims);
             continue;
@@ -568,7 +550,7 @@ fn callers(
                         .map_or(u64::MAX, |range| range.end - range.start)
                 })
                 .cloned();
-            let caller = FlowVisit {
+            let caller = OccurrenceTarget {
                 candidate: owner.candidate.clone(),
                 symbol: owner.symbol.clone(),
                 source: Some(owner.source.clone()),
@@ -598,15 +580,6 @@ fn sorted(mut hops: Vec<Hop>) -> Vec<Hop> {
     hops
 }
 
-/// The visit key of the target `claim` names.
-fn target_key(claim: &StoredOccurrence) -> VisitKey {
-    (
-        claim.target.candidate.clone(),
-        claim.target.source.as_ref().map(ToString::to_string),
-        claim.target.scope.as_ref().map(ToString::to_string),
-    )
-}
-
 /// Whether `claim` establishes its relation: a resolved claim always, a syntax claim only for
 /// a structural relation, a heuristic claim never.
 fn admitted(claim: &StoredOccurrence) -> bool {
@@ -625,66 +598,22 @@ fn admitted(claim: &StoredOccurrence) -> bool {
     }
 }
 
-/// The claims of one physical occurrence with each generic `references` claim folded into the
-/// specific relation another admitted claim names for the same target there.
-///
-/// `references` is the generic relation: a use that calls, imports or extends a target also
-/// references it. When one claim at an occurrence names a target with a specific kind, a
-/// `references` claim for that same target states no second step: it joins the specific
-/// relation, once per specific kind, and its provider establishes that step too. A
-/// `references` claim for a target no specific claim names keeps its own kind.
-fn subsumed(claims: Vec<StoredOccurrence>) -> Vec<StoredOccurrence> {
-    let generic = |claim: &StoredOccurrence| claim.kinds == [EdgeKind::References];
-    let mut specific = BTreeMap::<VisitKey, BTreeMap<ExactKind, Vec<EdgeKind>>>::new();
-    for claim in claims
-        .iter()
-        .filter(|claim| admitted(claim) && !generic(claim))
-    {
-        specific
-            .entry(target_key(claim))
-            .or_default()
-            .insert(claim.kind.clone(), claim.kinds.clone());
-    }
-    let mut folded = Vec::with_capacity(claims.len());
-    for claim in claims {
-        match specific
-            .get(&target_key(&claim))
-            .filter(|_| generic(&claim))
-        {
-            Some(kinds) => folded.extend(kinds.iter().map(|(kind, portable)| {
-                let mut joined = claim.clone();
-                joined.kind = kind.clone();
-                joined.kinds.clone_from(portable);
-                joined
-            })),
-            None => folded.push(claim),
-        }
-    }
-    folded
-}
-
 /// The established targets of one physical occurrence, or `None` when its branch stops.
 ///
-/// Only admitted claims establish a target, after [`subsumed`] folded each generic
-/// `references` claim into the specific relation it repeats. Each distinct symbol address
+/// Only admitted claims establish a target. Every original kind stays distinct. Each symbol address
 /// agreeing providers name is an established dispatch target. The branch stops when no claim
 /// is admitted, when providers name different targets, or when one symbol address has several
 /// targets that differ in candidate, contribution or callable scope.
-fn established(claims: &[StoredOccurrence]) -> Option<Vec<(ExactKind, FlowVisit)>> {
-    let mut providers = BTreeMap::<EdgeProvider, BTreeSet<TargetKey>>::new();
-    let mut targets = BTreeMap::<TargetKey, (ExactKind, FlowVisit)>::new();
+fn established(claims: &[StoredOccurrence]) -> Option<Vec<(ExactKind, OccurrenceTarget)>> {
+    let mut providers = BTreeMap::<EdgeProvider, BTreeSet<VisitKey>>::new();
+    let mut targets = BTreeMap::<TargetKey, (ExactKind, OccurrenceTarget)>::new();
     for claim in claims.iter().filter(|claim| admitted(claim)) {
-        let visit = FlowVisit {
-            candidate: claim.target.candidate.clone(),
-            symbol: claim.target.symbol.clone(),
-            source: claim.target.source.clone(),
-            scope: claim.target.scope.clone(),
-        };
+        let visit = claim.target.clone();
         let key = (claim.kind.clone(), visit.key());
         providers
             .entry(claim.provider)
             .or_default()
-            .insert(key.clone());
+            .insert(visit.key());
         targets.insert(key, (claim.kind.clone(), visit));
     }
     let mut agreed = providers.values();
@@ -699,7 +628,7 @@ type TargetKey = (ExactKind, VisitKey);
 
 /// Whether two targets share a symbol address but differ in candidate, contribution or
 /// callable scope.
-fn competing_targets<'a>(targets: impl Iterator<Item = &'a (ExactKind, FlowVisit)>) -> bool {
+fn competing_targets<'a>(targets: impl Iterator<Item = &'a (ExactKind, OccurrenceTarget)>) -> bool {
     let mut kept = BTreeMap::<&SymbolAddress, VisitKey>::new();
     targets.into_iter().any(|(_, visit)| {
         let key = visit.key();

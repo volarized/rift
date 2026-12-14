@@ -9,8 +9,8 @@ use rift_protocol::{
 };
 
 use super::{
-    FlowEnd, FlowEvidence, FlowFilter, FlowReachLimits, FlowVisit, FlowWalk, FlowWalkLimits,
-    VisitClaims, WalkStep, reach, walk,
+    FlowEnd, FlowEvidence, FlowFilter, FlowReachLimits, FlowWalk, FlowWalkLimits, VisitClaims,
+    WalkStep, reach, walk,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -48,7 +48,7 @@ fn visit(
     path: &str,
     start: u64,
     end: u64,
-) -> Result<FlowVisit, Box<dyn std::error::Error>> {
+) -> Result<OccurrenceTarget, Box<dyn std::error::Error>> {
     bound_visit(name, &[], path, start, end)
 }
 
@@ -58,8 +58,8 @@ fn bound_visit(
     path: &str,
     start: u64,
     end: u64,
-) -> Result<FlowVisit, Box<dyn std::error::Error>> {
-    Ok(FlowVisit {
+) -> Result<OccurrenceTarget, Box<dyn std::error::Error>> {
+    Ok(OccurrenceTarget {
         candidate: candidate(name, binding)?,
         symbol: SymbolAddress::parse(&format!("rift://symbol/typescript/app#{name}"))?,
         source: Some(source(path, start, end)?),
@@ -69,9 +69,9 @@ fn bound_visit(
 
 /// A resolved `calls` claim by `provider` at bytes `at` inside `owner`, reaching `target`.
 fn claim(
-    owner: &FlowVisit,
+    owner: &OccurrenceTarget,
     at: (u64, u64),
-    target: &FlowVisit,
+    target: &OccurrenceTarget,
     provider: EdgeProvider,
 ) -> Result<StoredOccurrence, Box<dyn std::error::Error>> {
     let owner_source = owner.source.clone().ok_or("owner without source")?;
@@ -105,9 +105,9 @@ fn claim(
 }
 
 fn call(
-    owner: &FlowVisit,
+    owner: &OccurrenceTarget,
     at: (u64, u64),
-    target: &FlowVisit,
+    target: &OccurrenceTarget,
 ) -> Result<StoredOccurrence, Box<dyn std::error::Error>> {
     claim(owner, at, target, EdgeProvider::Static)
 }
@@ -117,14 +117,14 @@ fn call(
 struct Claims {
     records: Vec<StoredOccurrence>,
     scopes: Vec<SourceAddress>,
-    gaps: Vec<FlowVisit>,
-    asked: Vec<FlowVisit>,
+    gaps: Vec<OccurrenceTarget>,
+    asked: Vec<OccurrenceTarget>,
 }
 
 impl FlowEvidence for Claims {
     fn claims(
         &mut self,
-        visit: &FlowVisit,
+        visit: &OccurrenceTarget,
         direction: TraversalDirection,
     ) -> Result<VisitClaims, SymbolUnavailableReason> {
         self.asked.push(visit.clone());
@@ -153,7 +153,7 @@ impl FlowEvidence for Claims {
     }
 }
 
-fn end(visits: &[&FlowVisit]) -> FlowEnd {
+fn end(visits: &[&OccurrenceTarget]) -> FlowEnd {
     FlowEnd {
         candidates: visits.iter().map(|visit| visit.candidate.clone()).collect(),
         source: None,
@@ -173,7 +173,7 @@ fn symbols(walk: &FlowWalk) -> Vec<Vec<String>> {
 
 fn run(
     claims: &mut Claims,
-    from: &FlowVisit,
+    from: &OccurrenceTarget,
     to: &FlowEnd,
     limits: FlowWalkLimits<'_>,
 ) -> Result<FlowWalk, String> {
@@ -182,7 +182,7 @@ fn run(
 
 fn walk_with(
     claims: &mut Claims,
-    from: &FlowVisit,
+    from: &OccurrenceTarget,
     to: &FlowEnd,
     limits: FlowWalkLimits<'_>,
     filter: &FlowFilter,
@@ -199,9 +199,9 @@ fn incoming() -> FlowFilter {
 
 /// A resolved claim of `kind` at bytes `at` inside `owner`, reaching `target`.
 fn related(
-    owner: &FlowVisit,
+    owner: &OccurrenceTarget,
     at: (u64, u64),
-    target: &FlowVisit,
+    target: &OccurrenceTarget,
     (exact, kind): (&str, EdgeKind),
 ) -> Result<StoredOccurrence, Box<dyn std::error::Error>> {
     let mut record = call(owner, at, target)?;
@@ -223,7 +223,7 @@ fn an_incoming_walk_follows_each_claim_back_to_its_owner() -> TestResult {
         ..Claims::default()
     };
     let found = walk_with(&mut claims, &format, &end(&[&button]), LIMITS, &incoming())?;
-    assert!(!found.is_interrupted());
+    assert!((found.covered && found.stopped.is_empty()));
     assert_eq!(
         symbols(&found),
         vec![vec![
@@ -276,11 +276,11 @@ fn an_incoming_walk_stops_where_providers_disagree_on_the_target() -> TestResult
 }
 
 #[test]
-fn a_specific_relation_subsumes_a_reference_to_its_target_at_one_occurrence() -> TestResult {
+fn distinct_relations_keep_their_original_claims_at_one_occurrence() -> TestResult {
     let button = visit("Button", "src/Button.tsx", 0, 200)?;
     let label = visit("label", "src/label.ts", 0, 57)?;
     let other = visit("other", "src/other.ts", 0, 40)?;
-    let reference = |target: &FlowVisit| {
+    let reference = |target: &OccurrenceTarget| {
         claim(&button, (20, 31), target, EdgeProvider::Lsp).map(|mut record| {
             record.kind = ExactKind("references".to_owned());
             record.kinds = vec![EdgeKind::References];
@@ -305,7 +305,22 @@ fn a_specific_relation_subsumes_a_reference_to_its_target_at_one_occurrence() ->
         .iter()
         .map(|flow| flow[1].kind.clone())
         .collect();
-    assert_eq!(kinds, [Some(ExactKind("calls".to_owned()))]);
+    assert_eq!(
+        kinds,
+        [
+            Some(ExactKind("calls".to_owned())),
+            Some(ExactKind("references".to_owned()))
+        ]
+    );
+    let backward = walk_with(&mut joined, &label, &end(&[&button]), LIMITS, &incoming())?;
+    assert_eq!(
+        backward
+            .flows
+            .iter()
+            .map(|flow| flow[1].kind.clone())
+            .collect::<Vec<_>>(),
+        kinds
+    );
     let reached = reach(
         vec![button.clone()],
         &mut joined,
@@ -321,10 +336,9 @@ fn a_specific_relation_subsumes_a_reference_to_its_target_at_one_occurrence() ->
         .iter()
         .map(|record| record.provider)
         .collect();
-    assert_eq!(
-        providers,
-        BTreeSet::from([EdgeProvider::Static, EdgeProvider::Lsp])
-    );
+    assert_eq!(providers, BTreeSet::from([EdgeProvider::Static]));
+    assert_eq!(found.path[0].claims[0].kind, ExactKind("calls".to_owned()));
+    assert_eq!(joined.records[1].kind, ExactKind("references".to_owned()));
     let mut split = Claims {
         records: vec![call(&button, (20, 31), &label)?, reference(&other)?],
         ..Claims::default()
@@ -338,6 +352,7 @@ fn a_specific_relation_subsumes_a_reference_to_its_target_at_one_occurrence() ->
     )?;
     assert!(stopped.flows.is_empty());
     assert_eq!(stopped.stopped.len(), 1);
+    assert_eq!(stopped.stopped[0].claims, split.records);
     Ok(())
 }
 
@@ -364,7 +379,7 @@ fn a_kind_filter_follows_only_the_requested_relations() -> TestResult {
     };
     let to_theme = walk_with(&mut claims, &button, &end(&[&theme]), LIMITS, &calls)?;
     assert!(to_theme.flows.is_empty());
-    assert!(!to_theme.is_interrupted());
+    assert!((to_theme.covered && to_theme.stopped.is_empty()));
     let to_label = walk_with(&mut claims, &button, &end(&[&label]), LIMITS, &calls)?;
     assert_eq!(to_label.flows.len(), 1);
     let incoming_references = FlowFilter {
@@ -399,7 +414,7 @@ fn a_flow_records_each_step_and_the_exact_kind_that_reached_it() -> TestResult {
         ..Claims::default()
     };
     let found = run(&mut claims, &button, &end(&[&format]), LIMITS)?;
-    assert!(!found.is_interrupted());
+    assert!((found.covered && found.stopped.is_empty()));
     assert_eq!(
         found.flows,
         vec![vec![
@@ -433,7 +448,7 @@ fn a_recursive_symbol_returns_to_itself_and_the_walk_ends() -> TestResult {
         ..Claims::default()
     };
     let found = run(&mut claims, &walker, &end(&[&walker]), LIMITS)?;
-    assert!(!found.is_interrupted());
+    assert!((found.covered && found.stopped.is_empty()));
     assert_eq!(
         symbols(&found),
         vec![
@@ -466,7 +481,7 @@ fn an_exact_source_start_walks_only_that_contribution() -> TestResult {
     let to_right = run(&mut claims, &first, &end(&[&right]), LIMITS)?;
     assert!(to_right.flows.is_empty());
     assert!(
-        !to_right.is_interrupted(),
+        (to_right.covered && to_right.stopped.is_empty()),
         "an uninterrupted empty walk proves no flow"
     );
     let to_left = run(&mut claims, &first, &end(&[&left]), LIMITS)?;
@@ -492,7 +507,7 @@ fn an_exact_source_end_filters_established_paths() -> TestResult {
     };
     let found = run(&mut claims, &caller, &exact, LIMITS)?;
     assert!(found.flows.is_empty());
-    assert!(!found.is_interrupted());
+    assert!((found.covered && found.stopped.is_empty()));
     let exact = FlowEnd {
         source: first.source.clone(),
         ..end(&[&first])
@@ -529,7 +544,7 @@ fn an_alias_step_keeps_its_exact_kind() -> TestResult {
 fn a_closure_body_runs_only_through_a_call_that_enters_it() -> TestResult {
     let button = visit("Button", "src/Button.tsx", 0, 200)?;
     let make = visit("makeLabel", "src/label.ts", 0, 100)?;
-    let closure = FlowVisit {
+    let closure = OccurrenceTarget {
         scope: Some(source("src/label.ts", 41, 70)?),
         ..make.clone()
     };
@@ -563,7 +578,7 @@ fn a_closure_body_runs_only_through_a_call_that_enters_it() -> TestResult {
         created.flows.is_empty(),
         "creating the closure does not run its body"
     );
-    assert!(!created.is_interrupted());
+    assert!((created.covered && created.stopped.is_empty()));
     let to_other = run(&mut claims, &make, &end(&[&other]), LIMITS)?;
     assert_eq!(
         to_other.flows.len(),
@@ -589,7 +604,7 @@ fn a_closure_body_runs_only_through_a_call_that_enters_it() -> TestResult {
 fn a_generator_body_runs_only_through_a_resume() -> TestResult {
     let consumer = visit("consume", "src/consume.ts", 0, 100)?;
     let generator = visit("items", "src/items.ts", 0, 80)?;
-    let body = FlowVisit {
+    let body = OccurrenceTarget {
         scope: Some(source("src/items.ts", 20, 80)?),
         ..generator.clone()
     };
@@ -607,7 +622,7 @@ fn a_generator_body_runs_only_through_a_resume() -> TestResult {
         ..Claims::default()
     };
     let found = run(&mut claims, &consumer, &end(&[&fetch]), LIMITS)?;
-    assert!(!found.is_interrupted());
+    assert!((found.covered && found.stopped.is_empty()));
     let kinds = found
         .flows
         .iter()
@@ -626,11 +641,11 @@ fn a_generator_body_runs_only_through_a_resume() -> TestResult {
 fn one_symbol_reached_in_two_closure_scopes_stops_the_branch() -> TestResult {
     let caller = visit("main", "src/main.ts", 0, 100)?;
     let make = visit("makeLabel", "src/label.ts", 0, 100)?;
-    let first = FlowVisit {
+    let first = OccurrenceTarget {
         scope: Some(source("src/label.ts", 10, 40)?),
         ..make.clone()
     };
-    let second = FlowVisit {
+    let second = OccurrenceTarget {
         scope: Some(source("src/label.ts", 50, 90)?),
         ..make.clone()
     };
@@ -757,7 +772,7 @@ fn a_parameter_call_follows_only_its_established_argument_binding() -> TestResul
         unbound.flows.is_empty(),
         "a syntax observation establishes no step"
     );
-    assert!(unbound.is_interrupted());
+    assert!((!unbound.covered || !unbound.stopped.is_empty()));
     assert_eq!(unbound.stopped.len(), 1);
     assert_eq!(unbound.stopped[0].visit, apply);
     Ok(())
@@ -777,7 +792,7 @@ fn competing_provider_claims_stop_the_branch_without_reachability() -> TestResul
     };
     let found = run(&mut claims, &button, &end(&[&static_label]), LIMITS)?;
     assert!(found.flows.is_empty());
-    assert!(found.is_interrupted());
+    assert!((!found.covered || !found.stopped.is_empty()));
     assert_eq!(found.stopped.len(), 1);
     assert_eq!(
         found.stopped[0].claims.len(),
@@ -801,7 +816,7 @@ fn competing_bindings_of_one_address_stop_the_branch() -> TestResult {
     };
     let found = run(&mut claims, &caller, &end(&[&first, &second]), LIMITS)?;
     assert!(found.flows.is_empty());
-    assert!(found.is_interrupted());
+    assert!((!found.covered || !found.stopped.is_empty()));
     assert_eq!(found.stopped[0].claims.len(), 2);
     Ok(())
 }
@@ -819,7 +834,7 @@ fn each_established_dispatch_target_supplies_a_branch() -> TestResult {
         ..Claims::default()
     };
     let found = run(&mut claims, &caller, &end(&[&dog, &cat]), LIMITS)?;
-    assert!(!found.is_interrupted());
+    assert!((found.covered && found.stopped.is_empty()));
     assert_eq!(found.flows.len(), 2);
     Ok(())
 }
@@ -834,7 +849,7 @@ fn an_uncovered_visit_interrupts_an_empty_walk() -> TestResult {
     };
     let found = run(&mut claims, &caller, &end(&[&leaf]), LIMITS)?;
     assert!(found.flows.is_empty());
-    assert!(found.is_interrupted());
+    assert!((!found.covered || !found.stopped.is_empty()));
     Ok(())
 }
 
@@ -858,7 +873,7 @@ fn a_walk_keeps_the_full_chain() -> TestResult {
     let to_last = end(&[&chain[3]]);
     let full = run(&mut claims, &chain[0], &to_last, LIMITS)?;
     assert_eq!(full.flows.len(), 1);
-    assert!(!full.is_interrupted());
+    assert!((full.covered && full.stopped.is_empty()));
     assert_eq!(symbols(&full), vec![vec!["a", "b", "c", "d"]]);
     Ok(())
 }
@@ -876,7 +891,7 @@ fn heuristic_claims_establish_no_step() -> TestResult {
     };
     let found = run(&mut claims, &caller, &end(&[&leaf]), LIMITS)?;
     assert!(found.flows.is_empty());
-    assert!(found.is_interrupted());
+    assert!((!found.covered || !found.stopped.is_empty()));
     Ok(())
 }
 

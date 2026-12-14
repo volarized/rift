@@ -193,23 +193,7 @@ pub(super) fn qualify_flows(
         }
     }
     for edge in result.unresolved_mut() {
-        qualify_source(&mut edge.from, "flows", &owner)?;
-        for entry in &mut edge.entries {
-            let target_scope = entry
-                .target_binding
-                .as_mut()
-                .and_then(|binding| binding.source.as_mut());
-            for source in [
-                entry.source.as_mut(),
-                entry.target_source.as_mut(),
-                target_scope,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                qualify_source(source, "flows", &owner)?;
-            }
-        }
+        qualify_candidate_edge(edge, "flows", &owner)?;
     }
     qualify_warnings(result.warnings_mut(), backend)
 }
@@ -296,23 +280,33 @@ pub(super) fn qualify_edges_result(
                 qualify_source(source, "edges", &owner)?;
             }
             for edge in &mut candidate.edges {
-                qualify_source(&mut edge.from, "edges", &owner)?;
-                for entry in &mut edge.entries {
-                    for source in [
-                        entry.source.as_mut(),
-                        entry.target_source.as_mut(),
-                        entry
-                            .target_binding
-                            .as_mut()
-                            .and_then(|binding| binding.source.as_mut()),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        qualify_source(source, "edges", &owner)?;
-                    }
-                }
+                qualify_candidate_edge(edge, "edges", &owner)?;
             }
+        }
+    }
+    Ok(())
+}
+
+/// Qualifies all physical sources of a candidate edge for one connection.
+fn qualify_candidate_edge(
+    edge: &mut rift_protocol::mcp_edges::CandidateEdge,
+    tool: &'static str,
+    owner: &(String, Option<String>),
+) -> Result<(), RiftError> {
+    qualify_source(&mut edge.from, tool, owner)?;
+    for entry in &mut edge.entries {
+        for source in [
+            entry.source.as_mut(),
+            entry.target_source.as_mut(),
+            entry
+                .target_binding
+                .as_mut()
+                .and_then(|binding| binding.source.as_mut()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            qualify_source(source, tool, owner)?;
         }
     }
     Ok(())

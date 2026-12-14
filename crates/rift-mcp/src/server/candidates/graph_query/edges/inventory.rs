@@ -307,7 +307,6 @@ impl RiftMcp {
                     implements: required.adjacency.heritage.implements,
                 },
                 batch_inputs: usize::try_from(workers).unwrap_or(1),
-                records_max: GraphLimits::default().triples_max(),
             },
         };
         let engine = if served.is_empty() {
@@ -663,7 +662,6 @@ impl RiftMcp {
                 implements: kind == EdgeKind::Implements,
             },
             batch_inputs: usize::try_from(workers).unwrap_or(1),
-            records_max: GraphLimits::default().triples_max(),
         };
         {
             let mut cache = resolved.published.engine_inventory.entries.lock().await;

@@ -110,7 +110,6 @@ mod tests {
             enclosing: false,
             occurrences: None,
             batch_inputs: 4,
-            records_max: GraphLimits::default().triples_max(),
         }
     }
 

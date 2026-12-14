@@ -58,9 +58,6 @@ pub(crate) fn validate_traversal(traversal: &SearchTraversal) -> Result<(), Rift
 /// changes nothing.
 pub(crate) const TRAVERSAL_CAPABILITY: &str = "edge traversal (no language engine serves the seed)";
 
-/// Record budget of engine inventories.
-pub(crate) const TRAVERSAL_SYMBOLS_MAX: usize = 10_000;
-
 /// Fourth hit-collection lane: a reach from `seed`, merged into `results` alongside
 /// whatever the lexical and ranked lanes already placed there. Runs after them so a symbol also
 /// reached by the walk absorbs it instead of duplicating it.

@@ -8,6 +8,7 @@ use rift_index::ProviderClaims;
 use rift_protocol::identity::{SymbolAddress, SymbolFqdn};
 use rift_protocol::index::StoredEdge;
 use rift_protocol::read::{EdgeKind, EdgeProvider, TraversalDirection};
+use rift_protocol::symbol_read::SymbolUnavailableReason;
 
 use super::super::super::super::{ResolvedWorkspace, RiftMcp};
 
@@ -15,6 +16,63 @@ use super::super::super::super::{ResolvedWorkspace, RiftMcp};
 const INVENTORY_KINDS: [EdgeKind; 3] = [EdgeKind::Extends, EdgeKind::Implements, EdgeKind::HasType];
 
 impl RiftMcp {
+    /// Acquires engine claims of every input reachable from a flow's start. New engine
+    /// targets join the next round; each address is acquired once.
+    pub(in crate::server) async fn flow_provider_claims(
+        &self,
+        resolved: &ResolvedWorkspace,
+        request: &rift_protocol::mcp_flows::FlowsToolParams,
+        end: tokio::time::Instant,
+    ) -> Result<ProviderClaims, RiftError> {
+        let mut claims = ProviderClaims::default();
+        let mut acquired = std::collections::BTreeSet::new();
+        loop {
+            let request = request.clone();
+            let supplied = claims.clone();
+            let reads = std::sync::Arc::clone(&resolved.published.reads);
+            let inputs = self
+                .blocking
+                .run("flow inputs", move || {
+                    Ok(reads.flow_inputs(&request, &supplied))
+                })
+                .await?;
+            let inputs = match inputs {
+                Ok(inputs) => inputs,
+                Err(
+                    SymbolUnavailableReason::NoResultsFound | SymbolUnavailableReason::Selection,
+                ) => break,
+                Err(reason) => {
+                    return Err(rift_error::errors::server::read_unavailable()
+                        .operation("flows")
+                        .detail(format!("{reason:?}"))
+                        .error());
+                }
+            };
+            let addresses = inputs.difference(&acquired).cloned().collect::<Vec<_>>();
+            if addresses.is_empty() {
+                break;
+            }
+            acquired.extend(addresses.iter().cloned());
+            let next = self
+                .provider_claims(
+                    resolved,
+                    &addresses,
+                    &[rift_protocol::read::TraversalDirection::Out],
+                    end,
+                )
+                .await?;
+            let added = !next.rows.is_empty();
+            claims.rows.extend(next.rows);
+            for (provider, covered) in next.coverage {
+                *claims.coverage.entry(provider).or_insert(true) &= covered;
+            }
+            if !added {
+                break;
+            }
+        }
+        Ok(claims)
+    }
+
     /// Reads the calls, references, heritage and type claims the language engine serving
     /// each of `addresses` makes in `directions` for the candidates of that address, with each original row at its
     /// physical occurrence. A claim the engine could not establish leaves its provider

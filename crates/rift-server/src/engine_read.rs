@@ -32,9 +32,7 @@ use crate::callee::{
 };
 use crate::engine::{EnginePool, EngineSlot, EngineWalkDeadline, OutgoingAnswer, SessionFuture};
 use crate::read::{ReadService, RiftError, symbol_fqdn};
-use crate::traversal::{
-    TRAVERSAL_SYMBOLS_MAX, engine_kind, reach_symbols, resolve_graph_symbol, validate_traversal,
-};
+use crate::traversal::{engine_kind, reach_symbols, resolve_graph_symbol, validate_traversal};
 
 /// References and calls resolved from one published source revision.
 #[derive(Debug, Default)]

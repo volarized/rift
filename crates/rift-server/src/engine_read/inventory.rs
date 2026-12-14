@@ -22,7 +22,6 @@ use super::{
     ReferenceTarget, all_edge_declarations, graph_call_coverage, map_graph_calls,
 };
 use crate::engine::{EngineWalkDeadline, OutgoingAnswer};
-use crate::traversal::TRAVERSAL_SYMBOLS_MAX;
 use crate::{CalleeRoots, EnginePool, ReadService};
 
 /// The edge kinds an engine inventory reads from each declaration.
@@ -40,8 +39,6 @@ pub struct EngineInventorySelection {
     pub occurrences: Option<rift_search::sparql::OccurrenceSelection>,
     /// Most requests sent before the session reads their answers.
     pub batch_inputs: usize,
-    /// Most records retained from one file.
-    pub records_max: usize,
 }
 
 /// One indexed file and the declaration positions its engine reads.
@@ -155,10 +152,8 @@ pub(super) async fn outgoing_calls(
         enclosing: true,
         occurrences: None,
         batch_inputs: rift_lsp::correlation::PENDING_REQUESTS_MAX,
-        records_max: super::TRAVERSAL_SYMBOLS_MAX,
     };
     let mut answer: Option<GraphCalls> = None;
-    let mut remaining = super::TRAVERSAL_SYMBOLS_MAX;
     let sources = super::DocumentSources::default();
     for file in reads.engine_inventory_files(std::slice::from_ref(seed), selection)? {
         let raw = match file.read(engines, (selection, &sources), deadline).await {
@@ -189,9 +184,6 @@ pub(super) async fn outgoing_calls(
             if &caller != seed {
                 continue;
             }
-            remaining = remaining
-                .checked_sub(calls.record_count())
-                .ok_or_else(graph_call_coverage)?;
             calls
                 .edge_warnings
                 .extend(inventory.warnings.iter().cloned());
@@ -400,7 +392,6 @@ struct InventoryCalls {
 }
 
 struct InventoryReport {
-    remaining: usize,
     encoding: PositionEncoding,
     calls: Vec<InventoryCalls>,
     references: Vec<(SymbolFqdn, Vec<Location>)>,
@@ -414,16 +405,14 @@ struct InventoryReport {
 
 impl InventoryReport {
     fn locations(
-        &mut self,
         positions: &[InventoryPosition],
         answers: Vec<Vec<Location>>,
-    ) -> Result<Vec<(SymbolFqdn, Vec<Location>)>, RiftError> {
-        let mut locations = Vec::with_capacity(positions.len());
-        for (position, answer) in positions.iter().zip(answers) {
-            self.charge(answer.len().saturating_add(1))?;
-            locations.push((position.symbol.clone(), answer));
-        }
-        Ok(locations)
+    ) -> Vec<(SymbolFqdn, Vec<Location>)> {
+        positions
+            .iter()
+            .zip(answers)
+            .map(|(position, answer)| (position.symbol.clone(), answer))
+            .collect()
     }
 
     fn supertypes(
@@ -432,8 +421,7 @@ impl InventoryReport {
         selected: lsp_types::SymbolKind,
         neighbors: Vec<lsp_types::TypeHierarchyItem>,
         selection: EngineInventorySelection,
-    ) -> Result<(), RiftError> {
-        self.charge(neighbors.len())?;
+    ) {
         for neighbor in neighbors {
             let kind = if selected != lsp_types::SymbolKind::INTERFACE
                 && neighbor.kind == lsp_types::SymbolKind::INTERFACE
@@ -454,15 +442,6 @@ impl InventoryReport {
                 });
             }
         }
-        Ok(())
-    }
-
-    fn charge(&mut self, records: usize) -> Result<(), RiftError> {
-        self.remaining = self
-            .remaining
-            .checked_sub(records)
-            .ok_or_else(graph_call_coverage)?;
-        Ok(())
     }
 }
 
@@ -482,7 +461,6 @@ async fn read_positions(
 ) -> Result<InventoryReport, RiftError> {
     let encoding = session.capabilities().position_encoding;
     let mut report = InventoryReport {
-        remaining: selection.records_max,
         encoding,
         calls: Vec::new(),
         references: Vec::new(),
@@ -511,7 +489,7 @@ async fn read_positions(
             .collect();
         if selection.references && session.capabilities().references {
             let answers = session.references_batch(&requests).await?;
-            let locations = report.locations(chunk, answers)?;
+            let locations = InventoryReport::locations(chunk, answers);
             report.references.extend(locations);
         }
         if selection.types.definitions {
@@ -531,7 +509,7 @@ async fn read_positions(
         .collect();
     report.reference_definitions =
         super::reference_definitions(session, &locations, maximum, sources).await?;
-    report.charge(report.reference_definitions.values().map(Vec::len).sum())?;
+
     Ok(report)
 }
 
@@ -545,7 +523,6 @@ async fn read_calls(
     let prepared = session.prepare_call_hierarchy_batch(requests).await?;
     let mut items = Vec::new();
     for ((position, (path, at)), prepared) in positions.iter().zip(requests).zip(prepared) {
-        report.charge(1)?;
         report.calls.push(InventoryCalls {
             symbol: position.symbol.clone(),
             calls: (!prepared.is_empty()).then(Vec::new),
@@ -559,9 +536,6 @@ async fn read_calls(
                     && *at < item.selection_range.end
             })
             .collect();
-        if items.len().saturating_add(accepted.len()) > TRAVERSAL_SYMBOLS_MAX {
-            return Err(graph_call_coverage());
-        }
         items.extend(
             accepted
                 .into_iter()
@@ -580,14 +554,11 @@ async fn read_calls(
                     .attempts(1_u64)
                     .fail();
             };
-            report.charge(calls.len())?;
+
             let stored = report.calls[*position]
                 .calls
                 .as_mut()
                 .ok_or_else(graph_call_coverage)?;
-            if stored.len().saturating_add(calls.len()) > TRAVERSAL_SYMBOLS_MAX {
-                return Err(graph_call_coverage());
-            }
             stored.extend(calls);
         }
     }
@@ -833,7 +804,7 @@ async fn read_heritage(
         let mut items = Vec::new();
         for ((position, (path, at)), prepared) in selected.iter().zip(prepared) {
             let uri = session.root().document_uri(path)?;
-            position.append_type_items(&uri, *at, prepared, &mut items)?;
+            position.append_type_items(&uri, *at, prepared, &mut items);
         }
         read_supertypes(session, items, selection, report).await?;
     }
@@ -850,17 +821,13 @@ impl InventoryPosition {
         at: Position,
         prepared: Vec<lsp_types::TypeHierarchyItem>,
         items: &mut Vec<(SymbolFqdn, lsp_types::TypeHierarchyItem)>,
-    ) -> Result<(), RiftError> {
+    ) {
         for item in prepared {
-            if items.len() == TRAVERSAL_SYMBOLS_MAX {
-                return Err(graph_call_coverage());
-            }
             if item.uri == *uri && item.selection_range.start <= at && at < item.selection_range.end
             {
                 items.push((self.symbol.clone(), item));
             }
         }
-        Ok(())
     }
 }
 
@@ -884,7 +851,6 @@ async fn read_implementations(
     }
     let answers = session.implementation_batch(&requests).await?;
     for ((position, _), locations) in implementations.into_iter().zip(answers) {
-        report.charge(locations.len())?;
         report
             .heritage
             .extend(locations.into_iter().map(|location| InventoryHeritage {
@@ -919,7 +885,7 @@ async fn read_supertypes(
             .supertype_edges_batch(chunk.iter().map(|(_, item)| item.clone()).collect())
             .await?;
         for ((seed, item), neighbors) in chunk.iter().zip(answers) {
-            report.supertypes(seed, item.kind, neighbors, selection)?;
+            report.supertypes(seed, item.kind, neighbors, selection);
         }
     }
     Ok(())
@@ -1067,7 +1033,6 @@ async fn read_definitions(
     selection: EngineInventorySelection,
     report: &mut InventoryReport,
 ) -> Result<(), RiftError> {
-    report.charge(callers.len())?;
     report.definition_callers = callers;
     let encoding = session.capabilities().position_encoding;
     let maximum = selection
@@ -1088,7 +1053,6 @@ async fn read_definitions(
             .collect();
         let answers = session.definition_batch(&positions).await?;
         for (site, locations) in chunk.iter().zip(answers) {
-            report.charge(locations.len().saturating_add(1))?;
             report.definitions.push(InventoryDefinition {
                 name: site.name.clone(),
                 at: site.at,

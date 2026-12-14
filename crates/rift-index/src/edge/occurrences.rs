@@ -112,7 +112,7 @@ impl crate::WorkspaceIndex {
         let mut coverage = claims.coverage.clone();
         coverage.insert(EdgeProvider::Static, publication.complete);
         OccurrencePublication::new(
-            most_specific(publication.records),
+            publication.records,
             coverage,
             context.clone(),
             self.occurrence_evidence()?,
@@ -590,39 +590,6 @@ fn number_use(
         found.key = format!("{}#{repeat}", found.key);
     }
     *repeat += 1;
-}
-
-/// Keeps the most specific kind at each physical use, provider and candidate.
-fn most_specific(records: Vec<StoredOccurrence>) -> Vec<StoredOccurrence> {
-    let group = |row: &StoredOccurrence| {
-        (
-            row.source.without_range().to_string(),
-            row.key.clone(),
-            row.provider,
-            row.target.candidate.clone(),
-        )
-    };
-    let mut ranks = BTreeMap::new();
-    for row in &records {
-        let best = ranks.entry(group(row)).or_insert(0);
-        *best = (*best).max(specificity(&row.kinds));
-    }
-    records
-        .into_iter()
-        .filter(|row| ranks[&group(row)] == specificity(&row.kinds))
-        .collect()
-}
-
-fn specificity(kinds: &[EdgeKind]) -> u8 {
-    kinds
-        .iter()
-        .map(|kind| match kind {
-            EdgeKind::References => 0,
-            EdgeKind::Reads | EdgeKind::Writes => 1,
-            _ => 2,
-        })
-        .max()
-        .unwrap_or(0)
 }
 
 /// The coordinate of a span in a workspace unit, absent for another source.

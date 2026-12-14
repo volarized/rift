@@ -2,6 +2,7 @@ use super::RiftMcp;
 use super::read_failure;
 use crate::output::Json;
 use rift_error::{RiftError, errors};
+use rift_index::ProviderClaims;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult};
 use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsToolParams, FlowsToolResult};
@@ -169,7 +170,7 @@ impl RiftMcp {
                 .and_then(rift_protocol::revision::Revision::git_revision);
             if git.is_some() {
                 return self
-                    .read_at(git, move |reads| flow_read(reads, &params))
+                    .read_at(git, move |reads| flow_read(reads, &params, &ProviderClaims::default()))
                     .await;
             }
             let deadline = self.request_deadline().await;
@@ -177,7 +178,8 @@ impl RiftMcp {
                 .published_workspace(super::wire::ErrorPhase::Read, deadline)
                 .await?;
             let resolved = self.with_known_dependency_context(resolved, deadline).await;
-            self.current_tree_read(&resolved, move |reads| flow_read(reads, &params))
+            let claims = self.flow_provider_claims(&resolved, &params, deadline.at()).await.map_err(read_failure)?;
+            self.current_tree_read(&resolved, move |reads| flow_read(reads, &params, &claims))
                 .await
         }))
         .await
@@ -466,6 +468,7 @@ fn edge_read(
 fn flow_read(
     reads: &rift_server::ReadService,
     params: &FlowsToolParams,
+    claims: &ProviderClaims,
 ) -> Result<FlowsToolResult, RiftError> {
     let (served, context) = (reads.served_revision()?, reads.local_context()?);
     let mut request = params.clone();
@@ -478,7 +481,7 @@ fn flow_read(
             Err(reason) => return Ok(FlowsToolResult::unavailable(params, served, reason)),
         }
     }
-    let mut answer = reads.flows_in_context(&request, &context)?;
+    let mut answer = reads.flows_in_context(&request, &context, claims)?;
     answer.echo(params);
     Ok(answer)
 }
@@ -1029,7 +1032,12 @@ mod tests {
             serde_json::from_value(json!({"from": id("main"), "to": id("parse")}))?;
         let Json(answer) = server.read_flows(params.clone()).await?;
         let (steps, complete) = flow_steps(&answer)?;
-        assert_eq!(steps, vec![vec![id("main"), id("load"), id("parse")]]);
+        assert!(!steps.is_empty());
+        assert!(
+            steps
+                .iter()
+                .all(|steps| *steps == vec![id("main"), id("load"), id("parse")])
+        );
         assert!(complete, "{answer:#?}");
         let reversed: FlowsToolParams =
             serde_json::from_value(json!({"from": id("parse"), "to": id("main")}))?;
@@ -1113,7 +1121,15 @@ mod tests {
             serde_json::from_value(json!({"from": source.to_string(), "to": leaf}))?;
         let Json(answer) = server.read_flows(params).await?;
         let (steps, _) = flow_steps(&answer)?;
-        assert_eq!(steps.len(), 1, "{answer:#?}");
+        assert!(!steps.is_empty(), "{answer:#?}");
+        assert!(
+            steps.iter().all(|steps| *steps
+                == vec![
+                    "rift://symbol/typescript/index#main",
+                    "rift://symbol/typescript/index#leaf"
+                ]),
+            "{answer:#?}"
+        );
         let call = body.find("return leaf()").ok_or("the call")?;
         let scope = format!(
             "rift://source?namespace=local&path=index.ts#{call}-{}",
@@ -1171,11 +1187,10 @@ mod tests {
             "from": "rift://symbol/typescript/index#caller",
             "to": "rift://symbol/typescript/index#leaf"
         }))?;
-        assert_eq!(
-            flow_steps(&server.read_flows(params.clone()).await?.0)?
+        assert!(
+            !flow_steps(&server.read_flows(params.clone()).await?.0)?
                 .0
-                .len(),
-            1
+                .is_empty()
         );
         server.publish_preparing_fixture().await?;
         let Err(ToolFailure::Registered(failure, _)) = server.read_flows(params).await else {

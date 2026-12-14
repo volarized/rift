@@ -3,22 +3,63 @@
 use std::collections::BTreeSet;
 
 use rift_error::RiftError;
-use rift_index::OccurrenceFlowEvidence;
+use rift_index::{OccurrenceFlowEvidence, ProviderClaims};
 use rift_protocol::{
     context::LocalContext,
     mcp_edges::CandidateEdge,
     mcp_flows::{CandidateFlow, CandidateFlowStep, FlowEndpoint, FlowsToolParams, FlowsToolResult},
+    occurrence::OccurrenceTarget,
     read::ReadWarning,
     symbol_read::{SymbolBinding, SymbolCandidatesParams, SymbolUnavailableReason},
 };
 use rift_provider::traversal::{
-    self, FlowEnd, FlowVisit, FlowWalk, FlowWalkLimits, StoppedOccurrence, WalkStep,
+    self, FlowEnd, FlowWalk, FlowWalkLimits, StoppedOccurrence, WalkStep,
 };
 
 use super::ReadService;
 
 impl ReadService {
-    /// Walks the flows from `request.from` to `request.to` over the static call claims of this
+    /// Reads the symbol addresses reachable from the start through published and supplied
+    /// claims, including claims awaiting resolution. Engine acquisition visits these addresses.
+    ///
+    /// # Errors
+    /// Returns the typed cause of an endpoint or publication failure.
+    pub fn flow_inputs(
+        &self,
+        request: &FlowsToolParams,
+        claims: &ProviderClaims,
+    ) -> Result<BTreeSet<rift_protocol::identity::SymbolAddress>, SymbolUnavailableReason> {
+        use rift_provider::traversal::FlowEvidence as _;
+        let context = self
+            .local_context()
+            .map_err(|_| SymbolUnavailableReason::ReadFailed)?;
+        let mut evidence =
+            OccurrenceFlowEvidence::new(self.index(), &context)?.with_claims(claims)?;
+        let mut pending = endpoint_visits(&mut evidence, &request.from, request)?;
+        let mut seen = BTreeSet::new();
+        let mut addresses = BTreeSet::new();
+        while let Some(visit) = pending.pop() {
+            let key = (
+                visit.candidate.clone(),
+                visit.source.as_ref().map(ToString::to_string),
+                visit.scope.as_ref().map(ToString::to_string),
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            addresses.insert(visit.symbol.clone());
+            pending.extend(
+                evidence
+                    .claims(&visit, rift_protocol::read::TraversalDirection::Out)?
+                    .records
+                    .into_iter()
+                    .map(|record| record.target),
+            );
+        }
+        Ok(addresses)
+    }
+
+    /// Walks the flows from `request.from` to `request.to` over the published and supplied claims of this
     /// snapshot in `context`. Both endpoints are selected before the walk. Selectors that
     /// disagree answer `selection`; an endpoint or walk that finds nothing answers
     /// `no_results_found`.
@@ -29,6 +70,7 @@ impl ReadService {
         &self,
         request: &FlowsToolParams,
         context: &LocalContext,
+        claims: &ProviderClaims,
     ) -> Result<FlowsToolResult, RiftError> {
         let served = self.served_revision()?;
         let unavailable = |reason| {
@@ -44,7 +86,9 @@ impl ReadService {
         {
             return unavailable(SymbolUnavailableReason::Selection);
         }
-        let mut evidence = match OccurrenceFlowEvidence::new(self.index(), context) {
+        let mut evidence = match OccurrenceFlowEvidence::new(self.index(), context)
+            .and_then(|evidence| evidence.with_claims(claims))
+        {
             Ok(evidence) => evidence,
             Err(reason) => return unavailable(reason),
         };
@@ -146,7 +190,7 @@ fn endpoint_visits(
     evidence: &mut OccurrenceFlowEvidence<'_>,
     endpoint: &FlowEndpoint,
     request: &FlowsToolParams,
-) -> Result<Vec<FlowVisit>, SymbolUnavailableReason> {
+) -> Result<Vec<OccurrenceTarget>, SymbolUnavailableReason> {
     let selection = |fqdn, source, binding| SymbolCandidatesParams {
         fqdn,
         revision: request.revision.clone(),
