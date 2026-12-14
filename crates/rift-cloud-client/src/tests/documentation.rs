@@ -26,23 +26,24 @@ fn hit() -> Value {
 pub(super) fn page() -> Value {
     let mut value = search_page_json("demo", None, "analyzer-v1", "first");
     value["documentation_revision"] = json!("0123abcd");
-    value["items"] = json!([{"target":"documentation","package":package_json("demo"),
-        "documentation":hit(),"source":"guide","contributing_fields":["content","documentation","future_field"]}]);
+    value["items"] = json!([{"hit":{"target":"documentation","documentation":hit()},
+        "unit":"rift://source/cargo/demo/~/README.md","range":{"start":0,"end":40},"line":1,
+        "source":"guide","matched_by":["content","documentation","ranked"]}]);
     value
 }
 
 fn stored_pages() -> (Value, Value) {
     let mut search = page();
-    search["items"][0]["documentation"]["documentation_revision"] = json!("abcdef01");
+    search["items"][0]["hit"]["documentation"]["documentation_revision"] = json!("abcdef01");
     let mut current = search["items"][0].clone();
-    current["package"] = package_json("other");
-    current["documentation"]["documentation_revision"] = json!("0123abcd");
-    current["documentation"]["block"]["identity"] = json!("6".repeat(64));
-    current["documentation"]["source"]["origin"]["package"] = package_json("other");
-    current["documentation"]["source"]["identity"]["source"]["unit"] =
+    current["unit"] = json!("rift://source/cargo/other/~/README.md");
+    current["hit"]["documentation"]["documentation_revision"] = json!("0123abcd");
+    current["hit"]["documentation"]["block"]["identity"] = json!("6".repeat(64));
+    current["hit"]["documentation"]["source"]["origin"]["package"] = package_json("other");
+    current["hit"]["documentation"]["source"]["identity"]["source"]["unit"] =
         json!("rift://source/cargo/other/~/README.md");
-    current["documentation"]["block"]["source"] =
-        current["documentation"]["source"]["identity"].clone();
+    current["hit"]["documentation"]["block"]["source"] =
+        current["hit"]["documentation"]["source"]["identity"].clone();
     search["items"]
         .as_array_mut()
         .expect("documentation items")
@@ -119,8 +120,8 @@ async fn native_http_all_search_keeps_lexical_source_beside_stored_documentation
     expected.pagination = rift_protocol::read::Pagination::new(1, 20, expected.items.len() as u64);
     assert_eq!(actual, expected);
     for item in actual.items {
-        let candidate = PackageSearchCandidate::try_from(item).expect("candidate converts");
-        assert!(candidate.hit.source.is_some());
+        domain::search_hit_identity(&item).expect("candidate identity");
+        assert!(item.source.is_some());
     }
 }
 
@@ -128,12 +129,12 @@ async fn native_http_all_search_keeps_lexical_source_beside_stored_documentation
 async fn native_http_stored_documentation_refuses_foreign_origins_and_invalid_revisions() {
     for (pointer, replacement, field) in [
         (
-            "/items/0/documentation/source/origin/package/name",
+            "/items/0/hit/documentation/source/origin/package/name",
             json!("foreign"),
             "documentation",
         ),
         (
-            "/items/0/documentation/documentation_revision",
+            "/items/0/hit/documentation/documentation_revision",
             json!("invalid"),
             "documentation",
         ),
@@ -143,7 +144,7 @@ async fn native_http_stored_documentation_refuses_foreign_origins_and_invalid_re
             "documentation_revision",
         ),
         (
-            "/items/0/documentation/block/range/end",
+            "/items/0/hit/documentation/block/range/end",
             json!(41),
             "documentation",
         ),
@@ -208,9 +209,9 @@ fn documentation_pages_validate_identity_fields_and_requested_source() {
     let value: PackageSearchPage = serde_json::from_value(page()).expect("generated page");
     validate_search_page(&request(), &capabilities(), &value, SOURCE_BYTES_MAX)
         .expect("valid documentation page");
-    let candidate = PackageSearchCandidate::try_from(value.items[0].clone()).expect("candidate");
+    domain::search_hit_identity(&value.items[0]).expect("candidate identity");
     assert_eq!(
-        candidate.hit.matched_by,
+        value.items[0].matched_by,
         [
             rift_protocol::read::MatchedField::Content,
             rift_protocol::read::MatchedField::Documentation,
@@ -252,24 +253,24 @@ fn discovery_documentation_accepts_omitted_or_empty_package_selection() {
         &validate_search_page(&request, &capabilities(), &value, SOURCE_BYTES_MAX)
             .expect_err("registered refusal"),
         "rift.client.response_invalid",
-        "documentation",
+        "package",
     );
 }
 
 #[test]
 fn documentation_pages_refuse_foreign_packages_and_invalid_metadata() {
     for (pointer, replacement, field) in [
-        ("/items/0/package/name", json!("other"), "documentation"),
         (
-            "/items/0/documentation/documentation_revision",
-            json!("invalid"),
+            "/items/0/hit/documentation/source/origin/package/name",
+            json!("other"),
             "documentation",
         ),
         (
-            "/items/0/contributing_fields",
-            json!([]),
-            "contributing_fields",
+            "/items/0/hit/documentation/documentation_revision",
+            json!("invalid"),
+            "documentation",
         ),
+        ("/items/0/matched_by", json!([]), "documentation"),
         (
             "/documentation_revision",
             json!("abcdef01"),
@@ -300,11 +301,12 @@ fn documentation_excerpt_bound_covers_total_page() {
     let maximum = rift_protocol::documentation::DOCUMENTATION_EXCERPT_BYTES_MAX as usize;
     let bytes = maximum / 2 + 1;
     let mut value = page();
-    value["items"][0]["documentation"]["block"]["range"]["end"] = json!(bytes);
-    value["items"][0]["documentation"]["source"]["byte_length"] = json!(bytes);
+    value["items"][0]["hit"]["documentation"]["block"]["range"]["end"] = json!(bytes);
+    value["items"][0]["hit"]["documentation"]["source"]["byte_length"] = json!(bytes);
+    value["items"][0]["range"]["end"] = json!(bytes);
     value["items"][0]["source"] = json!("x".repeat(bytes));
     let mut second = value["items"][0].clone();
-    second["documentation"]["block"]["identity"] = json!("6".repeat(64));
+    second["hit"]["documentation"]["block"]["identity"] = json!("6".repeat(64));
     value["items"].as_array_mut().expect("items").push(second);
     refuses_search(value, "source");
 }

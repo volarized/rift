@@ -131,8 +131,6 @@ enum OperationFixture {
     InvalidOrigin,
     InvalidSource,
     InvalidSourceIdentity,
-    InvalidMatchClass,
-    UnknownMatchClass,
     PageLimitMax(i64),
     BodyBoundStop,
     Patterns,
@@ -678,13 +676,7 @@ fn operation_search_response(
         }
         OperationFixture::InvalidOrigin
         | OperationFixture::InvalidSource
-        | OperationFixture::InvalidSourceIdentity
-        | OperationFixture::InvalidMatchClass => invalid_search_page(mode),
-        OperationFixture::UnknownMatchClass => {
-            let mut page = search_page_json("demo", None, "analyzer-v1", "first");
-            page["items"][0]["match_class"] = serde_json::json!("unknown");
-            page
-        }
+        | OperationFixture::InvalidSourceIdentity => invalid_search_page(mode),
         OperationFixture::TightSourceBound => {
             let mut page = search_page_json("demo", None, "analyzer-v1", "first");
             page["items"][0]["source"] = serde_json::json!("too large");
@@ -697,7 +689,7 @@ fn operation_search_response(
         }
         OperationFixture::AdditiveResponse => {
             let mut page = search_page_json("demo", None, "analyzer-v2", "first");
-            page["items"][0]["symbol"]["future_field"] =
+            page["items"][0]["hit"]["symbol"]["future_field"] =
                 serde_json::json!("ignored by this client");
             page
         }
@@ -866,9 +858,9 @@ fn symbol_json(package: &str, suffix: &str) -> serde_json::Value {
 
 fn search_hit_json(package: &str, suffix: &str) -> serde_json::Value {
     serde_json::json!({
-        "package":package_json(package), "symbol":symbol_json(package, suffix), "qualified_name":"demo",
+        "hit":{"target":"symbol", "symbol":symbol_json(package, suffix)},
         "unit":format!("rift://source/cargo/{package}/~/src/{suffix}.rs"), "range":{"start":0,"end":4}, "line":1,
-        "contributing_fields":["qualified_name"], "match_class":"qualified_exact"
+        "matched_by":["name"]
     })
 }
 
@@ -890,13 +882,11 @@ fn search_page_json(
 fn invalid_search_page(mode: &OperationFixture) -> serde_json::Value {
     let mut page = search_page_json("demo", None, "analyzer-v1", "first");
     if matches!(mode, OperationFixture::InvalidOrigin) {
-        page["items"][0]["symbol"]["origin"]["location"] = serde_json::json!("project");
+        page["items"][0]["hit"]["symbol"]["origin"]["location"] = serde_json::json!("project");
     } else if matches!(mode, OperationFixture::InvalidSource) {
         page["items"][0]["source"] = serde_json::json!("unexpected source");
     } else if matches!(mode, OperationFixture::InvalidSourceIdentity) {
         page["items"][0]["unit"] = serde_json::json!("rift://source/cargo/other/~/src/first.rs");
-    } else {
-        page["items"][0]["match_class"] = serde_json::json!("substring");
     }
     page
 }
@@ -1315,10 +1305,10 @@ async fn test_fixture_accepts_additive_nested_symbol_field() {
         .await
         .expect("additive symbol field");
     assert_eq!(page.items.len(), 1);
-    let PackageSearchItem::Search(hit) = &page.items[0] else {
-        panic!("lexical search item must remain symbol hit");
+    let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &page.items[0].hit else {
+        panic!("symbol hit");
     };
-    assert_eq!(hit.symbol.name, "demo");
+    assert_eq!(symbol.name, "demo");
 }
 
 #[test]
@@ -2315,32 +2305,13 @@ async fn operation_client(mode: OperationFixture) -> (FixtureServer, GlobalClien
 
 #[test]
 fn generated_source_range_preserves_exact_integer_bound() {
-    use validator::Validate;
-    let bound = 9_007_199_254_740_991;
-    assert!(
-        crate::generated::TextRange {
-            start: bound,
-            end: bound
-        }
-        .validate()
-        .is_ok()
-    );
-    assert!(
-        crate::generated::TextRange {
-            start: 0,
-            end: bound + 1
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        crate::generated::TextRange {
-            start: bound + 1,
-            end: bound + 1
-        }
-        .validate()
-        .is_err()
-    );
+    let bound = 9_007_199_254_740_991_u64;
+    let document = contract::document();
+    let schema = &document["components"]["schemas"]["TextRange"];
+    let validator = jsonschema::validator_for(schema).expect("shared range schema");
+    assert!(validator.is_valid(&json!({"start":bound,"end":bound})));
+    assert!(!validator.is_valid(&json!({"start":0,"end":bound+1})));
+    assert!(!validator.is_valid(&json!({"start":bound+1,"end":bound+1})));
 }
 
 #[tokio::test]
@@ -2505,10 +2476,13 @@ async fn test_discovery_search_accepts_omitted_or_empty_package_selection() {
             .await
             .expect("discovery page");
         assert_eq!(page.items.len(), 1);
-        let PackageSearchItem::Search(hit) = &page.items[0] else {
-            panic!("symbol search hit")
+        let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &page.items[0].hit else {
+            panic!("symbol hit");
         };
-        assert_eq!(hit.package.name, "other");
+        assert_eq!(
+            symbol.origin.package.as_ref().expect("package owner").name,
+            "other"
+        );
     }
     let (_server, client) = operation_client(OperationFixture::UnrequestedPackage).await;
     assert_registered_field(
@@ -2641,12 +2615,11 @@ async fn test_fixture_rejects_unrequested_package() {
 }
 
 #[tokio::test]
-async fn test_fixture_rejects_invalid_origin_source_and_match_class() {
+async fn test_fixture_rejects_invalid_origin_and_source() {
     let cases = [
         (OperationFixture::InvalidOrigin, "origin"),
         (OperationFixture::InvalidSource, "source"),
         (OperationFixture::InvalidSourceIdentity, "source_identity"),
-        (OperationFixture::InvalidMatchClass, "match_class"),
     ];
     for (mode, field) in cases {
         let (_server, client) = operation_client(mode).await;
@@ -2657,49 +2630,6 @@ async fn test_fixture_rejects_invalid_origin_source_and_match_class() {
             field,
         );
     }
-}
-
-/// Original name matching chooses the reported class before a qualified case fallback.
-#[test]
-fn test_search_match_class_uses_original_spelling_before_class() {
-    let mut request = search_request();
-    request.query = Some("module::searchhit SearchHit".to_owned());
-    let mut value = search_hit_json("demo", "first");
-    value["symbol"]["name"] = serde_json::json!("SearchHit");
-    value["qualified_name"] = serde_json::json!("Module::SearchHit");
-    value["match_class"] = serde_json::json!("name_exact");
-    let hit: PackageSearchHit = serde_json::from_value(value).expect("search hit fixture");
-    request.identifiers = Some(vec!["module::searchhit".to_owned(), "SearchHit".to_owned()]);
-    assert!((super::validate_search_match_class(&request, &hit)).is_ok());
-    request.identifiers = Some(Vec::new());
-    assert_registered_field(
-        &(super::validate_search_match_class(&request, &hit)).expect_err("registered refusal"),
-        "rift.client.response_invalid",
-        "match_class",
-    );
-}
-
-/// A hit reporting `unknown` reaches the caller when it matches none of the requested
-/// identifiers; `unknown` on a hit spelling a requested identifier contradicts it (#389).
-#[tokio::test]
-async fn test_fixture_accepts_unknown_match_class_on_a_hit_matching_no_identifier() {
-    for identifiers in [Vec::new(), vec!["absent".to_owned()]] {
-        let (_server, client) = operation_client(OperationFixture::UnknownMatchClass).await;
-        let mut request = search_request();
-        request.identifiers = Some(identifiers);
-        let page = client
-            .search_packages(&request, 20, 1)
-            .await
-            .expect("an unknown hit matching no identifier is valid");
-        assert_eq!(page.items.len(), 1);
-    }
-
-    let (_server, client) = operation_client(OperationFixture::UnknownMatchClass).await;
-    assert_registered_field(
-        &(client.search_packages(&search_request(), 20, 1).await).expect_err("registered refusal"),
-        "rift.client.response_invalid",
-        "match_class",
-    );
 }
 
 #[tokio::test]
@@ -2738,23 +2668,28 @@ async fn test_symbol_lookup_refuses_discovery_match_class() {
 async fn test_hits_accept_the_symbol_fqdn_package_analysis_mints() {
     let hit = |id: &str| {
         let mut value = search_hit_json("demo", "first");
-        value["symbol"]["fqdn"] = serde_json::json!(id);
-        serde_json::from_value::<PackageSearchHit>(value).expect("search hit fixture")
+        value["hit"]["symbol"]["fqdn"] = serde_json::json!(id);
+        serde_json::from_value::<SearchHit>(value).expect("search hit fixture")
     };
     let minted = "rift://symbol/cargo/demo/~/rust/demo/surface/demo";
-    let candidate = PackageSearchCandidate::try_from(&hit(minted));
+    let candidate = domain::search_hit_identity(&hit(minted));
     assert!(candidate.is_ok(), "{minted}: {candidate:?}");
-    let refused = [
-        "rift://symbol/local/~/rust/demo/demo",
-        "rift://symbol/cargo/other/~/rust/demo/demo",
-        "rift://symbol/npm/demo/~/typescript/demo/demo",
-        "rift://symbol/cargo/demo/~/python/demo/demo",
-        "rift://symbol/rust/cargo/demo/src/first.rs/demo",
-    ];
-    for id in refused {
-        let error = PackageSearchCandidate::try_from(&hit(id)).expect_err("identity refusal");
-        assert_registered_field(&error, "rift.client.response_invalid", "symbol.fqdn");
+    for (id, field) in [
+        ("rift://symbol/local/~/rust/demo/demo", "symbol.fqdn"),
+        (
+            "rift://symbol/cargo/other/~/rust/demo/demo",
+            "symbol.origin",
+        ),
+        ("rift://symbol/npm/demo/~/typescript/demo/demo", "symbol"),
+        ("rift://symbol/cargo/demo/~/python/demo/demo", "symbol"),
+    ] {
+        let error = domain::search_hit_identity(&hit(id)).expect_err("identity refusal");
+        assert_registered_field(&error, "rift.client.response_invalid", field);
     }
+    let mut malformed = search_hit_json("demo", "first");
+    malformed["hit"]["symbol"]["fqdn"] =
+        serde_json::json!("rift://symbol/rust/cargo/demo/src/first.rs/demo");
+    assert!(serde_json::from_value::<SearchHit>(malformed).is_err());
 }
 
 #[test]

@@ -629,13 +629,7 @@ fn bounds_value() -> Value {
 
 fn search_200_valid_value_items_1() -> Value {
     json!({
-        "package": {
-            "manager": "cargo",
-            "registry": "crates.io",
-            "name": "itoa",
-            "version": "1.0.18",
-        },
-        "symbol": {
+        "hit": { "target": "symbol", "symbol": {
             "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
             "registry": "crates.io",
             "language": "rust",
@@ -663,28 +657,20 @@ fn search_200_valid_value_items_1() -> Value {
                 },
             ],
             "document_local": false,
-        },
+        } },
         "unit": "rift://source/cargo/itoa/~/src/lib.rs",
         "range": {
             "start": 2357,
             "end": 2427,
         },
         "line": 72,
-        "contributing_fields": ["name", "qualified_name", "documentation", "file_content"],
-        "match_class": "qualified_exact",
-        "qualified_name": "Buffer",
+        "matched_by": ["name", "documentation", "content"],
     })
 }
 
 fn search_200_valid_value_items_2() -> Value {
     json!({
-        "package": {
-            "manager": "cargo",
-            "registry": "crates.io",
-            "name": "itoa",
-            "version": "1.0.18",
-        },
-        "symbol": {
+        "hit": { "target": "symbol", "symbol": {
             "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer/format",
             "registry": "crates.io",
             "language": "rust",
@@ -724,28 +710,20 @@ fn search_200_valid_value_items_2() -> Value {
                 },
             ],
             "document_local": false,
-        },
+        } },
         "unit": "rift://source/cargo/itoa/~/src/lib.rs",
         "range": {
             "start": 3181,
             "end": 3484,
         },
         "line": 106,
-        "contributing_fields": ["qualified_name", "documentation", "file_content"],
-        "match_class": "substring",
-        "qualified_name": "Buffer::format",
+        "matched_by": ["name", "documentation", "content"],
     })
 }
 
 fn search_200_valid_value_items_3() -> Value {
     json!({
-        "package": {
-            "manager": "cargo",
-            "registry": "crates.io",
-            "name": "itoa",
-            "version": "1.0.18",
-        },
-        "symbol": {
+        "hit": { "target": "symbol", "symbol": {
             "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer/new",
             "registry": "crates.io",
             "language": "rust",
@@ -785,28 +763,20 @@ fn search_200_valid_value_items_3() -> Value {
                 },
             ],
             "document_local": false,
-        },
+        } },
         "unit": "rift://source/cargo/itoa/~/src/lib.rs",
         "range": {
             "start": 2881,
             "end": 3006,
         },
         "line": 98,
-        "contributing_fields": ["qualified_name", "signature", "file_content"],
-        "match_class": "substring",
-        "qualified_name": "Buffer::new",
+        "matched_by": ["name", "signature", "content"],
     })
 }
 
 fn search_200_valid_value_items_4() -> Value {
     json!({
-        "package": {
-            "manager": "cargo",
-            "registry": "crates.io",
-            "name": "itoa",
-            "version": "1.0.18",
-        },
-        "symbol": {
+        "hit": { "target": "symbol", "symbol": {
             "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa/private#Sealed/write",
             "registry": "crates.io",
             "language": "rust",
@@ -841,28 +811,20 @@ fn search_200_valid_value_items_4() -> Value {
             ],
             "documentation": [],
             "document_local": false,
-        },
+        } },
         "unit": "rift://source/cargo/itoa/~/src/lib.rs",
         "range": {
             "start": 4029,
             "end": 4076,
         },
         "line": 131,
-        "contributing_fields": ["signature", "file_content"],
-        "match_class": "unknown",
-        "qualified_name": "private::Sealed::write",
+        "matched_by": ["signature", "content"],
     })
 }
 
 fn search_200_valid_value_items_5() -> Value {
     json!({
-        "package": {
-            "manager": "cargo",
-            "registry": "crates.io",
-            "name": "itoa",
-            "version": "1.0.18",
-        },
-        "symbol": {
+        "hit": { "target": "symbol", "symbol": {
             "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Integer",
             "registry": "crates.io",
             "language": "rust",
@@ -890,28 +852,20 @@ fn search_200_valid_value_items_5() -> Value {
                 },
             ],
             "document_local": false,
-        },
+        } },
         "unit": "rift://source/cargo/itoa/~/src/lib.rs",
         "range": {
             "start": 3639,
             "end": 3836,
         },
         "line": 119,
-        "contributing_fields": ["documentation"],
-        "match_class": "unknown",
-        "qualified_name": "Integer",
+        "matched_by": ["documentation"],
     })
 }
 
 fn search_200_valid_value_items_6() -> Value {
     json!({
-        "package": {
-            "manager": "cargo",
-            "registry": "crates.io",
-            "name": "itoa",
-            "version": "1.0.18",
-        },
-        "symbol": {
+        "hit": { "target": "symbol", "symbol": {
             "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa/private#Sealed",
             "registry": "crates.io",
             "language": "rust",
@@ -935,16 +889,14 @@ fn search_200_valid_value_items_6() -> Value {
             "signatures": [],
             "documentation": [],
             "document_local": false,
-        },
+        } },
         "unit": "rift://source/cargo/itoa/~/src/lib.rs",
         "range": {
             "start": 3943,
             "end": 4082,
         },
         "line": 128,
-        "contributing_fields": ["file_content"],
-        "match_class": "unknown",
-        "qualified_name": "private::Sealed",
+        "matched_by": ["content"],
     })
 }
 
@@ -1048,18 +1000,17 @@ fn search_200_documentation_value_items_1_documentation() -> Value {
     })
 }
 
-fn search_200_documentation_value_items_1() -> Value {
+fn documentation_search_hit(documentation: &Value) -> Value {
     json!({
-        "target": "documentation",
-        "package": {
-            "manager": "cargo",
-            "registry": "crates.io",
-            "name": "itoa",
-            "version": "1.0.18",
-        },
-        "documentation": search_200_documentation_value_items_1_documentation(),
-        "contributing_fields": ["content"],
+        "hit":{"target":"documentation","documentation":documentation},
+        "unit":documentation["block"]["source"]["source"]["unit"],
+        "range":documentation["block"]["range"],"line":documentation["block"]["line"],
+        "matched_by":["content"]
     })
+}
+
+fn search_200_documentation_value_items_1() -> Value {
+    documentation_search_hit(&search_200_documentation_value_items_1_documentation())
 }
 
 fn search_200_documentation_value_items_2_documentation() -> Value {
@@ -1120,17 +1071,7 @@ fn search_200_documentation_value_items_2_documentation() -> Value {
 }
 
 fn search_200_documentation_value_items_2() -> Value {
-    json!({
-        "target": "documentation",
-        "package": {
-            "manager": "cargo",
-            "registry": "crates.io",
-            "name": "itoa",
-            "version": "1.0.18",
-        },
-        "documentation": search_200_documentation_value_items_2_documentation(),
-        "contributing_fields": ["documentation"],
-    })
+    documentation_search_hit(&search_200_documentation_value_items_2_documentation())
 }
 
 fn search_200_documentation_value_items_3_documentation() -> Value {
@@ -1191,17 +1132,7 @@ fn search_200_documentation_value_items_3_documentation() -> Value {
 }
 
 fn search_200_documentation_value_items_3() -> Value {
-    json!({
-        "target": "documentation",
-        "package": {
-            "manager": "cargo",
-            "registry": "crates.io",
-            "name": "itoa",
-            "version": "1.0.18",
-        },
-        "documentation": search_200_documentation_value_items_3_documentation(),
-        "contributing_fields": ["documentation", "content"],
-    })
+    documentation_search_hit(&search_200_documentation_value_items_3_documentation())
 }
 
 fn search_200_documentation_value_items() -> Value {

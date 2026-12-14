@@ -2283,13 +2283,13 @@ async fn test_native_client_accepts_original_identifier_candidates() -> TestResu
         }]);
         request.identifiers = Some(vec![name.to_owned()]);
         let page = client.search_packages(&request, 1, 1).await?;
-        let hit = rift_cloud_client::PackageSearchCandidate::try_from(page.items[0].clone())?;
-        let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &hit.hit.hit else {
+        let hit = &page.items[0];
+        let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &hit.hit else {
             return Err("search returns a declaration".into());
         };
         assert_eq!(symbol.name, name);
         assert_eq!(
-            hit.hit.source.as_deref(),
+            hit.source.as_deref(),
             Some(format!("pub fn {name}() {{}}").as_str())
         );
     }

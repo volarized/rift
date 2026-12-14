@@ -63,13 +63,11 @@ pub use generated::{
     DocumentationContentIdentity, DocumentationFormat, DocumentationHit, DocumentationLicense,
     DocumentationSelectionReason, DocumentationSource, DocumentationSourceFormat,
     DocumentationSourceIdentity, DocumentationStage, DocumentationWarningKind,
-    EdgeInclude as PackageSearchRequestInclude, EdgeKind, ExactKind, Extensions,
-    IdentifierMatchClass, Language, NamespaceStats, NotebookCellIdentity, NotebookCellKind,
-    PackageAvailability, PackageContextEntry, PackageDocumentationHit,
-    PackageDocumentationHitContributingField, PackageIdentity, PackagePatternHit,
-    PackagePatternPage, PackagePatternRequest, PackagePatternRequestInclude, PackageSearchHit,
-    PackageSearchHitContributingField, PackageSearchRequest, PackageSearchRequestPhase,
-    PackageSearchRequestTarget, Parameter,
+    EdgeInclude as PackageSearchRequestInclude, EdgeKind, ExactKind, Extensions, Language,
+    NamespaceStats, NotebookCellIdentity, NotebookCellKind, PackageAvailability,
+    PackageContextEntry, PackageIdentity, PackagePatternHit, PackagePatternPage,
+    PackagePatternRequest, PackagePatternRequestInclude, PackageSearchRequest,
+    PackageSearchRequestPhase, PackageSearchRequestTarget, Parameter,
     PositionEncoding as PackageDeclarationRequestPositionEncoding, ProblemDetails, QueryTerm,
     ReadBounds, SearchPackagesRequest, SearchPackagesRequestQuery, SearchPackagesResponse,
     SearchTraversal, SearchUnavailable, Signature, SignatureLink, SourceKind, SourceLocationKind,
@@ -77,8 +75,9 @@ pub use generated::{
     TypeBinding, TypeBindingOrigin, TypeBindingRole, TypeExpression, Warning, WarningCode,
 };
 pub mod domain;
-pub use domain::{PackagePatternMatch, PackageSearchCandidate};
-pub use search::{PackageSearchItem, PackageSearchPage};
+pub use domain::{PackagePatternMatch, search_hit_identity};
+pub use rift_protocol::read::SearchHit;
+pub use search::PackageSearchPage;
 
 /// Most positions one declaration request carries.
 pub const DECLARATION_POSITIONS_MAX: usize = rift_protocol::source_read::SOURCE_POSITIONS_MAX;
@@ -398,7 +397,7 @@ struct RawResponse {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PackageSearchPages {
     /// Ordered, duplicate-free candidates.
-    pub items: Vec<PackageSearchItem>,
+    pub items: Vec<SearchHit>,
     /// First distinct warnings in page order.
     pub warnings: Vec<Warning>,
     /// Analyzer revision shared by every page.
@@ -1576,61 +1575,6 @@ fn validate_search_page_metadata(
     Ok(documentation_requested)
 }
 
-fn validate_search_documentation_hit(
-    request: &PackageSearchRequest,
-    capabilities: &Capabilities,
-    hit: &generated::PackageDocumentationHit,
-    selection: Option<&HashSet<(String, String, String, String)>>,
-    source_bytes_max: usize,
-    documentation_requested: bool,
-    documentation_bytes: &mut usize,
-) -> Result<(), RiftError> {
-    validate_package_identity(&hit.package).map_err(|source| {
-        failure::response_source(
-            "validate_search_page",
-            "package",
-            "field failed validation",
-            None,
-            source,
-        )
-    })?;
-    if hit.source.is_some() && !includes_source(request) {
-        return Err(failure::response_invalid(
-            "validate_search_page",
-            "source",
-            "field failed validation",
-            None,
-        ));
-    }
-    *documentation_bytes += hit.source.as_ref().map_or(0, String::len);
-    validate_documentation_source_bytes(
-        hit.source.as_ref().map_or(0, String::len),
-        smaller_bound(capabilities.bounds.source_bytes_max, source_bytes_max),
-    )?;
-    validate_documentation_bytes(*documentation_bytes)?;
-    if !documentation_requested
-        || !supports_feature(capabilities, Feature::DocumentationSearch)
-        || selection.is_some_and(|packages| !packages.contains(&package_key(&hit.package)))
-    {
-        return Err(failure::response_invalid(
-            "validate_search_page",
-            "documentation",
-            "field failed validation",
-            None,
-        ));
-    }
-    if hit.contributing_fields.is_empty() {
-        return Err(failure::response_invalid(
-            "validate_search_page",
-            "contributing_fields",
-            "field failed validation",
-            None,
-        ));
-    }
-    PackageSearchCandidate::try_from(PackageSearchItem::Documentation(Box::new(hit.clone())))?;
-    Ok(())
-}
-
 fn validate_search_page(
     request: &PackageSearchRequest,
     capabilities: &Capabilities,
@@ -1638,10 +1582,6 @@ fn validate_search_page(
     source_bytes_max: usize,
 ) -> Result<(), RiftError> {
     let documentation_requested = validate_search_page_metadata(request, capabilities, page)?;
-    let target = request
-        .target
-        .as_ref()
-        .unwrap_or(&PackageSearchRequestTarget::Symbol);
     let packages: HashSet<_> = request
         .packages
         .as_deref()
@@ -1651,61 +1591,27 @@ fn validate_search_page(
         .collect();
     let selection = (!packages.is_empty()).then_some(&packages);
     let mut seen = HashSet::new();
-    let mut documentation_bytes = 0_usize;
+    let mut documentation_bytes = 0;
     for hit in &page.items {
-        match hit {
-            PackageSearchItem::Search(hit) => {
-                if target == &PackageSearchRequestTarget::Documentation {
-                    return Err(failure::response_invalid(
-                        "validate_search_page",
-                        "target",
-                        "field failed validation",
-                        None,
-                    ));
-                }
-                if hit.source.is_some() && !includes_source(request) {
-                    return Err(failure::response_invalid(
-                        "validate_search_page",
-                        "source",
-                        "field failed validation",
-                        None,
-                    ));
-                }
-                validate_canonical_hit(
-                    &hit.package,
-                    &hit.symbol,
-                    HitLocation {
-                        unit: &hit.unit,
-                        range: &hit.range,
-                        line: hit.line,
-                        source: hit.source.as_deref(),
-                    },
-                    selection,
-                    smaller_bound(capabilities.bounds.source_bytes_max, source_bytes_max),
-                )?;
-                validate_search_match_class(request, hit)?;
+        validate_canonical_search_hit(request, capabilities, hit, selection, source_bytes_max)?;
+        if matches!(
+            hit.hit,
+            rift_protocol::read::SearchHitTarget::Documentation { .. }
+        ) {
+            if !documentation_requested
+                || !supports_feature(capabilities, Feature::DocumentationSearch)
+            {
+                return Err(failure::response_invalid(
+                    "validate_search_page",
+                    "documentation",
+                    "field failed validation",
+                    None,
+                ));
             }
-            PackageSearchItem::Documentation(hit) => validate_search_documentation_hit(
-                request,
-                capabilities,
-                hit,
-                selection,
-                source_bytes_max,
-                documentation_requested,
-                &mut documentation_bytes,
-            )?,
-            PackageSearchItem::Symbol(hit) => {
-                validate_canonical_search_hit(
-                    request,
-                    capabilities,
-                    hit,
-                    selection,
-                    source_bytes_max,
-                )?;
-            }
+            documentation_bytes += hit.source.as_ref().map_or(0, String::len);
+            validate_documentation_bytes(documentation_bytes)?;
         }
-        let key = search_hit_identity(hit)?;
-        if !seen.insert(key) {
+        if !seen.insert(search_hit_identity(hit)?) {
             return Err(failure::response_invalid(
                 "validate_search_page",
                 "duplicate_item",
@@ -1724,9 +1630,25 @@ fn validate_canonical_search_hit(
     packages: Option<&HashSet<(String, String, String, String)>>,
     source_bytes_max: usize,
 ) -> Result<(), RiftError> {
-    let candidate =
-        PackageSearchCandidate::try_from(PackageSearchItem::Symbol(Box::new(hit.clone())))?;
-    if request.target.as_ref() == Some(&PackageSearchRequestTarget::Documentation) {
+    domain::search_hit_identity(hit)?;
+    let package = match &hit.hit {
+        rift_protocol::read::SearchHitTarget::Symbol { symbol } => symbol.origin.package.as_ref(),
+        rift_protocol::read::SearchHitTarget::Documentation { documentation } => {
+            documentation.source.origin.package.as_ref()
+        }
+        _ => None,
+    };
+    let documentation = matches!(
+        hit.hit,
+        rift_protocol::read::SearchHitTarget::Documentation { .. }
+    );
+    if request.target.as_ref() == Some(&PackageSearchRequestTarget::Documentation) && !documentation
+        || request
+            .target
+            .as_ref()
+            .is_none_or(|target| target == &PackageSearchRequestTarget::Symbol)
+            && documentation
+    {
         return Err(failure::response_invalid(
             "validate_search_page",
             "target",
@@ -1735,7 +1657,7 @@ fn validate_canonical_search_hit(
         ));
     }
     if let Some(packages) = packages {
-        let admitted = candidate.package.as_ref().is_some_and(|package| {
+        let admitted = package.is_some_and(|package| {
             packages.contains(&(
                 package.manager.clone(),
                 package.registry.clone(),
@@ -1799,18 +1721,6 @@ fn validate_canonical_search_hit(
         return Err(failure::response_invalid(
             "validate_search_page",
             "traversal_path",
-            "field failed validation",
-            None,
-        ));
-    }
-    Ok(())
-}
-
-fn validate_documentation_source_bytes(bytes: usize, maximum: usize) -> Result<(), RiftError> {
-    if bytes > maximum {
-        return Err(failure::response_invalid(
-            "validate_documentation_source_bytes",
-            "source",
             "field failed validation",
             None,
         ));
@@ -1891,130 +1801,6 @@ fn includes_source(request: &PackageSearchRequest) -> bool {
         .unwrap_or_default()
 }
 
-#[derive(Clone, Copy)]
-struct HitLocation<'a> {
-    unit: &'a str,
-    range: &'a TextRange,
-    line: i64,
-    source: Option<&'a str>,
-}
-
-fn validate_canonical_hit(
-    package: &PackageIdentity,
-    symbol: &Symbol,
-    location: HitLocation<'_>,
-    packages: Option<&HashSet<(String, String, String, String)>>,
-    source_bytes_max: usize,
-) -> Result<rift_protocol::identity::Registry, RiftError> {
-    validate_hit_fields(package, symbol, location, packages, source_bytes_max)?;
-    let invalid = || {
-        failure::response_invalid(
-            "validate_canonical_hit",
-            "symbol.fqdn",
-            "field failed validation",
-            None,
-        )
-    };
-    let id = symbol.fqdn.as_deref().ok_or_else(invalid)?;
-    let identity = rift_protocol::identity::SymbolFqdn::parse(id).map_err(|source| {
-        failure::response_source(
-            "validate_canonical_hit",
-            "symbol.fqdn",
-            "field failed validation",
-            None,
-            source,
-        )
-    })?;
-    let owner = domain::package_identity(package)
-        .namespace()
-        .map_err(|_| invalid())?;
-    let language = rift_protocol::read::Language::from_identity_segment(&symbol.language)
-        .map_err(|_| invalid())?;
-    if !identity.matches_namespace(&owner) || identity.language() != language {
-        return Err(invalid());
-    }
-    let registry_error = || {
-        failure::response_invalid(
-            "validate_canonical_hit",
-            "registry",
-            "field failed validation",
-            None,
-        )
-    };
-    let registry = symbol
-        .registry
-        .as_deref()
-        .and_then(|value| rift_protocol::identity::Registry::parse(value).ok())
-        .filter(|registry| owner.registry().as_ref() == Some(registry))
-        .ok_or_else(registry_error)?;
-    Ok(registry)
-}
-
-fn validate_hit_fields(
-    package: &PackageIdentity,
-    symbol: &Symbol,
-    location: HitLocation<'_>,
-    packages: Option<&HashSet<(String, String, String, String)>>,
-    source_bytes_max: usize,
-) -> Result<(), RiftError> {
-    validate_package_identity(package).map_err(|source| {
-        failure::response_source(
-            "validate_hit_fields",
-            "package",
-            "field failed validation",
-            None,
-            source,
-        )
-    })?;
-    if packages.is_some_and(|packages| !packages.contains(&package_key(package))) {
-        return Err(failure::response_invalid(
-            "validate_hit_fields",
-            "package",
-            "field failed validation",
-            None,
-        ));
-    }
-    if location.line < 1 || location.range.end < location.range.start {
-        return Err(failure::response_invalid(
-            "validate_hit_fields",
-            "location",
-            "field failed validation",
-            None,
-        ));
-    }
-    if location
-        .source
-        .is_some_and(|value| value.len() > source_bytes_max)
-    {
-        return Err(failure::response_invalid(
-            "validate_hit_fields",
-            "source",
-            "field failed validation",
-            None,
-        ));
-    }
-    package_source_path(package, location.unit)?;
-    let Some(origin) = symbol.origin.as_ref() else {
-        return Err(failure::response_invalid(
-            "validate_hit_fields",
-            "origin",
-            "field failed validation",
-            None,
-        ));
-    };
-    if origin.location != Some(SourceLocationKind::Dependency)
-        || origin.package.as_ref() != Some(package)
-    {
-        return Err(failure::response_invalid(
-            "validate_hit_fields",
-            "origin",
-            "field failed validation",
-            None,
-        ));
-    }
-    Ok(())
-}
-
 /// The package-relative path of `unit`, after its exact defining registry owner is validated.
 fn package_source_path(package: &PackageIdentity, unit: &str) -> Result<String, RiftError> {
     let invalid = failure::response_invalid(
@@ -2047,82 +1833,6 @@ fn package_source_path(package: &PackageIdentity, unit: &str) -> Result<String, 
         return Err(invalid);
     }
     Ok(unit.key().as_str().to_owned())
-}
-
-fn validate_ranked_qualified_name(name: &str) -> Result<(), RiftError> {
-    if name.is_empty()
-        || name.len() > rift_protocol::identity::SYMBOL_FQDN_BYTES_MAX
-        || name.chars().any(char::is_control)
-    {
-        return Err(failure::response_invalid(
-            "validate_search_page",
-            "qualified_name",
-            "field failed validation",
-            None,
-        ));
-    }
-    Ok(())
-}
-
-/// Checks a search hit's class against the request's identifiers. A hit reporting `unknown`
-/// matches none of them; a hit claiming an identifier class
-/// carries the best match `rift_ranking::identifier_match` gives it.
-fn validate_search_match_class(
-    request: &PackageSearchRequest,
-    hit: &PackageSearchHit,
-) -> Result<(), RiftError> {
-    validate_ranked_qualified_name(&hit.qualified_name)?;
-    let claimed = search_match_class(&hit.match_class)?;
-    let expected = request
-        .identifiers
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|candidate| {
-            rift_ranking::identifier_match(candidate, &hit.symbol.name, &hit.qualified_name)
-        })
-        .min()
-        .map(rift_ranking::IdentifierMatch::class);
-    if expected != claimed {
-        return Err(failure::response_invalid(
-            "validate_search_match_class",
-            "match_class",
-            "field failed validation",
-            None,
-        ));
-    }
-    Ok(())
-}
-
-/// The identifier match class one search hit claims: `None` for `unknown`, which a hit
-/// matching none of the requested identifiers reports, such as a declaration matched by
-/// its body alone.
-fn search_match_class(
-    value: &IdentifierMatchClass,
-) -> Result<Option<rift_ranking::IdentifierMatchClass>, RiftError> {
-    match value {
-        IdentifierMatchClass::Unknown => Ok(None),
-        class => ranking_match_class(class).map(Some),
-    }
-}
-
-fn ranking_match_class(
-    value: &IdentifierMatchClass,
-) -> Result<rift_ranking::IdentifierMatchClass, RiftError> {
-    match value {
-        IdentifierMatchClass::QualifiedExact => {
-            Ok(rift_ranking::IdentifierMatchClass::QualifiedExact)
-        }
-        IdentifierMatchClass::NameExact => Ok(rift_ranking::IdentifierMatchClass::NameExact),
-        IdentifierMatchClass::NamePrefix => Ok(rift_ranking::IdentifierMatchClass::NamePrefix),
-        IdentifierMatchClass::Substring => Ok(rift_ranking::IdentifierMatchClass::Substring),
-        IdentifierMatchClass::Unknown => Err(failure::response_invalid(
-            "ranking_match_class",
-            "match_class",
-            "field failed validation",
-            None,
-        )),
-    }
 }
 
 /// Refuses `value` naming `field` unless it holds 1 to `max` characters, the unit a
@@ -2214,7 +1924,7 @@ fn assembled_revisions(
 }
 
 fn search_pages(
-    items: Vec<PackageSearchItem>,
+    items: Vec<SearchHit>,
     warnings: Vec<Warning>,
     revisions: Option<(String, String, Option<String>)>,
     view: Option<rift_protocol::symbol_read::CapturedView>,
@@ -2231,56 +1941,6 @@ fn search_pages(
             failure::response_invalid("search_pages", "view", "captured view is absent", None)
         })?,
     })
-}
-
-fn search_hit_identity(hit: &PackageSearchItem) -> Result<String, RiftError> {
-    match hit {
-        PackageSearchItem::Search(hit) => {
-            if let Some(id) = hit.symbol.fqdn.as_deref() {
-                return rift_protocol::identity::SymbolFqdn::parse(id)
-                    .map(|identity| identity.as_str().to_owned())
-                    .map_err(|source| {
-                        failure::response_source(
-                            "search_hit_identity",
-                            "symbol.fqdn",
-                            "field failed validation",
-                            None,
-                            source,
-                        )
-                    });
-            }
-            serde_json::to_string(&(package_key(&hit.package), &hit.unit, &hit.symbol.name))
-                .map_err(|source| {
-                    failure::response_source(
-                        "search_hit_identity",
-                        "symbol.name",
-                        "field failed validation",
-                        None,
-                        source,
-                    )
-                })
-        }
-        PackageSearchItem::Documentation(hit) => {
-            let identity = rift_ranking::DocumentIdentity::for_documentation_block(
-                &hit.documentation.block.identity,
-            )
-            .map_err(|source| {
-                failure::response_source(
-                    "search_hit_identity",
-                    "documentation.identity",
-                    "field failed validation",
-                    None,
-                    source,
-                )
-            })?;
-            Ok(identity.as_str().to_owned())
-        }
-        PackageSearchItem::Symbol(hit) => {
-            let candidate =
-                PackageSearchCandidate::try_from(PackageSearchItem::Symbol(hit.clone()))?;
-            Ok(candidate.identity.as_str().to_owned())
-        }
-    }
 }
 
 fn validate_config(config: &Config) -> Result<(), RiftError> {

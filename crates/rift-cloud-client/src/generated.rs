@@ -21,30 +21,16 @@
 
 use serde::{Deserialize, Serialize};
 use validator::Validate;
-static REGEX_DOCUMENTATION_BLOCK_IDENTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-regex::Regex::new("^[0-9a-f]{64}$").expect("invalid regex"));
-static REGEX_DOCUMENTATION_HIT_DOCUMENTATION_REVISION: std::sync::LazyLock<
-    regex::Regex,
-> = std::sync::LazyLock::new(|| {
-    regex::Regex::new("^[0-9a-f]{8}$").expect("invalid regex")
-});
-static REGEX_DOCUMENTATION_LICENSE_FILE_PATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-{
-    regex::Regex::new(
-            "^(?:(?:[^\\\\\\u0000-\\u001F\\u007F/.][^\\\\\\u0000-\\u001F\\u007F/]*|\\.\\.[^\\\\\\u0000-\\u001F\\u007F/]+|\\.[^\\\\\\u0000-\\u001F\\u007F/.r][^\\\\\\u0000-\\u001F\\u007F/]*|\\.r(?:[^\\\\\\u0000-\\u001F\\u007F/i][^\\\\\\u0000-\\u001F\\u007F/]*|i(?:[^\\\\\\u0000-\\u001F\\u007F/f][^\\\\\\u0000-\\u001F\\u007F/]*|f(?:[^\\\\\\u0000-\\u001F\\u007F/t][^\\\\\\u0000-\\u001F\\u007F/]*|t[^\\\\\\u0000-\\u001F\\u007F/]+)?)?)?)(?:/(?:\\.*[^\\\\\\u0000-\\u001F\\u007F/.][^\\\\\\u0000-\\u001F\\u007F/]*|\\.{3,}))*)?$",
-        )
-        .expect("invalid regex")
-});
-static REGEX_PACKAGE_SEARCH_HIT_UNIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-{
-    regex::Regex::new(
-            "^rift://source/[a-z][a-z0-9_.-]{0,127}/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*$",
-        )
-        .expect("invalid regex")
-});
 static REGEX_PACKAGE_SEARCH_REQUEST_VIEW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 {
     regex::Regex::new("^(?:[0-9a-f]{64}|[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+)$")
+        .expect("invalid regex")
+});
+static REGEX_SEARCH_TRAVERSAL_SEED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+{
+    regex::Regex::new(
+            "^rift://symbol/(?:local(?:@[a-z][a-z0-9_-]*)?(?::[a-z][a-z0-9_-]*)?|stdlib/[a-z][a-z0-9_-]*|[a-z][a-z0-9_-]*(?:/(?:~{2,}|~*[A-Za-z0-9._!$&'()*+,;=:@-][A-Za-z0-9._!$&'()*+,;=:@~-]*))+)/~/[a-z][a-z0-9._-]*(?::[a-z][a-z0-9._-]*)?/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*(?:#(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*)?$",
+        )
         .expect("invalid regex")
 });
 static REGEX_SYMBOLS_PARAMS_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
@@ -54,17 +40,6 @@ static REGEX_SYMBOLS_PARAMS_REVISION: std::sync::LazyLock<regex::Regex> = std::s
         )
         .expect("invalid regex")
 });
-static REGEX_SYMBOL_FQDN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-{
-    regex::Regex::new(
-            "^rift://symbol/(?:local(?:@[a-z][a-z0-9_-]*)?(?::[a-z][a-z0-9_-]*)?|stdlib/[a-z][a-z0-9_-]*|[a-z][a-z0-9_-]*(?:/(?:~{2,}|~*[A-Za-z0-9._!$&'()*+,;=:@-][A-Za-z0-9._!$&'()*+,;=:@~-]*))+)/~/[a-z][a-z0-9._-]*(?::[a-z][a-z0-9._-]*)?/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*(?:#(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*)?$",
-        )
-        .expect("invalid regex")
-});
-static REGEX_SYMBOL_KIND: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-regex::Regex::new("^[A-Za-z][A-Za-z0-9._-]*$").expect("invalid regex"));
-static REGEX_SYMBOL_LANGUAGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-regex::Regex::new("^[a-z][a-z0-9._-]*(?::[a-z][a-z0-9._-]*)?$").expect("invalid regex"));
 /// Owners and optional states selected before a read groups or pages its results.
 pub type ReadContext = crate::ReadContext;
 /// One package at its defining registry, optionally pinned to a recorded version.
@@ -165,33 +140,19 @@ pub struct PackageIdentity {
 pub type SourceUnitId = String;
 /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
 /// and is connected through Edge.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(default)]
 pub struct Symbol {
     /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub fqdn: Option<String>,
     /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
-    #[validate(length(min = 1u64, max = 4_096u64))]
     pub registry: Option<String>,
     /// A language name and its optional dialect, joined by `:`. `sql` and `sql:postgresql` are two languages with two symbol spaces.
-    #[validate(length(max = 129u64), regex(path = "REGEX_SYMBOL_LANGUAGE"))]
     pub language: String,
     /// The human-readable name, as written in the source: `parseConfig`. Rendered
     /// signatures live in `signatures`.
-    #[validate(length(max = 4_096u64))]
     pub name: String,
     /// A provider-local kind preserving the construct name used by that language implementation.
-    #[validate(length(min = 1u64), regex(path = "REGEX_SYMBOL_KIND"))]
     pub kind: String,
     /// Portable classification for cross-language queries, absent when empty. The local
     /// kinds `trait` and `interface` can both carry the `type` kind.
@@ -201,10 +162,8 @@ pub struct Symbol {
     /// generation are separate: generated code can belong to the project or to a dependency.
     /// Absent from `Symbol` entirely when it says a project declaration, authored, with no
     /// package.
-    #[validate(nested)]
     pub origin: Option<SymbolOrigin>,
     /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub container: Option<String>,
     /// Language keywords qualifying the declaration: `export`, `async`, `const`. Absent
     /// when empty.
@@ -215,19 +174,16 @@ pub struct Symbol {
     pub visibility: Option<String>,
     /// The types this symbol carries, each tagged with the role it plays: a return type, a
     /// field type, a bound. Absent when empty.
-    #[validate(nested)]
     #[default(Some(Default::default()))]
     pub types: Option<Vec<TypeBinding>>,
     /// One entry per callable form, absent when empty. Where the language dispatches
     /// overloads separately they are separate symbols joined by the `overloads` edge;
     /// several entries here are alternative forms of one dispatch target, as
     /// `typing.overload` writes them.
-    #[validate(nested)]
     #[default(Some(Default::default()))]
     pub signatures: Option<Vec<Signature>>,
     /// Doc comments attached to the declaration, with the markup format they were written
     /// in. Absent when empty.
-    #[validate(nested)]
     #[default(Some(Default::default()))]
     pub documentation: Option<Vec<Documentation>>,
     /// Facts a provider carries that the model has no field for, under a reverse-domain key.
@@ -247,98 +203,68 @@ pub type Language = String;
 pub type ExactKind = String;
 /// One portable category a symbol falls into, shared across served languages.
 /// The language-specific `kind` names the declaration in its provider's vocabulary.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum SymbolKind {
     /// A named scope that groups declarations.
-    #[serde(rename = "namespace")]
     #[default]
     Namespace,
     /// A compilation or import unit.
-    #[serde(rename = "module")]
     Module,
     /// Names a type.
-    #[serde(rename = "type")]
     TypeType,
     /// Holds a runtime value.
-    #[serde(rename = "value")]
     Value,
     /// Can be invoked.
-    #[serde(rename = "callable")]
     Callable,
     /// Belongs to a containing type.
-    #[serde(rename = "member")]
     Member,
     /// Owns members of its own.
-    #[serde(rename = "member_container")]
     MemberContainer,
     /// A declared input of a callable.
-    #[serde(rename = "parameter")]
     Parameter,
     /// A generic parameter a declaration abstracts over.
-    #[serde(rename = "type_parameter")]
     TypeParameter,
     /// Instances of it can be created.
-    #[serde(rename = "constructible")]
     Constructible,
     /// Other types can inherit from it.
-    #[serde(rename = "extensible")]
     Extensible,
     /// Other types can fulfil it.
-    #[serde(rename = "implementable")]
     Implementable,
     /// Expands at compile time.
-    #[serde(rename = "macro")]
     Macro,
     /// Exercises other code as a test.
-    #[serde(rename = "test")]
     Test,
     /// Decorates other declarations.
-    #[serde(rename = "annotation")]
     Annotation,
     /// Adds members to a type declared elsewhere.
-    #[serde(rename = "extension")]
     Extension,
     /// One case of an enumeration.
-    #[serde(rename = "variant")]
     Variant,
     /// A closed set of variants.
-    #[serde(rename = "enumeration")]
     Enumeration,
     /// Another name for an existing symbol.
-    #[serde(rename = "alias")]
     Alias,
     /// A member accessed like a field but backed by code.
-    #[serde(rename = "property")]
     Property,
     /// Declared without a complete implementation.
-    #[serde(rename = "abstract")]
     Abstract,
     /// Creates instances of its container.
-    #[serde(rename = "constructor")]
     Constructor,
     /// Belongs to the type rather than an instance.
-    #[serde(rename = "static")]
     Static,
     /// Its value can change after initialization.
-    #[serde(rename = "mutable")]
     Mutable,
     /// Visible outside its declaring scope.
-    #[serde(rename = "public")]
     Public,
     /// Marked as discouraged for new use.
-    #[serde(rename = "deprecated")]
     Deprecated,
     /// Where execution starts.
-    #[serde(rename = "entrypoint")]
     Entrypoint,
     /// Invoked through operator syntax.
-    #[serde(rename = "operator")]
     Operator,
     /// Runs asynchronously.
-    #[serde(rename = "async")]
     Async,
     /// Yields a sequence of values over time.
-    #[serde(rename = "generator")]
     Generator,
 }
 impl core::fmt::Display for SymbolKind {
@@ -460,26 +386,15 @@ impl<'de> serde::Deserialize<'de> for SymbolKind {
 /// generation are separate: generated code can belong to the project or to a dependency.
 /// Absent from `Symbol` entirely when it says a project declaration, authored, with no
 /// package.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 pub struct SymbolOrigin {
     /// Which of the four places a declaration's source belongs, on `SymbolOrigin`. Package
     /// ownership is the separate `package` field: a `project` declaration can carry one too,
     /// and `dependency` always does.
     pub location: Option<SourceLocationKind>,
     /// One package as its package manager identifies it.
-    #[validate(nested)]
     pub package: Option<PackageIdentity>,
     /// One exact runtime or compiler release.
-    #[validate(nested)]
     pub runtime: Option<RuntimeIdentity>,
     /// How source or a declaration came to exist.
     pub source_kind: SourceKind,
@@ -487,22 +402,18 @@ pub struct SymbolOrigin {
 /// Which of the four places a declaration's source belongs, on `SymbolOrigin`. Package
 /// ownership is the separate `package` field: a `project` declaration can carry one too,
 /// and `dependency` always does.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum SourceLocationKind {
     /// Owned by the current workspace.
-    #[serde(rename = "project")]
     #[default]
     Project,
     /// Owned by one resolved dependency. The ECMAScript built-ins, such as `Array`, belong
     /// to the npm `typescript` package, whose `lib.*.d.ts` files declare them.
-    #[serde(rename = "dependency")]
     Dependency,
     /// Installed with the language toolchain: `stdlib/rust`, `stdlib/node`, or
     /// `stdlib/python`.
-    #[serde(rename = "stdlib")]
     Stdlib,
     /// Outside the project, dependency graph, and standard library.
-    #[serde(rename = "external")]
     External,
 }
 impl core::fmt::Display for SourceLocationKind {
@@ -538,36 +449,23 @@ impl<'de> serde::Deserialize<'de> for SourceLocationKind {
     }
 }
 /// One exact runtime or compiler release.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeIdentity {
     /// Canonical runtime or compiler name.
-    #[validate(length(min = 1u64, max = 128u64))]
     pub runtime: String,
     /// Exact runtime or compiler version.
-    #[validate(length(min = 1u64, max = 4_096u64))]
     pub version: String,
 }
 /// How source or a declaration came to exist.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum SourceKind {
     /// A person wrote it.
-    #[serde(rename = "authored")]
     #[default]
     Authored,
     /// A tool produced it from other source.
-    #[serde(rename = "generated")]
     Generated,
     /// The provider minted it without any source text.
-    #[serde(rename = "synthetic")]
     Synthetic,
 }
 impl core::fmt::Display for SourceKind {
@@ -601,15 +499,7 @@ impl<'de> serde::Deserialize<'de> for SourceKind {
     }
 }
 /// One type a symbol carries, together with the role it plays for that symbol.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 pub struct TypeBinding {
     /// What this type is to the symbol that carries it.
     pub role: TypeBindingRole,
@@ -620,48 +510,35 @@ pub struct TypeBinding {
     /// type with a declaration resolves to that symbol; a structural type - `string | null`,
     /// `{ a: string }` - has the spelling and nothing to resolve to.
     #[serde(rename = "type")]
-    #[validate(nested)]
     pub r#type: TypeExpression,
 }
 /// What this type is to the symbol that carries it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum TypeBindingRole {
     /// The type of the implicit first parameter.
-    #[serde(rename = "receiver")]
     #[default]
     Receiver,
     /// The type a parameter accepts.
-    #[serde(rename = "parameter")]
     Parameter,
     /// The type a call yields.
-    #[serde(rename = "return")]
     Return,
     /// The type a field holds.
-    #[serde(rename = "field")]
     Field,
     /// A constraint on a type parameter.
-    #[serde(rename = "bound")]
     Bound,
     /// The type of a collection's entries.
-    #[serde(rename = "element")]
     Element,
     /// The type a map is indexed by.
-    #[serde(rename = "key")]
     Key,
     /// The type of the failure a fallible result carries.
-    #[serde(rename = "error")]
     Error,
     /// The type an alias or wrapper stands for.
-    #[serde(rename = "underlying")]
     Underlying,
     /// The type a generator produces per step.
-    #[serde(rename = "yielded")]
     Yielded,
     /// The type awaiting the value resolves to.
-    #[serde(rename = "awaited")]
     Awaited,
     /// The type that tags which variant a value holds.
-    #[serde(rename = "discriminant")]
     Discriminant,
 }
 impl core::fmt::Display for TypeBindingRole {
@@ -727,17 +604,14 @@ impl<'de> serde::Deserialize<'de> for TypeBindingRole {
 }
 /// Where the type fact came from. A declared type and an inferred one can both be present
 /// and disagree, which is the interesting case.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum TypeBindingOrigin {
     /// Written in the source by the author.
-    #[serde(rename = "declared")]
     #[default]
     Declared,
     /// Worked out by the provider from usage.
-    #[serde(rename = "inferred")]
     Inferred,
     /// Required by the surrounding context.
-    #[serde(rename = "expected")]
     Expected,
 }
 impl core::fmt::Display for TypeBindingOrigin {
@@ -773,25 +647,13 @@ impl<'de> serde::Deserialize<'de> for TypeBindingOrigin {
 /// How a type is written in the source, plus the symbol that declares it when one does. A
 /// type with a declaration resolves to that symbol; a structural type - `string | null`,
 /// `{ a: string }` - has the spelling and nothing to resolve to.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 pub struct TypeExpression {
     /// A language name and its optional dialect, joined by `:`. `sql` and `sql:postgresql` are two languages with two symbol spaces.
-    #[validate(length(max = 129u64), regex(path = "REGEX_SYMBOL_LANGUAGE"))]
     pub language: String,
     /// The type as it is written: `Optional[Config]`, `&mut [u8]`, `string | null`.
-    #[validate(length(min = 1u64))]
     pub source: String,
     /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub resolved: Option<String>,
     /// Facts a provider carries that the model has no field for, under a reverse-domain key.
     /// Keys and values use RFC 8785 canonical JSON. Consumers skip entries they do not
@@ -806,42 +668,27 @@ pub struct TypeExpression {
 pub struct Extensions {}
 /// One callable form of a symbol: the text it renders as, the symbols that text points at,
 /// and its structure. Overloads are separate entries.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(default)]
 pub struct Signature {
     /// The signature as a reader sees it, in the language's own syntax.
-    #[validate(length(min = 1u64))]
     pub display: String,
     /// Symbols named inside `display`, each with the byte range of `display` that names it,
     /// so a renderer can turn the rendered text into links. Absent when empty.
-    #[validate(nested)]
     #[default(Some(Default::default()))]
     pub links: Option<Vec<SignatureLink>>,
     /// A language name and its optional dialect, joined by `:`. `sql` and `sql:postgresql` are two languages with two symbol spaces.
-    #[validate(length(max = 129u64), regex(path = "REGEX_SYMBOL_LANGUAGE"))]
     pub language: String,
     /// One parameter of a `Signature`: what it is called, the types bound to it, and how a call
     /// may pass it. A receiver is one of these too, held in its own field because it has no
     /// position in the parameter list.
-    #[validate(nested)]
     pub receiver: Option<Parameter>,
     /// Declared parameters, in source order. Absent when empty.
-    #[validate(nested)]
     #[default(Some(Default::default()))]
     pub parameters: Option<Vec<Parameter>>,
     /// What the call yields, absent when empty. An array because a language may return
     /// several values, and because a declared and an inferred return are separate
     /// bindings.
-    #[validate(nested)]
     #[default(Some(Default::default()))]
     pub returns: Option<Vec<TypeBinding>>,
     /// The generic parameters this form declares, each as the symbol that declares it.
@@ -849,7 +696,6 @@ pub struct Signature {
     #[default(Some(Default::default()))]
     pub type_parameters: Option<Vec<String>>,
     /// Types this form declares it can raise. Absent when empty.
-    #[validate(nested)]
     #[default(Some(Default::default()))]
     pub throws: Option<Vec<TypeExpression>>,
     /// Effect keywords the declaration carries, in the language's own words: `async`,
@@ -864,25 +710,15 @@ pub struct Signature {
 }
 /// One symbol named inside a rendered signature, with the byte range of that rendering which
 /// names it.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 pub struct SignatureLink {
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
     /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
     /// another, so that `end` is never below `start` is asserted by the surface
     /// validation tests instead.
-    #[validate(nested)]
     pub range: TextRange,
     /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub symbol: String,
 }
 /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
@@ -890,37 +726,18 @@ pub struct SignatureLink {
 /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
 /// another, so that `end` is never below `start` is asserted by the surface
 /// validation tests instead.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 pub struct TextRange {
     /// First byte of the range, counted from the start of the file.
-    #[validate(range(min = 0_u64, max = 9_007_199_254_740_991_u64))]
     pub start: u64,
     /// One past the last byte. Equal to `start` for an empty range, which is how a position
     /// between two bytes is spelled.
-    #[validate(range(min = 0_u64, max = 9_007_199_254_740_991_u64))]
     pub end: u64,
 }
 /// One parameter of a `Signature`: what it is called, the types bound to it, and how a call
 /// may pass it. A receiver is one of these too, held in its own field because it has no
 /// position in the parameter list.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(default)]
 pub struct Parameter {
     /// What the parameter is called. Absent where the language allows an unnamed one, as
@@ -928,7 +745,6 @@ pub struct Parameter {
     pub name: Option<String>,
     /// What it accepts, absent when empty. An array because a declared type and an
     /// inferred one are separate bindings.
-    #[validate(nested)]
     #[default(Some(Default::default()))]
     pub types: Option<Vec<TypeBinding>>,
     /// Whether a call may leave it out.
@@ -943,33 +759,22 @@ pub struct Parameter {
     pub extensions: Option<serde_json::Value>,
 }
 /// One block of documentation attached to a declaration, in the markup it was written in.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 pub struct Documentation {
     /// Which markup the text is written in, since whoever displays a doc comment is the one that
     /// renders it.
     pub format: DocumentationFormat,
     /// The body of the comment, with the comment syntax stripped.
-    #[validate(length(min = 1u64))]
     pub text: String,
 }
 /// Which markup the text is written in, since whoever displays a doc comment is the one that
 /// renders it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum DocumentationFormat {
     /// Plain text with no markup to render.
-    #[serde(rename = "plain")]
     #[default]
     Plain,
     /// Markdown as authored in the source.
-    #[serde(rename = "markdown")]
     Markdown,
 }
 impl core::fmt::Display for DocumentationFormat {
@@ -996,87 +801,50 @@ impl<'de> serde::Deserialize<'de> for DocumentationFormat {
 /// Registry filter on package search.
 pub type RegistryFilter = rift_protocol::identity::RegistryFilter;
 /// One documentation block projected from its existing content owner.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationHit {
     /// Documentation metadata addressing bytes held by an existing content owner.
-    #[validate(nested)]
     pub block: DocumentationBlock,
     /// Source facts shared by every block belonging to one content owner.
-    #[validate(nested)]
     pub source: DocumentationSource,
     /// The first eight lowercase hex characters of a SHA-256. The full digest is computed and
     /// compared internally; only this short form ever reaches the wire.
-    #[validate(
-        length(min = 1u64),
-        regex(path = "REGEX_DOCUMENTATION_HIT_DOCUMENTATION_REVISION")
-    )]
     pub documentation_revision: String,
 }
 /// Documentation metadata addressing bytes held by an existing content owner.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationBlock {
     /// Full lowercase SHA-256 digest for documentation content and identity.
-    #[validate(
-        length(min = 64u64, max = 64u64),
-        regex(path = "REGEX_DOCUMENTATION_BLOCK_IDENTITY")
-    )]
     pub identity: String,
     /// One content owner: a regular source or decoded notebook cell.
     pub source: DocumentationContentIdentity,
     /// Full lowercase SHA-256 digest for documentation content and identity.
-    #[validate(
-        length(min = 64u64, max = 64u64),
-        regex(path = "REGEX_DOCUMENTATION_BLOCK_IDENTITY")
-    )]
     pub content_digest: String,
     /// Headings owning the block, in increasing depth order.
-    #[validate(nested)]
     pub heading_path: Option<Vec<DocumentationHeading>>,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
     /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
     /// another, so that `end` is never below `start` is asserted by the surface
     /// validation tests instead.
-    #[validate(nested)]
     pub range: TextRange,
     /// One-based line where the block starts.
-    #[validate(range(min = 0))]
     pub line: u64,
     /// The content a documentation block addresses.
     pub kind: DocumentationBlockKind,
     /// Authored code language, when supplied by the format.
     pub language: Option<String>,
     /// Existing ranked documents intersecting this block, in source order.
-    #[validate(nested)]
     pub chunks: Option<Vec<DocumentationChunk>>,
     /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub symbol: Option<String>,
 }
 /// Full lowercase SHA-256 digest for documentation content and identity.
 pub type DocumentationDigest = String;
 /// One content owner: a regular source or decoded notebook cell.
-#[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationContentIdentity {
     /// The selected source's canonical address.
@@ -1085,7 +853,7 @@ pub struct DocumentationContentIdentity {
     pub cell: Option<NotebookCell>,
 }
 /// The selected source's canonical address.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(untagged)]
 pub enum DocumentationSourceIdentity {
     /// A visible workspace file.
@@ -1118,7 +886,7 @@ impl DocumentationSourceIdentity {
 /// fails the read that touches them with `content_unavailable`.
 pub type ProjectPath = String;
 /// A selected cell addressed within its parent notebook.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct NotebookCell {
     /// The authored cell identifier or its position when no identifier exists.
@@ -1127,7 +895,7 @@ pub struct NotebookCell {
     pub kind: NotebookCellKind,
 }
 /// The authored cell identifier or its position when no identifier exists.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(untagged)]
 pub enum NotebookCellIdentity {
     /// A valid identifier stored in the notebook.
@@ -1153,14 +921,12 @@ impl NotebookCellIdentity {
     }
 }
 /// The selected notebook cell's content kind.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum NotebookCellKind {
     /// Markdown source decoded from a markdown cell.
-    #[serde(rename = "markdown")]
     #[default]
     Markdown,
     /// Source decoded from a code cell, without execution.
-    #[serde(rename = "code")]
     Code,
 }
 impl core::fmt::Display for NotebookCellKind {
@@ -1185,33 +951,21 @@ impl<'de> serde::Deserialize<'de> for NotebookCellKind {
     }
 }
 /// One heading in a block's ordered section path.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationHeading {
     /// Heading depth established by the format parser.
-    #[validate(range(min = 0))]
     pub level: u32,
     /// Heading identity, including the parser's duplicate-heading disambiguator.
-    #[validate(length(min = 1u64))]
     pub name: String,
 }
 /// The content a documentation block addresses.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum DocumentationBlockKind {
     /// Authored prose and its markup.
-    #[serde(rename = "prose")]
     #[default]
     Prose,
     /// Authored code without execution or inferred name resolution.
-    #[serde(rename = "code")]
     Code,
 }
 impl core::fmt::Display for DocumentationBlockKind {
@@ -1236,102 +990,63 @@ impl<'de> serde::Deserialize<'de> for DocumentationBlockKind {
     }
 }
 /// A baseline search document intersecting one block.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationChunk {
     /// Existing symbol or text document identity.
-    #[validate(length(min = 1u64))]
     pub identity: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
     /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
     /// another, so that `end` is never below `start` is asserted by the surface
     /// validation tests instead.
-    #[validate(nested)]
     pub range: TextRange,
 }
 /// Source facts shared by every block belonging to one content owner.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationSource {
     /// One content owner: a regular source or decoded notebook cell.
     pub identity: DocumentationContentIdentity,
     /// Full lowercase SHA-256 digest for documentation content and identity.
-    #[validate(
-        length(min = 64u64, max = 64u64),
-        regex(path = "REGEX_DOCUMENTATION_BLOCK_IDENTITY")
-    )]
     pub revision: String,
     /// Full lowercase SHA-256 digest for documentation content and identity.
-    #[validate(
-        length(min = 64u64, max = 64u64),
-        regex(path = "REGEX_DOCUMENTATION_BLOCK_IDENTITY")
-    )]
     pub content_digest: String,
     /// Where a symbol belongs and how its declaration came to exist. Source location and
     /// generation are separate: generated code can belong to the project or to a dependency.
     /// Absent from `Symbol` entirely when it says a project declaration, authored, with no
     /// package.
-    #[validate(nested)]
     pub origin: SymbolOrigin,
     /// The selected source's format.
     pub format: DocumentationSourceFormat,
     /// Media type supplied by the source adapter.
-    #[validate(length(min = 1u64))]
     pub media_type: String,
     /// Why the caller selected this source.
     pub selection: DocumentationSelectionReason,
     /// Exact content length in UTF-8 bytes.
-    #[validate(range(min = 0))]
     pub byte_length: u64,
     /// A language name and its optional dialect, joined by `:`. `sql` and `sql:postgresql` are two languages with two symbol spaces.
-    #[validate(length(max = 129u64), regex(path = "REGEX_SYMBOL_LANGUAGE"))]
     pub language: Option<String>,
     /// Original JSON string-token ranges for a decoded notebook cell, in source order.
-    #[validate(nested)]
     pub physical_ranges: Option<Vec<TextRange>>,
     /// License metadata supplied by the source adapter.
-    #[validate(nested)]
     pub license: Option<DocumentationLicense>,
 }
 /// The selected source's format.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum DocumentationSourceFormat {
     /// Markdown block and inline syntax.
-    #[serde(rename = "markdown")]
     #[default]
     Markdown,
     /// Recognized Markdown ranges inside MDX.
-    #[serde(rename = "mdx")]
     Mdx,
     /// Supported reStructuredText block and reference syntax.
-    #[serde(rename = "restructured_text")]
     RestructuredText,
     /// Plain text paragraphs.
-    #[serde(rename = "text")]
     Text,
     /// Selected markdown and code cells from a notebook.
-    #[serde(rename = "notebook")]
     Notebook,
     /// Documentation attached by a syntax provider.
-    #[serde(rename = "attached_comment")]
     AttachedComment,
 }
 impl core::fmt::Display for DocumentationSourceFormat {
@@ -1378,20 +1093,16 @@ impl<'de> serde::Deserialize<'de> for DocumentationSourceFormat {
     }
 }
 /// Why the caller selected this source.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum DocumentationSelectionReason {
     /// Visible documentation in the captured workspace.
-    #[serde(rename = "workspace")]
     #[default]
     Workspace,
     /// Source selected from one exact package's acquired bytes.
-    #[serde(rename = "package_archive")]
     PackageArchive,
     /// Comment supplied by its declaration's syntax provider.
-    #[serde(rename = "attached_comment")]
     AttachedComment,
     /// Source supplied by a cloud resolver.
-    #[serde(rename = "cloud_resolver")]
     CloudResolver,
 }
 impl core::fmt::Display for DocumentationSelectionReason {
@@ -1432,35 +1143,17 @@ impl<'de> serde::Deserialize<'de> for DocumentationSelectionReason {
     }
 }
 /// License metadata supplied by the source adapter.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationLicense {
     /// Declared expression, absent when the source declares none; a blank one is refused.
     /// Collection does not infer a license from source text.
     pub expression: Option<String>,
     /// License files whose bytes the adapter verified.
-    #[validate(nested)]
     pub files: Option<Vec<DocumentationLicenseFile>>,
 }
 /// One license file's address and byte digest.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationLicenseFile {
     /// One path below the workspace root, using forward slashes and UTF-8 in Unicode NFC - Rift
@@ -1469,16 +1162,8 @@ pub struct DocumentationLicenseFile {
     /// and `.` or `..` segments are refused before the filesystem is touched. The limit is 1000
     /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
     /// fails the read that touches them with `content_unavailable`.
-    #[validate(
-        length(max = 1_000u64),
-        regex(path = "REGEX_DOCUMENTATION_LICENSE_FILE_PATH")
-    )]
     pub path: String,
     /// Full lowercase SHA-256 digest for documentation content and identity.
-    #[validate(
-        length(min = 64u64, max = 64u64),
-        regex(path = "REGEX_DOCUMENTATION_BLOCK_IDENTITY")
-    )]
     pub digest: String,
 }
 /// The first eight lowercase hex characters of a SHA-256. The full digest is computed and
@@ -2256,7 +1941,10 @@ impl<'de> serde::Deserialize<'de> for SymbolVersionKind {
 #[serde(deny_unknown_fields, default)]
 pub struct SearchTraversal {
     /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
+    #[validate(
+        length(min = 1u64, max = 8_192u64),
+        regex(path = "REGEX_SEARCH_TRAVERSAL_SEED")
+    )]
     pub seed: Option<String>,
     /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
     /// for edges leaving it.
@@ -2272,7 +1960,10 @@ pub struct SearchTraversal {
     #[default(Some(1u64))]
     pub depth: Option<u64>,
     /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
+    #[validate(
+        length(min = 1u64, max = 8_192u64),
+        regex(path = "REGEX_SEARCH_TRAVERSAL_SEED")
+    )]
     pub to: Option<String>,
 }
 /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
@@ -2816,10 +2507,16 @@ impl DeclarationPositionResult {
 #[serde(deny_unknown_fields, default)]
 pub struct FlowsParams {
     /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
+    #[validate(
+        length(min = 1u64, max = 8_192u64),
+        regex(path = "REGEX_SEARCH_TRAVERSAL_SEED")
+    )]
     pub from: String,
     /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
+    #[validate(
+        length(min = 1u64, max = 8_192u64),
+        regex(path = "REGEX_SEARCH_TRAVERSAL_SEED")
+    )]
     pub to: String,
     /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
     #[validate(length(min = 1u64, max = 4_096u64))]
@@ -3574,103 +3271,11 @@ pub struct PackageSearchRequest {
     #[validate(nested)]
     pub context: Option<ReadContext>,
 }
-/// Match class established for one declaration identifier. A search hit that matches none of the requested identifiers reports `unknown`; a symbol lookup hit never does.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
-pub enum IdentifierMatchClass {
-    #[serde(rename = "qualified_exact")]
-    #[default]
-    QualifiedExact,
-    #[serde(rename = "name_exact")]
-    NameExact,
-    #[serde(rename = "name_prefix")]
-    NamePrefix,
-    #[serde(rename = "substring")]
-    Substring,
-    #[serde(rename = "unknown")]
-    Unknown,
-}
-impl core::fmt::Display for IdentifierMatchClass {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::QualifiedExact => write!(f, "qualified_exact"),
-            Self::NameExact => write!(f, "name_exact"),
-            Self::NamePrefix => write!(f, "name_prefix"),
-            Self::Substring => write!(f, "substring"),
-            Self::Unknown => write!(f, "unknown"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for IdentifierMatchClass {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "qualified_exact" => Ok(IdentifierMatchClass::QualifiedExact),
-            "name_exact" => Ok(IdentifierMatchClass::NameExact),
-            "name_prefix" => Ok(IdentifierMatchClass::NamePrefix),
-            "substring" => Ok(IdentifierMatchClass::Substring),
-            "unknown" => Ok(IdentifierMatchClass::Unknown),
-            _ => Ok(IdentifierMatchClass::Unknown),
-        }
-    }
-}
-/// One public package declaration returned by search.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
-pub struct PackageSearchHit {
-    /// One package as its package manager identifies it.
-    #[validate(nested)]
-    pub package: PackageIdentity,
-    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
-    /// and is connected through Edge.
-    #[validate(nested)]
-    pub symbol: Symbol,
-    /// The provider's qualified declaration name used for identifier ranking, with its original spelling.
-    #[validate(length(min = 1u64, max = 8_192u64))]
-    pub qualified_name: String,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    #[validate(
-        length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_PACKAGE_SEARCH_HIT_UNIT")
-    )]
-    pub unit: String,
-    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
-    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
-    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
-    /// another, so that `end` is never below `start` is asserted by the surface
-    /// validation tests instead.
-    #[validate(nested)]
-    pub range: TextRange,
-    /// One-based source line containing the declaration.
-    #[validate(range(min = 1i64, max = 9_007_199_254_740_991i64))]
-    pub line: i64,
-    /// Fields that contributed to ranking. `file_content` names a match inside the declaration, which the file's text holds.
-    #[validate(length(min = 1u64, max = 16u64))]
-    pub contributing_fields: Vec<PackageSearchHitContributingField>,
-    /// Match class established for one declaration identifier. A search hit that matches none of the requested identifiers reports `unknown`; a symbol lookup hit never does.
-    pub match_class: IdentifierMatchClass,
-    /// Optional declaration source excerpt.
-    #[validate(length(max = 67_108_864u64))]
-    pub source: Option<String>,
-    /// Additional properties not defined in the schema.
-    #[serde(flatten)]
-    pub additional_properties: std::collections::HashMap<String, serde_json::Value>,
-}
 /// One page of package declarations. The response carries pagination for the selected declarations. A page above response_body_bytes_max is refused.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 pub struct PackageSearchPage {
     /// Ranked package declarations.
-    pub items: Vec<PackageSearchItem>,
+    pub items: Vec<SearchHit>,
     /// Warnings attached to this page.
     pub warnings: Vec<Warning>,
     /// Analyzer revision used for this page.
@@ -3688,54 +3293,6 @@ pub struct PackageSearchPage {
     /// Additional properties not defined in the schema.
     #[serde(flatten)]
     pub additional_properties: std::collections::HashMap<String, serde_json::Value>,
-}
-/// One documentation block returned by search.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
-#[serde(default)]
-pub struct PackageDocumentationHit {
-    #[default("documentation".to_string())]
-    pub target: String,
-    /// One package as its package manager identifies it.
-    #[validate(nested)]
-    pub package: PackageIdentity,
-    /// One documentation block projected from its existing content owner.
-    #[validate(nested)]
-    pub documentation: DocumentationHit,
-    /// Fields that contributed to ranking.
-    #[validate(length(min = 1u64, max = 16u64))]
-    pub contributing_fields: Vec<PackageDocumentationHitContributingField>,
-    /// The block source excerpt when requested, bounded across the response page.
-    #[validate(length(max = 16_384u64))]
-    pub source: Option<String>,
-    /// Additional properties not defined in the schema.
-    #[serde(flatten)]
-    pub additional_properties: std::collections::HashMap<String, serde_json::Value>,
-}
-/// One symbol or documentation result.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(untagged)]
-pub enum PackageSearchItem {
-    #[default]
-    Variant0(PackageSearchItemVariant0),
-    Variant1(PackageSearchItemVariant1),
-    Variant2(PackageSearchItemVariant2),
-}
-impl PackageSearchItem {
-    pub fn variant2(hit: PackageSearchItemVariant2Hit) -> Self {
-        Self::Variant2(PackageSearchItemVariant2 {
-            hit,
-            ..Default::default()
-        })
-    }
 }
 /// Regular expression search over the source of selected exact package versions.
 #[serde_with::skip_serializing_none]
@@ -4668,15 +4225,7 @@ pub enum SourcesResponse {
     Unknown,
 }
 /// A visible workspace file.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct DocumentationSourceIdentityProjectPath {
     #[default("project".to_string())]
@@ -4687,67 +4236,33 @@ pub struct DocumentationSourceIdentityProjectPath {
     /// and `.` or `..` segments are refused before the filesystem is touched. The limit is 1000
     /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
     /// fails the read that touches them with `content_unavailable`.
-    #[validate(
-        length(max = 1_000u64),
-        regex(path = "REGEX_DOCUMENTATION_LICENSE_FILE_PATH")
-    )]
     pub path: String,
 }
 /// A source unit supplied by an exact package adapter.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct DocumentationSourceIdentitySourceUnitId {
     #[default("package".to_string())]
     pub kind: String,
     /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    #[validate(
-        length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_PACKAGE_SEARCH_HIT_UNIT")
-    )]
     pub unit: String,
 }
 /// A valid identifier stored in the notebook.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct NotebookCellIdentityObject {
     #[default("authored".to_string())]
     pub kind: String,
     /// Identifier accepted by the notebook format.
-    #[validate(length(min = 1u64))]
     pub id: String,
 }
 /// The cell's zero-based position in its notebook.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct NotebookCellIdentityObject2 {
     #[default("indexed".to_string())]
     pub kind: String,
     /// Position among every cell, including unselected cells.
-    #[validate(range(min = 0))]
     pub index: u32,
 }
 /// A documentation block projected from an existing text or symbol document.
@@ -5070,182 +4585,6 @@ impl<'de> serde::Deserialize<'de> for PackageSearchRequestTarget {
             }
         }
     }
-}
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
-pub enum PackageSearchHitContributingField {
-    #[serde(rename = "name")]
-    #[default]
-    Name,
-    #[serde(rename = "qualified_name")]
-    QualifiedName,
-    #[serde(rename = "documentation")]
-    Documentation,
-    #[serde(rename = "signature")]
-    Signature,
-    #[serde(rename = "file_content")]
-    FileContent,
-    #[serde(rename = "unknown")]
-    Unknown,
-}
-impl core::fmt::Display for PackageSearchHitContributingField {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Name => write!(f, "name"),
-            Self::QualifiedName => write!(f, "qualified_name"),
-            Self::Documentation => write!(f, "documentation"),
-            Self::Signature => write!(f, "signature"),
-            Self::FileContent => write!(f, "file_content"),
-            Self::Unknown => write!(f, "unknown"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for PackageSearchHitContributingField {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "name" => Ok(PackageSearchHitContributingField::Name),
-            "qualified_name" => Ok(PackageSearchHitContributingField::QualifiedName),
-            "documentation" => Ok(PackageSearchHitContributingField::Documentation),
-            "signature" => Ok(PackageSearchHitContributingField::Signature),
-            "file_content" => Ok(PackageSearchHitContributingField::FileContent),
-            "unknown" => Ok(PackageSearchHitContributingField::Unknown),
-            _ => Ok(PackageSearchHitContributingField::Unknown),
-        }
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
-pub enum PackageDocumentationHitContributingField {
-    #[serde(rename = "documentation")]
-    #[default]
-    Documentation,
-    #[serde(rename = "content")]
-    Content,
-    #[serde(rename = "unknown")]
-    Unknown,
-}
-impl core::fmt::Display for PackageDocumentationHitContributingField {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Documentation => write!(f, "documentation"),
-            Self::Content => write!(f, "content"),
-            Self::Unknown => write!(f, "unknown"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for PackageDocumentationHitContributingField {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "documentation" => {
-                Ok(PackageDocumentationHitContributingField::Documentation)
-            }
-            "content" => Ok(PackageDocumentationHitContributingField::Content),
-            "unknown" => Ok(PackageDocumentationHitContributingField::Unknown),
-            _ => Ok(PackageDocumentationHitContributingField::Unknown),
-        }
-    }
-}
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-pub struct PackageSearchItemVariant0 {
-    /// One package as its package manager identifies it.
-    pub package: PackageIdentity,
-    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
-    /// and is connected through Edge.
-    pub symbol: Symbol,
-    /// The provider's qualified declaration name used for identifier ranking, with its original spelling.
-    pub qualified_name: String,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    pub unit: String,
-    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
-    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
-    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
-    /// another, so that `end` is never below `start` is asserted by the surface
-    /// validation tests instead.
-    pub range: TextRange,
-    /// One-based source line containing the declaration.
-    pub line: i64,
-    /// Fields that contributed to ranking. `file_content` names a match inside the declaration, which the file's text holds.
-    pub contributing_fields: Vec<PackageSearchHitContributingField>,
-    /// Match class established for one declaration identifier. A search hit that matches none of the requested identifiers reports `unknown`; a symbol lookup hit never does.
-    pub match_class: IdentifierMatchClass,
-    /// Optional declaration source excerpt.
-    pub source: Option<String>,
-    /// Additional properties not defined in the schema.
-    #[serde(flatten)]
-    pub additional_properties: std::collections::HashMap<String, serde_json::Value>,
-}
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(default)]
-pub struct PackageSearchItemVariant1 {
-    #[default("documentation".to_string())]
-    pub target: String,
-    /// One package as its package manager identifies it.
-    pub package: PackageIdentity,
-    /// One documentation block projected from its existing content owner.
-    pub documentation: DocumentationHit,
-    /// Fields that contributed to ranking.
-    pub contributing_fields: Vec<PackageDocumentationHitContributingField>,
-    /// The block source excerpt when requested, bounded across the response page.
-    pub source: Option<String>,
-    /// Additional properties not defined in the schema.
-    #[serde(flatten)]
-    pub additional_properties: std::collections::HashMap<String, serde_json::Value>,
-}
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(default)]
-pub struct PackageSearchItemVariant2Hit {
-    #[default(Some("symbol".to_string()))]
-    pub target: Option<String>,
-}
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields, default)]
-pub struct PackageSearchItemVariant2 {
-    pub hit: PackageSearchItemVariant2Hit,
-    /// The ranking value attached to this hit and used to merge duplicate hits.
-    /// Exact original identifier spelling ranks before this value under `relevance`.
-    /// Present on the wire when `include.score` is `true`; comparable within one answer
-    /// and nowhere else.
-    pub score: Option<f64>,
-    /// Which indexed fields produced the match. Absent when empty.
-    #[default(Some(Default::default()))]
-    pub matched_by: Option<Vec<MatchedField>>,
-    /// The source text around the hit, requested with `include: {"source": true}`. Covers the
-    /// hit's `range`; a caller that needs the range already has it there.
-    pub source: Option<String>,
-    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
-    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
-    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
-    /// another, so that `end` is never below `start` is asserted by the surface
-    /// validation tests instead.
-    pub range: Option<TextRange>,
-    /// The 1-based source line where the hit begins, or absent with `range`.
-    pub line: Option<u64>,
-    /// One path below the workspace root, using forward slashes and UTF-8 in Unicode NFC - Rift
-    /// normalizes what it emits and what it accepts, and compares byte-for-byte. The empty path
-    /// names the root itself. Absolute paths, backslashes, control characters, empty segments,
-    /// and `.` or `..` segments are refused before the filesystem is touched. The limit is 1000
-    /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
-    /// fails the read that touches them with `content_unavailable`.
-    pub path: Option<String>,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    pub unit: Option<String>,
-    /// Shortest edge path to this hit, present when a traversal reached it,
-    /// including a hit also matched lexically.
-    pub traversal_path: Option<Vec<GraphHop>>,
-    /// Number of edges in `traversal_path`. It is present exactly when `traversal_path` is
-    /// present and equals its length.
-    pub distance: Option<u64>,
-    /// How one declaration differs between the two compared revisions, and where it lives on
-    /// each side.
-    pub change: Option<SymbolChange>,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    pub last_revision: Option<String>,
 }
 /// Optional fields to include. An omitted member is `false`.
 #[serde_with::skip_serializing_none]

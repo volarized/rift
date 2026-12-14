@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use rift_cloud_client::{
     Config, DECLARATION_POSITIONS_MAX, GlobalClient, PACKAGES_MAX,
     PackageDeclarationRequestPositionEncoding, PackageIdentity as WirePackageIdentity,
-    PackagePatternMatch, PackagePatternRequest, PackagePatternRequestInclude,
-    PackageSearchCandidate, PackageSearchRequest, PackageSearchRequestInclude,
-    PackageSearchRequestPhase, PackageSearchRequestTarget, QueryTerm, Warning, WarningCode,
+    PackagePatternMatch, PackagePatternRequest, PackagePatternRequestInclude, PackageSearchRequest,
+    PackageSearchRequestInclude, PackageSearchRequestPhase, PackageSearchRequestTarget, QueryTerm,
+    Warning, WarningCode,
 };
 use rift_dependency::DependencyContext;
 use rift_error::{RiftError, errors};
@@ -854,11 +854,7 @@ pub(crate) async fn captured_package_search(
     )
     .map_err(publication_failure)?;
     let mut warnings = page_warnings(precise_page.warnings);
-    let precise = precise_page
-        .items
-        .into_iter()
-        .map(PackageSearchCandidate::try_from)
-        .collect::<Result<Vec<_>, _>>()?;
+    let precise = precise_page.items;
     let broad = if query.has_broad_phase() {
         let mut request = search_request(params, query, packages, QueryPhase::Broad);
         request.view = Some(view.id.as_str().to_owned());
@@ -877,11 +873,7 @@ pub(crate) async fn captured_package_search(
             ));
         }
         extend_page_warnings(&mut warnings, broad_page.warnings);
-        broad_page
-            .items
-            .into_iter()
-            .map(PackageSearchCandidate::try_from)
-            .collect::<Result<Vec<_>, _>>()?
+        broad_page.items
     } else {
         Vec::new()
     };
@@ -911,8 +903,8 @@ pub(crate) fn publication_failure(
 /// Package search candidates grouped by ranking phase.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct GlobalSearchCandidates {
-    pub(crate) precise: Vec<PackageSearchCandidate>,
-    pub(crate) broad: Vec<PackageSearchCandidate>,
+    pub(crate) precise: Vec<SearchHit>,
+    pub(crate) broad: Vec<SearchHit>,
     pub(crate) warnings: Vec<ReadWarning>,
 }
 
@@ -1168,28 +1160,26 @@ pub(crate) fn merge_search(
         payloads.insert(identity, hit);
     }
     let mut precise = Vec::new();
-    for candidate in remote.precise {
-        payloads
-            .entry(candidate.identity.clone())
-            .or_insert_with(|| candidate.hit.clone());
+    for hit in remote.precise {
+        let identity = rift_cloud_client::search_hit_identity(&hit)?;
         precise.push(ranked_search_hit(
-            candidate.identity.clone(),
-            candidate_fields(&candidate.hit),
+            identity.clone(),
+            candidate_fields(&hit),
             parsed.as_ref(),
-            &candidate.hit,
+            &hit,
         ));
+        payloads.entry(identity).or_insert(hit);
     }
     let mut broad = Vec::new();
-    for candidate in remote.broad {
-        payloads
-            .entry(candidate.identity.clone())
-            .or_insert_with(|| candidate.hit.clone());
+    for hit in remote.broad {
+        let identity = rift_cloud_client::search_hit_identity(&hit)?;
         broad.push(ranked_search_hit(
-            candidate.identity.clone(),
-            candidate_fields(&candidate.hit),
+            identity.clone(),
+            candidate_fields(&hit),
             parsed.as_ref(),
-            &candidate.hit,
+            &hit,
         ));
+        payloads.entry(identity).or_insert(hit);
     }
     let local_input = RankingInput::new(RankingInputKind::Identifier, local_order);
     let remote_input = RankingInput::new(RankingInputKind::Lexical, precise);

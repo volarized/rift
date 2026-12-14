@@ -2,7 +2,6 @@
 
 use rift_protocol::{
     configuration::{GLOBAL_REQUEST_BYTES_MAX, GLOBAL_RESPONSE_BYTES_MAX, GLOBAL_SOURCE_BYTES_MAX},
-    documentation::DOCUMENTATION_EXCERPT_BYTES_MAX,
     read::SEARCH_PATTERN_CHARS_MAX,
 };
 use rift_ranking::{
@@ -249,7 +248,7 @@ fn publication() -> [(&'static str, Value); 3] {
     clippy::too_many_lines,
     reason = "the schemas list the wire fields and bounds"
 )]
-fn search() -> [(&'static str, Value); 8] {
+fn search() -> [(&'static str, Value); 4] {
     [
         (
             "QueryTerm",
@@ -413,73 +412,6 @@ fn search() -> [(&'static str, Value); 8] {
             }),
         ),
         (
-            "IdentifierMatchClass",
-            json!({
-                "description": "Match class established for one declaration identifier. A search hit that matches none of the requested identifiers reports `unknown`; a symbol lookup hit never does.",
-                "type": "string",
-                "enum": ["qualified_exact", "name_exact", "name_prefix", "substring", "unknown"],
-            }),
-        ),
-        (
-            "PackageSearchHit",
-            json!({
-                "additionalProperties": true,
-                "description": "One public package declaration returned by search.",
-                "properties": {
-                    "package": { "$ref": "#/components/schemas/PackageIdentity" },
-                    "symbol": { "$ref": "#/components/schemas/Symbol" },
-                    "qualified_name": {
-                        "description": "The provider's qualified declaration name used for identifier ranking, with its original spelling.",
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 8192,
-                    },
-                    "unit": { "$ref": "#/components/schemas/SourceUnitId" },
-                    "range": { "$ref": "#/components/schemas/TextRange" },
-                    "line": {
-                        "description": "One-based source line containing the declaration.",
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 9_007_199_254_740_991_u64,
-                    },
-                    "contributing_fields": {
-                        "description": "Fields that contributed to ranking. `file_content` names a match inside the declaration, which the file's text holds.",
-                        "items": {
-                            "type": "string",
-                            "enum": [
-                                "name",
-                                "qualified_name",
-                                "documentation",
-                                "signature",
-                                "file_content",
-                                "unknown",
-                            ],
-                        },
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 16,
-                    },
-                    "match_class": { "$ref": "#/components/schemas/IdentifierMatchClass" },
-                    "source": {
-                        "description": "Optional declaration source excerpt.",
-                        "type": "string",
-                        "maxLength": GLOBAL_SOURCE_BYTES_MAX,
-                    },
-                },
-                "required": [
-                    "package",
-                    "symbol",
-                    "qualified_name",
-                    "unit",
-                    "range",
-                    "line",
-                    "contributing_fields",
-                    "match_class",
-                ],
-                "type": "object",
-            }),
-        ),
-        (
             "PackageSearchPage",
             json!({
                 "additionalProperties": true,
@@ -488,7 +420,7 @@ fn search() -> [(&'static str, Value); 8] {
                 "properties": {
                     "items": {
                         "description": "Ranked package declarations.",
-                        "items": { "$ref": "#/components/schemas/PackageSearchItem" },
+                        "items": { "$ref": "#/components/schemas/SearchHit" },
                         "type": "array",
                         "maxItems": crate::PAGE_LIMIT_MAX,
                     },
@@ -536,82 +468,6 @@ fn search() -> [(&'static str, Value); 8] {
                     "revision",
                 ],
                 "type": "object",
-            }),
-        ),
-        (
-            "PackageDocumentationHit",
-            json!({
-                "additionalProperties": true,
-                "description": "One documentation block returned by search.",
-                "properties": {
-                    "target": {
-                        "const": "documentation",
-                        "type": "string",
-                    },
-                    "package": { "$ref": "#/components/schemas/PackageIdentity" },
-                    "documentation": { "$ref": "#/components/schemas/DocumentationHit" },
-                    "contributing_fields": {
-                        "description": "Fields that contributed to ranking.",
-                        "items": {
-                            "type": "string",
-                            "enum": ["documentation", "content", "unknown"],
-                        },
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 16,
-                    },
-                    "source": {
-                        "description": "The block source excerpt when requested, bounded across the response page.",
-                        "type": "string",
-                        "maxLength": DOCUMENTATION_EXCERPT_BYTES_MAX,
-                    },
-                },
-                "required": ["target", "package", "documentation", "contributing_fields"],
-                "type": "object",
-            }),
-        ),
-        (
-            "PackageSearchItem",
-            json!({
-                "description": "One symbol or documentation result.",
-                "oneOf": [
-                    {
-                        "allOf": [
-                            { "$ref": "#/components/schemas/PackageSearchHit" },
-                            {
-                                "not": {
-                                    "required": ["hit"],
-                                },
-                            },
-                        ],
-                    },
-                    {
-                        "allOf": [
-                            { "$ref": "#/components/schemas/PackageDocumentationHit" },
-                            {
-                                "not": {
-                                    "required": ["hit"],
-                                },
-                            },
-                        ],
-                    },
-                    {
-                        "allOf": [
-                            { "$ref": "#/components/schemas/SearchHit" },
-                            {
-                                "properties": {
-                                    "hit": {
-                                        "properties": {
-                                            "target": {
-                                                "const": "symbol",
-                                            },
-                                        },
-                                    },
-                                },
-                            },
-                        ],
-                    },
-                ],
             }),
         ),
     ]

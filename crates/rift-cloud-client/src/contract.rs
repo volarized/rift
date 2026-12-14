@@ -589,14 +589,7 @@ fn validate_max_lengths(spec: &Spec) -> Result<(), String> {
     let source_max = usize::try_from(rift_protocol::configuration::GLOBAL_SOURCE_BYTES_MAX)
         .map_err(|error| error.to_string())?;
     let expected_max_lengths = [
-        ("PackageSearchHit", "source", source_max),
         ("PackagePatternHit", "source", source_max),
-        (
-            "PackageDocumentationHit",
-            "source",
-            usize::try_from(rift_protocol::documentation::DOCUMENTATION_EXCERPT_BYTES_MAX)
-                .map_err(|error| error.to_string())?,
-        ),
         ("PackageSearchRequest", "query", QUERY_BYTES_MAX),
         ("QueryTerm", "text", QUERY_TERM_BYTES_MAX),
         ("PackagePatternRequest", "pattern", SEARCH_PATTERN_CHARS_MAX),

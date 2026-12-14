@@ -18,9 +18,9 @@ async fn test_collection_documentation_source_uses_smaller_configured_and_advert
     let mut value = search_page_json("demo", None, "analyzer-v1", "first");
     value["documentation_revision"] = json!("0123abcd");
     value["items"] = json!([{
-        "target":"documentation","package":package_json("demo"),"source":"guide",
-        "contributing_fields":["content","documentation"],
-        "documentation":{
+        "source":"guide","unit":"rift://source/cargo/demo/~/README.md",
+        "range":{"start":0,"end":40},"line":1,"matched_by":["content","documentation"],
+        "hit":{"target":"documentation","documentation":{
             "documentation_revision":"0123abcd",
             "block":{"identity":"1".repeat(64),"source":owner,"content_digest":"2".repeat(64),
                 "range":{"start":0,"end":40},"line":1,"kind":"prose"},
@@ -28,7 +28,7 @@ async fn test_collection_documentation_source_uses_smaller_configured_and_advert
                 "origin":{"location":"dependency","package":package_json("demo"),"source_kind":"authored"},
                 "format":"markdown","media_type":"text/markdown","selection":"package_archive","byte_length":40}
         }
-    }]);
+    }}]);
     let page: PackageSearchPage = serde_json::from_value(value).expect("documentation page");
     let mut request = search_request();
     request.target = Some(PackageSearchRequestTarget::Documentation);
@@ -192,13 +192,9 @@ async fn test_collection_config_and_environment_deliver_source_past_default_boun
         .search_packages(&search, 20, 1)
         .await
         .expect("configured source accepted");
-    let candidate =
-        PackageSearchCandidate::try_from(page.items.into_iter().next().expect("search item"))
-            .expect("source conversion accepts supported size");
-    assert_eq!(
-        candidate.hit.source.as_ref().map(String::len),
-        Some(source_bytes)
-    );
+    let hit = page.items.into_iter().next().expect("search item");
+    domain::search_hit_identity(&hit).expect("source identity accepts supported size");
+    assert_eq!(hit.source.as_ref().map(String::len), Some(source_bytes));
 
     let environment = ConfigurationEnvironment::from_variables([
         ("RIFT_GLOBAL_MAX_REQUEST", "8mb"),

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use rift_cloud_client::contract::{self, ContractError};
 use rift_cloud_client::search::PackageSearchPage;
-use rift_cloud_client::{PackagePatternPage, PackageSearchCandidate, Stats};
+use rift_cloud_client::{PackagePatternPage, Stats};
 use rift_protocol::read::SEARCH_PATTERN_CHARS_MAX;
 use serde_json::{Map, Value, json};
 
@@ -502,10 +502,7 @@ fn decode_generated_response_example(reference: &str, mut value: Value) -> TestR
             serde_json::from_value::<Stats>(value)?;
         }
         "#/components/schemas/PackageSearchPage" => {
-            let page = serde_json::from_value::<PackageSearchPage>(value)?;
-            for item in page.items {
-                PackageSearchCandidate::try_from(item)?;
-            }
+            serde_json::from_value::<PackageSearchPage>(value)?;
         }
         "#/components/schemas/SymbolsResult" => {
             let mut value = value;
@@ -689,15 +686,10 @@ fn collection_schema_ceilings_do_not_revert_to_runtime_defaults() -> TestResult 
             &format!("ReadBounds/properties/{property}/maximum"),
         )?;
     }
-    for component in ["PackageSearchHit", "PackagePatternHit"] {
-        let mut document = contract();
-        document["components"]["schemas"][component]["properties"]["source"]["maxLength"] =
-            json!(1 << 20);
-        assert_invalid(
-            &document,
-            &format!("{component}/properties/source/maxLength"),
-        )?;
-    }
+    let mut document = contract();
+    document["components"]["schemas"]["PackagePatternHit"]["properties"]["source"]["maxLength"] =
+        json!(1 << 20);
+    assert_invalid(&document, "PackagePatternHit/properties/source/maxLength")?;
     Ok(())
 }
 

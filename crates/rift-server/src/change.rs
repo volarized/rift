@@ -1416,7 +1416,7 @@ mod tests {
 
         let limits = WorkspaceIndexLimits::default().with_read_bounds(64, 1)?;
         let answer = fixture.under(limits).baseline_to_head()?;
-        assert_eq!(starts(&answer.results), [0]);
+        assert_eq!(starts(&answer.results), [0, 17]);
         Ok(())
     }
 
