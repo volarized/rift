@@ -582,8 +582,7 @@ impl TextSourceFile {
     /// The record a capture compares this file against.
     pub(crate) fn held(&self) -> HeldRecord<'_> {
         HeldRecord {
-            stat: self.read.map(|read| read.stat),
-            proven: self.read.is_some_and(|read| read.proven),
+            read: self.read.as_ref(),
             state: self.state_digest,
             content: self.content.as_bytes(),
             executable: self.executable,
@@ -1554,8 +1553,7 @@ impl LeftOutFileState {
     /// The record a capture compares this file against.
     fn held(&self) -> HeldRecord<'_> {
         HeldRecord {
-            stat: self.read.map(|read| read.stat),
-            proven: self.read.is_some_and(|read| read.proven),
+            read: self.read.as_ref(),
             state: self.state,
             content: self.source.as_bytes(),
             executable: self.executable,
@@ -3928,9 +3926,21 @@ impl WorkspaceIndex {
     /// the same path, when there is one.
     fn parsed_as(&self, text_file: &TextSourceFile) -> Option<Arc<IndexedFile>> {
         let held = self.files.get(text_file.path())?;
-        let same_bytes = held.digest() == text_file.digest();
-        let same_mode = held.executable() == text_file.executable();
-        (same_bytes && same_mode).then(|| Arc::clone(held))
+        if held.executable() != text_file.executable() {
+            return None;
+        }
+        if held.digest() == text_file.digest() {
+            return Some(Arc::clone(held));
+        }
+        (held.source() == text_file.content()).then(|| {
+            Arc::new(IndexedFile::new_with_shared_syntax(
+                text_file.path().clone(),
+                Arc::clone(held.source_content()),
+                text_file.digest(),
+                text_file.executable(),
+                Arc::new(held.syntax().rekeyed(text_file.digest())),
+            ))
+        })
     }
 
     /// Builds the next index by reading only the paths `changes` names, sharing every
@@ -4235,9 +4245,7 @@ impl WorkspaceIndex {
         Ok(Some(file))
     }
 
-    /// Reads one changed path into the catalog. Bytes equal to the ones this index holds
-    /// there keep that file's identity key, so every fact keyed by it is shared, and the
-    /// stat the read observed is recorded.
+    /// Reads one changed path into the catalog, sharing content under an unchanged key.
     fn catalog_reread(
         &self,
         absolute: &Path,
@@ -8096,9 +8104,9 @@ impl WorkspaceIndex {
     /// The record one observation of `path` compares against this publication, read
     /// under `policy`.
     ///
-    /// A path this index holds keeps its own identity key while the stat its build proved
-    /// still matches, or while the bytes on disk equal the bytes it holds; a read is made
-    /// only when the stat cannot prove the file unchanged. A file whose bytes differ, and a
+    /// A path keeps its identity key while its proven stat matches, or its tracked blob's
+    /// bytes and executable bit remain equal. A moved stat identity changes the key even
+    /// when the bytes agree. A file whose bytes differ, and a
     /// path this index holds no record for, is keyed by its stat where the status
     /// change time is verified and by its bytes otherwise. A file past the per-file
     /// bound reads as that warning. A hidden or removed path reads as nothing.
@@ -8131,7 +8139,10 @@ impl WorkspaceIndex {
                 .unheld_key(&absolute, stat, true, status_change_time)?
                 .map(FileRecord::Identity));
         };
-        if held.proven && held.stat == Some(stat) {
+        if held
+            .read
+            .is_some_and(|read| read.proven && read.stat == stat)
+        {
             return Ok(Some(FileRecord::Identity(held.state)));
         }
         let handle = match fs::File::open(&absolute) {
@@ -11775,6 +11786,61 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(facts(&incremental), facts(&cold));
+    }
+
+    #[test]
+    fn test_touched_untracked_file_rekeys_without_reparsing_and_matches_cold() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        if !crate::capture::supports_stat_reuse(root) {
+            eprintln!("skipped: filesystem does not verify stat identities");
+            return;
+        }
+        let path = project("lib.rs");
+        let absolute = root.join(path.as_str());
+        fs::write(&absolute, "/// A beacon.\npub fn beacon() {}\n").expect("source");
+        advance_capture_clock(root, std::slice::from_ref(&absolute));
+        let previous = indexed(root, &TextFileInclusion::default());
+        let before = previous.file(&path).expect("indexed source");
+        let modified = fs::metadata(&absolute)
+            .expect("stat")
+            .modified()
+            .expect("mtime");
+        fs::File::options()
+            .write(true)
+            .open(&absolute)
+            .expect("source handle")
+            .set_modified(modified - std::time::Duration::from_secs(60))
+            .expect("touch");
+        advance_capture_clock(root, std::slice::from_ref(&absolute));
+
+        let changes = resolved(&previous, root, &[path.as_str()]);
+        assert_eq!(
+            changes.len(),
+            1,
+            "the observation reports the moved stat key"
+        );
+        let (captured, _) = captured_against(root, &previous, &LastCapture::default());
+        assert_eq!(captured.changes(), &changes);
+        let next = previous.rebuilt(&changes).expect("publication");
+        let after = next.file(&path).expect("rekeyed source");
+        assert_ne!(before.digest(), after.digest());
+        assert_eq!(after.syntax().source_identity(), Some(&after.digest()));
+        let before_symbol = &before.syntax().symbols()[0];
+        let after_symbol = &after.syntax().symbols()[0];
+        assert!(!before_symbol.signatures.is_empty());
+        assert!(
+            Arc::ptr_eq(&before_symbol.signatures, &after_symbol.signatures),
+            "the original parsed signature survives the rekey"
+        );
+        let cold = indexed(root, &TextFileInclusion::default());
+        assert_eq!(next.digests(), cold.digests());
+        assert_publishes_as_cold(&next, root, "untracked touch");
+        assert_eq!(
+            before.syntax().source_identity(),
+            Some(&before.digest()),
+            "the old publication retains its syntax identity"
+        );
     }
 
     #[test]
@@ -18267,7 +18333,7 @@ mod tests {
             .recapture_selected_cancellable(&root, limits, &index, &cancelled)
             .expect("restored capture")
             .expect("restore keeps selection");
-        assert!(restored.is_current(), "{restored:?}");
+        assert_eq!(restored.get(&source_path), Some(PathChange::Modified));
         assert_eq!(
             index
                 .held_bytes()
@@ -18308,8 +18374,14 @@ mod tests {
         );
         fs::remove_file(&delayed).expect("remove late candidate");
         fs::write(&ignore, "").expect("restore ignore input");
+        let (restored, _) = captured_against(&root, &index, &LastCapture::default());
+        assert_eq!(restored.get(&source_path), Some(PathChange::Modified));
+        let next = index
+            .rebuilt(restored.changes())
+            .expect("restored publication");
+        assert_eq!(next.held_bytes(), index.held_bytes());
         assert!(
-            captured_against(&root, &index, &LastCapture::default())
+            captured_against(&root, &next, &LastCapture::default())
                 .0
                 .is_current()
         );
@@ -19488,9 +19560,14 @@ mod tests {
             2,
             "a replacement root cannot reuse the displaced root's file records"
         );
-        assert!(
-            second.is_current(),
-            "the replacement root holds the same bytes: {second:?}"
+        assert_eq!(
+            second.changes().len(),
+            index
+                .text_files
+                .values()
+                .filter(|file| file.read.is_some_and(|read| read.proven))
+                .count(),
+            "replacement files with proven stat identities have new keys"
         );
     }
 
@@ -19624,6 +19701,7 @@ mod tests {
                 cold.held_bytes(),
                 "the publication holds what a cold build holds after {case}"
             );
+            assert_eq!(next_publication.digests(), cold.digests());
             *published.borrow_mut() = next_publication;
             (captured, next)
         };
@@ -19645,15 +19723,23 @@ mod tests {
                 b"fn gamma() {}\n",
             ),
         ] {
+            let stat_keyed = published
+                .borrow()
+                .text_file(&project("source.rs"))
+                .expect("source")
+                .read_record()
+                .expect("read")
+                .proven;
             fs::OpenOptions::new()
                 .write(true)
                 .open(&source)
                 .and_then(|file| file.set_modified(restored))
                 .expect("set baseline modification time");
             let (baseline, next) = paired(&last, "baseline");
-            assert!(
+            assert_eq!(
                 baseline.is_current(),
-                "a time change keeps file contents: {baseline:?}"
+                !stat_keyed,
+                "a time change moves a stat key"
             );
             rewrite(&source, bytes, restored);
             let (captured, next) = paired(&next, case);
@@ -20469,7 +20555,7 @@ mod tests {
     }
 
     /// A scripted edit sequence publishes, after each step, what a cold build of the same
-    /// tree publishes; a rewrite of identical bytes changes nothing.
+    /// tree publishes, including a stat move with identical bytes.
     #[test]
     fn scripted_edits_publish_what_a_cold_build_publishes() {
         let directory = tempfile::tempdir().expect("workspace");
@@ -20532,15 +20618,11 @@ mod tests {
 
         let bytes = fs::read(root.join("src/util.rs")).expect("current bytes");
         fs::write(root.join("src/util.rs"), &bytes).expect("rewrite identical bytes");
-        let (captured, _) = captured_against(root, &published, &LastCapture::default());
-        assert!(
-            captured.is_current(),
-            "a rewrite of identical bytes changes nothing: {captured:?}"
-        );
-        let same = published
-            .rebuilt(&resolved(&published, root, &["src/util.rs"]))
-            .expect("an observed rewrite publishes");
-        assert_eq!(same.revision(), published.revision());
+        let changes = resolved(&published, root, &["src/util.rs"]);
+        let cold = indexed(root, &TextFileInclusion::default());
+        assert_eq!(changes.is_empty(), published.digests() == cold.digests());
+        published = published.rebuilt(&changes).expect("identical-byte rewrite");
+        assert_publishes_as_cold(&published, root, "identical-byte rewrite");
 
         let modified = fs::metadata(root.join("src/util.rs"))
             .and_then(|metadata| metadata.modified())

@@ -1245,6 +1245,19 @@ impl SyntaxFacts {
         self.source_identity.as_ref()
     }
 
+    /// Retains parsed facts under another identity for byte-identical source.
+    ///
+    /// The caller must establish byte equality before reusing these facts.
+    #[must_use]
+    pub fn rekeyed(&self, identity: FileDigest) -> Self {
+        Self {
+            source_identity: Some(identity),
+            invalid_declarations: InvalidDeclarations(self.invalid_declarations.0.clone()),
+            macro_invocation_ranges: MacroInvocationRanges(self.macro_invocation_ranges.0.clone()),
+            ..self.clone()
+        }
+    }
+
     /// Whether these facts were parsed from `source`: both carry the same identity key.
     #[must_use]
     pub fn parsed_from(&self, source: crate::SyntaxSource<'_>) -> bool {
