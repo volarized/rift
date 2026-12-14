@@ -603,8 +603,10 @@ async fn persisted_incremental_facts_match_cold_after_restart_and_restore() -> T
     write_tree_a(root)?;
     service = updated(&service, root)?;
     assert_persisted_matches_cold(&service, root, &database_path).await?;
-    // Rewritten bytes stand under a new file identity key, which the documentation
-    // sources and manifest record; every other stored fact returns.
+    // The unversioned tree keys each file by its stat record, and the rewrite moved
+    // every stat: the restored tree is another tree state with the first one's bytes.
+    // Its documentation sources and manifest record the new keys, as the cold build
+    // above does; every other stored fact returns.
     let keyless = |facts: StoredFacts| {
         facts
             .into_iter()

@@ -485,8 +485,10 @@ pub struct TextSourceFile {
 pub(crate) struct ReadRecord {
     pub(crate) identity: FileIdentity,
     pub(crate) stat: FileStat,
-    /// Whether the stat names the bytes read: a blob identity Git's racy rule proved, or
-    /// a stat the build's boundary proved older than the read.
+    /// Whether the stat names the bytes read: a stat its Git index entry proves under
+    /// Git's racy rule, or one the build's boundary proved older than the read. A blob
+    /// identity the bytes themselves proved leaves the stat unproven unless the boundary
+    /// proves it.
     pub(crate) proven: bool,
 }
 
@@ -502,7 +504,7 @@ impl TextSourceFile {
     /// One catalog file keyed by `identity`, which names its content without a read:
     /// a committed blob, or the stat a build read under.
     ///
-    /// A read no boundary proved has neither: its file is no clean tracked blob, and its
+    /// A stat read no boundary proved names nothing: its file is no tracked blob, and its
     /// stat may be the stat of other bytes written in the same clock tick, as on every
     /// filesystem whose status change time is not verified. Nothing but the bytes names
     /// such a file, so it is keyed by a digest of its content, the last resort: a start
@@ -514,7 +516,9 @@ impl TextSourceFile {
         executable: bool,
         read: Option<ReadRecord>,
     ) -> Self {
-        let digest = if read.is_some_and(|read| !read.proven) {
+        let unproven_stat =
+            matches!(identity, FileIdentity::Stat(_)) && read.is_some_and(|read| !read.proven);
+        let digest = if unproven_stat {
             FileDigest::of(content.as_bytes())
         } else {
             identity.digest()
@@ -2128,8 +2132,9 @@ impl WorkspaceIndexPreparation {
     /// An accepted peer changes what the preparation reads and derives, never what it
     /// publishes. A selected file whose stat equals its Git index entry, and whose blob the
     /// peer holds at the same path, is taken from the peer: its bytes are not read and it
-    /// is not parsed. Every other file is read. One whose bytes equal what the peer holds at
-    /// the same path keeps the peer's content key and is not parsed either. The semantic
+    /// is not parsed. Every other file is read and keyed as a build without a peer keys it.
+    /// One whose bytes are the blob its Git index entry stages, and which the peer holds
+    /// at the same path, shares the peer's file and is not parsed either. The semantic
     /// facts, declarations, and documentation are built as a rebuild of the peer's. The
     /// preparation publishes once, with every file.
     ///
@@ -2156,13 +2161,6 @@ impl WorkspaceIndexPreparation {
     #[must_use]
     pub fn files_taken_from_peer(&self) -> usize {
         self.read.taken_from_peer()
-    }
-
-    /// How many selected files this preparation read and found equal, byte for byte, to
-    /// its peer's: files Git could not prove by stat. None of them was parsed again.
-    #[must_use]
-    pub fn files_equal_to_peer(&self) -> usize {
-        self.read.equal_to_peer()
     }
 
     /// The live counts: files found while discovery runs, then files prepared, and the
@@ -3914,27 +3912,16 @@ impl WorkspaceIndex {
         digest: FileDigest,
         executable: bool,
     ) -> Option<Arc<String>> {
-        self.keyed_content(path, executable)
-            .filter(|(_, held)| *held == digest)
-            .map(|(content, _)| content)
-    }
-
-    /// The content this index holds at `path` with the same executable bit, and the
-    /// content key it holds it under.
-    fn keyed_content(
-        &self,
-        path: &ProjectPath,
-        executable: bool,
-    ) -> Option<(Arc<String>, FileDigest)> {
         if let Some(file) = self.files.get(path) {
-            return (file.executable() == executable)
-                .then(|| (Arc::clone(file.source_content()), file.digest()));
+            return (file.digest() == digest && file.executable() == executable)
+                .then(|| Arc::clone(file.source_content()));
         }
         let text = self
             .text_files
             .get(path)
             .or_else(|| self.framework_sources.get(path))?;
-        (text.executable() == executable).then(|| (Arc::clone(&text.content), text.digest()))
+        (text.digest() == digest && text.executable() == executable)
+            .then(|| Arc::clone(&text.content))
     }
 
     /// The file this index parsed from the same bytes, with the same executable bit, at
@@ -4259,24 +4246,16 @@ impl WorkspaceIndex {
         Ok(catalog_file(&self.root, absolute, self.limits, read)?.map(|file| self.reread(file)))
     }
 
-    /// `file`, just read, under the identity key this index holds its path under when the
-    /// bytes are equal: every fact keyed by it is shared, and the stat the read observed
-    /// is recorded. A file with other bytes stays as it was read.
-    ///
-    /// A file read under the key this index holds, or holding the very content this index
-    /// holds, is the held file, and no byte is compared: a file taken from a peer arrives
-    /// so. The bytes are compared only when the keys differ.
+    /// `file`, just read, as the file this index holds at its path when the read keyed it
+    /// under the same identity: every fact keyed by it is shared, and the stat and
+    /// executable bit the read observed are recorded. A file read under another key stays
+    /// as it was read, so one tree state keys each file one way whichever build read it.
     fn reread(&self, file: TextSourceFile) -> TextSourceFile {
-        let Some(held) = self.held_text(file.path()) else {
-            return file;
-        };
-        if held.digest() == file.digest()
-            || Arc::ptr_eq(&held.content, &file.content)
-            || held.content() == file.content()
-        {
-            held.reread(file.read_record(), file.executable())
-        } else {
-            file
+        match self.held_text(file.path()) {
+            Some(held) if held.digest() == file.digest() => {
+                held.reread(file.read_record(), file.executable())
+            }
+            _ => file,
         }
     }
 
@@ -9456,11 +9435,10 @@ impl ParsedSource {
     /// Reads one source file and parses it with the provider that claimed it, or takes the
     /// file `previous` parsed from the same bytes at the same path.
     ///
-    /// A read whose bytes equal what `previous` holds at the path keeps that file's
-    /// identity key, whatever identity the read itself observed. A file a preparation
-    /// took from its peer is held under the peer's key, and a touched file under the key
-    /// of its earlier stat: without this, a whole scan would key each one anew and parse it
-    /// again.
+    /// A read under the identity key `previous` holds the path under shares that file. A
+    /// tracked file keeps its blob key while its bytes hold the blob, whichever checkout
+    /// or stat it was read under, so a whole scan parses neither a file taken from a peer
+    /// nor a touched file again.
     fn read(
         root: &Path,
         path: &Path,
@@ -9586,8 +9564,8 @@ fn read_catalog_file(
     Ok(read)
 }
 
-/// Reads one catalog candidate as [`catalog_file`] does. A read whose bytes equal what
-/// `previous` holds at the path keeps the identity key `previous` holds it under.
+/// Reads one catalog candidate as [`catalog_file`] does. A read under the identity key
+/// `previous` holds the path under shares the file `previous` holds.
 fn catalog_file_beside(
     root: &Path,
     path: &Path,
@@ -9604,8 +9582,9 @@ fn catalog_file_beside(
 
 /// Reads one baseline catalog candidate with bounded binary detection, counting no bytes.
 ///
-/// The file is keyed by its identity, never by a hash of its bytes: the blob the Git
-/// index names when the read proves the file clean, otherwise the stat the read observed.
+/// The file is keyed by its identity: the blob the Git index names when the read proves
+/// the file clean, by its stat or by Git's racy-clean comparison of its bytes, otherwise
+/// the stat the read observed.
 fn catalog_file(
     root: &Path,
     path: &Path,
@@ -9658,19 +9637,15 @@ fn catalog_file(
     let content = source_utf8(bytes, path)?;
     let record = read.record(
         &project_path,
-        &handle,
+        (&handle, content.as_bytes()),
         FileStat::of(&metadata),
         FileStat::of(&after),
     );
-    let executable = metadata_is_executable(&metadata);
-    if let Some(file) = read.equal_in_peer(&project_path, &content, executable, record) {
-        return Ok(IndexRead::Included(file));
-    }
     Ok(IndexRead::Included(TextSourceFile::from_identity(
         project_path,
         content,
         record.identity,
-        executable,
+        metadata_is_executable(&metadata),
         Some(record),
     )))
 }
@@ -19993,15 +19968,15 @@ mod tests {
             .collect()
     }
 
-    /// What one publication answers with, revisions and identity keys excluded: held
+    /// What one publication answers with, revisions excluded: held
     /// bytes, declarations, edges, lexical rows, warnings, the published documentation
     /// with the blocks declarations attach and their references, sampled identities with
     /// their contributions, and the files left out.
     fn assert_publishes_as_cold(published: &WorkspaceIndex, root: &Path, case: &str) {
         let cold = indexed(root, &TextFileInclusion::default());
         assert_eq!(
-            crate::documentation::without_identity_keys(published.documentation().index()),
-            crate::documentation::without_identity_keys(cold.documentation().index()),
+            published.documentation().index(),
+            cold.documentation().index(),
             "documentation: {case}"
         );
         assert_eq!(
@@ -20238,44 +20213,71 @@ mod tests {
     }
 
     /// A checkout whose files Git cannot prove by stat, as right after `git worktree add`,
-    /// is read and compared with the peer: only the file whose bytes differ is parsed.
+    /// is read: a file whose bytes are its staged blob is keyed by that blob, as a cold
+    /// build keys it, and shares the peer's file. Only the file whose bytes differ is
+    /// parsed.
     #[test]
     fn test_a_seeded_preparation_parses_only_the_files_whose_bytes_differ_from_its_peer() {
+        use rift_history::fixture::{commit_all, git, init};
+
         let first = tempfile::tempdir().expect("first checkout");
-        let second = tempfile::tempdir().expect("second checkout");
-        for root in [first.path(), second.path()] {
-            fs::write(root.join("lib.rs"), "pub mod kept;\npub fn entry() {}\n").expect("source");
-            fs::write(root.join("kept.rs"), "pub fn kept() {}\n").expect("source");
-            fs::write(root.join("README.md"), "# Kept\n").expect("page");
+        let parent = tempfile::tempdir().expect("linked checkout parent");
+        let second = parent.path().join("linked");
+        init(first.path());
+        let files = [
+            ("lib.rs", "pub mod kept;\npub fn entry() {}\n"),
+            ("kept.rs", "pub fn kept() {}\n"),
+            ("README.md", "# Kept\n"),
+        ];
+        for (path, text) in files {
+            fs::write(first.path().join(path), text).expect("fixture file");
         }
+        commit_all(first.path(), "add sources");
+        git(
+            first.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                second.to_str().expect("temporary path is UTF-8"),
+                "HEAD",
+            ],
+        );
         fs::write(
-            second.path().join("lib.rs"),
+            second.join("lib.rs"),
             "pub mod kept;\npub fn entry() {\n    kept::kept();\n}\n",
         )
         .expect("edited source");
+        // Newer than the index Git wrote, no file's stat proves its blob.
+        for (path, _) in files {
+            fs::File::options()
+                .write(true)
+                .open(second.join(path))
+                .expect("fixture handle")
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+                .expect("a modification time after the index file's");
+        }
         let peer = Arc::new(indexed(first.path(), &TextFileInclusion::default()));
-        let mut preparation = WorkspaceIndexPreparation::new(
-            second.path(),
-            WorkspaceIndexLimits::default(),
-            &TextFileInclusion::default(),
-            &LanguageFileSelections::default(),
-        )
-        .expect("preparation configuration");
-        assert!(preparation.seed_from_peer(Arc::clone(&peer)));
-        let total = preparation
-            .discover(&SourceVisibility::default(), &|| false)
-            .expect("selected paths");
-        let seeded = preparation
-            .advance_to(total, &|| false)
-            .expect("seeded publication");
+        let seeded = seeded_publication(&second, &peer);
 
-        assert_publishes_as_cold(&seeded, second.path(), "seeded by equal bytes");
+        assert_publishes_as_cold(&seeded, &second, "seeded by equal bytes");
+        let kept = project("kept.rs");
         assert_eq!(
-            preparation.files_taken_from_peer(),
-            0,
-            "no Git index proves a file"
+            seeded.digest(&kept),
+            peer.digest(&kept),
+            "the staged bytes key the file by its blob in both checkouts"
         );
-        assert_eq!(preparation.files_equal_to_peer(), 2);
+        assert!(matches!(
+            seeded
+                .text_file(&kept)
+                .and_then(TextSourceFile::read_record),
+            Some(ReadRecord {
+                identity: FileIdentity::Blob { .. },
+                proven: false,
+                ..
+            })
+        ));
         let parsed = parsed_apart_from(&seeded, &peer);
         assert_eq!(parsed, ["lib.rs"]);
     }

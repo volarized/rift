@@ -212,9 +212,9 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     assert!(publish(&build(&cold_root)?, None)?);
     let cold = view(&cold_root, "changed")?;
     let cold_head = cold.head()?.expect("cold checkout");
-    // A file identity names one checkout's file, so the two roots agree on the paths
-    // and on everything each stores for them except the keys, which the stored semantic
-    // replay records.
+    // The two roots are unversioned, so each keys a file by its own stat record: they
+    // agree on the paths and on everything each stores for them except the keys, which
+    // the stored semantic replay records.
     let cold_inventory = cold.inventory(cold_head.id, 32)?;
     assert!(current.keys().eq(cold_inventory.keys()));
     let keyless = |stored: StoredFile| (stored.source, stored.executable, stored.lexical);

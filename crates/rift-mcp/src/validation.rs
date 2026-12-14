@@ -4959,9 +4959,8 @@ async fn prepare_initial_workspace_steps(
             operation = "index.build",
             total,
             taken = initial.preparation.files_taken_from_peer(),
-            equal = initial.preparation.files_equal_to_peer(),
             "index prepared beside another checkout of the repository; taken counts the \
-             files whose bytes were not read, equal the files read and found unchanged"
+             files whose bytes were not read"
         );
     }
     let current = Arc::clone(&read_published(&context.published).await.current);
