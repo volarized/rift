@@ -19,6 +19,7 @@ mod reified_edges;
 mod retrieval;
 
 pub use flows::QueryFlows;
+pub use occurrences::{occurrence_candidates, occurrence_edge};
 
 /// IRI prefix of the graph holding the facts of one set of candidates.
 const CHOICE_GRAPH_PREFIX: &str = "urn:rift:graph:choice:";

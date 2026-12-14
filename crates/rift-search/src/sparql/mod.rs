@@ -62,6 +62,7 @@ pub const LOCAL_GRAPH: &str = "urn:rift:graph:local";
 pub use dataset::{
     GraphDataset, GraphDatasetBuilder, GraphFact, HistoryEvent, QueryFlows, RevisionIri,
     SymbolAddress, SymbolRelation, SyntaxAddress, SyntaxFact, SyntaxLocation,
+    occurrence_candidates, occurrence_edge,
 };
 pub use evaluation::{GraphAnswer, GraphTerm, QueryCancellation, SolutionTable};
 pub use inventory::{

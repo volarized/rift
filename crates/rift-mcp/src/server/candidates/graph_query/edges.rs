@@ -9,6 +9,7 @@ use rift_protocol::edge_read::{
     QueryOccurrence,
 };
 use rift_protocol::identity::{Registry, SymbolAddressNamespace, SymbolFqdn, SymbolNamespace};
+use rift_protocol::occurrence::StoredOccurrence;
 use rift_protocol::read::{
     EdgeKind, PackageIdentity, ReadWarning, RuntimeIdentity, Symbol, TraversalDirection,
 };
@@ -48,6 +49,8 @@ pub(super) struct AcquiredAdjacency {
     local: Vec<QueryOccurrence>,
     local_edges: Vec<(SymbolFqdn, SymbolRelation, SymbolFqdn)>,
     edge_facts: Vec<rift_protocol::index::StoredEdge>,
+    /// Captured occurrence records a walk reached, with the relation each step read.
+    records: Vec<(StoredOccurrence, SymbolRelation)>,
     captured_inventory: Option<rift_search::sparql::SemanticInventory>,
     named_package_symbols: BTreeMap<SymbolFqdn, (Symbol, RevisionIri)>,
     installed: BTreeMap<SymbolFqdn, Arc<InstalledTarget>>,
@@ -145,44 +148,30 @@ impl AcquiredAdjacency {
         let Some(required) = self.captured_inventory else {
             return Ok(());
         };
-        let precision = (!required.edges.reification.is_empty())
-            .then(|| TargetAmbiguity::from_context(reads.dependency_context()));
-        // Captured edges already belong to the bounded publication. Project them
-        // directly so the dataset charges distinct triples and literal bytes.
-        for edge in reads.edges().edges() {
+        for record in captured_records(reads)? {
             if cancellation.is_cancelled() {
                 return errors::search::query_cancelled().fail();
             }
             if std::time::Instant::now() >= deadline.at().into_std() {
                 return Err(super::deadline_failure(deadline.budget()));
             }
-            if let Some(precision) = &precision
-                && (edge.target_source().is_some() || edge.target_revision().is_some())
-            {
-                precision.project(
-                    &edge.to_protocol().into(),
-                    relation(edge.kind())?,
-                    required.edges.reification,
-                    input,
-                    dataset,
-                )?;
-            }
             if required.edges.metadata {
-                dataset.insert_edge(&edge.to_protocol().into())?;
+                dataset.insert_occurrence_row(&record)?;
             }
-            let source = SymbolFqdn::parse(edge.from().as_str())?;
-            let target = SymbolFqdn::parse(edge.to().as_str())?;
-            if required.edges.relations || required.adjacency.calls || required.adjacency.references
-            {
-                dataset.insert(GraphFact::Relation {
-                    source: &source,
-                    relation: relation(edge.kind())?,
-                    target: &target,
-                })?;
-            }
-            let usage = (required.adjacency.references || required.occurrences.is_some())
-                && matches!(
-                    edge.kind(),
+            let relations = required.edges.relations
+                || required.adjacency.calls
+                || required.adjacency.references;
+            let mut usage = false;
+            for &kind in &record.kinds {
+                if relations {
+                    dataset.insert_occurrence(
+                        &record,
+                        relation(kind)?,
+                        required.edges.reification,
+                    )?;
+                }
+                usage |= matches!(
+                    kind,
                     EdgeKind::Calls
                         | EdgeKind::References
                         | EdgeKind::Imports
@@ -193,18 +182,24 @@ impl AcquiredAdjacency {
                         | EdgeKind::Writes
                         | EdgeKind::HasType
                 );
+            }
             if !usage {
                 continue;
             }
             if required.adjacency.references {
-                dataset.insert(GraphFact::Relation {
-                    source: &source,
-                    relation: SymbolRelation::References,
-                    target: &target,
-                })?;
+                dataset.insert_occurrence(
+                    &record,
+                    SymbolRelation::References,
+                    EdgeReification::default(),
+                )?;
             }
-            if let Some(selection) = required.occurrences {
-                self.project_occurrence(dataset, input, &captured_occurrence(edge), selection)?;
+            if let (Some(selection), Some(occurrence)) =
+                (required.occurrences, captured_occurrence(&record))
+            {
+                let candidates = rift_search::sparql::occurrence_candidates(&record);
+                dataset.insert_under(candidates, |dataset| {
+                    self.project_occurrence(dataset, input, &occurrence, selection)
+                })?;
             }
         }
         Ok(())
@@ -229,9 +224,14 @@ impl AcquiredAdjacency {
     }
 
     pub(super) fn local_endpoints(&self) -> BTreeSet<&SymbolFqdn> {
+        let records = self.records.iter().flat_map(|(record, _)| {
+            let owner = record.owner.iter().map(|owner| &owner.candidate.owner);
+            owner.chain([&record.target.candidate.owner])
+        });
         self.local_edges
             .iter()
             .flat_map(|(from, _, to)| [from, to])
+            .chain(records)
             .collect()
     }
 
@@ -318,8 +318,14 @@ impl AcquiredAdjacency {
             for edge in &self.edge_facts {
                 dataset.insert_edge(&edge.clone().into())?;
             }
+            for (record, _) in &self.records {
+                dataset.insert_occurrence_row(record)?;
+            }
         }
         if edges.relations {
+            for (record, relation) in &self.records {
+                dataset.insert_occurrence(record, *relation, edges.reification)?;
+            }
             for (source, relation, target) in &self.local_edges {
                 dataset.insert(GraphFact::Relation {
                     source,
@@ -668,6 +674,8 @@ struct AdjacencyWalk<'request> {
         rift_server::CalleeRoots,
     )>,
     neighbors: BTreeMap<(SymbolFqdn, AdjacencyStep), Vec<SymbolFqdn>>,
+    /// Every captured occurrence record of the snapshot, read at the first static step.
+    captured: Option<Vec<StoredOccurrence>>,
     local_reverse: Option<BTreeMap<SymbolFqdn, BTreeSet<SymbolFqdn>>>,
     /// Each local step has proved it used only its accepted capture after a readiness refusal.
     use_installed: Option<bool>,
@@ -694,6 +702,7 @@ impl<'request> AdjacencyWalk<'request> {
             remote: None,
             local: None,
             neighbors: BTreeMap::new(),
+            captured: None,
             local_reverse: None,
             use_installed: None,
             installed_analyses: InstalledAnalyses::default(),
@@ -999,28 +1008,28 @@ impl<'request> AdjacencyWalk<'request> {
         Ok(())
     }
 
+    /// Reads one step of `kind` from the captured occurrence records, read once per walk.
     fn edge_static_step(
         &mut self,
         seed: &SymbolFqdn,
         kind: EdgeKind,
         frontier: &mut BTreeSet<SymbolFqdn>,
     ) -> Result<(), RiftError> {
-        let store = self.resolved.published.reads.edges();
-        self.acquired.incomplete |= !store.is_complete();
-        let adjacent = match self.step.direction {
-            TraversalDirection::In => store.incoming(seed),
-            TraversalDirection::Out => store.outgoing(seed),
-        };
+        if self.captured.is_none() {
+            self.captured = Some(captured_records(&self.resolved.published.reads)?);
+        }
         let relation = relation(kind)?;
-        for edge in adjacent.iter().filter(|edge| edge.kind() == kind) {
-            let from = edge.from().clone();
-            let to = edge.to().clone();
-            frontier.insert(match self.step.direction {
-                TraversalDirection::In => from.clone(),
-                TraversalDirection::Out => to.clone(),
-            });
-            self.acquired.local_edges.push((from, relation, to));
-            self.acquired.edge_facts.push(edge.to_protocol());
+        let incoming = self.step.direction == TraversalDirection::In;
+        for record in self.captured.iter().flatten() {
+            let Some(owner) = &record.owner else {
+                continue;
+            };
+            let (from, to) = (&owner.candidate.owner, &record.target.candidate.owner);
+            let (near, far) = if incoming { (to, from) } else { (from, to) };
+            if near == seed && record.kinds.contains(&kind) {
+                frontier.insert(far.clone());
+                self.acquired.records.push((record.clone(), relation));
+            }
         }
         Ok(())
     }
@@ -1334,22 +1343,27 @@ fn call_occurrences(edges: &[rift_protocol::index::StoredEdge]) -> Vec<QueryOccu
     occurrences.into_values().collect()
 }
 
-fn captured_occurrence(edge: &rift_index::Edge) -> QueryOccurrence {
-    let binding = edge.occurrence();
-    QueryOccurrence {
-        target_source: edge.target_source().map(Into::into),
-        target_revision: edge.target_revision().cloned(),
-        target: SymbolFqdn::parse(edge.to().as_str()).expect("canonical symbol FQDN"),
-        enclosing: Some(SymbolFqdn::parse(edge.from().as_str()).expect("canonical symbol FQDN")),
-        source: rift_protocol::read::SourceUnitSpan {
-            unit: rift_protocol::read::SourceUnitId(binding.unit().to_string()),
-            range: rift_protocol::read::TextRange {
-                start: binding.range().start(),
-                end: binding.range().end(),
-            },
-        },
-        kind: edge.kind(),
-    }
+/// Every captured use of the snapshot as candidate-bound records.
+fn captured_records(reads: &rift_server::ReadService) -> Result<Vec<StoredOccurrence>, RiftError> {
+    reads.occurrence_records()?.map_err(|reason| {
+        errors::server::read_unavailable()
+            .operation("search")
+            .detail(format!("{reason:?}"))
+            .error()
+    })
+}
+
+/// The physical use of `record` by its owner; `None` without an owner or a project location.
+fn captured_occurrence(record: &StoredOccurrence) -> Option<QueryOccurrence> {
+    let edge = rift_search::sparql::occurrence_edge(record)?;
+    Some(QueryOccurrence {
+        target_source: None,
+        target_revision: None,
+        target: edge.to,
+        enclosing: Some(edge.from),
+        source: edge.occurrence?,
+        kind: *record.kinds.first()?,
+    })
 }
 
 fn relation(kind: EdgeKind) -> Result<SymbolRelation, RiftError> {

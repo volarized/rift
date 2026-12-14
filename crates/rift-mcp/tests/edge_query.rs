@@ -1203,3 +1203,49 @@ async fn test_edge_rust_static_inventory_and_multiple_contributions_are_queryabl
     task.await?;
     Ok(())
 }
+
+/// A type and a value declared at one address are two candidates. A row answer merges the
+/// rows of both resolutions; an aggregate is the count the resolutions agree on.
+#[tokio::test]
+async fn test_candidates_of_one_address_merge_rows_and_count_per_resolution() -> TestResult {
+    let (_directory, client, task) = served_workspace(
+        &[(
+            "entry.ts",
+            "export type Unit = number; export const Unit = 1; export function typed(a: Unit) { return a; } export function valued() { return Unit; }",
+        )],
+        None,
+    )
+    .await?;
+    let unit = "rift://symbol/local/~/typescript/@file/entry.ts#Unit";
+    let params = QueryParams {
+        query: format!("SELECT ?source {{ ?source :references <{unit}> }} ORDER BY ?source"),
+        ..QueryParams::default()
+    };
+    let answer = query_after_population(&client, &params).await?;
+    let sources = workspace_client::query::rows(&answer)?
+        .iter()
+        .map(|row| workspace_client::query::iri(row, "source"))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        sources,
+        [
+            "rift://symbol/local/~/typescript/@file/entry.ts#typed",
+            "rift://symbol/local/~/typescript/@file/entry.ts#valued",
+        ],
+        "{answer}"
+    );
+    let params = QueryParams {
+        query: format!("SELECT (COUNT(?s) AS ?n) {{ ?s :references ?t . FILTER(?t = <{unit}>) }}"),
+        ..QueryParams::default()
+    };
+    let answer = query_after_population(&client, &params).await?;
+    let rows = workspace_client::query::rows(&answer)?;
+    assert_eq!(
+        workspace_client::query::literal(&rows[0], "n")?,
+        "1",
+        "{answer}"
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
