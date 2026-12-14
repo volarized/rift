@@ -4254,7 +4254,7 @@ impl WorkspaceIndex {
         absolute: &Path,
         read: &BuildRead,
     ) -> Result<IndexRead<TextSourceFile>, RiftError> {
-        Ok(catalog_file(&self.root, absolute, self.limits, read)?.map(|file| self.reread(file)))
+        catalog_file_beside(&self.root, absolute, self.limits, read, Some(self))
     }
 
     /// `file`, just read, as the file this index holds at its path when the read keyed it
@@ -9579,7 +9579,7 @@ fn read_catalog_file(
     limits: WorkspaceIndexLimits,
     workspace_bytes: &mut usize,
 ) -> Result<IndexRead<TextSourceFile>, RiftError> {
-    let read = catalog_file(root, path, limits, &BuildRead::default())?;
+    let read = catalog_file(root, path, limits, &BuildRead::default(), None)?;
     if let IndexRead::Included(file) = &read {
         count_workspace_bytes(workspace_bytes, file.content().len(), path, limits)?;
     }
@@ -9595,7 +9595,7 @@ fn catalog_file_beside(
     read: &BuildRead,
     previous: Option<&WorkspaceIndex>,
 ) -> Result<IndexRead<TextSourceFile>, RiftError> {
-    let file = catalog_file(root, path, limits, read)?;
+    let file = catalog_file(root, path, limits, read, previous)?;
     Ok(match previous {
         Some(index) => file.map(|file| index.reread(file)),
         None => file,
@@ -9606,19 +9606,26 @@ fn catalog_file_beside(
 ///
 /// The file is keyed by its identity: the blob the Git index names when the read proves
 /// the file clean, by its stat or by Git's racy-clean comparison of its bytes, otherwise
-/// the stat the read observed.
+/// the stat the read observed. The stat `previous` proved at the path of this root, when
+/// the file's stat moved from it, outranks the Git index entry's stat.
 fn catalog_file(
     root: &Path,
     path: &Path,
     limits: WorkspaceIndexLimits,
     read: &BuildRead,
+    previous: Option<&WorkspaceIndex>,
 ) -> Result<IndexRead<TextSourceFile>, RiftError> {
     let mut handle = fs::File::open(path).map_err(|error| capture_io_error(path, error))?;
     let metadata = handle
         .metadata()
         .map_err(|error| capture_io_error(path, error))?;
     let project_path = project_path_below(root, path)?;
-    if let Some(file) = read.take_from_peer(&project_path, &handle, &metadata) {
+    let held = previous
+        .filter(|index| index.root() == root)
+        .and_then(|index| index.held_record(&project_path)?.read)
+        .filter(|record| record.proven)
+        .map(|record| record.stat);
+    if let Some(file) = read.take_from_peer(&project_path, &handle, &metadata, held) {
         return Ok(IndexRead::Included(file));
     }
     let bytes = read_file_bytes(&mut handle, path, limits)?;
@@ -9660,8 +9667,8 @@ fn catalog_file(
     let record = read.record(
         &project_path,
         (&handle, content.as_bytes()),
-        FileStat::of(&metadata),
-        FileStat::of(&after),
+        (FileStat::of(&metadata), FileStat::of(&after)),
+        held,
     );
     Ok(IndexRead::Included(TextSourceFile::from_identity(
         project_path,
@@ -11851,6 +11858,50 @@ mod tests {
             Some(&before.digest()),
             "the old publication retains its syntax identity"
         );
+    }
+
+    #[test]
+    fn test_a_rewrite_git_cannot_see_is_keyed_by_the_stat_the_publication_proved() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        if !crate::capture::supports_stat_reuse(root) {
+            eprintln!("skipped: filesystem does not verify stat identities");
+            return;
+        }
+        let absolute = root.join("lib.rs");
+        fs::write(&absolute, "pub fn alpha() {}\n").expect("source");
+        commit_settled(root, std::slice::from_ref(&absolute));
+        // Git compares length and modification time alone, so a same-length rewrite that
+        // restores the modification time leaves its entry matching.
+        rift_history::fixture::git(root, &["config", "core.trustctime", "false"]);
+        let path = project("lib.rs");
+        let published = indexed(root, &TextFileInclusion::default());
+        assert!(matches!(
+            published
+                .text_file(&path)
+                .and_then(TextSourceFile::read_record),
+            Some(ReadRecord {
+                identity: FileIdentity::Blob { .. },
+                proven: true,
+                ..
+            })
+        ));
+        let modified = fs::metadata(&absolute)
+            .and_then(|metadata| metadata.modified())
+            .expect("modification time");
+        rewrite(&absolute, b"pub fn gamma() {}\n", modified);
+
+        let (captured, _) = captured_against(root, &published, &LastCapture::default());
+        let next = published.rebuilt(captured.changes()).expect("publication");
+        let file = next.text_file(&path).expect("rewritten source");
+        assert_eq!(file.content(), "pub fn gamma() {}\n");
+        assert!(matches!(
+            file.read_record(),
+            Some(ReadRecord {
+                identity: FileIdentity::Stat(_),
+                ..
+            })
+        ));
     }
 
     #[test]

@@ -5478,6 +5478,19 @@ pub(crate) mod tests {
         commit_source(root, global_config, false)
     }
 
+    /// The publication read source.rs dirty, under its stat; committed, clean and tracked,
+    /// it rekeys to its Git blob, and the capture names that path alone.
+    fn assert_rekeys_source(capture: &rift_index::TreeCapture) {
+        assert_eq!(
+            capture
+                .changes()
+                .paths()
+                .map(rift_core::ProjectPath::as_str)
+                .collect::<Vec<_>>(),
+            ["source.rs"]
+        );
+    }
+
     fn check_old_mtime_baseline(
         root: &Path,
         global_config: &Path,
@@ -5504,10 +5517,7 @@ pub(crate) mod tests {
         );
         let (baseline_capture, next) =
             paired_capture(root, (last, previous), &old_baseline, "old-mtime baseline")?;
-        assert!(
-            baseline_capture.is_current(),
-            "old-mtime setup preserves file contents"
-        );
+        assert_rekeys_source(&baseline_capture);
         *last = next;
         Ok(())
     }
@@ -5602,10 +5612,7 @@ pub(crate) mod tests {
     ) -> TestResult {
         let (baseline_capture, next) =
             paired_capture(root, (last, previous), "", "case-rename baseline")?;
-        assert!(
-            baseline_capture.is_current(),
-            "commit preserves capture contents"
-        );
+        assert_rekeys_source(&baseline_capture);
         *last = next;
         let temporary_name = root.join("temporary.rs");
         let case_name = root.join("Source.rs");
