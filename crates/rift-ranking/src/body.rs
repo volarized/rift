@@ -18,9 +18,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::query::ParsedQuery;
 use crate::tokenizer::{token_spans, tokenize};
 
-/// File rows at the head of a ranked list whose declarations join one pool.
-pub const BODY_MATCH_FILE_ROWS_MAX: usize = 20;
-
 /// BM25 term-frequency saturation for one declaration's term count.
 const BODY_MATCH_K1: f64 = 0.9;
 /// BM25 length normalization against [`BODY_MATCH_AVERAGE_BYTES`].

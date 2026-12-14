@@ -5486,21 +5486,17 @@ impl WorkspaceIndex {
     /// rather than by whichever was written first. `included` is the caller's own path
     /// selector; a declaration it excludes contributes nothing.
     ///
-    /// Work is bounded twice over: the query contributes at most a fixed number of
-    /// candidates, and each of them answers at most `bound` declarations.
-    ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when a matched declaration cannot be read.
     pub fn observe_identifiers(
         &self,
         query: &ParsedQuery,
-        bound: usize,
         included: impl Fn(&IndexedFile) -> bool,
         ranking: &mut IdentifierRanking,
     ) -> Result<(), RiftError> {
         for candidate in query.candidates() {
-            for matched in self.symbols(candidate.text(), bound)? {
+            for matched in matching_symbols(self.files(), candidate.text(), false) {
                 if !included(matched.file) {
                     continue;
                 }
@@ -5519,14 +5515,10 @@ impl WorkspaceIndex {
     /// # Errors
     ///
     /// Returns [`RiftError`] when a matched declaration cannot be read.
-    pub fn identifier_input(
-        &self,
-        query: &ParsedQuery,
-        bound: usize,
-    ) -> Result<RankingInput, RiftError> {
+    pub fn identifier_input(&self, query: &ParsedQuery) -> Result<RankingInput, RiftError> {
         let mut ranking = IdentifierRanking::new();
-        self.observe_identifiers(query, bound, |_| true, &mut ranking)?;
-        Ok(ranking.into_input(bound))
+        self.observe_identifiers(query, |_| true, &mut ranking)?;
+        Ok(ranking.into_input())
     }
 
     /// Appends one file's documents: one per declaration of its static facts, then its
@@ -5805,7 +5797,10 @@ impl WorkspaceIndex {
         limit: usize,
     ) -> Result<Vec<SymbolMatch<'_>>, RiftError> {
         self.validate_result_limit(limit)?;
-        Ok(matching_symbols(self.files(), query, limit, true))
+        Ok(matching_symbols(self.files(), query, true)
+            .into_iter()
+            .take(limit)
+            .collect())
     }
 
     /// Samples established identities retained during this index's capture.
@@ -6968,13 +6963,15 @@ pub fn symbol_matches<'a>(
     query: &str,
     limit: usize,
 ) -> Vec<SymbolMatch<'a>> {
-    matching_symbols(files, query, limit, false)
+    matching_symbols(files, query, false)
+        .into_iter()
+        .take(limit)
+        .collect()
 }
 
 fn matching_symbols<'a>(
     files: impl IntoIterator<Item = &'a IndexedFile>,
     query: &str,
-    limit: usize,
     left_out: bool,
 ) -> Vec<SymbolMatch<'a>> {
     let identifier = IdentifierMatcher::new(query);
@@ -6997,7 +6994,6 @@ fn matching_symbols<'a>(
         })
         .collect::<Vec<_>>();
     matches.sort_by_key(|matched| (matched.rank, matched.symbol.qualified_name.as_str()));
-    matches.truncate(limit);
     matches
 }
 

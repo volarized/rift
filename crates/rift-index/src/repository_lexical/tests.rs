@@ -575,7 +575,7 @@ fn history(
     text: &str,
 ) -> Result<Vec<HistoryRow>, Box<dyn std::error::Error>> {
     Ok(read
-        .search_history(&ParsedQuery::parse(text)?, QueryPhase::Broad, None, 10)?
+        .search_history(&ParsedQuery::parse(text)?, QueryPhase::Broad, None)?
         .iter()
         .map(|hit| {
             (
@@ -700,8 +700,7 @@ fn history_reads_rows_retained_commits_hold_and_the_served_tree_does_not() -> Te
     assert!(history(&read, "steady")?.is_empty());
     assert!(history(&read, "before")?.is_empty());
     // The declaration's text reads out of the file version its retained commit published.
-    let retired =
-        read.search_history(&ParsedQuery::parse("retired")?, QueryPhase::Broad, None, 10)?;
+    let retired = read.search_history(&ParsedQuery::parse("retired")?, QueryPhase::Broad, None)?;
     assert_eq!(retired[0].generation(), c1.id);
     assert_eq!(read.history_text(&retired[0])?.as_deref(), Some("b1 text"));
     // The limit is applied after one row stands for each identity.
@@ -709,7 +708,6 @@ fn history_reads_rows_retained_commits_hold_and_the_served_tree_does_not() -> Te
         &ParsedQuery::parse("signal retired")?,
         QueryPhase::Broad,
         None,
-        1,
     )?;
     assert_eq!(both.len(), 1);
     // A second snapshot of the same generation answers the same rows on its own connection.

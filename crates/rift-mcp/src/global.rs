@@ -1193,27 +1193,20 @@ pub(crate) fn merge_search(
     }
     let local_input = RankingInput::new(RankingInputKind::Identifier, local_order);
     let remote_input = RankingInput::new(RankingInputKind::Lexical, precise);
-    let keep_max = payloads.len().max(1);
     let mut ranked = fuse(
         &[local_input, remote_input],
         MERGE_WEIGHTS,
         QueryPhase::Precise,
-        keep_max,
     );
-    if ranked.len() < keep_max {
+    {
         let broad_input = RankingInput::new(RankingInputKind::Lexical, broad);
-        let broad_ranked = fuse(&[broad_input], MERGE_WEIGHTS, QueryPhase::Broad, keep_max);
-        ranked.append_phase(broad_ranked, keep_max);
+        let broad_ranked = fuse(&[broad_input], MERGE_WEIGHTS, QueryPhase::Broad);
+        ranked.append_phase(broad_ranked);
     }
-    if ranked.len() < keep_max && !history_order.is_empty() {
+    if !history_order.is_empty() {
         let history_input = RankingInput::new(RankingInputKind::Identifier, history_order);
-        let history_ranked = fuse(
-            &[history_input],
-            MERGE_WEIGHTS,
-            QueryPhase::Precise,
-            keep_max,
-        );
-        ranked.append_phase(history_ranked, keep_max);
+        let history_ranked = fuse(&[history_input], MERGE_WEIGHTS, QueryPhase::Precise);
+        ranked.append_phase(history_ranked);
     }
     let include_score = params.include.score;
     let mut ordered = ranked

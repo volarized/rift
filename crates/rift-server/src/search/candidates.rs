@@ -11,7 +11,6 @@ use super::{
     search_page_limit,
 };
 use crate::engine_read::EngineReferences;
-use crate::read::results_truncation_warning;
 
 /// One projected candidate and its original ranking evidence.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -23,7 +22,7 @@ pub struct SearchCandidateItem {
     pub hit: SearchHit,
 }
 
-/// One bounded input order before combined ranking.
+/// One input order before combined ranking.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchCandidateInput {
@@ -44,16 +43,16 @@ pub struct SearchCandidateInputs {
     /// Orders of rows only retained revisions hold. They rank after both current phases.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<SearchCandidateInput>,
-    /// Refusals and cuts recorded by this publication.
+    /// Warnings recorded by this publication.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReadWarning>,
 }
 
 impl ReadService {
-    /// Collects bounded lexical candidate inputs without combining or paging them.
+    /// Collects lexical candidate inputs without combining or paging them.
     ///
-    /// Every input retains the index's result bound and the request's path and target
-    /// filters. The caller binds these inputs to this publication before final ranking.
+    /// Every input retains the request's path and target filters. The caller binds
+    /// these inputs to this publication before final ranking.
     ///
     /// # Errors
     ///
@@ -99,7 +98,6 @@ impl ReadService {
         let query = self.candidate_query(params, store, references)?;
         let selected = self.selected_paths(params.paths.as_ref())?;
         let index = self.index();
-        let fetch_limit = index.results_max();
         let sources = IdentifierSources {
             project: params.scope != SearchScope::Global,
             force_include: (params.scope != SearchScope::Global)
@@ -143,7 +141,6 @@ impl ReadService {
             index.root(),
             &query,
             sources,
-            fetch_limit,
         )?];
         precise.extend(store.precise().iter().cloned());
         let criteria = SearchCriteria {
@@ -263,10 +260,7 @@ fn projected_inputs(
     let mut results = Vec::with_capacity(inputs.len());
     for input in inputs {
         let projected = RankedCandidates::input(&input, phase);
-        let projected = screen.with_body_matches(projected, screen.index.results_max());
-        if let Some(bound) = projected.truncated_at() {
-            warnings.push(results_truncation_warning(bound));
-        }
+        let projected = screen.with_body_matches(projected);
         let mut order = Vec::with_capacity(projected.len());
         for candidate in projected.candidates() {
             let hit = if let Some(hit) = screen

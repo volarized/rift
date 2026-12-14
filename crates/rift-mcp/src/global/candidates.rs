@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use rift_error::{RiftError, errors};
-use rift_protocol::read::{ReadWarning, SearchHit, SearchHitTarget, SearchParams, SearchResult};
+use rift_protocol::read::{SearchHit, SearchHitTarget, SearchParams, SearchResult};
 use rift_protocol::symbol_read::CapturedView;
 use rift_ranking::{
     DocumentIdentity, QueryPhase, RankingInput, RankingInputKind, RankingWeights, fuse,
@@ -93,22 +93,15 @@ pub(crate) fn package_candidate_pool(
     }))
 }
 
-/// Combines captured input orders once, then applies one result bound and page.
+/// Combines captured input orders once, then selects the requested display page.
 pub(crate) fn merge_candidate_pools(
     params: &SearchParams,
     pools: &[SearchCandidatePool],
     weights: RankingWeights,
-    results_max: usize,
 ) -> Result<SearchResult, RiftError> {
     crate::proxy::encode_bounded(&pools, CANDIDATE_BYTES_MAX)
         .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
     let limit = rift_server::search_page_limit(params)?;
-    if results_max == 0 {
-        return errors::server::read_invalid()
-            .field("results_max")
-            .violation("result bound must be positive")
-            .fail();
-    }
     accept_publications(pools)?;
     let mut payloads = BTreeMap::new();
     let mut precise = Vec::new();
@@ -135,19 +128,13 @@ pub(crate) fn merge_candidate_pools(
             }
         }
     }
-    let mut ranked = fuse(&precise, weights, QueryPhase::Precise, results_max);
-    if ranked.len() < results_max {
-        ranked.append_phase(
-            fuse(&broad, weights, QueryPhase::Broad, results_max),
-            results_max,
-        );
+    let mut ranked = fuse(&precise, weights, QueryPhase::Precise);
+    {
+        ranked.append_phase(fuse(&broad, weights, QueryPhase::Broad));
     }
-    // Rows only retained revisions hold take the slots both current phases left.
-    if ranked.len() < results_max && !history.is_empty() {
-        ranked.append_phase(
-            fuse(&history, weights, QueryPhase::Precise, results_max),
-            results_max,
-        );
+    // Retained history follows both current phases.
+    if !history.is_empty() {
+        ranked.append_phase(fuse(&history, weights, QueryPhase::Precise));
     }
     let include_score = params.include.score;
     let mut hits = ranked
@@ -161,11 +148,6 @@ pub(crate) fn merge_candidate_pools(
             })
         })
         .collect::<Vec<_>>();
-    if ranked.len() == results_max {
-        warnings.push(ReadWarning::ResultsTruncated {
-            results_max: u64::try_from(results_max).unwrap_or(u64::MAX),
-        });
-    }
     super::order_search_hits(&mut hits, params.order);
     let (results, pagination) = super::page_window(hits, params.page, limit);
     Ok(SearchResult {
@@ -296,9 +278,8 @@ mod tests {
         .as_str()
         .to_owned();
         let pools = [pool("local", 0, Some(&id)), pool("extra", 0, Some(&id))];
-        let result =
-            merge_candidate_pools(&params, &pools, RankingWeights::fixed(0.5, 0.5, 0.0), 10)
-                .expect("combined pools");
+        let result = merge_candidate_pools(&params, &pools, RankingWeights::fixed(0.5, 0.5, 0.0))
+            .expect("combined pools");
         assert_eq!(result.results.len(), 2);
     }
 
@@ -309,9 +290,8 @@ mod tests {
         let first = pool("local", 0, None);
         let second = pool("local", 20, None);
         let pools = [first.clone(), first, second];
-        let result =
-            merge_candidate_pools(&params, &pools, RankingWeights::fixed(0.5, 0.5, 0.0), 10)
-                .expect("raw facts");
+        let result = merge_candidate_pools(&params, &pools, RankingWeights::fixed(0.5, 0.5, 0.0))
+            .expect("raw facts");
         assert_eq!(result.results.len(), 2);
         assert!(result.results.iter().all(|hit| matches!(&hit.hit, rift_protocol::read::SearchHitTarget::Symbol { symbol } if symbol.fqdn.is_none())));
     }
@@ -323,9 +303,8 @@ mod tests {
         let mut pool = pool("local", 0, None);
         pool.inputs.precise[0].order[0].hit.source =
             Some("\u{0001}".repeat(CANDIDATE_BYTES_MAX / 6));
-        let failure =
-            merge_candidate_pools(&params, &[pool], RankingWeights::fixed(0.5, 0.5, 0.0), 10)
-                .expect_err("escaped aggregate exceeds bound");
+        let failure = merge_candidate_pools(&params, &[pool], RankingWeights::fixed(0.5, 0.5, 0.0))
+            .expect_err("escaped aggregate exceeds bound");
         assert_eq!(
             failure.slug(),
             rift_error::errors::mcp::forward_failed::SLUG
@@ -360,7 +339,6 @@ mod tests {
             &params,
             &[first.clone(), first, second, mirror],
             RankingWeights::fixed(0.5, 0.5, 0.0),
-            10,
         )
         .expect("distinct selections");
         assert_eq!(result.results.len(), 3);
@@ -385,15 +363,13 @@ mod tests {
             merge_candidate_pools(
                 &params,
                 &[first.clone(), second],
-                RankingWeights::fixed(0.5, 0.5, 0.0),
-                10
+                RankingWeights::fixed(0.5, 0.5, 0.0)
             )
             .is_err()
         );
         first.publication = None;
         assert!(
-            merge_candidate_pools(&params, &[first], RankingWeights::fixed(0.5, 0.5, 0.0), 10)
-                .is_err()
+            merge_candidate_pools(&params, &[first], RankingWeights::fixed(0.5, 0.5, 0.0)).is_err()
         );
     }
 }

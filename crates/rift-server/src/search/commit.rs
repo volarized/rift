@@ -14,7 +14,7 @@ use rift_ranking::{ParsedQuery, QueryPhase};
 
 use super::{parsed_query, query_narrowing_warning, required_query, search_page_limit};
 use crate::history::StoredHistory;
-use crate::read::{ReadService, RiftError, page, results_truncation_warning};
+use crate::read::{ReadService, RiftError, page};
 
 /// The capability a commit search names when no history store answers it.
 const COMMIT_SEARCH_CAPABILITY: &str = "commit search";
@@ -76,7 +76,7 @@ pub(super) fn commit_conflict(params: &SearchParams) -> Option<RiftError> {
 impl ReadService {
     /// Answers one commit search from the attached history store: the commits whose
     /// message carries every term of `query`, then the ones carrying some, each group
-    /// newest first, bounded by the index's `results_max`. While the store lacks a commit
+    /// newest first. While the store lacks a commit
     /// the history task's latest fill selects, or the commit `HEAD` names, the answer
     /// carries `history_store_filling`.
     ///
@@ -103,9 +103,8 @@ impl ReadService {
             .filling(&reads, self.index().root())?
             .into_iter()
             .collect();
-        let results_max = self.index().results_max();
         let matched = rift_tracing::traced!(component = "search", operation = "search.commits", {
-            matched_commits(&reads, &parsed, results_max)
+            matched_commits(&reads, &parsed)
         })?;
         let (ids, pagination) = page(matched.ids, params.page, limit);
         let mut results = Vec::with_capacity(ids.len());
@@ -114,9 +113,6 @@ impl ReadService {
         }
         if parsed.is_narrowed() {
             warnings.push(query_narrowing_warning());
-        }
-        if matched.truncated {
-            warnings.push(results_truncation_warning(results_max));
         }
         Ok(SearchResult {
             view: None,
@@ -142,24 +138,15 @@ impl ReadService {
     }
 }
 
-/// The commits one search matched, in answer order, and whether more matched than the
-/// bound kept.
+/// Every commit one search matched, in answer order.
 #[derive(Debug)]
 struct MatchedCommits {
     ids: Vec<String>,
-    truncated: bool,
 }
 
 /// The ids of the commits whose message matches `query`: the precise phase's first, then
-/// the broad phase's the precise one did not answer, each phase newest first. At most
-/// `results_max` are kept; each phase reads one more, so a cut is observed rather than
-/// guessed.
-fn matched_commits(
-    reads: &StoreReads,
-    query: &ParsedQuery,
-    results_max: usize,
-) -> Result<MatchedCommits, RiftError> {
-    let fetch = results_max.saturating_add(1);
+/// the broad phase's the precise one did not answer, each phase newest first.
+fn matched_commits(reads: &StoreReads, query: &ParsedQuery) -> Result<MatchedCommits, RiftError> {
     let precise = query.render(QueryPhase::Precise);
     let broad = query
         .has_broad_phase()
@@ -168,25 +155,15 @@ fn matched_commits(
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
     for expression in [precise, broad].into_iter().flatten() {
-        let matched = reads.search_messages(&expression, fetch)?;
-        append_unseen(&mut ids, &mut seen, matched, fetch);
+        let matched = reads.search_messages(&expression)?;
+        append_unseen(&mut ids, &mut seen, matched);
     }
-    let truncated = ids.len() > results_max;
-    ids.truncate(results_max);
-    Ok(MatchedCommits { ids, truncated })
+    Ok(MatchedCommits { ids })
 }
 
-/// Appends each of `matched` not already in `ids`, until `ids` holds `fetch`.
-fn append_unseen(
-    ids: &mut Vec<String>,
-    seen: &mut HashSet<String>,
-    matched: Vec<String>,
-    fetch: usize,
-) {
+/// Appends each of `matched` not already in `ids`.
+fn append_unseen(ids: &mut Vec<String>, seen: &mut HashSet<String>, matched: Vec<String>) {
     for id in matched {
-        if ids.len() == fetch {
-            return;
-        }
         if seen.insert(id.clone()) {
             ids.push(id);
         }

@@ -1202,25 +1202,24 @@ impl StoreReads {
     }
 
     /// The ids of the commits whose message matches the full-text `query`,
-    /// newest first, at most `limit` of them.
+    /// newest first.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when `SQLite` refuses the query, a malformed
     /// full-text query included.
-    pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<String>, RiftError> {
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    pub fn search_messages(&self, query: &str) -> Result<Vec<String>, RiftError> {
         timed(QUERY_OPERATION, || {
             self.scope
                 .prepare(
                     &self.connection,
                     "SELECT @commits.id FROM @commit_text \
                  JOIN @commits ON @commits.row = @commit_text.rowid \
-                 WHERE @commit_text MATCH ?1 ORDER BY @commits.time DESC, @commits.id LIMIT ?2",
+                 WHERE @commit_text MATCH ?1 ORDER BY @commits.time DESC, @commits.id",
                 )
                 .and_then(|mut statement| {
                     statement
-                        .query_map(params![query, limit], |row| row.get(0))?
+                        .query_map(params![query], |row| row.get(0))?
                         .collect()
                 })
                 .map_err(|source| {

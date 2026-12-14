@@ -29,12 +29,10 @@ use rift_syntax::SyntaxSymbol;
 
 use crate::history::{SymbolShape, SymbolState, classify};
 use crate::read::{
-    ReadService, RiftError, file_id, page, project_path, results_truncation_warning,
-    source_warnings, wire_index_warning,
+    ReadService, RiftError, file_id, page, project_path, source_warnings, wire_index_warning,
 };
 use crate::search::{
-    HitPayloads, bound_hits, build_symbol_hit, hit_ordering, path_matcher, search_page_limit,
-    validate_search,
+    HitPayloads, build_symbol_hit, hit_ordering, path_matcher, search_page_limit, validate_search,
 };
 
 /// Answers one `search` request that carries `change`: the declarations the two
@@ -77,9 +75,8 @@ pub fn search_change(
         &[Some(&compared.base), Some(compared.head())],
     )?;
     order_change_hits(&mut results, params.order);
-    let results_max_reached = bound_hits(&mut results, compared.head().results_max());
     let (results, pagination) = page(results, params.page, limit);
-    let mut warnings = compared.warnings(results_max_reached);
+    let mut warnings = compared.warnings();
     warnings.extend(object_warnings);
     Ok(SearchResult {
         view: None,
@@ -415,16 +412,13 @@ impl<'current> ComparedRevisions<'current> {
     /// The warnings one comparison answer carries: the changed-path bound when the
     /// comparison reached it, the files either side left out of its index and the
     /// paths read in no working form, what a walk riding beside the comparison
-    /// reported, then the result bound when the hit set reached it.
-    fn warnings(&self, results_max_reached: Option<usize>) -> Vec<ReadWarning> {
+    /// reported.
+    fn warnings(&self) -> Vec<ReadWarning> {
         let mut warnings = Vec::new();
         if self.truncated {
             warnings.push(change_truncation_warning(self.head.sides()));
         }
         warnings.extend(self.source_unavailable());
-        if let Some(results_max) = results_max_reached {
-            warnings.push(results_truncation_warning(results_max));
-        }
         warnings
     }
 
@@ -1673,10 +1667,9 @@ mod tests {
         Ok(())
     }
 
-    /// The result bound cuts a comparison's hit set the way it cuts every other
-    /// search answer, and the answer names the bound it reached.
+    /// Every changed declaration reaches the display page.
     #[test]
-    fn change_stops_at_the_result_bound_and_warns() -> TestResult {
+    fn change_retains_every_matching_declaration() -> TestResult {
         let base = [("src/lib.rs", "pub fn kept() {}\n")];
         let head = [("src/added.rs", "pub fn first() {}\npub fn second() {}\n")];
         let limits = WorkspaceIndexLimits::new(64, 1_000_000, 262_144, 8, 1)?;
@@ -1684,12 +1677,7 @@ mod tests {
 
         let answer = fixture.baseline_to_head()?;
 
-        assert_eq!(answer.results.len(), 1, "{answer:?}");
-        assert_eq!(
-            answer.warnings,
-            vec![results_truncation_warning(1)],
-            "{answer:?}"
-        );
+        assert_eq!(answer.results.len(), 2, "{answer:?}");
         Ok(())
     }
 

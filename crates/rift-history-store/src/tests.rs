@@ -257,8 +257,8 @@ fn refused_child_writes_roll_back_prior_commits_and_message_index_entries() -> T
         let reads = store.reader().connect()?;
         assert!(reads.commit("c4")?.is_none());
         assert!(reads.commit("c5")?.is_none());
-        assert!(reads.search_messages("Unpublished", 10)?.is_empty());
-        assert_eq!(reads.search_messages("lexical", 10)?, ["c3", "c1"]);
+        assert!(reads.search_messages("Unpublished")?.is_empty());
+        assert_eq!(reads.search_messages("lexical")?, ["c3", "c1"]);
     }
     Ok(())
 }
@@ -300,8 +300,8 @@ fn refused_child_deletes_roll_back_trim_and_commit_replacement() -> TestResult {
         assert_eq!(stored_row_counts(filler.connection())?, before);
         filler.check_message_index()?;
         let reads = store.reader().connect()?;
-        assert_eq!(reads.search_messages("release", 10)?, ["c2"]);
-        assert!(reads.search_messages("Replacement", 10)?.is_empty());
+        assert_eq!(reads.search_messages("release")?, ["c2"]);
+        assert!(reads.search_messages("Replacement")?.is_empty());
     }
     Ok(())
 }
@@ -410,9 +410,8 @@ fn a_reader_answers_commits_declarations_renames_and_message_terms() -> TestResu
     assert_eq!(root.message, "Add lexical search\n\nThe body.");
     assert_eq!(root.summary(), Some("Add lexical search"));
 
-    assert_eq!(reads.search_messages("lexical", 10)?, ["c3", "c1"]);
-    assert_eq!(reads.search_messages("release", 10)?, ["c2"]);
-    assert_eq!(reads.search_messages("lexical", 1)?, ["c3"]);
+    assert_eq!(reads.search_messages("lexical")?, ["c3", "c1"]);
+    assert_eq!(reads.search_messages("release")?, ["c2"]);
     assert_eq!(reads.chain_head()?.as_deref(), Some("c3"));
     Ok(())
 }
@@ -481,7 +480,7 @@ fn a_filler_reports_what_it_holds_and_replaces_a_commit_held_under_another_base(
     assert_eq!(held["c2"].base, None);
     assert!(held["c2"].boundary);
     let reads = store.reader().connect()?;
-    assert_eq!(reads.search_messages("again", 10)?, ["c2"]);
+    assert_eq!(reads.search_messages("again")?, ["c2"]);
     filler.check_message_index()?;
     Ok(())
 }
@@ -497,7 +496,7 @@ fn trim_keeps_the_window_union_and_the_message_index_stays_valid() -> TestResult
     assert_eq!(filler.trim(&keep)?, 0, "a second trim deletes nothing");
 
     let reads = store.reader().connect()?;
-    assert_eq!(reads.search_messages("lexical", 10)?, ["c3"]);
+    assert_eq!(reads.search_messages("lexical")?, ["c3"]);
     assert!(reads.commit("c1")?.is_none());
     filler.check_message_index()?;
     let rows: i64 =
@@ -537,7 +536,7 @@ fn a_second_filler_is_refused_while_readers_read() -> TestResult {
     let second = HistoryStore::open(&location)?;
     assert!(second.filler()?.is_none(), "one filler at a time");
     let reads = second.reader().connect()?;
-    assert_eq!(reads.search_messages("fix", 10)?.len(), 2);
+    assert_eq!(reads.search_messages("fix")?.len(), 2);
     let refused = reads.connection().execute("DELETE FROM commits", []);
     assert!(refused.is_err(), "a read connection writes nothing");
     Ok(())
@@ -736,7 +735,7 @@ fn a_store_error_names_its_operation_and_the_drivers_text() -> TestResult {
     let reads = store.reader().connect()?;
 
     let refused = reads
-        .search_messages("\"unbalanced", 10)
+        .search_messages("\"unbalanced")
         .expect_err("a malformed full-text query refuses");
 
     let rendered = refused.to_string();
@@ -1061,12 +1060,12 @@ fn repository_scopes_share_the_database_and_isolate_history_search_trim_and_swee
     writer.check_message_index()?;
     other_writer.check_message_index()?;
     let read = first.reader().connect()?;
-    assert_eq!(read.search_messages("needle", 1)?, ["next"]);
-    assert!(read.search_messages("foreign", 10)?.is_empty());
+    assert_eq!(read.search_messages("needle")?, ["next", "same"]);
+    assert!(read.search_messages("foreign")?.is_empty());
     assert_eq!(read.chain_head()?.as_deref(), Some("next"));
     let other = second.reader();
     let other_read = other.connect()?;
-    assert_eq!(other_read.search_messages("needle", 1)?, ["same"]);
+    assert_eq!(other_read.search_messages("needle")?, ["same"]);
     assert_eq!(other_read.chain_head()?.as_deref(), Some("same"));
     let commit = other_read.commit("same")?.ok_or("foreign commit")?;
     assert_eq!(other_read.changed_paths(&commit, 10)?, ["foreign.rs"]);
@@ -1089,7 +1088,7 @@ fn repository_scopes_share_the_database_and_isolate_history_search_trim_and_swee
             .get::<_, String>(0))?,
         "keep"
     );
-    assert_eq!(read.search_messages("needle", 10)?, ["same"]);
+    assert_eq!(read.search_messages("needle")?, ["same"]);
     Ok(())
 }
 

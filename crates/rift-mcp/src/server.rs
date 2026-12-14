@@ -3176,13 +3176,10 @@ impl RiftMcp {
         }))
     }
 
-    /// The store's answer for `tree_revision` in both query phases, read as deep as
-    /// [`Self::fetch_limit`].
+    /// Every store match for `tree_revision` in both query phases.
     ///
-    /// The broad phase runs whenever the query has one, before anything knows whether
-    /// the precise answer will fill the candidate pool. The read layer fuses first and
-    /// uses these only when it comes up short, so a broad hit never displaces a precise
-    /// one; what the eager run costs is one more full-text query.
+    /// The broad phase runs whenever the query has one. Its matches follow precise
+    /// matches in the fused order.
     async fn read_store(
         &self,
         index: &SearchIndex,
@@ -3200,18 +3197,13 @@ impl RiftMcp {
             };
             let asked = query.clone();
             let path = path.cloned();
-            let limit = self.fetch_limit();
             self.blocking
                 .run("repository history query", move || {
                     let Some(snapshot) = view.second()? else {
                         return Ok(None);
                     };
-                    let rows = snapshot.search_history(
-                        &asked,
-                        QueryPhase::Precise,
-                        path.as_ref(),
-                        limit,
-                    )?;
+                    let rows =
+                        snapshot.search_history(&asked, QueryPhase::Precise, path.as_ref())?;
                     // The snapshot stays open only while a hit may still read its text.
                     Ok((!rows.is_empty()).then(|| Box::new((rows, snapshot))))
                 })
@@ -3401,14 +3393,6 @@ impl RiftMcp {
             after
         };
         Ok((searched, commit))
-    }
-
-    /// How deep the search index is read for one request: the same `results_max` bound
-    /// `ReadService::search`'s indexed lane already uses, so every lane merges into one
-    /// candidate pool bounded once, whatever the requested page size. A request's own
-    /// `limit` changes only how that one pool is paged, never how deep it is read.
-    fn fetch_limit(&self) -> u32 {
-        u32::try_from(self.limits.results_max()).unwrap_or(u32::MAX)
     }
 
     /// Runs one read against the tree the request names - the current
@@ -13059,7 +13043,7 @@ done
     }
 
     #[tokio::test]
-    async fn test_configured_read_and_lexical_bounds_reach_search_warnings() -> TestResult {
+    async fn test_search_pages_keep_every_collected_match() -> TestResult {
         let directory = tempfile::tempdir()?;
         for index in 0..3 {
             fs::write(
@@ -13074,11 +13058,22 @@ done
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let answer = search_after_population(&server, "beacon").await?;
-        assert_eq!(answer.results.len(), 2);
-        assert!(
-            answer
-                .warnings
-                .contains(&ReadWarning::ResultsTruncated { results_max: 2 })
+        assert_eq!(answer.results.len(), 6);
+        let symbols = answer
+            .results
+            .iter()
+            .filter(|hit| matches!(hit.hit, rift_protocol::read::SearchHitTarget::Symbol { .. }))
+            .count();
+        assert_eq!(symbols, 3);
+        let paths = answer
+            .results
+            .iter()
+            .filter_map(|hit| hit.path.as_ref())
+            .map(|path| path.0.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            paths,
+            std::collections::BTreeSet::from(["beacon_0.rs", "beacon_1.rs", "beacon_2.rs"])
         );
         Ok(())
     }
@@ -13626,8 +13621,7 @@ done
         Ok(())
     }
 
-    /// `fetch_limit` reads `results_max` whatever the requested `limit`, so `pages`
-    /// reflects the same candidate pool whatever page size the caller asks for: a `limit: 1` request
+    /// Every matched row reaches pagination, so a `limit: 1` request
     /// reports as many pages as the pool a `limit` wide enough to fit it all serves on one
     /// page.
     #[tokio::test]

@@ -246,7 +246,7 @@ fn a_long_message_and_many_paths_are_cut_and_the_hit_says_so() -> TestResult {
 }
 
 #[test]
-fn a_commit_search_past_the_results_bound_warns_results_truncated() -> TestResult {
+fn a_commit_search_retains_every_matching_commit() -> TestResult {
     let directory = three_commits()?;
     let folder = tempfile::tempdir()?;
     let history = HistoryConfiguration::default();
@@ -256,16 +256,19 @@ fn a_commit_search_past_the_results_bound_warns_results_truncated() -> TestResul
 
     let answer = service.search_commits(&commit_search("the")?)?;
 
-    assert_eq!(summaries(&answer), ["Fix the release notes"]);
     assert_eq!(
-        answer.warnings,
-        [ReadWarning::ResultsTruncated { results_max: 1 }]
+        summaries(&answer),
+        [
+            "Fix the release notes",
+            "Grow the beacon body",
+            "Introduce the beacon"
+        ]
     );
     Ok(())
 }
 
 #[test]
-fn a_commit_search_whose_every_term_phase_fills_the_bound_adds_no_broad_match() -> TestResult {
+fn a_commit_search_retains_broad_matches_after_precise_matches() -> TestResult {
     let directory = three_commits()?;
     let folder = tempfile::tempdir()?;
     let history = HistoryConfiguration::default();
@@ -273,14 +276,16 @@ fn a_commit_search_whose_every_term_phase_fills_the_bound_adds_no_broad_match() 
     let limits = WorkspaceIndexLimits::new(10_000, 1 << 20, 64 << 20, 64, 1)?;
     let service = service(directory.path(), limits, history, Some(&store))?;
 
-    // Two commits carry both terms, one past the bound of one, so the release notes
-    // commit carrying `the` alone is never read into the answer.
+    // Precise matches precede the release-notes commit carrying only `the`.
     let answer = service.search_commits(&commit_search("the beacon")?)?;
 
-    assert_eq!(summaries(&answer), ["Grow the beacon body"]);
     assert_eq!(
-        answer.warnings,
-        [ReadWarning::ResultsTruncated { results_max: 1 }]
+        summaries(&answer),
+        [
+            "Grow the beacon body",
+            "Introduce the beacon",
+            "Fix the release notes"
+        ]
     );
     Ok(())
 }
@@ -292,7 +297,7 @@ fn a_commit_trimmed_between_the_match_and_the_read_answers_no_hit() -> TestResul
     let history = HistoryConfiguration::default();
     let store = filled_store(directory.path(), folder.path(), &history)?;
     let reads = store.reader().connect()?;
-    let matched = reads.search_messages("release", 10)?;
+    let matched = reads.search_messages("release")?;
     let mut filler = store.filler()?.ok_or("no other filler runs")?;
     filler.trim(&std::collections::BTreeSet::new())?;
 

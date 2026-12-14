@@ -292,7 +292,7 @@ fn history_query() -> String {
                 SELECT 1 FROM served s
                 JOIN repo_lexical_documents c ON c.projection=s.lexical AND c.identity=n.identity
                 WHERE s.path=n.path)
-            ORDER BY n.rank,n.identity LIMIT ?4
+            ORDER BY n.rank,n.identity
         ), written AS MATERIALIZED (
             SELECT k.identity,w.position,EXISTS(
                 SELECT 1 FROM repo_history_versions v
@@ -317,14 +317,13 @@ fn history_query() -> String {
 
 impl RepositoryRead {
     /// Ranks symbol rows that retained commit generations hold and this snapshot does not
-    /// serve, best first, at most `limit` of them.
+    /// serve, best first.
     ///
     /// Matching rows group by identity, and the row of the newest generation that
     /// published one stands for the group. An identity this snapshot serves is left out.
     /// Each answer names the newest retained commit whose tree still held the
-    /// declaration, whether or not that version matches the query. The grouping, the limit
-    /// and the last revision run in the store, so a search reads at most `limit` rows out
-    /// of it.
+    /// declaration, whether or not that version matches the query. The store groups
+    /// every matching identity and selects its last revision.
     ///
     /// # Errors
     /// Returns an error for an unreadable index or invalid full-text expression.
@@ -333,7 +332,6 @@ impl RepositoryRead {
         query: &ParsedQuery,
         phase: QueryPhase,
         path: Option<&ProjectPath>,
-        limit: u32,
     ) -> Result<Vec<HistoryMatch>, RiftError> {
         if query.is_empty() {
             return Ok(Vec::new());
@@ -346,8 +344,7 @@ impl RepositoryRead {
                     params![
                         self.generation(),
                         query.render(phase),
-                        path.map(ProjectPath::as_str),
-                        i64::from(limit)
+                        path.map(ProjectPath::as_str)
                     ],
                     |row| {
                         let mut fields = FieldSet::EMPTY;

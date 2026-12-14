@@ -474,9 +474,9 @@ impl IdentifierRanking {
         self.best.is_empty()
     }
 
-    /// The ordered ranking, cut to `bound`.
+    /// Every matching identity in ranking order.
     #[must_use]
-    pub fn finish(self, bound: usize) -> Vec<RankedIdentity> {
+    pub fn finish(self) -> Vec<RankedIdentity> {
         let mut placed: Vec<(DocumentIdentity, Placement)> = self.best.into_iter().collect();
         placed.sort_by(|left, right| {
             left.1
@@ -485,7 +485,6 @@ impl IdentifierRanking {
                 .then(left.1.position.cmp(&right.1.position))
                 .then(left.0.cmp(&right.0))
         });
-        placed.truncate(bound);
         placed
             .into_iter()
             .map(|(identity, placement)| {
@@ -497,8 +496,8 @@ impl IdentifierRanking {
 
     /// The ordered ranking as one fusion input.
     #[must_use]
-    pub fn into_input(self, bound: usize) -> RankingInput {
-        RankingInput::new(RankingInputKind::Identifier, self.finish(bound))
+    pub fn into_input(self) -> RankingInput {
+        RankingInput::new(RankingInputKind::Identifier, self.finish())
     }
 }
 
@@ -738,7 +737,7 @@ mod tests {
                     identifier_match(candidate.text(), name, name).expect("the identifier matches");
                 ranking.observe_match(identity(name), candidate.position(), matched);
             }
-            assert_eq!(ranking.finish(1)[0].identity().as_str(), spelling);
+            assert_eq!(ranking.finish()[0].identity().as_str(), spelling);
         }
     }
 
@@ -864,7 +863,7 @@ mod tests {
         let fallback = identifier_match("SearchHit", "SEARCHHIT", "SEARCHHIT")
             .expect("the identifier matches");
         ranking.observe_match(identity("earlier"), 0, fallback);
-        assert_eq!(ranking.finish(1)[0].identity().as_str(), "later");
+        assert_eq!(ranking.finish()[0].identity().as_str(), "later");
     }
 
     #[test]
@@ -975,7 +974,7 @@ mod tests {
             &candidates[0],
         );
         let ordered: Vec<String> = ranking
-            .finish(10)
+            .finish()
             .into_iter()
             .map(|entry| entry.identity().as_str().to_owned())
             .collect();
@@ -996,14 +995,14 @@ mod tests {
             IdentifierMatchClass::NameExact,
             &candidates[0],
         );
-        let finished = ranking.finish(10);
+        let finished = ranking.finish();
         assert_eq!(finished.len(), 1);
         assert!(finished[0].fields().holds(SearchableField::Name));
         assert!(finished[0].fields().holds(SearchableField::QualifiedName));
     }
 
     #[test]
-    fn test_a_ranking_cuts_to_its_bound() {
+    fn test_a_ranking_retains_every_identity() {
         let candidates = identifier_candidates("AlphaOne");
         let mut ranking = IdentifierRanking::new();
         for index in 0..5 {
@@ -1013,7 +1012,7 @@ mod tests {
                 &candidates[0],
             );
         }
-        assert_eq!(ranking.finish(2).len(), 2);
+        assert_eq!(ranking.finish().len(), 5);
     }
 
     #[test]

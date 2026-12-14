@@ -3292,7 +3292,7 @@ mod tests {
                         revision: None,
                         inputs: rift_server::SearchCandidateInputs::default(),
                         ranking: rift_protocol::configuration::RankingConfiguration::default(),
-                        results_max: 100,
+
                         global: None,
                     };
                     Ok(CallToolResult::structured(
