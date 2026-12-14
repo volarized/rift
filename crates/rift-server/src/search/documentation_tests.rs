@@ -61,7 +61,7 @@ async fn answer(
 ) -> TestResult<StoreAnswer> {
     let query = ParsedQuery::parse(query)?;
     let RevisionScoped::Matched(precise) = store
-        .rank(service.tree_revision(), &query, QueryPhase::Precise, 100)
+        .rank(service.tree_revision(), &query, QueryPhase::Precise)
         .await?
     else {
         return Err("matching revision required".into());

@@ -29,18 +29,13 @@ use rift_ranking::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoreRanking {
     inputs: Vec<RankingInput>,
-    lexical_truncated_at: Option<u32>,
 }
 
 impl StoreRanking {
-    /// Names the inputs one phase produced and the bound the full-text ranking
-    /// stopped at.
+    /// Names the inputs one phase produced.
     #[must_use]
-    pub const fn new(inputs: Vec<RankingInput>, lexical_truncated_at: Option<u32>) -> Self {
-        Self {
-            inputs,
-            lexical_truncated_at,
-        }
+    pub const fn new(inputs: Vec<RankingInput>) -> Self {
+        Self { inputs }
     }
 
     /// The inputs, in the order the store ran them.
@@ -53,13 +48,6 @@ impl StoreRanking {
     #[must_use]
     pub fn into_inputs(self) -> Vec<RankingInput> {
         self.inputs
-    }
-
-    /// The bound the full-text ranking stopped at while its store held a
-    /// match past it, or `None` when it ranked every match.
-    #[must_use]
-    pub const fn lexical_truncated_at(&self) -> Option<u32> {
-        self.lexical_truncated_at
     }
 }
 
@@ -261,10 +249,8 @@ impl SearchIndex {
         tree_revision: &str,
         query: &ParsedQuery,
         phase: QueryPhase,
-        limit: u32,
     ) -> Result<RevisionScoped<StoreRanking>, RiftError> {
-        self.rank_with_path(tree_revision, query, phase, limit, None)
-            .await
+        self.rank_with_path(tree_revision, query, phase, None).await
     }
 
     /// Ranks the lexical store within an exact project path when supplied.
@@ -277,13 +263,12 @@ impl SearchIndex {
         tree_revision: &str,
         query: &ParsedQuery,
         phase: QueryPhase,
-        limit: u32,
         path: Option<&ProjectPath>,
     ) -> Result<RevisionScoped<StoreRanking>, RiftError> {
         Ok(
             match self
                 .lexical
-                .search_with_path(tree_revision, query, phase, limit, path)
+                .search_with_path(tree_revision, query, phase, path)
                 .await?
             {
                 RevisionScoped::Matched(lexical) => {
@@ -299,10 +284,9 @@ impl SearchIndex {
     #[must_use]
     pub fn rank_with_lexical(query: &ParsedQuery, lexical: LexicalRanking) -> StoreRanking {
         if query.is_empty() {
-            return StoreRanking::new(Vec::new(), None);
+            return StoreRanking::new(Vec::new());
         }
-        let lexical_truncated_at = lexical.truncated_at();
-        StoreRanking::new(vec![lexical.into_input()], lexical_truncated_at)
+        StoreRanking::new(vec![lexical.into_input()])
     }
 
     /// How many file rows the lexical tier holds for `tree_revision`, and how many of them
@@ -392,7 +376,7 @@ mod store_error_tests {
 
     /// The bound one document crosses, so the refusal carries limit evidence.
     fn one_unit_limits() -> LexicalIndexLimits {
-        LexicalIndexLimits::new(1, 1 << 20, 32, 4, 1_000)
+        LexicalIndexLimits::new(1, 1 << 20, 4, 1_000)
     }
 
     /// One symbol document, named and carrying its signature.

@@ -60,9 +60,8 @@ async fn phase(
     query: &ParsedQuery,
     phase: QueryPhase,
 ) -> TestResult<Vec<RankingInput>> {
-    let RevisionScoped::Matched(ranking) = store
-        .rank(service.tree_revision(), query, phase, 1_000)
-        .await?
+    let RevisionScoped::Matched(ranking) =
+        store.rank(service.tree_revision(), query, phase).await?
     else {
         return Err("the store holds the published revision".into());
     };

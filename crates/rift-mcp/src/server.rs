@@ -404,7 +404,6 @@ fn lexical_index_limits(search: &SearchConfiguration) -> LexicalIndexLimits {
     LexicalIndexLimits::new(
         LexicalIndexLimits::accepted_units_max(search.lexical.units_max),
         u32::try_from(search.lexical.max_content.bytes()).unwrap_or(u32::MAX),
-        u32::try_from(search.lexical.max_matches).unwrap_or(u32::MAX),
         pool_slots,
         busy_timeout_ms,
     )
@@ -1165,7 +1164,6 @@ impl HistoryRead {
 struct PhasedRanking {
     precise: Vec<RankingInput>,
     broad: Vec<RankingInput>,
-    lexical_truncated_at: Option<u32>,
     /// The document frequencies a body match scores declarations with, read beside the
     /// ranking; absent for a query carrying no term.
     file_rows: Option<FileRowFrequencies>,
@@ -1230,9 +1228,7 @@ impl SearchRanking {
 /// Nothing means the store has moved past the captured tree to a newer publication, which
 /// asks the request to capture the publication the store already answers for. A store
 /// that does not hold the captured tree while the lane is still committing it, or after
-/// the lane missed a commit, ranks nothing and says which, naming the revision. A ranking
-/// the lexical store cut at its bound carries that cut as a warning, since hits past the
-/// bound never reach a page.
+/// the lane missed a commit, ranks nothing and says which, naming the revision.
 fn ranking_of(
     searched: RevisionScoped<PhasedRanking>,
     tree_revision: &str,
@@ -1241,11 +1237,6 @@ fn ranking_of(
 ) -> Option<SearchRanking> {
     match (searched, commit_state) {
         (RevisionScoped::Matched(phased), _) => {
-            let warnings = phased
-                .lexical_truncated_at
-                .map(lexical_truncated)
-                .into_iter()
-                .collect();
             let answer = StoreAnswer::new(phased.precise, phased.broad, weights)
                 .with_file_rows(phased.file_rows);
             Some(SearchRanking {
@@ -1253,7 +1244,7 @@ fn ranking_of(
                     Some(history) => answer.with_history(history.0, history.1),
                     None => answer,
                 },
-                warnings,
+                warnings: Vec::new(),
                 lexical_commit_pending: false,
             })
         }
@@ -1534,14 +1525,6 @@ impl From<RiftError> for StoreReadFailure {
 const STORE_CONNECTION_UNAVAILABLE: &str = "the workspace search database handed this request no connection: every one of its \
      `[search] pool_slots` stayed in use past `[search] busy_timeout`, so the answer was \
      ranked by identifier matching alone; a resent request reads the store again";
-
-/// The warning a lexical ranking cut at `matches_max` carries: hits past that bound never
-/// reach a page, so the caller narrows `query` rather than paging on.
-fn lexical_truncated(matches_max: u32) -> ReadWarning {
-    ReadWarning::LexicalRankingTruncated {
-        matches_max: u64::from(matches_max),
-    }
-}
 
 /// Proves the path matcher can select at most one physical path for lexical ranking.
 fn exact_lexical_path(params: &SearchParams) -> Option<rift_core::ProjectPath> {
@@ -3217,7 +3200,7 @@ impl RiftMcp {
             };
             let asked = query.clone();
             let path = path.cloned();
-            let limit = self.fetch_limit().min(index.lexical_limits().matches_max());
+            let limit = self.fetch_limit();
             self.blocking
                 .run("repository history query", move || {
                     let Some(snapshot) = view.second()? else {
@@ -3271,14 +3254,7 @@ impl RiftMcp {
                 _ => RevisionScoped::NoRevision,
             });
         };
-        // The precise phase alone can already fill the pool, and the read layer would
-        // then never read a widened answer. Asking for one costs a full-text query the
-        // answer cannot use.
-        let filled = precise.inputs().iter().any(|input| {
-            input.order().len() >= usize::try_from(self.fetch_limit()).unwrap_or(usize::MAX)
-        });
-        let mut lexical_truncated_at = precise.lexical_truncated_at();
-        let broad = if query.has_broad_phase() && !filled {
+        let broad = if query.has_broad_phase() {
             match self
                 .run_phase(
                     index,
@@ -3289,13 +3265,7 @@ impl RiftMcp {
                 )
                 .await?
             {
-                RevisionScoped::Matched(broad) => {
-                    if path.is_some() {
-                        lexical_truncated_at =
-                            lexical_truncated_at.or(broad.lexical_truncated_at());
-                    }
-                    broad.into_inputs()
-                }
+                RevisionScoped::Matched(broad) => broad.into_inputs(),
                 _ => Vec::new(),
             }
         } else {
@@ -3305,7 +3275,6 @@ impl RiftMcp {
             .file_rows(index, tree_revision, query, generation)
             .await?;
         Ok(RevisionScoped::Matched(PhasedRanking {
-            lexical_truncated_at,
             precise: precise.into_inputs(),
             broad,
             file_rows,
@@ -3373,11 +3342,10 @@ impl RiftMcp {
         if let Some(view) = generation.cloned() {
             let asked = query.clone();
             let path = path.cloned();
-            let limit = self.fetch_limit().min(index.lexical_limits().matches_max());
             let lexical = self
                 .blocking
                 .run("repository lexical query", move || {
-                    view.search_lexical(&asked, phase, path.as_ref(), limit)
+                    view.search_lexical(&asked, phase, path.as_ref())
                 })
                 .await
                 .map_err(StoreReadFailure::from)?;
@@ -3386,7 +3354,7 @@ impl RiftMcp {
             )));
         }
         index
-            .rank_with_path(tree_revision, query, phase, self.fetch_limit(), path)
+            .rank_with_path(tree_revision, query, phase, path)
             .await
             .map_err(StoreReadFailure::from)
     }
@@ -13020,7 +12988,7 @@ done
         use rift_protocol::configuration::WorkspaceConfiguration;
 
         let document = "[source]\ndirectory_depth = 1\n[search]\nresults = 2\nsymbol_alternatives_work = 140\nsymbol_alternatives_lowercase_work = 24\n\
-                        [search.lexical]\nmax_content = \"2kb\"\nmax_matches = 3\n\
+                        [search.lexical]\nmax_content = \"2kb\"\n\
                         max_documentation = \"4kb\"\n";
         let accepted = accept_configuration::<WorkspaceConfiguration>(
             Some(document),
@@ -13032,7 +13000,6 @@ done
             .expect("validated collection configuration");
         let lexical = super::lexical_index_limits(&accepted.configuration().search);
         assert_eq!(lexical.unit_bytes_max(), 2 << 10);
-        assert_eq!(lexical.matches_max(), 3);
         assert_eq!(lexical.documentation_bytes_max(), 4 << 10);
 
         let directory = tempfile::tempdir()?;
@@ -13060,7 +13027,6 @@ done
             ("RIFT_SEARCH_SYMBOL_ALTERNATIVES_WORK", "327"),
             ("RIFT_SEARCH_SYMBOL_ALTERNATIVES_LOWERCASE_WORK", "12"),
             ("RIFT_SEARCH_LEXICAL_MAX_CONTENT", "8kb"),
-            ("RIFT_SEARCH_LEXICAL_MAX_MATCHES", "5"),
             ("RIFT_SEARCH_LEXICAL_MAX_DOCUMENTATION", "16kb"),
         ]);
         let accepted =
@@ -13071,7 +13037,6 @@ done
             .expect("validated collection configuration");
         let lexical = super::lexical_index_limits(&accepted.configuration().search);
         assert_eq!(lexical.unit_bytes_max(), 8 << 10);
-        assert_eq!(lexical.matches_max(), 5);
         assert_eq!(lexical.documentation_bytes_max(), 16 << 10);
         let before = configuration.clone();
         configuration.accepted = Ok(accepted.configuration().clone());
@@ -13104,7 +13069,7 @@ done
         }
         super::hermetic_workspace(
             directory.path(),
-            "[search]\nresults = 2\n[search.lexical]\nmax_matches = 2\n",
+            "[search]\nresults = 2\n[search.lexical]\n",
         )?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
@@ -13114,11 +13079,6 @@ done
             answer
                 .warnings
                 .contains(&ReadWarning::ResultsTruncated { results_max: 2 })
-        );
-        assert!(
-            answer
-                .warnings
-                .contains(&ReadWarning::LexicalRankingTruncated { matches_max: 2 })
         );
         Ok(())
     }
@@ -13135,11 +13095,6 @@ done
                 "RIFT_SEARCH_LEXICAL_MAX_CONTENT",
                 "1b",
                 "search.lexical.max_content",
-            ),
-            (
-                "RIFT_SEARCH_LEXICAL_MAX_MATCHES",
-                "1000001",
-                "search.lexical.max_matches",
             ),
             (
                 "RIFT_SEARCH_LEXICAL_MAX_DOCUMENTATION",
@@ -13199,7 +13154,6 @@ done
         super::PhasedRanking {
             precise: Vec::new(),
             broad: Vec::new(),
-            lexical_truncated_at: None,
             file_rows: None,
             history: None,
         }
@@ -13313,25 +13267,6 @@ done
             Vec::new(),
             "a matched store's rows answer whatever the lane still holds"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn a_matched_store_cut_at_its_bound_carries_the_truncation_warning() -> TestResult {
-        let ranking = super::ranking_of(
-            RevisionScoped::Matched(super::PhasedRanking {
-                lexical_truncated_at: Some(1_000),
-                ..phased()
-            }),
-            "bbbbbbbb",
-            LexicalCommitState::Settled,
-            shipped_weights(),
-        )
-        .ok_or("a matched store ranks")?;
-        let warnings = serde_json::to_value(&ranking.warnings)?;
-        assert_eq!(warnings[0]["code"], json!("lexical_ranking_truncated"));
-        assert_eq!(warnings[0]["matches_max"], json!(1_000));
-        assert_eq!(warnings[1], json!(null), "exactly one warning is raised");
         Ok(())
     }
 
@@ -13564,44 +13499,6 @@ done
         Ok(())
     }
 
-    /// The lexical store ranks at most `matches_max` units for one request. A workspace
-    /// whose matches exceed that bound carries the cut as a warning naming the bound; the
-    /// same workspace answers a query under the bound with no such warning.
-    #[tokio::test]
-    async fn search_past_the_lexical_bound_carries_the_truncation_warning() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let matches_max = rift_index::LexicalIndexLimits::default().matches_max();
-        for index in 0..=matches_max {
-            let beacon = directory.path().join(format!("beacon_{index}.rs"));
-            fs::write(beacon, "pub fn beacon() {}\n")?;
-        }
-        fs::write(directory.path().join("lantern.rs"), "pub fn lantern() {}\n")?;
-        super::hermetic_workspace(directory.path(), "")?;
-        let server =
-            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-
-        let cut = search_after_population(&server, "beacon").await?;
-        assert!(
-            cut.warnings
-                .contains(&ReadWarning::LexicalRankingTruncated {
-                    matches_max: u64::from(matches_max),
-                }),
-            "one match past the bound must carry the cut: {:?}",
-            cut.warnings
-        );
-
-        let whole = search_after_population(&server, "lantern").await?;
-        assert!(
-            !whole
-                .warnings
-                .iter()
-                .any(|warning| matches!(warning, ReadWarning::LexicalRankingTruncated { .. })),
-            "a ranking under the bound is not cut: {:?}",
-            whole.warnings
-        );
-        Ok(())
-    }
-
     /// One `:paths` selection of the lexical bound case, with the rows it may answer.
     struct LexicalCase<'case> {
         terms: &'case str,
@@ -13628,18 +13525,18 @@ done
         ] {
             fs::write(root.join(path), source)?;
         }
-        super::hermetic_workspace(root, "[search.lexical]\nmax_matches = 2\n")?;
+        super::hermetic_workspace(root, "[search.lexical]\n")?;
         let server = RiftMcp::build_settled(root, WorkspaceIndexLimits::default()).await?;
         search_after_population(&server, "beacon").await?;
 
-        let query = |terms: &str, selector: &str| {
+        let query = |terms: &str, selector: &str, page, revision| {
             server.search_query(Parameters(QueryParams {
                 include: rift_protocol::query::QueryInclude::default(),
                 language: QueryLanguage::Sparql,
-                page: 1, max_results: 10, revision: None,
+                page, max_results: 2, revision,
                 query: format!(
                     "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> \
-                     SELECT ?path {{ SERVICE :search {{ ?hit :query '{terms}'; :target 'symbol'; {selector} :path ?path }} }}"
+                     SELECT ?hit ?path {{ SERVICE :search {{ ?hit :query '{terms}'; :target 'symbol'; {selector} :path ?path }} }} ORDER BY ?hit"
                 ),
             }))
         };
@@ -13653,16 +13550,13 @@ done
                 "witness.rs",
             ),
         ] {
-            let answer = serde_json::to_value(query("beacon", selector).await?.0)?;
+            let answer = serde_json::to_value(query("beacon", selector, 1, None).await?.0)?;
             let rows = answer["answer"]["bindings"]
                 .as_array()
                 .ok_or_else(|| format!("complete bindings expected: {answer}"))?;
             assert_eq!(rows.len(), 1, "{answer}");
             assert_eq!(rows[0]["path"]["value"], path, "{answer}");
         }
-        // D37 (#713): a lexical ranking cut at `max_matches` is a producer bound, so the
-        // graph evaluates over the rows the producer returned and the answer carries no
-        // warning for the cut.
         let crowded = r#":paths '{"include":["src/crowded.rs"]}'^^rdf:JSON;"#;
         let cases = [
             LexicalCase {
@@ -13697,27 +13591,36 @@ done
             rows: rows_expected,
         } in cases
         {
-            let answer = serde_json::to_value(query(terms, selector).await?.0)?;
-            assert_ne!(answer["outcome"], "unavailable", "{answer}");
-            assert!(
-                answer["warnings"]
+            let mut rows = Vec::new();
+            let mut page = 1;
+            let mut revision = None;
+            loop {
+                let answer =
+                    serde_json::to_value(query(terms, selector, page, revision.clone()).await?.0)?;
+                assert_ne!(answer["outcome"], "unavailable", "{answer}");
+                let bindings = answer["answer"]["bindings"]
                     .as_array()
-                    .is_none_or(|warnings| !warnings
-                        .iter()
-                        .any(|warning| warning["code"] == "lexical_ranking_truncated")),
-                "{answer}"
-            );
-            let rows = answer["answer"]["bindings"]
-                .as_array()
-                .ok_or_else(|| format!("bindings expected: {answer}"))?;
-            assert!(!rows.is_empty(), "{answer}");
+                    .ok_or_else(|| format!("bindings expected: {answer}"))?;
+                assert!(bindings.len() <= 2, "{answer}");
+                rows.extend(bindings.iter().cloned());
+                revision = serde_json::from_value(answer["revision"].clone())?;
+                if page == answer["pagination"]["pages"].as_u64().ok_or("page count")? {
+                    assert_eq!(
+                        rows.len() as u64,
+                        answer["pagination"]["total"].as_u64().ok_or("total")?
+                    );
+                    break;
+                }
+                page += 1;
+            }
+            assert!(!rows.is_empty());
             assert!(
                 rows.iter()
                     .all(|row| row["path"]["value"].as_str().is_some_and(selected)),
-                "{answer}"
+                "{rows:?}"
             );
             if let Some(expected) = rows_expected {
-                assert_eq!(rows.len(), expected, "{answer}");
+                assert_eq!(rows.len(), expected);
             }
         }
         Ok(())

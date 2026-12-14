@@ -2105,7 +2105,7 @@ mod tests {
         query: &ParsedQuery,
         phase: QueryPhase,
     ) -> TestResult<Vec<RankingInput>> {
-        let ranked = store.rank(revision, query, phase, 32).await?;
+        let ranked = store.rank(revision, query, phase).await?;
         let RevisionScoped::Matched(ranking) = ranked else {
             return Err("the store must hold the revision it was just stamped with".into());
         };

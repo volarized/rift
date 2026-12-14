@@ -640,10 +640,7 @@ async fn the_stored_corpus_ranks_a_term_by_the_weight_of_its_column() -> TestRes
     let directory = TempDir::new()?;
     let store = stored(&column_carriers()?, directory.path()).await?;
     let parsed = ParsedQuery::parse("beacon")?;
-    let ranking = match store
-        .search("corpus", &parsed, QueryPhase::Precise, 20)
-        .await?
-    {
+    let ranking = match store.search("corpus", &parsed, QueryPhase::Precise).await? {
         RevisionScoped::Matched(ranking) => ranking,
         other => return Err(format!("the store must hold the corpus: {other:?}").into()),
     };

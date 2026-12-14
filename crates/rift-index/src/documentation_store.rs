@@ -1092,7 +1092,6 @@ mod tests {
                 "tree-old",
                 &ParsedQuery::parse("oldquartzterm")?,
                 QueryPhase::Precise,
-                10,
             )
             .await?
         else {
@@ -1104,7 +1103,6 @@ mod tests {
                 "tree-old",
                 &ParsedQuery::parse("newquartzterm")?,
                 QueryPhase::Precise,
-                10,
             )
             .await?
         else {

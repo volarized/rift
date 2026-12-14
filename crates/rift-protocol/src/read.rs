@@ -1479,12 +1479,7 @@ pub enum ReadWarning {
         /// parsed query.
         terms_max: u64,
     },
-    /// The lexical ranking stopped at `matches_max` units; hits past it never reached the
-    /// page, whatever `paths` selects. Narrow `query`.
-    LexicalRankingTruncated {
-        /// Units the ranking stopped at: the server's bound on one lexical ranking.
-        matches_max: u64,
-    },
+
     /// The server reached `results_max`, its result bound, before ordering and paging:
     /// what the bound cut never reaches any page, and `pages` counts only what fit.
     /// The bound cuts the ranked candidates and the hit set alike. The warning means the
@@ -4092,15 +4087,6 @@ mod tests {
         assert_eq!(parsed, warning);
     }
 
-    #[test]
-    fn the_lexical_truncation_warning_round_trips_under_its_code_tag() {
-        let warning = ReadWarning::LexicalRankingTruncated { matches_max: 1_000 };
-        let wire = json!({ "code": "lexical_ranking_truncated", "matches_max": 1_000 });
-        assert_eq!(serde_json::to_value(&warning).expect("serialize"), wire);
-        let parsed: ReadWarning = serde_json::from_value(wire).expect("deserialize");
-        assert_eq!(parsed, warning);
-    }
-
     /// An empty kind list is omitted, so absence is the signal a caller reads.
     #[test]
     fn the_edge_coverage_warning_omits_an_empty_kind_list() {
@@ -4232,7 +4218,6 @@ mod tests {
             "stale_index",
             "lexical_ranking_unavailable",
             "query_narrowed",
-            "lexical_ranking_truncated",
             "results_truncated",
             "pattern_matches_truncated",
             "pattern_index_preparing",

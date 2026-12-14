@@ -14,7 +14,7 @@ type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 type Fallible<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn lexical_limits() -> LexicalIndexLimits {
-    LexicalIndexLimits::new(64, 1 << 20, 32, 4, 1_000)
+    LexicalIndexLimits::new(64, 1 << 20, 4, 1_000)
 }
 
 /// One symbol document carrying a declaration name and its signature.
@@ -75,9 +75,8 @@ async fn a_ranking_carries_the_full_text_input_and_an_empty_query_carries_none()
     index.replace_lexical(&documents, REVISION).await?;
 
     let query = ParsedQuery::parse("parse_config")?;
-    let RevisionScoped::Matched(ranking) = index
-        .rank(REVISION, &query, QueryPhase::Precise, 10)
-        .await?
+    let RevisionScoped::Matched(ranking) =
+        index.rank(REVISION, &query, QueryPhase::Precise).await?
     else {
         return Err("the stamped tree must answer".into());
     };
@@ -89,9 +88,8 @@ async fn a_ranking_carries_the_full_text_input_and_an_empty_query_carries_none()
     assert_eq!(kinds, vec![RankingInputKind::Lexical]);
 
     let empty = ParsedQuery::parse("-- ...")?;
-    let RevisionScoped::Matched(ranking) = index
-        .rank(REVISION, &empty, QueryPhase::Precise, 10)
-        .await?
+    let RevisionScoped::Matched(ranking) =
+        index.rank(REVISION, &empty, QueryPhase::Precise).await?
     else {
         return Err("the stamped tree must answer".into());
     };

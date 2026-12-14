@@ -12501,7 +12501,7 @@ pub(crate) mod tests {
             Some(published.reads.tree_revision()),
             "the commit must succeed and stamp the published tree revision, not merely warn"
         );
-        let ranked = ranked_at(&index, published.reads.tree_revision(), "word", 64).await?;
+        let ranked = ranked_at(&index, published.reads.tree_revision(), "word").await?;
         for unit in units.iter().filter(|unit| names_guide(unit)) {
             assert!(
                 ranked.iter().any(|one| one == unit.identity()),
@@ -12562,7 +12562,7 @@ pub(crate) mod tests {
             "the commit stamps the tree revision the candidate answers under"
         );
         assert!(
-            !ranked_at(&index, published.reads.tree_revision(), "beacon", 8)
+            !ranked_at(&index, published.reads.tree_revision(), "beacon")
                 .await?
                 .is_empty(),
             "the commit leaves the published unit set searchable"
@@ -12965,20 +12965,12 @@ pub(crate) mod tests {
             Some(revision.as_str())
         );
         assert!(
-            !ranked_at(&index, &revision, "secondgamma", 8)
+            !ranked_at(&index, &revision, "secondgamma")
                 .await?
                 .is_empty()
         );
-        assert!(
-            ranked_at(&index, &revision, "firstbeta", 8)
-                .await?
-                .is_empty()
-        );
-        assert!(
-            !ranked_at(&index, &revision, "keptalpha", 8)
-                .await?
-                .is_empty()
-        );
+        assert!(ranked_at(&index, &revision, "firstbeta").await?.is_empty());
+        assert!(!ranked_at(&index, &revision, "keptalpha").await?.is_empty());
         cancellation.cancel();
         ended_within_bound(&lane).await?;
         Ok(())
@@ -12994,7 +12986,6 @@ pub(crate) mod tests {
         let lexical = LexicalIndexLimits::new(
             defaults.units_max(),
             unit_bytes_max,
-            defaults.matches_max(),
             defaults.pool_slots(),
             defaults.busy_timeout_ms(),
         );
@@ -13118,12 +13109,12 @@ pub(crate) mod tests {
             Some(published.reads.tree_revision()),
             "the commit publishes the rest of the set under the tree revision"
         );
-        let ranked = ranked_at(&index, published.reads.tree_revision(), "beacon", 8).await?;
+        let ranked = ranked_at(&index, published.reads.tree_revision(), "beacon").await?;
         assert!(
             !ranked.is_empty(),
             "the sibling declaration stays searchable"
         );
-        let blob = ranked_at(&index, published.reads.tree_revision(), "BLOB", 8).await?;
+        let blob = ranked_at(&index, published.reads.tree_revision(), "BLOB").await?;
         assert_eq!(
             blob.iter()
                 .map(DocumentIdentity::as_str)
@@ -13203,19 +13194,19 @@ pub(crate) mod tests {
             "the change commit stamps the revision its candidate answers under"
         );
         assert!(
-            !ranked_at(&index, second.reads.tree_revision(), "secondgamma", 8)
+            !ranked_at(&index, second.reads.tree_revision(), "secondgamma")
                 .await?
                 .is_empty(),
             "the changed path's new units are searchable"
         );
         assert!(
-            ranked_at(&index, second.reads.tree_revision(), "firstbeta", 8)
+            ranked_at(&index, second.reads.tree_revision(), "firstbeta")
                 .await?
                 .is_empty(),
             "the changed path's previous units are gone"
         );
         assert!(
-            !ranked_at(&index, second.reads.tree_revision(), "keptalpha", 8)
+            !ranked_at(&index, second.reads.tree_revision(), "keptalpha")
                 .await?
                 .is_empty(),
             "a path the change set never named keeps its units"
@@ -13525,7 +13516,7 @@ pub(crate) mod tests {
         double.release_one();
         stamped_within_bound(&index, current.reads.tree_revision()).await?;
         assert!(
-            !ranked_at(&index, current.reads.tree_revision(), "secondgamma", 8)
+            !ranked_at(&index, current.reads.tree_revision(), "secondgamma")
                 .await?
                 .is_empty(),
             "the published tree's units are searchable once the transaction lands"
@@ -13917,11 +13908,7 @@ pub(crate) mod tests {
         );
         assert_eq!(**last, revision, "the last part stamps the publication");
         for declaration in ["alphaone", "betatwo", "gammathree"] {
-            assert!(
-                !ranked_at(&index, &revision, declaration, 8)
-                    .await?
-                    .is_empty()
-            );
+            assert!(!ranked_at(&index, &revision, declaration).await?.is_empty());
         }
         cancellation.cancel();
         ended_within_bound(&lane).await?;
@@ -14002,11 +13989,7 @@ pub(crate) mod tests {
             Some(revision.as_str())
         );
         for declaration in ["alphaone", "betatwo", "gammathree"] {
-            assert!(
-                !ranked_at(&index, &revision, declaration, 8)
-                    .await?
-                    .is_empty()
-            );
+            assert!(!ranked_at(&index, &revision, declaration).await?.is_empty());
         }
         cancellation.cancel();
         Ok(())
@@ -14359,7 +14342,7 @@ pub(crate) mod tests {
         let current = Arc::clone(&state.read().await.current);
         stamped_within_bound(&index, current.reads.tree_revision()).await?;
         assert!(
-            !ranked_at(&index, current.reads.tree_revision(), "secondgamma", 8)
+            !ranked_at(&index, current.reads.tree_revision(), "secondgamma")
                 .await?
                 .is_empty(),
             "the published tree's units are searchable once the lane's transaction lands"
@@ -14536,11 +14519,10 @@ pub(crate) mod tests {
         index: &SearchIndex,
         tree_revision: &str,
         query: &str,
-        limit: u32,
     ) -> TestResult<Vec<DocumentIdentity>> {
         let parsed = ParsedQuery::parse(query)?;
         let ranking = index
-            .rank(tree_revision, &parsed, QueryPhase::Precise, limit)
+            .rank(tree_revision, &parsed, QueryPhase::Precise)
             .await?;
         match ranking {
             RevisionScoped::Matched(ranking) => Ok(ranking
@@ -14579,7 +14561,7 @@ pub(crate) mod tests {
         )
         .await?;
         let revision = published.reads.tree_revision();
-        let before = ranked_at(&index, revision, "beacon", 8).await?;
+        let before = ranked_at(&index, revision, "beacon").await?;
         assert!(
             !before.is_empty(),
             "the lexical lane must publish the declaration"
@@ -14587,7 +14569,7 @@ pub(crate) mod tests {
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
         super::populate_search(&published, false);
         assert_eq!(index.tree_revision().await?.as_deref(), Some(revision));
-        assert_eq!(ranked_at(&index, revision, "beacon", 8).await?, before);
+        assert_eq!(ranked_at(&index, revision, "beacon").await?, before);
         let records = drain.queued_records();
         let warning = records
             .iter()

@@ -3102,8 +3102,6 @@ pub struct ReadWarning {
     /// Terms and quoted phrases the query was cut to: the server's bound on one
     /// parsed query.
     pub terms_max: Option<u64>,
-    /// Units the ranking stopped at: the server's bound on one lexical ranking.
-    pub matches_max: Option<u64>,
     /// The bound the read stopped at: the server's limit on both the candidates one
     /// read ranks and the hits it returns.
     pub results_max: Option<u64>,

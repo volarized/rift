@@ -120,7 +120,6 @@ fn is_producer_bound(warning: &ReadWarning) -> bool {
     matches!(
         warning,
         ReadWarning::ResultsTruncated { .. }
-            | ReadWarning::LexicalRankingTruncated { .. }
             | ReadWarning::PatternMatchesTruncated { .. }
             | ReadWarning::QueryNarrowed { .. }
             | ReadWarning::ChangeTruncated { .. }
@@ -235,7 +234,7 @@ mod tests {
             retrieval_coverage(
                 &[
                     preparing.clone(),
-                    ReadWarning::LexicalRankingTruncated { matches_max: 1 }
+                    ReadWarning::ResultsTruncated { results_max: 1 }
                 ],
                 true,
             ),
@@ -252,7 +251,6 @@ mod tests {
     fn producer_omission_refuses_search() {
         for bound in [
             ReadWarning::ResultsTruncated { results_max: 1000 },
-            ReadWarning::LexicalRankingTruncated { matches_max: 1000 },
             ReadWarning::QueryNarrowed { terms_max: 4 },
         ] {
             let mut page = page_of(1, 1, 1);
@@ -334,7 +332,7 @@ mod tests {
             assert_eq!(
                 retrieval_coverage(
                     &[
-                        ReadWarning::LexicalRankingTruncated { matches_max: 1 },
+                        ReadWarning::ResultsTruncated { results_max: 1 },
                         failed.clone()
                     ],
                     true,

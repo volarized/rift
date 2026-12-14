@@ -39,10 +39,9 @@ impl RepositoryView {
         query: &ParsedQuery,
         phase: QueryPhase,
         path: Option<&ProjectPath>,
-        limit: u32,
     ) -> Result<LexicalRanking, RiftError> {
         self.pin_generation(generation)?
-            .search_lexical(query, phase, path, limit)
+            .search_lexical(query, phase, path)
     }
 
     /// Counts visible file rows and their exact vocabulary entries in a historical generation.
@@ -68,7 +67,6 @@ impl RepositoryRead {
         query: &ParsedQuery,
         phase: QueryPhase,
         path: Option<&ProjectPath>,
-        limit: u32,
     ) -> Result<LexicalRanking, RiftError> {
         let rows = self.read("search generation lexical rows", |db| {
             if query.is_empty() {
@@ -85,13 +83,13 @@ impl RepositoryRead {
                 )?
                 .exists([query.render(phase)])?;
             }
-            ranked(db, self.generation(), query, phase, path, limit)
+            ranked(db, self.generation(), query, phase, path)
         })?;
         let matches = rows
             .into_iter()
             .map(|hit| repository_lexical_match(&hit.record, hit.rank, hit.fields))
             .collect::<Result<_, _>>()?;
-        Ok(LexicalRanking::from_probe(matches, limit))
+        Ok(LexicalRanking::new(matches))
     }
 
     /// Counts file rows and exact vocabulary entries in this snapshot.
@@ -490,7 +488,6 @@ fn ranked(
     query: &ParsedQuery,
     phase: QueryPhase,
     path: Option<&ProjectPath>,
-    limit: u32,
 ) -> rusqlite::Result<Vec<Hit>> {
     let (documents, tokens, complete): (i64, i64, bool) = tx.query_row(
         &format!(
@@ -508,7 +505,7 @@ fn ranked(
     if complete {
         // A posting belongs to one path and identity. Only one projection is live per
         // path, so equal posting and document counts prove the entire corpus is live.
-        return native_ranking(tx, generation, query, phase, path, limit);
+        return native_ranking(tx, generation, query, phase, path);
     }
     let documents = u64::try_from(documents).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let tokens = u64::try_from(tokens).map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -578,13 +575,6 @@ fn ranked(
             .total_cmp(&b.rank)
             .then_with(|| a.record.identity.cmp(&b.record.identity))
     };
-    let probe = usize::try_from(limit)
-        .unwrap_or(usize::MAX)
-        .saturating_add(1);
-    if results.len() > probe {
-        results.select_nth_unstable_by(probe, order);
-        results.truncate(probe);
-    }
     results.sort_unstable_by(order);
     Ok(results)
 }
@@ -625,7 +615,6 @@ fn native_ranking(
     query: &ParsedQuery,
     phase: QueryPhase,
     path: Option<&ProjectPath>,
-    limit: u32,
 ) -> rusqlite::Result<Vec<Hit>> {
     let weights = crate::lexical::rank_weights();
     let mut sql = format!(
@@ -642,7 +631,7 @@ fn native_ranking(
         CROSS JOIN repo_lexical_documents d
         CROSS JOIN live
         WHERE repo_lexical_fts MATCH ?2 AND d.id=repo_lexical_fts.rowid AND live.lexical=d.projection
-        AND (?3 IS NULL OR live.path=?3) ORDER BY rank,d.identity LIMIT ?4",
+        AND (?3 IS NULL OR live.path=?3) ORDER BY rank,d.identity",
     );
     let mut stmt = tx.prepare_cached(&sql)?;
     stmt.query_map(
@@ -650,7 +639,6 @@ fn native_ranking(
             generation,
             query.render(phase),
             path.map(ProjectPath::as_str),
-            i64::from(limit) + 1
         ],
         |row| {
             let mut fields = FieldSet::EMPTY;

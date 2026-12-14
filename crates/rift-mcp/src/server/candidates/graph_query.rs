@@ -1678,7 +1678,6 @@ mod tests {
     const A: &str = "rift://symbol/cargo/demo/~/rust/demo#a";
     const B: &str = "rift://symbol/cargo/dependency/~/rust/dependency#b";
     const C: &str = "rift://symbol/cargo/dependency/~/rust/dependency#c";
-    const VIEW: &str = "7acfa78d70b3a8211b44149026dbab4c5f28bbf93240d7817235d3722481069d";
 
     fn json_response(value: &Value) -> impl axum::response::IntoResponse + use<> {
         let mut value = value.clone();
@@ -1729,94 +1728,148 @@ mod tests {
         })
     }
 
-    fn graph_fixture_symbol(id: &str, source: bool) -> (Value, Option<Value>) {
-        let name = id.split_once('#').expect("declaration in symbol FQDN").1;
-        if !source {
-            return (
-                json!({
-                    "symbol":{"fqdn":id,"registry":"crates.io","name":name,"language":"rust","kind":"function",
-                        "origin":{"source_kind":"synthetic"}},
-                    "declarations":[]
-                }),
-                None,
-            );
-        }
-        let (package, version) = if id == ROOT || id == A {
-            ("demo", "1.0.0")
-        } else {
-            ("dependency", "2.0.0")
+    fn graph_id(address: &Value) -> &'static str {
+        [
+            ROOT,
+            A,
+            B,
+            C,
+            PACKAGE_GREETING,
+            PACKAGE_BRIDGE,
+            PACKAGE_ENTRY,
+            PACKAGE_OUTER,
+        ]
+        .into_iter()
+        .find(|id| graph_address(id) == *address)
+        .expect("known graph address")
+    }
+
+    fn graph_address(id: &str) -> Value {
+        let id = rift_protocol::identity::SymbolFqdn::parse(id).expect("graph identity");
+        json!(rift_analysis::PackageAnalyzer::owner_address(&id).expect("public address"))
+    }
+
+    fn graph_fixture_symbol(id: &str) -> (Value, String) {
+        let identity = rift_protocol::identity::SymbolFqdn::parse(id).expect("graph identity");
+        let rift_protocol::identity::SymbolNamespace::Package {
+            manager,
+            registry: (),
+            name: package,
+        } = identity.namespace()
+        else {
+            panic!("package identity")
         };
-        let origin = json!({
-            "source_kind":"authored","location":"dependency",
-            "package":{"manager":"cargo","registry":"crates.io","name":package,"version":version}
-        });
-        let prefix = "// header\n";
-        let text = format!("{prefix}fn {name}() {{ \"café\"; }}");
-        let unit = format!("rift://source/cargo/{package}/~/src/{name}.rs");
-        let digest =
-            data_encoding::HEXLOWER.encode(rift_core::FileDigest::of(text.as_bytes()).as_bytes());
+        let registry = match manager.as_str() {
+            "cargo" => "crates.io",
+            "pypi" => "pypi.org",
+            _ => panic!("graph manager"),
+        };
+        let name = id.split_once('#').expect("declaration").1;
+        let version = if [ROOT, A, PACKAGE_GREETING].contains(&id) {
+            "1.0.0"
+        } else {
+            "2.0.0"
+        };
+        let language = identity.language();
+        let extension = if manager == "pypi" { "py" } else { "rs" };
+        let text = format!("// header\nfn {name}() {{ \"café\"; }}");
+        let uri = format!(
+            "rift://source?namespace={manager}&registry={registry}&package={package}&revision={version}&path=src/{name}.{extension}#10-{}",
+            text.len()
+        );
         (
-            json!({
-                "symbol":{"fqdn":id,"registry":"crates.io","name":name,"language":"rust","kind":"function","origin":origin},
-                "declarations":[{
-                    "origin":origin,"unit":unit,"range":{"start":prefix.len(),"end":text.len()},"line":2,
-                    "signature_indices":[],"type_indices":[],"documentation_indices":[]
-                }]
-            }),
-            Some(json!({"unit":unit,"digest":digest,"text":text})),
+            json!({"symbol":{"fqdn":graph_address(id),"name":name,"kind":"function"},
+            "sources":[{"uri":uri,"language":language,"origin":{"source_kind":"authored","location":"dependency",
+                "package":{"manager":manager,"registry":registry,"name":package,"version":version}}}]}),
+            text,
         )
     }
 
-    fn remote_graph_routes(
-        requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
-        endpoint_expiry: String,
-        complete: bool,
-    ) -> axum::Router {
-        use axum::routing::post;
+    fn graph_metadata(request: &Value) -> Value {
+        let addresses = request["fqdn"]
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| vec![request["fqdn"].clone()]);
+        let symbols = addresses.into_iter().map(|address| {
+            let (candidate, _) = graph_fixture_symbol(graph_id(&address));
+            json!({"fqdn":address,"candidates":[candidate],"pagination":{"page":1,"pages":1,"max_results":request["max_results"],"total":1}})
+        }).collect::<Vec<_>>();
+        json!({"revision":request.get("revision").cloned().unwrap_or(json!("rift://revision/cargo/demo@1.0.0")),"symbols":symbols})
+    }
 
+    fn graph_edges(request: &Value, incoming: bool) -> Value {
+        let addresses = request["fqdn"]
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| vec![request["fqdn"].clone()]);
+        let symbols=addresses.into_iter().map(|address| {
+            let seed=graph_id(&address);
+            let (next, kind) = match seed {
+                ROOT => (A,"calls"), A => (B,"references"), B => (C,"calls"),
+                PACKAGE_GREETING => (PACKAGE_BRIDGE,"calls"), PACKAGE_BRIDGE => (PACKAGE_ENTRY,"calls"), PACKAGE_ENTRY => (PACKAGE_OUTER,"calls"),
+                _ => panic!("graph edge seed")
+            };
+            let (selected,_) = graph_fixture_symbol(seed);
+            let (other,_) = graph_fixture_symbol(next);
+            let (from,to)=if incoming {(&other,&selected)} else {(&selected,&other)};
+            let edge=json!({"from":from["sources"][0]["uri"],"from_symbol":from["symbol"]["fqdn"],
+                "to":to["symbol"]["fqdn"],"kind":kind,"kinds":[kind],"providers":["static"],
+                "entries":[{"range":{"start":10,"end":11},"derivation":"resolution","target_source":to["sources"][0]["uri"]}]});
+            json!({"fqdn":address,"candidates":[{"sources":[selected["sources"][0]["uri"]],"edges":[edge]}],
+                "pagination":{"page":1,"pages":1,"max_results":request["max_results"],"total":1}})
+        }).collect::<Vec<_>>();
+        json!({"revision":request["revision"],"symbols":symbols})
+    }
+
+    fn graph_metadata_routes(router: axum::Router) -> axum::Router {
+        use axum::routing::post;
+        router.route("/rift/v1/symbols",post(|bytes:axum::body::Bytes|async move {
+            let request:Value=serde_json::from_slice(&bytes).expect("symbol request");
+            json_response(&graph_metadata(&request))
+        })).route("/rift/v1/sources",post(|bytes:axum::body::Bytes|async move {
+            let request:Value=serde_json::from_slice(&bytes).expect("source request");
+            let id=[ROOT,A,B,C].into_iter().find(|id| {
+                let (candidate,_)=graph_fixture_symbol(id);
+                candidate["sources"][0]["uri"].as_str().expect("URI").split('#').next()==request["uri"].as_str()
+            }).expect("known source");
+            let (_,text)=graph_fixture_symbol(id);
+            json_response(&json!({"contents":[{"uri":request["uri"],"mimeType":"text/plain","text":text}]}))
+        }))
+    }
+
+    fn graph_edge_routes(requests: Arc<tokio::sync::Mutex<Vec<Value>>>) -> axum::Router {
+        use axum::routing::post;
         axum::Router::new()
-            .route("/rift/v1/stats", axum::routing::get(|| async {
-                json_response(&graph_capabilities(
-                    &["cargo"],
-                    &[graph_adjacency_capability("out", &["calls", "references"])],
-                ))
-            }))
-            .route("/rift/v1/edges", post(move |bytes: axum::body::Bytes| {
-                let requests = Arc::clone(&requests);
-                let expires = endpoint_expiry.clone();
-                async move {
-                    let request: Value = serde_json::from_slice(&bytes).expect("valid raw edge request");
-                    let contribution = request["edges"]["kinds"][0].as_str().unwrap_or_default();
-                    let seed = request["edges"]["fqdn"].as_str().unwrap_or_default();
-                    let (next, number) = match seed {
-                        ROOT => (A, 1_u64),
-                        A => (B, 2),
-                        B => (C, 3),
-                        _ => return json_response(&json!({"outcome":"unavailable","reason":"no_results_found"})),
-                    };
-                    let source = request["include"]["source"] == json!(true);
-                    let (seed_symbol, seed_source) = graph_fixture_symbol(seed, source);
-                    let (next_symbol, next_source) = graph_fixture_symbol(next, source);
-                    let sources = seed_source.into_iter().chain(next_source).collect::<Vec<_>>();
-                    let mut result = json!({
-                        "groups": [{"seed":seed,"complete":complete,"edges":[{
-                            "id": format!("{number:08x}"),
-                            "edge":{"from":seed,"to":next,"kind":contribution,"kinds":[contribution],"providers": ["static"], "derivation":"resolution"}
-                        }]}],
-                        "symbols":[seed_symbol,next_symbol],
-                        "sources":sources,
-                        "analyzer_revision":"analyzer-v1","corpus_revision":"corpus-v1",
-                        "view":{"id":VIEW,"expires_at":expires}
-                    });
-                    if !complete {
-                        result["warnings"] = json!([{
-                            "code": "edge_coverage_missing", "detail": "Some adjacency is missing."
-                        }]);
+            .route(
+                "/rift/v1/stats",
+                axum::routing::get(|| async {
+                    json_response(&graph_capabilities(
+                        &["cargo"],
+                        &[graph_adjacency_capability("out", &["calls", "references"])],
+                    ))
+                }),
+            )
+            .route(
+                "/rift/v1/edges",
+                post(move |bytes: axum::body::Bytes| {
+                    let requests = Arc::clone(&requests);
+                    async move {
+                        let request: Value =
+                            serde_json::from_slice(&bytes).expect("occurrence request");
+                        let mut response = graph_edges(&request, false);
+                        let mut observed = requests.lock().await;
+                        observed.push(request);
+                        if observed.len() > 3 {
+                            response["corpus_revision"] = json!("changed-corpus");
+                        }
+                        json_response(&response)
                     }
-                    requests.lock().await.push(request);
-                    json_response(&result)
-                }
-            }))
+                }),
+            )
+    }
+
+    fn remote_graph_routes(requests: Arc<tokio::sync::Mutex<Vec<Value>>>) -> axum::Router {
+        graph_metadata_routes(graph_edge_routes(requests))
     }
 
     const PACKAGE_GREETING: &str = "rift://symbol/pypi/greeting/~/python/greeting/core#greet";
@@ -1825,44 +1878,34 @@ mod tests {
     const PACKAGE_OUTER: &str = "rift://symbol/pypi/otherpkg/~/python/otherpkg#outer";
 
     fn reverse_graph_routes() -> axum::Router {
-        use axum::routing::post;
-
-        axum::Router::new()
-            .route("/rift/v1/stats", axum::routing::get(|| async {
-                json_response(&graph_capabilities(
-                    &["pypi"],
-                    &[graph_adjacency_capability("in", &["calls"])],
-                ))
-            }))
-            .route("/rift/v1/edges", post(|bytes: axum::body::Bytes| async move {
-                let request: Value = serde_json::from_slice(&bytes).expect("valid reverse request");
-                assert_eq!(request["edges"]["direction"], "in");
-                assert_eq!(request["edges"]["kinds"], json!(["calls"]));
-                assert_eq!(request["packages"].as_array().expect("exact domain").len(), 2);
-                let (seed, caller, id) = match request["edges"]["fqdn"].as_str() {
-                    Some(PACKAGE_GREETING) => (PACKAGE_GREETING, PACKAGE_BRIDGE, 1),
-                    Some(PACKAGE_BRIDGE) => (PACKAGE_BRIDGE, PACKAGE_ENTRY, 2),
-                    Some(PACKAGE_ENTRY) => {
-                        assert_eq!(request["view"], VIEW);
-                        (PACKAGE_ENTRY, PACKAGE_OUTER, 3)
-                    }
-                    _ => return json_response(&json!({"outcome":"unavailable","reason":"no_results_found"})),
-                };
-                let symbol = |id: &str| json!({
-                    "symbol": {"fqdn":id,"registry":"pypi.org","name":id.split_once('#').expect("declaration").1,"language":"python",
-                        "kind":"function","origin":{"source_kind":"synthetic"}}, "declarations":[]
-                });
-                json_response(&json!({
-                    "groups": [{"seed":seed,"complete":true,"edges":[{
-                        "id": format!("{id:08x}"),
-                        "edge":{"from":caller,"to":seed,"kind":"calls",
-                            "kinds":["calls"],"providers": ["static"], "derivation":"resolution"}
-                    }]}],
-                    "symbols":[symbol(seed),symbol(caller)],
-                    "analyzer_revision":"analyzer-v1","corpus_revision":"corpus-v1",
-                    "view":{"id":VIEW,"expires_at":"2099-01-01T00:00:00Z"}
-                }))
-            }))
+        graph_metadata_routes(
+            axum::Router::new()
+                .route(
+                    "/rift/v1/stats",
+                    axum::routing::get(|| async {
+                        json_response(&graph_capabilities(
+                            &["pypi"],
+                            &[graph_adjacency_capability("in", &["calls"])],
+                        ))
+                    }),
+                )
+                .route(
+                    "/rift/v1/edges",
+                    axum::routing::post(|bytes: axum::body::Bytes| async move {
+                        let request: Value =
+                            serde_json::from_slice(&bytes).expect("incoming occurrence request");
+                        assert_eq!(request["direction"], "in");
+                        assert_eq!(
+                            request["context"]["packages"]
+                                .as_array()
+                                .expect("exact domain")
+                                .len(),
+                            2
+                        );
+                        json_response(&graph_edges(&request, true))
+                    }),
+                ),
+        )
     }
 
     fn reverse_graph_workspace(
@@ -2041,11 +2084,8 @@ mod tests {
     #[tokio::test]
     async fn graph_query_walks_mixed_hops_across_exact_releases_in_one_captured_view() -> TestResult
     {
-        let expires = jiff::Timestamp::now()
-            .checked_add(jiff::Span::new().minutes(2))?
-            .to_string();
         let requests_seen = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
-        let app = remote_graph_routes(Arc::clone(&requests_seen), expires.clone(), true);
+        let app = remote_graph_routes(Arc::clone(&requests_seen));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let endpoint = listener.local_addr()?;
         let service = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -2080,7 +2120,7 @@ mod tests {
         assert!(graph.adjacency_selection().is_some(), "{graph:?}");
         let result = server
             .graph_query(QueryParams {
-                query,
+                query: query.clone(),
                 language: QueryLanguage::Sparql,
                 ..Default::default()
             })
@@ -2088,7 +2128,6 @@ mod tests {
             .map_err(|failure| format!("{failure:?}"))?
             .0
             .result;
-        service.abort();
         let QueryReadResult::Results(result) = result else {
             return Err(format!(
                 "expected captured remote path, received {result:?} after {:?} requests",
@@ -2096,11 +2135,6 @@ mod tests {
             )
             .into());
         };
-        let view = result.view.as_ref().ok_or("captured view")?;
-        assert_eq!(
-            view.expires_at.parse::<jiff::Timestamp>()?,
-            expires.parse::<jiff::Timestamp>()?
-        );
         let QueryAnswer::Bindings { bindings, .. } = result.answer else {
             return Err("expected call bindings".into());
         };
@@ -2109,55 +2143,73 @@ mod tests {
             matches!(&bindings[0]["callee"], rift_protocol::query::RdfTerm::Iri { value } if value == C)
         );
         let requests_seen = requests_seen.lock().await;
-        assert_eq!(requests_seen[1]["edges"]["kinds"], json!(["references"]));
-        assert_eq!(requests_seen.len(), 3);
-        assert!(requests_seen[0].get("view").is_none());
         assert!(
-            requests_seen[1..]
+            requests_seen
                 .iter()
-                .all(|request| request["view"] == VIEW)
+                .all(|request| request["direction"] == "out")
         );
-        assert!(requests_seen.iter().all(|request| request["packages"]
+        assert_eq!(
+            requests_seen[0]["revision"],
+            "rift://revision/cargo/demo@1.0.0"
+        );
+        assert_eq!(
+            requests_seen[1]["revision"],
+            "rift://revision/cargo/demo@1.0.0"
+        );
+        assert_eq!(
+            requests_seen[2]["revision"],
+            "rift://revision/cargo/dependency@2.0.0"
+        );
+        assert_eq!(requests_seen.len(), 3);
+        assert!(requests_seen.iter().all(|request| request["context"]["packages"]
             == json!([
                 {"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"},
                 {"manager":"cargo","registry":"crates.io","name":"dependency","version":"2.0.0"}
             ])));
+        drop(requests_seen);
+        let changed = server
+            .graph_query(QueryParams {
+                query: query.replacen("SELECT ?callee", "SELECT DISTINCT ?callee", 1),
+                ..Default::default()
+            })
+            .await
+            .map(|answer| answer.0.result)
+            .map_err(|failure| format!("{failure:?}"));
+        assert!(
+            matches!(&changed, Err(_) | Ok(QueryReadResult::Unavailable(_))),
+            "{changed:?}"
+        );
+        service.abort();
         Ok(())
     }
 
     #[tokio::test]
     async fn graph_query_keeps_retained_edge_witnesses_and_refuses_exact_claims() -> TestResult {
-        let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        let app = remote_graph_routes(
-            Arc::clone(&requests),
-            "2099-01-01T00:00:00Z".to_owned(),
-            false,
-        );
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
-        let endpoint = listener.local_addr()?;
-        let service = tokio::spawn(async move { axum::serve(listener, app).await });
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
-        crate::server::hermetic_workspace(
-            &root,
-            &format!(
-                "[global]\nenabled = true\nendpoint = 'http://{endpoint}/rift'\nattempts = 1\n\n\
-                 [[dependencies.packages]]\nmanager = 'cargo'\nregistry = 'crates.io'\nname = 'demo'\nversion = '1.0.0'\n"
-            ),
+        crate::server::hermetic_workspace(&root, "")?;
+        std::fs::write(
+            root.join("main.mjs"),
+            "import { start as run } from './helper.mjs';\nexport function caller() { run(); { const run = 0; run(); } }\n",
         )?;
+        std::fs::write(root.join("helper.mjs"), "export function start() {}\n")?;
         let server =
             RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let source_symbol = static_endpoint(&server, "caller").await?;
+        let target_symbol = static_endpoint(&server, "start").await?;
         for (query, witnesses) in [
             (
-                format!("SELECT ?callee {{ <{ROOT}> :calls ?callee }}"),
+                format!("SELECT ?callee {{ <{source_symbol}> :calls ?callee }}"),
                 true,
             ),
             (
-                format!("SELECT ?callee {{ <{ROOT}> :calls ?callee FILTER(?callee != <{A}>) }}"),
+                format!(
+                    "SELECT ?callee {{ <{source_symbol}> :calls ?callee FILTER(?callee != <{target_symbol}>) }}"
+                ),
                 false,
             ),
             (
-                format!("SELECT (COUNT(?callee) AS ?n) {{ <{ROOT}> :calls ?callee }}"),
+                format!("SELECT (COUNT(?callee) AS ?n) {{ <{source_symbol}> :calls ?callee }}"),
                 false,
             ),
         ] {
@@ -2177,7 +2229,7 @@ mod tests {
                     assert!(
                         matches!(&answer.answer, QueryAnswer::Bindings { bindings, .. }
                         if matches!(bindings.as_slice(), [row] if matches!(
-                            row.get("callee"), Some(rift_protocol::query::RdfTerm::Iri { value }) if value == A
+                            row.get("callee"), Some(rift_protocol::query::RdfTerm::Iri { value }) if value == target_symbol.as_str()
                         ))),
                         "{answer:?}"
                     );
@@ -2200,8 +2252,6 @@ mod tests {
                 "{response:?}"
             );
         }
-        assert_eq!(requests.lock().await.len(), 3);
-        service.abort();
         Ok(())
     }
 
@@ -2209,11 +2259,7 @@ mod tests {
     async fn graph_query_reads_captured_declaration_excerpts_without_an_exact_syntax_element_read()
     -> TestResult {
         let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        let app = remote_graph_routes(
-            Arc::clone(&requests),
-            "2099-01-01T00:00:00Z".to_owned(),
-            true,
-        );
+        let app = remote_graph_routes(Arc::clone(&requests));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let endpoint = listener.local_addr()?;
         let service = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -2278,10 +2324,7 @@ mod tests {
         );
         let requests = requests.lock().await;
         assert_eq!(requests.len(), 1);
-        assert_eq!(
-            requests[0]["include"],
-            json!({"source": true, "providers": true})
-        );
+        assert_eq!(requests[0]["include"], json!({"providers": true}));
         service.abort();
         Ok(())
     }
@@ -2306,60 +2349,40 @@ mod tests {
         ]})
     }
 
-    fn remote_syntax_symbols(request: &Value, partial: bool) -> Value {
+    fn remote_syntax_symbols(request: &Value, unavailable: bool) -> Value {
         const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
-        const UNIT: &str = "rift://source/cargo/demo/~/src/lib.rs";
-        assert_eq!(request["fqdn"], ROOT);
+        assert_eq!(request["fqdn"], graph_address(ROOT));
         assert_eq!(request["revision"], RELEASE);
-        assert_eq!(request["registry"], "crates.io");
-        let origin = json!({
-            "source_kind":"authored", "location":"dependency",
-            "package":{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}
-        });
-        let mut answer = json!({"symbols": [{
-            "outcome":"found", "revision":RELEASE, "pagination":{"page":1,"pages":1,"max_results":100,"total":2},
-            "symbol":{"fqdn":ROOT,"registry":"crates.io","name":"root","language":"rust","kind":"function","origin":origin},
-            "declarations":[{"origin":origin,"unit":UNIT,"range":{"start":0,"end":12},"line":1,
-                "signature_indices":[],"type_indices":[],"documentation_indices":[]},
-                {"origin":origin,"unit":UNIT,"range":{"start":13,"end":25},"line":2,
-                "signature_indices":[],"type_indices":[],"documentation_indices":[]}]
-        }]});
-        if partial {
-            answer["symbols"][0]["warnings"] =
-                json!([{"code":"results_truncated","results_max":1000}]);
+        let (mut candidate, _) = graph_fixture_symbol(ROOT);
+        let original = candidate["sources"][0].clone();
+        candidate["sources"] = json!([original.clone(), original]);
+        for (index, range) in ["0-12", "13-25"].into_iter().enumerate() {
+            candidate["sources"][index]["uri"] = json!(format!(
+                "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#{range}"
+            ));
         }
-        answer
+        let entry = if unavailable {
+            json!({"fqdn":graph_address(ROOT),"outcome":"unavailable","reason":"no_results_found"})
+        } else {
+            json!({"fqdn":graph_address(ROOT),"candidates":[candidate],"pagination":{"page":1,"pages":1,"max_results":request["max_results"],"total":1}})
+        };
+        json!({"revision":RELEASE,"symbols":[entry]})
     }
 
-    async fn assert_partial_syntax(server: &RiftMcp) -> TestResult {
-        for (text, positive) in [
-            (
-                format!(
-                    "SELECT ?kind {{ ?element a :SyntaxElement; :of <{ROOT}>; :kind ?kind FILTER(?kind = 'identifier') }}"
-                ),
-                true,
+    async fn assert_unavailable_syntax(server: &RiftMcp) -> TestResult {
+        for text in [
+            format!(
+                "SELECT ?kind {{ ?element a :SyntaxElement; :of <{ROOT}>; :kind ?kind FILTER(?kind = 'identifier') }}"
             ),
-            (
-                format!("ASK {{ ?element a :SyntaxElement; :of <{ROOT}>; :kind 'absent_kind' }}"),
-                false,
+            format!("ASK {{ ?element a :SyntaxElement; :of <{ROOT}>; :kind 'absent_kind' }}"),
+            format!(
+                "SELECT ?kind {{ ?element a :SyntaxElement; :of <{ROOT}>; :kind ?kind FILTER(?kind = 'absent_kind') }}"
             ),
-            (
-                format!(
-                    "SELECT ?kind {{ ?element a :SyntaxElement; :of <{ROOT}>; :kind ?kind FILTER(?kind = 'absent_kind') }}"
-                ),
-                false,
+            format!(
+                "SELECT (COUNT(?element) AS ?count) {{ ?element a :SyntaxElement; :of <{ROOT}>; :index ?index }}"
             ),
-            (
-                format!(
-                    "SELECT (COUNT(?element) AS ?count) {{ ?element a :SyntaxElement; :of <{ROOT}>; :index ?index }}"
-                ),
-                false,
-            ),
-            (
-                format!(
-                    "SELECT ?index ?parent {{ ?element a :SyntaxElement; :of <{ROOT}>; :index ?index OPTIONAL {{ ?element :parent ?parent_element . ?parent_element :index ?parent }} }}"
-                ),
-                false,
+            format!(
+                "SELECT ?index ?parent {{ ?element a :SyntaxElement; :of <{ROOT}>; :index ?index OPTIONAL {{ ?element :parent ?parent_element . ?parent_element :index ?parent }} }}"
             ),
         ] {
             let answer = server
@@ -2371,23 +2394,16 @@ mod tests {
                 .map_err(|failure| format!("{failure:?}"))?
                 .0
                 .result;
-            if positive {
-                let QueryReadResult::Results(answer) = answer else {
-                    panic!("observed rows remain available: {answer:?}")
-                };
-                assert!(
-                    matches!(answer.answer, QueryAnswer::Bindings { ref bindings, .. } if !bindings.is_empty())
-                );
-                assert!(answer.warnings.iter().any(|warning| matches!(
-                    warning,
-                    rift_protocol::read::ReadWarning::ResultsTruncated { .. }
-                )));
-            } else {
-                assert!(
-                    matches!(answer, QueryReadResult::Unavailable(_)),
-                    "partial syntax cannot certify {text}: {answer:?}"
-                );
-            }
+            assert!(
+                matches!(
+                    answer,
+                    QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
+                        reason: SymbolUnavailableReason::NoResultsFound,
+                        ..
+                    })
+                ),
+                "unavailable selection cannot answer {text}: {answer:?}"
+            );
         }
         Ok(())
     }
@@ -2400,11 +2416,7 @@ mod tests {
         let observed = Arc::clone(&pages);
         let partial = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let selection = Arc::clone(&partial);
-        let app = remote_graph_routes(
-            Arc::new(tokio::sync::Mutex::new(Vec::new())),
-            "2099-01-01T00:00:00Z".to_owned(),
-            true,
-        )
+        let app = graph_edge_routes(Arc::new(tokio::sync::Mutex::new(Vec::new())))
         .route("/rift/v1/symbols", axum::routing::post(move |bytes: axum::body::Bytes| {
             let selection = Arc::clone(&selection);
             async move {
@@ -2477,7 +2489,7 @@ mod tests {
             matches!(&row["revision"], rift_protocol::query::RdfTerm::Iri { value } if value == RELEASE)
         }));
         partial.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert_partial_syntax(&server).await?;
+        assert_unavailable_syntax(&server).await?;
         service.abort();
         Ok(())
     }

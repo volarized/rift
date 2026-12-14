@@ -131,27 +131,13 @@ fn assert_matches_native(
     ] {
         let query = ParsedQuery::parse(text)?;
         for phase in [QueryPhase::Precise, QueryPhase::Broad] {
-            for (path, limit) in [
-                (None, 10),
-                (None, 1),
-                (Some(&paths[0]), 1),
-                (Some(&paths[1]), 0),
-            ] {
-                let expected = native(items, &query, phase, path, limit + 1)?;
-                let ranking = view.search_lexical(generation, &query, phase, path, limit)?;
-                assert_eq!(
-                    ranking.truncated_at(),
-                    (expected.len() > limit as usize).then_some(limit),
-                    "{text}"
-                );
+            for path in [None, Some(&paths[0]), Some(&paths[1])] {
+                let expected = native(items, &query, phase, path, u32::MAX)?;
+                let ranking = view.search_lexical(generation, &query, phase, path)?;
                 let actual = ranking
                     .matches()
                     .iter()
                     .map(|m| (m.identity().as_str().to_owned(), m.rank(), m.fields()))
-                    .collect::<Vec<_>>();
-                let expected = expected
-                    .into_iter()
-                    .take(limit as usize)
                     .collect::<Vec<_>>();
                 assert_eq!(
                     actual, expected,
@@ -213,7 +199,7 @@ fn selected_generation_matches_native_fts5_scores_fields_limits_and_frequencies(
     }
     let invalid = ParsedQuery::parse("\"alpha\0gamma\"")?;
     assert!(
-        view.search_lexical(after.id, &invalid, QueryPhase::Precise, None, 1)
+        view.search_lexical(after.id, &invalid, QueryPhase::Precise, None)
             .is_err()
     );
     let terms = BodyTerms::of(&ParsedQuery::parse("alpha gamma beta")?);
@@ -396,7 +382,7 @@ fn request_snapshot_keeps_words_frequencies_and_trigrams_through_compaction() ->
     let filter =
         rift_ranking::Prefilter::Literal(std::collections::BTreeSet::from(["bef".to_owned()]));
     for (snapshot, matches) in [(&pinned, 1), (&current, 0)] {
-        let hits = snapshot.search_lexical(&query, QueryPhase::Precise, None, 1)?;
+        let hits = snapshot.search_lexical(&query, QueryPhase::Precise, None)?;
         assert_eq!(hits.matches().len(), matches);
         assert_eq!(
             snapshot.lexical_frequencies(&terms)?.rows_holding("before"),
@@ -487,7 +473,7 @@ fn each_generation_keeps_its_exact_document_range_through_compaction() -> TestRe
         rift_ranking::Prefilter::Literal(std::collections::BTreeSet::from(["sea".to_owned()]));
     for (snapshot, start) in [(&pinned, 0), (&current, 4)] {
         let range = start..start + u64::try_from(content.len())?;
-        let hits = snapshot.search_lexical(&query, QueryPhase::Precise, None, 1)?;
+        let hits = snapshot.search_lexical(&query, QueryPhase::Precise, None)?;
         assert_eq!(hits.matches().len(), 1);
         assert_eq!(hits.matches()[0].file_range(), Some(&range));
         assert_eq!(
@@ -730,8 +716,7 @@ fn history_reads_rows_retained_commits_hold_and_the_served_tree_does_not() -> Te
     let second = read.second()?.expect("the store holds the generation");
     assert_eq!(history(&second, "retired")?, history(&read, "retired")?);
     // The served tree's own answer is unchanged.
-    let current =
-        read.search_lexical(&ParsedQuery::parse("steady")?, QueryPhase::Broad, None, 10)?;
+    let current = read.search_lexical(&ParsedQuery::parse("steady")?, QueryPhase::Broad, None)?;
     assert_eq!(current.matches().len(), 1);
     Ok(())
 }
