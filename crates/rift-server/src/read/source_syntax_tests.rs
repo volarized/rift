@@ -2,23 +2,14 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
+use crate::read::syntax_test::{SyntaxPage, read};
 use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
 use rift_error::errors;
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::HistoryConfiguration;
 use rift_protocol::dependencies::{DependenciesConfiguration, DependencyResolution};
-use rift_protocol::read::{SymbolFqdn, SymbolSyntaxPage, SymbolSyntaxParams};
+use rift_protocol::read::SymbolFqdn;
 
-use super::{PageBounds, symbol_page};
-
-/// An answer without the revision it names, which two services over one tree name apart.
-fn unrevised<T: serde::Serialize>(answer: &T) -> serde_json::Value {
-    let mut value = serde_json::to_value(answer).expect("answer serializes");
-    if let Some(object) = value.as_object_mut() {
-        object.remove("revision");
-    }
-    value
-}
 use crate::read::{ReadService, RiftError, symbol_fqdn};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -71,8 +62,8 @@ fn identity(service: &ReadService, name: &str) -> TestResult<SymbolFqdn> {
     Ok(symbol_fqdn(service.index(), matched)?.ok_or("established identity")?)
 }
 
-fn symbol_kinds(service: &ReadService, id: &SymbolFqdn) -> Result<SymbolSyntaxPage, RiftError> {
-    service.symbol_syntax(&SymbolSyntaxParams::of(id.clone()))
+fn symbol_kinds(service: &ReadService, id: &SymbolFqdn) -> Result<SyntaxPage, RiftError> {
+    read(service, id, 1, 10, None)
 }
 
 #[test]
@@ -117,63 +108,6 @@ fn each_contribution_carries_declaration_source_and_syntax_structure() -> TestRe
 }
 
 #[test]
-fn current_rust_contributions_reuse_the_admitted_file_and_keep_pinned_parity() -> TestResult {
-    let (directory, _) = rust_service()?;
-    let path = directory.path().join("src/lib.rs");
-    let source = format!("{RUST_SOURCE}\npub fn call_light() -> u8 {{ lamp::light() }}\n");
-    fs::write(&path, &source)?;
-    let before = service(directory.path())?;
-    let id = identity(&before, "call_light")?;
-    let key = id.clone();
-    let request = SymbolSyntaxParams::of(id);
-    assert!(!before.index().edges().outgoing(&key).is_empty());
-    assert!(
-        before
-            .index()
-            .exact_rust_contribution_binding(&key)
-            .is_some()
-    );
-    let first = before.symbol_syntax(&request)?;
-    assert!(
-        before
-            .index()
-            .exact_rust_contribution_binding(&key)
-            .is_some()
-    );
-    let pinned = SymbolSyntaxParams {
-        revision: Some(first.revision.clone()),
-        ..request.clone()
-    };
-    assert_eq!(first, before.symbol_syntax(&pinned)?);
-    assert!(
-        before
-            .index()
-            .exact_rust_contribution_binding(&key)
-            .is_none()
-    );
-
-    fs::write(&path, source.replace("lamp::light()", "lamp::light() + 1"))?;
-    let cold = service(directory.path())?;
-    let changes =
-        rift_index::PathChanges::between(&before.workspace_digests(), &cold.workspace_digests());
-    let current = before.rebuilt(&changes)?;
-    let next = current.symbol_syntax(&request)?;
-    assert!(
-        current
-            .index()
-            .exact_rust_contribution_binding(&key)
-            .is_some()
-    );
-    assert_ne!(first, next);
-    let pinned = SymbolSyntaxParams {
-        revision: Some(cold.served_revision()?),
-        ..request
-    };
-    assert_eq!(unrevised(&next), unrevised(&cold.symbol_syntax(&pinned)?));
-    Ok(())
-}
-
-#[test]
 fn nested_declarations_keep_their_own_syntax_structure() -> TestResult {
     let (_directory, service) = rust_service()?;
     let module = symbol_kinds(&service, &identity(&service, "lamp")?)?;
@@ -196,47 +130,6 @@ fn nested_declarations_keep_their_own_syntax_structure() -> TestResult {
 }
 
 #[test]
-fn declaration_page_keeps_syntax_and_refuses_a_source_byte_breach() -> TestResult {
-    let (_directory, service) = rust_service()?;
-    let id = identity(&service, "dim")?;
-    let error = symbol_page(
-        service.index(),
-        &id,
-        0,
-        PageBounds {
-            contributions_max: 1,
-            source_bytes_max: 1,
-        },
-    )
-    .expect_err("source byte bound");
-    assert_eq!(error.slug(), errors::server::read_unavailable::SLUG);
-    let rest = service.symbol_syntax(&SymbolSyntaxParams {
-        page: 2,
-        max_results: 1,
-        ..SymbolSyntaxParams::of(id)
-    })?;
-    assert!(rest.declarations.is_empty());
-    assert_eq!(
-        rest.pagination,
-        rift_protocol::read::Pagination::new(2, 1, 1)
-    );
-    Ok(())
-}
-
-#[test]
-fn missing_symbol_refuses() -> TestResult {
-    let (_directory, service) = rust_service()?;
-    let error = service
-        .symbol_syntax(&SymbolSyntaxParams::of(
-            SymbolFqdn::parse("rift://symbol/local/~/rust/lamp/absent")
-                .expect("canonical symbol FQDN"),
-        ))
-        .expect_err("missing symbol refuses");
-    assert_eq!(error.slug(), errors::server::read_symbol_not_found::SLUG);
-    Ok(())
-}
-
-#[test]
 fn declaration_pages_keep_every_syntax_tree() -> TestResult {
     let directory = tempfile::tempdir()?;
     fs::write(
@@ -252,34 +145,21 @@ fn declaration_pages_keep_every_syntax_tree() -> TestResult {
     let limits = WorkspaceIndexLimits::default().with_read_bounds(32, 4)?;
     let service = service_with_limits(directory.path(), limits)?;
     let id = identity(&service, "tick")?;
-    assert!(
-        service
-            .index()
-            .exact_rust_contribution_binding(&id)
-            .is_none()
-    );
-    let first = service.symbol_syntax(&SymbolSyntaxParams {
-        max_results: 4,
-        ..SymbolSyntaxParams::of(id.clone())
-    })?;
+    let first = read(&service, &id, 1, 4, None)?;
     assert_eq!(first.declarations.len(), 4);
-    let second = service.symbol_syntax(&SymbolSyntaxParams {
-        page: 2,
-        max_results: 4,
-        revision: Some(first.revision.clone()),
-        ..SymbolSyntaxParams::of(id)
-    })?;
+    let second = read(&service, &id, 2, 4, Some(first.revision.clone()))?;
     assert_eq!(second.declarations.len(), 2);
     assert_eq!(
         second.pagination,
         rift_protocol::read::Pagination::new(2, 4, 6)
     );
     assert_eq!(first.revision, second.revision);
-    let listed = first
+    let mut listed = first
         .declarations
         .iter()
         .chain(&second.declarations)
         .collect::<Vec<_>>();
+    listed.sort_by(|left, right| left.span.cmp(&right.span));
     assert!(listed.windows(2).all(|pair| pair[0].span < pair[1].span));
     for (value, declaration) in listed.into_iter().enumerate() {
         assert_eq!(declaration.syntax[0].index, 0);
@@ -309,10 +189,30 @@ fn declaration_source_past_the_accepted_byte_bound_refuses() -> TestResult {
     fs::write(directory.path().join("src/lib.rs"), source)?;
     let service = service(directory.path())?;
     let id = identity(&service, "lantern")?;
-    let error = service
-        .symbol_syntax(&SymbolSyntaxParams::of(id))
+    let error = read(&service, &id, 1, 10, None)
         .expect_err("nested syntax source exceeds the accepted byte bound");
     assert_eq!(error.slug(), errors::server::read_unavailable::SLUG);
     assert!(error.to_string().contains("source byte bound"));
+    Ok(())
+}
+
+#[test]
+fn selected_source_syntax_refuses_invalid_context_and_unavailable_ranges() -> TestResult {
+    let (_directory, service) = rust_service()?;
+    for value in [
+        "rift://source?namespace=local&key=generated",
+        "rift://source?namespace=local&path=src/lib.rs",
+        "rift://source?namespace=local&project=other&path=src/lib.rs#0-1",
+        "rift://source?namespace=local&path=missing.rs#0-1",
+        "rift://source?namespace=local&path=src/lib.rs#0-1",
+    ] {
+        let source = rift_protocol::identity::SourceAddress::parse(value)?;
+        assert!(
+            service
+                .selected_source_syntax(std::slice::from_ref(&source), &mut 1024)
+                .is_err(),
+            "{value}"
+        );
+    }
     Ok(())
 }

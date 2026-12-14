@@ -3454,6 +3454,43 @@ impl RiftMcp {
         let Some(git) = git else {
             return self.current_tree_read(&resolved, operation).await;
         };
+        let selection = rift_server::SourceStateSelection {
+            revision: Some(git),
+            cached: false,
+            submodule: None,
+        };
+        self.source_state_read(&resolved, selection, operation)
+            .await
+    }
+
+    /// Runs one read against the Git state a local source address selects - a commit,
+    /// the index, or a submodule's child commit - built per request from Git objects
+    /// under the same `[source]` policy and bounds as the current tree.
+    async fn read_in_source_state<Answer>(
+        &self,
+        selection: rift_server::SourceStateSelection,
+        operation: impl FnOnce(&ReadService) -> Result<Answer, RiftError> + Send + 'static,
+    ) -> Result<Json<Answer>, ToolFailure>
+    where
+        Answer: ReadAnswer + Send + 'static,
+    {
+        let deadline = self.request_deadline().await;
+        let resolved = self
+            .published_workspace(wire::ErrorPhase::Read, deadline)
+            .await?;
+        self.source_state_read(&resolved, selection, operation)
+            .await
+    }
+
+    async fn source_state_read<Answer>(
+        &self,
+        resolved: &ResolvedWorkspace,
+        selection: rift_server::SourceStateSelection,
+        operation: impl FnOnce(&ReadService) -> Result<Answer, RiftError> + Send + 'static,
+    ) -> Result<Json<Answer>, ToolFailure>
+    where
+        Answer: ReadAnswer + Send + 'static,
+    {
         let RevisionRead {
             root,
             limits,
@@ -3466,9 +3503,9 @@ impl RiftMcp {
         let cache = self.blocking.content_cache();
         self.blocking
             .run("revision workspace read", move || {
-                let reads = ReadService::at_revision_with_owner_and_cache(
+                let reads = ReadService::at_source_state(
                     (&root, rift_protocol::identity::SymbolNamespace::Local),
-                    &git,
+                    &selection,
                     limits,
                     &visibility,
                     (&text_inclusion, &languages),

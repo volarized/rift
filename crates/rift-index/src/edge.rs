@@ -25,7 +25,7 @@ impl crate::WorkspaceIndex {
         Result<rift_provider::OccurrenceRead, rift_protocol::symbol_read::SymbolUnavailableReason>,
         rift_error::RiftError,
     > {
-        let catalog = self.symbol_candidates(&request.symbol.fqdn)?;
+        let catalog = self.symbol_candidates(&request.symbol)?;
         let evidence = match self.occurrence_evidence() {
             Ok(evidence) => evidence,
             Err(reason) => return Ok(Err(reason)),

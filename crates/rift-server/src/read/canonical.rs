@@ -399,7 +399,6 @@ impl LocalSymbolViewInput {
         cancellation: &rift_search::sparql::QueryCancellation,
         deadline: std::time::Instant,
     ) -> Result<InventoryCoverage, RiftError> {
-        use rift_protocol::read::SymbolSyntaxParams;
         use rift_search::sparql::{RevisionIri, SymbolAddress};
 
         let coverage = self.project_symbols(selection.symbols, dataset, cancellation, deadline)?;
@@ -412,28 +411,25 @@ impl LocalSymbolViewInput {
             ) {
                 continue;
             }
-            let mut request = SymbolSyntaxParams::of(id.clone());
-            loop {
-                check_graph_projection(cancellation, deadline)?;
-                let page = reads.symbol_syntax(&request)?;
-                let revision = RevisionIri::parse(&page.revision.to_string())?;
-                for syntax_element in page
-                    .declarations
-                    .into_iter()
-                    .flat_map(|declaration| declaration.syntax)
-                {
-                    dataset.insert_declared_syntax_element(
-                        id,
-                        &revision,
-                        &syntax_element,
-                        selection.source,
-                    )?;
+            let revision = RevisionIri::parse(&reads.served_revision()?.to_string())?;
+            let batches = if rift_analysis::PackageAnalyzer::has_public_address(id) {
+                candidate_sources(reads, id, cancellation, deadline)?
+            } else {
+                vec![file_scoped_sources(&self.material.index, id)?]
+            };
+            for sources in batches {
+                let mut remaining = rift_protocol::read::SOURCE_READ_BYTES_MAX;
+                for declaration in reads.selected_source_syntax(&sources, &mut remaining)? {
+                    check_graph_projection(cancellation, deadline)?;
+                    for syntax_element in declaration.syntax {
+                        dataset.insert_declared_syntax_element(
+                            id,
+                            &revision,
+                            &syntax_element,
+                            selection.source,
+                        )?;
+                    }
                 }
-                if request.page >= page.pagination.pages {
-                    break;
-                }
-                request.revision = Some(page.revision);
-                request.page += 1;
             }
         }
         Ok(coverage)
@@ -449,6 +445,85 @@ impl LocalSymbolViewInput {
     #[must_use]
     pub fn namespace(&self) -> &SymbolNamespace {
         self.material.index.namespace()
+    }
+}
+
+/// The candidate sources of `id`'s public address, one batch per candidate page.
+fn candidate_sources(
+    reads: &ReadService,
+    id: &SymbolFqdn,
+    cancellation: &rift_search::sparql::QueryCancellation,
+    deadline: std::time::Instant,
+) -> Result<Vec<Vec<rift_protocol::identity::SourceAddress>>, RiftError> {
+    use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult};
+    let mut request = SymbolCandidatesParams {
+        fqdn: rift_analysis::PackageAnalyzer::owner_address(id)?,
+        revision: Some(reads.served_revision()?),
+        source: None,
+        binding: None,
+        include: BTreeSet::default(),
+        page: 1,
+        max_results: rift_protocol::read::MAX_RESULTS_DEFAULT,
+    };
+    let context = reads.local_context()?;
+    let mut batches = Vec::new();
+    loop {
+        check_graph_projection(cancellation, deadline)?;
+        let SymbolCandidatesResult::Candidates {
+            candidates,
+            pagination,
+            ..
+        } = reads.symbol_candidates(&request, &context)?
+        else {
+            return errors::server::read_unavailable()
+                .operation("source syntax")
+                .detail("selected symbol sources are unavailable")
+                .fail();
+        };
+        batches.push(
+            candidates
+                .into_iter()
+                .flat_map(|candidate| candidate.sources)
+                .map(|source| (source.uri.to_string(), source.uri))
+                .collect::<BTreeMap<_, _>>()
+                .into_values()
+                .collect(),
+        );
+        if request.page >= pagination.pages {
+            return Ok(batches);
+        }
+        request.page += 1;
+    }
+}
+
+/// The local sources declaring `id`, a file-scoped document key with no public address.
+fn file_scoped_sources(
+    index: &rift_index::WorkspaceSymbolView,
+    id: &SymbolFqdn,
+) -> Result<Vec<rift_protocol::identity::SourceAddress>, RiftError> {
+    use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
+    let mut sources = Vec::new();
+    loop {
+        let (page, total) =
+            index.symbols_by_identity_page(id, sources.len(), index.results_max())?;
+        if page.is_empty() {
+            return Ok(sources);
+        }
+        for matched in page {
+            let path = SourceTarget::Path(matched.file.path().as_str().to_owned());
+            let range = matched.symbol.item_range;
+            sources.push(
+                SourceAddress::builder(SourceNamespace::Local, path)
+                    .range(rift_protocol::read::TextRange {
+                        start: range.start,
+                        end: range.end,
+                    })
+                    .build()?,
+            );
+        }
+        if sources.len() >= total {
+            return Ok(sources);
+        }
     }
 }
 
