@@ -170,6 +170,7 @@ impl SourceAdmission {
             replay_facts: Some(document.syntax_facts()),
             replay_placement: Some(placement),
             replay_content: Some(document.source_content()),
+            replay_key: Some(document.digest()),
         }
     }
 }

@@ -8,32 +8,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ProviderSymbolId;
 use rift_protocol::read::{ProjectPath, TextRange};
-use rift_syntax::{EcmaScriptExtension, SyntaxSymbol};
+use rift_syntax::{EcmaScriptExtension, PythonExtension, SyntaxSymbol};
 
 use super::AnalyzedFile;
 
-/// Stub suffixes and the implementation suffixes each pairs with, in pairing order.
-///
-/// Every stub pairs with its first candidate before any stub falls back to a later one, so
-/// an exact build (`index.d.mts` with `index.mjs`) claims its file first. A `.d.ts` beside
-/// no `.js` then pairs with its `.mjs`, then its `.cjs`: a package shipping an ESM build
-/// beside a bundled one declares its names in the ESM build.
-/// These are publication associations, not TypeScript or Node loader probe orders.
-const STUB_IMPLEMENTATIONS: [(EcmaScriptExtension, &[EcmaScriptExtension]); 3] = [
-    (
-        EcmaScriptExtension::Dts,
-        &[
-            EcmaScriptExtension::Js,
-            EcmaScriptExtension::Mjs,
-            EcmaScriptExtension::Cjs,
-        ],
-    ),
-    (EcmaScriptExtension::Dmts, &[EcmaScriptExtension::Mjs]),
-    (EcmaScriptExtension::Dcts, &[EcmaScriptExtension::Cjs]),
+/// Each declaration file suffix and the implementation suffix TypeScript reads it for: an
+/// import of `./index.js` takes its types from `./index.d.ts`, `./index.mjs` from
+/// `./index.d.mts`, and `./index.cjs` from `./index.d.cts`.
+const STUB_IMPLEMENTATIONS: [(EcmaScriptExtension, EcmaScriptExtension); 3] = [
+    (EcmaScriptExtension::Dts, EcmaScriptExtension::Js),
+    (EcmaScriptExtension::Dmts, EcmaScriptExtension::Mjs),
+    (EcmaScriptExtension::Dcts, EcmaScriptExtension::Cjs),
 ];
-
-/// The most implementation candidates one stub suffix names.
-const CANDIDATES_MAX: usize = 3;
 
 /// One stub declaration a joined declaration answers for: its identity, and where the stub
 /// declares it.
@@ -126,87 +112,39 @@ pub(super) fn join_modules(analyzed: &mut [AnalyzedFile]) {
 /// Pairs stub paths with implementation paths of the same module, in the stubs' path
 /// order.
 ///
-/// An implementation pairs with one stub at most. Work is one lookup per stub and
-/// candidate rank, so the pass is linear in the file count.
+/// Each stub suffix names one implementation suffix, so an implementation pairs with one
+/// stub at most. Work is one lookup per stub, so the pass is linear in the file count.
 pub(super) fn module_pairs<'path>(paths: impl Iterator<Item = &'path str>) -> Vec<ModulePair> {
     let positions: BTreeMap<&str, usize> = paths
         .enumerate()
         .map(|(position, path)| (path, position))
         .collect();
-    let stubs: Vec<StubPath<'_>> = positions
+    let mut pairs = positions
         .iter()
-        .filter_map(|(path, position)| StubPath::of(path, *position))
-        .collect();
-    let mut claimed = BTreeSet::new();
-    let mut paired = BTreeSet::new();
-    let mut pairs = Vec::new();
-    for rank in 0..CANDIDATES_MAX {
-        for stub in &stubs {
-            let Some(implementation) = stub.candidate(rank, &positions) else {
-                continue;
-            };
-            if !paired.contains(&stub.position) && claimed.insert(implementation) {
-                paired.insert(stub.position);
-                pairs.push(ModulePair {
-                    stub: stub.position,
-                    implementation,
-                });
-            }
-        }
-    }
+        .filter_map(|(path, &stub)| {
+            let (stem, implementation) = implementation_of(path)?;
+            let implementation = *positions.get(format!("{stem}{implementation}").as_str())?;
+            Some(ModulePair {
+                stub,
+                implementation,
+            })
+        })
+        .collect::<Vec<_>>();
     pairs.sort_by_key(|pair| pair.stub);
     pairs
 }
 
-/// The language-specific implementation suffixes associated with a stub.
-enum ImplementationCandidates {
-    Python,
-    EcmaScript(&'static [EcmaScriptExtension]),
-}
-
-/// One stub path: where it sits among the analyzed files, its path without the stub
-/// suffix, and the implementation suffixes it pairs with.
-struct StubPath<'path> {
-    position: usize,
-    stem: &'path str,
-    candidates: ImplementationCandidates,
-}
-
-impl<'path> StubPath<'path> {
-    /// The stub `path` is, when its suffix is one a stub carries.
-    fn of(path: &'path str, position: usize) -> Option<Self> {
-        if let Some(stem) = path.strip_suffix(".pyi") {
-            return Some(Self {
-                position,
-                stem,
-                candidates: ImplementationCandidates::Python,
-            });
-        }
-        STUB_IMPLEMENTATIONS
-            .iter()
-            .find_map(|(suffix, candidates)| {
-                path.strip_suffix(suffix.as_str())
-                    .map(|stem| (stem, *candidates))
-            })
-            .map(|(stem, candidates)| Self {
-                position,
-                stem,
-                candidates: ImplementationCandidates::EcmaScript(candidates),
-            })
+/// The path without its stub suffix and the implementation suffix the stub declares, when
+/// `path` is a stub.
+fn implementation_of(path: &str) -> Option<(&str, &'static str)> {
+    if let Some((stem, PythonExtension::Pyi)) = PythonExtension::split(path) {
+        return Some((stem, PythonExtension::Py.as_str()));
     }
-
-    /// The position of this stub's implementation candidate of `rank`, when the package
-    /// holds it.
-    fn candidate(&self, rank: usize, positions: &BTreeMap<&str, usize>) -> Option<usize> {
-        let suffix = match self.candidates {
-            ImplementationCandidates::EcmaScript(candidates) => candidates.get(rank)?.as_str(),
-            ImplementationCandidates::Python if rank == 0 => ".py",
-            ImplementationCandidates::Python => return None,
-        };
-        positions
-            .get(format!("{}{suffix}", self.stem).as_str())
-            .copied()
-    }
+    STUB_IMPLEMENTATIONS
+        .iter()
+        .find_map(|(stub, implementation)| {
+            Some((path.strip_suffix(stub.as_str())?, implementation.as_str()))
+        })
 }
 
 /// The roles and public set one joined module leaves its two files.
@@ -341,29 +279,6 @@ mod tests {
                 ("dist/cli.d.cts", "dist/cli.cjs"),
             ]
             .map(|(stub, implementation)| (stub.to_owned(), implementation.to_owned()))
-        );
-    }
-
-    /// prettier 3.9.9 ships `index.mjs` and `index.cjs` beside one `index.d.ts`, and the
-    /// ESM build is the one declaring the names.
-    #[test]
-    fn test_a_declaration_file_without_a_js_build_pairs_the_esm_build_first() {
-        assert_eq!(
-            pairs(&["index.cjs", "index.d.ts", "index.mjs"]),
-            [("index.d.ts".to_owned(), "index.mjs".to_owned())]
-        );
-        assert_eq!(
-            pairs(&["index.cjs", "index.d.ts"]),
-            [("index.d.ts".to_owned(), "index.cjs".to_owned())]
-        );
-    }
-
-    /// An exact build claims its implementation before a `.d.ts` falls back to it.
-    #[test]
-    fn test_an_exact_build_claims_its_implementation_before_a_fallback() {
-        assert_eq!(
-            pairs(&["index.d.mts", "index.d.ts", "index.mjs"]),
-            [("index.d.mts".to_owned(), "index.mjs".to_owned())]
         );
     }
 

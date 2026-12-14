@@ -6,6 +6,7 @@ use crate::{
     PackageSource,
 };
 use rift_core::ProjectPath;
+use rift_syntax::ShippedLanguage;
 
 mod aliases;
 mod annotations;
@@ -90,7 +91,9 @@ fn python_publication_with_limits(
     let sources = paths
         .iter()
         .zip(files)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| {
+            PackageSource::new(path, text).with_file_digest(crate::test_capture::digest(text))
+        })
         .collect::<Vec<_>>();
     let roots = if modules.is_empty() {
         Vec::new()
@@ -365,16 +368,15 @@ fn coverage_retains_each_actual_selected_language() {
         .collect::<Vec<_>>();
     assert_eq!(languages, ["javascript", "python"]);
     assert!(
-        result
-            .objects
-            .iter()
-            .any(|object| object.language.name == "javascript")
+        result.objects.iter().any(
+            |object| ShippedLanguage::of(&object.language) == Some(ShippedLanguage::JavaScript)
+        )
     );
     assert!(
         result
             .objects
             .iter()
-            .any(|object| object.language.name == "python")
+            .any(|object| ShippedLanguage::of(&object.language) == Some(ShippedLanguage::Python))
     );
     assert!(
         result

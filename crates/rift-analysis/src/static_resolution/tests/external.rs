@@ -541,19 +541,25 @@ fn wildcard_imports_name_their_module_and_leave_names_under_them_unnamed() {
 #[test]
 fn one_target_has_one_language_in_every_file_that_spells_it() {
     let source = "import { parse } from \"zod\";\nimport { plain } from \"plain\";\n\
+                  import { typed } from \"typed\";\n\
                   import { readFileSync } from \"node:fs\";\nimport fs, * as all from \"fs\";\n\
-                  export function run() { parse(); plain(); readFileSync(\"a\"); fs.readFileSync(\"a\"); all.readFileSync(\"a\"); }\n";
+                  export function run() { parse(); plain(); typed(); readFileSync(\"a\"); fs.readFileSync(\"a\"); all.readFileSync(\"a\"); }\n";
     let result = resolution(
         "typescript",
         &[("src/app.ts", source), ("src/other.mjs", source)],
         &[
             (
                 "package.json",
-                "{\"name\":\"app\",\"dependencies\":{\"zod\":\"^4\",\"plain\":\"^1\"}}",
+                "{\"name\":\"app\",\"dependencies\":{\"zod\":\"^4\",\"plain\":\"^1\",\"typed\":\"^1\"}}",
             ),
             (
                 "node_modules/zod/package.json",
-                "{\"name\":\"zod\",\"exports\":{\".\":{\"import\":[\"./index.d.mts\"]}}}",
+                "{\"name\":\"zod\",\"exports\":{\".\":{\"types\":\"./index.d.mts\",\"import\":[\"./index.mts\"]}}}",
+            ),
+            // Declarations describe types alone: the JavaScript entry decides the target.
+            (
+                "node_modules/typed/package.json",
+                "{\"name\":\"typed\",\"types\":\"./index.d.ts\",\"main\":\"./index.js\"}",
             ),
             (
                 "node_modules/plain/package.json",
@@ -566,6 +572,7 @@ fn one_target_has_one_language_in_every_file_that_spells_it() {
         targets(&result, ReferenceRole::Call),
         BTreeSet::from([
             "rift://symbol/npm/plain/~/javascript/plain#plain",
+            "rift://symbol/npm/typed/~/javascript/typed#typed",
             "rift://symbol/npm/zod/~/typescript/zod#parse",
             "rift://symbol/stdlib/node/~/javascript/fs#readFileSync",
         ])

@@ -837,6 +837,7 @@ fn test_typescript_declared_receiver_types_resolve_imported_members() {
 }
 
 use rift_protocol::{identity::SymbolNamespace, read::Language};
+use rift_syntax::ShippedLanguage;
 use rift_syntax::{SyntaxDocument, SyntaxLimits, SyntaxSource, registry};
 
 use std::fmt::Write as _;
@@ -1032,23 +1033,30 @@ fn test_python_wildcard_imports_keep_modules_and_resolve_exports() {
 }
 
 #[test]
-fn test_python_wildcard_imports_refuse_unknown_and_ambiguous_modules() {
+fn test_python_wildcard_imports_refuse_unknown_modules_and_read_the_selected_package() {
     let result = resolution(
         "python",
         &[
             ("main.py", "from missing import *\nfrom pkg.leaf import *\n"),
-            ("pkg/leaf.py", "value = 1\n"),
+            ("pkg/leaf.py", "shadowed = 1\n"),
             ("pkg/leaf/__init__.py", "value = 2\n"),
         ],
         &[],
         WORK_MAX,
     );
+    let imports = result
+        .occurrences
+        .iter()
+        .filter(|edge| edge.role == ReferenceRole::Import)
+        .map(target)
+        .collect::<Vec<_>>();
+    assert!(!imports.is_empty(), "{result:?}");
     assert!(
-        result
-            .occurrences
-            .iter()
-            .all(|edge| edge.role != ReferenceRole::Import),
-        "{result:?}"
+        imports.iter().all(
+            |target| target.starts_with("rift://symbol/local/~/python/pkg/leaf")
+                && !target.ends_with("#shadowed")
+        ),
+        "{imports:?}"
     );
 }
 
@@ -1765,7 +1773,7 @@ fn resolve_unshared(
 fn resolution(
     language: &str,
     sources: &[(&str, &str)],
-    metadata: &[(&str, &str)],
+    metadata: &[(&str, &'static str)],
     work_max: usize,
 ) -> StaticResolution {
     resolution_by(language, sources, metadata, work_max, &resolve_unshared)
@@ -1783,7 +1791,7 @@ type Pass<'pass> = &'pass dyn Fn(
 fn resolution_by(
     language: &str,
     sources: &[(&str, &str)],
-    metadata: &[(&str, &str)],
+    metadata: &[(&str, &'static str)],
     work_max: usize,
     pass: Pass<'_>,
 ) -> StaticResolution {
@@ -1806,7 +1814,7 @@ fn parse_sources(sources: &[(&str, &str)]) -> Vec<ParsedSource> {
 fn resolution_from_parsed(
     language: &str,
     sources: &[(&str, &str)],
-    metadata: &[(&str, &str)],
+    metadata: &[(&str, &'static str)],
     work_max: usize,
     parsed: &[ParsedSource],
     pass: Pass<'_>,
@@ -1820,7 +1828,7 @@ fn resolution_from_parsed(
 fn resolution_with_contents(
     language: &str,
     sources: &[(&str, &str)],
-    metadata: &[(&str, &str)],
+    metadata: &[(&str, &'static str)],
     work_max: usize,
     parsed: &[ParsedSource],
     contents: &[Option<&std::sync::Arc<String>>],
@@ -1834,7 +1842,10 @@ fn resolution_with_contents(
     let context = metadata_paths
         .iter()
         .zip(metadata)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| {
+            PackageSource::new(path, text)
+                .with_file_digest(crate::test_capture::static_digest(text))
+        })
         .collect::<Vec<_>>();
     let selected = parsed
         .iter()
@@ -1876,7 +1887,7 @@ fn resolution_with_contents(
                 ),
         })
         .collect::<Vec<_>>();
-    if language.name == "rust" {
+    if ShippedLanguage::of(&language) == Some(ShippedLanguage::Rust) {
         let placements = placed
             .iter()
             .map(|placed| &placed.placement)
@@ -1913,6 +1924,8 @@ fn resolution_with_contents(
             captured: None,
             replay_facts: Some(facts),
             replay_content: contents.get(index).copied().flatten(),
+            // The index keys a file by its identity; a fixture's content stands in for it.
+            replay_key: Some(rift_core::FileDigest::of(source.source.as_bytes())),
             replay_placement: None,
             placement: &placed.placement,
         })
@@ -1925,7 +1938,7 @@ fn resolution_with_contents(
 fn resolve_rust_shared(
     texts: &[(&str, std::sync::Arc<String>)],
     parsed: &[ParsedSource],
-    manifest: (&str, &str),
+    manifest: (&str, &'static str),
     previous: Option<&super::StaticReplay>,
 ) -> StaticResolution {
     let sources = texts
@@ -2222,7 +2235,7 @@ fn typescript_1738_json_module_imports_keep_the_written_file() {
             &sources,
             &[
                 ("package.json", r#"{"type":"module"}"#),
-                ("tsconfig.json", &config),
+                ("tsconfig.json", Box::leak(config.into_boxed_str())),
             ],
             WORK_MAX,
             &parsed,
@@ -2857,8 +2870,8 @@ fn typescript_1738_relative_imports_use_the_compiler_and_importer_modes() {
                 ("file.mts", "export function direct() { return 1; }"),
             ],
             &[
-                ("tsconfig.json", &config),
-                ("package.json", &manifest),
+                ("tsconfig.json", Box::leak(config.into_boxed_str())),
+                ("package.json", Box::leak(manifest.into_boxed_str())),
                 (
                     "folder/package.json",
                     r#"{"type":"commonjs","types":"main.d.ts","main":"main.js"}"#,
@@ -3299,6 +3312,69 @@ export function leaf() {}",
 }
 
 #[test]
+fn captured_static_replay_follows_an_installed_package_entry_language() {
+    const IMPORTER: (&str, &str) = (
+        "src/app.ts",
+        "import { run } from \"pkg\";\nexport function go() { run(); }\n",
+    );
+    const APP: (&str, &str) = (
+        "package.json",
+        "{\"name\":\"app\",\"dependencies\":{\"pkg\":\"^1\"}}",
+    );
+    let parsed = parse_sources(&[IMPORTER]);
+    let mut previous: Option<std::sync::Arc<super::StaticReplay>> = None;
+    // Only the installed manifest changes: the importer's source and syntax stay the same.
+    for (entry, target) in [
+        ("./entry.js", "rift://symbol/npm/pkg/~/javascript/pkg#run"),
+        ("./entry.ts", "rift://symbol/npm/pkg/~/typescript/pkg#run"),
+    ] {
+        let manifest = format!("{{\"name\":\"pkg\",\"exports\":\"{entry}\"}}");
+        let metadata = [
+            APP,
+            (
+                "node_modules/pkg/package.json",
+                Box::leak(manifest.into_boxed_str()),
+            ),
+        ];
+        let cold = resolution_from_parsed(
+            "typescript",
+            &[IMPORTER],
+            &metadata,
+            WORK_MAX,
+            &parsed,
+            &resolve_unshared,
+        );
+        let mut warm = resolution_from_parsed(
+            "typescript",
+            &[IMPORTER],
+            &metadata,
+            WORK_MAX,
+            &parsed,
+            &|graph, documents, namespace, work_max| {
+                super::resolve_reusing(
+                    graph,
+                    documents,
+                    &[],
+                    namespace,
+                    work_max,
+                    previous.as_deref(),
+                )
+            },
+        );
+        let replay = warm.replay.take();
+        assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "{entry}");
+        assert!(
+            warm.external
+                .iter()
+                .any(|occurrence| occurrence.target.as_str() == target),
+            "{entry}: {:?}",
+            warm.external
+        );
+        previous = replay;
+    }
+}
+
+#[test]
 fn captured_static_replay_rechecks_targets_in_the_new_provider_revision() {
     const SOURCES: [(&str, &str); 3] = [
         (
@@ -3688,8 +3764,8 @@ fn captured_rust_replay_keeps_the_namespace_and_configuration_current() {
 
 fn check_rust_replay_artifacts(
     sources: &[(&str, &str)],
-    enabled: (&str, &str),
-    disabled: (&str, &str),
+    enabled: (&str, &'static str),
+    disabled: (&str, &'static str),
     main: &ProjectPath,
     cached: &std::sync::Arc<[u8]>,
 ) {
@@ -7045,6 +7121,7 @@ fn captured_ordinals_preserve_overloads_appended_aliases_and_negative_probes() {
         placement: &placement,
         replay_facts: Some(&facts),
         replay_content: None,
+        replay_key: None,
         replay_placement: None,
     };
     assert_captured_ordinals(&source, &accepted, &fork, count);

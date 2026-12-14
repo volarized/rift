@@ -74,13 +74,15 @@ fn independently_placed_commonjs_keeps_binding_and_shorthand_property() {
 
 #[test]
 fn independently_placed_commonjs_refuses_competing_binding() {
-    let source = COMMONJS
-        .replace(
-            "    return consume",
-            "    { const flag = false; return consume",
-        )
-        .replace("keyed: true });", "keyed: true }); }");
-    let publication = publish(vec![("cjs/index.js", &source), ("esm/index.js", ESM)], DUAL);
+    let source: &'static String = Box::leak(Box::new(
+        COMMONJS
+            .replace(
+                "    return consume",
+                "    { const flag = false; return consume",
+            )
+            .replace("keyed: true });", "keyed: true }); }"),
+    ));
+    let publication = publish(vec![("cjs/index.js", source), ("esm/index.js", ESM)], DUAL);
     let unit = &publication
         .units
         .iter()
@@ -104,11 +106,11 @@ fn independently_placed_commonjs_refuses_competing_binding() {
 
 #[test]
 fn independently_placed_commonjs_keeps_distinct_literal_members() {
-    let source = COMMONJS.replace(
+    let source: &'static String = Box::leak(Box::new(COMMONJS.replace(
         "    return consume",
         "    if (options.alternate) return { flag };\n    return consume",
-    );
-    let publication = publish(vec![("cjs/index.js", &source), ("esm/index.js", ESM)], DUAL);
+    )));
+    let publication = publish(vec![("cjs/index.js", source), ("esm/index.js", ESM)], DUAL);
     let unit = &publication
         .units
         .iter()
@@ -130,9 +132,11 @@ fn independently_placed_commonjs_keeps_distinct_literal_members() {
         3
     );
 
-    let duplicate = COMMONJS.replace("{ flag, keyed", "{ flag, flag, keyed");
+    let duplicate: &'static String = Box::leak(Box::new(
+        COMMONJS.replace("{ flag, keyed", "{ flag, flag, keyed"),
+    ));
     let publication = publish(
-        vec![("cjs/index.js", &duplicate), ("esm/index.js", ESM)],
+        vec![("cjs/index.js", duplicate), ("esm/index.js", ESM)],
         DUAL,
     );
     assert!(
@@ -143,11 +147,10 @@ fn independently_placed_commonjs_keeps_distinct_literal_members() {
     );
 }
 
-fn publish(files: Vec<(&str, &str)>, manifest: &str) -> PackagePublication {
-    let analysis = fixture::package_result_with_metadata(
+fn publish(files: Vec<(&str, &'static str)>, manifest: &str) -> PackagePublication {
+    let analysis = fixture::captured_analysis(
         ShippedLanguage::JavaScript,
         files,
-        None,
         Some(("package.json", manifest)),
     )
     .expect("checked npm package");
@@ -257,17 +260,14 @@ fn returned_pairs_keep_written_properties_beside_destructured_bindings() {
             false,
         ),
     ] {
-        let source = write(body);
-        let found = publish(
-            vec![("index.mjs", ENTRY), ("worker.mjs", &source)],
-            MANIFEST,
-        );
+        let source: &'static String = Box::leak(Box::new(write(body)));
+        let found = publish(vec![("index.mjs", ENTRY), ("worker.mjs", source)], MANIFEST);
         let unit = found
             .units
             .iter()
             .find(|unit| unit.path.0 == "worker.mjs")
             .expect("complete written module");
-        assert_eq!(unit.source, source);
+        assert_eq!(unit.source, source.as_str());
         for (name, spelling, expected) in [
             ("color", "color: normalize(color)", color),
             ("width", "width: width + 1", width),
@@ -305,10 +305,10 @@ fn returned_pairs_keep_written_properties_beside_destructured_bindings() {
 #[test]
 fn returned_shorthand_keeps_function_scoped_binding() {
     for keyword in ["let", "var"] {
-        let source = format!(
+        let source: &'static String = Box::leak(Box::new(format!(
             "export function collect(input) {{\n    {keyword} data = {{}}, log = [];\n    if (input) log.push(input);\n    return {{ data }};\n}}\n"
-        );
-        assert_return_shorthand(&source, None);
+        )));
+        assert_return_shorthand(source, None);
     }
 }
 
@@ -351,7 +351,7 @@ fn returned_pairs_keep_checked_lexical_binding_inside_its_scope() {
     assert_return_shorthand(SOURCE, Some("data: []"));
 }
 
-fn assert_return_shorthand(source: &str, fallback: Option<&str>) {
+fn assert_return_shorthand(source: &'static str, fallback: Option<&str>) {
     let publication = publish(
         vec![
             ("index.js", "export { collect } from './worker.js';"),

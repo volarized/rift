@@ -265,9 +265,9 @@ impl WorkspaceIndex {
     ) -> Result<Self, RiftError> {
         Self::at_revision_with_owner_and_cache(
             (repository, owner),
-            revision,
+            &rift_history::GitSourceState::Commit(revision.clone()),
             limits,
-            visibility,
+            &RevisionPaths::build(repository.root(), visibility)?,
             (text_inclusion, languages),
             selection,
             read,
@@ -275,7 +275,9 @@ impl WorkspaceIndex {
         )
     }
 
-    /// Builds a committed tree using an existing content cache.
+    /// Builds the tree one Git source state holds - a commit, or the index's unconflicted
+    /// entries - using an existing content cache. Each file is named by the blob its entry
+    /// records, so no file content is hashed to identify it.
     ///
     /// # Errors
     /// Returns an error for invalid owner, paths, configuration, bounds, or Git objects.
@@ -285,9 +287,9 @@ impl WorkspaceIndex {
     )]
     pub fn at_revision_with_owner_and_cache(
         (repository, owner): (&Repository, rift_protocol::identity::SymbolNamespace),
-        revision: &ResolvedRevision,
+        state: &rift_history::GitSourceState,
         limits: WorkspaceIndexLimits,
-        visibility: &SourceVisibility,
+        visible: &RevisionPaths,
         (text_inclusion, languages): (
             &rift_core::TextFileInclusion,
             &rift_core::LanguageFileSelections,
@@ -304,9 +306,8 @@ impl WorkspaceIndex {
             languages,
             text_inclusion,
         )?);
-        let visible = RevisionPaths::build(&root, visibility)?;
-        let listed = repository.tree_files(
-            revision,
+        let listed = repository.state_files(
+            state,
             &|path| visible.includes(path),
             limits.revision_tree_entries_max(),
         )?;
@@ -402,6 +403,7 @@ impl WorkspaceIndex {
 #[derive(Debug)]
 pub struct RevisionPaths {
     root: PathBuf,
+    submodule: Option<String>,
     matcher: PathMatcher,
 }
 
@@ -415,6 +417,7 @@ impl RevisionPaths {
     pub fn build(root: &Path, visibility: &SourceVisibility) -> Result<Self, RiftError> {
         Ok(Self {
             root: root.to_path_buf(),
+            submodule: None,
             matcher: PathMatcher::build_with_force_include(
                 root,
                 visibility.include(),
@@ -424,15 +427,42 @@ impl RevisionPaths {
         })
     }
 
-    /// Whether one committed workspace-relative path is visible: its first
-    /// segment stays outside the hard floor - `.git`, `.rift`, and `target`
-    /// are never indexed - and the `[source]` policy keeps it.
+    /// The same policy for the files of the child checkout at `submodule`, whose paths
+    /// are relative to the child and checked at their path below the workspace root.
+    ///
+    /// # Errors
+    /// Refuses a child below a hard-floor directory or outside the `[source]` policy.
+    pub fn below(mut self, submodule: &str) -> Result<Self, RiftError> {
+        if floored(submodule)
+            || !self
+                .matcher
+                .may_include_descendant(&self.root.join(submodule))
+        {
+            return errors::server::read_source_unavailable()
+                .path(submodule)
+                .fail();
+        }
+        self.submodule = Some(submodule.to_owned());
+        Ok(self)
+    }
+
+    /// Whether one committed path is visible: no component of its workspace-relative
+    /// path is a hard-floor directory - `.git`, `.rift`, and `target` are never indexed -
+    /// and the `[source]` policy keeps it.
     #[must_use]
     pub fn includes(&self, path: &str) -> bool {
-        let first_segment = path.split('/').next().unwrap_or(path);
-        !WORKSPACE_IGNORED_DIRECTORIES.contains(&first_segment)
-            && self.matcher.includes(&self.root.join(path))
+        let path = self
+            .submodule
+            .as_ref()
+            .map_or_else(|| path.to_owned(), |child| format!("{child}/{path}"));
+        !floored(&path) && self.matcher.includes(&self.root.join(path))
     }
+}
+
+/// Whether any component of a workspace-relative path is a hard-floor directory.
+fn floored(path: &str) -> bool {
+    path.split('/')
+        .any(|component| WORKSPACE_IGNORED_DIRECTORIES.contains(&component))
 }
 
 /// The number of directories above a workspace-relative file path - the
@@ -643,6 +673,23 @@ mod tests {
             "a force_include match needs no include match at a revision either"
         );
         assert!(!visible.includes("other.txt"));
+    }
+
+    #[test]
+    fn revision_paths_refuse_hard_floor_components_at_any_depth() {
+        let directory = committed_workspace();
+        let visible = || {
+            RevisionPaths::build(directory.path(), &SourceVisibility::default())
+                .expect("visible paths")
+        };
+        assert!(visible().includes("vendor/lib/src/lib.rs"));
+        assert!(!visible().includes("src/target/lib.rs"));
+        for child in ["target/lib", "vendor/.git/lib"] {
+            assert!(visible().below(child).is_err(), "{child}");
+        }
+        let child = visible().below("vendor/lib").expect("visible child");
+        assert!(child.includes("src/lib.rs"));
+        assert!(!child.includes("src/.rift/lib.rs"));
     }
 
     fn committed_module_workspace() -> tempfile::TempDir {

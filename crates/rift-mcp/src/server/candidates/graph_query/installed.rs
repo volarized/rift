@@ -192,10 +192,6 @@ impl InstalledTarget {
         self.symbol.fqdn.as_ref().ok_or_else(coverage_failure)
     }
 
-    pub(super) fn retained_bytes(&self) -> usize {
-        self.sources.retained_bytes()
-    }
-
     pub(super) fn same_origin(&self, other: &Self) -> bool {
         self.sources.same_origin(&other.sources)
     }

@@ -160,9 +160,10 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     };
     let publish =
         |index: &crate::WorkspaceIndex,
+         profile: &str,
          changed: Option<(&crate::WorkspaceRevision, &BTreeSet<ProjectPath>)>| {
             index.publish_repository_generation(
-                "changed",
+                profile,
                 bounds,
                 false,
                 changed,
@@ -176,7 +177,7 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     std::fs::create_dir(&root)?;
     tree(&root, "export function open() {}\n")?;
     let first = build(&root)?;
-    assert!(publish(&first, None)?);
+    assert!(publish(&first, "changed", None)?);
     let store = view(&root, "changed")?;
     let before = store.head()?.expect("first checkout");
     let original = store.inventory(before.id, 32)?;
@@ -194,7 +195,11 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     let second = build(&root)?;
     let opened = ProjectPath::new("open.ts")?;
     let changed = BTreeSet::from([opened.clone()]);
-    assert!(publish(&second, Some((first.revision(), &changed)))?);
+    assert!(publish(
+        &second,
+        "changed",
+        Some((first.revision(), &changed))
+    )?);
     let after = store.head()?.expect("edited checkout");
     assert_ne!(after.id, before.id);
     assert_eq!(after.commit, before.commit);
@@ -204,14 +209,10 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     let close = ProjectPath::new("close.ts")?;
     assert_eq!(current[&close], original[&close]);
 
-    let cold_root = tmp.path().join("cold");
-    std::fs::create_dir(&cold_root)?;
-    tree(&cold_root, edited)?;
-    assert!(publish(&build(&cold_root)?, None)?);
-    let cold = view(&cold_root, "changed")?;
+    assert!(publish(&build(&root)?, "cold", None)?);
+    let cold = view(&root, "cold")?;
     let cold_head = cold.head()?.expect("cold checkout");
-    // A file identity names one checkout's file, so the two roots agree on the paths
-    // and on everything each stores for them, not on the keys.
+    // Both independent publications capture the same physical files and compare every stored fact.
     let cold_inventory = cold.inventory(cold_head.id, 32)?;
     assert!(current.keys().eq(cold_inventory.keys()));
     for (path, entry) in &current {

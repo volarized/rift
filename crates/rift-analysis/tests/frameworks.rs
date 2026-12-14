@@ -15,15 +15,21 @@ use rift_syntax::{
     ShippedLanguage, SyntaxFacts, SyntaxFactsParts, SyntaxLimits, SyntaxNames, SyntaxSource,
 };
 
-fn sources<'a>(paths: &'a [ProjectPath], files: &'a [(&str, &str)]) -> Vec<PackageSource<'a>> {
+fn sources<'a>(
+    paths: &'a [ProjectPath],
+    files: &'a [(&str, &'static str)],
+) -> Vec<PackageSource<'a>> {
     paths
         .iter()
         .zip(files)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| {
+            PackageSource::new(path, text)
+                .with_file_digest(super::test_capture::static_digest(text))
+        })
         .collect()
 }
 
-fn paths(files: &[(&str, &str)]) -> Vec<ProjectPath> {
+fn paths(files: &[(&str, &'static str)]) -> Vec<ProjectPath> {
     files
         .iter()
         .map(|(path, _)| ProjectPath::new(*path).expect("fixture path"))
@@ -310,8 +316,8 @@ fn explicit_context_and_unresolved_versions_keep_original_facts() {
 }
 
 fn analyze_package(
-    files: &[(&str, &str)],
-    metadata: &[(&str, &str)],
+    files: &[(&str, &'static str)],
+    metadata: &[(&str, &'static str)],
     supplied: impl FnMut(&PackageSyntaxSource<'_>) -> Option<PackageSyntax>,
 ) -> PackageAnalysis {
     let package = PackageIdentity {
@@ -390,7 +396,8 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
             let text = files
                 .iter()
                 .find(|(_, text)| {
-                    FileDigest::of(text.as_bytes()) == syntax.identity().source_digest
+                    Some(super::test_capture::static_digest(text))
+                        == syntax.identity().source_digest
                 })
                 .expect("source witness")
                 .1;
@@ -405,7 +412,7 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
                         .expect("syntax element kind")
                 });
             }
-            let facts = SyntaxFacts::from_parts(
+            let mut facts = SyntaxFacts::from_parts(
                 text,
                 syntax.identity().limits,
                 SyntaxFactsParts {
@@ -421,10 +428,11 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
                     macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
                     scope: facts.scope().map(<[_]>::to_vec),
                     static_facts: facts.static_facts().cloned(),
-                    source_digest: syntax.identity().source_digest,
+                    source_digest: *facts.source_digest().expect("provider witness"),
                 },
             )
             .expect("restored raw facts");
+            facts.set_file_digest(syntax.identity().source_digest.expect("captured source"));
             PackageSyntax::new(syntax.identity().clone(), Arc::new(facts))
         })
         .collect::<Vec<_>>();

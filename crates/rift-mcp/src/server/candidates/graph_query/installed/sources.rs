@@ -142,7 +142,7 @@ impl Sources {
             let file = parsed.get(source.path())?;
             Some(PackageSyntax::new(
                 PackageSyntaxIdentity {
-                    source_digest: file.digest(),
+                    source_digest: Some(file.digest()),
                     language: file.syntax().language().clone(),
                     limits: self.limits.syntax(),
                     analyzer_digest: rift_analysis::analyzer_digest(),

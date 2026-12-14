@@ -21,7 +21,6 @@ pub struct DirectFactInput {
     origin: ContributionOrigin,
     portable: Option<PortableSymbolFacts>,
     source: Option<DeclarationBinding>,
-    source_address: Option<rift_protocol::identity::SourceAddress>,
     candidate_binding: Option<rift_protocol::symbol_read::SymbolBinding>,
     equivalence: Vec<EquivalenceEvidence>,
     references: Vec<SemanticReference>,
@@ -44,7 +43,6 @@ impl DirectFactInput {
             origin,
             portable: None,
             source: None,
-            source_address: None,
             candidate_binding: None,
             equivalence: Vec::new(),
             references: Vec::new(),
@@ -64,13 +62,6 @@ impl DirectFactInput {
     #[must_use]
     pub fn source(mut self, source: DeclarationBinding) -> Self {
         self.source = Some(source);
-        self
-    }
-
-    /// Retains the exact provider-established source address, including a fileless origin.
-    #[must_use]
-    pub fn source_address(mut self, address: rift_protocol::identity::SourceAddress) -> Self {
-        self.source_address = Some(address);
         self
     }
 
@@ -114,9 +105,6 @@ impl DirectFactInput {
         };
         if let Some(source) = self.source {
             builder = builder.source(source);
-        }
-        if let Some(address) = self.source_address {
-            builder = builder.source_address(address);
         }
         if let Some(binding) = self.candidate_binding {
             builder = builder.candidate_binding(binding);

@@ -17,7 +17,6 @@ fn selection() -> EngineInventorySelection {
             implements: true,
         },
         batch_inputs: 3,
-        records_max: 100,
     }
 }
 
@@ -32,7 +31,7 @@ fn fixture(root: &Path) -> Result<ReadService, RiftError> {
 }
 
 #[test]
-fn authored_sites_share_reference_type_and_heritage_positions_with_a_bound() -> TestResult {
+fn authored_sites_share_reference_type_and_heritage_positions() -> TestResult {
     let directory = tempfile::tempdir()?;
     std::fs::write(
         directory.path().join("graph.py"),
@@ -64,11 +63,6 @@ fn authored_sites_share_reference_type_and_heritage_positions_with_a_bound() -> 
             .iter()
             .any(|site| site.kinds.contains(&EdgeKind::References))
     );
-    let bounded = EngineInventorySelection {
-        records_max: 1,
-        ..selection()
-    };
-    assert!(sites(&reads, file, &seeds, bounded).is_err());
     let calls_only = EngineInventorySelection {
         calls: true,
         references: false,

@@ -935,8 +935,8 @@ impl Context<'_, '_> {
         }
         let result = (|| {
             let file = self.inventory.get(path)?;
-            if self.originals.get(path).copied() != Some(file.source)
-                || !super::source_is_valid(file.syntax, file.source)
+            if !self.originals.contains_key(path)
+                || !super::source_is_valid(file.syntax)
                 || file.syntax.macro_invocations().is_none()
             {
                 return None;
@@ -1038,7 +1038,7 @@ impl Context<'_, '_> {
         }
         let (path, range) = scope.definition(name)?;
         let defining = self.inventory.get(path.as_str())?;
-        if self.originals.get(path.as_str()).copied() != Some(defining.source)
+        if !self.originals.contains_key(path.as_str())
             || defining.syntax.has_errors()
             || !defining.syntax.symbols().iter().any(|symbol| {
                 symbol.name == name
@@ -1783,7 +1783,7 @@ impl Context<'_, '_> {
     }
 
     fn outline_keeps_macro_scope(&self, file: &SelectedFile<'_>) -> bool {
-        if self.originals.get(file.path.as_str()).copied() != Some(file.source)
+        if !self.originals.contains_key(file.path.as_str())
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {
@@ -1842,7 +1842,7 @@ impl Context<'_, '_> {
         if symbols.next().is_some()
             || symbol.item_range != *range
             || symbol.syntax_element_kind != Some(K::MACRO_DEFINITION)
-            || self.originals.get(path.as_str()).copied() != Some(defining.source)
+            || !self.originals.contains_key(path.as_str())
             || defining.syntax.has_errors()
         {
             return None;

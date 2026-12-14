@@ -22,7 +22,9 @@ pub enum SymbolPresence {
 
 impl ReadService {
     /// The local source context of the tree this service serves: the workspace's own
-    /// project and worktree, pinned to the served commit when the tree is one.
+    /// project and worktree, with the submodule and index selectors of the state it serves,
+    /// pinned to the served commit when the tree is one, with the resolver observations of
+    /// its dependency context.
     ///
     /// # Errors
     /// Returns the revision failure, or `read_unavailable` when the context cannot be captured.
@@ -34,16 +36,23 @@ impl ReadService {
         )
         .selector("project", "local")
         .selector("worktree", "local");
+        if let Some(submodule) = &self.source_state.submodule {
+            address = address.selector("submodule", submodule.as_str());
+        }
+        if self.source_state.cached {
+            address = address.selector("cached", "true");
+        }
         if let rift_protocol::revision::RevisionPoint::Commit(commit) =
             self.served_revision()?.point()
         {
             address = address.selector("revision", commit);
         }
-        rift_protocol::context::LocalContext::capture(
-            address.build()?,
-            rift_protocol::context::ResolverInputs::default(),
-        )
-        .or_else(|_| {
+        let inputs = self
+            .dependency_context()
+            .resolver_inputs()
+            .cloned()
+            .unwrap_or_default();
+        rift_protocol::context::LocalContext::capture(address.build()?, inputs).or_else(|_| {
             errors::server::read_unavailable()
                 .operation("symbols")
                 .detail("the served tree has no local source context")
@@ -54,8 +63,7 @@ impl ReadService {
     /// Reads independent symbol candidates from the selected immutable publication, in the
     /// local source context accepted by the owning router.
     ///
-    /// Full bindings and sources select contributions before grouping, bounds and paging.
-    /// Locator metadata remains in the index when a response exceeds its bound.
+    /// Full bindings and sources select contributions before grouping and source paging.
     ///
     /// # Errors
     /// Returns the captured provider failure when source metadata cannot be assembled, and
@@ -67,7 +75,7 @@ impl ReadService {
     ) -> Result<rift_protocol::symbol_read::SymbolCandidatesResult, RiftError> {
         use rift_protocol::symbol_read::{SymbolCandidatesResult, SymbolUnavailableReason};
         self.accept_revision(request.revision.as_ref())?;
-        let catalog = match self.index.symbol_candidates(&request.fqdn) {
+        let catalog = match self.index.symbol_candidates(request) {
             Ok(catalog) => catalog,
             Err(error) if error.slug() == errors::server::read_unavailable::SLUG => {
                 return Ok(SymbolCandidatesResult::unavailable(
@@ -152,6 +160,28 @@ fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolFqdn) -> 
     index.objects().any(|(candidate, _)| {
         candidate.as_str() == namespace || candidate.as_str().starts_with(&prefix)
     })
+}
+
+impl ReadService {
+    /// Reads an admitted occurrence publication through exact selected candidate membership.
+    ///
+    /// # Errors
+    /// Returns revision and provider metadata failures; unavailable selection remains a typed outcome.
+    pub fn occurrence_read(
+        &self,
+        publication: &rift_provider::OccurrencePublication,
+        context: &rift_protocol::context::LocalContext,
+        request: &rift_provider::OccurrenceSelection,
+    ) -> Result<Result<rift_provider::OccurrenceRead, SymbolUnavailableReason>, RiftError> {
+        self.accept_revision(request.symbol.revision.as_ref())?;
+        let served = self.served_revision()?;
+        if let rift_protocol::revision::RevisionPoint::Commit(commit) = served.point()
+            && context.source().selector("revision") != Some(commit)
+        {
+            return Ok(Err(SymbolUnavailableReason::Selection));
+        }
+        self.index.occurrence_read(publication, context, request)
+    }
 }
 
 #[cfg(test)]

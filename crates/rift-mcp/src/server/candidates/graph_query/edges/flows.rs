@@ -13,8 +13,8 @@ use rift_search::flow::{
 use rift_search::sparql::{FlowCallSite, QueryFlows};
 
 use super::{
-    AdjacencyStep, AdjacencyWalk, EdgeKind, GraphLimits, RequestDeadline, ResolvedWorkspace,
-    RiftMcp, TraversalDirection, coverage_failure,
+    AdjacencyStep, AdjacencyWalk, EdgeKind, RequestDeadline, ResolvedWorkspace, RiftMcp,
+    TraversalDirection, coverage_failure,
 };
 
 type Subject = Arc<rift_protocol::read::SymbolFqdn>;
@@ -47,7 +47,6 @@ impl<'request> FlowAcquisition<'request> {
     pub(in super::super) fn new(
         server: &'request RiftMcp,
         resolved: &'request ResolvedWorkspace,
-        limits: GraphLimits,
         deadline: RequestDeadline,
     ) -> Self {
         let step = AdjacencyStep {
@@ -55,7 +54,7 @@ impl<'request> FlowAcquisition<'request> {
             kind: EdgeKind::Calls,
         };
         Self {
-            walk: AdjacencyWalk::new(server, resolved, None, step, limits, deadline),
+            walk: AdjacencyWalk::new(server, resolved, None, step, deadline),
             cache: BTreeMap::new(),
         }
     }

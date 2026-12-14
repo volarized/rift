@@ -43,9 +43,8 @@ impl StaticReplay {
         let (javascript, tracker) = match &self.javascript {
             Some(context) => {
                 let (modules, tracker) = context.modules.retained_size(tracker);
-                let (dependencies, tracker) =
-                    context.dependencies.get_heap_size_with_tracker(tracker);
-                (modules.saturating_add(dependencies), tracker)
+                let (owners, tracker) = context.owners.get_heap_size_with_tracker(tracker);
+                (modules.saturating_add(owners), tracker)
             }
             None => (0, tracker),
         };
@@ -145,8 +144,8 @@ impl Source {
             } else {
                 0
             };
-        let content = match &self.content {
-            super::SourceContent::Shared(source)
+        let content = match &self.content.shared {
+            Some(source)
                 if source.strong_count() == 0 && tracker.track(source.as_ptr().cast::<()>()) =>
             {
                 std::mem::size_of::<String>() + 2 * std::mem::size_of::<usize>()

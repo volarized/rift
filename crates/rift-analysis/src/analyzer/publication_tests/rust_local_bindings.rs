@@ -1944,7 +1944,7 @@ fn rust_shared_source_preserves_semantic_bindings_and_refuses_ambiguous_shorthan
     let observation = |declarations| {
         [RustLspDeclarationFile {
             path: &path,
-            digest: FileDigest::of(SHARED_BINDING_SOURCE.as_bytes()),
+            digest: FileDigest::from_bytes(unit.file_digest),
             declarations,
         }]
     };

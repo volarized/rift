@@ -4,17 +4,23 @@ Generated from the served tool surface.
 
 ## edges
 
-Reads the known edges of one symbol by its canonical `fqdn`, or of each symbol of a list
-of FQDNs, and reports the `revision` each was read at. The answer holds one entry per
-FQDN in request order. Each edge names its `direction` (`in` or `out`), its `kind`, and the
-symbol at its other end. Use `symbols` to select candidates and sources and `search` for
-walks over several edges.
+Reads each candidate's edges at each public `fqdn`, in request order. `source` and
+`binding` select candidates, and `page` selects their page. `max_results` bounds
+candidates and edge entries; claims at one physical occurrence stay together.
+Continue with `edge_cursor` from `next_cursor`, keeping the selection, direction and
+`max_results`. `direction` reads `in` or `out` alone. Use `search` for walks over edges.
 
 Parameters:
 
-- `fqdn` (required) - Canonical symbol address, or a list of distinct addresses.
-- `registry` - Selects the defining registry of a package symbol.
-- `revision` - Selects a commit, release, or served tree.
+- `fqdn` (required) - Public symbol address, or a bounded list of distinct addresses.
+- `revision` - State of the selected workspace.
+- `source` - Selects contributions before candidate grouping.
+- `binding` - Complete resolver binding of one candidate.
+- `direction` - `in` or `out` reads one direction.
+- `include` - Projections attached to each edge.
+- `page` - One-based candidate page after selection.
+- `edge_cursor` - Opaque continuation of one requested symbol's entries on the selected candidate page.
+- `max_results` - Candidates and edge entries per page, at most 10,000.
 
 ## feedback
 
@@ -80,6 +86,6 @@ Parameters:
 - `source` - Selects contributions before candidate grouping and result bounds.
 - `binding` - Complete resolver binding.
 - `include` - Metadata requested beside each source, including sources without bytes.
-- `page` - One-based candidate page after selection.
-- `max_results` - Candidates per page, at most 10,000.
+- `page` - One-based source page after selection.
+- `max_results` - Sources per page, at most 10,000.
 

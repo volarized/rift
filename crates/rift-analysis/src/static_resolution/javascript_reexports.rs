@@ -181,6 +181,7 @@ fn sources<'source>(
                 captured: None,
                 replay_facts: document.map(|doc| doc.syntax_facts()),
                 replay_content: document.map(|doc| doc.source_content()),
+                replay_key: document.map(|doc| doc.digest()),
                 replay_placement: None,
                 placement: *placements.get(index)?,
             })
@@ -1017,6 +1018,7 @@ mod preparation_tests {
             captured: None,
             replay_facts: Some(&parsed[index]),
             replay_content: None,
+            replay_key: None,
             replay_placement: None,
             placement: &placements[index],
         });
@@ -1035,10 +1037,8 @@ mod preparation_tests {
         )
         .expect("initial work");
         assert!(recorded.deferred.is_empty());
-        assert!(receipts[0].get().is_some());
-        assert!(receipts[1].get().is_none());
-        assert!(receipts[2].get().is_some());
-        assert!(receipts[3].get().is_none());
+        let held = receipts.each_ref().map(|receipt| receipt.get().is_some());
+        assert_eq!(held, [true, false, true, false]);
         check_local_binding_charges(&recorded.files["a.ts"]);
         let mut full = Work::new(1024);
         let ordinary = files(&docs, &mut full).expect("complete sequential re-export preparation");

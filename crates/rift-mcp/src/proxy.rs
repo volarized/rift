@@ -452,7 +452,7 @@ impl RiftProxy {
             return match serde_json::from_value::<rift_protocol::mcp_symbol::SymbolsParams>(
                 request.arguments.clone().unwrap_or_default().into(),
             ) {
-                Ok(params) => self.symbols_backend(request, &params),
+                Ok(params) => self.source_selected_backend(request, params.source.as_ref()),
                 Err(_) => Ok(self),
             };
         }
@@ -4012,7 +4012,13 @@ mod tests {
     /// Asserts the registered project's edges and search answer for `known` through `proxy`.
     async fn assert_project_reads(proxy: &RiftProxy, known: &str) -> TestResult {
         for (tool, arguments) in [
-            ("edges", json!({"fqdn": known})),
+            (
+                "edges",
+                json!({
+                    "fqdn": "rift://symbol/typescript/index#known",
+                    "source": "rift://source?namespace=local&project=sample&worktree=local&path=index.ts"
+                }),
+            ),
             (
                 "search",
                 json!({"query": "SELECT ?symbol { SERVICE :search { ?hit :query 'known'; :scope 'local@sample'; :symbol ?symbol } }"}),
@@ -4030,8 +4036,14 @@ mod tests {
                 .structured_content
                 .ok_or("structured project answer")?;
             if tool == "edges" {
-                assert_eq!(value["symbols"][0]["outcome"], "found", "{value}");
-                assert_eq!(value["symbols"][0]["fqdn"], known, "{value}");
+                let candidate = &value["symbols"][0]["candidates"][0];
+                assert_eq!(
+                    candidate["sources"][0]
+                        .as_str()
+                        .map(|source| source.contains("project=sample")),
+                    Some(true),
+                    "{value}"
+                );
             } else {
                 assert_eq!(
                     value["answer"]["bindings"].as_array().map(Vec::len),
@@ -4308,7 +4320,7 @@ mod tests {
                 proxy.call_backend(&request)?,
                 &raw const proxy
             ));
-            let upstream = super::candidates::dispatch_symbols_request(&request, "global")?;
+            let upstream = super::candidates::dispatch_symbols_request(&request)?;
             assert_eq!(upstream.arguments, request.arguments);
         }
         Ok(())
@@ -4326,7 +4338,7 @@ mod tests {
         )?);
 
         let backend = proxy.call_backend(&request)?;
-        let upstream = super::candidates::dispatch_symbols_request(&request, "sample:docs")?;
+        let upstream = super::candidates::dispatch_symbols_request(&request)?;
 
         assert_eq!(
             backend.root.as_ref(),
@@ -4349,15 +4361,15 @@ mod tests {
         let position = CallToolRequestParams::new("symbols").with_arguments(
             serde_json::from_value(json!({"path": "lib.rs", "position": 0}))?,
         );
-        assert!(super::candidates::dispatch_symbols_request(&position, "sample:docs").is_err());
+        assert!(super::candidates::dispatch_symbols_request(&position).is_err());
         assert_eq!(
-            super::candidates::dispatch_symbols_request(&primary_request, "sample:docs")?.name,
+            super::candidates::dispatch_symbols_request(&primary_request)?.name,
             "symbols"
         );
         let malformed = CallToolRequestParams::new("symbols").with_arguments(
             serde_json::from_value(json!({"fqdn": id, "position": "zero"}))?,
         );
-        let error = super::candidates::dispatch_symbols_request(&malformed, "sample:docs")
+        let error = super::candidates::dispatch_symbols_request(&malformed)
             .expect_err("arguments outside the contributions form refuse");
         assert_eq!(error.slug(), errors::mcp::parameter_invalid::SLUG);
         Ok(())

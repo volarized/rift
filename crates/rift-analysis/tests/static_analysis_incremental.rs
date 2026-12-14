@@ -190,10 +190,11 @@ fn dependency_reselection_rebuilds_export_evidence_over_retained_syntax() {
     let app = package("app");
     let owner = app.namespace().expect("app owner");
     let app_origin = origin(app);
-    let app_sources = [PackageSource::new(
-        &root,
-        "pub use selected::start as launch;",
-    )];
+    let app_sources = [
+        PackageSource::new(&root, "pub use selected::start as launch;").with_file_digest(
+            super::test_capture::static_digest("pub use selected::start as launch;"),
+        ),
+    ];
     let mut capture: Option<PackageSyntax> = None;
     let mut old = None;
     for (revision, name) in [(1, "jobs"), (2, "tasks")] {

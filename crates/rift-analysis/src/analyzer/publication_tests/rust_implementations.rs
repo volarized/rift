@@ -2,6 +2,7 @@
 
 use super::*;
 use rift_provider::NormalizedTarget;
+use rift_syntax::ShippedLanguage;
 
 const ROOT: &str = "rift://symbol/cargo/beacon/~/rust/beacon";
 const LIB: &str = "use std::fmt;\npub struct Version { pub major: u64 }\npub trait Parse { fn parse(text: &str) -> Self; }\npub fn leaf() {}\nmod display;\nmod parse;\nmod jobs;\n";
@@ -101,7 +102,7 @@ fn assert_structural_implementation(parameters: &str, self_type: &str) {
     let coverage = publication
         .coverage
         .iter()
-        .find(|coverage| coverage.language.name == "rust")
+        .find(|coverage| ShippedLanguage::of(&coverage.language) == Some(ShippedLanguage::Rust))
         .expect("Rust coverage");
     assert!(
         coverage.identity_complete,

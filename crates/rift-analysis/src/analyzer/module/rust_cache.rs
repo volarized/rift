@@ -1,7 +1,9 @@
 //! Reuses Rust namespace preparation when a workspace changes only ECMAScript source.
 
+use rift_syntax::ShippedLanguage;
 use std::sync::{Arc, Weak};
 
+use rift_core::FileDigest;
 use rift_syntax::{EcmaScriptExtension, SyntaxFacts};
 use sha2::{Digest as _, Sha256};
 
@@ -12,17 +14,21 @@ use super::{PreparedModule, SelectedFile, finish_context, prepare_partitions, ru
 #[derive(Debug)]
 pub(crate) struct RustModuleCache {
     inventory: [u8; 32],
-    sources: Vec<(Weak<String>, Weak<SyntaxFacts>)>,
+    sources: Vec<SourceWitness>,
     prepared: Arc<PreparedModule>,
 }
+
+/// One checked source as a preparation saw it: its identity key, and its bytes and facts
+/// while another owner still holds them.
+type SourceWitness = (FileDigest, Weak<String>, Weak<SyntaxFacts>);
 
 impl RustModuleCache {
     pub(crate) fn retained_size<T: get_size2::GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
         let mut bytes = self
             .sources
             .capacity()
-            .saturating_mul(std::mem::size_of::<(Weak<String>, Weak<SyntaxFacts>)>());
-        for (source, facts) in &self.sources {
+            .saturating_mul(std::mem::size_of::<SourceWitness>());
+        for (_, source, facts) in &self.sources {
             if source.strong_count() == 0 && tracker.track(source.as_ptr().cast::<()>()) {
                 bytes = bytes.saturating_add(
                     std::mem::size_of::<String>() + 2 * std::mem::size_of::<usize>(),
@@ -194,6 +200,10 @@ fn prepare_rust(
 /// or differs from it by a body edit (`SyntaxFacts::body_edit`): one change inside one
 /// function body that moves every row the namespace pass reads without changing it. The
 /// export positions of a body-edited file then move through its shift.
+///
+/// A source is the one the preparation was built from when its identity key, the Git blob
+/// or stat record the index read it under, is unchanged. Only a source whose identity moved
+/// has its bytes compared, by the body-edit check.
 fn reuse_preparation(
     previous: Option<&Arc<RustModuleCache>>,
     inventory: [u8; 32],
@@ -209,26 +219,22 @@ fn reuse_preparation(
     }
     let mut reopened = false;
     let mut shifts = Vec::new();
-    for (file, (source, facts)) in checked().zip(&previous.sources) {
+    for (file, (digest, source, facts)) in checked().zip(&previous.sources) {
         let same_bytes = std::ptr::eq(source.as_ptr(), file.source_content().as_ref());
         let same_facts = std::ptr::eq(facts.as_ptr(), file.syntax());
         if same_bytes && same_facts {
             continue;
         }
         reopened = true;
-        // A witness equal by pointer is alive, so both upgrade whenever the old file is held.
-        let shift = source
-            .upgrade()
-            .zip(facts.upgrade())
-            .and_then(|(old, facts)| {
-                if old.as_str() == file.source() && facts.as_ref() == file.syntax() {
-                    Some(None)
-                } else {
-                    facts
-                        .body_edit(&old, file.syntax(), file.source())
-                        .map(Some)
-                }
-            });
+        let shift = if *digest == file.digest() {
+            Some(None)
+        } else {
+            source
+                .upgrade()
+                .zip(facts.upgrade())
+                .and_then(|(old, facts)| facts.body_edit(&old, file.syntax(), file.source()))
+                .map(Some)
+        };
         match shift {
             Some(None) => {}
             Some(Some(shift)) => shifts.push((file.path().as_str(), shift)),
@@ -274,12 +280,13 @@ fn reuse_preparation(
     }))
 }
 
-fn source_witnesses(documents: &[&IndexedFile]) -> Vec<(Weak<String>, Weak<SyntaxFacts>)> {
+fn source_witnesses(documents: &[&IndexedFile]) -> Vec<SourceWitness> {
     documents
         .iter()
         .filter(|file| checks_source(file))
         .map(|file| {
             (
+                file.digest(),
                 Arc::downgrade(file.source_content()),
                 Arc::downgrade(file.syntax_facts()),
             )
@@ -291,10 +298,8 @@ fn source_witnesses(documents: &[&IndexedFile]) -> Vec<(Weak<String>, Weak<Synta
 /// the key. The resolver validates the Rust language before reading that source as Rust.
 /// Cargo configuration and every other context input are checked in full.
 fn checks_source(file: &IndexedFile) -> bool {
-    let ecmascript = matches!(
-        file.syntax().language().name.as_str(),
-        "javascript" | "typescript"
-    );
+    let ecmascript =
+        ShippedLanguage::of(file.syntax().language()).is_some_and(ShippedLanguage::is_ecmascript);
     let extension = file
         .path()
         .as_str()
@@ -311,6 +316,9 @@ fn checks_source(file: &IndexedFile) -> bool {
         ))
 }
 
+/// The key of every input the preparation reads apart from the checked sources. Context
+/// files enter by path and identity key; one the capture names no identity for leaves the
+/// preparation uncached. The digest compacts paths and identity keys, never file bytes.
 fn inventory_key(input: &ModulePlacementInput<'_>, documents: &[&IndexedFile]) -> Option<[u8; 32]> {
     if !input.namespace().is_local()
         || input.rust_configuration().is_some()
@@ -320,9 +328,9 @@ fn inventory_key(input: &ModulePlacementInput<'_>, documents: &[&IndexedFile]) -
         || !input.import_roots().is_empty()
         || !input.modules().is_empty()
         || input.files().len() != documents.len()
-        || !documents
-            .iter()
-            .any(|file| file.syntax().language().name == "rust")
+        || !documents.iter().any(|file| {
+            ShippedLanguage::of(file.syntax().language()) == Some(ShippedLanguage::Rust)
+        })
     {
         return None;
     }
@@ -359,7 +367,7 @@ fn inventory_key(input: &ModulePlacementInput<'_>, documents: &[&IndexedFile]) -
     );
     for file in input.context_sources() {
         add(&mut hash, file.path().as_str().as_bytes());
-        add(&mut hash, file.text().as_bytes());
+        add(&mut hash, file.file_digest()?.as_bytes());
     }
     if let Some(paths) = input.build_paths() {
         hash.update([1]);

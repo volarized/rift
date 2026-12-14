@@ -1,5 +1,6 @@
 //! Private ECMAScript bindings in physically admitted callback bodies.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::PortableSymbolFacts;
@@ -84,7 +85,8 @@ impl Records {
                 by_unit
             });
         for file in files.values().filter(|file| {
-            file.file.file.syntax().language().name == "typescript"
+            ShippedLanguage::of(file.file.file.syntax().language())
+                .is_some_and(ShippedLanguage::is_typescript)
                 && !crate::static_resolution::is_declaration_file(file.file.file.path().as_str())
         }) {
             let Some(ranges) = placed.get(&file.unit) else {

@@ -18,6 +18,7 @@ mod value_reads;
 /// calls and returns, so a recursive function would recurse forever without it.
 const RECEIVER_DEPTH_MAX: usize = 64;
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -359,7 +360,7 @@ impl<'source> Namespaces<'source> {
                 let mut emissions = Emissions::default();
                 for file in files
                     .values()
-                    .filter(|file| file.document.facts.language().name == "rust")
+                    .filter(|file| file.language == Some(ShippedLanguage::Rust))
                 {
                     if alternatives.contains(file.document.path.as_str()) {
                         continue;
@@ -485,7 +486,7 @@ impl<'source> Namespaces<'source> {
     ) -> Option<()> {
         for (&path, file) in files
             .iter()
-            .filter(|(_, file)| file.document.facts.language().name == "rust")
+            .filter(|(_, file)| file.language == Some(ShippedLanguage::Rust))
         {
             self.admit_calls(path, file.facts, work)?;
             for &(name, result) in file.facts.declared_types() {
@@ -537,7 +538,7 @@ impl<'source> Namespaces<'source> {
     ) -> Option<()> {
         for (&path, file) in files
             .iter()
-            .filter(|(_, file)| file.document.facts.language().name == "rust")
+            .filter(|(_, file)| file.language == Some(ShippedLanguage::Rust))
         {
             let deref_traits = deref::trait_headers(file, work)?;
             for implementation in file.facts.inherent_impls() {
@@ -620,7 +621,7 @@ impl<'source> Namespaces<'source> {
     ) -> Option<()> {
         for (&path, file) in files
             .iter()
-            .filter(|(_, file)| file.document.facts.language().name == "rust")
+            .filter(|(_, file)| file.language == Some(ShippedLanguage::Rust))
         {
             for &(name, bound) in file.facts.declared_types() {
                 if file
@@ -2069,7 +2070,7 @@ fn unadmitted_alternatives<'source>(
     let mut declared = Vec::new();
     for (&path, file) in files
         .iter()
-        .filter(|(_, file)| file.document.facts.language().name == "rust")
+        .filter(|(_, file)| file.language == Some(ShippedLanguage::Rust))
     {
         for symbol in file.document.facts.symbols() {
             if !work.charge() {
@@ -2151,7 +2152,7 @@ fn unadmitted_chain_modules<'source>(
     let mut declared = BTreeSet::<Vec<String>>::new();
     for (&path, file) in files
         .iter()
-        .filter(|(_, file)| file.document.facts.language().name == "rust")
+        .filter(|(_, file)| file.language == Some(ShippedLanguage::Rust))
     {
         let base = file.document.placement.module_path();
         if !base.is_empty() {

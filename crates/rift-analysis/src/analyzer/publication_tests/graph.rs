@@ -1304,25 +1304,31 @@ fn paired_python_analysis(
 }
 
 #[test]
-fn paired_python_imports_refuse_a_competing_module() {
+fn python_imports_select_a_regular_package_over_its_paired_module_file() {
     let analysis = fixture::package_analysis(
         ShippedLanguage::Python,
         vec![
             ("pkg/__init__.py", ""),
-            ("pkg/model.py", "def build(): return 1\n"),
-            ("pkg/model.pyi", "def build() -> int: ...\n"),
+            ("pkg/model.py", "def shadowed(): return 1\n"),
+            ("pkg/model.pyi", "def shadowed() -> int: ...\n"),
             ("pkg/model/__init__.py", "def build(): return 2\n"),
             (
                 "pkg/consumer.py",
-                "from pkg.model import build\ndef run(): return build()\n",
+                "from pkg.model import build, shadowed\n\
+                 def run(): return build()\n\
+                 def stale(): return shadowed()\n",
             ),
         ],
     );
-    assert!(!analysis.publication().edges.iter().any(|edge| {
-        edge.kinds == [EdgeKind::Calls]
-            && edge.from.as_str().ends_with("/consumer#run")
-            && edge.to.as_str().ends_with("/model#build")
-    }));
+    let calls = |from: &str, to: &str| {
+        analysis.publication().edges.iter().any(|edge| {
+            edge.kinds == [EdgeKind::Calls]
+                && edge.from.as_str().ends_with(from)
+                && edge.to.as_str().ends_with(to)
+        })
+    };
+    assert!(calls("/consumer#run", "/model#build"));
+    assert!(!calls("/consumer#stale", "/model#shadowed"));
 }
 
 fn source_span(source: &str, range: SourceRange) -> &str {

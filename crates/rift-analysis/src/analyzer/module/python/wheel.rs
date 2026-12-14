@@ -1,5 +1,6 @@
 //! Logical stub package roots backed by captured wheel ownership.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::BTreeSet;
 
 use rift_dependency::{
@@ -18,7 +19,7 @@ pub(in crate::analyzer::module) fn stub_wheel_root(
     let SymbolNamespace::Package { manager, name, .. } = input.namespace() else {
         return None;
     };
-    if manager != "pypi" || input.language().name != "python" {
+    if manager != "pypi" || ShippedLanguage::of(input.language()) != Some(ShippedLanguage::Python) {
         return None;
     }
     let version = input.release_version()?;
@@ -63,8 +64,7 @@ pub(in crate::analyzer::module) fn stub_wheel_root(
             continue;
         }
         let path = captured.path().as_str();
-        let stub_path = path.strip_suffix(".pyi");
-        let Some(module_path) = stub_path.or_else(|| path.strip_suffix(".py")) else {
+        let Some((module_path, extension)) = rift_syntax::PythonExtension::split(path) else {
             continue;
         };
         let folder = module_path.split('/').next()?;
@@ -78,7 +78,7 @@ pub(in crate::analyzer::module) fn stub_wheel_root(
         if !roots.contains(logical) {
             continue;
         }
-        if stub_path.is_none() || !path.contains('/') || !recorded.contains(path) {
+        if !extension.is_stub() || !path.contains('/') || !recorded.contains(path) {
             return None;
         }
         witnessed.insert(logical);
@@ -97,7 +97,11 @@ pub(in crate::analyzer::module) fn stub_wheel_root(
 /// One unambiguous stub directory written in the wheel RECORD.
 fn recorded_stub_module<'record>(recorded: &BTreeSet<&'record str>) -> Option<&'record str> {
     let mut modules = recorded.iter().filter_map(|path| {
-        let (folder, module_path) = path.strip_suffix(".pyi")?.split_once('/')?;
+        let (stem, extension) = rift_syntax::PythonExtension::split(path)?;
+        if !extension.is_stub() {
+            return None;
+        }
+        let (folder, module_path) = stem.split_once('/')?;
         let module = folder.strip_suffix(STUB_SUFFIX)?;
         (python_identifier_is_valid(module)
             && module_path.split('/').all(python_identifier_is_valid))

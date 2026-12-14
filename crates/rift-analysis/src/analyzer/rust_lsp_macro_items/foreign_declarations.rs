@@ -1,5 +1,6 @@
 //! Checks authored signatures and statics against complete selected Rust foreign declarations.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{FileDigest, ProjectPath, SourceRange};
@@ -448,7 +449,9 @@ impl<'a> ImportedOwners<'a> {
     ) -> Self {
         let mut proof = Self::default();
         for unit in &publication.units {
-            if !unit.source_complete || unit.language.name != "rust" {
+            if !unit.source_complete
+                || ShippedLanguage::of(&unit.language) != Some(ShippedLanguage::Rust)
+            {
                 continue;
             }
             let Some(rows) = declarations.get(unit.unit.as_str()) else {
@@ -460,7 +463,7 @@ impl<'a> ImportedOwners<'a> {
             if !same_source(
                 publication,
                 &path,
-                FileDigest::of(unit.source.as_bytes()),
+                FileDigest::from_bytes(unit.file_digest),
                 unit,
             ) {
                 continue;

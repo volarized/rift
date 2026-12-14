@@ -25,11 +25,166 @@ fn build(files: &[(&str, &str)]) -> (tempfile::TempDir, WorkspaceIndex) {
     (directory, index)
 }
 
+/// The static calls `symbol` makes, read in the local context of `main.py`.
+fn static_calls(index: &WorkspaceIndex, symbol: &str) -> rift_provider::OccurrenceRead {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        read::{EdgeKind, EdgeProvider, TraversalDirection},
+        symbol_read::SymbolCandidatesParams,
+    };
+    use std::collections::BTreeSet;
+
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=main.py",
+        )
+        .expect("source"),
+        ResolverInputs::default(),
+    )
+    .expect("context");
+    let symbol: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({ "fqdn": symbol })).expect("selection");
+    let request = rift_provider::OccurrenceSelection {
+        symbol,
+        direction: TraversalDirection::Out,
+        providers: BTreeSet::from([EdgeProvider::Static]),
+        kinds: BTreeSet::from([EdgeKind::Calls]),
+    };
+    let publication = index
+        .occurrence_publication(
+            &context,
+            &request.symbol,
+            &[request.direction],
+            &rift_index::ProviderClaims::default(),
+        )
+        .expect("publication");
+    let catalog = index
+        .symbol_candidates(&request.symbol)
+        .expect("candidates");
+    publication
+        .read(
+            &catalog,
+            &context,
+            &index.occurrence_evidence().expect("evidence"),
+            &request,
+        )
+        .expect("calls")
+}
+
+/// The index of `directory` built cold, and the index rescanned from `index`.
+fn reread(directory: &std::path::Path, index: &WorkspaceIndex) -> [WorkspaceIndex; 2] {
+    let rebuilt = WorkspaceIndex::build(
+        directory,
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+    )
+    .expect("rebuilt index");
+    let rescanned = index
+        .rescanned(&SourceVisibility::default())
+        .expect("rescanned index");
+    [rebuilt, rescanned]
+}
+
+/// The call sites each candidate of a read holds, in candidate order.
+fn call_sites(read: &rift_provider::OccurrenceRead) -> Vec<usize> {
+    read.candidates
+        .iter()
+        .map(|candidate| candidate.portable.len())
+        .collect()
+}
+
+#[test]
+fn python_call_publication_refuses_stub_only_targets() {
+    use std::collections::BTreeSet;
+    const RUN: &str = "rift://symbol/python/main#run";
+
+    let main = "from mod import present, missing\ndef run():\n    present()\n    missing()\n";
+    let stub = "def present() -> None: ...\ndef missing() -> None: ...\n";
+    let directory = tempfile::tempdir().expect("workspace");
+    for (path, text) in [
+        ("main.py", main),
+        ("mod.py", "def present(): pass\n"),
+        ("mod.pyi", stub),
+    ] {
+        std::fs::write(directory.path().join(path), text).expect("source");
+    }
+    let index = WorkspaceIndex::build(
+        directory.path(),
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+    )
+    .expect("index");
+    // The stub-only call stays unresolved: the read keeps the runtime call alone.
+    let partial = static_calls(&index, RUN);
+    let records = &partial.candidates[0].records;
+    // The callee and call ranges of one occurrence share its key.
+    let occurrences = records
+        .iter()
+        .map(|row| row.key.as_str())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(occurrences.len(), 1, "only the call of `present` resolves");
+    assert!(records.iter().all(|row| runtime_target(&row.target)));
+    std::fs::write(
+        directory.path().join("mod.py"),
+        "def present(): pass\ndef missing(): pass\n",
+    )
+    .expect("implementation");
+    let [rebuilt, rescanned] = reread(directory.path(), &index);
+    let answer = static_calls(&rebuilt, RUN);
+    let incremental = static_calls(&rescanned, RUN);
+    assert_eq!(answer.candidates[0].portable.len(), 2);
+    assert_eq!(
+        answer.candidates[0].portable,
+        incremental.candidates[0].portable
+    );
+    assert!(
+        answer.candidates[0]
+            .records
+            .iter()
+            .all(|row| runtime_target(&row.target))
+    );
+}
+
+#[test]
+fn python_failed_module_lookups_resolve_once_the_module_appears_and_fail_once_it_goes() {
+    const GO: &str = "rift://symbol/python/main#go";
+    let (directory, index) = build(&[(
+        "main.py",
+        "from pkg.leaf import run\ndef go():\n    run()\n",
+    )]);
+    assert_eq!(call_sites(&static_calls(&index, GO)), [0]);
+    let leaf = directory.path().join("pkg/leaf.py");
+    std::fs::create_dir_all(leaf.parent().expect("package")).expect("package directory");
+    std::fs::write(&leaf, "def run(): pass\n").expect("module");
+    let [rebuilt, rescanned] = reread(directory.path(), &index);
+    let cold = static_calls(&rebuilt, GO);
+    assert_eq!(call_sites(&cold), [1], "the appeared module binds the call");
+    assert_eq!(
+        static_calls(&rescanned, GO).candidates[0].portable,
+        cold.candidates[0].portable
+    );
+    std::fs::remove_file(&leaf).expect("module removed");
+    let [rebuilt, rescanned] = reread(directory.path(), &rescanned);
+    assert_eq!(call_sites(&static_calls(&rebuilt, GO)), [0]);
+    assert_eq!(call_sites(&static_calls(&rescanned, GO)), [0]);
+}
+
+/// Whether a call target lies in the runtime module `mod.py`, not its stub.
+fn runtime_target(target: &rift_protocol::occurrence::OccurrenceTarget) -> bool {
+    target.source.as_ref().is_some_and(|source| {
+        matches!(source.target(), rift_protocol::identity::SourceTarget::Path(path) if path == "mod.py")
+    })
+}
+
 #[test]
 fn test_python_reexports_keep_the_written_module_and_terminal_import() {
     let source = "from __future__ import annotations\nimport typing\n\nif typing.TYPE_CHECKING:\n    from .barrel import Settings as Selected, Other\n\ndef enabled(record: Selected) -> bool:\n    return record.enabled\n";
     let direct_source = "from .model import Settings\n";
-    let refused = "from .shadowed import Settings as Shadowed\nfrom .cycle_a import Settings as Cyclic\nfrom .ambiguous import Settings as Ambiguous\n";
+    let refused =
+        "from .shadowed import Settings as Shadowed\nfrom .cycle_a import Settings as Cyclic\n";
     let (_directory, index) = build(&[
         ("pkg/__init__.py", ""),
         (
@@ -53,14 +208,6 @@ fn test_python_reexports_keep_the_written_module_and_terminal_import() {
         (
             "pkg/cycle_b.py",
             "from .cycle_a import Settings as Settings\n",
-        ),
-        (
-            "pkg/ambiguous.py",
-            "from .model import Settings as Settings\n",
-        ),
-        (
-            "pkg/ambiguous/__init__.py",
-            "from ..model import Settings as Settings\n",
         ),
         ("pkg/refused.py", refused),
     ]);
@@ -124,7 +271,7 @@ fn test_python_reexports_keep_the_written_module_and_terminal_import() {
         let range = edge.occurrence().range();
         let start = usize::try_from(range.start()).expect("source start");
         let end = usize::try_from(range.end()).expect("source end");
-        assert!(![".shadowed", ".cycle_a", ".ambiguous"].contains(&&refused[start..end]));
+        assert!(![".shadowed", ".cycle_a"].contains(&&refused[start..end]));
     }
     assert_eq!(index.edges().dropped_edges(), 0);
 }
@@ -788,4 +935,27 @@ fn test_python_aliased_annotation_reads_its_written_module_qualifier() {
             .collect::<Vec<_>>();
         assert_eq!(occurrences, [(start, start + length)], "{source}");
     }
+}
+
+#[test]
+fn python_namespace_portions_merge_across_projects() {
+    const PROJECT: &str = "[project]\nname = 'part'\nversion = '0.1.0'\n";
+    let (_directory, index) = build(&[
+        ("a/pyproject.toml", PROJECT),
+        ("a/ns/left.py", "def left(): pass\n"),
+        ("b/pyproject.toml", PROJECT),
+        (
+            "b/ns/right.py",
+            "from ns.left import left\ndef right():\n    left()\n",
+        ),
+    ]);
+    assert!(
+        index.edges().edges().any(|edge| {
+            edge.kind().as_ref() == "calls"
+                && edge.from().as_str() == "rift://symbol/local/~/python/ns/right#right"
+                && edge.to().as_str() == "rift://symbol/local/~/python/ns/left#left"
+        }),
+        "{:?}",
+        index.edges()
+    );
 }

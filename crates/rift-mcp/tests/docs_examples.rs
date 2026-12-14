@@ -543,7 +543,12 @@ async fn capture_local_symbol_examples(
             json!({"fqdn": symbol_request(&symbol)?["fqdn"], "include":["signatures","documentation"]}),
             false,
         ),
-        ("local-edges", "edges", json!({"fqdn": symbol}), false),
+        (
+            "local-edges",
+            "edges",
+            json!({"fqdn": symbol_request(&symbol)?["fqdn"], "include": {"providers": true}}),
+            false,
+        ),
         (
             "local-symbol-selection",
             "symbols",
@@ -638,29 +643,33 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
     );
     let edges_example = &queries["local-edges"];
     let listing = edges_example["text"].as_str().ok_or("local edges text")?;
-    assert_eq!(listing.lines().next(), Some(symbol), "{edges_example}");
-    assert!(
-        listing.lines().any(|line| line == "edges:")
-            && listing.lines().any(|line| line.trim() == "in:")
-            && listing.lines().any(|line| line.trim() == "out:"),
+    assert_eq!(
+        listing.lines().next(),
+        Some(address.as_str()),
         "{edges_example}"
     );
-    let edges = edges_example["json"]["symbols"][0]["edges"]
+    let candidate = &edges_example["json"]["symbols"][0]["candidates"][0];
+    let edges = candidate["edges"]
         .as_array()
-        .ok_or("local symbol edges")?;
-    for (direction, endpoint) in [("in", "load_default_config"), ("out", "parse_config")] {
-        let id = format!("rift://symbol/local/~/rust/example_project/config#{endpoint}");
+        .ok_or("local candidate edges")?;
+    for (incoming, endpoint) in [(true, "load_default_config"), (false, "parse_config")] {
+        let id = format!("rift://symbol/rust/example_project/config#{endpoint}");
         assert!(
             edges.iter().any(|edge| {
-                edge["direction"] == direction && edge["kind"] == "calls" && edge["symbol"] == id
+                edge["kind"] == "calls"
+                    && edge["providers"] == json!(["static"])
+                    && edge["entries"]
+                        .as_array()
+                        .is_some_and(|entries| !entries.is_empty())
+                    && if incoming {
+                        edge["from_symbol"] == id
+                    } else {
+                        edge["to"] == id && edge["from"] == candidate["sources"][0]
+                    }
             }),
             "{edges_example}"
         );
-        let edge_text = format!("calls | {id}");
-        assert!(
-            listing.lines().any(|line| line.trim() == edge_text),
-            "{edges_example}"
-        );
+        assert!(listing.contains(&id), "{edges_example}");
     }
     let projected = &queries["local-symbol-selection"];
     let projected_json = &projected["json"]["symbols"][0];
@@ -680,14 +689,6 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
     );
     assert_eq!(source_example["json"]["contents"][0]["uri"], source["uri"]);
     assert!(!text.contains("code:"));
-    assert!(
-        listing.contains("contains | rift://symbol/local/~/rust/example_project/config"),
-        "{edges_example}"
-    );
-    assert!(
-        listing.contains("calls | rift://symbol/local/~/rust/example_project/config#parse_config"),
-        "{edges_example}"
-    );
     assert!(!text.contains("visibility_modifier"), "{source_example}");
     let syntax = queries["source-syntax"]["json"]["answer"]["bindings"]
         .as_array()

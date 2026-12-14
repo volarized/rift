@@ -1,5 +1,6 @@
 //! Builds lookup tables for captured static references in source order.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
@@ -226,7 +227,8 @@ impl<'source> PreparedFile<'source> {
         let facts = if let Some(facts) = captured {
             facts
         } else {
-            if document.facts.language().name != "rust" || document.facts.source_digest().is_none()
+            if document.language() != Some(ShippedLanguage::Rust)
+                || document.facts.source_digest().is_none()
             {
                 return Some(Self {
                     file: None,
@@ -330,6 +332,7 @@ mod tests {
             captured: None,
             replay_facts: Some(&parsed[index]),
             replay_content: None,
+            replay_key: None,
             replay_placement: None,
         });
         let sources = paths

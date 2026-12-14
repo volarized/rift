@@ -18,14 +18,15 @@ use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::{CapturedView, SymbolUnavailableReason};
 use rift_search::sparql::{
     AdjacencySelection, AdjacencyStep, EdgeReification, GraphDatasetBuilder, GraphFact,
-    GraphLimits, OccurrenceSelection, ReachedContributions, RevisionIri, SymbolAddress,
-    SymbolRelation, SyntaxLocation,
+    OccurrenceSelection, ReachedContributions, RevisionIri, SymbolAddress, SymbolRelation,
+    SyntaxLocation,
 };
 
 use super::super::super::{RequestDeadline, ResolvedWorkspace, RiftMcp};
 use super::exact::exact_request;
 use super::installed::{InstalledAnalyses, InstalledTarget};
 
+mod claims;
 mod flows;
 mod inventory;
 mod precision;
@@ -36,7 +37,6 @@ use inventory::InventoryRead;
 use precision::TargetAmbiguity;
 
 const REQUESTS_MAX: u64 = 64;
-const RECORDS_MAX: u64 = 10_000;
 
 struct RemoteRevision {
     registry: Option<Registry>,
@@ -65,10 +65,6 @@ pub(super) struct AcquiredAdjacency {
 
 impl AcquiredAdjacency {
     fn admit_inventory(&mut self, read: &InventoryRead) -> Result<(), RiftError> {
-        let maximum = GraphLimits::default().triples_max();
-        if self.local_edges.len().saturating_add(read.records) > maximum {
-            return Err(coverage_failure());
-        }
         self.admit_package_details(read)?;
         self.partial |= read.partial;
         self.edge_facts.extend(read.edge_facts.iter().cloned());
@@ -76,7 +72,7 @@ impl AcquiredAdjacency {
         self.local_edges.extend(read.local_edges.iter().cloned());
         for (seed, calls) in &read.calls {
             self.edge_facts.extend(calls.edges.iter().cloned());
-            self.local.extend(call_occurrences(&calls.edges));
+            self.local.extend(call_occurrences(calls));
             self.local_edges.extend(
                 calls
                     .local
@@ -527,18 +523,8 @@ impl AcquiredAdjacency {
         &mut self,
         mut page: EdgeSearchPage,
         step: AdjacencyStep,
-        remaining: &mut EdgeReadLimits,
-        reached: &mut Option<AcquisitionBudget>,
         frontier: &mut BTreeSet<SymbolFqdn>,
     ) -> Result<(), RiftError> {
-        let maximum = usize::try_from(remaining.bytes_max).unwrap_or(usize::MAX);
-        let charged = crate::proxy::encode_bounded(&page, maximum)
-            .map_err(super::encoding_failure)?
-            .len();
-        remaining.bytes_max = remaining
-            .bytes_max
-            .checked_sub(u64::try_from(charged).map_err(|_| coverage_failure())?)
-            .ok_or_else(coverage_failure)?;
         self.partial |= page.groups.iter().any(|group| !group.complete);
         for group in &page.groups {
             let endpoints = group
@@ -557,14 +543,6 @@ impl AcquiredAdjacency {
                     return Err(coverage_failure());
                 }
             }
-            // Short record identities can collide; count by content instead. Merged edges
-            // are content-unique within a group, and a usage's projections share its content.
-            let usages: BTreeSet<_> = group
-                .occurrences
-                .iter()
-                .map(|record| occurrence_key(&record.occurrence))
-                .collect();
-            charge_records(remaining, reached, group.edges.len() + usages.len())?;
             frontier.extend(group.edges.iter().map(|record| {
                 endpoint((&record.edge.from, &record.edge.to), step.direction).clone()
             }));
@@ -585,17 +563,10 @@ impl RiftMcp {
         &self,
         resolved: &ResolvedWorkspace,
         selected: &AdjacencySelection,
-        limits: GraphLimits,
         deadline: RequestDeadline,
     ) -> Result<Result<AcquiredAdjacency, SearchUnavailable>, RiftError> {
-        let mut walk = AdjacencyWalk::new(
-            self,
-            resolved,
-            Some(selected),
-            selected.step(0),
-            limits,
-            deadline,
-        );
+        let mut walk =
+            AdjacencyWalk::new(self, resolved, Some(selected), selected.step(0), deadline);
         let mut frontier = BTreeSet::from([selected.seed.clone()]);
         let mut visited = BTreeSet::new();
         let mut depth = 0u32;
@@ -723,7 +694,6 @@ impl<'request> AdjacencyWalk<'request> {
         resolved: &'request ResolvedWorkspace,
         selected: Option<&'request AdjacencySelection>,
         step: AdjacencyStep,
-        limits: GraphLimits,
         deadline: RequestDeadline,
     ) -> Self {
         Self {
@@ -735,8 +705,6 @@ impl<'request> AdjacencyWalk<'request> {
             configuration: resolved.published.configuration.global_configuration(),
             remaining: EdgeReadLimits {
                 requests_max: REQUESTS_MAX,
-                records_max: RECORDS_MAX,
-                bytes_max: u64::try_from(limits.literal_bytes_max()).unwrap_or(u64::MAX),
             },
             reached: None,
             acquired: AcquiredAdjacency::default(),
@@ -831,7 +799,6 @@ impl<'request> AdjacencyWalk<'request> {
         );
         self.edge_static_step(seed, kind, frontier)?;
         for (from, relation, to) in inventory.edges(seed, relation(kind)?, direction) {
-            charge_records(&mut self.remaining, &mut self.reached, 1)?;
             frontier.insert(match direction {
                 TraversalDirection::Out => to.clone(),
                 TraversalDirection::In => from.clone(),
@@ -880,7 +847,6 @@ impl<'request> AdjacencyWalk<'request> {
                 .cloned(),
         );
         for (from, kind, to) in inventory.edges(seed, SymbolRelation::HasType, direction) {
-            charge_records(&mut self.remaining, &mut self.reached, 1)?;
             frontier.insert(match direction {
                 TraversalDirection::Out => to.clone(),
                 TraversalDirection::In => from.clone(),
@@ -921,7 +887,7 @@ impl<'request> AdjacencyWalk<'request> {
         self.acquired.edge_facts.extend(references.edges);
         self.acquired.warnings.extend(references.edge_warnings);
         let occurrences = references.occurrences;
-        charge_records(&mut self.remaining, &mut self.reached, occurrences.len())?;
+
         frontier.extend(occurrences.iter().filter_map(|item| item.enclosing.clone()));
         self.acquired.admit_references(seed, occurrences);
         Ok(())
@@ -960,7 +926,6 @@ impl<'request> AdjacencyWalk<'request> {
                 .cloned(),
         );
         if let Some(indices) = inventory.outgoing_references.get(seed) {
-            charge_records(&mut self.remaining, &mut self.reached, indices.len())?;
             for index in indices {
                 let occurrence = inventory.local[*index].clone();
                 frontier.insert(occurrence.target.clone());
@@ -1048,7 +1013,7 @@ impl<'request> AdjacencyWalk<'request> {
             self.acquired.incomplete = true;
             calls.packages.clear();
         }
-        self.admit_local_calls(seed, calls, frontier)?;
+        self.admit_local_calls(seed, calls, frontier);
         Ok(())
     }
 
@@ -1066,7 +1031,6 @@ impl<'request> AdjacencyWalk<'request> {
         };
         let relation = relation(kind)?;
         for edge in adjacent.iter().filter(|edge| edge.kind() == kind) {
-            charge_records(&mut self.remaining, &mut self.reached, 1)?;
             let from = edge.from().clone();
             let to = edge.to().clone();
             frontier.insert(match self.step.direction {
@@ -1084,12 +1048,7 @@ impl<'request> AdjacencyWalk<'request> {
         seed: &SymbolFqdn,
         calls: rift_server::GraphCalls,
         frontier: &mut BTreeSet<SymbolFqdn>,
-    ) -> Result<(), RiftError> {
-        charge_records(
-            &mut self.remaining,
-            &mut self.reached,
-            calls.corroboration.len(),
-        )?;
+    ) {
         for conflict in calls.corroboration.iter().filter(|record| !record.agrees) {
             let engine_target = match &conflict.engine_target {
                 rift_server::CallDestination::Local(target) => target.as_str(),
@@ -1131,12 +1090,11 @@ impl<'request> AdjacencyWalk<'request> {
             .selected
             .is_none_or(|selection| selection.occurrences.is_some())
         {
-            self.acquired.local.extend(call_occurrences(&calls.edges));
+            self.acquired.local.extend(call_occurrences(&calls));
         }
         self.acquired.edge_facts.extend(calls.edges);
-        charge_records(&mut self.remaining, &mut self.reached, calls.local.len())?;
-        for (neighbor, ranges) in calls.local {
-            charge_records(&mut self.remaining, &mut self.reached, ranges.len())?;
+
+        for (neighbor, _) in calls.local {
             let (caller, target) = match self.step.direction {
                 TraversalDirection::Out => (seed, &neighbor),
                 TraversalDirection::In => (&neighbor, seed),
@@ -1146,7 +1104,6 @@ impl<'request> AdjacencyWalk<'request> {
                 .push((caller.clone(), SymbolRelation::Calls, target.clone()));
             frontier.insert(neighbor.clone());
         }
-        Ok(())
     }
 
     async fn verify_installed(&self) -> Result<(), RiftError> {
@@ -1209,10 +1166,9 @@ impl<'request> AdjacencyWalk<'request> {
             if !calls.packages.is_empty() {
                 self.name_package_calls(&mut calls, false).await?;
             }
-            charge_records(&mut self.remaining, &mut self.reached, calls.local.len())?;
+
             self.acquired.edge_facts.extend(calls.edges);
-            for (target, occurrences) in calls.local {
-                charge_records(&mut self.remaining, &mut self.reached, occurrences.len())?;
+            for (target, _) in calls.local {
                 let owner = SymbolFqdn::parse(target.as_str())?;
                 if !owner.namespace().is_local() {
                     callers.entry(target).or_default().insert(seed.clone());
@@ -1365,13 +1321,7 @@ impl<'request> AdjacencyWalk<'request> {
                     SymbolUnavailableReason::ViewContext,
                 )));
             }
-            self.acquired.admit_remote(
-                page,
-                step,
-                &mut self.remaining,
-                &mut self.reached,
-                frontier,
-            )?;
+            self.acquired.admit_remote(page, step, frontier)?;
             if incoming {
                 Box::pin(self.acquire_local_reverse()).await?;
                 self.admit_local_reverse(seeds, frontier)?;
@@ -1384,8 +1334,23 @@ impl<'request> AdjacencyWalk<'request> {
     }
 }
 
-fn call_occurrences(edges: &[rift_protocol::index::StoredEdge]) -> Vec<QueryOccurrence> {
-    let calls = edges
+fn call_occurrences(calls: &rift_server::GraphCalls) -> Vec<QueryOccurrence> {
+    let mut authored = BTreeMap::<_, Vec<_>>::new();
+    for (target, ranges) in &calls.local {
+        for source in ranges {
+            authored.entry((target, &source.unit)).or_default().push((
+                source.range.start,
+                source.range.end,
+                source,
+            ));
+        }
+    }
+    let authored = authored
+        .into_iter()
+        .map(|(key, ranges)| (key, rift_analysis::EnclosingDefinitions::new(ranges)))
+        .collect::<BTreeMap<_, _>>();
+    let calls = calls
+        .edges
         .iter()
         .filter(|edge| edge.kinds.contains(&EdgeKind::Calls));
     let mut occurrences = BTreeMap::new();
@@ -1393,6 +1358,15 @@ fn call_occurrences(edges: &[rift_protocol::index::StoredEdge]) -> Vec<QueryOccu
         let Some(source) = &edge.occurrence else {
             continue;
         };
+        let source = [&edge.to, &edge.from]
+            .into_iter()
+            .find_map(|target| {
+                authored
+                    .get(&(target, &source.unit))
+                    .and_then(|ranges| ranges.resolve(source.range.start, source.range.end))
+                    .copied()
+            })
+            .unwrap_or(source);
         let key = (&edge.from, &edge.to, source, &edge.target_revision);
         let held = occurrences.entry(key).or_insert_with(|| QueryOccurrence {
             target: edge.to.clone(),
@@ -1464,8 +1438,6 @@ fn endpoint<'edge>(
 pub(super) enum AcquisitionBudget {
     /// The walk claimed [`REQUESTS_MAX`] edge reads.
     Requests,
-    /// The walk admitted [`RECORDS_MAX`] edge records.
-    Records,
 }
 
 impl AcquisitionBudget {
@@ -1473,7 +1445,6 @@ impl AcquisitionBudget {
     const fn bound(self) -> (&'static str, u64) {
         match self {
             Self::Requests => ("requests_max", REQUESTS_MAX),
-            Self::Records => ("records_max", RECORDS_MAX),
         }
     }
 
@@ -1595,24 +1566,6 @@ fn exact_domain(context: &rift_dependency::DependencyContext) -> Result<ExactDom
     Ok(domain)
 }
 
-/// Charges `count` edge records, or records that the walk spent its record budget, as
-/// [`claim_request`] does for reads.
-fn charge_records(
-    limits: &mut EdgeReadLimits,
-    reached: &mut Option<AcquisitionBudget>,
-    count: usize,
-) -> Result<(), RiftError> {
-    let left = u64::try_from(count)
-        .ok()
-        .and_then(|count| limits.records_max.checked_sub(count));
-    let Some(left) = left else {
-        *reached = Some(AcquisitionBudget::Records);
-        return Err(coverage_failure());
-    };
-    limits.records_max = left;
-    Ok(())
-}
-
 fn source_slice<'source>(
     text: &'source str,
     range: &rift_protocol::read::TextRange,
@@ -1671,8 +1624,8 @@ fn occurrence_key(occurrence: &QueryOccurrence) -> String {
 #[cfg(test)]
 mod budget_tests {
     use super::{
-        AcquiredAdjacency, AcquisitionBudget, EdgeReadLimits, RECORDS_MAX, REQUESTS_MAX,
-        SymbolFqdn, charge_records, claim_request, exact_domain,
+        AcquiredAdjacency, AcquisitionBudget, EdgeReadLimits, REQUESTS_MAX, SymbolFqdn,
+        claim_request, exact_domain,
     };
 
     #[test]
@@ -1723,8 +1676,6 @@ mod budget_tests {
     fn budget() -> EdgeReadLimits {
         EdgeReadLimits {
             requests_max: REQUESTS_MAX,
-            records_max: RECORDS_MAX,
-            bytes_max: u64::MAX,
         }
     }
 
@@ -1748,27 +1699,6 @@ mod budget_tests {
         assert_eq!(limits.requests_max, 0, "a refused claim spends nothing");
     }
 
-    /// D37 (#715): the record budget at its edges: below and at `RECORDS_MAX` the records are
-    /// admitted, one past it records the spent budget.
-    #[test]
-    fn reaching_record_budget_records_the_spent_budget() {
-        let records = usize::try_from(RECORDS_MAX).expect("fits");
-        for (charged, admitted) in [(records - 1, true), (records, true), (records + 1, false)] {
-            let mut limits = budget();
-            let mut reached = None;
-            assert_eq!(
-                charge_records(&mut limits, &mut reached, charged).is_ok(),
-                admitted,
-                "charged={charged}"
-            );
-            assert_eq!(
-                reached,
-                (!admitted).then_some(AcquisitionBudget::Records),
-                "charged={charged}"
-            );
-        }
-    }
-
     /// The walk writes one warning record naming the budget it spent and its value.
     #[test]
     fn a_spent_budget_writes_one_record_with_its_value() {
@@ -1777,7 +1707,6 @@ mod budget_tests {
             .install()
             .expect("recorder");
         AcquisitionBudget::Requests.record();
-        AcquisitionBudget::Records.record();
         let records: Vec<(String, u64)> = drain
             .queued_records()
             .into_iter()
@@ -1799,12 +1728,6 @@ mod budget_tests {
                 )
             })
             .collect();
-        assert_eq!(
-            records,
-            [
-                ("requests_max".to_owned(), REQUESTS_MAX),
-                ("records_max".to_owned(), RECORDS_MAX)
-            ]
-        );
+        assert_eq!(records, [("requests_max".to_owned(), REQUESTS_MAX)]);
     }
 }

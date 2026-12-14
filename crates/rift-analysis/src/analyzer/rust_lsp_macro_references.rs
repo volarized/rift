@@ -1,5 +1,6 @@
 //! Checks uses of original Rust macro names after admitting their declarations.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{FileDigest, ProjectPath, ReferenceRole, SourceRange};
@@ -199,7 +200,7 @@ fn macro_targets<'a>(
             let identity = object.fqdn.as_ref()?;
             let owner = SymbolFqdn::parse(identity.as_str()).ok()?;
             (owner.matches_namespace(&publication.namespace)
-                && object.language.name == "rust"
+                && ShippedLanguage::of(&object.language) == Some(ShippedLanguage::Rust)
                 && matches!(
                     object.kind.0.as_str(),
                     RustSymbolKind::ENUM
@@ -219,11 +220,11 @@ fn macro_targets<'a>(
         .filter_map(|unit| {
             if !paths.contains(unit.path.0.as_str())
                 || !unit.source_complete
-                || unit.language.name != "rust"
+                || ShippedLanguage::of(&unit.language) != Some(ShippedLanguage::Rust)
             {
                 return None;
             }
-            let digest = FileDigest::of(unit.source.as_bytes());
+            let digest = FileDigest::from_bytes(unit.file_digest);
             (file_digest(digest) == unit.content_digest).then_some((&unit.unit, (unit, digest)))
         })
         .collect::<BTreeMap<_, _>>();
@@ -552,6 +553,7 @@ fn edge(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_capture::static_digest;
     use rift_protocol::producer::{FactCoverage, FactKind, ProducerName, ProducerRevision};
     use rift_syntax::ShippedLanguage;
 
@@ -611,10 +613,9 @@ pub fn unrelated() -> u8 {
     }
 
     fn checked_package(path: &ProjectPath, limits: ExactPackageLimits) -> PackagePublication {
-        let mut publication = fixture::package_result_with_metadata(
+        let mut publication = fixture::captured_analysis(
             ShippedLanguage::Rust,
             vec![("src/lib.rs", SOURCE)],
-            None,
             Some(("Cargo.toml", MANIFEST)),
         )
         .expect("authored fixture")
@@ -636,7 +637,7 @@ pub fn unrelated() -> u8 {
             limits.syntax(),
             &names,
         ));
-        let digest = FileDigest::of(SOURCE.as_bytes());
+        let digest = static_digest(SOURCE);
         let expansion = RustLspMacroItems {
             site,
             definition: RustLspMacroDefinition {
@@ -668,7 +669,7 @@ pub fn unrelated() -> u8 {
         target_context: &str,
         name: &str,
     ) -> RustLspMacroReference<'source> {
-        let digest = FileDigest::of(SOURCE.as_bytes());
+        let digest = static_digest(SOURCE);
         RustLspMacroReference {
             source: path,
             source_digest: digest,
@@ -768,7 +769,7 @@ pub fn unrelated() -> u8 {
         publication
             .coverage
             .iter_mut()
-            .find(|coverage| coverage.language.name == "rust")
+            .find(|coverage| ShippedLanguage::of(&coverage.language) == Some(ShippedLanguage::Rust))
             .expect("Rust package coverage")
             .facts
             .push(FactCoverage {
@@ -805,16 +806,15 @@ pub mod api {
     fn statically_expanded_fields_accept_only_uncovered_macro_uses() {
         let path = ProjectPath::new("src/lib.rs").expect("fixture path");
         let limits = ExactPackageLimits::new(1024, 2 * 1024 * 1024);
-        let publication = fixture::package_result_with_metadata(
+        let publication = fixture::captured_analysis(
             ShippedLanguage::Rust,
             vec![("src/lib.rs", STATIC_SOURCE)],
-            None,
             Some(("Cargo.toml", MANIFEST)),
         )
         .expect("authored fixture")
         .publication()
         .clone();
-        let digest = FileDigest::of(STATIC_SOURCE.as_bytes());
+        let digest = static_digest(STATIC_SOURCE);
         let observed = |context: &str| RustLspMacroReference {
             source: &path,
             source_digest: digest,
@@ -906,11 +906,11 @@ pub mod api {
         let written = observation(&path, "Node::Leaf { value: 7", "Leaf { value: u8", "value");
         let rejected = [
             RustLspMacroReference {
-                target_digest: FileDigest::of(b"changed target"),
+                target_digest: static_digest("changed target"),
                 ..written
             },
             RustLspMacroReference {
-                source_digest: FileDigest::of(b"changed source"),
+                source_digest: static_digest("changed source"),
                 ..written
             },
             RustLspMacroReference {
@@ -980,7 +980,7 @@ pub mod api {
     fn checked_uses_keep_exact_module_and_associated_constant_anchors() {
         let path = ProjectPath::new("src/lib.rs").expect("authored path");
         let limits = ExactPackageLimits::new(1024, 2 * 1024 * 1024);
-        let digest = FileDigest::of(CONSTANT_SOURCE.as_bytes());
+        let digest = static_digest(CONSTANT_SOURCE);
         let publication = checked_constant_package(&path, digest, limits);
         let use_of = |context, name| RustLspMacroReference {
             source: &path,
@@ -1017,7 +1017,7 @@ pub mod api {
         }
         for refusal in [
             RustLspMacroReference {
-                target_digest: FileDigest::of(b"stale"),
+                target_digest: static_digest("stale"),
                 ..base
             },
             RustLspMacroReference {
@@ -1064,10 +1064,9 @@ pub mod api {
         digest: FileDigest,
         limits: ExactPackageLimits,
     ) -> PackagePublication {
-        let mut graph = fixture::package_result_with_metadata(
+        let mut graph = fixture::captured_analysis(
             ShippedLanguage::Rust,
             vec![(path.as_str(), CONSTANT_SOURCE)],
-            None,
             Some(("Cargo.toml", MANIFEST)),
         )
         .expect("authored fixture")

@@ -162,7 +162,6 @@ fn assert_wire_hygiene(name: &str, request: &Value, structured: &Value) {
 
 /// Exact retrieval reaches the released owner its canonical identity names.
 fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
-    use rift_protocol::{identity::SymbolNamespace, symbol_read::SymbolFqdns};
     if name == "symbols" {
         let params: rift_protocol::mcp_symbol::SymbolsParams =
             serde_json::from_value(request.clone()).ok()?;
@@ -171,12 +170,10 @@ fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
         }));
     }
     if name == "edges" {
-        let names = serde_json::from_value::<SymbolFqdns>(request["fqdn"].clone()).ok()?;
-        return Some(names.iter().any(|name| {
-            matches!(
-                name.namespace(),
-                SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
-            )
+        let params: rift_protocol::mcp_edges::EdgesParams =
+            serde_json::from_value(request.clone()).ok()?;
+        return Some(params.source.as_ref().is_some_and(|source| {
+            source.namespace() != rift_protocol::identity::SourceNamespace::Local
         }));
     }
     if name != "search" {
@@ -191,50 +188,27 @@ fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
 
 #[test]
 fn exact_reads_require_the_fqdn_field() {
-    use rift_protocol::{
-        mcp_edges::EdgesParams, mcp_symbol::SymbolsParams, read::SymbolSyntaxParams,
-    };
+    use rift_protocol::{mcp_edges::EdgesParams, mcp_symbol::SymbolsParams};
 
-    let address = "rift://symbol/local/~/rust/app#beacon";
+    let address = "rift://symbol/rust/app#beacon";
     for field in ["fqdn", "id", "symbol"] {
         let request = json!({ (field): address });
         let accepted = field == "fqdn";
         assert_eq!(
-            serde_json::from_value::<SymbolsParams>(
-                json!({(field):"rift://symbol/rust/app#beacon"})
-            )
-            .is_ok(),
+            serde_json::from_value::<SymbolsParams>(request.clone()).is_ok(),
             accepted
         );
         assert_eq!(
-            serde_json::from_value::<EdgesParams>(request.clone()).is_ok(),
-            accepted
-        );
-        assert_eq!(
-            serde_json::from_value::<SymbolSyntaxParams>(request).is_ok(),
+            serde_json::from_value::<EdgesParams>(request).is_ok(),
             accepted
         );
     }
 }
 
 #[test]
-fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity() -> TestResult {
-    use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
-    let package = global_api::collected_identity(global_api::SymbolFixture::Valid, "beacon");
-    let runtime = global_api::named_identity(&global_api::NAMED_POSITIONS[0]);
-    let local = SymbolFqdn::new(
-        SymbolNamespace::Local,
-        &rift_protocol::read::Language::from_identity_segment("rust")?,
-        &rift_protocol::identity::SymbolPath::from_module(vec!["beacon".into()]),
-    )?
-    .as_str()
-    .to_owned();
-    for (identity, reaches_dependencies) in [(package, true), (runtime, true), (local, false)] {
-        assert_eq!(
-            request_reaches_dependencies("edges", &json!({"fqdn": identity})),
-            Some(reaches_dependencies)
-        );
-    }
+fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity() {
+    let edges = json!({"fqdn": "rift://symbol/rust/beacon#beacon"});
+    assert_eq!(request_reaches_dependencies("edges", &edges), Some(false));
     let package_source = json!({"unit": global_api::COLLECTED_UNIT});
     assert_source_unit_ids_use_served_resolvers(&package_source, "released source", true);
     assert!(
@@ -261,7 +235,6 @@ fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity(
         request_reaches_dependencies("symbols", &json!({"fqdn":"rift://symbol/rust/demo#beacon"})),
         Some(false)
     );
-    Ok(())
 }
 
 /// Walks `value`, proving every `rift://source/` identity uses a resolver the request can
@@ -1453,7 +1426,8 @@ async fn a_commit_search_hit_validates_against_the_served_output_schema() -> Tes
 /// followed by a path - refuses `invalid_request` naming the field that carried it.
 /// Every read reports the revision it answered at: a git reference answers at the commit
 /// it resolves to, a reported tree revision pins a later read, and a tree the index no
-/// longer serves refuses `resource_not_found` naming the tree it serves.
+/// longer serves refuses `resource_not_found` naming the tree it serves. A `cached=true`
+/// source reads the index state and answers sources that read back the same bytes.
 #[tokio::test]
 async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
     let (_directory, client, server_task) = served_fixture().await?;
@@ -1503,6 +1477,36 @@ async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
         structured_answer(&client, "symbols", &source_only).await?,
         committed
     );
+    let cached =
+        json!({"fqdn":address,"source":"rift://source?namespace=local&cached=true&path=lib.rs"});
+    let staged = structured_answer(&client, "symbols", &cached).await?;
+    let staged_source = rift_protocol::identity::SourceAddress::parse(
+        staged["symbols"][0]["candidates"][0]["sources"][0]["uri"]
+            .as_str()
+            .ok_or("index source")?,
+    )?;
+    assert_eq!(staged_source.selector("cached"), Some("true"), "{staged:#}");
+    assert_eq!(
+        staged_source.range(),
+        uri.range(),
+        "the index holds the committed bytes"
+    );
+    let mut texts = Vec::new();
+    for source in [&staged_source, &uri] {
+        let resource = client
+            .read_resource(rmcp::model::ReadResourceRequestParams::new(
+                source.to_string(),
+            ))
+            .await?;
+        let [rmcp::model::ResourceContents::TextResourceContents { text, .. }] =
+            resource.contents.as_slice()
+        else {
+            return Err(format!("text bytes at {source}").into());
+        };
+        texts.push(text.clone());
+    }
+    assert!(texts[0].contains("beacon_one"), "{}", texts[0]);
+    assert_eq!(texts[0], texts[1]);
     let moved = json!({ "fqdn": address, "revision": "rift://revision/tree/0000000000000000.1".to_owned() });
     let refused = workspace_client::failed_call(
         client

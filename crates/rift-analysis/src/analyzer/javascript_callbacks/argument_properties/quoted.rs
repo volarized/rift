@@ -1,5 +1,6 @@
 //! Quoted argument properties below an already retained physical callback.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::RiftError;
@@ -62,10 +63,10 @@ impl Records {
             .iter()
             .filter_map(|row| row.fqdn.clone())
             .collect();
-        for file in files
-            .values()
-            .filter(|file| file.file.file.syntax().language().name == "javascript")
-        {
+        for file in files.values().filter(|file| {
+            ShippedLanguage::of(file.file.file.syntax().language())
+                == Some(ShippedLanguage::JavaScript)
+        }) {
             let Some(placed) = ranges.get(&file.unit) else {
                 continue;
             };

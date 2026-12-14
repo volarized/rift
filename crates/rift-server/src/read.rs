@@ -23,8 +23,7 @@ use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
     Digest, ExactKind, Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
     SOURCE_WARNINGS_MAX, SearchScope, SourceLocationKind, SourceUnitId, Symbol, SymbolFqdn,
-    SymbolLookupHit, SymbolLookupParams, SymbolLookupResult, SymbolSyntaxPage, SymbolSyntaxParams,
-    TextRange, TreeRevision,
+    SymbolLookupHit, SymbolLookupParams, SymbolLookupResult, TextRange, TreeRevision,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
 use rift_syntax::{ByteRange, SyntaxProvider, registry};
@@ -32,12 +31,13 @@ use rift_syntax::{ByteRange, SyntaxProvider, registry};
 use crate::history::{StoredHistory, SymbolTimelines};
 
 mod canonical;
-mod contributions;
+mod edges;
 mod source_bytes;
 mod symbol;
 pub use canonical::{
     InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, RetainedViewLimits,
 };
+pub use source_bytes::selected_source_syntax;
 pub use symbol::SymbolPresence;
 
 /// Inputs for one cancellable current-tree read-service build.
@@ -96,6 +96,9 @@ pub struct ReadService {
     revisions: CapturedRevisions,
     /// The resolved commit this service serves, or null for the current tree.
     revision: Option<RevisionId>,
+    /// The submodule and index selectors of the Git state this service serves; both empty
+    /// for the current tree and for a workspace commit.
+    source_state: SourceStateSelectors,
     /// The accepted `[providers.history]` table: whether symbol history is
     /// served from this snapshot, and how far its walks may reach.
     history: HistoryConfiguration,
@@ -290,6 +293,7 @@ impl ReadService {
                 index: Arc::new(index),
                 revisions,
                 revision: None,
+                source_state: SourceStateSelectors::default(),
                 history,
                 source_policy: Some(Arc::new(source_policy)),
                 context: Arc::new(DependencyContext::default()),
@@ -318,6 +322,7 @@ impl ReadService {
             index: Arc::new(index),
             revisions,
             revision: None,
+            source_state: SourceStateSelectors::default(),
             history,
             source_policy,
             context,
@@ -343,6 +348,7 @@ impl ReadService {
             index: Arc::clone(&self.index),
             revisions: self.revisions.clone(),
             revision: self.revision.clone(),
+            source_state: self.source_state.clone(),
             history: self.history.clone(),
             source_policy: self.source_policy.clone(),
             context,
@@ -685,6 +691,7 @@ impl ReadService {
                 index: Arc::new(index),
                 revisions,
                 revision: self.revision.clone(),
+                source_state: self.source_state.clone(),
                 history: self.history.clone(),
                 source_policy: Some(Arc::new(source_policy)),
                 context,
@@ -748,6 +755,7 @@ impl ReadService {
                 index: Arc::new(index),
                 revisions,
                 revision: self.revision.clone(),
+                source_state: self.source_state.clone(),
                 history: self.history.clone(),
                 source_policy: self.source_policy.clone(),
                 context,
@@ -1002,23 +1010,117 @@ impl ReadService {
         history: HistoryConfiguration,
         cache: WorkspaceContentCache,
     ) -> Result<Self, RiftError> {
+        Self::at_source_state(
+            (root, owner),
+            &SourceStateSelection {
+                revision: Some(rev.clone()),
+                cached: false,
+                submodule: None,
+            },
+            limits,
+            visibility,
+            (text_inclusion, languages),
+            history,
+            cache,
+        )
+    }
+
+    /// Builds the snapshot of the Git state one local source address selects: a commit
+    /// or the index's unconflicted entries, inside the child checkout a submodule names.
+    ///
+    /// Files are named by the blobs their entries record and read from the object store,
+    /// so no working-tree file is read and no content is hashed. Inside a submodule the
+    /// state is the child commit the parent records in the selected commit or index, or,
+    /// with neither selected, the commit the child checkout has checked out. Child files
+    /// pass the workspace's `[source]` policy at their parent path. The service serves the
+    /// workspace commit when one is selected, else the tree it built.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid owner or revision, an unavailable submodule, or a
+    /// state that cannot be indexed within bounds.
+    pub fn at_source_state(
+        (root, owner): (&Path, rift_protocol::identity::SymbolNamespace),
+        selection: &SourceStateSelection,
+        limits: WorkspaceIndexLimits,
+        visibility: &SourceVisibility,
+        (text_inclusion, languages): (&TextFileInclusion, &LanguageFileSelections),
+        history: HistoryConfiguration,
+        cache: WorkspaceContentCache,
+    ) -> Result<Self, RiftError> {
         rift_index::validate_project_owner(&owner)?;
-        if let Some(violation) = rev.violation() {
-            return errors::server::read_invalid()
-                .field("revision")
-                .violation(violation.as_str())
-                .fail();
-        }
         let repository = Repository::open(root)?;
-        let resolved = repository.resolve(&rev.0)?;
+        let submodule = selection.submodule.as_deref();
+        let (state, revision) = match &selection.revision {
+            None if !selection.cached => {
+                let Some(child) = submodule else {
+                    return errors::server::read_invalid()
+                        .field("source")
+                        .violation("a source state selects a revision, the index or a submodule")
+                        .fail();
+                };
+                let visible = rift_index::RevisionPaths::build(root, visibility)?.below(child)?;
+                let (repository, state) = repository.child_checkout(child)?;
+                return Self::in_source_state(
+                    (&repository, owner),
+                    (&state, None, selection),
+                    (&visible, limits, text_inclusion, languages),
+                    history,
+                    cache,
+                );
+            }
+            Some(rev) => {
+                if let Some(violation) = rev.violation() {
+                    return errors::server::read_invalid()
+                        .field("revision")
+                        .violation(violation.as_str())
+                        .fail();
+                }
+                let resolved = repository.resolve(&rev.0)?;
+                let commit = RevisionId(resolved.commit_id());
+                (rift_history::GitSourceState::Commit(resolved), Some(commit))
+            }
+            None => (rift_history::GitSourceState::Index, None),
+        };
+        let mut visible = rift_index::RevisionPaths::build(root, visibility)?;
+        if let Some(child) = submodule {
+            visible = visible.below(child)?;
+        }
+        let (repository, state) = repository.selected_state(state, submodule)?;
+        Self::in_source_state(
+            (&repository, owner),
+            (&state, revision, selection),
+            (&visible, limits, text_inclusion, languages),
+            history,
+            cache,
+        )
+    }
+
+    /// Builds the snapshot of `state` in `repository`, the workspace's or a child's,
+    /// holding the files `visible` keeps.
+    fn in_source_state(
+        (repository, owner): (&Repository, rift_protocol::identity::SymbolNamespace),
+        (state, revision, selection): (
+            &rift_history::GitSourceState,
+            Option<RevisionId>,
+            &SourceStateSelection,
+        ),
+        (visible, limits, text_inclusion, languages): (
+            &rift_index::RevisionPaths,
+            WorkspaceIndexLimits,
+            &TextFileInclusion,
+            &LanguageFileSelections,
+        ),
+        history: HistoryConfiguration,
+        cache: WorkspaceContentCache,
+    ) -> Result<Self, RiftError> {
         let limits = limits.with_revision_tree_entries(
             usize::try_from(history.tree_entries).unwrap_or(usize::MAX),
         )?;
         let index = WorkspaceIndex::at_revision_with_owner_and_cache(
-            (&repository, owner),
-            &resolved,
+            (repository, owner),
+            state,
             limits,
-            visibility,
+            visible,
             (text_inclusion, languages),
             &|_| true,
             &mut |file, bytes_max| repository.blob_bytes(file, bytes_max).map(Some),
@@ -1028,7 +1130,11 @@ impl ReadService {
         Ok(Self {
             index: Arc::new(index),
             revisions,
-            revision: Some(RevisionId(resolved.commit_id())),
+            source_state: SourceStateSelectors {
+                submodule: selection.submodule.clone(),
+                cached: selection.cached,
+            },
+            revision,
             history,
             source_policy: None,
             context: Arc::new(DependencyContext::default()),
@@ -1427,60 +1533,6 @@ impl ReadService {
         self.index.chunked_text_files()
     }
 
-    /// Reads every declaration of one symbol with its source and syntax structure. A caller
-    /// reading several symbols reads each one on its own.
-    ///
-    /// # Errors
-    /// Returns [`RiftError`] for an invalid symbol or revision, a `page` or `max_results` outside
-    /// its bounds, an absent symbol, or a request naming more than one symbol.
-    pub fn symbol_syntax(
-        &self,
-        params: &SymbolSyntaxParams,
-    ) -> Result<SymbolSyntaxPage, RiftError> {
-        if params.registry.is_some() {
-            return errors::server::read_invalid()
-                .field("registry")
-                .violation("registry selects a package symbol")
-                .fail();
-        }
-        self.accept_revision(params.revision.as_ref())?;
-        let [id] = params.fqdn.as_slice() else {
-            return errors::server::read_invalid()
-                .field("fqdn")
-                .violation("one read names one symbol")
-                .fail();
-        };
-        accept_page(params.page)?;
-        let limit =
-            accepted_max_results(params.max_results, rift_protocol::read::SYNTAX_MAX_RESULTS)?;
-        let pagination = Pagination::new(params.page, params.max_results, 0);
-        let bounds = contributions::PageBounds {
-            contributions_max: limit,
-            source_bytes_max: rift_protocol::read::SOURCE_READ_BYTES_MAX,
-        };
-        let direct = if pagination.offset() == 0 && params.revision.is_none() {
-            contributions::direct_singleton_page(&self.index, id, bounds)?
-        } else {
-            None
-        };
-        let Some(page) = direct.map_or_else(
-            || contributions::symbol_page(self.index(), id, pagination.offset(), bounds),
-            |page| Ok(Some(page)),
-        )?
-        else {
-            return errors::server::read_symbol_not_found()
-                .fqdn(id.as_str())
-                .fail();
-        };
-        Ok(contributions_result(
-            page,
-            self.served_revision()?,
-            self.revisions.warnings(),
-            params.page,
-            params.max_results,
-        ))
-    }
-
     /// Finds declarations by name, with each hit's version-control timeline
     /// when the request asks for history. The project index answers `local` and
     /// `all`; package facts come from the global index, so a `global` lookup
@@ -1809,25 +1861,6 @@ pub(crate) fn page<T>(results: Vec<T>, page: u64, limit: usize) -> (Vec<T>, Pagi
 pub(crate) fn results_truncation_warning(results_max: usize) -> ReadWarning {
     ReadWarning::ResultsTruncated {
         results_max: u64::try_from(results_max).unwrap_or(u64::MAX),
-    }
-}
-
-/// The wire answer of one page, the revision it was read at, and the warnings the read
-/// carries.
-fn contributions_result(
-    page: contributions::ContributionsPage,
-    revision: Revision,
-    warnings: Vec<ReadWarning>,
-    requested_page: u64,
-    max_results: u64,
-) -> SymbolSyntaxPage {
-    SymbolSyntaxPage {
-        fqdn: page.symbol,
-        declarations: page.declarations,
-        pagination: Pagination::new(requested_page, max_results, page.total as u64),
-        revision,
-        origin: None,
-        warnings,
     }
 }
 
@@ -2225,6 +2258,26 @@ fn path_library(source_policy: &WorkspaceSourcePolicy, path: &str) -> Option<Sta
 /// a service built here observes them equal; `CapturedRevisions::warnings`
 /// guards the comparison all the same, so an index resolved apart from its
 /// capture cannot lag silently.
+/// The Git state one local source address selects with its `revision`, `cached` and
+/// `submodule` selectors.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceStateSelection {
+    /// The workspace commit the state is read at, resolved by the workspace's repository.
+    pub revision: Option<RevisionId>,
+    /// Whether the workspace index's unconflicted entries are read, as `cached=true`
+    /// selects; excludes `revision`.
+    pub cached: bool,
+    /// The child checkout below the workspace root whose recorded commit is read.
+    pub submodule: Option<String>,
+}
+
+/// The submodule and index selectors a snapshot's local source context carries.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct SourceStateSelectors {
+    submodule: Option<String>,
+    cached: bool,
+}
+
 fn captured_revisions(index: &WorkspaceIndex) -> CapturedRevisions {
     let digest = index.tree_revision();
     CapturedRevisions {
@@ -2258,8 +2311,8 @@ pub(crate) mod tests {
     use rift_protocol::configuration::{LanguageConfiguration, WorkspaceConfiguration};
     use rift_protocol::read::{
         Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
-        SOURCE_WARNINGS_MAX, SearchScope, SymbolFqdn, SymbolLookupParams, SymbolSyntaxParams,
-        SyntaxElement, SyntaxKind,
+        SOURCE_WARNINGS_MAX, SearchScope, SymbolFqdn, SymbolLookupParams, SyntaxElement,
+        SyntaxKind,
     };
     use serde_json::json;
     use tempfile::TempDir;
@@ -2749,8 +2802,7 @@ pub(crate) mod tests {
     ) -> TestResult<SyntaxElement> {
         let id = SymbolFqdn::parse(hit["symbol"]["fqdn"].as_str().ok_or("hit identity")?)
             .expect("canonical symbol FQDN");
-        service
-            .symbol_syntax(&SymbolSyntaxParams::of(id))?
+        super::syntax_test::read(service, &id, 1, 10, None)?
             .declarations
             .into_iter()
             .flat_map(|declaration| declaration.syntax)
@@ -2881,7 +2933,7 @@ pub(crate) mod tests {
 
         let matched = service.index().symbols("kept", 10)?[0];
         let id = super::symbol_fqdn(service.index(), matched)?.ok_or("kept identity")?;
-        let result = service.symbol_syntax(&SymbolSyntaxParams::of(id))?;
+        let result = super::syntax_test::read(&service, &id, 1, 10, None)?;
         assert_eq!(result.warnings, service.revisions.warnings());
         assert!(matches!(
             result.warnings.as_slice(),
@@ -3102,21 +3154,6 @@ pub(crate) mod tests {
             "a top-level declaration serves no container"
         );
         Ok(())
-    }
-
-    /// `projection` left `SymbolSyntaxParams`'s served fields; a request naming it is refused as an
-    /// unknown field, not accepted and silently ignored.
-    #[test]
-    fn contributions_rejects_projection_as_an_unknown_field() {
-        let result: Result<SymbolSyntaxParams, _> = serde_json::from_value(json!({
-            "path": "src/lib.rs",
-            "position": 0,
-            "projection": "rift://projection/my-feature-one"
-        }));
-        assert!(
-            result.is_err(),
-            "a withdrawn projection field must fail deserialization"
-        );
     }
 
     #[test]
@@ -4163,11 +4200,15 @@ pub(crate) mod tests {
                 syntax_element.parent,
             )
         };
-        let dim_before = before.symbol_syntax(&SymbolSyntaxParams::of(
-            SymbolFqdn::parse(&(local_identity("rust", &["beacon", "dim"])))
+        let dim_before = super::syntax_test::read(
+            &before,
+            &SymbolFqdn::parse(&(local_identity("rust", &["beacon", "dim"])))
                 .expect("canonical symbol FQDN"),
-        ))?;
-        let dim_after = after.symbol_syntax(&SymbolSyntaxParams::of(dim_before.fqdn.clone()))?;
+            1,
+            10,
+            None,
+        )?;
+        let dim_after = super::syntax_test::read(&after, &dim_before.fqdn, 1, 10, None)?;
         assert_eq!(dim_before.fqdn, dim_after.fqdn);
         assert_ne!(dim_before.revision, dim_after.revision);
         assert_eq!(
@@ -5908,3 +5949,9 @@ pub(crate) mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod syntax_test;
+
+#[cfg(test)]
+mod source_syntax_tests;

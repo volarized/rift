@@ -12,6 +12,7 @@ pub(super) use rust_late::{
     AfterExtern as LateAfterExtern, Before as LateBefore, Recovered, RustLate,
 };
 
+use rift_syntax::ShippedLanguage;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -226,38 +227,29 @@ impl<'source> Files<'source> {
     }
 }
 
+/// The captured file's content key, and its shared text while the index holds it.
+///
+/// The key is the index's file identity key: a Git blob or the stat record a read proved.
+/// Equal keys name equal bytes, so replay compares keys and never reads the bytes again.
 #[derive(Debug)]
-enum SourceContent {
-    Shared(Weak<String>),
-    Digest(FileDigest),
+struct SourceContent {
+    key: FileDigest,
+    shared: Option<Weak<String>>,
 }
 
 impl SourceContent {
-    fn captured(document: &StaticSource<'_>) -> Self {
-        match document
-            .replay_content
-            .filter(|source| std::ptr::eq(source.as_str(), document.source))
-        {
-            Some(source) => Self::Shared(Arc::downgrade(source)),
-            None => Self::Digest(FileDigest::of(document.source.as_bytes())),
-        }
+    fn captured(document: &StaticSource<'_>) -> Option<Self> {
+        Some(Self {
+            key: document.replay_key?,
+            shared: document
+                .replay_content
+                .filter(|source| std::ptr::eq(source.as_str(), document.source))
+                .map(Arc::downgrade),
+        })
     }
 
     fn matches(&self, document: &StaticSource<'_>) -> bool {
-        match self {
-            Self::Shared(prior) => document.replay_content.is_some_and(|source| {
-                std::ptr::eq(prior.as_ptr(), Arc::as_ptr(source))
-                    && std::ptr::eq(source.as_str(), document.source)
-            }),
-            Self::Digest(digest) => *digest == FileDigest::of(document.source.as_bytes()),
-        }
-    }
-
-    fn digest(&self) -> Option<FileDigest> {
-        match self {
-            Self::Shared(source) => Some(FileDigest::of(source.upgrade()?.as_bytes())),
-            Self::Digest(digest) => Some(*digest),
-        }
+        document.replay_key == Some(self.key)
     }
 }
 
@@ -282,7 +274,7 @@ impl Source {
             .map_or_else(|| Arc::new(document.placement.clone()), Arc::clone);
         Some(Self {
             facts: Arc::downgrade(facts),
-            content: SourceContent::captured(document),
+            content: SourceContent::captured(document)?,
             placement,
             package_binding_admission: file.package_binding_admission.clone(),
             portable: OnceLock::new(),
@@ -299,9 +291,9 @@ impl Source {
 
     /// Whether `file` differs from the source this was captured from by a body edit
     /// (`SyntaxFacts::body_edit`) under the same package binding admissions. The earlier
-    /// facts and the earlier shared text must still be held; a digest alone answers no.
+    /// facts and the earlier shared text must still be held; a key alone answers no.
     fn body_edit(&self, file: &File<'_>) -> bool {
-        let SourceContent::Shared(text) = &self.content else {
+        let Some(text) = &self.content.shared else {
             return false;
         };
         self.package_binding_admission == file.package_binding_admission
@@ -329,7 +321,7 @@ impl Source {
 #[derive(Debug, PartialEq, Eq)]
 struct JavaScriptContext {
     modules: ModuleContext,
-    dependencies: Vec<(String, BTreeMap<String, String>)>,
+    owners: super::external::JavaScriptOwners,
 }
 
 /// Rust resolution indexes crate names and members across the selected Rust files. Reuse
@@ -354,8 +346,12 @@ impl RustContext {
                 let path = source.path().as_str();
                 path == "Cargo.toml" || path.ends_with("/Cargo.toml")
             })
-            .map(|source| (source.path().clone(), source.source_digest()))
-            .collect();
+            .map(|source| {
+                source
+                    .file_digest()
+                    .map(|digest| (source.path().clone(), digest))
+            })
+            .collect::<Option<_>>()?;
         let configuration = namespace.rust_configuration().map(|(manifest, flags)| {
             (
                 manifest.clone(),
@@ -993,12 +989,17 @@ struct PrimaryLanguages {
 }
 
 impl PrimaryLanguages {
-    fn for_language(&mut self, language: &str) -> Option<&mut PrimaryMeasurements> {
-        match language {
-            "javascript" => Some(&mut self.javascript),
-            "typescript" => Some(&mut self.typescript),
-            "rust" => Some(&mut self.rust),
-            "python" => Some(&mut self.python),
+    fn for_language(
+        &mut self,
+        language: Option<ShippedLanguage>,
+    ) -> Option<&mut PrimaryMeasurements> {
+        match language? {
+            ShippedLanguage::JavaScript => Some(&mut self.javascript),
+            ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx => {
+                Some(&mut self.typescript)
+            }
+            ShippedLanguage::Rust => Some(&mut self.rust),
+            ShippedLanguage::Python => Some(&mut self.python),
             _ => None,
         }
     }
@@ -1015,7 +1016,7 @@ impl<'index, 'source> Replay<'index, 'source> {
     ) -> Self {
         let javascript = JavaScriptContext {
             modules: index.javascript.context(),
-            dependencies: index.owners.javascript_dependencies().to_vec(),
+            owners: index.owners.javascript_owners(),
         };
         let rust = no_shared_sources
             .then(|| RustContext::captured(namespace))
@@ -1031,7 +1032,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             .0
             .iter()
             .map(|(&path, file)| {
-                if file.document.facts.language().name == "rust" {
+                if file.language == Some(ShippedLanguage::Rust) {
                     rust_paths.push(file.document.path.clone());
                 }
                 let held = previous
@@ -1137,9 +1138,9 @@ impl<'index, 'source> Replay<'index, 'source> {
         edge_calls: &BTreeMap<rift_core::SourceUnitId, EdgeCallCoverage>,
     ) -> FileOutput<'source> {
         let path = file.document.path;
-        let context_matches = match file.document.facts.language().name.as_str() {
-            "javascript" | "typescript" => Some(self.javascript_matches),
-            "rust" if self.current.rust.is_some() => Some(self.rust_matches),
+        let context_matches = match file.language {
+            Some(language) if language.is_ecmascript() => Some(self.javascript_matches),
+            Some(ShippedLanguage::Rust) if self.current.rust.is_some() => Some(self.rust_matches),
             _ => None,
         };
         let Some(context_matches) =
@@ -1192,10 +1193,7 @@ impl<'index, 'source> Replay<'index, 'source> {
 
     /// Counts which computed files produced rows without collecting per-file traces.
     pub(super) fn observe_primary(&mut self, file: &File<'_>, output: &FileOutput<'_>) {
-        let Some(measures) = self
-            .primary
-            .for_language(file.document.facts.language().name.as_str())
-        else {
+        let Some(measures) = self.primary.for_language(file.language) else {
             return;
         };
         match output {
@@ -1415,7 +1413,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         } else {
             self.recomputed_work = self.recomputed_work.saturating_add(used);
         }
-        let rust = file.document.facts.language().name == "rust";
+        let rust = file.language == Some(ShippedLanguage::Rust);
         self.reused_rust += usize::from(reused && rust);
         self.rust_recomputed += usize::from(!reused && rust);
         self.reused += usize::from(reused);
@@ -1431,10 +1429,11 @@ impl<'index, 'source> Replay<'index, 'source> {
             {
                 Entry::compact_units(&mut entry, &self.checks.units);
             }
-            if matches!(
-                file.document.facts.language().name.as_str(),
-                "javascript" | "typescript"
-            ) {
+            if file
+                .document
+                .language()
+                .is_some_and(ShippedLanguage::is_ecmascript)
+            {
                 self.ecmascript_tier.offer(path, &entry);
             }
             if self.admit(path, Pass::Primary, &mut entry, 0, false) {
@@ -1557,10 +1556,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         let mut omitted_packed_bytes = 0_usize;
         for (path, entry) in &self.current.entries {
             let file = &self.index.files.0[path.as_str()];
-            if let Some(measures) = self
-                .primary
-                .for_language(file.document.facts.language().name.as_str())
-            {
+            if let Some(measures) = self.primary.for_language(file.language) {
                 measures.retained += 1;
             }
             if let Some(anchor) = &entry.primary_rows {
@@ -1713,25 +1709,6 @@ impl<'index, 'source> Replay<'index, 'source> {
 }
 
 impl StaticReplay {
-    /// Pointer addresses are scoped to the current retained entries and their output.
-    pub(crate) fn anchored_primary_rows(&self) -> HashSet<usize> {
-        self.entries
-            .values()
-            .filter_map(|entry| {
-                entry
-                    .primary_rows
-                    .as_ref()
-                    .map(|anchor| anchor.rows.as_ptr().addr())
-            })
-            .chain(
-                self.rust_late
-                    .as_ref()
-                    .and_then(|late| late.rows())
-                    .map(|rows| Arc::as_ptr(rows).addr()),
-            )
-            .collect()
-    }
-
     /// Whether this publication records the Rust context its late Rust passes read.
     pub(super) fn records_rust(&self) -> bool {
         self.rust.is_some()
@@ -1800,7 +1777,7 @@ impl StaticReplay {
         let mut prior = self.rust_paths.iter();
         let complete = files
             .values()
-            .filter(|file| file.document.facts.language().name == "rust")
+            .filter(|file| file.language == Some(ShippedLanguage::Rust))
             .all(|file| {
                 prior.next().is_some_and(|path| {
                     path == file.document.path
@@ -1851,7 +1828,7 @@ impl StaticReplay {
         let mut prior = self.rust_paths.iter();
         let complete = files
             .values()
-            .filter(|file| file.document.facts.language().name == "rust")
+            .filter(|file| file.language == Some(ShippedLanguage::Rust))
             .all(|file| {
                 prior.next().is_some_and(|path| {
                     path == file.document.path
@@ -2537,5 +2514,56 @@ fn one_unit<K: Ord, V: Clone>(values: &BTreeMap<K, V>, unit: &K) -> Result<Optio
 fn append_unit<K: Clone + Ord, V: Clone>(map: &mut BTreeMap<K, V>, unit: &K, value: Option<&V>) {
     if let Some(value) = value {
         map.insert(unit.clone(), value.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_replay_context_requires_captured_manifest_identity() -> Result<(), rift_error::RiftError>
+    {
+        let path = ProjectPath::new("Cargo.toml")?;
+        let language = ShippedLanguage::Rust.language();
+        let namespace = rift_protocol::identity::SymbolNamespace::Local;
+        let source = crate::PackageSource::new(&path, "[package]\nname='app'\nversion='0.1.0'\n");
+        let files = [source];
+        let input = ModulePlacementInput::project(
+            &namespace,
+            &language,
+            &files,
+            &[],
+            &[],
+            crate::ExactPackageLimits::new(10, 1024),
+        )?;
+        assert!(RustContext::captured(&input).is_none());
+        let digest = crate::test_capture::digest(source.text());
+        let files = [source.with_file_digest(digest)];
+        let input = ModulePlacementInput::project(
+            &namespace,
+            &language,
+            &files,
+            &[],
+            &[],
+            crate::ExactPackageLimits::new(10, 1024),
+        )?;
+        let context = RustContext::captured(&input).expect("captured manifest");
+        assert_eq!(context.manifests, [(path.clone(), digest)]);
+        let input = ModulePlacementInput::project(
+            &namespace,
+            &language,
+            &[],
+            &files,
+            &[],
+            crate::ExactPackageLimits::new(10, 1024),
+        )?;
+        assert_eq!(
+            RustContext::captured(&input)
+                .expect("context manifest")
+                .manifests,
+            [(path, digest)]
+        );
+        Ok(())
     }
 }

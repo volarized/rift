@@ -34,7 +34,7 @@ pub use analyzer::{
     RustLspForeignDeclarationRole, RustLspMacroAdmission, RustLspMacroConstantFile,
     RustLspMacroDefinition, RustLspMacroDependency, RustLspMacroFile, RustLspMacroItems,
     RustLspMacroReference, RustLspMacroReferenceEdges, RustLspMacroSite, RustLspOperatorDefinition,
-    RustLspOperatorEdges, RustLspOperatorSite, RustLspTraitMethodFile, StubForm,
+    RustLspOperatorEdges, RustLspOperatorSite, RustLspTraitMethodFile, StubForm, edge_kind,
     public_qualified_names,
 };
 pub use chunk::{TextChunk, text_chunks};
@@ -63,7 +63,7 @@ pub use selection::{
 #[cfg(feature = "collector")]
 pub use semantic::{
     BuiltSemantics, PlacedDocument, PreparedProjectSemantics, PreparedSemantics, StaticUsage,
-    WorkspaceSemantics,
+    StaticUse, WorkspaceSemantics,
 };
 #[cfg(feature = "collector")]
 pub use source::{FileDigest, IndexedFile};
@@ -75,3 +75,6 @@ mod package_syntax;
 pub use package_syntax::{
     PackageSyntax, PackageSyntaxIdentity, PackageSyntaxSource, PackageSyntaxWork,
 };
+
+#[cfg(all(test, feature = "collector"))]
+mod test_capture;

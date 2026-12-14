@@ -2210,11 +2210,11 @@ impl RiftMcp {
         result
     }
 
-    /// Reads the known edges of one symbol by its canonical `fqdn`, or of each symbol of a list
-    /// of FQDNs, and reports the `revision` each was read at. The answer holds one entry per
-    /// FQDN in request order. Each edge names its `direction` (`in` or `out`), its `kind`, and the
-    /// symbol at its other end. Use `symbols` to select candidates and sources and `search` for
-    /// walks over several edges.
+    /// Reads each candidate's edges at each public `fqdn`, in request order. `source` and
+    /// `binding` select candidates, and `page` selects their page. `max_results` bounds
+    /// candidates and edge entries; claims at one physical occurrence stay together.
+    /// Continue with `edge_cursor` from `next_cursor`, keeping the selection, direction and
+    /// `max_results`. `direction` reads `in` or `out` alone. Use `search` for walks over edges.
     #[tool]
     async fn edges(
         &self,
@@ -3346,6 +3346,43 @@ impl RiftMcp {
         let Some(git) = git else {
             return self.current_tree_read(&resolved, operation).await;
         };
+        let selection = rift_server::SourceStateSelection {
+            revision: Some(git),
+            cached: false,
+            submodule: None,
+        };
+        self.source_state_read(&resolved, selection, operation)
+            .await
+    }
+
+    /// Runs one read against the Git state a local source address selects - a commit,
+    /// the index, or a submodule's child commit - built per request from Git objects
+    /// under the same `[source]` policy and bounds as the current tree.
+    async fn read_in_source_state<Answer>(
+        &self,
+        selection: rift_server::SourceStateSelection,
+        operation: impl FnOnce(&ReadService) -> Result<Answer, RiftError> + Send + 'static,
+    ) -> Result<Json<Answer>, ToolFailure>
+    where
+        Answer: ReadAnswer + Send + 'static,
+    {
+        let deadline = self.request_deadline().await;
+        let resolved = self
+            .published_workspace(wire::ErrorPhase::Read, deadline, HistoryRead::Skipped)
+            .await?;
+        self.source_state_read(&resolved, selection, operation)
+            .await
+    }
+
+    async fn source_state_read<Answer>(
+        &self,
+        resolved: &ResolvedWorkspace,
+        selection: rift_server::SourceStateSelection,
+        operation: impl FnOnce(&ReadService) -> Result<Answer, RiftError> + Send + 'static,
+    ) -> Result<Json<Answer>, ToolFailure>
+    where
+        Answer: ReadAnswer + Send + 'static,
+    {
         let RevisionRead {
             root,
             limits,
@@ -3358,9 +3395,9 @@ impl RiftMcp {
         let cache = self.blocking.content_cache();
         self.blocking
             .run("revision workspace read", move || {
-                let reads = ReadService::at_revision_with_owner_and_cache(
+                let reads = ReadService::at_source_state(
                     (&root, rift_protocol::identity::SymbolNamespace::Local),
-                    &git,
+                    &selection,
                     limits,
                     &visibility,
                     (&text_inclusion, &languages),
@@ -8032,7 +8069,7 @@ done
         for tool in ["symbols", "edges"] {
             let result = failing_call(
                 &json!({
-                    "fqdn": if tool == "symbols" { "rift://symbol/typescript/example#parse" } else { "rift://symbol/npm/example/~/typescript/example#parse" },
+                    "fqdn": "rift://symbol/typescript/example#parse",
                     "registry": "registry.example/team"
                 }),
                 tool,
@@ -8047,16 +8084,12 @@ done
                     .and_then(|failure| failure["identity"].as_str()),
                 Some("rift.mcp.parameter_invalid")
             );
-            if tool == "symbols" {
-                assert!(
-                    text.contains(
-                        "accepted binding, fqdn, include, max_results, page, revision, source"
-                    ),
-                    "{text}"
-                );
+            let accepted = if tool == "symbols" {
+                "accepted binding, fqdn, include, max_results, page, revision, source"
             } else {
-                assert!(text.contains("field registry"), "{text}");
-            }
+                "accepted binding, direction, edge_cursor, fqdn, include, max_results, page, revision, source"
+            };
+            assert!(text.contains(accepted), "{text}");
             assert!(text.contains(&format!("tool {tool}")), "{text}");
         }
         Ok(())
@@ -8432,7 +8465,6 @@ done
         )?;
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
-        let published = Arc::clone(&server.published.read().await.current);
         let calls = || QueryParams {
             query: "SELECT ?s ?t { ?s :calls ?t }".to_owned(),
             ..Default::default()
@@ -8451,7 +8483,9 @@ done
         assert!(
             matches!(warm.answer, rift_protocol::query::QueryAnswer::Bindings { bindings, .. } if bindings.len() == 1)
         );
-        published.engine_inventory.clear().await;
+        // The dependency context may have been published since: clear the cache it serves.
+        let current = Arc::clone(&server.published.read().await.current);
+        current.engine_inventory.clear().await;
         delay_inventory_revalidation(server, directory.path().canonicalize()?);
         let Err(crate::output::ToolFailure::Registered(failure, _)) =
             server.graph_query(calls()).await
@@ -9571,64 +9605,6 @@ done
         assembled.context.context_reader = reader;
         crate::validation::prepare_initial_workspace(&assembled.context).await?;
         Ok(assembled.supervised().await)
-    }
-
-    /// The warnings of the one entry a package `symbols` read answers. Symbol entries keep
-    /// their warnings off the wire, for the server log, so the test reads them here.
-    async fn package_symbol_read(server: &RiftMcp) -> TestResult<Vec<ReadWarning>> {
-        let id = super::global_api::collected_identity(
-            super::global_api::SymbolFixture::Valid,
-            "beacon",
-        );
-        let params = serde_json::from_value(json!({"fqdn": id}))?;
-        let mut answer = server.read_edges(params).await?.0;
-        let [entry] = answer.symbols.as_mut_slice() else {
-            return Err("one package symbol answers one entry".into());
-        };
-        Ok(entry.warnings_mut().clone())
-    }
-
-    /// A package `symbols` read through the fixture global API warns
-    /// `dependency_context_pending` while the context read is held, and not once the
-    /// context is published.
-    #[tokio::test]
-    async fn a_package_read_warns_while_the_dependency_context_is_pending() -> TestResult {
-        let fixture =
-            super::global_api::GlobalFixture::start(super::global_api::SymbolFixture::Valid)
-                .await?;
-        let directory = tempfile::tempdir()?;
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let held = std::sync::Mutex::new(held);
-        let reader = crate::validation::workspace_context_reader();
-        let server = package_server(
-            directory.path(),
-            &fixture.endpoint,
-            Arc::new(move |root, policy, dependencies, cancelled| {
-                // Returns when the test releases it or drops the sender.
-                let _released = held
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .recv();
-                reader(root, policy, dependencies, cancelled)
-            }),
-        )
-        .await?;
-
-        let during = package_symbol_read(&server).await;
-        drop(release);
-        let during = during?;
-        assert!(
-            during.contains(&ReadWarning::DependencyContextPending),
-            "{during:?}"
-        );
-
-        known_context_publication(&server).await?;
-        let after = package_symbol_read(&server).await?;
-        assert!(
-            !after.contains(&ReadWarning::DependencyContextPending),
-            "{after:?}"
-        );
-        Ok(())
     }
 
     /// After the context read fails, a package search through the fixture global API warns

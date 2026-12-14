@@ -575,6 +575,8 @@ pub struct SyntaxFacts {
     #[serde(skip)]
     source_digest: Option<FileDigest>,
     #[serde(skip)]
+    file_digest: Option<FileDigest>,
+    #[serde(skip)]
     syntax_limits: Option<crate::SyntaxLimits>,
     #[serde(skip)]
     invalid_declarations: InvalidDeclarations,
@@ -655,6 +657,7 @@ impl PartialEq for SyntaxFacts {
             left_out_declarations,
             markdown_facts,
             source_digest,
+            file_digest: _,
             syntax_limits,
             invalid_declarations: _,
             macro_invocation_ranges: _,
@@ -881,6 +884,7 @@ impl SyntaxDocument {
                 left_out_declarations,
                 markdown_facts: None,
                 source_digest: None,
+                file_digest: None,
                 syntax_limits: None,
                 invalid_declarations: InvalidDeclarations::default(),
                 macro_invocation_ranges: MacroInvocationRanges::default(),
@@ -982,6 +986,7 @@ impl SyntaxDocument {
 
     pub(crate) fn with_source_witness(mut self, source: &str) -> Self {
         let facts = Arc::make_mut(&mut self.facts);
+        facts.file_digest = None;
         facts.source_digest = Some(FileDigest::of(source.as_bytes()));
         let syntax_elements = facts.syntax_elements.clone().unwrap_or_default();
         if facts.language.name == "rust" && facts.language.dialect.is_none() {
@@ -990,6 +995,13 @@ impl SyntaxDocument {
         if let Some(invocations) = &mut facts.macro_invocations {
             rust_macros::capture(source, &syntax_elements, invocations, None);
         }
+        self
+    }
+
+    /// Retains the Git or stat identity under which the source was captured.
+    #[must_use]
+    pub fn with_file_digest(mut self, digest: FileDigest) -> Self {
+        Arc::make_mut(&mut self.facts).set_file_digest(digest);
         self
     }
 
@@ -1074,6 +1086,17 @@ impl SyntaxDocument {
 }
 
 impl SyntaxFacts {
+    /// The Git or stat identity retained by the source capture.
+    #[must_use]
+    pub const fn file_digest(&self) -> Option<&FileDigest> {
+        self.file_digest.as_ref()
+    }
+
+    /// Associates these facts with the source capture that produced them.
+    pub fn set_file_digest(&mut self, digest: FileDigest) {
+        self.file_digest = Some(digest);
+    }
+
     /// Adds the source-file declaration of a library established by its Cargo manifest.
     ///
     /// The caller supplies the selected crate name. The retained Rust facts must match
@@ -1445,6 +1468,7 @@ impl SyntaxFacts {
             left_out_declarations: parts.left_out_declarations,
             markdown_facts: parts.markdown_facts,
             source_digest: Some(parts.source_digest),
+            file_digest: None,
             syntax_limits: Some(limits),
             invalid_declarations: InvalidDeclarations::default(),
             macro_invocation_ranges: MacroInvocationRanges::default(),

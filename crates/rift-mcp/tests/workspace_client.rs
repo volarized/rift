@@ -31,11 +31,8 @@ pub(crate) type ServedWorkspace = (
 
 /// Projects a discovered internal owner onto the public symbol address.
 pub(crate) fn symbol_request(id: &str) -> TestResult<Value> {
-    let id = rift_protocol::identity::SymbolFqdn::parse(id)?;
-    let fqdn = rift_analysis::PackageAnalyzer::symbol_address(
-        &id.namespace().with_registry(None)?,
-        &id.language(),
-        &id.path(),
+    let fqdn = rift_analysis::PackageAnalyzer::owner_address(
+        &rift_protocol::identity::SymbolFqdn::parse(id)?,
     )?;
     Ok(json!({"fqdn":fqdn}))
 }
@@ -60,6 +57,69 @@ pub(crate) fn symbol_source_request(id: &str, path: &str) -> TestResult<Value> {
     }
     request["source"] = json!(uri.build()?);
     Ok(request)
+}
+
+/// Follows a collected package or runtime declaration `id` through `symbols`: its public
+/// address with the collected `requested` source. Asserts the one candidate it answers names
+/// `id`'s declaration at exactly `range` of the `answered` source, and that `resources/read`
+/// returns `text` at that source. Returns the answered candidate.
+pub(crate) async fn follow_release_symbol(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    id: &str,
+    requested: &rift_protocol::identity::SourceAddress,
+    answered: &rift_protocol::identity::SourceAddress,
+    range: std::ops::Range<u64>,
+    text: &str,
+) -> TestResult<Value> {
+    let fqdn = symbol_request(id)?["fqdn"].clone();
+    let read = call_retrying_acceptance(
+        client,
+        tool_request("symbols", &json!({"fqdn": fqdn, "source": requested})),
+    )
+    .await?;
+    let answer = &read["symbols"][0];
+    assert_eq!(answer["fqdn"], fqdn, "{read}");
+    assert_eq!(
+        answer["pagination"],
+        json!({"page": 1, "pages": 1, "max_results": 10, "total": 1}),
+        "{read}"
+    );
+    let [candidate] = answer["candidates"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    else {
+        return Err(format!("one candidate: {read}").into());
+    };
+    assert_eq!(candidate["symbol"]["fqdn"], fqdn, "{read}");
+    let exact = answered.with_range(rift_protocol::read::TextRange {
+        start: range.start,
+        end: range.end,
+    })?;
+    assert_eq!(
+        candidate["sources"],
+        json!([{
+            "uri": exact,
+            "language": candidate["sources"][0]["language"],
+            "origin": candidate["sources"][0]["origin"],
+        }]),
+        "{read}"
+    );
+    let resource = client
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(
+            exact.to_string(),
+        ))
+        .await?;
+    let [
+        ResourceContents::TextResourceContents {
+            text: read_text, ..
+        },
+    ] = resource.contents.as_slice()
+    else {
+        return Err(format!("text bytes at {exact}").into());
+    };
+    assert_eq!(read_text, text, "{exact}");
+    Ok(candidate.clone())
 }
 
 /// Builds one workspace of `files`, optionally with LSP configuration, and

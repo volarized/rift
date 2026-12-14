@@ -2,6 +2,7 @@
 
 mod quoted;
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::PortableSymbolFacts;
@@ -73,7 +74,10 @@ impl Records {
         }
         let files_by_unit = files
             .values()
-            .filter(|file| file.file.file.syntax().language().name == "javascript")
+            .filter(|file| {
+                ShippedLanguage::of(file.file.file.syntax().language())
+                    == Some(ShippedLanguage::JavaScript)
+            })
             .map(|file| (file.unit.as_str(), file))
             .collect::<BTreeMap<_, _>>();
         let mut calls = BTreeMap::<_, BTreeMap<_, Option<SymbolFqdn>>>::new();
@@ -160,10 +164,10 @@ impl Records {
         let declaration_limit = limits
             .declarations_max()
             .min(bound(self.publication.symbols));
-        for file in files
-            .values()
-            .filter(|file| file.file.file.syntax().language().name == "javascript")
-        {
+        for file in files.values().filter(|file| {
+            ShippedLanguage::of(file.file.file.syntax().language())
+                == Some(ShippedLanguage::JavaScript)
+        }) {
             let Some(placed) = placed.get(&file.unit) else {
                 continue;
             };

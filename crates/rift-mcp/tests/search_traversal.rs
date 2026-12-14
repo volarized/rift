@@ -2011,6 +2011,39 @@ fn callee_hit(structured: &Value, name: &str) -> TestResult<Value> {
         .ok_or_else(|| format!("{name} must be a hit: {structured}").into())
 }
 
+/// Follows the dependency hit `hit` through `symbols` with its public address and the
+/// collected source of the release it names: one candidate, `greet`'s exact source, and
+/// its bytes.
+async fn read_dependency_hit(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    hit: &Value,
+) -> TestResult {
+    let (manager, name, version) = global_api::GREETING;
+    let package = rift_protocol::identity::SourceAddress::parse(&format!(
+        "rift://source?namespace={manager}&registry=pypi.org&package={name}&revision={version}&path=greeting/core.py"
+    ))?;
+    let declaration = "def greet(name: str) -> str:\n    return name";
+    let id = hit["hit"]["symbol"]["fqdn"]
+        .as_str()
+        .ok_or("hit identity")?;
+    let candidate = workspace_client::follow_release_symbol(
+        client,
+        id,
+        &package,
+        &package,
+        0..declaration.len() as u64,
+        declaration,
+    )
+    .await?;
+    assert_eq!(candidate["symbol"]["name"], "greet", "{candidate}");
+    assert_eq!(candidate["symbol"]["kind"], "function", "{candidate}");
+    assert_eq!(
+        candidate["sources"][0]["origin"]["package"], hit["hit"]["symbol"]["origin"]["package"],
+        "{candidate}"
+    );
+    Ok(())
+}
+
 /// A standard library callee's position goes to the global API as `stdlib/python` at the
 /// release the resolution served, at typeshed's own path, and the answered declaration ends
 /// the edge: the callee is a hit addressed by its unit, and nothing drops.
@@ -2182,6 +2215,7 @@ async fn search_traversal_outgoing_names_a_dependency_callee_and_counts_one_answ
     .await?;
     assert_eq!(symbol_names(&hello), ["greet"], "{hello}");
     let greet = callee_hit(&hello, "greet")?;
+    read_dependency_hit(&client, &greet).await?;
     assert_eq!(
         greet["hit"]["symbol"]["fqdn"],
         json!(global_api::named_identity(&global_api::NAMED_POSITIONS[1])),

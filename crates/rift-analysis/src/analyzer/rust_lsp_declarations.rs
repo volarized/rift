@@ -1,5 +1,6 @@
 //! Admits authored Rust binding locations confirmed by a language server.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{FileDigest, ProjectPath, SourceRange, SourceUnitId};
@@ -116,8 +117,9 @@ impl PackageAnalyzer {
             .units
             .iter()
             .filter_map(|unit| {
-                (unit.source_complete && unit.language.name == "rust")
-                    .then_some((unit.path.0.as_str(), unit))
+                (unit.source_complete
+                    && ShippedLanguage::of(&unit.language) == Some(ShippedLanguage::Rust))
+                .then_some((unit.path.0.as_str(), unit))
             })
             .collect::<BTreeMap<_, _>>();
         let mut files = BTreeMap::new();
@@ -186,7 +188,7 @@ fn matches_source(
     };
     identity.source_owner() == Some(&publication.namespace.address_namespace())
         && identity.key().as_str() == file.path.as_str()
-        && file.digest == FileDigest::of(unit.source.as_bytes())
+        && file.digest.as_bytes() == &unit.file_digest
         && file_digest(file.digest) == unit.content_digest
 }
 

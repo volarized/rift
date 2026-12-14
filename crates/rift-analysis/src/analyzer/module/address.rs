@@ -6,6 +6,7 @@ use rift_protocol::{
     read::Language,
 };
 use rift_syntax::EcmaScriptExtension;
+use rift_syntax::ShippedLanguage;
 use unicode_normalization::UnicodeNormalization;
 
 pub(in crate::analyzer) fn symbol_address(
@@ -26,7 +27,7 @@ pub(in crate::analyzer) fn has_public_address(owner: &SymbolFqdn) -> bool {
 
 /// Whether `language` names a module by its file path.
 fn file_is_module(language: &Language) -> bool {
-    matches!(language.name.as_str(), "javascript" | "typescript")
+    ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript)
 }
 
 /// The public address of an established owner. Its registry plays no part in the address.
@@ -77,7 +78,7 @@ fn project<Registry>(
         .declarations()
         .iter()
         .map(|member| {
-            if language.name == "python" {
+            if ShippedLanguage::of(language) == Some(ShippedLanguage::Python) {
                 member.nfkc().collect()
             } else {
                 member.clone()

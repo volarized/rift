@@ -1,6 +1,7 @@
 //! Physical declarations of complete package ECMAScript modules.
 
 use rift_syntax::EcmaScriptExtension;
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{SourceKind, SourceUnitId as CoreSourceUnitId};
@@ -537,7 +538,8 @@ impl Records {
                 continue;
             };
             let syntax = file.file.syntax();
-            let proven = syntax.language().name == "typescript"
+            let proven = ShippedLanguage::of(syntax.language())
+                .is_some_and(ShippedLanguage::is_typescript)
                 && crate::static_resolution::is_declaration_file(file.file.path().as_str())
                 && !file.file.source().is_empty()
                 && !syntax.has_errors()
@@ -867,7 +869,7 @@ fn commonjs_expression_entries<'file>(
         };
         let syntax = file.file.syntax();
         let path = file.file.path().as_str();
-        let proven = syntax.language().name == "javascript"
+        let proven = ShippedLanguage::of(syntax.language()) == Some(ShippedLanguage::JavaScript)
             && !path.contains('/')
             && path.ends_with(EcmaScriptExtension::Js.as_str())
             && syntax.declaration_syntax_complete()
@@ -923,7 +925,8 @@ fn checked_relative_require_sources<'file, 'edge>(
         let existing = entries.get(module.as_str());
         let source_complete =
             existing.is_some_and(|surface| surface.as_deref() == Some(physical.as_str()));
-        let complete_source = syntax.language().name == "javascript"
+        let complete_source = ShippedLanguage::of(syntax.language())
+            == Some(ShippedLanguage::JavaScript)
             && path.ends_with(EcmaScriptExtension::Js.as_str())
             && syntax.declaration_syntax_complete()
             && (existing.is_none() || source_complete)
@@ -1026,7 +1029,7 @@ fn file_module_candidates<'file>(
     let mut modules = BTreeMap::new();
     for file in analyzed {
         let syntax = file.file.syntax();
-        let language = syntax.language().name.as_str();
+        let language = ShippedLanguage::of(syntax.language());
         let path = file.file.path().as_str();
         let Some(module) = file.placement.logical_identity(".") else {
             continue;
@@ -1038,21 +1041,21 @@ fn file_module_candidates<'file>(
                     .and_then(|dot| EcmaScriptExtension::parse(&path[dot..]))
             ),
             (
-                "javascript",
+                Some(ShippedLanguage::JavaScript),
                 Some(EcmaScriptExtension::Mjs | EcmaScriptExtension::Cjs)
             ) | (
-                "typescript",
+                Some(ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx),
                 Some(EcmaScriptExtension::Mts | EcmaScriptExtension::Cts)
             )
         );
         let previous = explicit || javascript_module_source(owner, file);
-        let written = matches!(language, "javascript" | "typescript")
+        let written = language.is_some_and(ShippedLanguage::is_ecmascript)
             && syntax.primary_symbols_len() > 0
             && (previous || proven_receivers.contains(file.placement.unit()));
         let authored_module = !file.file.source().is_empty()
             && match language {
-                "javascript" => authored.scopes.contains(path),
-                "typescript" => {
+                Some(ShippedLanguage::JavaScript) => authored.scopes.contains(path),
+                Some(ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx) => {
                     !crate::static_resolution::is_declaration_file(path)
                         && syntax.static_facts().is_some_and(|facts| {
                             facts.has_javascript_module_statement() && !facts.reexports().is_empty()
@@ -1063,10 +1066,12 @@ fn file_module_candidates<'file>(
             };
         let supplemental = !file.file.source().is_empty()
             && match language {
-                "javascript" => authored.routes.contains(path),
-                "typescript" => callback_sources
-                    .static_members
-                    .contains(file.placement.unit()),
+                Some(ShippedLanguage::JavaScript) => authored.routes.contains(path),
+                Some(ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx) => {
+                    callback_sources
+                        .static_members
+                        .contains(file.placement.unit())
+                }
                 _ => false,
             };
         let proven = (written || authored_module || supplemental)
@@ -1146,7 +1151,7 @@ mod documented_type_tests {
     #[test]
     fn documented_type_retention_joins_provider_rows() {
         let analysis = super::super::fixture::package_result_with_metadata(
-            rift_syntax::ShippedLanguage::JavaScript,
+            ShippedLanguage::JavaScript,
             vec![("index.js", "/** @type {import('x').T} */\nexports.value = function() {};\n")],
             None,
             Some(("package.json", r#"{"name":"beacon","version":"1.0.0","main":"index.js","type":"commonjs","dependencies":{"x":"1.0.0"}}"#)),

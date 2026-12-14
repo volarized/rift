@@ -8,7 +8,7 @@ use rift_error::RiftError;
 use rift_protocol::edge_read::QueryOccurrence;
 use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::{EdgeKind, ReadWarning, TraversalDirection};
-use rift_search::sparql::{GraphLimits, SymbolRelation};
+use rift_search::sparql::SymbolRelation;
 
 use super::{
     AcquiredAdjacency, RequestDeadline, ResolvedWorkspace, RiftMcp, coverage_failure, relation,
@@ -84,14 +84,8 @@ impl InventoryRead {
         }]);
     }
 
-    fn charge(&mut self, records: usize) -> Result<(), RiftError> {
-        let maximum = GraphLimits::default().triples_max();
-        self.records = self
-            .records
-            .checked_add(records)
-            .filter(|records| *records <= maximum)
-            .ok_or_else(coverage_failure)?;
-        Ok(())
+    fn charge(&mut self, records: usize) {
+        self.records = self.records.saturating_add(records);
     }
 
     fn extend_warnings(&mut self, warnings: impl IntoIterator<Item = ReadWarning>) {
@@ -132,20 +126,12 @@ impl InventoryRead {
             .filter(move |(_, relation, _)| *relation == kind)
     }
 
-    fn admit_references(
-        &mut self,
-        seed: &SymbolFqdn,
-        occurrences: Vec<QueryOccurrence>,
-    ) -> Result<(), RiftError> {
-        self.admit_reference_read(seed, occurrences, false)
+    fn admit_references(&mut self, seed: &SymbolFqdn, occurrences: Vec<QueryOccurrence>) {
+        self.admit_reference_read(seed, occurrences, false);
     }
 
-    fn admit_occurrences(
-        &mut self,
-        seed: &SymbolFqdn,
-        occurrences: Vec<QueryOccurrence>,
-    ) -> Result<(), RiftError> {
-        self.admit_reference_read(seed, occurrences, true)
+    fn admit_occurrences(&mut self, seed: &SymbolFqdn, occurrences: Vec<QueryOccurrence>) {
+        self.admit_reference_read(seed, occurrences, true);
     }
 
     fn admit_reference_read(
@@ -153,7 +139,7 @@ impl InventoryRead {
         seed: &SymbolFqdn,
         occurrences: Vec<QueryOccurrence>,
         physical: bool,
-    ) -> Result<(), RiftError> {
+    ) {
         for occurrence in occurrences {
             let pair = occurrence
                 .enclosing
@@ -166,7 +152,7 @@ impl InventoryRead {
             {
                 continue;
             }
-            self.charge(1)?;
+            self.charge(1);
             if let Some((caller, target)) = pair {
                 if self
                     .reference_pairs
@@ -181,22 +167,15 @@ impl InventoryRead {
             }
             self.local.push(occurrence);
         }
-        Ok(())
     }
 
-    fn admit_calls(
-        &mut self,
-        seed: &SymbolFqdn,
-        calls: rift_server::GraphCalls,
-        replace: bool,
-    ) -> Result<(), RiftError> {
-        self.charge(calls.record_count())?;
+    fn admit_calls(&mut self, seed: &SymbolFqdn, calls: rift_server::GraphCalls, replace: bool) {
+        self.charge(calls.record_count());
         if replace || !self.calls.contains_key(seed) {
             self.calls.insert(seed.clone(), calls);
         } else if let Some(held) = self.calls.get_mut(seed) {
             held.merge(calls);
         }
-        Ok(())
     }
 }
 
@@ -210,15 +189,15 @@ fn captured_inventory(
         if inventory.facts.references {
             let references =
                 rift_server::captured_graph_references(reads, seed, inventory.facts.enclosing)?;
-            read.charge(references.edges.len())?;
+            read.charge(references.edges.len());
             read.edge_facts.extend(references.edges);
             if !references.complete {
                 read.missing.references.insert(seed.clone());
             }
             if inventory.facts.occurrences.is_some() {
-                read.admit_occurrences(seed, references.occurrences)?;
+                read.admit_occurrences(seed, references.occurrences);
             } else {
-                read.admit_references(seed, references.occurrences)?;
+                read.admit_references(seed, references.occurrences);
             }
         }
         if inventory.facts.calls {
@@ -226,7 +205,7 @@ fn captured_inventory(
             if !calls.complete {
                 read.missing.calls.insert(seed.clone());
             }
-            read.admit_calls(seed, calls, true)?;
+            read.admit_calls(seed, calls, true);
         }
     }
     read.report_missing();
@@ -290,7 +269,6 @@ impl RiftMcp {
                     implements: required.adjacency.heritage.implements,
                 },
                 batch_inputs: usize::try_from(workers).unwrap_or(1),
-                records_max: GraphLimits::default().triples_max(),
             },
         };
         if resolved.stale.is_some() {
@@ -468,7 +446,6 @@ impl RiftMcp {
                 kind: EdgeKind::Calls,
                 direction: TraversalDirection::Out,
             },
-            GraphLimits::default(),
             RequestDeadline {
                 at: end,
                 budget: end.saturating_duration_since(tokio::time::Instant::now()),
@@ -487,7 +464,7 @@ impl RiftMcp {
                 read.missing.calls.insert(seed.clone());
             }
         }
-        read.charge(added)?;
+        read.charge(added);
         let packages = std::mem::take(&mut read.packages);
         let mut grouped = BTreeMap::<EdgeKind, Vec<rift_server::PackageEdge>>::new();
         for package in packages {
@@ -530,9 +507,9 @@ impl RiftMcp {
                         kind,
                     };
                     if physical {
-                        read.admit_occurrences(&edge.to, vec![occurrence])?;
+                        read.admit_occurrences(&edge.to, vec![occurrence]);
                     } else {
-                        read.admit_references(&edge.to, vec![occurrence])?;
+                        read.admit_references(&edge.to, vec![occurrence]);
                     }
                 } else {
                     read.admit_edge(edge.from.clone(), relation(kind)?, edge.to.clone());
@@ -573,7 +550,6 @@ impl RiftMcp {
                 implements: kind == EdgeKind::Implements,
             },
             batch_inputs: usize::try_from(workers).unwrap_or(1),
-            records_max: GraphLimits::default().triples_max(),
         };
         {
             let mut cache = resolved.published.engine_inventory.entries.lock().await;
@@ -641,7 +617,7 @@ impl EngineCoverage {
                             | ReadWarning::EngineAnalysisUnavailable { .. }
                     )
                 });
-                read.charge(answer.packages.len())?;
+                read.charge(answer.packages.len());
                 read.packages.extend(answer.packages);
                 read.extend_warnings(answer.warnings);
                 for (seed, calls) in answer.calls {
@@ -651,24 +627,24 @@ impl EngineCoverage {
                         .or_insert(calls.complete);
                     read.extend_warnings(calls.edge_warnings.iter().cloned());
                     let replace = self.seen_calls.insert(seed.clone());
-                    read.admit_calls(&seed, calls, replace)?;
+                    read.admit_calls(&seed, calls, replace);
                 }
                 for (seed, references) in answer.references {
                     self.references
                         .entry(seed.clone())
                         .and_modify(|complete| *complete &= references.complete)
                         .or_insert(references.complete);
-                    read.charge(references.edges.len())?;
+                    read.charge(references.edges.len());
                     read.edge_facts.extend(references.edges);
                     read.extend_warnings(references.edge_warnings);
                     if self.occurrences {
-                        read.admit_occurrences(&seed, references.occurrences)?;
+                        read.admit_occurrences(&seed, references.occurrences);
                     } else {
-                        read.admit_references(&seed, references.occurrences)?;
+                        read.admit_references(&seed, references.occurrences);
                     }
                 }
                 for edge in answer.types.into_iter().chain(answer.heritage) {
-                    read.charge(1)?;
+                    read.charge(1);
                     let kind = edge.kinds.first().copied().ok_or_else(coverage_failure)?;
                     read.admit_edge(edge.from.clone(), relation(kind)?, edge.to.clone());
                     read.edge_facts.push(edge);

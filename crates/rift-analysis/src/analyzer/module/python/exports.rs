@@ -30,15 +30,9 @@ fn established_module(
     if syntax.language() != &ShippedLanguage::Python.language() {
         return None;
     }
-    // Selection pairs each file's syntax facts with the bytes they were parsed from, and
-    // the provider recorded the digest of those bytes. Membership by path, the byte
-    // length, and that recorded digest identify the captured source; comparing or
-    // hashing the content again ran over every selected file on every index pass.
-    if syntax.source_digest().is_none()
-        || captured
-            .get(file.path.as_str())
-            .is_none_or(|source| source.text().len() != file.source.len())
-    {
+    // Selection proves the file is the captured one, and the index keys its facts by the
+    // file's identity: membership by path identifies the captured source.
+    if !captured.contains_key(file.path.as_str()) {
         return None;
     }
     let identity = prepared.anchors.get(file.path.as_str())?.get(".")?;

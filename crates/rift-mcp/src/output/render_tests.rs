@@ -8,7 +8,7 @@ use rift_protocol::read::{
     Extensions, HistoryChange, HistoryCommit, HistoryEdge, Language, PackageIdentity, Pagination,
     ProjectPath, ReadWarning, RevisionId, Signature, SourceKind, SourceLocationKind, SourceUnitId,
     Symbol, SymbolFqdn, SymbolHistory, SymbolKind, SymbolLookupHit, SymbolLookupResult,
-    SymbolOrigin, SymbolSyntaxPage, SymbolVersionKind, TextRange,
+    SymbolOrigin, SymbolVersionKind, TextRange,
 };
 use rift_protocol::revision::Revision;
 use rift_protocol::search::{
@@ -23,6 +23,66 @@ use strum::VariantArray;
 use super::facts::{cut_hash, date_of, moment_of, spaced_name, wire_name, wire_names};
 use super::{Render, text_of};
 use crate::output::text::{INDENT_UNIT, TextError, TextWriter};
+
+#[derive(serde::Serialize)]
+struct SyntaxFixture {
+    fqdn: SymbolFqdn,
+    declarations: Vec<rift_protocol::contributions_read::ContributionDeclaration>,
+    pagination: Pagination,
+    revision: Revision,
+    warnings: Vec<ReadWarning>,
+}
+
+fn syntax_fixture() -> SyntaxFixture {
+    use rift_protocol::read::SourceUnitSpan;
+    use rift_protocol::source_bytes::SourceSyntaxElement;
+    let source = "pub struct Config {\n    pub root: std::path::PathBuf,\n}";
+    let span = SourceUnitSpan {
+        unit: SourceUnitId::project("src/config.rs"),
+        range: TextRange {
+            start: 0,
+            end: source.len() as u64,
+        },
+    };
+    let uri = rift_protocol::identity::SourceAddress::parse(
+        "rift://source?namespace=local&path=src/config.rs",
+    )
+    .expect("source address");
+    let root = SourceSyntaxElement {
+        unit: uri.clone(),
+        contribution: Some(
+            uri.with_range(span.range.clone())
+                .expect("declaration range"),
+        ),
+        range: span.range.clone(),
+        language: Language::from_identity_segment("rust").expect("Rust language"),
+        kind: ExactKind("struct_item".into()),
+        kinds: Vec::new(),
+        index: 0,
+        parent: None,
+    };
+    let mut name = root.clone();
+    let start = source.find("Config").expect("declaration name") as u64;
+    name.range = TextRange {
+        start,
+        end: start + "Config".len() as u64,
+    };
+    name.kind = ExactKind("type_identifier".into());
+    name.index = 1;
+    name.parent = Some(0);
+    let declaration =
+        rift_server::selected_source_syntax(&span, &[root, name], &span.range, source, &mut {
+            rift_protocol::read::SOURCE_READ_BYTES_MAX
+        })
+        .expect("selected source syntax");
+    SyntaxFixture {
+        fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/app/config#Config").expect("symbol"),
+        declarations: vec![declaration],
+        pagination: Pagination::new(1, 10, 1),
+        revision: tree_revision(),
+        warnings: Vec::new(),
+    }
+}
 
 fn rendered<T: Render>(answer: &T) -> String {
     text_of(answer).expect("answer renders")
@@ -1655,7 +1715,7 @@ fn no_line_of_a_sample_of_each_tool_starts_with_a_space() {
     let mut texts = vec![
         rendered(&example::<SearchResult>(0)),
         rendered(&example::<SymbolLookupResult>(0)),
-        rendered(&source_symbols(&example::<SymbolSyntaxPage>(0))),
+        rendered(&source_symbols(&syntax_fixture())),
         rendered(&error_data(ErrorCode::InternalError, "first")),
         rendered(&search_result(
             vec![readme_hit(), main_hit(), reload_hit()],
@@ -2759,7 +2819,7 @@ fn a_search_value_holding_a_delimiter_is_quoted_and_others_stay_bare() {
 
 #[test]
 fn a_contributions_read_keeps_syntax_details_in_json() {
-    let mut answer = example::<SymbolSyntaxPage>(0);
+    let mut answer = syntax_fixture();
     answer.declarations[0].syntax[0].kind = ExactKind("a | b".to_owned());
     let text = rendered(&source_symbols(&answer));
     assert!(!text.contains("a | b"), "{text}");
@@ -3062,7 +3122,7 @@ fn control_characters_in_symbol_lookup_facts_are_escaped() {
     assert!(output.contains("\n\t\t\ta\\tb\n"), "{output}");
 }
 
-fn syntax_query(page: &SymbolSyntaxPage) -> super::QueryOutput {
+fn syntax_query(page: &SyntaxFixture) -> super::QueryOutput {
     use rift_protocol::query::{QueryAnswer, QueryReadResult, QueryResult};
     use rift_search::sparql::{
         GraphDataset, GraphLimits, GraphQuery, QueryCancellation, RevisionIri,
@@ -3111,7 +3171,7 @@ fn syntax_query(page: &SymbolSyntaxPage) -> super::QueryOutput {
     .into()
 }
 
-fn source_symbols(page: &SymbolSyntaxPage) -> rift_protocol::mcp_symbol::SymbolsResult {
+fn source_symbols(page: &SyntaxFixture) -> rift_protocol::mcp_symbol::SymbolsResult {
     use rift_protocol::{
         identity::{SourceAddress, SourceNamespace, SourceTarget},
         symbol_read::{CandidateSymbol, SymbolCandidate, SymbolCandidatesResult, SymbolSource},
@@ -3154,7 +3214,7 @@ fn source_symbols(page: &SymbolSyntaxPage) -> rift_protocol::mcp_symbol::Symbols
 
 #[test]
 fn contributions_render_declaration_location_and_source_without_an_empty_edges_heading() {
-    let answer = example::<SymbolSyntaxPage>(0);
+    let answer = syntax_fixture();
     let text = rendered(&source_symbols(&answer));
     let declaration = &answer.declarations[0];
     assert!(text.contains("candidate:"), "{text}");
@@ -3174,68 +3234,8 @@ fn contributions_render_declaration_location_and_source_without_an_empty_edges_h
 }
 
 #[test]
-fn every_answer_lays_out_edges_alike_with_the_details_it_has() {
-    use rift_protocol::mcp_edges::{EdgesResult, SymbolEdge, SymbolEdges};
-    use rift_protocol::read::TraversalDirection;
-    let module = "rift://symbol/local/~/rust/app/config";
-    let parse = "rift://symbol/local/~/rust/app/config#parse_config";
-    let read = "rift://symbol/stdlib/rust/~/rust/std/fs#read_to_string";
-    let fqdn = |symbol: &str| SymbolFqdn::parse(symbol).expect("canonical symbol FQDN");
-
-    // Without details: the contributions and edges answers list each direction uncounted and unplaced.
-    let edge = |direction, kind: &str, symbol: &str| SymbolEdge {
-        direction,
-        kind: ExactKind(kind.to_owned()),
-        symbol: fqdn(symbol),
-    };
-    let edges = vec![
-        edge(TraversalDirection::Out, "calls", parse),
-        edge(TraversalDirection::In, "contains", module),
-        edge(TraversalDirection::Out, "calls", read),
-    ];
-    let bare = format!(
-        "\nedges:\n\tin:\n\t\tcontains | {module}\n\tout:\n\t\tcalls | {parse}\n\t\tcalls | {read}\n"
-    );
-    let mut contributions = EdgesResult {
-        symbols: vec![SymbolEdges::Found {
-            fqdn: example::<SymbolSyntaxPage>(0).fqdn,
-            revision: tree_revision(),
-            origin: None,
-            edges: edges.clone(),
-            warnings: Vec::new(),
-        }],
-    };
-    let contributions_text = rendered(&contributions);
-    assert_no_trailing_space(&contributions_text);
-    assert!(contributions_text.contains(&bare), "{contributions_text}");
-    assert!(
-        !contributions_text.contains("note:"),
-        "{contributions_text}"
-    );
-    let edges_text = rendered(&EdgesResult {
-        symbols: vec![SymbolEdges::Found {
-            origin: None,
-            fqdn: example::<SymbolSyntaxPage>(0).fqdn,
-            revision: tree_revision(),
-            edges,
-            warnings: Vec::new(),
-        }],
-    });
-    assert!(edges_text.contains(&bare), "{edges_text}");
-
-    if let SymbolEdges::Found { edges, .. } = &mut contributions.symbols[0] {
-        edges.clear();
-    }
-    let empty = rendered(&contributions);
-    assert!(
-        !empty.contains("edges:") && !empty.contains("in:"),
-        "{empty}"
-    );
-}
-
-#[test]
 fn contributions_render_empty_declarations_and_continuation() {
-    let mut answer = example::<SymbolSyntaxPage>(0);
+    let mut answer = syntax_fixture();
     answer.declarations.clear();
     answer.pagination = Pagination::new(2, 10, 20);
     let response = source_symbols(&answer);
@@ -3452,7 +3452,7 @@ fn identities_are_written_whole_and_hashes_are_cut() {
         symbols.lines().any(|line| line == entry(symbol_fqdn)),
         "{symbols}"
     );
-    let mut answer = example::<SymbolSyntaxPage>(0);
+    let mut answer = syntax_fixture();
     answer.fqdn = SymbolFqdn::parse(symbol_fqdn).expect("canonical symbol FQDN");
     let contributions = rendered(&source_symbols(&answer));
     assert!(
@@ -3473,7 +3473,7 @@ fn identities_are_written_whole_and_hashes_are_cut() {
 fn the_compact_text_of_every_authored_example_is_shorter_in_bytes_than_its_json_text() {
     assert_text_shorter_than_json::<SearchResult>();
     assert_text_shorter_than_json::<SymbolLookupResult>();
-    let answer = source_symbols(&example::<SymbolSyntaxPage>(0));
+    let answer = source_symbols(&syntax_fixture());
     assert!(rendered(&answer).len() < serde_json::to_string(&answer).expect("source answer").len());
 }
 
@@ -3643,14 +3643,8 @@ fn output_allocation_cost() {
 
     measure_allocations::<SearchResult>("search");
     measure_allocations::<SymbolLookupResult>("symbols");
-    measure_answers(
-        "symbols_sources",
-        vec![source_symbols(&example::<SymbolSyntaxPage>(0))],
-    );
-    measure_answers(
-        "search_syntax",
-        vec![syntax_query(&example::<SymbolSyntaxPage>(0))],
-    );
+    measure_answers("symbols_sources", vec![source_symbols(&syntax_fixture())]);
+    measure_answers("search_syntax", vec![syntax_query(&syntax_fixture())]);
 }
 
 #[test]
@@ -3755,56 +3749,103 @@ fn symbols_render_each_source_with_requested_metadata() {
 }
 
 #[test]
-fn edges_render_groups_each_symbol_under_in_and_out() {
-    use rift_protocol::mcp_edges::{EdgesResult, SymbolEdge, SymbolEdges};
-    use rift_protocol::read::TraversalDirection;
-    let id = "rift://symbol/local/~/rust/app/a#A";
-    let other = "rift://symbol/local/~/rust/app/d#D";
-    let first = "rift://symbol/local/~/rust/app/b#B";
-    let second = "rift://symbol/local/~/rust/app/c#C";
-    let missing = "rift://symbol/local/~/rust/app/e#E";
-    let unread = "rift://symbol/local/~/rust/app/f#F";
-    let edge = |direction, kind: &str, symbol: &str| SymbolEdge {
-        direction,
-        kind: ExactKind(kind.to_owned()),
-        symbol: SymbolFqdn::parse(symbol).expect("canonical symbol FQDN"),
+fn edges_render_each_candidate_with_its_edges_and_occurrences() {
+    use rift_protocol::{
+        identity::{SourceAddress, SymbolAddress},
+        mcp_edges::{CandidateEdge, CandidateEdges, EdgeEntry, EdgesResult, SymbolEdgesResult},
+        read::{EdgeDerivation, EdgeKind, EdgeProvider, TextRange},
+        symbol_read::SymbolUnavailableReason,
     };
+    let id = "rift://symbol/rust/app/a#A";
+    let lonely = "rift://symbol/rust/app/d#D";
+    let unread = "rift://symbol/rust/app/f#F";
+    let from = "rift://source?namespace=local&path=src/a.rs#0-40";
+    let target = "rift://source?namespace=local&path=src/b.rs#0-20";
+    let address = |value: &str| SymbolAddress::parse(value).expect("public address");
+    let source = |value: &str| SourceAddress::parse(value).expect("source address");
     let answer = EdgesResult {
+        revision: tree_revision(),
         symbols: vec![
-            SymbolEdges::Found {
-                origin: None,
-                fqdn: SymbolFqdn::parse(id).expect("canonical symbol FQDN"),
-                revision: tree_revision(),
-                edges: vec![
-                    edge(TraversalDirection::In, "references", second),
-                    edge(TraversalDirection::Out, "calls", first),
-                    edge(TraversalDirection::Out, "calls", second),
-                ],
-                warnings: Vec::new(),
+            SymbolEdgesResult::Candidates {
+                fqdn: address(id),
+                candidates: vec![CandidateEdges {
+                    binding: None,
+                    sources: vec![source(from)],
+                    edges: vec![CandidateEdge {
+                        from: source(from),
+                        from_symbol: None,
+                        from_binding: None,
+                        to: address("rift://symbol/rust/app/b#B"),
+                        providers: std::collections::BTreeSet::from([EdgeProvider::Static]),
+                        kind: ExactKind("calls".to_owned()),
+                        kinds: vec![EdgeKind::Calls],
+                        entries: vec![EdgeEntry {
+                            range: Some(TextRange { start: 20, end: 23 }),
+                            source: None,
+                            derivation: EdgeDerivation::Resolution,
+                            confidence: None,
+                            target_source: Some(source(target)),
+                            target_binding: None,
+                            producer: None,
+                        }],
+                    }],
+                }],
+                pagination: Pagination::new(1, 10, 1),
+                next_cursor: Some("second-page".to_owned()),
             },
-            SymbolEdges::Found {
-                origin: None,
-                fqdn: SymbolFqdn::parse(other).expect("canonical symbol FQDN"),
-                revision: tree_revision(),
-                edges: Vec::new(),
-                warnings: Vec::new(),
+            serde_json::from_value(serde_json::json!({
+                "fqdn": "rift://symbol/rust/app/c#C",
+                "candidates": [{"sources": [target], "edges": [{
+                    "from": from,
+                    "from_symbol": id,
+                    "from_binding": {"cfg": "unix"},
+                    "to": "rift://symbol/rust/app/c#C",
+                    "kind": "calls", "kinds": ["calls"],
+                    "entries": [
+                        {"range": {"start": 20, "end": 23}, "derivation": "resolution",
+                         "target_source": target, "target_binding": {"range": {"start": 4, "end": 9}}},
+                        {"range": {"start": 20, "end": 23}, "derivation": "heuristic",
+                         "confidence": 0.5, "target_source": target,
+                         "target_binding": {"facts": {"cfg": "unix"}, "range": {"start": 11, "end": 19}},
+                         "producer": {"name": "demo-indexer", "revision": "0.6.1"}}
+                    ]
+                }]}],
+                "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
+            }))
+            .expect("incoming edges"),
+            SymbolEdgesResult::Candidates {
+                fqdn: address(lonely),
+                candidates: vec![CandidateEdges {
+                    binding: None,
+                    sources: vec![source(from)],
+                    edges: Vec::new(),
+                }],
+                pagination: Pagination::new(1, 10, 1),
+                next_cursor: None,
             },
-            SymbolEdges::Missing {
-                fqdn: SymbolFqdn::parse(missing).expect("canonical symbol FQDN"),
-                revision: tree_revision(),
-                origin: None,
-                warnings: Vec::new(),
+            SymbolEdgesResult::Unavailable {
+                fqdn: address(unread),
+                reason: SymbolUnavailableReason::NoResultsFound,
             },
-            SymbolEdges::unavailable(
-                SymbolFqdn::parse(unread).expect("canonical symbol FQDN"),
-                rift_protocol::symbol_read::SymbolUnavailableReason::ReadFailed,
-            ),
         ],
+        warnings: Vec::new(),
     };
+    let text = rendered(&answer);
+    assert_no_trailing_space(&text);
+    assert!(
+        text.contains("\n\tcalls | ") && text.contains("\n\t\t20-23 | "),
+        "{text:?}"
+    );
+    let text = text
+        .lines()
+        .map(str::trim_start)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
     assert_eq!(
-        rendered(&answer),
+        text,
         format!(
-            "{id}\nedges:\n\tin:\n\t\treferences | {second}\n\tout:\n\t\tcalls | {first}\n\t\tcalls | {second}\n\n{other}\n\nsymbol not found: {missing}\n\nunavailable | ReadFailed\n{unread}\n"
+            "{id}\nnext_cursor: second-page\ncandidate:\n{from}\ncalls | {from} | rift://symbol/rust/app/b#B | static\n20-23 | {target} | resolution\n\nrift://symbol/rust/app/c#C\ncandidate:\n{target}\ncalls | {id} | cfg: unix | rift://symbol/rust/app/c#C\n20-23 | {target} | resolution | scope 4-9\n20-23 | {target} | heuristic | confidence 0.5 | scope 11-19 | cfg: unix | demo-indexer 0.6.1\n\n{lonely}\ncandidate:\n{from}\n\n{unread}\nunavailable | NoResultsFound\n"
         )
     );
 }
@@ -4023,7 +4064,7 @@ fn no_flow_names_the_requested_pair() {
 
 #[test]
 fn syntax_allocation_fixture_keeps_every_element_and_source() {
-    let page = example::<SymbolSyntaxPage>(0);
+    let page = syntax_fixture();
     let answer = syntax_query(&page);
     let text = rendered(&answer);
     let structured = serde_json::to_value(&answer).expect("syntax output JSON");

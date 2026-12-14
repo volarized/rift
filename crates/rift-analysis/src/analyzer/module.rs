@@ -3,6 +3,7 @@
 mod address;
 pub(super) use address::{has_public_address, owner_address, symbol_address};
 
+use rift_syntax::ShippedLanguage;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound::{Included, Unbounded},
@@ -11,7 +12,7 @@ use std::{
 
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::index::python_identifier_is_valid;
-use rift_syntax::{ScopedIdentityAnchors, SyntaxFacts};
+use rift_syntax::{PythonExtension, ScopedIdentityAnchors, SyntaxFacts};
 
 use crate::{ExactPackageInput, ModulePlacementInput, PackageImportRoot, PackageImportRootOrigin};
 
@@ -374,12 +375,11 @@ fn finish_context(
             if python_script_origin(input, *source).is_some() {
                 return None;
             }
-            let (base, extension) = path.rsplit_once('.')?;
-            matches!(extension, "py" | "pyi").then_some(base)
+            PythonExtension::split(path).map(|(base, _)| base)
         }));
     }
     for file in selected {
-        if file.syntax.language().name == "python" {
+        if ShippedLanguage::of(file.syntax.language()) == Some(ShippedLanguage::Python) {
             prepared.anchors.insert(
                 file.path.as_str().to_owned(),
                 captured
@@ -472,11 +472,15 @@ fn identity_anchors_with_roots(
     roots: &[PackageImportRoot],
     ordinary_python_paths: &BTreeSet<&str>,
 ) -> BTreeMap<String, SymbolFqdn> {
-    if syntax.language().name != "python" || syntax.language().dialect.is_some() {
+    if ShippedLanguage::of(syntax.language()) != Some(ShippedLanguage::Python)
+        || syntax.language().dialect.is_some()
+    {
         return BTreeMap::new();
     }
-    let digest = source.source_digest();
-    if syntax.source_digest() != Some(&digest) {
+    if source
+        .file_digest()
+        .is_some_and(|digest| syntax.file_digest() != Some(&digest))
+    {
         return BTreeMap::new();
     }
     let local_fallback = input.namespace().is_local() && input.import_roots().is_empty();
@@ -567,13 +571,16 @@ fn python_script_origin<'source>(
     };
     let physical = source.source_unit()?;
     let original = physical.key().as_str();
-    let extension = original.rsplit_once('.');
     (manager == "pypi"
         && physical.source_owner()? == &input.namespace().address_namespace()
         && crate::input::observed_origin(source.origin()?)?.0 == *input.namespace()
         && source.origin()?.source_kind() == rift_protocol::read::SourceKind::Authored
-        && !matches!(extension, Some((_, "py" | "pyi")))
-        && source.path().as_str().strip_suffix(".py")? == original)
+        && PythonExtension::split(original).is_none()
+        && source
+            .path()
+            .as_str()
+            .strip_suffix(PythonExtension::Py.as_str())?
+            == original)
         .then_some(original)
 }
 
@@ -588,7 +595,7 @@ fn selected_python_script(
     };
     let path = source.path().as_str();
     let Some((directory, stem)) = path
-        .strip_suffix(".py")
+        .strip_suffix(PythonExtension::Py.as_str())
         .and_then(|path| path.rsplit_once('/'))
     else {
         return false;
@@ -663,17 +670,14 @@ fn python_module_with_inventory(
         let Some(relative) = python_path_under_root(root, path) else {
             continue;
         };
-        let Some((base, extension)) = relative.rsplit_once('.') else {
+        let Some((base, extension)) = PythonExtension::split(relative) else {
             continue;
         };
-        if !matches!(extension, "py" | "pyi") {
-            continue;
-        }
         let mut parts = base.split('/').collect::<Vec<_>>();
         // A stub-only wheel uses a physical -stubs directory for the admitted module.
         // Its declarations keep their original stub source paths.
         if root.origin() == PackageImportRootOrigin::Wheel
-            && extension == "pyi"
+            && extension.is_stub()
             && let Some((first, nested)) = parts.split_first_mut()
             && !nested.is_empty()
             && let Some(module) = (*first).strip_suffix("-stubs")
