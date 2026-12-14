@@ -1704,7 +1704,7 @@ mod tests {
             (
                 "rift://symbol/rust/crate#one",
                 "rift://symbol/rust/crate#two",
-                None,
+                Some("rift://symbol/rust/crate"),
             ),
             (
                 "rift://symbol/rust/crate#one",
@@ -1729,12 +1729,12 @@ mod tests {
             (
                 "rift://symbol/typescript/src/lib.ts#one",
                 "rift://symbol/typescript/src/main.ts#two",
-                None,
+                Some("rift://symbol/typescript/src"),
             ),
             (
                 "rift://symbol/typescript/src/lib.ts#one",
                 "rift://symbol/typescript/src/lib.ts#two",
-                None,
+                Some("rift://symbol/typescript/src/lib.ts"),
             ),
         ];
         for (left, right, expected) in cases {

@@ -200,8 +200,10 @@ fn validate_declaration(
             .field("declaration.name")
             .fail();
     }
-    let accepted_symbol = canonical_language
-        .map_or_else(|| symbol.language() == *language, |known| known == language);
+    let accepted_symbol = canonical_language.map_or_else(
+        || symbol.language().name == language.name,
+        |known| known.name == language.name,
+    );
     if !accepted_symbol {
         return errors::analysis::documentation_identity_invalid()
             .field("declaration.symbol")

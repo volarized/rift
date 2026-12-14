@@ -657,7 +657,7 @@ fn library_root_publishes_stored_external_import_and_preserves_authored_rows() {
         .filter(|edge| {
             edge.from.as_str() == ROOT
                 && edge.kinds == [EdgeKind::Imports]
-                && edge.to.as_str().starts_with("rift://symbol/stdlib/")
+                && edge.to.as_str().starts_with("rift://symbol/rust/std/")
         })
         .collect::<Vec<_>>();
     assert_eq!(root_imports.len(), 1);

@@ -763,7 +763,7 @@ impl Records {
             let name = module.path().specifier();
             let language = file.file.syntax().language();
             if !super::unit_has_owner(file.placement.unit(), owner)
-                || module.language() != *language
+                || module.language().name != language.name
                 || declared.contains(module)
             {
                 continue;

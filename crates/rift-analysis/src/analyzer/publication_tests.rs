@@ -571,7 +571,10 @@ fn assert_archive_script_facts(publication: &PackagePublication, text: &str) {
     let identity = SymbolAddress::parse(greet.symbol.as_str()).expect("file-based identity");
     assert_eq!(
         identity.path(),
-        rift_protocol::identity::SymbolPath::file("bin/demo", vec!["greet".into()],)
+        rift_protocol::identity::SymbolPath::declaration(
+            vec!["bin".into(), "demo".into()],
+            vec!["greet".into()]
+        )
     );
     assert_eq!(
         greet.range.start,
@@ -628,12 +631,12 @@ fn a_selected_python_script_under_an_import_root_retains_its_written_path() {
     for (path, owner) in [
         (
             "src/runner/hooks/hook-run.py",
-            "./src/runner/hooks/hook-run.py",
+            "src/runner/hooks/hook-run.py",
         ),
         ("src/runner/hooks/hook_run.py", "runner"),
         (
             "src/runner/hooks/hook-run.extra.py",
-            "./src/runner/hooks/hook-run.extra.py",
+            "src/runner/hooks/hook-run.extra.py",
         ),
     ] {
         let unit = publication
@@ -650,10 +653,10 @@ fn a_selected_python_script_under_an_import_root_retains_its_written_path() {
             let identity = SymbolAddress::parse(row.symbol.as_str()).expect("function identity");
             assert_eq!(
                 identity.path().specifier(),
-                if owner.starts_with("./") {
-                    owner.to_owned()
-                } else {
+                if owner == "runner" {
                     "runner/hooks/hook_run".to_owned()
+                } else {
+                    owner.to_owned()
                 }
             );
             &row.symbol

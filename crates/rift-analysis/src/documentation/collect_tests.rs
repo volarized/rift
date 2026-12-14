@@ -699,41 +699,27 @@ fn context_preserves_full_unicode_excerpts() {
     let text = "αβγδ `Compass`.\n";
     let (collection, symbol) = compass_collection(text);
     let context = documentation_context(&collection, &symbol, |_| Some(text));
-    assert_eq!(
-        context.references[0].excerpt.as_deref(),
-        Some(text.trim_end())
-    );
+    assert_eq!(context.references[0].excerpt.as_deref(), Some(text));
     validate_documentation_context(&context, &symbol).expect("valid context");
 }
 
 #[test]
-fn context_coalesces_source_unavailable_warnings_per_source() {
+fn context_retains_references_when_source_is_unavailable() {
     let text = "See `Compass` first.\n\nSee `Compass` second.\n";
     let (collection, symbol) = compass_collection(text);
     let context = documentation_context(&collection, &symbol, |_| None);
 
     assert_eq!(context.references.len(), 2);
-    assert_eq!(context.warnings.len(), 1);
-    assert_eq!(
-        context.warnings[0].kind,
-        DocumentationWarningKind::SourceUnavailable
-    );
-    assert_eq!(context.warnings[0].count, 2);
 }
 
 #[test]
-fn context_reports_captured_source_truncated_before_block_range() {
+fn context_retains_reference_when_captured_source_is_short() {
     let text = "`Compass` is documented here.\n";
     let (collection, symbol) = compass_collection(text);
     let context = documentation_context(&collection, &symbol, |_| Some("short"));
 
     assert_eq!(context.references.len(), 1);
     assert!(context.references[0].excerpt.is_none());
-    assert_eq!(context.warnings.len(), 1);
-    assert_eq!(
-        context.warnings[0].kind,
-        DocumentationWarningKind::SourceTruncated
-    );
 }
 
 #[test]

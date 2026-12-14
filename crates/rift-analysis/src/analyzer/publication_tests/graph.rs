@@ -3351,6 +3351,11 @@ fn foreign_logical_owner_cannot_receive_publication_origin() {
     let fixture = GraphFixture::new();
     let mut foreign = GraphFixture::new();
     foreign.namespace = SymbolNamespace::Local;
+    foreign.origin = ContributionOrigin::new(
+        Some(rift_core::SourceLocation::Project { package: None }),
+        rift_core::SourceKind::Authored,
+    )
+    .expect("local source context");
     let mut local = foreign.graph(Vec::new());
     let publication = fixture
         .publication(&mut local, ExactPackageLimits::new(1, 1024))

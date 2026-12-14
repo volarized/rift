@@ -77,6 +77,9 @@ impl EdgePythonModules {
             if !work.charge() {
                 return None;
             }
+            if file.document.placement.unit().key().as_str() != file.document.path.as_str() {
+                continue;
+            }
             let Some(identity) = file
                 .qualified_target(".")
                 .and_then(Target::admitted_identity)

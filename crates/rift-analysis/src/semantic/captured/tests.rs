@@ -108,8 +108,8 @@ fn new_forwarder_reaches_an_unchanged_file_with_no_export_bindings() {
     let has_forwarder = |view: &WorkspaceSemantics| {
         view.edges().edges().any(|edge| {
             edge.kind() == rift_protocol::read::EdgeKind::Aliases
-                && edge.from().as_str().ends_with("index.ts#forwarded")
-                && edge.to().as_str().contains("target.ts")
+                && edge.from().as_str().ends_with("/index#forwarded")
+                && edge.to().as_str().ends_with("/target")
         })
     };
     assert!(!has_forwarder(&first));
@@ -859,14 +859,14 @@ fn typescript_reexports_retain_alias_declarations_and_edges() {
     assert!(
         aliases
             .iter()
-            .any(|edge| edge.from().as_str().ends_with("index.ts#leaf")
-                && edge.to().as_str().ends_with("jobs.ts#leaf"))
+            .any(|edge| edge.from().as_str().ends_with("/index#leaf")
+                && edge.to().as_str().ends_with("/jobs#leaf"))
     );
     assert!(
         aliases
             .iter()
-            .any(|edge| edge.from().as_str().ends_with("index.ts#run")
-                && edge.to().as_str().ends_with("job.ts#default"))
+            .any(|edge| edge.from().as_str().ends_with("/index#run")
+                && edge.to().as_str().ends_with("/job#default"))
     );
     for alias in aliases {
         assert!(
@@ -910,13 +910,9 @@ fn captured_project_reexports_recheck_missing_targets_and_ambiguous_stars() {
     assert!(
         edges
             .iter()
-            .any(|(from, to)| from.ends_with("index.ts#added") && to.ends_with("second.ts#added"))
+            .any(|(from, to)| from.ends_with("/index#added") && to.ends_with("/second#added"))
     );
-    assert!(
-        !edges
-            .iter()
-            .any(|(from, _)| from.ends_with("index.ts#kept"))
-    );
+    assert!(!edges.iter().any(|(from, _)| from.ends_with("/index#kept")));
     let changed = source_file("second.ts", "export function other() {}");
     let files = [&barrel, &first, &changed];
     let warm = static_project(&files, 3, Some(&warm));
@@ -924,7 +920,7 @@ fn captured_project_reexports_recheck_missing_targets_and_ambiguous_stars() {
     assert!(
         aliases(&warm)
             .iter()
-            .any(|(from, to)| from.ends_with("index.ts#kept") && to.ends_with("first.ts#kept"))
+            .any(|(from, to)| from.ends_with("/index#kept") && to.ends_with("/first#kept"))
     );
 }
 

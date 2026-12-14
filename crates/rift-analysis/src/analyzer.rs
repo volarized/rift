@@ -2786,7 +2786,9 @@ impl Records {
                 continue;
             }
             let name = identity.path().specifier();
-            if !unit_has_owner(held.placement.unit(), owner) || identity.language() != *language {
+            if !unit_has_owner(held.placement.unit(), owner)
+                || identity.language().name != language.name
+            {
                 continue;
             }
             let direct_roles: &[EdgeKind] = match (language.name.as_str(), supplemental) {
@@ -2935,7 +2937,7 @@ impl Records {
                 continue;
             }
             let name = identity.path().specifier();
-            if identity.language() == *language
+            if identity.language().name == language.name
                 && !self.publish_file_module(owner, language, &name, module)
             {
                 return;
@@ -3102,10 +3104,9 @@ impl Records {
                     .error()
             })?;
             let mut object = assembled.to_protocol_symbol(facts);
-            self.object_identity(owner, origin, &mut object);
+            let (mut has_source, mut identity_validated) = (false, false);
             let document_signature =
                 stub_document_signature(semantics, assembled.contributions(), &files, &admitted);
-            let mut has_source = false;
             for key in assembled.contributions() {
                 let contribution = semantics.graph().contribution(key).ok_or_else(|| {
                     errors::analysis::package_provider_failed()
@@ -3122,6 +3123,10 @@ impl Records {
                     self.identity_incomplete = true;
                     continue;
                 };
+                if !identity_validated {
+                    self.object_identity(owner, origin, &mut object, true);
+                    identity_validated = true;
+                }
                 self.object_unavailable(&object, facts.qualified_name(), Some(contribution));
                 let Some(_) = object
                     .fqdn
@@ -3149,6 +3154,9 @@ impl Records {
                     held,
                     starts,
                 )?;
+            }
+            if !identity_validated {
+                self.object_identity(owner, origin, &mut object, false);
             }
             if object.fqdn.is_none() && !has_source {
                 self.unresolved_object(facts.qualified_name());
@@ -3217,6 +3225,7 @@ impl Records {
         owner: &SymbolNamespace,
         origin: &SymbolOrigin,
         object: &mut Symbol,
+        admitted_source: bool,
     ) {
         let registry = owner.registry();
         let foreign_registry = object
@@ -3224,12 +3233,13 @@ impl Records {
             .as_ref()
             .zip(registry.as_ref())
             .is_some_and(|(actual, expected)| actual != expected);
-        let valid_owner = origin_has_owner(origin, owner);
-        let object_language = object.language.clone();
+        let valid_owner = admitted_source || object_has_owner(object, owner);
+        let object_language = object.language.name.clone();
         let valid_identity = |id: &rift_protocol::read::SymbolAddress| {
             !foreign_registry
-                && rift_protocol::identity::SymbolAddress::parse(id.as_str())
-                    .is_ok_and(|identity| valid_owner && identity.language() == object_language)
+                && rift_protocol::identity::SymbolAddress::parse(id.as_str()).is_ok_and(
+                    |identity| valid_owner && identity.language().name == object_language,
+                )
         };
         if object.fqdn.as_ref().is_some_and(|id| !valid_identity(id)) {
             object.fqdn = None;
@@ -5876,7 +5886,7 @@ class _Hidden(_Alone):
     }
 
     #[test]
-    fn long_package_identity_omits_notebook_cell_and_keeps_readme() {
+    fn long_package_identity_keeps_notebook_cell_and_readme() {
         let mut package = identity();
         package.name = "p".repeat(4_040);
         package.registry = format!("r.example/{}", "a".repeat(4_086));
@@ -5937,8 +5947,8 @@ class _Hidden(_Alone):
         };
 
         assert_eq!(publication.documentation.coverage.selected, 2);
-        assert_eq!(publication.documentation.coverage.parsed, 1);
-        assert_eq!(publication.documentation.coverage.omitted, 1);
+        assert_eq!(publication.documentation.coverage.parsed, 2);
+        assert_eq!(publication.documentation.coverage.omitted, 0);
         assert!(publication.documentation.blocks.iter().any(|block| {
             matches!(
                 &block.source.source,
@@ -5947,7 +5957,7 @@ class _Hidden(_Alone):
             )
         }));
         assert!(
-            !publication
+            publication
                 .documentation
                 .sources
                 .iter()
@@ -5957,14 +5967,8 @@ class _Hidden(_Alone):
             publication
                 .documents
                 .iter()
-                .all(|document| document.unit.as_str() != unit.to_string())
+                .any(|document| document.unit.as_str() == unit.to_string())
         );
-        assert!(publication.documentation.warnings.iter().any(|warning| {
-            warning.source == notebook_source
-                && warning.stage == DocumentationStage::Source
-                && warning.kind == DocumentationWarningKind::SourceUnavailable
-                && warning.count == 1
-        }));
     }
 
     #[test]

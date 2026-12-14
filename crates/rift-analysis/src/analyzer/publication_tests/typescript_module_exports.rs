@@ -14,11 +14,7 @@ fn typescript_function_locals_are_private_in_a_types_entry() {
         let entry = format!("index.{extension}");
         let manifest = format!(r#"{{"name":"beacon","version":"1.0.0","types":"{entry}"}}"#);
         let found = analyze(&manifest, &[(entry.as_str(), source)]);
-        let language = if extension == "tsx" {
-            "typescript:tsx"
-        } else {
-            "typescript"
-        };
+        let language = "typescript";
         let module = format!("rift://symbol/{language}/beacon");
         let public = found
             .publication()
@@ -329,8 +325,7 @@ impl Placement {
         let publication = found.publication();
         publication.validate_facts().expect("valid module facts");
         let language = match self.extension {
-            "ts" | "mts" | "cts" | "d.ts" | "d.mts" | "d.cts" => "typescript",
-            "tsx" => "typescript:tsx",
+            "ts" | "tsx" | "mts" | "cts" | "d.ts" | "d.mts" | "d.cts" => "typescript",
             _ => "javascript",
         };
         let module = if self.entry {
@@ -590,11 +585,7 @@ fn an_ambient_module_with_an_export_list_exports_only_what_it_names() {
             ]
         };
         let found = analyze(&manifest, &files);
-        let language = if placement.extension == "ts" {
-            "typescript"
-        } else {
-            "typescript:tsx"
-        };
+        let language = "typescript";
         let prefix = format!("rift://symbol/{language}/");
         let mut declarations = found
             .publication()

@@ -41,6 +41,13 @@ fn established_module(
     {
         return None;
     }
+    if captured
+        .get(file.path.as_str())?
+        .source_unit()
+        .is_some_and(|unit| unit.key().as_str() != file.path.as_str())
+    {
+        return None;
+    }
     let identity = prepared.anchors.get(file.path.as_str())?.get(".")?;
     Some(importable_namespace(&identity.path())?.to_vec())
 }

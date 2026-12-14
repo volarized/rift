@@ -2749,7 +2749,7 @@ fn typescript_entry_callback_locals_1666() {
 
 #[test]
 fn tsx_entry_callback_locals_1666() {
-    entry_callback_locals_1666("tsx", "typescript:tsx");
+    entry_callback_locals_1666("tsx", "typescript");
 }
 
 #[test]

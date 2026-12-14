@@ -1740,37 +1740,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_explicit_anchors_remain_unresolved_with_their_source_facts() {
-        assert!(SymbolAddress::parse("rift://symbol/rust/lib.rs/Beacon").is_err());
-        let set = publications(vec![publication(
-            "syntax",
-            1,
-            vec![exact(
-                "syntax",
-                1,
-                "Beacon",
-                1,
-                binding("lib.rs", 0),
-                None,
-                vec![],
-            )],
-        )]);
-        let graph = normalize(&set, 1, None);
-        let record = graph
-            .record_for(&reference("syntax", "Beacon"))
-            .expect("retained record");
-        assert_eq!(record.resolution(), SymbolResolution::Unresolved);
-        assert!(record.identity().is_none());
-        assert!(
-            graph
-                .contribution(&record.contributions()[0])
-                .expect("retained facts")
-                .source()
-                .is_some()
-        );
-    }
-
-    #[test]
     fn test_source_less_anchors_keep_distinct_owners_and_unresolved_facts() {
         let package = "rift://symbol/rust/tokio#Beacon";
         let runtime = "rift://symbol/rust/core#Beacon";

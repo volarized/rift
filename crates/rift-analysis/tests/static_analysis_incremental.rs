@@ -96,10 +96,9 @@ fn workspace_edits_match_cold_calls_and_keep_held_evidence() {
         "const run = require('./job.cjs').start; function caller() { run(); }",
     );
     let job = document("job.cjs", "function start() {} module.exports = { start };");
-    let jobs_id = SymbolAddress::parse("rift://symbol/javascript/jobs.mjs#start").expect("target");
-    let tasks_id =
-        SymbolAddress::parse("rift://symbol/javascript/tasks.mjs#start").expect("target");
-    let common_id = SymbolAddress::parse("rift://symbol/javascript/job.cjs#start").expect("target");
+    let jobs_id = SymbolAddress::parse("rift://symbol/javascript/jobs#start").expect("target");
+    let tasks_id = SymbolAddress::parse("rift://symbol/javascript/tasks#start").expect("target");
+    let common_id = SymbolAddress::parse("rift://symbol/javascript/job#start").expect("target");
     let held = workspace(&[&main, &barrel, &jobs, &common, &job], "commonjs", 1, None);
     let mut previous = workspace(&[&main, &barrel, &jobs, &common, &job], "commonjs", 1, None);
     for (revision, files, mode, expected) in [

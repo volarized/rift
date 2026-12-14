@@ -264,7 +264,7 @@ fn package_ecmascript_lexical_locals_bind_innermost_reads() {
         ),
         (
             ShippedLanguage::TypeScriptTsx,
-            "typescript:tsx",
+            "typescript",
             "index.tsx",
             "types",
         ),
@@ -351,7 +351,7 @@ fn ecmascript_binding_publication(
         ),
         (
             ShippedLanguage::TypeScriptTsx,
-            "typescript:tsx",
+            "typescript",
             "index.tsx",
             "types",
         ),
@@ -647,7 +647,7 @@ fn ecmascript_shadow_modules(
         ),
         (
             ShippedLanguage::TypeScriptTsx,
-            "typescript:tsx",
+            "typescript",
             "index.tsx",
             "types",
         ),

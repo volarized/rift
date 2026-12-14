@@ -278,7 +278,7 @@ export function scoped<Imported>(value: Imported): Imported { return value; }
     assert!(result.occurrences.iter().any(|occurrence| {
         occurrence.role == ReferenceRole::Type
             && matches!(&occurrence.target, rift_provider::NormalizedTarget::Symbol(id)
-                if id.as_str() == "rift://symbol/typescript/near.ts#Local")
+                if id.as_str() == "rift://symbol/typescript/near#Local")
     }));
     // `Missing`, `Linked`, and the ambiguous `Contested` name no owner.
     assert_eq!(result.omitted.get(&EdgeKind::HasType), Some(&3));
@@ -358,7 +358,7 @@ fn ecmascript_module_imports_and_reexports_name_the_package_module() {
         occurrence
             .edge_from
             .as_ref()
-            .is_some_and(|from| from.as_str() == "rift://symbol/typescript/src/app.ts")
+            .is_some_and(|from| from.as_str() == "rift://symbol/typescript/src/app")
     }));
 }
 
