@@ -47,22 +47,17 @@ impl OverloadContext {
         let kinds = python_kinds();
         let stub = stub && !root.has_error();
         let mut cursor = root.walk();
-        for statement in root
-            .named_children(&mut cursor)
-            .take(limits.syntax_elements_max())
-        {
+        for statement in root.named_children(&mut cursor) {
             context.import(statement, source)?;
         }
         let mut work = vec![(root, 0_usize)];
         let mut guarded = Vec::new();
         let mut writes_guard = false;
-        let mut visited = 0_usize;
         while let Some((syntax_element, depth)) = work.pop() {
-            if visited >= limits.syntax_elements_max() || depth > limits.syntax_depth_max() {
+            if depth > limits.syntax_depth_max() {
                 context.unknown = true;
                 break;
             }
-            visited += 1;
             match syntax_element.kind_id() {
                 id if id == kinds.assignment || id == kinds.augmented_assignment => {
                     if let Some(left) = syntax_element.child_by_field_name("left") {
@@ -105,13 +100,11 @@ impl OverloadContext {
                 _ => {}
             }
             let mut cursor = syntax_element.walk();
-            for child in syntax_element.named_children(&mut cursor) {
-                if work.len().saturating_add(visited) >= limits.syntax_elements_max() {
-                    context.unknown = true;
-                    break;
-                }
-                work.push((child, depth.saturating_add(1)));
-            }
+            work.extend(
+                syntax_element
+                    .named_children(&mut cursor)
+                    .map(|child| (child, depth.saturating_add(1))),
+            );
         }
         if !context.unknown && !writes_guard {
             for (function, suite, condition) in guarded {

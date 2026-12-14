@@ -13,9 +13,8 @@ use rift_index::{
 };
 use rift_protocol::configuration::SearchConfiguration;
 use rift_protocol::read::{
-    MatchedField, ReadWarning, ResultOrder, SEARCH_PATTERN_CHARS_MAX, SOURCE_WARNINGS_MAX,
-    SearchHit, SearchHitTarget, SearchParams, SearchParamsTarget, SearchResult, SearchScope,
-    TextRange,
+    MatchedField, ResultOrder, SEARCH_PATTERN_CHARS_MAX, SearchHit, SearchHitTarget, SearchParams,
+    SearchParamsTarget, SearchResult, SearchScope, TextRange,
 };
 use rift_ranking::{IdentifierMatchClass, Pattern};
 
@@ -23,9 +22,7 @@ use super::{
     HitPayloads, SelectedPaths, StoreAnswer, bound_hits, build_symbol_hit, includes, order_hits,
     populate_symbol_lines, text_file_hit_target,
 };
-use crate::read::{
-    ReadService, RiftError, file_id, page, project_path, results_truncation_warning,
-};
+use crate::read::{ReadService, RiftError, page, project_path, results_truncation_warning};
 
 /// The `[search]` bounds one `pattern` search runs under.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,7 +34,6 @@ pub struct PatternBounds {
     compiled_bytes_max: usize,
     candidate_rows_max: u32,
     verified_bytes_max: u64,
-    matches_per_file_max: usize,
 }
 
 impl PatternBounds {
@@ -57,8 +53,6 @@ impl From<&SearchConfiguration> for PatternBounds {
                 .unwrap_or(usize::MAX),
             candidate_rows_max: u32::try_from(search.pattern_candidate_rows).unwrap_or(u32::MAX),
             verified_bytes_max: search.pattern_verified_size.bytes(),
-            matches_per_file_max: usize::try_from(search.pattern_matches_per_file)
-                .unwrap_or(usize::MAX),
         }
     }
 }
@@ -200,15 +194,13 @@ fn text_span(span: &Range<u64>) -> Range<usize> {
     offset(span.start)..offset(span.end)
 }
 
-/// What one verification pass gathered: the hits, the bytes it read, and the files it cut
-/// at their match bound.
+/// What one verification pass gathered: the hits and the bytes it read.
 struct Verification {
     target: SearchParamsTarget,
     payloads: HitPayloads,
     bounds: PatternBounds,
     results: Vec<SearchHit>,
     verified_bytes: u64,
-    cut: Vec<ProjectPath>,
 }
 
 impl Verification {
@@ -219,7 +211,6 @@ impl Verification {
             bounds,
             results: Vec::new(),
             verified_bytes: 0,
-            cut: Vec::new(),
         }
     }
 
@@ -246,11 +237,7 @@ impl Verification {
             .into_iter()
             .flat_map(|span| pattern.matches(text, span));
         let mut file = FileMatches::new(candidate);
-        for (position, matched) in found.enumerate() {
-            if position == self.bounds.matches_per_file_max {
-                self.cut.push(candidate.path().clone());
-                break;
-            }
+        for matched in found {
             self.record(&mut file, &matched)?;
         }
         Ok(())
@@ -423,18 +410,6 @@ fn matched_line<'t>(text: &'t str, starts: &[usize], line: u64) -> &'t str {
     without_ending(&text[start..end])
 }
 
-/// The one warning naming the files cut at their match bound, at most
-/// `SOURCE_WARNINGS_MAX` of them, or none when no file was cut.
-fn matches_truncation_warning(cut: &[ProjectPath], bounds: PatternBounds) -> Option<ReadWarning> {
-    if cut.is_empty() {
-        return None;
-    }
-    Some(ReadWarning::PatternMatchesTruncated {
-        matches_per_file: u64::try_from(bounds.matches_per_file_max).unwrap_or(u64::MAX),
-        files: cut.iter().take(SOURCE_WARNINGS_MAX).map(file_id).collect(),
-    })
-}
-
 impl ReadService {
     /// Answers the project side of a `pattern` search.
     ///
@@ -474,7 +449,6 @@ impl ReadService {
         let mut results = verification.results;
         let mut warnings = self.warnings();
         warnings.extend(selected.warnings());
-        warnings.extend(matches_truncation_warning(&verification.cut, bounds));
         if params.order != ResultOrder::Relevance {
             order_hits(&mut results, params.order);
         }

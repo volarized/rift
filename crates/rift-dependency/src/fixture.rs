@@ -160,7 +160,7 @@ impl StaticInputs for RecordedInspector {
         self.canonical.get(path).cloned()
     }
 
-    fn list_directory(&mut self, path: &Path, entries_max: usize) -> Vec<String> {
+    fn list_directory(&mut self, path: &Path) -> Vec<String> {
         self.asked.push(format!("list {}", spelled(path)));
         let mut names: BTreeSet<String> = BTreeSet::new();
         for candidate in self.directories.iter().chain(self.files.keys()) {
@@ -170,7 +170,7 @@ impl StaticInputs for RecordedInspector {
                 names.insert(name.to_owned());
             }
         }
-        names.into_iter().take(entries_max).collect()
+        names.into_iter().collect()
     }
 }
 

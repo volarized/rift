@@ -23,15 +23,9 @@ const _: () = assert!(
 );
 /// Bytes one lockfile may hold before a resolver refuses to read it.
 pub const LOCKFILE_BYTES_MAX: u64 = 16 << 20;
-/// Manifests one resolver reads per workspace, at most. The rest are dropped and the
-/// drop reported as a degradation.
-pub const MANIFESTS_MAX: usize = 256;
 /// Packages the dependency context carries per workspace, at most. The rest are dropped
 /// and the drop reported as a degradation.
 pub const PACKAGES_MAX: usize = 20_000;
-/// Directory entries one listing returns, at most. A `site-packages` directory is listed
-/// whole, so the bound sits above what an installed application holds.
-pub const DIRECTORY_ENTRIES_MAX: usize = 16_384;
 
 /// Identity of one shipped resolver, or of one standard library entry's version probe.
 ///
@@ -193,9 +187,9 @@ pub trait StaticInputs {
         None
     }
 
-    /// The entry names directly below `path`, at most `entries_max`, in name order. Empty
-    /// when no directory stands there or the inputs list none.
-    fn list_directory(&mut self, _path: &Path, _entries_max: usize) -> Vec<String> {
+    /// The entry names directly below `path`, in name order. Empty when no directory
+    /// stands there or the inputs list none.
+    fn list_directory(&mut self, _path: &Path) -> Vec<String> {
         Vec::new()
     }
 }
@@ -281,7 +275,7 @@ mod tests {
         let folder = Path::new("/workspace/.venv/lib");
         assert_eq!(inputs.read_file(folder, 1), FileObservation::Absent);
         assert_eq!(inputs.canonical_path(folder), None);
-        assert!(inputs.list_directory(folder, 8).is_empty());
+        assert!(inputs.list_directory(folder).is_empty());
     }
 
     #[test]

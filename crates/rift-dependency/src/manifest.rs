@@ -12,9 +12,9 @@ use std::path::{Component, Path, PathBuf};
 
 use rift_protocol::read::ProjectPath;
 
-use crate::resolver::{FileObservation, StaticInputs};
 #[cfg(test)]
-use crate::resolver::{LOCKFILE_BYTES_MAX, MANIFESTS_MAX};
+use crate::resolver::LOCKFILE_BYTES_MAX;
+use crate::resolver::{FileObservation, StaticInputs};
 
 /// The separator between the segments of a project path.
 const PATH_SEPARATOR: char = '/';
@@ -28,54 +28,24 @@ pub(crate) fn file_name(path: &ProjectPath) -> &str {
         .unwrap_or(path.0.as_str())
 }
 
-/// The manifests one resolver reads, and what the manifest bound left out.
-pub(crate) struct ClaimedManifests {
-    /// The visible paths carrying the resolver's manifest file name, at most
-    /// `dependencies.collection.manifests` of them in path order.
-    pub(crate) manifests: Vec<ProjectPath>,
-    /// What the bound dropped, absent when every claimed manifest is read.
-    pub(crate) dropped: Option<String>,
-}
-
-/// The visible paths carrying `manifest_file_name`, cut to [`MANIFESTS_MAX`].
+/// The visible paths carrying `manifest_file_name`, in path order.
 ///
 /// Every resolver claims its manifests the same way, so the static context reads one
-/// list per resolver and reports one drop.
-#[cfg(test)]
+/// list per resolver.
 pub(crate) fn claimed_manifests(
     visible: &[ProjectPath],
     manifest_file_name: &str,
-) -> ClaimedManifests {
-    claimed_manifests_with_limit(visible, manifest_file_name, MANIFESTS_MAX)
-}
-
-/// The visible paths carrying `manifest_file_name`, cut to the accepted manifest bound.
-pub(crate) fn claimed_manifests_with_limit(
-    visible: &[ProjectPath],
-    manifest_file_name: &str,
-    manifests_max: usize,
-) -> ClaimedManifests {
-    let mut manifests: Vec<ProjectPath> = visible
+) -> Vec<ProjectPath> {
+    visible
         .iter()
         .filter(|path| file_name(path) == manifest_file_name)
         .cloned()
-        .collect();
-    let claimed_count = manifests.len();
-    manifests.truncate(manifests_max);
-    let dropped = (claimed_count > manifests_max).then(|| {
-        format!(
-            "{} of {claimed_count} {manifest_file_name} manifests were not read: at most \
-             {manifests_max} are read per workspace",
-            claimed_count - manifests_max
-        )
-    });
-    ClaimedManifests { manifests, dropped }
+        .collect()
 }
 
 /// The manifests with no other listed manifest in an ancestor directory, in path order.
 ///
-/// Every manifest pair is compared, so the work is quadratic in the manifest count,
-/// which `dependencies.collection.manifests` bounds, at most 4096 manifests.
+/// Every manifest pair is compared, so the work is quadratic in the manifest count.
 #[must_use]
 pub(crate) fn top_level_manifests(manifests: &[ProjectPath]) -> Vec<&ProjectPath> {
     manifests
@@ -256,13 +226,6 @@ mod tests {
         ProjectPath(path.to_owned())
     }
 
-    /// `count` claimed manifests, one per directory, beside one file no resolver claims.
-    fn probe_manifests(count: usize) -> Vec<ProjectPath> {
-        std::iter::once(project("src/lib.rs"))
-            .chain((0..count).map(|index| project(&format!("tools/{index:04}/probe.toml"))))
-            .collect()
-    }
-
     #[test]
     fn test_claimed_manifests_match_the_file_name_at_any_depth() {
         let visible = [
@@ -273,48 +236,11 @@ mod tests {
         ];
         let claimed = claimed_manifests(&visible, "probe.toml");
         assert_eq!(
-            claimed.manifests,
+            claimed,
             [project("probe.toml"), project("tools/probe.toml")]
         );
-        assert_eq!(claimed.dropped, None);
         assert_eq!(file_name(&project("tools/probe.toml")), "probe.toml");
         assert_eq!(file_name(&project("probe.toml")), "probe.toml");
-    }
-
-    #[test]
-    fn test_claimed_manifests_read_exactly_manifests_max_without_a_drop() {
-        let claimed = claimed_manifests(&probe_manifests(MANIFESTS_MAX), "probe.toml");
-        assert_eq!(claimed.manifests.len(), MANIFESTS_MAX);
-        assert_eq!(claimed.dropped, None);
-    }
-
-    #[test]
-    fn configured_manifest_bound_accepts_exact_and_reports_one_over() {
-        let raised = MANIFESTS_MAX + 1;
-        let exact = claimed_manifests_with_limit(&probe_manifests(raised), "probe.toml", raised);
-        assert_eq!(exact.manifests.len(), raised);
-        assert_eq!(exact.dropped, None);
-        let over = claimed_manifests_with_limit(&probe_manifests(raised + 1), "probe.toml", raised);
-        assert_eq!(over.manifests.len(), raised);
-        assert!(
-            over.dropped
-                .expect("one manifest dropped")
-                .contains(&format!("at most {raised}"))
-        );
-    }
-
-    #[test]
-    fn test_claimed_manifests_drop_the_manifest_past_the_bound_and_report_it() {
-        let claimed = claimed_manifests(&probe_manifests(MANIFESTS_MAX + 1), "probe.toml");
-        assert_eq!(claimed.manifests.len(), MANIFESTS_MAX);
-        assert_eq!(
-            claimed.dropped,
-            Some(format!(
-                "1 of {} probe.toml manifests were not read: at most {MANIFESTS_MAX} are read \
-                 per workspace",
-                MANIFESTS_MAX + 1
-            ))
-        );
     }
 
     #[test]

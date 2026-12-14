@@ -19,7 +19,7 @@ use rift_protocol::dependencies::{
 use rift_protocol::identity::{SymbolAddressNamespace, SymbolNamespace};
 use rift_protocol::read::ProjectPath;
 
-use crate::manifest::claimed_manifests_with_limit;
+use crate::manifest::claimed_manifests;
 use crate::resolver::{
     ContextRequest, DependencyResolver, PACKAGES_MAX, ResolverName, StaticInputs,
 };
@@ -310,9 +310,8 @@ impl DependencyContext {
     /// Whether some project environment the context listed lists differently now, which
     /// makes the context stale although no input path changed.
     ///
-    /// The work is one [`SitePackages::observe`] per lockfile the context read, at most
-    /// [`MANIFESTS_MAX`](crate::MANIFESTS_MAX) of them, and none for a context that
-    /// observes no environment.
+    /// The work is one [`SitePackages::observe`] per lockfile the context read, and none
+    /// for a context that observes no environment.
     #[must_use]
     pub fn project_environment_moved(&self, inputs: &mut dyn StaticInputs) -> bool {
         self.environments
@@ -505,10 +504,8 @@ impl Displacement {
 
 /// Reads the static dependency context of one workspace.
 ///
-/// Each resolver receives the visible paths carrying its manifest file name, at most
-/// [`MANIFESTS_MAX`](crate::MANIFESTS_MAX) of them in path order; a workspace with more
-/// reports the drop as a degradation. A resolver claiming no visible manifest does not
-/// run. `configured` merges first, so an entry the operator names keeps its place when
+/// Each resolver receives every visible path carrying its manifest file name, in path
+/// order. A resolver claiming no visible manifest does not run. `configured` merges first, so an entry the operator names keeps its place when
 /// the whole list meets [`PACKAGES_MAX`]; a configured entry stating both selectors or
 /// neither contributes nothing, the case configuration acceptance already refuses. The
 /// work is proportional to the visible path count plus the bytes each resolver reads.
@@ -527,21 +524,15 @@ pub fn resolve_context(
     };
     merge.configured(configured);
     for resolver in resolvers {
-        let claimed = claimed_manifests_with_limit(
-            visible,
-            resolver.manifest_file_name(),
-            usize::try_from(collection.manifests).unwrap_or(usize::MAX),
-        );
-        if claimed.manifests.is_empty() {
+        let manifests = claimed_manifests(visible, resolver.manifest_file_name());
+        if manifests.is_empty() {
             continue;
         }
         let request = ContextRequest {
             root,
-            manifests: &claimed.manifests,
+            manifests: &manifests,
         };
-        let mut answer = resolver.context(&request, &mut observed);
-        answer.degradations.extend(claimed.dropped);
-        merge.answer(resolver.name(), answer);
+        merge.answer(resolver.name(), resolver.context(&request, &mut observed));
     }
     let (paths, observations) = observed.finish();
     merge.inputs.extend(paths);

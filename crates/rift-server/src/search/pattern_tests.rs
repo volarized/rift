@@ -677,35 +677,6 @@ fn a_scan_past_the_verified_bytes_refuses_naming_the_bound() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn a_file_past_the_matches_bound_is_cut_and_warned_apart_from_the_result_bound() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    fs::write(directory.path().join("many.txt"), "x;\n".repeat(30))?;
-    fs::write(directory.path().join("once.txt"), "x;\n")?;
-    let service = service_over(directory.path())?;
-    let bounds = bounds_with(|search| search.pattern_matches_per_file = 20);
-    let request = params(json!({"pattern": "x;", "max_results": 10}))?;
-    let result = service.search(
-        &request,
-        &StoreAnswer::identifier_only().with_pattern_bounds(bounds),
-    )?;
-    assert_eq!(result.pagination.pages, 3, "20 cut matches and one whole");
-    assert_eq!(
-        result.warnings,
-        [ReadWarning::PatternMatchesTruncated {
-            matches_per_file: 20,
-            files: vec![
-                rift_protocol::read::SourceAddress::parse(
-                    "rift://source?namespace=local&path=many.txt"
-                )
-                .expect("source address")
-            ],
-        }],
-        "the cut is its own warning, never results_truncated"
-    );
-    Ok(())
-}
-
 /// Once the hits reach the index's result bound no further file is verified, and the
 /// answer cut at the bound warns `results_truncated`.
 #[test]

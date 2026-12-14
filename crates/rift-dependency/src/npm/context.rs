@@ -122,7 +122,7 @@ pub(super) fn npm_context(
 /// linked inside the root: npm links every member into `node_modules`, lockfile or not.
 ///
 /// A link a lockfile recorded stands. Every manifest pair is compared, so the work is
-/// quadratic in the manifest count, which `MANIFESTS_MAX` bounds.
+/// quadratic in the manifest count.
 fn link_members(
     root: &Path,
     parsed: &[(&ProjectPath, &PackageManifest)],

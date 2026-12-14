@@ -361,16 +361,24 @@ fn item_kinds(symbols: &[rift_syntax::SyntaxSymbol]) -> BTreeMap<(u64, u64), &'s
         .collect()
 }
 
-fn external_work_limits(input: &ExactPackageInput<'_>) -> (std::cell::Cell<usize>, usize) {
-    (
-        std::cell::Cell::new(0),
-        input
-            .limits()
-            .syntax()
-            .syntax_elements_max()
-            .checked_mul(input.limits().syntax().syntax_depth_max())
-            .unwrap_or(0),
-    )
+/// The exported targets outside this package, keyed by their provider symbol identity.
+/// The first export naming a target wins, matching the export order the namespace holds.
+fn external_exports(
+    exports: &[module::ExportBinding],
+    package: &SymbolNamespace,
+) -> BTreeMap<rift_core::ProviderSymbolId, SymbolFqdn> {
+    let mut targets = BTreeMap::new();
+    for export in exports
+        .iter()
+        .filter(|export| !export.target.matches_namespace(package))
+    {
+        if let Ok(target) = rift_core::ProviderSymbolId::for_symbol(export.target.as_str()) {
+            targets
+                .entry(target)
+                .or_insert_with(|| export.target.clone());
+        }
+    }
+    targets
 }
 
 impl PackageAnalyzer {
@@ -596,7 +604,7 @@ fn assemble_package_graph(
         limit_python_scoped_aliases(&mut placed, scoped_alias_slots);
     }
     let binding_limit = binding_slots.remaining();
-    let (external_work, external_work_max) = external_work_limits(input);
+    let external = external_exports(&namespace.exports, input.namespace());
     let static_sources = analyzed
         .iter()
         .map(AnalyzedFile::static_source)
@@ -607,27 +615,9 @@ fn assemble_package_graph(
         input.limits().edges_max(),
         revision,
         &|reference| {
-            if reference.provider().as_str() != rift_syntax::SYNTAX_PROVIDER_ID {
-                return None;
-            }
-            namespace.exports.iter().find_map(|export| {
-                let work = external_work
-                    .get()
-                    .checked_add(1)?
-                    .checked_add(export.target.as_str().len())?;
-                external_work.set(work);
-                if work > external_work_max {
-                    return None;
-                }
-                let parsed =
-                    rift_protocol::identity::SymbolFqdn::parse(export.target.as_str()).ok()?;
-                if parsed.matches_namespace(input.namespace()) {
-                    return None;
-                }
-                let target =
-                    rift_core::ProviderSymbolId::for_symbol(export.target.as_str()).ok()?;
-                (reference.symbol() == &target).then(|| export.target.clone())
-            })
+            (reference.provider().as_str() == rift_syntax::SYNTAX_PROVIDER_ID)
+                .then(|| external.get(reference.symbol()).cloned())
+                .flatten()
         },
         (&static_sources, &shared, &input.module_placement_input()),
         &mut binding_slots,

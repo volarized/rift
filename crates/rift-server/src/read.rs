@@ -2461,10 +2461,7 @@ pub(crate) mod tests {
         struct Manifests;
         impl StaticInputs for Manifests {
             fn collection(&self) -> DependenciesCollectionConfiguration {
-                DependenciesCollectionConfiguration {
-                    manifests: 4096,
-                    ..Default::default()
-                }
+                DependenciesCollectionConfiguration::default()
             }
             fn read_file(&mut self, path: &std::path::Path, _: u64) -> FileObservation {
                 if path.file_name().is_some_and(|name| name == "package.json") {
@@ -2481,7 +2478,7 @@ pub(crate) mod tests {
             fn canonical_path(&mut self, _: &std::path::Path) -> Option<std::path::PathBuf> {
                 None
             }
-            fn list_directory(&mut self, _: &std::path::Path, _: usize) -> Vec<String> {
+            fn list_directory(&mut self, _: &std::path::Path) -> Vec<String> {
                 Vec::new()
             }
         }

@@ -339,9 +339,7 @@ Dependency manifests, lockfiles, installed environment listings, and version pro
 [dependencies.collection]
 lockfile_size = "16mb"
 toolchain_output = "64kb"
-manifests = 256
 packages = 20000
-directory_entries = 16384
 pin_size = "64kb"
 project_size = "1mb"
 record_size = "4mb"
@@ -350,11 +348,8 @@ nesting_depth = 32
 
 - `lockfile_size` caps one manifest or lockfile read, 1b to 64mb
 - `toolchain_output` caps retained bytes from each version probe stream, 1b to 1mb
-- `manifests` caps manifests read by one resolver, 1 to 4096. Ancestor comparisons take at most
-  `manifests` squared work
 - `packages` caps packages held in one dependency context, 1 to 20000, within the global API's
   package bound
-- `directory_entries` caps entries in one installed environment directory listing, 1 to 5000000
 - `pin_size` caps one toolchain or version pin file, 1b to 64mb
 - `project_size` caps one standard library project file, 1b to 64mb
 - `record_size` caps one installed distribution's `RECORD` file, 1b to 64mb
@@ -1288,25 +1283,21 @@ A lockfile search leaves out answers no search and no symbol lookup, while
 `lockfile_excluded` when a search selects the file through `paths.include`. Naming it in
 `paths.force_include` searches it for one request.
 
-A regex [`pattern`](/docs/mcp#search-pattern) search runs under four `[search]`
-keys:
+A regex [`pattern`](/docs/mcp#search-pattern) search runs under these `[search]` keys:
 
 ```toml
 [search]
 pattern_compiled_size = "1mb"
 pattern_candidate_rows = 10000
 pattern_verified_size = "128mb"
-pattern_matches_per_file = 1000
 ```
 
 - `pattern_compiled_size` bounds the bytes one pattern's matcher compiles to, 64kb to 64mb
 - `pattern_candidate_rows` bounds the trigram index rows one search reads to select the files it
   verifies, 100 to 1000000. A file split into chunks counts once per chunk
 - `pattern_verified_size` bounds the file text one search verifies, 1mb to 64gb
-- `pattern_matches_per_file` bounds the matches one file contributes, 1 to 100000
 
-A search that would pass one of the first three refuses naming the key. The server stops
-collecting matches in a file at `pattern_matches_per_file` and logs `pattern_matches_truncated`.
+A search that would pass one of them refuses naming the key.
 
 A pattern read waits for pending trigram batches within `[server] readiness_timeout`.
 If the deadline expires first, the read fails with indexing progress.

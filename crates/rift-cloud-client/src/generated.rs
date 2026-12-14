@@ -2888,12 +2888,10 @@ pub struct ReadWarning {
     /// The bound the read stopped at: the server's limit on both the candidates one
     /// read ranks and the hits it returns.
     pub results_max: Option<u64>,
-    /// Matches one file contributes at most: the server's bound on one file's matches.
-    pub matches_per_file: Option<u64>,
-    /// The files cut at the bound.
-    pub files: Option<Vec<String>>,
     /// The files past `max_chunk` the request's `paths` reach.
     pub skipped: Option<u64>,
+    /// The files held as text alone.
+    pub files: Option<Vec<String>>,
     /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     pub symbol: Option<String>,
     /// Providers whose Contribution carries a differing value for at least one
@@ -5762,7 +5760,7 @@ pub struct SearchUnavailableObject {
     pub reason: SymbolUnavailableReason,
     /// The immutable serving view and the expiry promised by its namespace.
     pub view: Option<CapturedView>,
-    /// Details and partial-read warnings.
+    /// Warnings naming the conditions that kept the selection from serving.
     pub warnings: Option<Vec<ReadWarning>>,
 }
 /// Stable warning code.

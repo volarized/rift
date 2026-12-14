@@ -94,8 +94,8 @@ impl StaticInputs for ObservedInputs<'_> {
         self.input.canonical_path(path)
     }
 
-    fn list_directory(&mut self, path: &Path, entries_max: usize) -> Vec<String> {
-        self.input.list_directory(path, entries_max)
+    fn list_directory(&mut self, path: &Path) -> Vec<String> {
+        self.input.list_directory(path)
     }
 }
 

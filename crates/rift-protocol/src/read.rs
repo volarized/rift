@@ -1155,17 +1155,6 @@ pub enum ReadWarning {
         /// read ranks and the hits it returns.
         results_max: u64,
     },
-    /// A file held more matches of `pattern` than `matches_per_file`, so its later matches
-    /// are missing from this answer while every other file answers in full. `files` names
-    /// the cut files in project-path order, at most `SOURCE_WARNINGS_MAX` of them. Narrow
-    /// `pattern` or `paths`, or raise the `[search]` key `pattern_matches_per_file`.
-    PatternMatchesTruncated {
-        /// Matches one file contributes at most: the server's bound on one file's matches.
-        matches_per_file: u64,
-        /// The files cut at the bound.
-        #[schemars(length(max = 8))]
-        files: Vec<SourceAddress>,
-    },
     /// A file answers nothing from its bytes. Either the index left the claimed file out -
     /// its bytes are not valid UTF-8, or, for a file the request names through
     /// `paths.force_include` or a comparison, it crosses a per-file bound - so it answers no
@@ -2507,7 +2496,7 @@ mod tests {
         Digest, EdgeKind, GLOBAL_WARNING_DETAIL_CHARS_MAX, GlobalFailureClass,
         GlobalPageWarningCode, LANGUAGE_IDENTITY_PATTERN, Language, PAGE_DEFAULT, PAGE_LIMIT_MAX,
         PackageIdentity, REVISION_ID_BYTES_MAX, ReadWarning, RevisionId, RevisionIdViolation,
-        SOURCE_WARNINGS_MAX, SearchScope, SourceAddress, Symbol, SymbolFqdn, SymbolLookupParams,
+        SearchScope, SourceAddress, Symbol, SymbolFqdn, SymbolLookupParams,
     };
     use schemars::schema_for;
     use serde_json::json;
@@ -3541,39 +3530,6 @@ mod tests {
     }
 
     #[test]
-    fn the_pattern_matches_truncation_warning_round_trips_and_bounds_its_files() {
-        let warning = ReadWarning::PatternMatchesTruncated {
-            matches_per_file: 1_000,
-            files: vec![
-                SourceAddress::parse("rift://source?namespace=local&path=src/many.rs")
-                    .expect("source address"),
-            ],
-        };
-        let wire = json!({
-            "code": "pattern_matches_truncated",
-            "matches_per_file": 1_000,
-            "files": ["rift://source?namespace=local&path=src/many.rs"],
-        });
-        assert_eq!(serde_json::to_value(&warning).expect("serialize"), wire);
-        let parsed: ReadWarning = serde_json::from_value(wire).expect("deserialize");
-        assert_eq!(parsed, warning);
-        let schema = serde_json::to_value(schema_for!(ReadWarning)).expect("warning schema");
-        let arm = schema["oneOf"]
-            .as_array()
-            .and_then(|arms| {
-                arms.iter().find(|arm| {
-                    arm["properties"]["code"]["const"] == json!("pattern_matches_truncated")
-                })
-            })
-            .expect("the schema advertises the match-bound warning");
-        assert_eq!(
-            arm["properties"]["files"]["maxItems"],
-            json!(SOURCE_WARNINGS_MAX),
-            "the advertised bound is the one the server cuts at"
-        );
-    }
-
-    #[test]
     fn the_large_file_warnings_round_trip_under_their_code_tags() {
         let cases = [
             (
@@ -3627,7 +3583,6 @@ mod tests {
             "query_narrowed",
             "lexical_ranking_truncated",
             "results_truncated",
-            "pattern_matches_truncated",
             "source_unavailable",
             "large_file_skipped",
             "large_file_unparsed",

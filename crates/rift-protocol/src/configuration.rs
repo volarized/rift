@@ -1540,11 +1540,6 @@ pub struct SearchConfiguration {
     /// would verify more is refused naming this key. Reads wait for pending trigram
     /// rows within the request's readiness deadline.
     pub pattern_verified_size: ByteSize,
-    /// Most matches one file contributes to a `pattern` search, 1 to 100000. A
-    /// file past it is cut there, and the answer warns
-    /// `pattern_matches_truncated`.
-    #[schemars(range(min = 1, max = 100_000))]
-    pub pattern_matches_per_file: u64,
 }
 
 impl Default for SearchConfiguration {
@@ -1564,7 +1559,6 @@ impl Default for SearchConfiguration {
             pattern_compiled_size: ByteSize::from_bytes(SEARCH_PATTERN_COMPILED_BYTES_DEFAULT),
             pattern_candidate_rows: SEARCH_PATTERN_CANDIDATE_ROWS_DEFAULT,
             pattern_verified_size: ByteSize::from_bytes(SEARCH_PATTERN_VERIFIED_BYTES_DEFAULT),
-            pattern_matches_per_file: SEARCH_PATTERN_MATCHES_PER_FILE_DEFAULT,
         }
     }
 }
@@ -1636,12 +1630,6 @@ impl SearchConfiguration {
                         SEARCH_PATTERN_VERIFIED_BYTES_MIN,
                         SEARCH_PATTERN_VERIFIED_BYTES_MAX,
                     ),
-                    (
-                        "search.pattern_matches_per_file",
-                        self.pattern_matches_per_file,
-                        SEARCH_PATTERN_MATCHES_PER_FILE_MIN,
-                        SEARCH_PATTERN_MATCHES_PER_FILE_MAX,
-                    ),
                 ])
             })
     }
@@ -1700,12 +1688,6 @@ pub const SEARCH_PATTERN_VERIFIED_BYTES_MIN: u64 = 1 << 20;
 pub const SEARCH_PATTERN_VERIFIED_BYTES_MAX: u64 = crate::source::SOURCE_WORKSPACE_BYTES_MAX;
 /// Bytes `search.pattern_verified_size` holds when the key is absent.
 const SEARCH_PATTERN_VERIFIED_BYTES_DEFAULT: u64 = 128 << 20;
-/// Matches `search.pattern_matches_per_file` may hold, at least.
-pub const SEARCH_PATTERN_MATCHES_PER_FILE_MIN: u64 = 1;
-/// Matches `search.pattern_matches_per_file` may hold, at most.
-pub const SEARCH_PATTERN_MATCHES_PER_FILE_MAX: u64 = 100_000;
-/// Matches `search.pattern_matches_per_file` holds when the key is absent.
-const SEARCH_PATTERN_MATCHES_PER_FILE_DEFAULT: u64 = 1_000;
 
 fn default_search_pool_slots() -> u64 {
     SEARCH_POOL_SLOTS_DEFAULT
@@ -3307,7 +3289,6 @@ mod tests {
                     "lexical",
                     "pattern_candidate_rows",
                     "pattern_compiled_size",
-                    "pattern_matches_per_file",
                     "pattern_verified_size",
                     "pool_slots",
                     "query",
@@ -4431,7 +4412,7 @@ mod tests {
 
     #[test]
     fn test_search_pattern_bounds_refuse_past_their_ranges_naming_the_key() {
-        let cases: [(&str, PatternSetter, [u64; 2]); 4] = [
+        let cases: [(&str, PatternSetter, [u64; 2]); 3] = [
             (
                 "search.pattern_compiled_size",
                 |search, value| search.pattern_compiled_size = ByteSize::from_bytes(value),
@@ -4454,14 +4435,6 @@ mod tests {
                 [
                     SEARCH_PATTERN_VERIFIED_BYTES_MIN,
                     SEARCH_PATTERN_VERIFIED_BYTES_MAX,
-                ],
-            ),
-            (
-                "search.pattern_matches_per_file",
-                |search, value| search.pattern_matches_per_file = value,
-                [
-                    SEARCH_PATTERN_MATCHES_PER_FILE_MIN,
-                    SEARCH_PATTERN_MATCHES_PER_FILE_MAX,
                 ],
             ),
         ];
@@ -4536,7 +4509,6 @@ mod tests {
             search.pattern_verified_size,
             ByteSize::from_bytes(128 << 20)
         );
-        assert_eq!(search.pattern_matches_per_file, 1_000);
         let schema =
             serde_json::to_value(schemars::schema_for!(WorkspaceConfiguration)).expect("schema");
         let table = &schema["$defs"]["SearchConfiguration"]["properties"];
@@ -4554,26 +4526,13 @@ mod tests {
                 "max": ByteSize::from_bytes(SEARCH_PATTERN_VERIFIED_BYTES_MAX),
             })
         );
-        for (key, min, max) in [
-            (
-                "pattern_candidate_rows",
-                SEARCH_PATTERN_CANDIDATE_ROWS_MIN,
-                SEARCH_PATTERN_CANDIDATE_ROWS_MAX,
-            ),
-            (
-                "pattern_matches_per_file",
-                SEARCH_PATTERN_MATCHES_PER_FILE_MIN,
-                SEARCH_PATTERN_MATCHES_PER_FILE_MAX,
-            ),
-        ] {
-            assert_eq!(table[key]["minimum"], json!(min), "{key}");
-            assert_eq!(table[key]["maximum"], json!(max), "{key}");
-        }
+        let rows = &table["pattern_candidate_rows"];
+        assert_eq!(rows["minimum"], json!(SEARCH_PATTERN_CANDIDATE_ROWS_MIN));
+        assert_eq!(rows["maximum"], json!(SEARCH_PATTERN_CANDIDATE_ROWS_MAX));
         let written = json!({ "search": {
             "pattern_compiled_size": "2mb",
             "pattern_candidate_rows": 500,
             "pattern_verified_size": "1gb",
-            "pattern_matches_per_file": 20,
         } });
         let configuration: WorkspaceConfiguration =
             serde_json::from_value(written).expect("the pattern keys deserialize");
@@ -4586,7 +4545,6 @@ mod tests {
             configuration.search.pattern_verified_size,
             ByteSize::from_bytes(1 << 30)
         );
-        assert_eq!(configuration.search.pattern_matches_per_file, 20);
     }
 
     #[test]

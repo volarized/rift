@@ -516,7 +516,7 @@ fn place_implementations(
     for path in shared.keys() {
         anchors.remove(path);
     }
-    implementations::place(input, selected, assigned, &modules, configurations, anchors);
+    implementations::place(selected, assigned, &modules, configurations, anchors);
     assigned
         .iter()
         .filter(|(path, _)| anchors.contains_key(*path))

@@ -336,9 +336,6 @@ pub(super) enum ServerOutcome {
     Starting { pid: Option<u32> },
     /// The serving server was stopped.
     Stopped,
-    /// The worktree's own server, started before the repository shared one server, was
-    /// stopped. The repository's server was not asked to stop.
-    StoppedOwn { pid: u32 },
     /// A status found no server serving the workspace in `folder`.
     NotRunning {
         #[serde(skip)]
@@ -433,12 +430,6 @@ impl Report for ServerOutcome {
                     .text(STARTING_TEXT),
             ],
             Self::Stopped => vec![StatusLine::new(Glyph::Stop).text("rift server stopped")],
-            Self::StoppedOwn { pid } => vec![
-                StatusLine::new(Glyph::Stop)
-                    .text("stopped this worktree's own rift server (pid ")
-                    .value(pid.to_string())
-                    .text("); the repository's server is not stopped"),
-            ],
             Self::NotRunning { folder } => vec![
                 not_running_line(folder),
                 StatusLine::new(Glyph::Hint)
@@ -572,13 +563,6 @@ fn foreground_root(root: &Path) -> Result<std::path::PathBuf, RiftError> {
 /// One probe, no HTTP request, no mutation: a stale document stays in
 /// place for the next `rift mcp` or `rift server start` to replace.
 fn status(root: &Path) -> ServerOutcome {
-    if let Some(legacy) = legacy_serving(root) {
-        return ServerOutcome::Serving {
-            port: legacy.port,
-            pid: legacy.pid,
-            version: legacy.identity.version,
-        };
-    }
     match probe(root) {
         ServerPresence::Serving(lock) => ServerOutcome::Serving {
             port: lock.port,
@@ -1474,64 +1458,6 @@ fn foreground_refused(root: &Path, error: RiftError) -> RiftError {
 /// bounds the wait; the commands pass [`STOP_POLL_ATTEMPT_COUNT`], which
 /// derives from [`STOP_WAIT_MAX`] over the poll interval.
 async fn stop(root: &Path, attempt_count: u32) -> Result<ServerOutcome, RiftError> {
-    let Some(legacy) = legacy_serving(root) else {
-        return stop_serving(root, attempt_count).await;
-    };
-    // Only that server stops: the repository's server serves the other worktrees, and a
-    // second stop reaches it as usual.
-    stop_legacy(root, &legacy, attempt_count).await?;
-    Ok(ServerOutcome::StoppedOwn { pid: legacy.pid })
-}
-
-/// The server that serves the worktree at `root` alone, from its own `<root>/.rift`
-/// election: one started before the repository shared one server. It holds the worktree's
-/// lease, so the repository's server cannot serve the worktree until it stops.
-///
-/// Nothing outside a repository, where `<root>/.rift` is the serving election itself. The
-/// repository's server leaves no document in a worktree, so a document there that names its
-/// pid or its port is a stale one and names no such server.
-fn legacy_serving(root: &Path) -> Option<ServerLock> {
-    let own = root.join(rift_core::constants::RIFT_STATE_DIRECTORY);
-    if own == rift_mcp::repository::serving_state_directory(root) {
-        return None;
-    }
-    let ServerPresence::Serving(legacy) = rift_mcp::probe_state_directory(&own) else {
-        return None;
-    };
-    if let ServerPresence::Serving(shared) = probe(root)
-        && (shared.pid == legacy.pid || shared.port == legacy.port)
-    {
-        return None;
-    }
-    Some(*legacy)
-}
-
-/// Asks the worktree's own server `legacy` to stop and waits until it released the
-/// worktree's election, at most `attempt_count` probes.
-///
-/// # Errors
-///
-/// Returns the refusal of the stop request, or the timeout naming the server's address and
-/// pid when it keeps the election past the wait.
-async fn stop_legacy(
-    root: &Path,
-    legacy: &ServerLock,
-    attempt_count: u32,
-) -> Result<(), RiftError> {
-    let own = root.join(rift_core::constants::RIFT_STATE_DIRECTORY);
-    let mut process = ProcessExit::open(legacy.pid);
-    request_stop(legacy).await.map_err(RiftError::from)?;
-    for _ in 0..attempt_count {
-        if process.exited() || !rift_mcp::probe_state_directory(&own).election_held() {
-            return Ok(());
-        }
-        tokio::time::sleep(PRESENCE_POLL_INTERVAL).await;
-    }
-    stop_timeout(&process, legacy)
-}
-
-/// Stops the server the workspace's serving election names.
-async fn stop_serving(root: &Path, attempt_count: u32) -> Result<ServerOutcome, RiftError> {
     let state_directory = rift_mcp::repository::serving_state_directory(root);
     let lock = match probe(root) {
         ServerPresence::Serving(lock) => *lock,
