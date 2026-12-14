@@ -5,19 +5,34 @@ use std::fmt;
 use rift_error::RiftError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{SYMBOL_FQDN_BYTES_MAX, SYMBOL_URI_PREFIX, SymbolFqdnViolation, SymbolPath};
+use super::{SYMBOL_URI_PREFIX, SymbolFqdnViolation, SymbolPath};
 use crate::read::Language;
 
-/// Structural public symbol spelling. The codec also checks canonical escapes and path segments.
+/// Canonical escape of one symbol path byte or character: an ASCII byte the codec escapes, or
+/// one complete UTF-8 character.
+macro_rules! symbol_escape_pattern {
+    () => {
+        concat!(
+            r"(?:%(?:[01][0-9A-F]|2[0235F]|3[CEF]|5[B-E]|60|7[B-DF])|",
+            super::utf8_multibyte_escape_pattern!(),
+            r")"
+        )
+    };
+}
+
+/// Structural public symbol spelling. The codec also checks dot segments and the decoded path.
 pub const SYMBOL_ADDRESS_PATTERN: &str = concat!(
     r"^rift://symbol/[a-z][a-z0-9._-]*",
-    r"(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+",
-    r"(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*)?",
-    r"(?:#(?:[A-Za-z0-9._!$&'()*+,;=:@~/-]|%[0-9A-F]{2})*)?$"
+    r"(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|",
+    symbol_escape_pattern!(),
+    r")+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|",
+    symbol_escape_pattern!(),
+    r")+)*)?(?:#(?:[A-Za-z0-9._!$&'()*+,;=:@~/-]|",
+    symbol_escape_pattern!(),
+    r")*)?$"
 );
 
 /// A language-qualified logical symbol address with no owner or release in its URI.
-/// Namespace-scoped [`super::SymbolFqdn`] values remain distinct internal lookup identities.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SymbolAddress(std::sync::Arc<str>);
 
@@ -26,7 +41,7 @@ impl SymbolAddress {
     /// The language has no dialect. An empty module and an empty export are valid.
     ///
     /// # Errors
-    /// Refuses a dialect, invalid language, file-module marker, invalid path or encoded length.
+    /// Refuses a dialect, invalid language, invalid path.
     pub fn new(language: &Language, path: &SymbolPath) -> Result<Self, RiftError> {
         if language.dialect.is_some() || reserved_language(&language.name) {
             return Err(SymbolFqdnViolation::Language.into());
@@ -36,27 +51,21 @@ impl SymbolAddress {
         if parsed_language != *language {
             return Err(SymbolFqdnViolation::Language.into());
         }
-        let path = path.logical_wire()?;
+        let path = path.wire()?;
         let delimiter = if path.is_empty() || path.starts_with('#') {
             ""
         } else {
             "/"
         };
         let value = format!("{SYMBOL_URI_PREFIX}{}{delimiter}{path}", language.name);
-        if value.len() > SYMBOL_FQDN_BYTES_MAX {
-            return Err(SymbolFqdnViolation::Length.into());
-        }
         Ok(Self(value.into()))
     }
 
     /// Splits the language, module and members before decoding each segment once.
     ///
     /// # Errors
-    /// Refuses retired owner-qualified forms and noncanonical languages, paths and escapes.
+    /// Refuses noncanonical languages, paths and escapes.
     pub fn parse(value: &str) -> Result<Self, RiftError> {
-        if value.len() > SYMBOL_FQDN_BYTES_MAX {
-            return Err(SymbolFqdnViolation::Length.into());
-        }
         let (language, path) = Self::decode(value)?;
         let address = Self::new(&language, &path)?;
         if address.as_str() != value {
@@ -75,7 +84,7 @@ impl SymbolAddress {
         let path = body[boundary..]
             .strip_prefix('/')
             .unwrap_or(&body[boundary..]);
-        Ok((language, SymbolPath::parse_logical(path)?))
+        Ok((language, SymbolPath::parse(path)?))
     }
 
     /// The canonical public address.
@@ -102,17 +111,51 @@ impl SymbolAddress {
         self.parts().1
     }
 
+    /// Replaces the module and member paths within the same semantic language.
+    ///
+    /// # Errors
+    /// Refuses invalid path components.
+    pub fn with_path(&self, path: &SymbolPath) -> Result<Self, RiftError> {
+        Self::new(&self.language(), path)
+    }
+
+    /// Decoded module and member components in path order.
+    #[must_use]
+    pub fn qualified_path(&self) -> Vec<String> {
+        self.path().as_components().to_vec()
+    }
+
+    /// Takes the canonical public address spelling.
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0.to_string()
+    }
+
     fn parts(&self) -> (Language, SymbolPath) {
         Self::decode(self.as_str()).expect("validated logical symbol address")
     }
 }
 
-// These are source authorities and retired owner prefixes, never semantic languages.
+// Source authorities are never semantic languages.
 fn reserved_language(language: &str) -> bool {
     matches!(
         language,
         "local" | "git" | "cargo" | "pypi" | "npm" | "maven" | "stdlib" | "url"
     )
+}
+
+impl get_size2::GetSize for SymbolAddress {
+    fn get_size(&self) -> usize {
+        std::mem::size_of::<Self>() + self.as_str().len()
+    }
+    fn get_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (heap, tracker) = self.get_heap_size_with_tracker(tracker);
+        (std::mem::size_of::<Self>() + heap, tracker)
+    }
+    fn get_heap_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (heap, tracker) = get_size2::GetSize::get_heap_size_with_tracker(&self.0, tracker);
+        (heap + 2 * std::mem::size_of::<usize>(), tracker)
+    }
 }
 
 impl fmt::Display for SymbolAddress {
@@ -140,7 +183,7 @@ impl schemars::JsonSchema for SymbolAddress {
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "maxLength": SYMBOL_FQDN_BYTES_MAX,
+
             "pattern": SYMBOL_ADDRESS_PATTERN,
             "not": {"anyOf": [
                 {"pattern": "^rift://symbol/(?:local|git|cargo|pypi|npm|maven|stdlib|url)(?:[/#]|$)"},
@@ -178,7 +221,7 @@ mod tests {
             "rift://symbol/tailwind/src/theme#beacon",
             "rift://symbol/rust/%E6%A8%A1%E5%9D%97#caf%C3%A9",
             "rift://symbol/python/demo#%EF%AC%80",
-            "rift://symbol/javascript/@file#name",
+            "rift://symbol/javascript/@module#name",
             "rift://symbol/javascript/demo#%252F%2523%2525",
             "rift://symbol/rust/demo!$&'()*+,;=:@~#member!$&'()*+,;=:@~",
         ] {
@@ -220,12 +263,6 @@ mod tests {
     #[test]
     fn refuses_retired_owner_dialect_and_noncanonical_forms() {
         for value in [
-            "rift://symbol/local/~/rust/demo#x",
-            "rift://symbol/local@service/~/rust/demo#x",
-            "rift://symbol/npm/@acme/ui/~/typescript/demo#x",
-            "rift://symbol/cargo/demo/~/rust/demo#x",
-            "rift://symbol/pypi/demo/~/python/demo#x",
-            "rift://symbol/stdlib/cpython/~/python/demo#x",
             "rift://symbol/typescript:tsx/src/Button#Button",
             "rift://symbol/Rust/demo#x",
             "rift://symbol/",
@@ -267,31 +304,32 @@ mod tests {
         };
         assert!(SymbolAddress::new(&language, &SymbolPath::from_module(vec![])).is_err());
         let language = Language::from_identity_segment("rust").expect("language");
-        assert!(SymbolAddress::new(&language, &SymbolPath::file("src/lib.rs", vec![])).is_err());
+        assert_eq!(
+            SymbolAddress::new(&language, &SymbolPath::file("src/lib.rs", vec![]))
+                .expect("logical file path")
+                .as_str(),
+            "rift://symbol/rust/src/lib.rs"
+        );
         assert!(
             SymbolAddress::new(&language, &SymbolPath::from_module(vec![String::new()])).is_err()
         );
     }
 
     #[test]
-    fn checks_input_and_encoded_length_limits() {
-        let prefix = "rift://symbol/rust/demo#";
-        let exact = format!(
-            "{prefix}{}",
-            "x".repeat(SYMBOL_FQDN_BYTES_MAX - prefix.len())
-        );
-        assert!(SymbolAddress::parse(&exact).is_ok());
-        assert!(SymbolAddress::parse(&(exact + "x")).is_err());
+    fn long_valid_addresses_round_trip_through_codec_and_schema() {
         let language = Language::from_identity_segment("rust").expect("language");
-        let path = SymbolPath::declaration(
-            vec!["demo".into()],
-            vec!["é".repeat(SYMBOL_FQDN_BYTES_MAX / 3)],
+        let path = SymbolPath::declaration(vec!["模块".repeat(4_000)], vec!["é".repeat(4_000)]);
+        let address = SymbolAddress::new(&language, &path).expect("long logical address");
+        assert_eq!(
+            SymbolAddress::parse(address.as_str()).expect("replay"),
+            address
         );
-        assert!(SymbolAddress::new(&language, &path).is_err());
-        let path = SymbolPath::from_module(vec!["x".repeat(SYMBOL_FQDN_BYTES_MAX)]);
-        assert!(SymbolAddress::new(&language, &path).is_err());
-        let path = SymbolPath::from_module(vec!["x".repeat(SYMBOL_FQDN_BYTES_MAX + 1)]);
-        assert!(SymbolAddress::new(&language, &path).is_err());
+        let schema = serde_json::to_value(schemars::schema_for!(SymbolAddress)).expect("schema");
+        assert!(
+            jsonschema::validator_for(&schema)
+                .expect("validator")
+                .is_valid(&serde_json::json!(address.as_str()))
+        );
     }
 
     #[test]
@@ -299,7 +337,6 @@ mod tests {
         let schema =
             serde_json::to_value(schemars::schema_for!(SymbolAddress)).expect("symbol schema");
         let validator = jsonschema::validator_for(&schema).expect("symbol pattern");
-        assert_eq!(schema["maxLength"], SYMBOL_FQDN_BYTES_MAX);
         for (value, accepted) in [
             ("rift://symbol/java#Main/main", true),
             ("rift://symbol/java", true),
@@ -307,7 +344,14 @@ mod tests {
             ("rift://symbol/javascript/demo#a//b", true),
             ("rift://symbol/javascript/demo#a%2Fb", true),
             ("rift://symbol/javascript/demo#..", true),
-            ("rift://symbol/local/~/rust/demo#x", false),
+            ("rift://symbol/python/demo#%EF%AC%80", true),
+            ("rift://symbol/rust/%E6%A8%A1%E5%9D%97#x", true),
+            ("rift://symbol/rust/demo#%61", false),
+            ("rift://symbol/rust/demo#%FF", false),
+            ("rift://symbol/rust/demo#%C0%AF", false),
+            ("rift://symbol/rust/demo#%ED%A0%80", false),
+            ("rift://symbol/rust/demo#%2b", false),
+            ("rift://symbol/rust/demo#x", true),
             ("rift://symbol/typescript:tsx/demo#x", false),
             ("rift://symbol/rust/../demo#x", false),
         ] {

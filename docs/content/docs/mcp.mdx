@@ -63,8 +63,8 @@ A name is a fact rather than a ranking request:
 
 <ReadExample name="symbol-name" />
 
-A symbol's fully qualified name (**FQDN**) is its canonical `rift://symbol/...` address.
-Pass the FQDN returned by search to `symbols`. A syntax element relates to
+A symbol address identifies a declaration by language, module and members.
+Pass the address returned by search in the `fqdn` field of `symbols`. A syntax element relates to
 its symbol through `:of` and can carry a `:range` and `:source`.
 
 ### Full-text search [#search-fulltext]
@@ -123,7 +123,7 @@ Global edge queries read facts already collected for the selected package or run
 A supported manifest that names a package links `rift://namespace/local` to that
 package's namespace. For example, a `pyproject.toml` with `[project]` name
 `utils` links to `rift://namespace/pypi/utils`. Both ends have type `:Namespace`.
-Workspace symbols keep their `local` FQDNs.
+Workspace symbol addresses stay unchanged when a request selects another context.
 
 ```sparql
 SELECT ?package WHERE {
@@ -220,8 +220,8 @@ set before paging. `ASK` returns a boolean without pagination.
 
 ## Symbols [#tool-symbols]
 
-Pass the symbol FQDN for `load_config` to `symbols`. `fqdn` takes one FQDN or a list of them, and the
-answer holds one entry per FQDN, in request order.
+Pass the symbol address for `load_config` to `symbols`. `fqdn` takes one address or a list of them, and the
+answer holds one entry per address, in request order.
 
 <ReadExample name="local-symbol" />
 
@@ -263,12 +263,11 @@ declaration lived at:
 - `removed_in` - the commit deleted the declaration
 
 The `co_changes` edges follow, most shared commits first: each names a symbol the listed commits
-changed beside this one and how many of them did. A commit that changed more than 256
-declarations, such as a sweeping rename, counts toward no co-change edge, and one history answers
-at most 32 of them. `co_changes_truncated` counts what either bound left out.
+changed beside this one and how many of them did. Every changed declaration contributes to the
+co-change set held by the selected history publication.
 
-The local server fills its history store in the background. An incomplete history answers
-`complete: false` until the store holds the selected revision.
+The local server fills its history store in the background. Store progress is recorded in
+operator logs.
 
 A package or runtime symbol has no commits in your project, so its `history` names releases
 instead. Rift reads it from the global API: the collected releases of the symbol's namespace that
@@ -280,8 +279,7 @@ release as a revision such as `rift://revision/cargo/demo@1.0.0`:
   it. `change` names the part, as it does for `changed_in`
 - `removed_in_release` - the release no longer declares the symbol the release before it declared
 
-A release history carries no `co_changes` edges. `complete: false` means the history stopped
-before the oldest collected release of the namespace.
+A release history carries no `co_changes` edges.
 
 <ReadExample name="global-symbol-history" />
 
@@ -290,13 +288,22 @@ later declarations. The server refuses a tree revision once the index serves ano
 
 <span id="symbols-scope" />
 
-A named local identity such as `rift://symbol/local@sdk/~/rust/docs_sdk#load_config` selects a
-project registered under `[projects]` and accepted by the connection.
+A symbol address stays the same across projects and profiles. The `context` field selects
+an accepted project registration for an exact read:
 
-A package or runtime identity names a symbol across releases. Use
+```json
+{
+  "fqdn": "rift://symbol/rust/docs_sdk#load_config",
+  "context": { "kind": "named_local", "name": "docs_sdk" }
+}
+```
+
+A package or runtime address also stays the same across releases. Use
 `:registry "npmjs.org"` inside `SERVICE :search` to select that registry. To read a
-package result with `symbols`, pass its reported `fqdn`, `registry` and `revision`.
-For a runtime result, pass its `fqdn` and `revision`.
+package result with `symbols`, set `context` to the package's `kind: "package"`, `manager`,
+`registry` and `name`, then pass the reported `fqdn` and `revision`.
+For a runtime result, set `context` to `kind: "runtime"` and its `runtime` name,
+then pass its `fqdn` and `revision`.
 
 <ReadExample name="global-symbol-documentation" />
 
@@ -313,22 +320,22 @@ at the same revision:
 
 <ReadExample name="multi-declaration-next" />
 
-For a package or runtime symbol, `revision` can only name a release of the symbol's namespace. Released source units remain physical addresses separate from
-logical symbol FQDNs.
+For a package or runtime symbol, `revision` names a release of the requested package or runtime
+context. Released source units remain physical addresses separate from logical symbol addresses.
 
 <ReadExample name="missing-symbol" />
 
-A malformed symbol FQDN fails validation before lookup.
+A malformed symbol address fails validation before lookup.
 
 <ReadExample name="malformed-symbol" />
 
 An unavailable entry carries the requested `fqdn` and a typed `reason`. When a server reads several
-FQDNs, a failed global request gives each affected FQDN the reason `read_failed`. The server refuses
-the request when a project read fails. It also refuses a request for one FQDN when its global read
+addresses, a failed global request gives each affected address the reason `read_failed`. The server refuses
+the request when a project read fails. It also refuses a request for one address when its global read
 fails.
 
-For a list spanning several projects, the proxy keeps the entries from projects that answer.
-Each symbol from a project that refuses its read carries the reason `read_failed`.
+A list shares one `context` and revision selection. Use separate requests to read addresses
+in different projects.
 
 <McpTool name="symbols" />
 
@@ -357,10 +364,10 @@ lookup by language engines.
 
 ## Edges [#tool-edges]
 
-`edges` reads the known edges of a symbol and reports the `revision` it read. Pass the symbol FQDN
+`edges` reads the known edges of a symbol and reports the `revision` it read. Pass the symbol address
 for `load_config`. The answer groups its edges under `in:` and `out:`, and each edge names its
-`kind` and the symbol at its other end. `fqdn` takes one FQDN or a list of them, and the answer holds
-one entry per FQDN, in request order. Each entry carries an `outcome`: `found` with the edges,
+`kind` and the symbol at its other end. `fqdn` takes one address or a list of them, and the answer holds
+one entry per address, in request order. Each entry carries an `outcome`: `found` with the edges,
 `missing` when the revision proved the symbol absent, or `unavailable` with a typed `reason`.
 
 <ReadExample name="local-edges" />
@@ -410,8 +417,8 @@ which details to include automatically with `include`:
 As the agents edit the codebase, rift watches the project files and updates the local index
 when they change, so the next read can use the new code.
 
-`search` also reaches collected package and runtime facts. `symbols` reads the exact
-namespace named in its FQDN. Edits to project source update
+`search` also reaches collected package and runtime facts. `symbols` reads an address in the
+project, profile, package or runtime selected by `context`. Edits to project source update
 the local index. See [Index](/docs/developer/architecture#index) for local updates and
 [package scope](#symbols-scope) for dependency reads.
 
@@ -423,7 +430,7 @@ reads select declarations with the same pair at the reported revision.
 
 A query over the captured inventory answers from partly covered facts. An empty result, a false
 `ASK`, a count, a negation, or an `OPTIONAL` requires complete coverage. The server returns
-`outcome: "unavailable"` with `insufficient_coverage` when that coverage is missing. Run
+`outcome: "unavailable"` with `no_results_found` when that coverage is missing. Run
 `rift server logs` to inspect missing facts or preparation still in progress.
 
 The proxy returns text by default. Start `rift mcp --output=all` for structured
@@ -439,7 +446,7 @@ project code by adding `revision` to either tool. For example, this reads the fu
 
 ```json
 {
-  "fqdn": "rift://symbol/local/~/rust/example_project/config#load_config",
+  "fqdn": "rift://symbol/rust/example_project/config#load_config",
   "revision": "rift://revision/git/main"
 }
 ```

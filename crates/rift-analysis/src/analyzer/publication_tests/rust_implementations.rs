@@ -3,7 +3,7 @@
 use super::*;
 use rift_provider::NormalizedTarget;
 
-const ROOT: &str = "rift://symbol/cargo/beacon/~/rust/beacon";
+const ROOT: &str = "rift://symbol/rust/beacon";
 const LIB: &str = "use std::fmt;\npub struct Version { pub major: u64 }\npub trait Parse { fn parse(text: &str) -> Self; }\npub fn leaf() {}\nmod display;\nmod parse;\nmod jobs;\n";
 const DISPLAY: &str = "use crate::Version;\nuse core::fmt;\nimpl fmt::Display for Version { fn fmt(&self, _f: &mut fmt::Formatter) -> fmt::Result { self.helper(); Ok(()) } }\n";
 const PARSE: &str = "use crate::{Parse, Version as Parsed};\nimpl Parse for Parsed { fn parse(_text: &str) -> Self { Parsed { major: 1 } } }\n";
@@ -65,7 +65,7 @@ fn assert_structural_implementation(parameters: &str, self_type: &str) {
         assert!(
             publication.declarations.iter().any(|declaration| {
                 declaration.syntax_element_kind.as_deref() == Some(kind)
-                    && SymbolFqdn::parse(declaration.symbol.as_str())
+                    && SymbolAddress::parse(declaration.symbol.as_str())
                         .expect("published identity")
                         .path()
                         .declarations()
@@ -80,7 +80,7 @@ fn assert_structural_implementation(parameters: &str, self_type: &str) {
             .declarations
             .iter()
             .find(|declaration| {
-                SymbolFqdn::parse(declaration.symbol.as_str())
+                SymbolAddress::parse(declaration.symbol.as_str())
                     .expect("published identity")
                     .path()
                     .declarations()
@@ -128,7 +128,7 @@ fn implementations_are_contributions_of_the_imported_type() {
         .objects
         .iter()
         .filter_map(|object| object.fqdn.as_ref())
-        .map(rift_protocol::read::SymbolFqdn::as_str)
+        .map(rift_protocol::read::SymbolAddress::as_str)
         .chain(
             publication
                 .edges
@@ -151,7 +151,7 @@ fn implementations_are_contributions_of_the_imported_type() {
         .map(|declaration| {
             declaration
                 .unit
-                .0
+                .as_str()
                 .rsplit('/')
                 .next()
                 .expect("file")
@@ -227,7 +227,7 @@ fn a_reexporting_module_that_implements_the_type_publishes_both_symbols() {
             .declarations
             .iter()
             .map(|declaration| {
-                let unit = declaration.unit.0.rsplit('/').next().expect("file");
+                let unit = declaration.unit.as_str().rsplit('/').next().expect("file");
                 let symbol = declaration.symbol.as_str();
                 (
                     symbol.strip_prefix(ROOT).unwrap_or(symbol).to_owned(),
@@ -433,7 +433,7 @@ fn assert_defined(modules: &[(&str, &str)], defined: &Defined<'_>) {
             object.kind.0.as_str(),
             object.name.as_str(),
             object.visibility.as_deref(),
-            object.container.as_ref().map(SymbolFqdn::as_str),
+            object.container.as_ref().map(SymbolAddress::as_str),
         ),
         (
             defined.kind,
@@ -451,7 +451,7 @@ fn assert_defined(modules: &[(&str, &str)], defined: &Defined<'_>) {
         .iter()
         .find(|document| document.identity == id)
         .map_or("", |document| {
-            document.unit.0.rsplit('/').next().expect("file")
+            document.unit.as_str().rsplit('/').next().expect("file")
         });
     assert_eq!(document, defined.document, "{modules:?}");
 }
@@ -555,7 +555,7 @@ fn a_foreign_type_defines_its_cross_module_implementation_identity() {
         .filter(|item| item.symbol.as_str() == type_id)
         .map(|item| {
             (
-                item.unit.0.rsplit('/').next(),
+                item.unit.as_str().rsplit('/').next(),
                 item.syntax_element_kind.as_deref(),
             )
         })
@@ -568,11 +568,9 @@ fn a_foreign_type_defines_its_cross_module_implementation_identity() {
         ]
         .into()
     );
-    assert!(
-        publication.documents.iter().any(|document| {
-            document.identity == type_id && document.unit.0.ends_with("/task.rs")
-        })
-    );
+    assert!(publication.documents.iter().any(|document| {
+        document.identity == type_id && document.unit.as_str().ends_with("task.rs")
+    }));
 }
 
 #[test]
@@ -594,7 +592,7 @@ pub fn read(left: Slot<u8>, right: Slot<u16>) { left.written(); right.written();
         .objects
         .iter()
         .filter_map(|object| object.fqdn.as_ref())
-        .map(SymbolFqdn::as_str)
+        .map(SymbolAddress::as_str)
         .chain(
             publication
                 .declarations

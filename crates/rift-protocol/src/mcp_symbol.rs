@@ -6,10 +6,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::documentation::DocumentationContext;
-use crate::identity::{KnownRegistry, Registry, SymbolFqdn};
+use crate::identity::{KnownRegistry, Registry, SymbolAddress};
 use crate::read::{
     ExactKind, MAX_RESULTS_DEFAULT, PAGE_DEFAULT, PAGE_LIMIT_MAX, Pagination, ProjectPath,
-    ReadWarning, SourceExcerpt, SourceUnitId, Symbol, SymbolHistory, SymbolInclude,
+    ReadWarning, SourceAddress, SourceExcerpt, Symbol, SymbolHistory, SymbolInclude,
     TraversalDirection,
 };
 use crate::revision::Revision;
@@ -36,11 +36,15 @@ pub enum SymbolSection {
 #[serde(deny_unknown_fields)]
 #[schemars(extend("rift:since" = "v0.0.4"))]
 #[schemars(extend("examples" = [
-    {"fqdn": "rift://symbol/local/~/rust/app/parser#parse"},
-    {"fqdn": "rift://symbol/local/~/rust/app/parser#parse", "include": ["history"], "exclude": ["source"]},
-    {"fqdn": ["rift://symbol/local/~/rust/app/parser#parse", "rift://symbol/local/~/rust/app/parser#Parser"]}
+    {"fqdn": "rift://symbol/rust/app/parser#parse"},
+    {"fqdn": "rift://symbol/rust/app/parser#parse", "include": ["history"], "exclude": ["source"]},
+    {"fqdn": ["rift://symbol/rust/app/parser#parse", "rift://symbol/rust/app/parser#Parser"]}
 ]))]
 pub struct SymbolsParams {
+    /// Source owner selected for this read. Omitted selects the served project.
+    #[serde(default)]
+    pub context: crate::identity::SymbolNamespace,
+
     /// Canonical symbol address, or a list of distinct addresses. The answer holds one
     /// entry per address, in request order.
     pub fqdn: SymbolFqdns,
@@ -104,10 +108,11 @@ impl SymbolsParams {
     #[must_use]
     pub fn exact(
         &self,
-        fqdn: &SymbolFqdn,
+        fqdn: &SymbolAddress,
         sections: &SymbolSections,
     ) -> symbol_read::ExactSymbolParams {
         symbol_read::ExactSymbolParams {
+            context: self.context.clone(),
             fqdn: fqdn.clone(),
             registry: self.registry.map(Registry::from),
             include: SymbolInclude {
@@ -177,14 +182,14 @@ pub struct ContributionEdge {
     /// The edge kind from its provider.
     pub kind: ExactKind,
     /// The symbol FQDN at the other end of the edge.
-    pub fqdn: SymbolFqdn,
+    pub fqdn: SymbolAddress,
     /// Repository-relative path of the other symbol's declaration. At most one of `path` and
     /// `unit` is present; neither when the declaration is not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<ProjectPath>,
     /// Released source unit of the other symbol's declaration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<SourceUnitId>,
+    pub unit: Option<SourceAddress>,
     /// One-based line where the other symbol's declaration begins, beside its `path` or `unit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1_u64))]
@@ -218,7 +223,9 @@ impl SymbolContribution {
                         self.binding.range.end - self.binding.range.start == bytes
                     })
                     && match (&self.binding.path, &self.binding.unit) {
-                        (Some(path), None) => source.span.unit == SourceUnitId::project(&path.0),
+                        (Some(path), None) => {
+                            source.span.unit.local_path() == Some(path.0.as_str())
+                        }
                         (None, Some(unit)) => &source.span.unit == unit,
                         _ => false,
                     }
@@ -255,7 +262,7 @@ pub struct FoundSymbol {
 #[serde(deny_unknown_fields)]
 pub struct MissingSymbol {
     /// The symbol FQDN absent at the selected revision.
-    pub fqdn: SymbolFqdn,
+    pub fqdn: SymbolAddress,
     /// The missing symbol message.
     pub message: String,
     /// Closest known symbols in ranked order.
@@ -270,7 +277,7 @@ impl MissingSymbol {
     }
 }
 
-fn missing_message(fqdn: &SymbolFqdn) -> String {
+fn missing_message(fqdn: &SymbolAddress) -> String {
     format!("Symbol {} not found.", fqdn.as_str())
 }
 
@@ -278,7 +285,7 @@ fn missing_message(fqdn: &SymbolFqdn) -> String {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [
-    {"symbols": [{"fqdn": "rift://symbol/local/~/rust/app/parser#parse", "reason": "insufficient_coverage"}]}
+    {"symbols": [{"fqdn": "rift://symbol/rust/app/parser#parse", "reason": "no_results_found"}]}
 ]))]
 pub struct SymbolsResult {
     /// The answer for each requested symbol FQDN, in request order.
@@ -290,13 +297,30 @@ impl SymbolsResult {
     /// Checks that a backend answered each requested address, in request order.
     #[must_use]
     pub fn is_valid_for_request(&self, request: &SymbolsParams) -> bool {
-        let registry = request.registry.map(Registry::from);
+        if request.context.validate().is_err() {
+            return false;
+        }
+        let explicit = request.registry.map(Registry::from);
+        let context_registry = request.context.registry();
+        if explicit
+            .as_ref()
+            .is_some_and(|registry| context_registry.as_ref() != Some(registry))
+        {
+            return false;
+        }
+        let registry = explicit.or(context_registry);
         self.symbols.len() == request.fqdn.as_slice().len()
             && self
                 .symbols
                 .iter()
                 .zip(&request.fqdn)
-                .all(|(answer, fqdn)| answer.is_valid_for_selection(fqdn, registry.as_ref()))
+                .all(|(answer, fqdn)| {
+                    answer.is_valid_for_selection(
+                        fqdn,
+                        registry.as_ref(),
+                        Some(&request.context.address_namespace()),
+                    )
+                })
     }
 }
 
@@ -305,7 +329,7 @@ impl SymbolsResult {
 #[serde(untagged, deny_unknown_fields)]
 #[schemars(transform = crate::schema::require_result_object)]
 #[schemars(extend("examples" = [
-    {"fqdn": "rift://symbol/local/~/rust/app/parser#parse", "reason": "insufficient_coverage"}
+    {"fqdn": "rift://symbol/rust/app/parser#parse", "reason": "no_results_found"}
 ]))]
 pub enum SymbolResult {
     /// The exact identity was established.
@@ -313,7 +337,7 @@ pub enum SymbolResult {
     /// The exact selection could not establish presence or absence.
     Unavailable {
         /// The requested canonical identity.
-        fqdn: SymbolFqdn,
+        fqdn: SymbolAddress,
         /// The selected revision, when established.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<Revision>,
@@ -339,6 +363,16 @@ pub enum SymbolResult {
 }
 
 impl SymbolResult {
+    /// Revision selected by this answer, when established.
+    #[must_use]
+    pub fn revision(&self) -> Option<&Revision> {
+        match self {
+            Self::Found(found) => Some(&found.revision),
+            Self::Missing { revision, .. } => Some(revision),
+            Self::Unavailable { revision, .. } => revision.as_ref(),
+        }
+    }
+
     /// Adapts the base exact-symbol facts to the public MCP representation.
     #[must_use]
     pub fn from_exact(result: symbol_read::ExactSymbolResult, sections: &SymbolSections) -> Self {
@@ -407,18 +441,23 @@ impl SymbolResult {
 
     /// Checks the identity, revision, and projected declarations of a backend answer.
     #[must_use]
-    pub fn is_valid_for(&self, requested: &SymbolFqdn) -> bool {
-        self.is_valid_for_selection(requested, None)
+    pub fn is_valid_for(&self, requested: &SymbolAddress) -> bool {
+        self.is_valid_for_selection(
+            requested,
+            None,
+            self.revision().and_then(Revision::owner).as_ref(),
+        )
     }
 
     /// Checks a backend answer against its requested address and defining registry.
     #[must_use]
     pub fn is_valid_for_selection(
         &self,
-        requested: &SymbolFqdn,
+        requested: &SymbolAddress,
         registry: Option<&Registry>,
+        context: Option<&crate::identity::SymbolAddressNamespace>,
     ) -> bool {
-        let package = requested.namespace().is_package();
+        let package = context.is_some_and(crate::identity::SymbolNamespace::is_package);
         if registry.is_some() && !package {
             return false;
         }
@@ -426,13 +465,13 @@ impl SymbolResult {
             Self::Found(found) => {
                 found.symbol.fqdn.as_ref() == Some(requested)
                     && requested.language() == found.symbol.language
-                    && found.revision.answers_for_symbol(requested)
+                    && context.is_none_or(|context| found.revision.answers_for(context))
                     && registry
                         .is_none_or(|registry| found.symbol.registry.as_ref() == Some(registry))
-                    && found
-                        .history
-                        .as_ref()
-                        .is_none_or(|history| history.is_valid_for(requested))
+                    && found.history.as_ref().is_none_or(|history| {
+                        history.is_valid_for(requested)
+                            && context.is_none_or(|owner| history.is_valid_in(requested, owner))
+                    })
                     && u64::try_from(found.declarations.len())
                         .is_ok_and(|length| length <= PAGE_LIMIT_MAX)
                     && found
@@ -442,9 +481,9 @@ impl SymbolResult {
             }
             Self::Unavailable { fqdn, revision, .. } => {
                 fqdn == requested
-                    && revision
-                        .as_ref()
-                        .is_none_or(|revision| revision.answers_for_symbol(requested))
+                    && revision.as_ref().is_none_or(|revision| {
+                        context.is_none_or(|context| revision.answers_for(context))
+                    })
             }
             Self::Missing {
                 symbol_not_found,
@@ -455,7 +494,7 @@ impl SymbolResult {
                 crate::identity::ReleaseOrigin::valid_selection(package, origin.as_ref(), registry)
                     && symbol_not_found.fqdn == *requested
                     && symbol_not_found.message == missing_message(requested)
-                    && revision.answers_for_symbol(requested)
+                    && context.is_none_or(|context| revision.answers_for(context))
                     && symbol_not_found.alternatives.len() <= 3
             }
         }
@@ -467,7 +506,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const ID: &str = "rift://symbol/local/~/rust/app/parser#parse";
+    const ID: &str = "rift://symbol/rust/app/parser#parse";
     const REVISION: &str = "rift://revision/tree/4e1b6c1ab5d6ddbd.1764460800000123";
 
     #[test]
@@ -504,7 +543,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let schema = serde_json::to_value(schemars::schema_for!(SymbolResult))?;
         let validator = jsonschema::validator_for(&schema)?;
-        let requested = SymbolFqdn::parse(ID)?;
+        let requested = SymbolAddress::parse(ID)?;
         for value in [
             json!({"symbol_not_found":{"fqdn":ID, "message":format!("Symbol {ID} not found."), "alternatives":[]}, "revision":REVISION}),
             json!({"fqdn": ID, "reason":"index_preparing"}),
@@ -533,8 +572,8 @@ mod tests {
     #[test]
     fn contribution_edges_round_trip_with_direction_totals_and_locations()
     -> Result<(), Box<dyn std::error::Error>> {
-        const MAIN: &str = "rift://symbol/local/~/rust/app#main";
-        const NEXT: &str = "rift://symbol/local/~/rust/app/lexer#next";
+        const MAIN: &str = "rift://symbol/rust/app#main";
+        const NEXT: &str = "rift://symbol/rust/app/lexer#next";
         let contribution = |edges: serde_json::Value| {
             json!({
                 "symbol":{"fqdn":ID,"language":"rust","name":"parse","kind":"function"},
@@ -556,7 +595,7 @@ mod tests {
         ]});
         let schema = serde_json::to_value(schemars::schema_for!(SymbolResult))?;
         let validator = jsonschema::validator_for(&schema)?;
-        let requested = SymbolFqdn::parse(ID)?;
+        let requested = SymbolAddress::parse(ID)?;
         let value = contribution(json!([edge_in, edge_out]));
         assert!(validator.is_valid(&value), "{value}");
         let answer: SymbolResult = serde_json::from_value(value.clone())?;
@@ -621,9 +660,10 @@ mod tests {
     #[test]
     fn exact_answers_match_the_requested_defining_registry()
     -> Result<(), Box<dyn std::error::Error>> {
-        const PACKAGE_ID: &str = "rift://symbol/npm/@scope/parser/~/typescript/@scope/parser#parse";
-        let request: SymbolsParams =
-            serde_json::from_value(json!({"fqdn": PACKAGE_ID, "registry": "npmjs.org"}))?;
+        const PACKAGE_ID: &str = "rift://symbol/typescript/@scope/parser#parse";
+        let request: SymbolsParams = serde_json::from_value(
+            json!({"fqdn": PACKAGE_ID, "registry": "npmjs.org", "context": {"kind":"package","manager":"npm","registry":"npmjs.org","name":"@scope/parser"}}),
+        )?;
         let [fqdn] = request.fqdn.as_slice() else {
             return Err("one requested fqdn".into());
         };
@@ -648,18 +688,18 @@ mod tests {
     #[test]
     fn one_id_and_a_one_element_list_are_the_same_request() -> Result<(), Box<dyn std::error::Error>>
     {
-        const OTHER: &str = "rift://symbol/local/~/rust/app/parser#Parser";
+        const OTHER: &str = "rift://symbol/rust/app/parser#Parser";
         let one: SymbolsParams = serde_json::from_value(json!({"fqdn": ID}))?;
         let listed: SymbolsParams = serde_json::from_value(json!({"fqdn": [ID]}))?;
         assert_eq!(one, listed);
         assert_eq!(
             serde_json::to_value(&listed)?,
-            json!({"fqdn": ID, "page": 1, "max_results": 10})
+            json!({"fqdn": ID, "context": {"kind":"local"}, "page": 1, "max_results": 10})
         );
         let many: SymbolsParams = serde_json::from_value(json!({"fqdn": [OTHER, ID]}))?;
         assert_eq!(
             many.fqdn.as_slice(),
-            [SymbolFqdn::parse(OTHER)?, SymbolFqdn::parse(ID)?]
+            [SymbolAddress::parse(OTHER)?, SymbolAddress::parse(ID)?]
         );
         let schema = serde_json::to_value(schemars::schema_for!(SymbolsParams))?;
         let validator = jsonschema::validator_for(&schema)?;
@@ -671,7 +711,7 @@ mod tests {
             assert!(validator.is_valid(&accepted), "{accepted}");
         }
         let too_many = (0..=symbol_read::SYMBOL_FQDNS_MAX)
-            .map(|index| format!("rift://symbol/local/~/rust/app/parser#f{index}"))
+            .map(|index| format!("rift://symbol/rust/app/parser#f{index}"))
             .collect::<Vec<_>>();
         for refused in [
             json!({"id": ID}),

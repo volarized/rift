@@ -20,8 +20,8 @@ use rift_protocol::identity::SymbolNamespace;
 /// establish agreement with the parser dependencies its build resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageSyntaxIdentity {
-    /// Digest of the complete source bytes.
-    pub source_digest: FileDigest,
+    /// Identity key of the source the facts were parsed from.
+    pub source_identity: FileDigest,
     /// Actual provider language, including its dialect.
     pub language: Language,
     /// Effective bounds used by the provider.
@@ -82,6 +82,7 @@ impl<'source> PackageSyntaxSource<'source> {
     pub(crate) fn new(
         file: PackageSource<'source>,
         owner: &'source SymbolNamespace,
+        release_version: &str,
         package_language: &'source Language,
         limits: SyntaxLimits,
     ) -> Self {
@@ -114,7 +115,7 @@ impl<'source> PackageSyntaxSource<'source> {
             file,
             owner,
             identity: PackageSyntaxIdentity {
-                source_digest: file.source_digest(),
+                source_identity: file.release_identity(owner, release_version),
                 language,
                 limits,
                 analyzer_digest: analyzer_digest(),
@@ -192,6 +193,7 @@ impl<'source> PackageSyntaxSource<'source> {
                         SyntaxSource {
                             path: self.file.path(),
                             text: self.file.text(),
+                            identity: Some(self.identity.source_identity),
                         },
                         self.identity.limits,
                     )
@@ -220,7 +222,7 @@ impl<'source> PackageSyntaxSource<'source> {
             && self.identity == syntax.identity
             && syntax.facts.language() == &self.identity.language
             && syntax.facts.syntax_limits() == Some(self.identity.limits)
-            && syntax.facts.source_digest() == Some(&self.identity.source_digest)
+            && syntax.facts.source_identity() == Some(&self.identity.source_identity)
             && self.file.text().len() <= self.identity.limits.source_bytes_max()
     }
 

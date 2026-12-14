@@ -1237,7 +1237,7 @@ mod tests {
                 ReadWarning::SourceUnavailable {
                     unit: Some(unit),
                     detail,
-                } => Some((unit.0.clone(), detail.as_str())),
+                } => Some((unit.to_string(), detail.as_str())),
                 _ => None,
             })
             .collect();
@@ -1246,9 +1246,9 @@ mod tests {
         assert_eq!(
             units,
             [
-                "rift://source/project/assets/diagram.md",
-                "rift://source/project/docs/notes.md",
-                "rift://source/project/src/shout.rs"
+                "rift://source?namespace=local&path=assets/diagram.md",
+                "rift://source?namespace=local&path=docs/notes.md",
+                "rift://source?namespace=local&path=src/shout.rs"
             ]
         );
         assert!(named[0].1.contains("`lfs` filter driver"), "{named:?}");
@@ -1286,7 +1286,7 @@ mod tests {
             matches!(
                 answer.warnings.as_slice(),
                 [ReadWarning::SourceUnavailable { unit: Some(unit), .. }]
-                    if unit.0 == "rift://source/project/src/grown.rs"
+                    if unit.as_str() == "rift://source?namespace=local&path=src/grown.rs"
             ),
             "{answer:?}"
         );
@@ -1330,16 +1330,20 @@ mod tests {
             .warnings
             .iter()
             .map(|warning| match warning {
-                ReadWarning::SourceUnavailable { unit, .. } => {
-                    unit.as_ref().map(|unit| unit.0.as_str())
-                }
+                ReadWarning::SourceUnavailable { unit, .. } => unit
+                    .as_ref()
+                    .map(rift_protocol::identity::SourceAddress::as_str),
                 other => panic!("only source_unavailable is expected: {other:?}"),
             })
             .collect();
-        let mut expected: Vec<Option<String>> =
-            vec![Some("rift://source/project/src/a_grown.rs".to_owned())];
-        expected
-            .extend((0..7).map(|index| Some(format!("rift://source/project/src/f{index:02}.rs"))));
+        let mut expected: Vec<Option<String>> = vec![Some(
+            "rift://source?namespace=local&path=src/a_grown.rs".to_owned(),
+        )];
+        expected.extend((0..7).map(|index| {
+            Some(format!(
+                "rift://source?namespace=local&path=src/f{index:02}.rs"
+            ))
+        }));
         expected.push(None);
         let expected: Vec<Option<&str>> = expected.iter().map(Option::as_deref).collect();
         assert_eq!(units, expected);
@@ -1725,7 +1729,7 @@ mod tests {
             matches!(
                 answer.warnings.as_slice(),
                 [ReadWarning::SourceUnavailable { unit: Some(unit), .. }]
-                    if unit.0.contains("deep.rs")
+                    if unit.as_str().contains("deep.rs")
             ),
             "{answer:?}"
         );

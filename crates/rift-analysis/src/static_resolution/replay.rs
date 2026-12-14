@@ -229,7 +229,7 @@ impl<'source> Files<'source> {
 #[derive(Debug)]
 enum SourceContent {
     Shared(Weak<String>),
-    Digest(FileDigest),
+    Identity(FileDigest),
 }
 
 impl SourceContent {
@@ -239,7 +239,7 @@ impl SourceContent {
             .filter(|source| std::ptr::eq(source.as_str(), document.source))
         {
             Some(source) => Self::Shared(Arc::downgrade(source)),
-            None => Self::Digest(FileDigest::of(document.source.as_bytes())),
+            None => Self::Identity(document.identity),
         }
     }
 
@@ -249,14 +249,7 @@ impl SourceContent {
                 std::ptr::eq(prior.as_ptr(), Arc::as_ptr(source))
                     && std::ptr::eq(source.as_str(), document.source)
             }),
-            Self::Digest(digest) => *digest == FileDigest::of(document.source.as_bytes()),
-        }
-    }
-
-    fn digest(&self) -> Option<FileDigest> {
-        match self {
-            Self::Shared(source) => Some(FileDigest::of(source.upgrade()?.as_bytes())),
-            Self::Digest(digest) => Some(*digest),
+            Self::Identity(identity) => document.identity == *identity,
         }
     }
 }
@@ -354,7 +347,7 @@ impl RustContext {
                 let path = source.path().as_str();
                 path == "Cargo.toml" || path.ends_with("/Cargo.toml")
             })
-            .map(|source| (source.path().clone(), source.source_digest()))
+            .map(|source| (source.path().clone(), namespace.source_identity(*source)))
             .collect();
         let configuration = namespace.rust_configuration().map(|(manifest, flags)| {
             (
@@ -487,7 +480,7 @@ impl Entry {
         let mut rows = Vec::with_capacity(self.primary.occurrences.primary_len());
         self.primary.occurrences.append(
             file.document.placement.unit(),
-            self.primary.source_digest,
+            self.primary.source_identity,
             &self.targets,
             [Some(&mut rows), None, None, None],
         );
@@ -587,7 +580,7 @@ impl Entry {
         let primary = Arc::make_mut(&mut entry.primary);
         primary
             .occurrences
-            .repack_primary(&rows, unit, primary.source_digest, &entry.targets)?;
+            .repack_primary(&rows, unit, primary.source_identity, &entry.targets)?;
         Some(Cow::Owned(entry))
     }
 
@@ -1282,7 +1275,7 @@ impl<'index, 'source> Replay<'index, 'source> {
                 let mut rows = Vec::with_capacity(prior.import_charges.len());
                 entry.primary.occurrences.append(
                     file.document.placement.unit(),
-                    entry.primary.source_digest,
+                    entry.primary.source_identity,
                     &entry.targets,
                     [Some(&mut rows), None, None, None],
                 );
@@ -2281,10 +2274,10 @@ fn validate_graph_reads<'index>(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Primary {
-    #[serde(with = "codec::source_digest")]
-    source_digest: FileDigest,
+    #[serde(with = "codec::source_identity")]
+    source_identity: FileDigest,
     occurrences: Occurrences,
-    rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolFqdn>,
+    rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolAddress>,
     external: Vec<ExternalOccurrence>,
     external_references: Option<Vec<rift_syntax::StaticReference>>,
     lexical_alias_candidates: Option<Vec<StaticCall>>,
@@ -2354,7 +2347,7 @@ impl Primary {
         };
         let resolution = &result.resolution;
         let unit = file.document.placement.unit();
-        let source_digest = *file.document.facts.source_digest()?;
+        let source_identity = *file.document.facts.source_identity()?;
         let occurrences = Occurrences::capture(
             [
                 resolution.occurrences.unsealed(),
@@ -2363,11 +2356,11 @@ impl Primary {
                 &resolution.deferred_typescript_union_properties,
             ],
             unit,
-            source_digest,
+            source_identity,
             probes,
         )?;
         Some(Self {
-            source_digest,
+            source_identity,
             occurrences,
             rust_pattern_locals: resolution.rust_pattern_locals.clone(),
             external: resolution.external.clone(),
@@ -2407,7 +2400,7 @@ impl Primary {
             && self.external.iter().all(|external| {
                 let span = external.binding.range();
                 external.binding.unit() == unit
-                    && external.source_digest == self.source_digest
+                    && external.source_identity == self.source_identity
                     && codec::valid_range(source, span.start(), span.end())
                     && range(&external.callee_range)
             })
@@ -2459,7 +2452,7 @@ impl Primary {
         });
         self.occurrences.append(
             unit,
-            self.source_digest,
+            self.source_identity,
             probes,
             [
                 include_primary.then_some(&mut primary),

@@ -1,7 +1,7 @@
 //! Identities and visibility of npm package files that no entry names.
 
 use super::*;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::EdgeKind;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,7 +23,7 @@ pub(super) fn analyze(manifest: &str, files: &[(&str, &str)]) -> PackageAnalysis
 }
 
 fn spelled(identity: &str) -> Vec<String> {
-    let identity = SymbolFqdn::parse(identity).expect("published identity");
+    let identity = SymbolAddress::parse(identity).expect("published identity");
     let path = identity.path();
     std::iter::once(path.specifier())
         .chain(path.declarations().iter().cloned())
@@ -122,8 +122,7 @@ fn secondary_typescript_overload_properties_keep_their_physical_owners() {
             .declarations
             .iter()
             .filter(|row| {
-                row.symbol.as_str()
-                    == format!("rift://symbol/npm/beacon/~/typescript/{module}#choose")
+                row.symbol.as_str() == format!("rift://symbol/typescript/{module}#choose")
             })
             .collect::<Vec<_>>();
         assert_eq!(overloads.len(), 2);
@@ -1239,9 +1238,7 @@ fn expected_helper_rows(module: &str) -> Vec<CallbackLocalRow> {
             "helper#0".into(),
             false,
             true,
-            Some(format!(
-                "rift://symbol/npm/beacon/~/javascript/{module}#$callback%230"
-            )),
+            Some(format!("rift://symbol/javascript/{module}#$callback%230")),
             17,
             37,
             "function helper() {}".into(),
@@ -1250,9 +1247,7 @@ fn expected_helper_rows(module: &str) -> Vec<CallbackLocalRow> {
             "helper#1".into(),
             false,
             true,
-            Some(format!(
-                "rift://symbol/npm/beacon/~/javascript/{module}#$callback%231"
-            )),
+            Some(format!("rift://symbol/javascript/{module}#$callback%231")),
             63,
             73,
             "helper = 1".into(),
@@ -1836,7 +1831,7 @@ fn restored_esm_callable_keeps_its_exact_argument_members_and_local_binding() {
         .iter()
         .find(|row| row.source.starts_with("function visit(") && row.source_complete)
         .expect("checked visit owner");
-    let container = |symbol: &rift_protocol::read::SymbolFqdn| {
+    let container = |symbol: &rift_protocol::read::SymbolAddress| {
         graph
             .objects
             .iter()
@@ -2274,7 +2269,7 @@ fn repeated_typescript_bindings_take_entry_identities_in_every_callback_group() 
                         false,
                         true,
                         Some(format!(
-                            "rift://symbol/npm/beacon/~/typescript/{module}#$callback%23{}",
+                            "rift://symbol/typescript/{module}#$callback%23{}",
                             ordinal + 1
                         )),
                         start,
@@ -2649,7 +2644,7 @@ fn entry_callback_locals_1666(extension: &str, language: &str) {
     let result = analyze(&manifest, &[(&file, SOURCE)]);
     let graph = result.publication();
     graph.validate_facts().expect("valid callback locals");
-    let module = format!("rift://symbol/npm/beacon/~/{language}/beacon");
+    let module = format!("rift://symbol/{language}/beacon");
     let mut actual = graph
         .objects
         .iter()
@@ -2754,7 +2749,7 @@ fn typescript_entry_callback_locals_1666() {
 
 #[test]
 fn tsx_entry_callback_locals_1666() {
-    entry_callback_locals_1666("tsx", "typescript:tsx");
+    entry_callback_locals_1666("tsx", "typescript");
 }
 
 #[test]

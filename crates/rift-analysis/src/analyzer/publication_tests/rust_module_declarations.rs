@@ -8,7 +8,7 @@ use rift_syntax::ShippedLanguage;
 use super::fixture;
 use crate::{ExactPackageInput, ExactPackageLimits, PackageAnalyzer, PackageSource};
 
-const ROOT: &str = "rift://symbol/cargo/beacon/~/rust/beacon";
+const ROOT: &str = "rift://symbol/rust/beacon";
 
 fn analyze(files: &[(&str, &str)]) -> PackagePublication {
     let package = fixture::identity();

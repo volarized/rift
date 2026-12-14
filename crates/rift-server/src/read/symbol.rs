@@ -1,7 +1,7 @@
 //! The exact `symbols` read of one project symbol at the revision a service serves.
 
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::{ReadWarning, SymbolHistory};
 use rift_protocol::symbol_read::{
     ExactSymbolParams, ExactSymbolResult, SymbolAlternative, SymbolContribution,
@@ -79,7 +79,7 @@ impl ReadService {
     /// Returns a history read refusal.
     pub fn exact_symbol_history(
         &self,
-        id: &SymbolFqdn,
+        id: &SymbolAddress,
     ) -> Result<Option<SymbolHistory>, RiftError> {
         self.exact_history(id)
     }
@@ -133,7 +133,7 @@ impl ReadService {
             if !covers_exact_identity(&index, key) {
                 return Ok(unavailable(
                     request,
-                    SymbolUnavailableReason::InsufficientCoverage,
+                    SymbolUnavailableReason::NoResultsFound,
                     warnings,
                 ));
             }
@@ -164,7 +164,7 @@ impl ReadService {
         &self,
         request: &ExactSymbolParams,
         readable: &rift_index::ReadableSymbol,
-        key: &rift_protocol::identity::SymbolFqdn,
+        key: &rift_protocol::identity::SymbolAddress,
         page: DeclarationPage,
         mut warnings: Vec<ReadWarning>,
         direct_declaration: Option<SymbolContribution>,
@@ -178,7 +178,7 @@ impl ReadService {
             ));
             return Ok(unavailable(
                 request,
-                SymbolUnavailableReason::InsufficientCoverage,
+                SymbolUnavailableReason::NoResultsFound,
                 warnings,
             ));
         }
@@ -186,7 +186,7 @@ impl ReadService {
             let Some(history) = self.exact_history(key)? else {
                 return Ok(unavailable(
                     request,
-                    SymbolUnavailableReason::InsufficientCoverage,
+                    SymbolUnavailableReason::NoResultsFound,
                     warnings,
                 ));
             };
@@ -220,7 +220,7 @@ impl ReadService {
 
     /// The version-control timeline of the symbol `key` binds, absent when no declaration
     /// binds it.
-    fn exact_history(&self, id: &SymbolFqdn) -> Result<Option<SymbolHistory>, RiftError> {
+    fn exact_history(&self, id: &SymbolAddress) -> Result<Option<SymbolHistory>, RiftError> {
         let (bindings, _) = self
             .index
             .symbols_by_identity_page(id, 0, self.index.results_max())?;
@@ -234,11 +234,11 @@ impl ReadService {
     }
 }
 
-fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolFqdn) -> bool {
+fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolAddress) -> bool {
     if !index.exact_coverage_complete(identity) {
         return false;
     }
-    if identity.language().name != "javascript" || !identity.namespace().is_local() {
+    if identity.language().name != "javascript" {
         return true;
     }
     if identity.path().is_file() {
@@ -259,20 +259,16 @@ fn exact_documentation(
     index: &WorkspaceIndex,
     request: &ExactSymbolParams,
 ) -> rift_protocol::documentation::DocumentationContext {
-    let mut bytes_left = rift_protocol::documentation::DOCUMENTATION_EXCERPT_BYTES_MAX as usize;
-    rift_index::documentation_context_with_budget(
-        index.documentation(),
-        &request.fqdn,
-        |source| index.documentation_content(source),
-        &mut bytes_left,
-    )
+    rift_index::documentation_context(index.documentation(), &request.fqdn, |source| {
+        index.documentation_content(source)
+    })
 }
 
 /// Symbols structurally near a missing identity, or the work bound that stopped the
 /// search for them.
 fn symbol_alternatives(
     index: &WorkspaceSymbolView,
-    identity: &SymbolFqdn,
+    identity: &SymbolAddress,
 ) -> Result<(Vec<SymbolAlternative>, Option<String>), RiftError> {
     let keys = match crate::alternatives::captured_symbols(index, identity) {
         Ok(keys) => keys,
@@ -333,7 +329,7 @@ mod tests;
 
 fn declarations_page(
     index: &WorkspaceIndex,
-    key: &rift_protocol::identity::SymbolFqdn,
+    key: &rift_protocol::identity::SymbolAddress,
     offset: usize,
     max_results: usize,
 ) -> Result<(Vec<rift_protocol::symbol_read::SymbolContribution>, usize), RiftError> {

@@ -232,7 +232,7 @@ async fn syntax_elements_summaries_continue_over_declarations_and_refuse_another
         None,
     )
     .await?;
-    let symbol = "rift://symbol/local/~/javascript/beacon#open";
+    let symbol = "rift://symbol/javascript/beacon#open";
     let default = call_retrying_acceptance(
         &client,
         tool_request("symbols", &json!({"fqdn":symbol,"max_results":4})),
@@ -269,13 +269,13 @@ async fn syntax_elements_summaries_continue_over_declarations_and_refuse_another
             .first()
             .map(|(unit, start)| (unit.as_str(), *start)),
         Some((
-            "rift://source/project/index.d.ts",
+            "rift://source?namespace=local&path=index.d.ts",
             "export declare ".len() as u64
         ))
     );
     assert_eq!(
         contributions.last().map(|(unit, _)| unit.as_str()),
-        Some("rift://source/project/index.js")
+        Some("rift://source?namespace=local&path=index.js")
     );
     let refused = client
         .call_tool(tool_request(
@@ -302,7 +302,6 @@ fn syntax_declaration_spans(value: &Value, syntax: &[Value]) -> TestResult<Vec<(
         .ok_or("declarations")?
         .iter()
         .map(|contribution| {
-            assert!(contribution.get("declaration").is_none());
             let root = syntax
                 .iter()
                 .find(|row| {

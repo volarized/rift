@@ -11,7 +11,8 @@ use rift_core::{FileDigest, ProviderId, SourceUnitId};
 use tempfile::tempdir;
 
 fn unit(path: &str) -> SourceUnitId {
-    SourceUnitId::parse(&format!("rift://source/project/{path}")).expect("fixture unit")
+    SourceUnitId::parse(&format!("rift://source?namespace=local&path={path}"))
+        .expect("fixture unit")
 }
 
 fn producer(revision: &[u8], context: &[u8]) -> Producer {
@@ -596,7 +597,7 @@ fn evidence_and_coverage_must_match_admitted_occurrences() {
             vec![Observation {
                 evidence: Evidence::Candidate,
                 target: Some(SourceAnchor {
-                    unit: "rift://source/project/unknown.py".into(),
+                    unit: "rift://source?namespace=local&path=unknown.py".into(),
                     source_sha256: "0".repeat(64),
                     range: occurrence,
                 }),
@@ -688,7 +689,8 @@ async fn released_checkpoints_keep_one_unit_under_distinct_origins() {
 
     let directory = tempdir().expect("fixture directory");
     let path = directory.path().join("facts.sqlite");
-    let selected = SourceUnitId::parse("rift://source/pypi/demo/~/entry.py").expect("source unit");
+    let selected = SourceUnitId::parse("rift://source?namespace=pypi&package=demo&path=entry.py")
+        .expect("source unit");
 
     let release = Revision::parse("rift://revision/pypi/demo@1.2.3").expect("release");
     let later = Revision::parse("rift://revision/pypi/demo@1.2.4").expect("later release");

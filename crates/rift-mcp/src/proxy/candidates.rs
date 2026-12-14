@@ -1,6 +1,6 @@
 use rift_error::{RiftError, errors};
 use rift_protocol::context::PublicationAgreement;
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::read::{SearchParams, SearchScope};
 use rift_protocol::search_read::{SearchReadResult, SearchUnavailable};
 use rift_protocol::symbol_read::{CapturedView, CapturedViewId, SymbolUnavailableReason};
@@ -546,7 +546,7 @@ impl RiftProxy {
                 dispatch_candidate_request(params, name, root, previous, require_ready_ranking)?;
             let named = request.view.is_some();
             let result = backend.candidate_response(request).await?;
-            let mut response = match result {
+            let response = match result {
                 Err(error) => return Ok(Err(error)),
                 Ok(result) if result.is_error == Some(true) => {
                     return Ok(Ok(CandidateAnswer::Response(result)));
@@ -578,17 +578,6 @@ impl RiftProxy {
                 },
             };
             validate_project_response(root, &response)?;
-            for input in response
-                .inputs
-                .precise
-                .iter_mut()
-                .chain(&mut response.inputs.broad)
-            {
-                for item in &mut input.order {
-                    super::identity::qualify_hit(&mut item.hit, name)?;
-                }
-            }
-            super::identity::qualify_warnings(&mut response.inputs.warnings, name)?;
             if ranking.is_none() {
                 ranking = Some(response.ranking);
                 results_max = response.results_max;
@@ -705,7 +694,7 @@ pub(super) fn decode_retrieval_coverage(
         reason,
         None | Some(
             SymbolUnavailableReason::ReadFailed
-                | SymbolUnavailableReason::InsufficientCoverage
+                | SymbolUnavailableReason::NoResultsFound
                 | SymbolUnavailableReason::IndexPreparing
         )
     ) {
@@ -720,7 +709,7 @@ fn combine_retrieval_coverage(
 ) -> Option<SymbolUnavailableReason> {
     [
         SymbolUnavailableReason::ReadFailed,
-        SymbolUnavailableReason::InsufficientCoverage,
+        SymbolUnavailableReason::NoResultsFound,
         SymbolUnavailableReason::IndexPreparing,
     ]
     .into_iter()
@@ -801,8 +790,12 @@ fn validate_inputs(
         for item in &input.order {
             if let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &item.hit.hit {
                 if let Some(id) = &symbol.fqdn {
-                    let identity = SymbolFqdn::parse(id.as_str())?;
-                    if !identity.matches_namespace(namespace) {
+                    let identity = SymbolAddress::parse(id.as_str())?;
+                    if identity.language() != symbol.language
+                        || !namespace.is_local()
+                        || symbol.origin.package.is_some()
+                        || symbol.origin.runtime.is_some()
+                    {
                         return Err(invalid(
                             "symbol.fqdn",
                             "candidate namespace does not match accepted project",
@@ -826,11 +819,25 @@ fn validate_global_pool(pool: &SearchCandidatePool) -> Result<(), RiftError> {
     for input in pool.inputs.precise.iter().chain(&pool.inputs.broad) {
         for item in &input.order {
             if let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &item.hit.hit {
-                let id = symbol.fqdn.as_ref().ok_or_else(|| {
+                symbol.fqdn.as_ref().ok_or_else(|| {
                     invalid("symbol.fqdn", "global candidate has no canonical identity")
                 })?;
                 if !matches!(
-                    SymbolFqdn::parse(id.as_str())?.namespace(),
+                    symbol
+                        .origin
+                        .package
+                        .as_ref()
+                        .map(rift_core::PackageIdentity::namespace)
+                        .or_else(|| symbol
+                            .origin
+                            .runtime
+                            .as_ref()
+                            .map(rift_protocol::read::RuntimeIdentity::namespace))
+                        .transpose()?
+                        .ok_or_else(|| invalid(
+                            "symbol.origin",
+                            "global candidate has no source owner"
+                        ))?,
                     SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
                 ) {
                     return Err(invalid(
@@ -856,7 +863,7 @@ fn captured_publication(pools: &[SearchCandidatePool]) -> Result<PublicationAgre
     for pool in pools.iter().filter(|pool| pool.backend == "global") {
         let evidence = pool.publication.as_ref().ok_or_else(|| {
             crate::global::publication_failure(
-                rift_protocol::context::SelectionUnavailable::InsufficientCoverage,
+                rift_protocol::context::SelectionUnavailable::NoResults,
             )
         })?;
         publication
@@ -928,7 +935,7 @@ mod tests {
         for reason in [
             None,
             Some(SymbolUnavailableReason::ReadFailed),
-            Some(SymbolUnavailableReason::InsufficientCoverage),
+            Some(SymbolUnavailableReason::NoResultsFound),
             Some(SymbolUnavailableReason::IndexPreparing),
         ] {
             let mut meta = rmcp::model::MetaObject::new();
@@ -946,21 +953,17 @@ mod tests {
 
     #[test]
     fn combined_retrieval_coverage_keeps_the_strongest_unavailability() {
-        use SymbolUnavailableReason::{IndexPreparing, InsufficientCoverage, ReadFailed};
+        use SymbolUnavailableReason::{IndexPreparing, NoResultsFound, ReadFailed};
 
         for (left, right, expected) in [
             (None, None, None),
             (None, Some(IndexPreparing), Some(IndexPreparing)),
             (
-                Some(InsufficientCoverage),
+                Some(NoResultsFound),
                 Some(IndexPreparing),
-                Some(InsufficientCoverage),
+                Some(NoResultsFound),
             ),
-            (
-                Some(ReadFailed),
-                Some(InsufficientCoverage),
-                Some(ReadFailed),
-            ),
+            (Some(ReadFailed), Some(NoResultsFound), Some(ReadFailed)),
         ] {
             assert_eq!(combine_retrieval_coverage(left, right), expected);
             assert_eq!(combine_retrieval_coverage(right, left), expected);
@@ -1074,8 +1077,7 @@ mod tests {
     fn captured_search_project_owner_comes_from_same_root_and_view() {
         let captured = captured();
         let pool = &captured.pools[1];
-        let id = SymbolFqdn::new(
-            SymbolNamespace::Local,
+        let id = SymbolAddress::new(
             &serde_json::from_value(json!("rust")).expect("language"),
             &rift_protocol::identity::SymbolPath::declaration(
                 vec!["fixture".into()],

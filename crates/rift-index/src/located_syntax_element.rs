@@ -1,6 +1,6 @@
 //! A syntax element located in one held file, addressed by its place inside its symbol or unit.
 
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::FILE_SYNTAX_ELEMENT_KIND;
 use rift_syntax::{ByteRange, SyntaxDocument, SyntaxHolder, SyntaxMatch, SyntaxPlace};
 
@@ -10,7 +10,7 @@ pub enum SyntaxAddress {
     /// Syntax element `index` inside one contribution of `symbol`, in pre-order from its item at 0.
     Contribution {
         /// The symbol the contribution binds.
-        symbol: SymbolFqdn,
+        symbol: SymbolAddress,
         /// The enclosing contribution's byte range in the held file.
         range: ByteRange,
         /// Pre-order position inside the contribution's item subtree.
@@ -46,7 +46,7 @@ impl LocatedSyntax {
     pub fn in_document(
         document: &SyntaxDocument,
         source: &str,
-        declarations: &[Option<SymbolFqdn>],
+        declarations: &[Option<SymbolAddress>],
         range: ByteRange,
         matching: SyntaxMatch,
     ) -> Option<Self> {
@@ -91,7 +91,7 @@ impl SyntaxAddress {
     /// The address `place` names, given the address of each declaration of its file.
     fn of(
         place: SyntaxPlace,
-        declarations: &[Option<SymbolFqdn>],
+        declarations: &[Option<SymbolAddress>],
         document: &SyntaxDocument,
     ) -> Self {
         if let SyntaxHolder::Declaration(position) = place.holder

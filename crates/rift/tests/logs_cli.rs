@@ -578,7 +578,7 @@ async fn repository_beacon(
           ?symbol a :Symbol; :name "beacon"; :name ?name; :kind ?kind;
             :language ?language; :revision ?revision .
           ?syntax_element :of ?symbol; :index 0; :source ?source;
-            :range [ :unit <rift://source/project/lib.rs>; :start ?start; :end ?end ] .
+            :range [ :unit <rift://source?namespace=local&path=lib.rs>; :start ?start; :end ?end ] .
           FILTER(?language = "rust")
         }
     "#}),
@@ -593,12 +593,7 @@ async fn repository_beacon(
     let Some(RdfTerm::Iri { value: identity }) = row.get("symbol") else {
         return Err("captured canonical identity".into());
     };
-    let parsed = rift_protocol::identity::SymbolFqdn::parse(identity)?;
-    assert_eq!(
-        parsed.namespace(),
-        rift_protocol::identity::SymbolNamespace::Local,
-        "fixture owner: {answer}"
-    );
+    let parsed = rift_protocol::identity::SymbolAddress::parse(identity)?;
     assert_eq!(parsed.as_str(), identity.as_str());
     assert_eq!(parsed.language().name, "rust", "{answer}");
     assert!(

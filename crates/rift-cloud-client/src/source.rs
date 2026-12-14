@@ -2,10 +2,7 @@ use rift_error::RiftError;
 
 use std::collections::HashSet;
 
-use rift_protocol::{
-    identity::SymbolNamespace,
-    source_read::{FindDeclarationsParams, FindDeclarationsResult},
-};
+use rift_protocol::source_read::{FindDeclarationsParams, FindDeclarationsResult};
 
 use crate::{
     GlobalClient, PACKAGES_MAX, active_response_body_bytes_max, contract, failure, response,
@@ -242,9 +239,8 @@ fn valid_source_result(
             && !matches!(request.uri.target(), rift_protocol::identity::SourceTarget::Path(path)
                 if request.uri.namespace() == rift_protocol::identity::SourceNamespace::Stdlib
                     && request.uri.selector("runtime") == Some("cpython") && path.starts_with("typeshed-")
-                    && !rift_protocol::source_bytes::is_runtime_stub_source(
-                        &format!("rift://source/external/{path}"),
-                        &SymbolNamespace::Runtime { runtime: "cpython".to_owned() }, &element.language))
+                    && !(rift_protocol::source_bytes::is_typeshed_stub_path(path)
+                        && element.language.name == "python" && element.language.dialect.is_none()))
             && element.range.start >= start && element.range.end <= end
             && element.range.start <= element.range.end
             && element.kind.is_valid()

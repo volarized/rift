@@ -1,6 +1,6 @@
 use super::*;
 use rift_protocol::{
-    identity::SourceAddress as CanonicalSourceUnitId,
+    identity::SourceAddress,
     source_read::{
         DeclarationPositionResult, FindDeclarationsParams, FindDeclarationsResult,
         PositionEncoding, SourcePosition,
@@ -13,7 +13,7 @@ const UNIT: &str = "rift://source?namespace=cargo&registry=crates.io&package=dem
 
 fn position(line: u64) -> SourcePosition {
     SourcePosition {
-        unit: CanonicalSourceUnitId::parse(UNIT).expect("canonical source"),
+        unit: SourceAddress::parse(UNIT).expect("canonical source"),
         line,
         character: 4,
     }
@@ -164,10 +164,10 @@ async fn test_declaration_requests_refuse_positions_before_transport() {
     }
     for unit in [
         "",
-        "rift://source/cargo/demo@1.0.0/src/first.rs",
-        "rift://source/cargo/demo/~/src/../first.rs",
+        "rift://source?namespace=cargo&package=demo&path=/src/first.rs",
+        "rift://source?namespace=cargo&package=demo&path=src/../first.rs",
     ] {
-        assert!(CanonicalSourceUnitId::parse(unit).is_err(), "{unit}");
+        assert!(SourceAddress::parse(unit).is_err(), "{unit}");
     }
     let mut request = declaration_request();
     request.positions[0].line = POSITION_COMPONENT_MAX;
@@ -196,9 +196,8 @@ async fn test_declaration_requests_stay_within_the_advertised_package_bound() {
         .bounds
         .packages_max = 1;
     let mut request = declaration_request();
-    request.positions[1].unit =
-        CanonicalSourceUnitId::parse(&UNIT.replace("crates.io", "mirror.example"))
-            .expect("distinct registry origin");
+    request.positions[1].unit = SourceAddress::parse(&UNIT.replace("crates.io", "mirror.example"))
+        .expect("distinct registry origin");
     assert_registered_field(
         &client
             .find_declarations_with_evidence(&request)

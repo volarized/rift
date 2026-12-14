@@ -17,7 +17,7 @@ use super::{
     RiftMcp, TraversalDirection, coverage_failure,
 };
 
-type Subject = Arc<rift_protocol::read::SymbolFqdn>;
+type Subject = Arc<rift_protocol::read::SymbolAddress>;
 type Neighbor = FlowNeighbor<Subject, FlowCallSite>;
 
 struct FlowNeighbors {
@@ -92,8 +92,8 @@ impl<'request> FlowAcquisition<'request> {
     /// the discovered paths include those that lead from one to the other.
     pub(in super::super) async fn acquire_pair(
         &mut self,
-        from: &rift_protocol::read::SymbolFqdn,
-        to: &rift_protocol::read::SymbolFqdn,
+        from: &rift_protocol::read::SymbolAddress,
+        to: &rift_protocol::read::SymbolAddress,
     ) -> Result<AcquiredFlows, RiftError> {
         let seeds = [from, to].map(|subject| FlowSeed {
             subject: Arc::new(subject.clone()),
@@ -191,7 +191,12 @@ impl<'request> FlowAcquisition<'request> {
         }
         let mut neighbors = Vec::new();
         for symbol in reached {
-            let continuation = if symbol.namespace().is_local() {
+            let continuation = if self
+                .walk
+                .acquired
+                .owner(&symbol)
+                .is_none_or(|owner| owner.is_local())
+            {
                 FlowContinuation::Traverse
             } else {
                 FlowContinuation::Terminal
@@ -237,8 +242,8 @@ impl<'request> FlowAcquisition<'request> {
 /// evidence is left out.
 fn flows_between(
     flows: &QueryFlows,
-    from: &rift_protocol::read::SymbolFqdn,
-    to: &rift_protocol::read::SymbolFqdn,
+    from: &rift_protocol::read::SymbolAddress,
+    to: &rift_protocol::read::SymbolAddress,
     limit: usize,
 ) -> Vec<Flow> {
     let mut between = BTreeSet::new();
@@ -289,8 +294,8 @@ fn flows_between(
 /// which a committed revision does not hold.
 pub(in super::super) fn stored_flows(
     reads: &rift_server::ReadService,
-    from: &rift_protocol::read::SymbolFqdn,
-    to: &rift_protocol::read::SymbolFqdn,
+    from: &rift_protocol::read::SymbolAddress,
+    to: &rift_protocol::read::SymbolAddress,
     limit: usize,
     warnings: &mut Vec<ReadWarning>,
 ) -> Result<Vec<Flow>, RiftError> {
@@ -321,13 +326,13 @@ pub(in super::super) fn stored_flows(
 /// stored edge. `complete` says
 /// whether the edge store covers every selected call direction.
 fn stored_acquisition(
-    from: &rift_protocol::read::SymbolFqdn,
-    to: &rift_protocol::read::SymbolFqdn,
+    from: &rift_protocol::read::SymbolAddress,
+    to: &rift_protocol::read::SymbolAddress,
     complete: bool,
     mut called: impl FnMut(
-        &rift_protocol::read::SymbolFqdn,
+        &rift_protocol::read::SymbolAddress,
         HopDirection,
-    ) -> BTreeSet<(rift_protocol::read::SymbolFqdn, StoredEdgeKind)>,
+    ) -> BTreeSet<(rift_protocol::read::SymbolAddress, StoredEdgeKind)>,
 ) -> AcquiredFlows {
     let seeds = [from, to].map(|subject| FlowSeed {
         subject: Arc::new(subject.clone()),
@@ -338,11 +343,7 @@ fn stored_acquisition(
         let reached = called(&request.subject, request.direction);
         let mut neighbors = Vec::with_capacity(reached.len());
         for (symbol, kind) in reached {
-            let continuation = if symbol.namespace().is_local() {
-                FlowContinuation::Traverse
-            } else {
-                FlowContinuation::Terminal
-            };
+            let continuation = FlowContinuation::Traverse;
             neighbors.push(FlowNeighbor {
                 subject: Arc::new(symbol),
                 continuation,
@@ -368,8 +369,8 @@ impl AcquiredFlows {
     /// between the pair, at most `limit`.
     pub(in super::super) fn between(
         self,
-        from: &rift_protocol::read::SymbolFqdn,
-        to: &rift_protocol::read::SymbolFqdn,
+        from: &rift_protocol::read::SymbolAddress,
+        to: &rift_protocol::read::SymbolAddress,
         limit: usize,
         warnings: &mut Vec<ReadWarning>,
     ) -> Result<Vec<Flow>, RiftError> {
@@ -450,27 +451,32 @@ mod tests {
 
     use rift_error::errors;
     use rift_protocol::mcp_flows::{Flow, FlowStep};
-    use rift_protocol::read::{EdgeKind, HopDirection, ReadWarning, SymbolFqdn};
+    use rift_protocol::read::{EdgeKind, HopDirection, ReadWarning, SymbolAddress};
 
     use super::{AcquiredFlows, stored_acquisition};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    fn symbol(name: &str) -> Result<SymbolFqdn, serde_json::Error> {
+    fn symbol(name: &str) -> Result<SymbolAddress, serde_json::Error> {
         serde_json::from_value(serde_json::json!(format!(
-            "rift://symbol/local/~/typescript/@file/index.ts#{name}"
+            "rift://symbol/typescript/index.ts#{name}"
         )))
     }
 
     /// A walk over `caller -> leaf` when `linked`, over no call at all otherwise.
-    fn walk(caller: &SymbolFqdn, leaf: &SymbolFqdn, complete: bool, linked: bool) -> AcquiredFlows {
+    fn walk(
+        caller: &SymbolAddress,
+        leaf: &SymbolAddress,
+        complete: bool,
+        linked: bool,
+    ) -> AcquiredFlows {
         walk_over(caller, leaf, complete, linked.then_some(EdgeKind::Calls))
     }
 
     /// A walk over one stored `caller -> leaf` edge of `kind`, over no edge at all without one.
     fn walk_over(
-        caller: &SymbolFqdn,
-        leaf: &SymbolFqdn,
+        caller: &SymbolAddress,
+        leaf: &SymbolAddress,
         complete: bool,
         kind: Option<EdgeKind>,
     ) -> AcquiredFlows {
@@ -492,7 +498,7 @@ mod tests {
     }
 
     /// The flow from `caller` straight to `leaf` over one edge of `kind`.
-    fn direct(caller: &SymbolFqdn, leaf: &SymbolFqdn, kind: EdgeKind) -> Flow {
+    fn direct(caller: &SymbolAddress, leaf: &SymbolAddress, kind: EdgeKind) -> Flow {
         Flow {
             steps: vec![
                 FlowStep {

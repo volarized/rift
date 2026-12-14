@@ -49,9 +49,9 @@ fn analysis(javascript: &str, captured_metadata: bool) -> PackageAnalysis {
     PackageAnalyzer::analyze(input, 1).expect("normalized entry declarations")
 }
 
-fn identity(owner: &SymbolNamespace, names: &[&str]) -> SymbolFqdn {
-    let identity = rift_protocol::identity::SymbolFqdn::new(
-        owner.clone(),
+fn identity(owner: &SymbolNamespace, names: &[&str]) -> SymbolAddress {
+    let identity = crate::PackageAnalyzer::symbol_address(
+        &(owner.clone()),
         &Language::from_identity_segment("javascript").expect("language"),
         &rift_protocol::identity::SymbolPath::module_specifier(
             names.first().expect("fixture module"),
@@ -59,7 +59,7 @@ fn identity(owner: &SymbolNamespace, names: &[&str]) -> SymbolFqdn {
         ),
     )
     .expect("logical defining identity");
-    SymbolFqdn::parse(identity.as_str()).expect("canonical wire identity")
+    SymbolAddress::parse(identity.as_str()).expect("canonical wire identity")
 }
 
 #[test]
@@ -320,7 +320,7 @@ fn javascript_star_reexport_does_not_forward_a_quoted_default() {
             .all(|edge| {
                 edge.occurrence
                     .as_ref()
-                    .is_some_and(|site| !site.unit.as_str().ends_with("/index.mjs"))
+                    .is_some_and(|site| !site.unit.as_str().ends_with("index.mjs"))
             })
     );
 }
@@ -342,7 +342,7 @@ fn assert_reexport_binding(
     name: &str,
     path: &str,
     written: &str,
-    target: &SymbolFqdn,
+    target: &SymbolAddress,
 ) {
     let alias = identity(&publication.namespace, &[module, name]);
     let unit = publication
@@ -438,12 +438,12 @@ fn explicit_alias_keeps_defining_object_and_original_export_span() {
     assert!(
         bindings
             .iter()
-            .any(|binding| binding.unit.0.ends_with("/index.mjs"))
+            .any(|binding| binding.unit.as_str().ends_with("index.mjs"))
     );
     assert!(
         bindings
             .iter()
-            .any(|binding| binding.unit.0.ends_with("/index.d.ts")
+            .any(|binding| binding.unit.as_str().ends_with("index.d.ts")
                 && binding.source == "function format(value: string): string;"
                 && TYPESCRIPT[usize::try_from(binding.range.start).expect("binding start")
                     ..usize::try_from(binding.range.end).expect("binding end")]
@@ -640,7 +640,7 @@ fn alias_names(publication: &PackagePublication, module: &str) -> BTreeSet<Strin
         .filter(|object| object.kinds.contains(&SymbolKind::Alias))
         .filter(|object| {
             object.fqdn.as_ref().is_some_and(|fqdn| {
-                rift_protocol::identity::SymbolFqdn::parse(fqdn.as_str())
+                rift_protocol::identity::SymbolAddress::parse(fqdn.as_str())
                     .expect("published identity")
                     .path()
                     .specifier()

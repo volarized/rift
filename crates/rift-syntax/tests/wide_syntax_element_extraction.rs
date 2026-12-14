@@ -192,7 +192,11 @@ fn sampled_analysis(
 ) -> (SyntaxDocument, Option<Duration>) {
     let path = ProjectPath::new("wide").expect("valid fixture path");
     sampled_work(sample_min, || {
-        let source = SyntaxSource { path: &path, text };
+        let source = SyntaxSource {
+            path: &path,
+            text,
+            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+        };
         let (analysis, _) = rift_tracing::measure_elapsed!("syntax.analyze", {
             provider.analyze(source, SyntaxLimits::default())
         })

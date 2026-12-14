@@ -2,7 +2,7 @@ use rift_core::SourceUnitId;
 use rift_error::RiftError;
 
 use rift_protocol::{
-    identity::{Registry, SymbolFqdn, SymbolNamespace},
+    identity::{Registry, SymbolAddress, SymbolNamespace},
     read::{Language, SourceKind, SourceLocationKind, SymbolOrigin},
     revision::{Revision, RevisionPoint},
     symbol_read::{ExactSymbolParams, ExactSymbolResult, ExactSymbolsParams, ExactSymbolsResult},
@@ -140,6 +140,7 @@ fn validate_request(request: &ExactSymbolsParams) -> Result<(), RiftError> {
             "fqdn",
             request.registry.as_ref(),
             request.revision.as_ref(),
+            &request.context,
         )?;
     }
     if !(1..=rift_protocol::symbol_read::SYMBOL_MAX_RESULTS).contains(&request.max_results) {
@@ -161,21 +162,26 @@ fn validate_request(request: &ExactSymbolsParams) -> Result<(), RiftError> {
 
 /// Admits a package or runtime address with its optional registry and release selectors.
 pub(crate) fn validate_release_selector(
-    id: &SymbolFqdn,
+    id: &SymbolAddress,
     id_field: &'static str,
     registry: Option<&Registry>,
     revision: Option<&Revision>,
-) -> Result<SymbolFqdn, RiftError> {
+    context: &SymbolNamespace,
+) -> Result<SymbolAddress, RiftError> {
     let invalid =
         |field| failure::request_invalid("validate_request", field, "field failed validation");
-    let identity = SymbolFqdn::parse(id.as_str())?;
-    match identity.namespace() {
+    let identity = SymbolAddress::parse(id.as_str())?;
+    context.validate()?;
+    if registry.is_some_and(|registry| context.registry().as_ref() != Some(registry)) {
+        return Err(invalid("registry"));
+    }
+    match context {
         SymbolNamespace::Package { .. } => {}
         SymbolNamespace::Runtime { .. } if registry.is_none() => {}
         SymbolNamespace::Runtime { .. } => return Err(invalid("registry")),
         _ => return Err(invalid(id_field)),
     }
-    if revision.is_some_and(|revision| !revision.answers_for_symbol(&identity)) {
+    if revision.is_some_and(|revision| !revision.answers_for(context)) {
         return Err(invalid("revision"));
     }
     Ok(identity)
@@ -189,7 +195,7 @@ fn valid_result(
     if !result.is_valid_for_request(request) {
         return false;
     }
-    let Ok(identity) = SymbolFqdn::parse(request.fqdn.as_str()) else {
+    let Ok(identity) = SymbolAddress::parse(request.fqdn.as_str()) else {
         return false;
     };
     let answered = result.revision();
@@ -215,7 +221,7 @@ fn valid_result(
             let Ok(selected_owner) = owner.with_registry(symbol.registry.as_ref()) else {
                 return false;
             };
-            if !revision.answers_for_symbol(&identity) {
+            if !revision.answers_for(&request.context) || selected_owner != request.context {
                 return false;
             }
             let version = Some(version);
@@ -272,7 +278,7 @@ pub(crate) fn typeshed_stdlib_unit(
     owner: &rift_protocol::identity::SymbolAddressNamespace,
     language: &Language,
 ) -> bool {
-    rift_protocol::source_bytes::is_runtime_stub_source(&unit.to_string(), owner, language)
+    rift_protocol::source_bytes::is_runtime_stub_source(&unit.address(), owner, language)
 }
 
 /// Whether `origin` names `owner` at the answered release `version`.
@@ -309,7 +315,7 @@ pub(crate) fn valid_origin(
 /// the answered symbol's `origin`.
 fn valid_documentation(
     context: &rift_protocol::documentation::DocumentationContext,
-    target: &rift_protocol::read::SymbolFqdn,
+    target: &rift_protocol::read::SymbolAddress,
     (owner, origin): (&SymbolNamespace, &SymbolOrigin),
     source_bytes_max: usize,
 ) -> bool {
@@ -350,7 +356,7 @@ fn valid_documentation(
                     else {
                         return false;
                     };
-                    rift_core::SourceUnitId::parse(&unit.0)
+                    rift_core::SourceUnitId::from_address(unit)
                         .is_ok_and(|unit| unit.source_owner() == Some(&namespace))
                 };
             context.references.iter().all(|reference| {

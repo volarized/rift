@@ -43,6 +43,8 @@ fn syntax_batch(selected: &CollectionSource, category: Category) -> Result<Batch
     let source = SyntaxSource {
         path: &path,
         text: selected.text(),
+        // Occurrences are read from this parse once and never matched to a file.
+        identity: None,
     };
     let kind = match category {
         Category::Calls => JvmOccurrenceKind::Call,

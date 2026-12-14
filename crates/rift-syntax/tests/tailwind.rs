@@ -15,7 +15,11 @@ fn tailwind_keeps_static_calls_and_references_in_jsx_and_tsx() {
     let limits = SyntaxLimits::default();
     for (extension, provider) in [("jsx", &javascript as &dyn SyntaxProvider), ("tsx", &tsx)] {
         let path = ProjectPath::new(format!("src/panel.{extension}")).expect("fixture path");
-        let source = SyntaxSource { path: &path, text };
+        let source = SyntaxSource {
+            path: &path,
+            text,
+            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+        };
         let document = provider.analyze(source, limits).expect("source document");
         let original = document.facts().static_facts().expect("static facts");
         assert_eq!(original.calls().len(), 1);
@@ -40,7 +44,11 @@ fn tailwind_restores_an_exported_object_literal() {
     let text = "const panel = <main className=\"flex\" />;\nmodule.exports = { panel };\n";
     let limits = SyntaxLimits::default();
     let path = ProjectPath::new("src/panel.jsx").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let document = JavaScriptSyntaxProvider::default()
         .analyze(source, limits)
         .expect("source document");
@@ -81,7 +89,11 @@ fn tailwind_static_classes_variants_and_dynamic_expressions_across_templates() {
         ),
     ] {
         let path = ProjectPath::new("src/beacon.component").expect("fixture path");
-        let source = SyntaxSource { path: &path, text };
+        let source = SyntaxSource {
+            path: &path,
+            text,
+            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+        };
         let document = provider
             .analyze(source, SyntaxLimits::default())
             .expect("template syntax");
@@ -130,7 +142,7 @@ fn tailwind_static_classes_variants_and_dynamic_expressions_across_templates() {
             macro_invocations: enriched.facts().macro_invocations().map(<[_]>::to_vec),
             scope: enriched.facts().scope().map(<[_]>::to_vec),
             static_facts: enriched.facts().static_facts().cloned(),
-            source_digest: *enriched.source_digest().expect("digest"),
+            source_identity: *enriched.source_identity().expect("digest"),
         };
         assert_eq!(
             SyntaxFacts::from_parts(text, SyntaxLimits::default(), parts)
@@ -144,7 +156,11 @@ fn tailwind_static_classes_variants_and_dynamic_expressions_across_templates() {
 fn tailwind_version_specific_directives_and_theme_configuration_references() {
     let text = "@import \"tailwindcss\"; @reference './base.css'; @config './tailwind.config.js'; @theme { --color-beacon: red; } @utility beacon { display:flex; } @custom-variant night (&:where(.night *)); .plain { color:blue; @apply flex hover:beacon !important; margin:theme(spacing.4); }";
     let path = ProjectPath::new("src/beacon.css").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let document = CssSyntaxProvider::default()
         .analyze(source, SyntaxLimits::default())
         .expect("CSS syntax");
@@ -199,7 +215,11 @@ fn tailwind_version_specific_directives_and_theme_configuration_references() {
 fn tailwind_dynamic_class_strings_preserve_ranges_and_context_bound_refuses() {
     let text = "const panel=<section className={`text-${color}-500`}/>;";
     let path = ProjectPath::new("src/beacon.tsx").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let document = TypeScriptDialect::Tsx
         .provider()
         .analyze(source, SyntaxLimits::default())
@@ -222,7 +242,11 @@ fn tailwind_dynamic_class_strings_preserve_ranges_and_context_bound_refuses() {
 fn tailwind_conditional_class_expression_never_selects_one_branch() {
     let text = "const panel=<section className={selected ? 'flex' : 'block'}/>;";
     let path = ProjectPath::new("src/beacon.tsx").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let document = TypeScriptDialect::Tsx
         .provider()
         .analyze(source, SyntaxLimits::default())
@@ -246,6 +270,7 @@ fn tailwind_many_classes_refuse_before_exceeding_available_fact_slots() {
     let source = SyntaxSource {
         path: &path,
         text: &text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
     };
     let document = HtmlSyntaxProvider::default()
         .analyze(source, SyntaxLimits::default())
@@ -264,7 +289,11 @@ fn tailwind_many_classes_refuse_before_exceeding_available_fact_slots() {
 fn tailwind_angular_classes_and_bindings_preserve_authored_names_and_expressions() {
     let text = "<section class=\"flex hover:text-red-500\" [ngClass]=\"classes\" [class.beacon]=\"ready\"></section>";
     let path = ProjectPath::new("src/beacon.html").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let document = rift_syntax::AngularSyntaxProvider::default()
         .analyze(source, SyntaxLimits::default())
         .expect("Angular syntax");
@@ -293,7 +322,11 @@ fn tailwind_angular_classes_and_bindings_preserve_authored_names_and_expressions
 fn tailwind_malformed_embedded_style_header_cannot_reach_other_host_bytes() {
     let text = "<template><section>灯</section></template><style>@apply flex</style><script>const title='hover:block';</script>";
     let path = ProjectPath::new("src/beacon.vue").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let document = VueSyntaxProvider::default()
         .analyze(source, SyntaxLimits::default())
         .expect("Vue syntax");
@@ -318,7 +351,11 @@ fn tailwind_malformed_embedded_style_header_cannot_reach_other_host_bytes() {
 fn tailwind_v3_utility_layer_records_authored_class_names_only_in_v3_context() {
     let text = "@tailwind utilities; @layer utilities { .content-auto:hover { content-visibility:auto; } } .plain { color:blue; }";
     let path = ProjectPath::new("src/beacon.css").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let document = CssSyntaxProvider::default()
         .analyze(source, SyntaxLimits::default())
         .expect("CSS syntax");
@@ -366,7 +403,11 @@ fn tailwind_vue_and_angular_dynamic_class_bindings_preserve_expression_ranges() 
         ),
     ] {
         let path = ProjectPath::new("src/beacon.component").expect("fixture path");
-        let source = SyntaxSource { path: &path, text };
+        let source = SyntaxSource {
+            path: &path,
+            text,
+            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+        };
         let document = provider
             .analyze(source, SyntaxLimits::default())
             .expect("template syntax");
@@ -391,7 +432,11 @@ fn tailwind_vue_and_angular_dynamic_class_bindings_preserve_expression_ranges() 
 fn tailwind_svelte_class_directives_keep_authored_names_and_dynamic_ranges() {
     let text = "<section class:flex={selected} class:beacon={custom} />";
     let path = ProjectPath::new("src/beacon.svelte").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let document = SvelteSyntaxProvider::default()
         .analyze(source, SyntaxLimits::default())
         .expect("Svelte syntax");
@@ -424,7 +469,11 @@ fn tailwind_svelte_class_directives_keep_authored_names_and_dynamic_ranges() {
 fn tailwind_screen_variant_keeps_version_and_escaped_configuration_unresolved() {
     let text = r"@screen md { .beacon { display:block; } } @config './tailwind\.config.js';";
     let path = ProjectPath::new("src/beacon.css").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let document = CssSyntaxProvider::default()
         .analyze(source, SyntaxLimits::default())
         .expect("CSS syntax");
@@ -473,7 +522,11 @@ fn pinned_nextjs_post_body_keeps_multiline_facts_with_tailwind() {
     for text in [original, lf.as_str(), crlf.as_str()] {
         let path = ProjectPath::new("examples/cms-umbraco/components/post-body.module.css")
             .expect("pinned Next path");
-        let source = SyntaxSource { path: &path, text };
+        let source = SyntaxSource {
+            path: &path,
+            text,
+            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+        };
         let limits = SyntaxLimits::default();
         let original = CssSyntaxProvider::default()
             .analyze(source, limits)
@@ -533,7 +586,11 @@ fn pinned_nextjs_post_body_keeps_multiline_facts_with_tailwind() {
 fn contextual_facts_keep_the_checked_variance_state() {
     let text = "export interface Box<out T> { item: T }\n";
     let path = ProjectPath::new("src/beacon.ts").expect("fixture path");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let document = TypeScriptDialect::TypeScript
         .provider()
         .analyze(source, SyntaxLimits::default())

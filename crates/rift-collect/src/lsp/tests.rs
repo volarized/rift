@@ -71,7 +71,7 @@ impl Fixture {
 
 fn unit(filename: &str) -> Result<SourceUnitId, Error> {
     Ok(SourceUnitId::parse(&format!(
-        "rift://source/project/{filename}"
+        "rift://source?namespace=local&path={filename}"
     ))?)
 }
 

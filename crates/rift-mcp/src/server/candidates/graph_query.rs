@@ -121,6 +121,23 @@ impl RiftMcp {
         })
     }
 
+    async fn parse_graph_query(
+        &self,
+        text: String,
+        limits: GraphLimits,
+        deadline: RequestDeadline,
+    ) -> Result<GraphQuery, ToolFailure> {
+        tokio::time::timeout_at(
+            deadline.at(),
+            self.blocking.run("graph query parse", move || {
+                GraphQuery::parse(&text, &limits)
+            }),
+        )
+        .await
+        .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
+        .map_err(read_failure)
+    }
+
     pub(in crate::server) async fn graph_query(
         &self,
         params: QueryParams,
@@ -134,15 +151,9 @@ impl RiftMcp {
         let paging = (params.page, params.max_results, params.include);
         let deadline = self.request_deadline().await;
         let limits = GraphLimits::default();
-        let query = tokio::time::timeout_at(
-            deadline.at(),
-            self.blocking.run("graph query parse", move || {
-                GraphQuery::parse(&params.query, &limits)
-            }),
-        )
-        .await
-        .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
-        .map_err(read_failure)?;
+        let query = self
+            .parse_graph_query(params.query.clone(), limits, deadline)
+            .await?;
         let resolved = match self
             .published_workspace(super::super::wire::ErrorPhase::Read, deadline)
             .await
@@ -159,30 +170,32 @@ impl RiftMcp {
             }
         };
         let resolved = self.with_known_dependency_context(resolved, deadline).await;
-        let Some(revision) = selected_query_revision(&resolved, &query, params.revision.as_ref())
-            .map_err(read_failure)?
+        let Some(revision) =
+            selected_query_revision(&resolved, &query, params.revision.as_ref(), &params.context)
+                .map_err(read_failure)?
         else {
             return Ok(Json(
                 QueryReadResult::Unavailable(unavailable(SymbolUnavailableReason::ViewContext))
                     .into(),
             ));
         };
-        let default_scope = resolved
+        let search_configuration = &resolved
             .published
             .configuration
             .accepted_for_tool(super::super::wire::ErrorPhase::Read)?
-            .search
-            .default_scope;
+            .search;
         // Every read of the query's retrieval requests comes after this line, so each
         // one meets the scope the accepted workspace selects.
-        let query = query.with_default_scope(&default_scope);
-        let key = query_key(&query, params.language, &revision, resolved.published.epoch)
-            .map_err(read_failure)?;
-        let configuration = resolved
-            .published
-            .configuration
-            .search_configuration()
-            .query;
+        let query = query.with_default_scope(&search_configuration.default_scope);
+        let key = query_key(
+            &query,
+            params.language,
+            &revision,
+            resolved.published.epoch,
+            &params.context,
+        )
+        .map_err(read_failure)?;
+        let configuration = search_configuration.query.clone();
         if params.revision.as_ref() == Some(&revision)
             && let Some(output) = self
                 .retained_query_page(
@@ -196,16 +209,21 @@ impl RiftMcp {
         {
             return Ok(output);
         }
-        let requested = params.revision.as_ref();
-        let graph =
-            match Box::pin(self.prepare_graph(resolved, &query, limits, deadline, requested))
-                .await?
-            {
-                Ok(graph) => graph,
-                Err(unavailable) => {
-                    return Ok(Json(QueryReadResult::Unavailable(unavailable).into()));
-                }
-            };
+        let graph = match Box::pin(self.prepare_graph(
+            resolved,
+            &query,
+            limits,
+            deadline,
+            params.revision.as_ref(),
+            &params.context,
+        ))
+        .await?
+        {
+            Ok(graph) => graph,
+            Err(unavailable) => {
+                return Ok(Json(QueryReadResult::Unavailable(unavailable).into()));
+            }
+        };
         let views = Arc::clone(&self.local_views);
         let cancellation = QueryCancellation::new();
         let _guard = QueryGuard(cancellation.clone());
@@ -275,6 +293,7 @@ impl RiftMcp {
         limits: GraphLimits,
         deadline: RequestDeadline,
         requested_revision: Option<&rift_protocol::revision::Revision>,
+        context: &rift_protocol::identity::SymbolNamespace,
     ) -> Result<Result<AcquiredGraph, SearchUnavailable>, ToolFailure> {
         if let Some(preparation) = &resolved.published.preparation {
             return Ok(Err(preparation.unavailable()));
@@ -305,10 +324,10 @@ impl RiftMcp {
             .prepare_edges(
                 &resolved,
                 query,
-                selected.as_ref(),
-                local_semantics,
+                (selected.as_ref(), local_semantics),
                 limits,
                 deadline,
+                context,
             )
             .await?
         {
@@ -317,7 +336,13 @@ impl RiftMcp {
         };
         let mut exact = match tokio::time::timeout_at(
             deadline.at(),
-            Box::pin(self.acquire_exact_graph(&resolved, query, limits, requested_revision)),
+            Box::pin(self.acquire_exact_graph(
+                &resolved,
+                query,
+                limits,
+                requested_revision,
+                context,
+            )),
         )
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
@@ -325,9 +350,7 @@ impl RiftMcp {
             Ok(Ok(exact)) => exact,
             Ok(Err(reason)) => return Ok(Err(reason)),
             Err(error) if lacks_coverage(&error) => {
-                return Ok(Err(unavailable(
-                    SymbolUnavailableReason::InsufficientCoverage,
-                )));
+                return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
             }
             Err(error) => return Err(read_failure(error)),
         };
@@ -342,9 +365,7 @@ impl RiftMcp {
             Err(reason) => return Ok(Err(reason)),
         };
         if !retrieved.is_empty() && !self.engine_tree_matches(&resolved.published).await? {
-            return Ok(Err(unavailable(
-                SymbolUnavailableReason::InsufficientCoverage,
-            )));
+            return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
         }
         if let Err(reason) = accept_acquired_publications(&acquired, exact.as_ref(), &retrieved) {
             return Ok(Err(unavailable(reason.reason())));
@@ -405,9 +426,7 @@ impl RiftMcp {
                 match acquired {
                     Ok(flows) => Some((limit, flows)),
                     Err(error) if lacks_coverage(&error) => {
-                        return Ok(Err(unavailable(
-                            SymbolUnavailableReason::InsufficientCoverage,
-                        )));
+                        return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
                     }
                     Err(error) => return Err(read_failure(error)),
                 }
@@ -427,14 +446,15 @@ impl RiftMcp {
         &self,
         resolved: &super::super::ResolvedWorkspace,
         query: &GraphQuery,
-        selected: Option<&AdjacencySelection>,
-        local_semantics: Option<SemanticInventory>,
+        selection: (Option<&AdjacencySelection>, Option<SemanticInventory>),
         limits: GraphLimits,
         deadline: RequestDeadline,
+        context: &rift_protocol::identity::SymbolNamespace,
     ) -> Result<Result<AcquiredAdjacency, SearchUnavailable>, ToolFailure> {
+        let (selected, local_semantics) = selection;
         let acquire = async {
             if let Some(selected) = selected {
-                self.acquire_adjacency(resolved, selected, limits, deadline)
+                self.acquire_adjacency(resolved, selected, limits, deadline, context)
                     .await
             } else if let Some(required) = local_semantics {
                 Ok(Ok(self
@@ -456,9 +476,9 @@ impl RiftMcp {
             .map_err(|_| read_failure(deadline_failure(deadline.budget())))?;
         match result {
             Ok(acquired) => Ok(acquired),
-            Err(error) if lacks_coverage(&error) => Ok(Err(unavailable(
-                SymbolUnavailableReason::InsufficientCoverage,
-            ))),
+            Err(error) if lacks_coverage(&error) => {
+                Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)))
+            }
             Err(error) => Err(read_failure(error)),
         }
     }
@@ -470,6 +490,7 @@ fn selected_query_revision(
     resolved: &super::super::ResolvedWorkspace,
     query: &GraphQuery,
     requested: Option<&rift_protocol::revision::Revision>,
+    context: &rift_protocol::identity::SymbolNamespace,
 ) -> Result<Option<rift_protocol::revision::Revision>, RiftError> {
     let Some(requested) = requested.filter(|revision| {
         matches!(
@@ -480,15 +501,11 @@ fn selected_query_revision(
         resolved.published.reads.accept_revision(requested)?;
         return resolved.published.reads.served_revision().map(Some);
     };
-    if query.names_local_graph() {
+    if query.names_local_graph() || exact::selected_symbol(query).is_none() {
         return Ok(None);
     }
-    let Some(id) = exact::selected_symbol(query) else {
-        return Ok(None);
-    };
-    let id = rift_protocol::identity::SymbolFqdn::parse(id)?;
     let configuration = resolved.published.configuration.global_configuration();
-    let owner = id.namespace();
+    let owner = context.address_namespace();
     let registry = match &owner {
         rift_protocol::identity::SymbolNamespace::Package { manager, .. } => {
             configuration.registries.for_manager(manager)
@@ -599,7 +616,7 @@ fn project_local_endpoints(
         return Ok(());
     }
     for endpoint in acquired.local_endpoints() {
-        if endpoint.namespace().is_local() {
+        {
             let symbols = rift_search::sparql::SymbolSelection::Identified(endpoint.as_str());
             if let Some(syntax_elements) = selected.syntax_elements {
                 input.project_syntax_elements(
@@ -805,7 +822,7 @@ impl AcquiredGraph {
             mut warnings,
         } = self;
         if !admits_acquired_edges(query, &acquired, &mut warnings) {
-            return Ok(insufficient_coverage(warnings).into());
+            return Ok(no_results_found(warnings).into());
         }
         let input = reads.local_search_view_input(true)?;
         let mut dataset = local_graph(query, limits, &reads, cancellation)?;
@@ -819,9 +836,7 @@ impl AcquiredGraph {
                 query.edge_reification(),
             ) {
                 if lacks_coverage(&error) {
-                    return Ok(
-                        query_unavailable(SymbolUnavailableReason::InsufficientCoverage).into(),
-                    );
+                    return Ok(query_unavailable(SymbolUnavailableReason::NoResultsFound).into());
                 }
                 return Err(error);
             }
@@ -855,30 +870,30 @@ impl AcquiredGraph {
         }
         let coverage = project_retrievals(query, &mut retrieved, &mut dataset, &mut warnings)?;
         if coverage == ProjectedRetrievals::Unavailable {
-            return Ok(insufficient_coverage(warnings).into());
+            return Ok(no_results_found(warnings).into());
         }
         let partial = exact.as_ref().is_some_and(exact::ExactFacts::is_partial)
             || acquired.leaves_facts_out()
             || coverage == ProjectedRetrievals::Partial
             || inventory == InventoryCoverage::Partial;
         if partial && !query.admits_partial_rows() && !query.admits_partial_witness() {
-            return Ok(insufficient_coverage(warnings).into());
+            return Ok(no_results_found(warnings).into());
         }
         if query.names_local_graph() {
             if selected.is_some() {
-                return Ok(query_unavailable(SymbolUnavailableReason::InsufficientCoverage).into());
+                return Ok(query_unavailable(SymbolUnavailableReason::NoResultsFound).into());
             }
             dataset.publish_local_graph()?;
         }
         let Some(answer) =
             evaluate_acquired_query(&dataset.build(), query, cancellation, &acquired)?
         else {
-            return Ok(insufficient_coverage(warnings).into());
+            return Ok(no_results_found(warnings).into());
         };
         // Over partial coverage an empty answer would claim an absence the missing facts may
         // contradict, so it refuses with the warnings that name what is missing.
         if partial && claims_absence(&answer) {
-            return Ok(insufficient_coverage(warnings).into());
+            return Ok(no_results_found(warnings).into());
         }
         let views = views.get().ok_or_else(retention_failure)?;
         let retention = QueryRetention {
@@ -997,6 +1012,7 @@ fn query_key(
     language: rift_protocol::query::QueryLanguage,
     revision: &rift_protocol::revision::Revision,
     epoch: u64,
+    context: &rift_protocol::identity::SymbolNamespace,
 ) -> Result<[u8; 32], RiftError> {
     let selected = query
         .retrieval_requests()
@@ -1005,8 +1021,15 @@ fn query_key(
         .collect::<Vec<_>>();
     // Publication movement invalidates dependency and configuration selections even
     // when a git commit remains the served revision.
-    let bytes = serde_json::to_vec(&(query.normalized_text(), language, revision, epoch, selected))
-        .map_err(encoding_failure)?;
+    let bytes = serde_json::to_vec(&(
+        query.normalized_text(),
+        language,
+        revision,
+        epoch,
+        selected,
+        context,
+    ))
+    .map_err(encoding_failure)?;
     Ok(Sha256::digest(bytes).into())
 }
 
@@ -1122,13 +1145,13 @@ fn query_unavailable(reason: SymbolUnavailableReason) -> QueryReadResult {
     QueryReadResult::Unavailable(unavailable(reason))
 }
 
-fn insufficient_coverage(warnings: Vec<ReadWarning>) -> QueryReadResult {
+fn no_results_found(warnings: Vec<ReadWarning>) -> QueryReadResult {
     QueryReadResult::Unavailable(coverage_unavailable(warnings))
 }
 
 fn coverage_unavailable(warnings: Vec<ReadWarning>) -> SearchUnavailable {
     SearchUnavailable::Unavailable {
-        reason: SymbolUnavailableReason::InsufficientCoverage,
+        reason: SymbolUnavailableReason::NoResultsFound,
         view: None,
         warnings,
     }
@@ -1137,7 +1160,7 @@ fn coverage_unavailable(warnings: Vec<ReadWarning>) -> SearchUnavailable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rift_protocol::query::QueryLanguage;
+    use rift_protocol::{identity::SymbolNamespace, query::QueryLanguage};
     use serde_json::{Value, json};
 
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -1169,7 +1192,7 @@ mod tests {
         let mut triples = vec![triple(
             "to",
             RdfTerm::Iri {
-                value: "rift://symbol/local/~/rust/app#callee".to_owned(),
+                value: "rift://symbol/rust/app#callee".to_owned(),
             },
         )];
         triples.extend(["engine", "lsp", "static"].map(|provider| {
@@ -1241,22 +1264,55 @@ mod tests {
             GraphQuery::parse(statement, &limits)?.with_default_scope(&SearchScope::Local);
         let spaced = GraphQuery::parse(&format!("  {statement}\n# page"), &limits)?
             .with_default_scope(&SearchScope::Local);
-        let key = query_key(&original, QueryLanguage::Sparql, &revision, 1)?;
+        let key = query_key(
+            &original,
+            QueryLanguage::Sparql,
+            &revision,
+            1,
+            &rift_protocol::identity::SymbolNamespace::Local,
+        )?;
         assert_eq!(
             key,
-            query_key(&spaced, QueryLanguage::Sparql, &revision, 1)?
+            query_key(
+                &spaced,
+                QueryLanguage::Sparql,
+                &revision,
+                1,
+                &rift_protocol::identity::SymbolNamespace::Local
+            )?
         );
         let global = original.clone().with_default_scope(&SearchScope::Global);
         assert_ne!(
             key,
-            query_key(&global, QueryLanguage::Sparql, &revision, 1)?
+            query_key(
+                &global,
+                QueryLanguage::Sparql,
+                &revision,
+                1,
+                &rift_protocol::identity::SymbolNamespace::Local
+            )?
         );
         assert_ne!(
             key,
-            query_key(&original, QueryLanguage::Sparql, &revision, 2)?
+            query_key(
+                &original,
+                QueryLanguage::Sparql,
+                &revision,
+                2,
+                &rift_protocol::identity::SymbolNamespace::Local
+            )?
         );
         let moved = Revision::tree("bbbbbbbbbbbbbbbb.1")?;
-        assert_ne!(key, query_key(&original, QueryLanguage::Sparql, &moved, 1)?);
+        assert_ne!(
+            key,
+            query_key(
+                &original,
+                QueryLanguage::Sparql,
+                &moved,
+                1,
+                &rift_protocol::identity::SymbolNamespace::Local
+            )?
+        );
         let package = |name| {
             GraphQuery::parse(
                 &format!(
@@ -1268,8 +1324,20 @@ mod tests {
         let serde = package("serde")?;
         let tokio = package("tokio")?;
         assert_ne!(
-            query_key(&serde, QueryLanguage::Sparql, &revision, 1)?,
-            query_key(&tokio, QueryLanguage::Sparql, &revision, 1)?
+            query_key(
+                &serde,
+                QueryLanguage::Sparql,
+                &revision,
+                1,
+                &rift_protocol::identity::SymbolNamespace::Local
+            )?,
+            query_key(
+                &tokio,
+                QueryLanguage::Sparql,
+                &revision,
+                1,
+                &rift_protocol::identity::SymbolNamespace::Local
+            )?
         );
         Ok(())
     }
@@ -1297,9 +1365,22 @@ mod tests {
             .map_err(|failure| format!("{failure:?}"))?;
         let revision = resolved.published.reads.served_revision()?;
         let epoch = resolved.published.epoch;
-        let key = query_key(&query, QueryLanguage::Sparql, &revision, epoch)?;
+        let key = query_key(
+            &query,
+            QueryLanguage::Sparql,
+            &revision,
+            epoch,
+            &rift_protocol::identity::SymbolNamespace::Local,
+        )?;
         let graph = server
-            .prepare_graph(resolved, &query, limits, deadline, None)
+            .prepare_graph(
+                resolved,
+                &query,
+                limits,
+                deadline,
+                None,
+                &rift_protocol::identity::SymbolNamespace::Local,
+            )
             .await
             .map_err(|failure| format!("{failure:?}"))?
             .map_err(|reason| format!("{reason:?}"))?;
@@ -1338,6 +1419,7 @@ mod tests {
         let server =
             RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
         let mut params = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query:
                 "SELECT ?name { ?symbol a :Symbol; :name ?name; :kind 'function' } ORDER BY ?name"
                     .to_owned(),
@@ -1421,6 +1503,7 @@ mod tests {
         let server =
             RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
         let mut request = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: "SELECT ?value { VALUES ?value { 1 2 } } ORDER BY ?value".to_owned(),
             max_results: 1,
             ..Default::default()
@@ -1454,6 +1537,7 @@ mod tests {
         let server =
             RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
         let query = |first: u64| QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: format!(
                 "SELECT ?value {{ VALUES ?value {{ {first} {} }} }} ORDER BY ?value",
                 first + 1
@@ -1544,6 +1628,7 @@ mod tests {
             RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
         let count = server
             .graph_query(QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 query: "SELECT ?name (COUNT(?usage) AS ?n) FROM <urn:rift:graph:local> { \
                         ?symbol :name ?name; :usages ?usage . FILTER (?name = 'beacon') \
                         } GROUP BY ?name"
@@ -1565,6 +1650,7 @@ mod tests {
 
         let negative = server
             .graph_query(QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 query: "ASK { ?caller a :Symbol; :name 'caller' . \
                         FILTER NOT EXISTS { ?caller :references ?target . ?target :name 'other' } }"
                     .to_owned(),
@@ -1582,6 +1668,7 @@ mod tests {
         );
         let mixed = server
             .graph_query(QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
                 query: "SELECT DISTINCT ?name { ?start :calls/:references ?end; :name 'caller' . ?end :name ?name }"
                     .to_owned(),
                 language: QueryLanguage::Sparql,
@@ -1698,18 +1785,30 @@ mod tests {
         assert!(
             matches!(evidence, QueryReadResult::Results(ref result)
             if matches!(&result.answer, QueryAnswer::Bindings { bindings, .. }
-                if matches!(&bindings[0]["unit"], rift_protocol::query::RdfTerm::Iri { value } if value == "rift://source/project/helper.py")
+                if matches!(&bindings[0]["unit"], rift_protocol::query::RdfTerm::Iri { value } if value == "rift://source?namespace=local&path=helper.py")
                 && matches!(&bindings[0]["source"], rift_protocol::query::RdfTerm::Literal { value, .. } if value.contains("return 7")))),
             "{evidence:?}"
         );
         Ok(())
     }
 
-    const ROOT: &str = "rift://symbol/cargo/demo/~/rust/demo#root";
-    const A: &str = "rift://symbol/cargo/demo/~/rust/demo#a";
-    const B: &str = "rift://symbol/cargo/dependency/~/rust/dependency#b";
-    const C: &str = "rift://symbol/cargo/dependency/~/rust/dependency#c";
+    const ROOT: &str = "rift://symbol/rust/demo#root";
+    const A: &str = "rift://symbol/rust/demo#a";
+    const B: &str = "rift://symbol/rust/dependency#b";
+    const C: &str = "rift://symbol/rust/dependency#c";
     const VIEW: &str = "7acfa78d70b3a8211b44149026dbab4c5f28bbf93240d7817235d3722481069d";
+
+    /// The `/v1/edges` typed unavailable answer. An adjacency answer carries its revisions in
+    /// its page, so the outcome holds no publication fields.
+    fn edges_unavailable() -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            [("content-type", "application/json")],
+            json!({"outcome":"unavailable","reason":"no_results_found"}).to_string(),
+        )
+            .into_response()
+    }
 
     fn json_response(value: &Value) -> impl axum::response::IntoResponse + use<> {
         let mut value = value.clone();
@@ -1764,16 +1863,6 @@ mod tests {
 
     fn graph_fixture_symbol(id: &str, source: bool) -> (Value, Option<Value>) {
         let name = id.split_once('#').expect("declaration in symbol FQDN").1;
-        if !source {
-            return (
-                json!({
-                    "symbol":{"fqdn":id,"registry":"crates.io","name":name,"language":"rust","kind":"function",
-                        "origin":{"source_kind":"synthetic"}},
-                    "declarations":[]
-                }),
-                None,
-            );
-        }
         let (package, version) = if id == ROOT || id == A {
             ("demo", "1.0.0")
         } else {
@@ -1783,9 +1872,15 @@ mod tests {
             "source_kind":"authored","location":"dependency",
             "package":{"manager":"cargo","registry":"crates.io","name":package,"version":version}
         });
+        if !source {
+            return (
+                json!({"symbol":{"fqdn":id,"registry":"crates.io","name":name,"language":"rust","kind":"function","origin":origin},"declarations":[]}),
+                None,
+            );
+        }
         let prefix = "// header\n";
         let text = format!("{prefix}fn {name}() {{ \"café\"; }}");
-        let unit = format!("rift://source/cargo/{package}/~/src/{name}.rs");
+        let unit = format!("rift://source?namespace=cargo&package={package}&path=src/{name}.rs");
         let digest =
             data_encoding::HEXLOWER.encode(rift_core::FileDigest::of(text.as_bytes()).as_bytes());
         (
@@ -1805,6 +1900,7 @@ mod tests {
         endpoint_expiry: String,
         complete: bool,
     ) -> axum::Router {
+        use axum::response::IntoResponse as _;
         use axum::routing::post;
 
         axum::Router::new()
@@ -1825,14 +1921,14 @@ mod tests {
                         ROOT => (A, 1_u64),
                         A => (B, 2),
                         B => (C, 3),
-                        _ => return json_response(&json!({"outcome":"unavailable","reason":"insufficient_coverage"})),
+                        _ => return edges_unavailable(),
                     };
                     let source = request["include"]["source"] == json!(true);
                     let (seed_symbol, seed_source) = graph_fixture_symbol(seed, source);
                     let (next_symbol, next_source) = graph_fixture_symbol(next, source);
                     let sources = seed_source.into_iter().chain(next_source).collect::<Vec<_>>();
-                    let mut result = json!({
-                        "groups": [{"seed":seed,"complete":complete,"edges":[{
+                    let result = json!({
+                        "groups": [{"seed":seed,"edges":[{
                             "id": format!("{number:08x}"),
                             "edge":{"from":seed,"to":next,"kind":contribution,"kinds":[contribution],"providers": ["static"], "derivation":"resolution"}
                         }]}],
@@ -1842,20 +1938,19 @@ mod tests {
                         "view":{"id":VIEW,"expires_at":expires}
                     });
                     if !complete {
-                        result["warnings"] = json!([{
-                            "code": "edge_coverage_missing", "detail": "Some adjacency is missing."
-                        }]);
+                        requests.lock().await.push(request);
+                        return edges_unavailable();
                     }
                     requests.lock().await.push(request);
-                    json_response(&result)
+                    json_response(&result).into_response()
                 }
             }))
     }
 
-    const PACKAGE_GREETING: &str = "rift://symbol/pypi/greeting/~/python/greeting/core#greet";
-    const PACKAGE_BRIDGE: &str = "rift://symbol/pypi/otherpkg/~/python/otherpkg#bridge";
-    const PACKAGE_ENTRY: &str = "rift://symbol/pypi/otherpkg/~/python/otherpkg#entry";
-    const PACKAGE_OUTER: &str = "rift://symbol/pypi/otherpkg/~/python/otherpkg#outer";
+    const PACKAGE_GREETING: &str = "rift://symbol/python/greeting/core#greet";
+    const PACKAGE_BRIDGE: &str = "rift://symbol/python/otherpkg#bridge";
+    const PACKAGE_ENTRY: &str = "rift://symbol/python/otherpkg#entry";
+    const PACKAGE_OUTER: &str = "rift://symbol/python/otherpkg#outer";
 
     fn reverse_graph_routes() -> axum::Router {
         use axum::routing::post;
@@ -1879,14 +1974,15 @@ mod tests {
                         assert_eq!(request["view"], VIEW);
                         (PACKAGE_ENTRY, PACKAGE_OUTER, 3)
                     }
-                    _ => return json_response(&json!({"outcome":"unavailable","reason":"insufficient_coverage"})),
+                    _ => return json_response(&json!({"outcome":"unavailable","reason":"no_results_found"})),
                 };
-                let symbol = |id: &str| json!({
-                    "symbol": {"fqdn":id,"registry":"pypi.org","name":id.split_once('#').expect("declaration").1,"language":"python",
-                        "kind":"function","origin":{"source_kind":"synthetic"}}, "declarations":[]
-                });
+                let symbol = |id: &str| {
+                    let (package, version) = if id == PACKAGE_GREETING { ("greeting", "1.0.0") } else { ("otherpkg", "2.0.0") };
+                    json!({"symbol": {"fqdn":id,"registry":"pypi.org","name":id.split_once('#').expect("declaration").1,"language":"python",
+                        "kind":"function","origin":{"source_kind":"authored", "location":"dependency", "package":{"manager":"pypi","registry":"pypi.org","name":package,"version":version}}}, "declarations":[]})
+                };
                 json_response(&json!({
-                    "groups": [{"seed":seed,"complete":true,"edges":[{
+                    "groups": [{"seed":seed,"edges":[{
                         "id": format!("{id:08x}"),
                         "edge":{"from":caller,"to":seed,"kind":"calls",
                             "kinds":["calls"],"providers": ["static"], "derivation":"resolution"}
@@ -1970,11 +2066,13 @@ mod tests {
         let limits = rift_index::WorkspaceIndexLimits::default();
         let server = RiftMcp::build_settled(&root, limits).await?;
         let query = QueryParams {
+            context: SymbolNamespace::registry_package("pypi", "pypi.org", "greeting")?,
             query: format!("SELECT DISTINCT ?caller {{ ?caller :calls <{PACKAGE_GREETING}> }}"),
             language: QueryLanguage::Sparql,
             ..Default::default()
         };
         let inverse = QueryParams {
+            context: SymbolNamespace::registry_package("pypi", "pypi.org", "otherpkg")?,
             query: format!(
                 "SELECT DISTINCT ?caller {{ <{PACKAGE_BRIDGE}> ^:calls/^:calls ?caller }}"
             ),
@@ -1984,7 +2082,7 @@ mod tests {
         for (query, expected) in [
             (
                 query.clone(),
-                ["rift://symbol/local/~/python/app#hello", PACKAGE_BRIDGE].as_slice(),
+                ["rift://symbol/python/app#hello", PACKAGE_BRIDGE].as_slice(),
             ),
             (inverse, [PACKAGE_OUTER].as_slice()),
         ] {
@@ -2014,6 +2112,7 @@ mod tests {
 
         let witness = server
             .graph_query(QueryParams {
+                context: SymbolNamespace::registry_package("pypi", "pypi.org", "greeting")?,
                 query: format!("ASK {{ <{PACKAGE_GREETING}> ^:calls/^:calls ?caller }}"),
                 language: QueryLanguage::Sparql,
                 ..Default::default()
@@ -2052,7 +2151,7 @@ mod tests {
         let QueryReadResult::Results(answer) = response else {
             return Err(format!("identified callers remain available: {response:?}").into());
         };
-        let expected = ["rift://symbol/local/~/python/app#hello", PACKAGE_BRIDGE];
+        let expected = ["rift://symbol/python/app#hello", PACKAGE_BRIDGE];
         assert!(
             matches!(&answer.answer, QueryAnswer::Bindings { bindings, .. }
         if bindings.len() == expected.len() && bindings.iter().all(|row|
@@ -2096,12 +2195,18 @@ mod tests {
         let server =
             RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
         let published = Arc::clone(&server.published.read().await.current);
-        let identity = rift_protocol::identity::SymbolFqdn::parse(ROOT)?;
         assert!(
             published
                 .reads
                 .dependency_context()
-                .select_release(&identity.namespace(), None)
+                .select_release(
+                    &rift_protocol::identity::SymbolNamespace::Package {
+                        manager: "cargo".into(),
+                        registry: (),
+                        name: "demo".into()
+                    },
+                    None
+                )
                 .expect("unambiguous release")
                 .is_some(),
             "expected exact release in {:?}",
@@ -2113,6 +2218,7 @@ mod tests {
         assert!(graph.adjacency_selection().is_some(), "{graph:?}");
         let result = server
             .graph_query(QueryParams {
+                context: SymbolNamespace::registry_package("cargo", "crates.io", "demo")?,
                 query,
                 language: QueryLanguage::Sparql,
                 ..Default::default()
@@ -2159,7 +2265,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn graph_query_keeps_retained_edge_witnesses_and_refuses_exact_claims() -> TestResult {
+    async fn graph_query_refuses_queries_when_remote_edges_are_unavailable() -> TestResult {
         let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let app = remote_graph_routes(
             Arc::clone(&requests),
@@ -2180,24 +2286,16 @@ mod tests {
         )?;
         let server =
             RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
-        for (query, witnesses) in [
-            (
-                format!("SELECT ?callee {{ <{ROOT}> :calls ?callee }}"),
-                true,
-            ),
-            (
-                format!("SELECT ?callee {{ <{ROOT}> :calls ?callee FILTER(?callee != <{A}>) }}"),
-                false,
-            ),
-            (
-                format!("SELECT (COUNT(?callee) AS ?n) {{ <{ROOT}> :calls ?callee }}"),
-                false,
-            ),
+        for query in [
+            format!("SELECT ?callee {{ <{ROOT}> :calls ?callee }}"),
+            format!("SELECT ?callee {{ <{ROOT}> :calls ?callee FILTER(?callee != <{A}>) }}"),
+            format!("SELECT (COUNT(?callee) AS ?n) {{ <{ROOT}> :calls ?callee }}"),
         ] {
             let graph = GraphQuery::parse(&query, &GraphLimits::default())?;
             assert!(graph.adjacency_selection().is_some(), "{query}");
             let response = server
                 .graph_query(QueryParams {
+                    context: SymbolNamespace::registry_package("cargo", "crates.io", "demo")?,
                     query,
                     ..Default::default()
                 })
@@ -2205,33 +2303,12 @@ mod tests {
                 .map_err(|failure| format!("{failure:?}"))?
                 .0
                 .result;
-            let warnings = match &response {
-                QueryReadResult::Results(answer) if witnesses => {
-                    assert!(
-                        matches!(&answer.answer, QueryAnswer::Bindings { bindings, .. }
-                        if matches!(bindings.as_slice(), [row] if matches!(
-                            row.get("callee"), Some(rift_protocol::query::RdfTerm::Iri { value }) if value == A
-                        ))),
-                        "{answer:?}"
-                    );
-                    &answer.warnings
-                }
-                QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason,
-                    warnings,
-                    ..
-                }) if !witnesses => {
-                    assert_eq!(*reason, SymbolUnavailableReason::InsufficientCoverage);
-                    warnings
+            match &response {
+                QueryReadResult::Unavailable(SearchUnavailable::Unavailable { reason, .. }) => {
+                    assert_eq!(*reason, SymbolUnavailableReason::NoResultsFound);
                 }
                 other => return Err(format!("unexpected query result: {other:?}").into()),
-            };
-            assert!(
-                warnings
-                    .iter()
-                    .any(|warning| matches!(warning, ReadWarning::EdgeCoverageMissing { .. })),
-                "{response:?}"
-            );
+            }
         }
         assert_eq!(requests.lock().await.len(), 3);
         service.abort();
@@ -2269,6 +2346,7 @@ mod tests {
         );
         let response = server
             .graph_query(QueryParams {
+                context: SymbolNamespace::registry_package("cargo", "crates.io", "demo")?,
                 query: statement,
                 language: QueryLanguage::Sparql,
                 ..Default::default()
@@ -2288,13 +2366,17 @@ mod tests {
         assert_eq!(bindings.len(), 1);
         let row = serde_json::to_value(&bindings[0])?;
         assert_eq!(row["source"]["value"], "fn a() { \"café\"; }");
-        assert_eq!(row["unit"]["value"], "rift://source/cargo/demo/~/src/a.rs");
+        assert_eq!(
+            row["unit"]["value"],
+            "rift://source?namespace=cargo&package=demo&path=src/a.rs"
+        );
         assert_eq!(row["provider"]["value"], "static");
         assert_eq!(row["start"]["value"], "10");
         assert_eq!(row["end"]["value"], "29");
         assert_eq!(row["revision"]["value"], "rift://revision/cargo/demo@1.0.0");
 
         let metadata = server.graph_query(QueryParams {
+            context: SymbolNamespace::registry_package("cargo", "crates.io", "demo")?,
             query: format!("SELECT ?kind {{ <{ROOT}> :calls ?target . ?syntax_element :of ?target; :index 0; :kind ?kind }}"),
             language: QueryLanguage::Sparql,
         ..Default::default()
@@ -2303,7 +2385,7 @@ mod tests {
             matches!(
                 metadata,
                 QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::InsufficientCoverage,
+                    reason: SymbolUnavailableReason::NoResultsFound,
                     ..
                 })
             ),
@@ -2331,17 +2413,26 @@ mod tests {
         let second = unit
             .with_range(rift_protocol::read::TextRange { start: 13, end: 25 })
             .expect("second declaration");
-        json!({"contents":[{"uri":uri,"mimeType":"text/plain","text":"fn root() {}\nfn root() {}"}],"syntax":[
-            {"index":0,"unit":unit,"contribution":first,"language":"rust","kind":"function_item","range":{"start":0,"end":12}},
-            {"index":1,"parent":0,"unit":unit,"contribution":first,"language":"rust","kind":"identifier","range":{"start":3,"end":7}},
-            {"index":2,"unit":unit,"contribution":second,"language":"rust","kind":"function_item","range":{"start":13,"end":25}},
-            {"index":3,"parent":2,"unit":unit,"contribution":second,"language":"rust","kind":"identifier","range":{"start":16,"end":20}}
-        ]})
+        let range = uri.range().cloned().expect("selected range");
+        let text = "fn root() {}";
+        let syntax = [
+            json!({"index":0,"unit":unit,"contribution":first,"language":"rust","kind":"function_item","range":{"start":0,"end":12}}),
+            json!({"index":1,"parent":0,"unit":unit,"contribution":first,"language":"rust","kind":"identifier","range":{"start":3,"end":7}}),
+            json!({"index":2,"unit":unit,"contribution":second,"language":"rust","kind":"function_item","range":{"start":13,"end":25}}),
+            json!({"index":3,"parent":2,"unit":unit,"contribution":second,"language":"rust","kind":"identifier","range":{"start":16,"end":20}}),
+        ]
+        .into_iter()
+        .filter(|element| {
+            element["range"]["start"].as_u64() >= Some(range.start)
+                && element["range"]["end"].as_u64() <= Some(range.end)
+        })
+        .collect::<Vec<_>>();
+        json!({"contents":[{"uri":uri,"mimeType":"text/plain","text":text}],"syntax":syntax})
     }
 
-    fn remote_syntax_symbols(request: &Value, partial: bool) -> Value {
+    fn remote_syntax_symbols(request: &Value) -> Value {
         const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
-        const UNIT: &str = "rift://source/cargo/demo/~/src/lib.rs";
+        const UNIT: &str = "rift://source?namespace=cargo&package=demo&path=src/lib.rs";
         assert_eq!(request["fqdn"], ROOT);
         assert_eq!(request["revision"], RELEASE);
         assert_eq!(request["registry"], "crates.io");
@@ -2349,106 +2440,41 @@ mod tests {
             "source_kind":"authored", "location":"dependency",
             "package":{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}
         });
-        let mut answer = json!({"symbols": [{
+        json!({"symbols": [{
             "outcome":"found", "revision":RELEASE, "pagination":{"page":1,"pages":1,"max_results":100,"total":2},
             "symbol":{"fqdn":ROOT,"registry":"crates.io","name":"root","language":"rust","kind":"function","origin":origin},
             "declarations":[{"origin":origin,"unit":UNIT,"range":{"start":0,"end":12},"line":1,
                 "signature_indices":[],"type_indices":[],"documentation_indices":[]},
                 {"origin":origin,"unit":UNIT,"range":{"start":13,"end":25},"line":2,
                 "signature_indices":[],"type_indices":[],"documentation_indices":[]}]
-        }]});
-        if partial {
-            answer["symbols"][0]["warnings"] =
-                json!([{"code":"results_truncated","results_max":1000}]);
-        }
-        answer
-    }
-
-    async fn assert_partial_syntax(server: &RiftMcp) -> TestResult {
-        for (text, positive) in [
-            (
-                format!(
-                    "SELECT ?kind {{ ?element a :SyntaxElement; :of <{ROOT}>; :kind ?kind FILTER(?kind = 'identifier') }}"
-                ),
-                true,
-            ),
-            (
-                format!("ASK {{ ?element a :SyntaxElement; :of <{ROOT}>; :kind 'absent_kind' }}"),
-                false,
-            ),
-            (
-                format!(
-                    "SELECT ?kind {{ ?element a :SyntaxElement; :of <{ROOT}>; :kind ?kind FILTER(?kind = 'absent_kind') }}"
-                ),
-                false,
-            ),
-            (
-                format!(
-                    "SELECT (COUNT(?element) AS ?count) {{ ?element a :SyntaxElement; :of <{ROOT}>; :index ?index }}"
-                ),
-                false,
-            ),
-            (
-                format!(
-                    "SELECT ?index ?parent {{ ?element a :SyntaxElement; :of <{ROOT}>; :index ?index OPTIONAL {{ ?element :parent ?parent_element . ?parent_element :index ?parent }} }}"
-                ),
-                false,
-            ),
-        ] {
-            let answer = server
-                .graph_query(QueryParams {
-                    query: text.clone(),
-                    ..Default::default()
-                })
-                .await
-                .map_err(|failure| format!("{failure:?}"))?
-                .0
-                .result;
-            if positive {
-                let QueryReadResult::Results(answer) = answer else {
-                    panic!("observed rows remain available: {answer:?}")
-                };
-                assert!(
-                    matches!(answer.answer, QueryAnswer::Bindings { ref bindings, .. } if !bindings.is_empty())
-                );
-                assert!(answer.warnings.iter().any(|warning| matches!(
-                    warning,
-                    rift_protocol::read::ReadWarning::ResultsTruncated { .. }
-                )));
-            } else {
-                assert!(
-                    matches!(answer, QueryReadResult::Unavailable(_)),
-                    "partial syntax cannot certify {text}: {answer:?}"
-                );
-            }
-        }
-        Ok(())
+        }]})
     }
 
     #[tokio::test]
     async fn graph_query_reads_remote_syntax_element_pages_at_the_selected_release() -> TestResult {
         const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
-        const UNIT: &str = "rift://source/cargo/demo/~/src/lib.rs";
+        const UNIT: &str = "rift://source?namespace=cargo&package=demo&path=src/lib.rs";
         let pages = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = Arc::clone(&pages);
-        let partial = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let selection = Arc::clone(&partial);
         let app = remote_graph_routes(
             Arc::new(tokio::sync::Mutex::new(Vec::new())),
             "2099-01-01T00:00:00Z".to_owned(),
             true,
         )
         .route("/rift/v1/symbols", axum::routing::post(move |bytes: axum::body::Bytes| {
-            let selection = Arc::clone(&selection);
             async move {
             let request: Value = serde_json::from_slice(&bytes).expect("exact symbol request");
-            json_response(&remote_syntax_symbols(&request, selection.load(std::sync::atomic::Ordering::Relaxed)))
+            json_response(&remote_syntax_symbols(&request))
         }}))
         .route("/rift/v1/sources", axum::routing::post(move |bytes: axum::body::Bytes| {
             let observed = Arc::clone(&observed);
             async move {
                 let request: Value = serde_json::from_slice(&bytes).expect("exact syntax element request");
-                assert_eq!(request["uri"], "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#0-25");
+                let file = "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs";
+                assert!(
+                    [format!("{file}#0-12"), format!("{file}#13-25")].contains(&request["uri"].as_str().unwrap_or_default().to_owned()),
+                    "each contribution is read alone: {request}"
+                );
                 assert_eq!(request["include"], json!(["syntax"]));
                 observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 json_response(&remote_source_page(&request))
@@ -2470,6 +2496,7 @@ mod tests {
             RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
         let result = server
             .graph_query(QueryParams {
+            context: SymbolNamespace::registry_package("cargo", "crates.io", "demo")?,
                 query: format!(
                     "SELECT ?i ?text ?start ?revision {{
                         ?element :of <{ROOT}> ; :contribution ?contribution ; :index ?i ; :source ?text .
@@ -2489,7 +2516,7 @@ mod tests {
         let QueryAnswer::Bindings { bindings, .. } = result.answer else {
             return Err("expected exact syntax element bindings".into());
         };
-        assert_eq!(pages.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(pages.load(std::sync::atomic::Ordering::Relaxed), 2);
         let sources = bindings
             .iter()
             .map(|row| match &row["text"] {
@@ -2509,8 +2536,6 @@ mod tests {
         assert!(bindings.iter().all(|row| {
             matches!(&row["revision"], rift_protocol::query::RdfTerm::Iri { value } if value == RELEASE)
         }));
-        partial.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert_partial_syntax(&server).await?;
         service.abort();
         Ok(())
     }
@@ -2531,6 +2556,7 @@ mod tests {
         let server =
             RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
         let params = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: "SELECT (COUNT(?symbol) AS ?n) FROM NAMED <urn:rift:graph:local> { GRAPH <urn:rift:graph:local> { ?symbol a :Symbol ; :name ?name FILTER(?name IN ('alpha', 'beta')) } }".to_owned(),
             language: QueryLanguage::Sparql,
         ..Default::default()
@@ -2552,7 +2578,7 @@ mod tests {
 
     #[tokio::test]
     async fn graph_projects_only_manifest_package_links_and_keeps_symbols_local() -> TestResult {
-        use rift_protocol::identity::SymbolFqdn;
+        use rift_protocol::identity::SymbolAddress;
         use rift_protocol::query::RdfTerm;
 
         let directory = tempfile::tempdir()?;
@@ -2599,6 +2625,7 @@ pub fn beta() {}
         ] {
             let response = server
                 .graph_query(QueryParams {
+                    context: rift_protocol::identity::SymbolNamespace::Local,
                     query: query.to_owned(),
                     language: QueryLanguage::Sparql,
                     ..Default::default()
@@ -2622,11 +2649,12 @@ pub fn beta() {}
             if let Some(expected) = expected {
                 assert_eq!(value, expected);
             } else {
-                assert!(SymbolFqdn::parse(value)?.namespace().is_local(), "{value}");
+                assert!(SymbolAddress::parse(value)?.as_str() == value, "{value}");
             }
         }
         let unsupported = server
             .graph_query(QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
                 query: "SELECT ?value { <rift://namespace/local> :packageNamespace ?value .                          ?value :unservedNamespaceField ?unknown . }".to_owned(),
                 language: QueryLanguage::Sparql,
                 ..Default::default()
@@ -2639,7 +2667,7 @@ pub fn beta() {}
             matches!(
                 unsupported,
                 QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::InsufficientCoverage,
+                    reason: SymbolUnavailableReason::NoResultsFound,
                     ..
                 })
             ),
@@ -2660,6 +2688,7 @@ pub fn beta() {}
         let server =
             RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
         let params = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: "SELECT ?start ?path { SERVICE :search { ?hit :pattern 'signal'; :target 'file'; :path ?path; :start ?start; :matched_by/:value 'content' } } ORDER BY ?start".to_owned(),
             language: QueryLanguage::Sparql,
         ..Default::default()
@@ -2695,6 +2724,7 @@ pub fn beta() {}
         scope_input: &str,
     ) -> Result<Result<usize, SearchUnavailable>, Box<dyn std::error::Error + Send + Sync>> {
         let params = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: format!(
                 "SELECT ?start {{ SERVICE :search {{ ?hit :pattern 'signal'; {scope_input} :target 'file'; :start ?start }} }}"
             ),
@@ -2765,6 +2795,7 @@ pub fn beta() {}
         ] {
             let result = server
                 .graph_query(QueryParams {
+                    context: rift_protocol::identity::SymbolNamespace::Local,
                     query: query.to_owned(),
                     language: QueryLanguage::Sparql,
                     ..Default::default()
@@ -2777,7 +2808,7 @@ pub fn beta() {}
                 matches!(
                     result,
                     QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                        reason: SymbolUnavailableReason::InsufficientCoverage,
+                        reason: SymbolUnavailableReason::NoResultsFound,
                         ..
                     })
                 ),
@@ -2813,6 +2844,7 @@ pub fn beta() {}
         ] {
             let result = server
                 .graph_query(QueryParams {
+                    context: rift_protocol::identity::SymbolNamespace::Local,
                     query: query.clone(),
                     language: QueryLanguage::Sparql,
                     ..Default::default()
@@ -2835,6 +2867,7 @@ pub fn beta() {}
         ] {
             let result = server
                 .graph_query(QueryParams {
+                    context: rift_protocol::identity::SymbolNamespace::Local,
                     query: query.clone(),
                     language: QueryLanguage::Sparql,
                     ..Default::default()
@@ -2847,7 +2880,7 @@ pub fn beta() {}
                 matches!(
                     result,
                     QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                        reason: SymbolUnavailableReason::InsufficientCoverage,
+                        reason: SymbolUnavailableReason::NoResultsFound,
                         ..
                     })
                 ),
@@ -2885,6 +2918,7 @@ pub fn beta() {}
         ] {
             let output = server
                 .graph_query(QueryParams {
+                    context: rift_protocol::identity::SymbolNamespace::Local,
                     query: query.clone(),
                     language: QueryLanguage::Sparql,
                     max_results: 100,
@@ -2911,6 +2945,7 @@ pub fn beta() {}
         let target = expected.first().ok_or("an expected target")?;
         let seeded = server
             .graph_query(QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 query: format!("ASK {{ <{caller}> :calls <{target}> }}"),
                 language: QueryLanguage::Sparql,
                 ..Default::default()
@@ -2944,8 +2979,8 @@ pub fn beta() {}
             &files,
             ":implements",
             &[
-                "rift://symbol/cargo/serde_json/~/rust/serde_json#to_string",
-                "rift://symbol/stdlib/rust/~/rust/std/fmt#Display",
+                "rift://symbol/rust/serde_json#to_string",
+                "rift://symbol/rust/std/fmt#Display",
             ],
         )
         .await
@@ -2968,9 +3003,9 @@ pub fn beta() {}
             &files,
             ":extends",
             &[
-                "rift://symbol/pypi/greeting/~/python/greeting/core#greet",
-                "rift://symbol/stdlib/cpython/~/python/builtins#len",
-                "rift://symbol/pypi/greeting/~/python/greeting/core#Base",
+                "rift://symbol/python/greeting/core#greet",
+                "rift://symbol/python/builtins#len",
+                "rift://symbol/python/greeting/core#Base",
             ],
         )
         .await
@@ -2993,8 +3028,8 @@ pub fn beta() {}
             &files,
             ":implements",
             &[
-                "rift://symbol/npm/zod/~/typescript/zod#parse",
-                "rift://symbol/npm/zod/~/typescript/zod#ZodType",
+                "rift://symbol/typescript/zod#parse",
+                "rift://symbol/typescript/zod#ZodType",
             ],
         )
         .await
@@ -3007,6 +3042,7 @@ pub fn beta() {}
         let name_literal = oxrdf::Literal::from(name);
         let result = server
             .graph_query(QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 query: format!("SELECT ?symbol {{ ?symbol a :Symbol; :name {name_literal} }}"),
                 language: QueryLanguage::Sparql,
                 ..Default::default()

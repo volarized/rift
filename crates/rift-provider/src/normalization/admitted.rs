@@ -182,7 +182,7 @@ impl Layout {
                     && !self.moved_units.contains(shared.unit)
                     && shared.anchors.is_none_or(|(min, max)| {
                         changed_anchors
-                            .range::<&rift_protocol::identity::SymbolFqdn, _>(min..=max)
+                            .range::<&rift_protocol::identity::SymbolAddress, _>(min..=max)
                             .next()
                             .is_none()
                     })

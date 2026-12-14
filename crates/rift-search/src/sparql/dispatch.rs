@@ -2,7 +2,7 @@
 
 use oxrdf::NamedNode;
 use rift_error::{RiftError, errors};
-use rift_protocol::read::SymbolFqdn;
+use rift_protocol::read::SymbolAddress;
 use spargebra::Query;
 use spargebra::algebra::{AggregateExpression, Expression, OrderExpression, QueryExpression};
 use spargebra::term::{TermPattern, TriplePattern};
@@ -15,7 +15,7 @@ impl GraphQuery {
     /// # Errors
     ///
     /// Refuses unbound selections, explicit local datasets and expressions inspecting identity.
-    pub fn dispatched_syntax(&self, local: &SymbolFqdn) -> Result<String, RiftError> {
+    pub fn dispatched_syntax(&self, local: &SymbolAddress) -> Result<String, RiftError> {
         let Some(SymbolSelection::Identified(seed)) = self
             .syntax_element_selection()
             .map(|selection| selection.symbols)
@@ -25,7 +25,7 @@ impl GraphQuery {
         if self.names_local_graph() {
             return Err(dispatch_failure());
         }
-        let selected = SymbolFqdn::parse(seed)?;
+        let selected = SymbolAddress::parse(seed)?;
         let replacement = NamedNode::new(local.as_str().to_owned()).map_err(|error| {
             errors::search::query_syntax_invalid()
                 .detail(error.to_string())
@@ -44,7 +44,7 @@ impl GraphQuery {
     /// # Errors
     ///
     /// Returns a query feature error when the expression has no provable adjacency seed.
-    pub fn dispatched_adjacency(&self, local: &SymbolFqdn) -> Result<String, RiftError> {
+    pub fn dispatched_adjacency(&self, local: &SymbolAddress) -> Result<String, RiftError> {
         let selected = self.adjacency_selection().ok_or_else(dispatch_failure)?;
         let replacement = NamedNode::new(local.as_str().to_owned()).map_err(|error| {
             errors::search::query_syntax_invalid()
@@ -104,7 +104,7 @@ impl GraphQuery {
 
 fn dispatch_syntax_pattern(
     root: &mut QueryExpression,
-    selected: &SymbolFqdn,
+    selected: &SymbolAddress,
     replacement: &NamedNode,
 ) -> Result<(), RiftError> {
     let mut pending = vec![root];
@@ -140,7 +140,7 @@ fn dispatch_syntax_pattern(
     Ok(())
 }
 
-fn replace_patterns(patterns: &mut [TriplePattern], selected: &SymbolFqdn, local: &NamedNode) {
+fn replace_patterns(patterns: &mut [TriplePattern], selected: &SymbolAddress, local: &NamedNode) {
     for triple in patterns {
         replace(&mut triple.subject, selected, local);
         replace(&mut triple.object, selected, local);
@@ -155,7 +155,7 @@ fn variable_order(order: &OrderExpression) -> bool {
     )
 }
 
-fn replace(term: &mut TermPattern, selected: &SymbolFqdn, local: &NamedNode) {
+fn replace(term: &mut TermPattern, selected: &SymbolAddress, local: &NamedNode) {
     if let TermPattern::NamedNode(syntax_element) = term
         && syntax_element.as_str() == selected.as_str()
     {
@@ -177,40 +177,38 @@ mod tests {
     #[test]
     fn syntax_dispatch_keeps_public_projection_and_selects_local_declarations()
     -> Result<(), Box<dyn std::error::Error>> {
-        let local = SymbolFqdn::parse("rift://symbol/local/~/rust/app#beacon")?;
-        for owner in ["local:docs", "local@sample", "local@sample:docs"] {
-            let public = format!("rift://symbol/{owner}/~/rust/app#beacon");
-            let statement = format!(
-                "SELECT (<{public}> AS ?symbol) ?index ?kind ?source ?parent {{ \
-                 ?element a :SyntaxElement; :of <{public}>; :index ?index; :kind ?kind; :source ?source \
-                 OPTIONAL {{ ?element :parent ?enclosing . ?enclosing :index ?parent }} \
-                 }} ORDER BY ?index"
-            );
-            let original = GraphQuery::parse(&statement, &GraphLimits::default())?;
-            let dispatched = original.dispatched_syntax(&local)?;
-            let parsed = GraphQuery::parse(&dispatched, &GraphLimits::default())?;
-            assert_eq!(
-                parsed
-                    .syntax_element_selection()
-                    .map(|selection| selection.symbols),
-                Some(SymbolSelection::Identified(local.as_str()))
-            );
-            assert!(dispatched.contains(&format!("(<{public}> AS ?symbol)")));
-            assert_eq!(
-                original
-                    .syntax_element_selection()
-                    .map(|selection| selection.symbols),
-                Some(SymbolSelection::Identified(public.as_str()))
-            );
-        }
+        let local = SymbolAddress::parse("rift://symbol/rust/app#beacon")?;
+        let public = "rift://symbol/rust/app#beacon";
+        let statement = format!(
+            "SELECT (<{public}> AS ?symbol) ?index ?kind ?source ?parent {{ \
+             ?element a :SyntaxElement; :of <{public}>; :index ?index; :kind ?kind; :source ?source \
+             OPTIONAL {{ ?element :parent ?enclosing . ?enclosing :index ?parent }} \
+             }} ORDER BY ?index"
+        );
+        let original = GraphQuery::parse(&statement, &GraphLimits::default())?;
+        let dispatched = original.dispatched_syntax(&local)?;
+        let parsed = GraphQuery::parse(&dispatched, &GraphLimits::default())?;
+        assert_eq!(
+            parsed
+                .syntax_element_selection()
+                .map(|selection| selection.symbols),
+            Some(SymbolSelection::Identified(local.as_str()))
+        );
+        assert!(dispatched.contains(&format!("(<{public}> AS ?symbol)")));
+        assert_eq!(
+            original
+                .syntax_element_selection()
+                .map(|selection| selection.symbols),
+            Some(SymbolSelection::Identified(public))
+        );
         Ok(())
     }
 
     #[test]
     fn syntax_dispatch_refuses_unselected_and_identity_dependent_patterns()
     -> Result<(), Box<dyn std::error::Error>> {
-        let public = "rift://symbol/local@sample:docs/~/rust/app#beacon";
-        let local = SymbolFqdn::parse("rift://symbol/local/~/rust/app#beacon")?;
+        let public = "rift://symbol/rust/app#beacon";
+        let local = SymbolAddress::parse("rift://symbol/rust/app#beacon")?;
         let exact = format!("?element a :SyntaxElement; :of <{public}>; :index ?index");
         for statement in [
             "SELECT ?index { ?element a :SyntaxElement; :of ?symbol; :index ?index }".to_owned(),
@@ -234,8 +232,8 @@ mod tests {
 
     #[test]
     fn dispatch_refuses_expressions_that_can_observe_backend_identity() {
-        let public = "rift://symbol/local:docs/~/rust/beacon";
-        let local = SymbolFqdn::parse("rift://symbol/local/~/rust/beacon").expect("local identity");
+        let public = "rift://symbol/rust/beacon";
+        let local = SymbolAddress::parse("rift://symbol/rust/beacon").expect("local identity");
         let statement = format!(
             "SELECT ?caller {{ ?caller :references <{public}> }} ORDER BY CONTAINS(STR(?caller), 'local:docs')"
         );
@@ -246,8 +244,8 @@ mod tests {
 
     #[test]
     fn dispatch_changes_only_the_anchor_iri() {
-        let public = "rift://symbol/local:docs/~/rust/beacon";
-        let local = SymbolFqdn::parse("rift://symbol/local/~/rust/beacon").expect("local identity");
+        let public = "rift://symbol/rust/beacon";
+        let local = SymbolAddress::parse("rift://symbol/rust/beacon").expect("local identity");
         let statement = format!("SELECT ?caller {{ ?caller :references <{public}> }}");
         let original = GraphQuery::parse(&statement, &GraphLimits::default()).expect("valid query");
         let dispatched = original

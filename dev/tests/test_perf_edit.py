@@ -590,7 +590,7 @@ class EditPendingTests(unittest.IsolatedAsyncioTestCase):
                 answer["symbols"] = [
                     {
                         "fqdn": SYMBOL,
-                        "reason": "insufficient_coverage"
+                        "reason": "no_results_found"
                         if name == "coverage"
                         else "index_preparing",
                     }

@@ -17,8 +17,8 @@ fn commit(path: &str) -> HistoryCommit {
     }
 }
 
-fn symbol(name: &str) -> SymbolFqdn {
-    SymbolFqdn::parse(&(format!("rift://symbol/local/~/rust/app/{name}")))
+fn symbol(name: &str) -> SymbolAddress {
+    SymbolAddress::parse(&(format!("rift://symbol/rust/app/{name}")))
         .expect("canonical symbol FQDN")
 }
 
@@ -30,7 +30,7 @@ fn key(path: &str, qualified_name: &str) -> DeclarationKey {
 }
 
 /// Binds `<name>.rs:<name>` to the symbol `<name>`; every other key binds nothing.
-fn by_file(key: &DeclarationKey) -> Option<SymbolFqdn> {
+fn by_file(key: &DeclarationKey) -> Option<SymbolAddress> {
     let bound = key.path.strip_suffix(".rs") == Some(key.qualified_name.as_str());
     bound.then(|| symbol(&key.qualified_name))
 }
@@ -125,7 +125,7 @@ fn a_tally_counts_each_bound_partner_once_per_commit_and_skips_itself() -> Resul
         &[key("b.rs", "b"), key("c.rs", "c")],
         &mut |key: &DeclarationKey| Ok(by_file(key)),
     )?;
-    let (edges, truncation) = tally.into_edges();
+    let edges = tally.into_edges();
     assert_eq!(
         edges,
         [
@@ -140,52 +140,33 @@ fn a_tally_counts_each_bound_partner_once_per_commit_and_skips_itself() -> Resul
         ],
         "most shared commits first; the symbol itself and unbound keys count toward nothing"
     );
-    assert_eq!(truncation, None);
     Ok(())
 }
 
 #[test]
-fn a_commit_at_the_declaration_bound_counts_and_one_past_it_does_not() -> Result<(), RiftError> {
+fn all_changed_declarations_count_toward_co_changes() -> Result<(), RiftError> {
     let mut tally = CoChangeTally::new(symbol("a"));
-    tally.count_commit(
-        &keys("at", CO_CHANGE_COMMIT_DECLARATIONS_MAX),
-        &mut |key: &DeclarationKey| Ok(by_file(key)),
-    )?;
+    tally.count_commit(&keys("at", 256), &mut |key: &DeclarationKey| {
+        Ok(by_file(key))
+    })?;
     let mut resolved = 0_usize;
     let mut counting = |key: &DeclarationKey| {
         resolved += 1;
         Ok(by_file(key))
     };
-    tally.count_commit(
-        &keys("past", CO_CHANGE_COMMIT_DECLARATIONS_MAX + 1),
-        &mut counting,
-    )?;
-    assert_eq!(resolved, 0, "a commit past the bound resolves no key");
-    let (edges, truncation) = tally.into_edges();
-    assert_eq!(edges.len(), CO_CHANGE_SYMBOLS_MAX);
-    assert_eq!(
-        truncation,
-        Some(CoChangeTruncation {
-            commits_past_bound: 1,
-            symbols_past_bound: u64::try_from(
-                CO_CHANGE_COMMIT_DECLARATIONS_MAX - CO_CHANGE_SYMBOLS_MAX
-            )
-            .unwrap_or(u64::MAX),
-        })
-    );
+    tally.count_commit(&keys("past", 256 + 1), &mut counting)?;
+    assert_eq!(resolved, 257);
+    let edges = tally.into_edges();
+    assert_eq!(edges.len(), 513);
     Ok(())
 }
 
 #[test]
-fn a_tally_at_the_symbol_bound_answers_every_partner_in_symbol_order() -> Result<(), RiftError> {
+fn a_tally_answers_every_partner_in_symbol_order() -> Result<(), RiftError> {
     let mut tally = CoChangeTally::new(symbol("a"));
-    tally.count_commit(
-        &keys("p", CO_CHANGE_SYMBOLS_MAX),
-        &mut |key: &DeclarationKey| Ok(by_file(key)),
-    )?;
-    let (edges, truncation) = tally.into_edges();
-    assert_eq!(edges.len(), CO_CHANGE_SYMBOLS_MAX);
-    assert_eq!(truncation, None);
+    tally.count_commit(&keys("p", 32), &mut |key: &DeclarationKey| Ok(by_file(key)))?;
+    let edges = tally.into_edges();
+    assert_eq!(edges.len(), 32);
     let symbols: Vec<&str> = edges
         .iter()
         .filter_map(|edge| match edge {
@@ -202,7 +183,7 @@ fn a_tally_at_the_symbol_bound_answers_every_partner_in_symbol_order() -> Result
 #[test]
 fn a_binding_failure_ends_the_count() {
     let mut tally = CoChangeTally::new(symbol("a"));
-    let mut failing = |_: &DeclarationKey| -> Result<Option<SymbolFqdn>, RiftError> {
+    let mut failing = |_: &DeclarationKey| -> Result<Option<SymbolAddress>, RiftError> {
         Err(errors::history_store::database()
             .operation("bind")
             .detail("refused")

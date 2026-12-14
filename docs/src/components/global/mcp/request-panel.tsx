@@ -3,7 +3,7 @@
 import { CircleNotchIcon } from "@phosphor-icons/react";
 import { useMemo } from "react";
 
-import { argumentsFor, type ToolExample } from "@/components/global/mcp/examples";
+import type { ToolExample } from "@/components/global/mcp/examples";
 import { Elapsed } from "@/components/global/mcp/result-view";
 import {
   type Arguments,
@@ -198,7 +198,7 @@ export function RequestPanel({
                       variant="outline"
                       size="xs"
                       onClick={() => {
-                        const args = argumentsFor(example, specs);
+                        const args = example.arguments;
                         onEditorChange({
                           ...editor,
                           form: formFromArguments(specs, args),

@@ -13,8 +13,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::read::{
-    EdgeDerivation, EdgeKind, ExactKind, Extensions, Language, SourceUnitId, SourceUnitSpan,
-    SymbolFqdn, TextRange,
+    EdgeDerivation, EdgeKind, ExactKind, Extensions, Language, SourceAddress, SourceUnitSpan,
+    SymbolAddress, TextRange,
 };
 
 /// Longest producer name, in bytes.
@@ -277,13 +277,13 @@ pub struct ProducerEdge {
     /// The symbol the edge starts at. Absent when the producer named only `occurrence`:
     /// the importer then starts the edge at the declaration enclosing it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<SymbolFqdn>,
+    pub from: Option<SymbolAddress>,
     /// What the edge is in the producer's vocabulary, such as `call`.
     pub kind: ExactKind,
     /// Portable classification of the edge.
     pub kinds: Vec<EdgeKind>,
     /// The symbol the edge points at.
-    pub to: SymbolFqdn,
+    pub to: SymbolAddress,
     /// Where the edge was read from. Required when `from` is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occurrence: Option<SourceUnitSpan>,
@@ -305,9 +305,9 @@ pub struct ProducerEdge {
 #[serde(deny_unknown_fields)]
 pub struct ProducerOccurrence {
     /// The symbol the source names.
-    pub symbol: SymbolFqdn,
+    pub symbol: SymbolAddress,
     /// The unit carrying the occurrence.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// The occurrence's byte range inside `unit`.
     pub range: TextRange,
 }

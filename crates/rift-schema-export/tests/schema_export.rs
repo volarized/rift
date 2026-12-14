@@ -71,7 +71,7 @@ fn every_served_identity_pattern_spells_its_path_with_the_shared_class() -> Test
     for pattern in identities {
         // A revision carries a commit, release, or tree digest in place of a path.
         if pattern.starts_with("^rift://symbol/")
-            || pattern.starts_with("^rift://source/")
+            || pattern.starts_with("^rift://source\\?")
             || pattern.starts_with("^rift://revision/")
         {
             continue;
@@ -83,16 +83,16 @@ fn every_served_identity_pattern_spells_its_path_with_the_shared_class() -> Test
     }
     let package_schema: Value =
         serde_json::from_str(&rift_protocol::schema::package_index_schema_document())?;
-    let source_schema = &package_schema["$defs"]["SourceUnitId"];
+    let source_schema = &package_schema["$defs"]["SourceAddress"];
     assert!(
         source_schema.is_object(),
-        "the publication defines source units"
+        "the publication defines source addresses"
     );
     let source_validator = jsonschema::validator_for(source_schema)?;
     for source in [
-        "rift://source/project/packages/@scope/core.ts",
-        "rift://source/npm/@scope/core/~/src/core.ts",
-        "rift://source/stdlib/python/~/sys/__init__.pyi",
+        "rift://source?namespace=local&path=packages/@scope/core.ts",
+        "rift://source?namespace=npm&package=@scope/core&path=src/core.ts",
+        "rift://source?namespace=stdlib&runtime=python&path=sys/__init__.pyi",
     ] {
         assert!(
             source_validator.is_valid(&serde_json::json!(source)),
@@ -100,27 +100,25 @@ fn every_served_identity_pattern_spells_its_path_with_the_shared_class() -> Test
         );
     }
     for source in [
-        "rift://source/cargo/core@1.0.0/src/lib.rs",
-        "rift://source/project/src/../lib.rs",
-        "rift://source/project/src%2Flib.rs",
+        "rift://source?namespace=cargo&package=core&path=/src/lib.rs",
+        "rift://source?namespace=local&path=src/../lib.rs",
+        "rift://source?namespace=local&path=src%5Clib.rs",
     ] {
         assert!(
             !source_validator.is_valid(&serde_json::json!(source)),
             "{source}"
         );
     }
-    let symbol_schema = &package_schema["$defs"]["SymbolFqdn"];
+    let symbol_schema = &package_schema["$defs"]["SymbolAddress"];
     assert!(
         symbol_schema.is_object(),
         "the publication defines symbol FQDNs"
     );
     let symbol_validator = jsonschema::validator_for(symbol_schema)?;
     assert!(symbol_validator.is_valid(&serde_json::json!(
-        "rift://symbol/local/~/python/scope%40name/member"
+        "rift://symbol/python/scope%40name/member"
     )));
-    assert!(!symbol_validator.is_valid(&serde_json::json!(
-        "rift://symbol/local/~/python/scope//member"
-    )));
+    assert!(!symbol_validator.is_valid(&serde_json::json!("rift://symbol/python/scope//member")));
     Ok(())
 }
 
@@ -923,7 +921,7 @@ fn symbols_and_edges_registry_is_a_known_enum() {
 #[test]
 fn symbols_and_edges_refuse_unknown_registry_on_deserialization() {
     let request = serde_json::json!({
-        "fqdn": "rift://symbol/npm/example/~/typescript/example#parse",
+        "fqdn": "rift://symbol/typescript/example#parse",
         "registry": "registry.example/team"
     });
     assert!(

@@ -1060,7 +1060,7 @@ pub fn declare_workspace_contract(schema: &mut Schema) {
         schema,
         property!(WorkspaceConfiguration, profiles),
         keyword::PROPERTY_NAMES,
-        json!({"pattern": "^[a-z][a-z0-9_-]*$", "maxLength": crate::identity::SYMBOL_FQDN_BYTES_MAX - "local:".len(), "not": {"enum": ["local", "global", "all"]}}),
+        json!({"pattern": "^[a-z][a-z0-9_-]*$", "not": {"enum": ["local", "global", "all"]}}),
     );
 }
 
@@ -1871,20 +1871,6 @@ pub fn symbol_lookup_hit_addresses_one_location(schema: &mut Schema) {
     append(schema, one_of(vec![requires(&[path]), requires(&[unit])]));
 }
 
-/// A [`SyntaxElement`](crate::read::SyntaxElement) states `default: []` on `kinds` and `regions`, and
-/// `default: {}` on `extensions`.
-pub fn declare_syntax_element_empty_defaults(schema: &mut Schema) {
-    use crate::read::SyntaxElement;
-    declare_empty_array_defaults(
-        schema,
-        &[
-            property!(SyntaxElement, kinds),
-            property!(SyntaxElement, regions),
-        ],
-    );
-    declare_empty_object_defaults(schema, &[property!(SyntaxElement, extensions)]);
-}
-
 /// A [`Symbol`](crate::read::Symbol) states `default: []` on its collection fields,
 /// `default: {}` on `extensions`, and `default: false` on `document_local`.
 pub fn declare_symbol_empty_defaults(schema: &mut Schema) {
@@ -1962,13 +1948,6 @@ pub fn declare_type_expression_empty_defaults(schema: &mut Schema) {
 pub fn declare_symbol_lookup_result_empty_defaults(schema: &mut Schema) {
     use crate::read::SymbolLookupResult;
     declare_empty_array_defaults(schema, &[property!(SymbolLookupResult, warnings)]);
-}
-
-/// A [`SymbolSyntaxPage`](crate::read::SymbolSyntaxPage) states `default: []` on `warnings`.
-/// Syntax rows remain required.
-pub fn declare_contributions_result_empty_defaults(schema: &mut Schema) {
-    use crate::read::SymbolSyntaxPage;
-    declare_empty_array_defaults(schema, &[property!(SymbolSyntaxPage, warnings)]);
 }
 
 /// A [`SearchHit`] states `default: []` on `matched_by`.
@@ -2957,15 +2936,6 @@ mod tests {
         let object = json!({});
         assert_default_cases(vec![
             (
-                "SyntaxElement",
-                serde_json::to_value(schema_for!(crate::read::SyntaxElement)).expect("schema"),
-                vec![
-                    ("kinds", array.clone()),
-                    ("regions", array.clone()),
-                    ("extensions", object.clone()),
-                ],
-            ),
-            (
                 "Symbol",
                 serde_json::to_value(schema_for!(crate::read::Symbol)).expect("schema"),
                 vec![
@@ -3013,11 +2983,6 @@ mod tests {
             (
                 "SymbolLookupResult",
                 serde_json::to_value(schema_for!(crate::read::SymbolLookupResult)).expect("schema"),
-                vec![("warnings", array.clone())],
-            ),
-            (
-                "SymbolSyntaxPage",
-                serde_json::to_value(schema_for!(crate::read::SymbolSyntaxPage)).expect("schema"),
                 vec![("warnings", array)],
             ),
         ]);
@@ -3071,7 +3036,7 @@ mod tests {
 
     #[test]
     fn rule_properties_exist_in_model_schemas() {
-        let cases: [(&str, Value, &[&str]); 7] = [
+        let cases: [(&str, Value, &[&str]); 6] = [
             (
                 "PackageContextEntry",
                 serde_json::to_value(schema_for!(crate::dependencies::PackageContextEntry))
@@ -3093,11 +3058,6 @@ mod tests {
             (
                 "SymbolLookupParams",
                 serde_json::to_value(schema_for!(crate::read::SymbolLookupParams)).expect("schema"),
-                &["revision"],
-            ),
-            (
-                "SymbolSyntaxParams",
-                serde_json::to_value(schema_for!(crate::read::SymbolSyntaxParams)).expect("schema"),
                 &["revision"],
             ),
             (

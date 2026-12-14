@@ -338,7 +338,7 @@ async fn await_local_caller(
     fixture: &GlobalFixture,
 ) -> TestResult {
     let incoming = json!({
-        "traversal": { "seed": "rift://symbol/local/~/rust/walk#beacon", "direction": "in" }
+        "traversal": { "seed": "rift://symbol/rust/walk#beacon", "direction": "in" }
     });
     let (answer, logged_warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
         client,
@@ -350,7 +350,7 @@ async fn await_local_caller(
         .ok_or("the local caller walk returns results")?;
     assert_eq!(results.len(), 1, "{answer:#}");
     assert_eq!(
-        results[0]["hit"]["symbol"]["fqdn"], "rift://symbol/local/~/rust/walk#caller",
+        results[0]["hit"]["symbol"]["fqdn"], "rift://symbol/rust/walk#caller",
         "{answer:#}"
     );
     assert!(
@@ -428,7 +428,7 @@ async fn outgoing_walk_past_a_held_global_answer(hold: Hold) -> TestResult {
         .await?;
     await_local_caller(&client, &fixture).await?;
     let walk = json!({
-        "traversal": { "seed": "rift://symbol/local/~/rust/walk#caller", "direction": "out" }
+        "traversal": { "seed": "rift://symbol/rust/walk#caller", "direction": "out" }
     });
     let started = tokio::time::Instant::now();
     let (answer, warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
@@ -526,7 +526,7 @@ async fn unversioned_python_runtime_positions_remain_unasked() -> TestResult {
     files.push((".python-version", "3.12.3\n"));
     let (_directory, client, server_task) = served_workspace(&files, Some(configuration)).await?;
     let walk = json!({
-        "traversal": {"seed": "rift://symbol/local/~/python/app#counted", "direction": "out"}
+        "traversal": {"seed": "rift://symbol/python/app#counted", "direction": "out"}
     });
     let (answer, logged_warnings) = ReadDiagnostics::observe(call_retrying_acceptance(
         &client,
@@ -825,8 +825,9 @@ async fn a_package_symbol_read_names_the_release_the_workspace_pins() -> TestRes
         "{read:#}"
     );
     assert_eq!(
-        read["declarations"][0]["source"]["span"]["unit"], COLLECTED_UNIT,
-        "{read:#}"
+        read["declarations"][0]["source"]["span"]["unit"],
+        "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs",
+        "the excerpt names the release it was read at: {read:#}"
     );
     assert!(read["documentation"].is_object(), "{read:#}");
     assert!(read.get("edges").is_none(), "{read:#}");
@@ -1356,7 +1357,10 @@ fn assert_matching_source_syntax(package: &[Value], local: &[Value]) {
             assert_eq!(remote[field], project[field], "{field}: {package:#?}");
         }
         assert_eq!(remote["unit"]["value"], COLLECTED_UNIT);
-        assert_eq!(project["unit"]["value"], "rift://source/project/src/lib.rs");
+        assert_eq!(
+            project["unit"]["value"],
+            "rift://source?namespace=local&path=src/lib.rs"
+        );
     }
 }
 
@@ -3105,7 +3109,7 @@ async fn assert_original_identifier(
     let id = hit["hit"]["symbol"]["fqdn"]
         .as_str()
         .ok_or("symbol carries identity")?;
-    let identity = rift_protocol::identity::SymbolFqdn::parse(id)?;
+    let identity = rift_protocol::identity::SymbolAddress::parse(id)?;
     assert_eq!(identity.path().declarations(), [name], "{id}");
     let answer = call_tool(client, "symbols", json!({"fqdn": id})).await?;
     assert_eq!(answer["symbol"]["fqdn"], id, "{scope}: {answer:#}");
@@ -3326,9 +3330,11 @@ async fn pattern_graph_acquisitions_preserve_publications_for_hits_and_misses() 
             let statement = format!(
                 "SELECT ?symbol {{ <{seed}> :contains ?callee . ?callee :name ?name . SERVICE :search {{ ?hit :pattern '{second}'; :scope 'global'; :target 'symbol'; :symbol ?symbol . ?symbol :name ?name }} }}"
             );
+            let context =
+                json!({"kind":"package", "manager":"cargo", "registry":"crates.io", "name":"demo"});
             let answer = call_retrying_acceptance(
                 &client,
-                tool_request("search", &json!({"query":statement})),
+                tool_request("search", &json!({"query":statement, "context":context})),
             )
             .await?;
             if changed {
