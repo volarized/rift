@@ -361,13 +361,32 @@ async fn repository_workspace_reads(
     Ok(revision)
 }
 
+/// Most reads of the owner's logs before its queued records are written.
+const SETTLED_LOGS_READS_MAX: usize = 20;
+
+/// Reads the owner's logs once two reads a drain flush apart agree.
+///
+/// Records the owner accepted are written on the drain's next flush, so a read taken
+/// within one flush interval of a background step can miss records already accepted.
+async fn settled_repository_logs(root: &Path) -> TestResult<std::process::Output> {
+    let flush =
+        Duration::from_millis(2 * rift_protocol::configuration::LOGS_FLUSH_INTERVAL_MS_DEFAULT);
+    let mut previous = within("repository logs", run_rift(root, &["server", "logs"])).await??;
+    require_success(&previous, "repository logs")?;
+    for _read in 0..SETTLED_LOGS_READS_MAX {
+        tokio::time::sleep(flush).await;
+        let current = within("repository logs", run_rift(root, &["server", "logs"])).await??;
+        require_success(&current, "repository logs")?;
+        if current.stdout == previous.stdout {
+            return Ok(current);
+        }
+        previous = current;
+    }
+    Err("the owner's logs kept growing before the competing start".into())
+}
+
 async fn a_competing_foreground_start_preserves_repository_logs(root: &Path) -> TestResult {
-    let before = within(
-        "repository logs before competing start",
-        run_rift(root, &["server", "logs"]),
-    )
-    .await??;
-    require_success(&before, "repository logs before competing start")?;
+    let before = settled_repository_logs(root).await?;
     let refused = within(
         "competing foreground start",
         run_rift(root, &["server", "start", "--foreground"]),
