@@ -13,7 +13,7 @@ use rift_protocol::{
 
 use crate::{CandidateContribution, SymbolCandidateCatalog, SymbolCandidateIdentity};
 
-type OriginalRows = BTreeMap<Vec<u8>, (StoredOccurrence, bool)>;
+type OriginalRows = BTreeMap<Vec<u8>, StoredOccurrence>;
 type CandidateRows = BTreeMap<OccurrenceCandidate, OriginalRows>;
 
 /// Converts stable internal candidate membership to its stored representation.
@@ -69,8 +69,8 @@ pub struct OccurrenceSelection {
 /// One portable use and the indices of its compatible original provider records.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PortableOccurrence {
-    /// Portable relation established by these records.
-    pub kind: EdgeKind,
+    /// Portable relation established by these records, absent for an unmapped exact kind.
+    pub kind: Option<EdgeKind>,
     /// Exact target evidence shared by this compatible group.
     pub target: OccurrenceTarget,
     /// Indices in the candidate's original record list. Disputed claims stay separate.
@@ -86,8 +86,6 @@ pub struct CandidateOccurrences {
     pub sources: Vec<SourceAddress>,
     /// Original provider claims, including ownerless incoming search uses.
     pub records: Vec<StoredOccurrence>,
-    /// Indices of records matching this candidate and source selection. Other records retain competing candidates for the same physical use.
-    pub selected: Vec<usize>,
     /// Compatible portable occurrences. Exact provider records remain independently readable.
     pub portable: Vec<PortableOccurrence>,
 }
@@ -212,12 +210,7 @@ impl OccurrencePublication {
                 let rows = rows
                     .remove(&OccurrenceCandidate::from(identity))
                     .unwrap_or_default();
-                let selected = rows
-                    .values()
-                    .enumerate()
-                    .filter_map(|(index, (_, selected))| selected.then_some(index))
-                    .collect();
-                let records = rows.into_values().map(|(row, _)| row).collect::<Vec<_>>();
+                let records = rows.into_values().collect::<Vec<_>>();
                 let portable = group(&records, context, &request.kinds)?;
                 Ok(CandidateOccurrences {
                     identity: identity.clone(),
@@ -227,7 +220,6 @@ impl OccurrencePublication {
                         .collect(),
                     records,
                     portable,
-                    selected,
                 })
             })
             .collect::<Result<Vec<_>, SymbolUnavailableReason>>()?;
@@ -267,7 +259,6 @@ impl OccurrencePublication {
                     rows.entry(OccurrenceCandidate::from(*identity))
                         .or_default(),
                     row,
-                    true,
                 )?;
             }
         }
@@ -275,7 +266,7 @@ impl OccurrencePublication {
         // compare on their complete target evidence: candidate, source and callable scope.
         let mut physical = BTreeMap::<(String, String), BTreeMap<_, BTreeSet<_>>>::new();
         for (candidate, records) in &rows {
-            for (record, _) in records.values() {
+            for record in records.values() {
                 physical
                     .entry(physical_key(record, context)?)
                     .or_default()
@@ -298,7 +289,7 @@ impl OccurrencePublication {
             for (candidate, targets) in selected {
                 if !targets.contains(&target) {
                     let records = rows.entry(candidate.clone()).or_default();
-                    retain_record(records, row, false)?;
+                    retain_record(records, row)?;
                 }
             }
         }
@@ -349,13 +340,9 @@ fn physical_key(
 fn retain_record(
     records: &mut OriginalRows,
     row: &StoredOccurrence,
-    selected: bool,
 ) -> Result<(), SymbolUnavailableReason> {
     let key = serde_json::to_vec(row).map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
-    let (_, retained) = records
-        .entry(key)
-        .or_insert_with(|| (row.clone(), selected));
-    *retained |= selected;
+    records.entry(key).or_insert_with(|| row.clone());
     Ok(())
 }
 
@@ -418,7 +405,7 @@ struct GroupKey {
     occurrence: String,
     owner: Vec<u8>,
     candidate: OccurrenceCandidate,
-    kind: EdgeKind,
+    kind: Option<EdgeKind>,
 }
 type TargetKey = (Option<String>, Option<String>);
 fn qualified(
@@ -477,7 +464,10 @@ fn group(
         for kind in row
             .kinds
             .iter()
-            .filter(|kind| kinds.is_empty() || kinds.contains(kind))
+            .copied()
+            .map(Some)
+            .chain(row.kinds.is_empty().then_some(None))
+            .filter(|kind| kinds.is_empty() || kind.is_some_and(|kind| kinds.contains(&kind)))
         {
             groups
                 .entry(GroupKey {
@@ -485,7 +475,7 @@ fn group(
                     occurrence: row.key.clone(),
                     owner: owner.clone(),
                     candidate: row.target.candidate.clone(),
-                    kind: *kind,
+                    kind,
                 })
                 .or_default()
                 .push(index);
@@ -501,7 +491,7 @@ fn group(
 fn group_targets(
     records: &[StoredOccurrence],
     context: &LocalContext,
-    kind: EdgeKind,
+    kind: Option<EdgeKind>,
     indices: &[usize],
     result: &mut Vec<PortableOccurrence>,
 ) -> Result<(), SymbolUnavailableReason> {

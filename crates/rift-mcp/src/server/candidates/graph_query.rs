@@ -222,7 +222,6 @@ impl RiftMcp {
                 query,
                 selected.as_ref(),
                 local_semantics,
-                limits,
                 deadline,
             )
             .await?
@@ -337,13 +336,11 @@ impl RiftMcp {
         query: &GraphQuery,
         selected: Option<&AdjacencySelection>,
         local_semantics: Option<SemanticInventory>,
-        limits: GraphLimits,
         deadline: RequestDeadline,
     ) -> Result<Result<AcquiredAdjacency, SearchUnavailable>, ToolFailure> {
         let acquire = async {
             if let Some(selected) = selected {
-                self.acquire_adjacency(resolved, selected, limits, deadline)
-                    .await
+                self.acquire_adjacency(resolved, selected, deadline).await
             } else if let Some(required) = local_semantics {
                 Ok(Ok(self
                     .acquire_semantic_inventory(resolved, required, deadline)
@@ -359,10 +356,13 @@ impl RiftMcp {
                 Err(edges::coverage_failure())
             }
         };
-        let result = tokio::time::timeout_at(deadline.at(), Box::pin(acquire))
-            .await
-            .map_err(|_| read_failure(deadline_failure(deadline.budget())))?;
+        let Ok(result) = tokio::time::timeout_at(deadline.at(), Box::pin(acquire)).await else {
+            return Err(read_failure(self.readiness_failure(deadline).await));
+        };
         match result {
+            Err(error) if error.slug() == errors::lsp::engine_analyzing::SLUG => {
+                Err(read_failure(self.readiness_failure(deadline).await))
+            }
             Ok(acquired) => Ok(acquired),
             Err(error) if lacks_coverage(&error) => {
                 Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)))

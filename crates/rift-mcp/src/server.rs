@@ -1488,17 +1488,6 @@ impl RequestDeadline {
             .saturating_add(evaluation);
         self.at - reserve.min(self.budget)
     }
-
-    /// The instant a graph query stops acquiring engine facts and evaluates the captured
-    /// ones.
-    ///
-    /// [`RequestDeadline::graph_walk_end`] ends the engine's own waits. Mapping an answer,
-    /// naming its package targets, and revalidating the tree follow those waits and take as
-    /// long as the workspace and the worker pool make them, so this instant holds the
-    /// evaluation share of the budget for the graph evaluation itself.
-    fn graph_acquisition_end(self) -> tokio::time::Instant {
-        self.at - self.budget / WALK_BUDGET_RESERVE_DIVISOR
-    }
 }
 
 /// Why one read of the full-text store produced no ranking.
@@ -3467,6 +3456,43 @@ impl RiftMcp {
         let Some(git) = git else {
             return self.current_tree_read(&resolved, operation).await;
         };
+        let selection = rift_server::SourceStateSelection {
+            revision: Some(git),
+            cached: false,
+            submodule: None,
+        };
+        self.source_state_read(&resolved, selection, operation)
+            .await
+    }
+
+    /// Runs one read against the Git state a local source address selects - a commit,
+    /// the index, or a submodule's child commit - built per request from Git objects
+    /// under the same `[source]` policy and bounds as the current tree.
+    async fn read_in_source_state<Answer>(
+        &self,
+        selection: rift_server::SourceStateSelection,
+        operation: impl FnOnce(&ReadService) -> Result<Answer, RiftError> + Send + 'static,
+    ) -> Result<Json<Answer>, ToolFailure>
+    where
+        Answer: ReadAnswer + Send + 'static,
+    {
+        let deadline = self.request_deadline().await;
+        let resolved = self
+            .published_workspace(wire::ErrorPhase::Read, deadline)
+            .await?;
+        self.source_state_read(&resolved, selection, operation)
+            .await
+    }
+
+    async fn source_state_read<Answer>(
+        &self,
+        resolved: &ResolvedWorkspace,
+        selection: rift_server::SourceStateSelection,
+        operation: impl FnOnce(&ReadService) -> Result<Answer, RiftError> + Send + 'static,
+    ) -> Result<Json<Answer>, ToolFailure>
+    where
+        Answer: ReadAnswer + Send + 'static,
+    {
         let RevisionRead {
             root,
             limits,
@@ -3479,9 +3505,9 @@ impl RiftMcp {
         let cache = self.blocking.content_cache();
         self.blocking
             .run("revision workspace read", move || {
-                let reads = ReadService::at_revision_with_owner_and_cache(
+                let reads = ReadService::at_source_state(
                     (&root, rift_protocol::identity::SymbolNamespace::Local),
-                    &git,
+                    &selection,
                     limits,
                     &visibility,
                     (&text_inclusion, &languages),
@@ -3735,14 +3761,28 @@ impl RiftMcp {
                 "a request spent its whole readiness budget"
             );
             rift_tracing::publish_in_flight("readiness_timeout");
-            return errors::server::read_unavailable()
-                .operation("current workspace read")
-                .detail(detail)
+            return self
+                .readiness_failure(deadline)
+                .await
                 .mcp()
                 .tool_failure(phase)
                 .fail();
         };
         result
+    }
+
+    async fn readiness_failure(&self, deadline: RequestDeadline) -> RiftError {
+        tokio::time::sleep_until(deadline.at()).await;
+        errors::server::read_unavailable()
+            .operation("current workspace read")
+            .detail(format!(
+                "{}; indexing progress: {}",
+                self.readiness_stall(deadline.waited()).await,
+                self.index_status()
+                    .await
+                    .progress_text(|count| count.to_string()),
+            ))
+            .error()
     }
 
     /// What the elapsed wait was waiting for, in the words an operator can act
@@ -3770,7 +3810,7 @@ impl RiftMcp {
         };
         if published == observed {
             return format!(
-                "the index settled at epoch {published}, but workspace validation did not finish \
+                "the index settled at epoch {published}, but the read did not become ready \
                  within {waited_ms}ms; read rift server logs for capture and rebuild records"
             );
         }
@@ -8416,11 +8456,8 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn graph_engine_wait_cut_keeps_captured_calls_and_typed_usage_warning() -> TestResult {
-        use rift_protocol::query::{QueryLanguage, QueryParams, QueryReadResult};
-        use rift_protocol::read::ReadWarning;
-        use rift_protocol::search_read::SearchUnavailable;
-        use rift_protocol::symbol_read::SymbolUnavailableReason;
+    async fn graph_engine_wait_cut_returns_a_typed_readiness_failure() -> TestResult {
+        use rift_protocol::query::{QueryLanguage, QueryParams};
 
         let engine = tempfile::tempdir()?;
         let script = engine.path().join("engine.sh");
@@ -8450,12 +8487,9 @@ done
         server.force_capture_after(Duration::from_millis(180), move |current| {
             captured_tree(&root, current)
         });
-        for (whole_inventory, query) in [
-            (true, "SELECT ?s ?t { ?s :calls ?t }".to_owned()),
-            (
-                false,
-                format!("SELECT ?usage {{ <{worker}> :usages ?usage }}"),
-            ),
+        for query in [
+            "SELECT ?s ?t { ?s :calls ?t }".to_owned(),
+            format!("SELECT ?usage {{ <{worker}> :usages ?usage }}"),
         ] {
             let result = server
                 .graph_query(QueryParams {
@@ -8463,24 +8497,24 @@ done
                     query,
                     ..Default::default()
                 })
-                .await
-                .map_err(|failure| format!("{failure:?}"))?
-                .0
-                .result;
-            let warnings = match result {
-                QueryReadResult::Results(answer) if whole_inventory => answer.warnings,
-                QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::NoResultsFound,
-                    warnings,
-                    ..
-                }) if !whole_inventory => warnings,
-                result => return Err(format!("unexpected graph result: {result:?}").into()),
-            };
-            assert!(warnings.iter().any(|warning| matches!(warning,
-                ReadWarning::EngineAnalysisUnavailable { detail, .. }
-                    if detail.contains("readiness_timeout"))));
+                .await;
+            assert_readiness_failure(result)?;
         }
         server.engine_pool().await.shutdown().await;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn assert_readiness_failure<T>(result: Result<T, crate::output::ToolFailure>) -> TestResult {
+        let Err(crate::output::ToolFailure::Registered(failure, _)) = result else {
+            return Err("a registered readiness failure".into());
+        };
+        let error = failure.registered();
+        assert!(
+            error.slug() == errors::lsp::engine_analyzing::SLUG
+                || error.slug() == errors::server::read_unavailable::SLUG,
+            "{error}"
+        );
         Ok(())
     }
 
@@ -8505,18 +8539,15 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn inventory_readiness_refusal_keeps_calls_at_the_accepted_revision() -> TestResult {
-        use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
-        use rift_protocol::read::ReadWarning;
-        use rift_protocol::search_read::SearchUnavailable;
-        use rift_protocol::symbol_read::SymbolUnavailableReason;
+    async fn inventory_readiness_refusal_rejects_each_query_shape() -> TestResult {
+        use rift_protocol::query::QueryParams;
 
         let calls = "SELECT ?s ?t { ?s :calls ?t }";
-        for (explicit, query, partial_rows) in [
-            (false, calls, true),
-            (true, calls, true),
-            (false, "ASK { ?s :calls ?t . FILTER(?s = ?t) }", false),
-            (false, "SELECT (COUNT(?s) AS ?n) { ?s :calls ?t }", false),
+        for (explicit, query) in [
+            (false, calls),
+            (true, calls),
+            (false, "ASK { ?s :calls ?t . FILTER(?s = ?t) }"),
+            (false, "SELECT (COUNT(?s) AS ?n) { ?s :calls ?t }"),
         ] {
             let engine = tempfile::tempdir()?;
             let script = engine.path().join("engine.sh");
@@ -8548,8 +8579,6 @@ done
             let server = &assembled.server;
             let published = Arc::clone(&server.published.read().await.current);
             let revision = published.reads.served_revision()?;
-            let from = captured_traversal_seed(&published.reads, "caller")?;
-            let to = captured_traversal_seed(&published.reads, "beacon")?;
             delay_inventory_revalidation(server, directory.path().canonicalize()?);
             let result = server
                 .graph_query(QueryParams {
@@ -8557,34 +8586,9 @@ done
                     revision: explicit.then(|| revision.clone()),
                     ..Default::default()
                 })
-                .await
-                .map_err(|failure| format!("{failure:?}"))?
-                .0
-                .result;
+                .await;
             assert_eq!(fs::read_to_string(&source)?, "pub fn later() {}\n");
-            let warnings = match result {
-                QueryReadResult::Results(result) if partial_rows => {
-                    assert_eq!(result.revision.as_ref(), Some(&revision));
-                    assert!(
-                        matches!(&result.answer, QueryAnswer::Bindings { bindings, .. }
-                            if bindings.len() == 1
-                                && bindings[0].get("s") == Some(&RdfTerm::Iri { value: from })
-                                && bindings[0].get("t") == Some(&RdfTerm::Iri { value: to }))
-                    );
-                    result.warnings
-                }
-                QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::NoResultsFound,
-                    warnings,
-                    ..
-                }) if !partial_rows => warnings,
-                result => return Err(format!("unexpected graph result: {result:?}").into()),
-            };
-            assert!(warnings.iter().any(|warning| matches!(
-                warning,
-                ReadWarning::EngineAnalysisUnavailable { detail, .. }
-                    if detail.contains("readiness_timeout")
-            )));
+            assert_readiness_failure(result)?;
             server.engine_pool().await.shutdown().await;
         }
         Ok(())
@@ -8616,13 +8620,11 @@ while IFS= read -r header; do
 done
 "#;
 
-    /// A graph query whose tree check outlasts the budget after its engine answered still
-    /// answers inside it, from the captured calls: the engine's facts cannot be served
-    /// unchecked, and the request does not wait for that check up to its own deadline.
+    /// A tree check that outlasts the shared readiness budget refuses the query.
     #[cfg(unix)]
     #[tokio::test]
-    async fn inventory_revalidation_past_the_budget_answers_the_captured_calls() -> TestResult {
-        use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
+    async fn inventory_revalidation_past_the_budget_returns_a_typed_failure() -> TestResult {
+        use rift_protocol::query::{QueryParams, QueryReadResult};
         use rift_protocol::read::ReadWarning;
 
         let engine = tempfile::tempdir()?;
@@ -8646,9 +8648,6 @@ done
         )?;
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
-        let published = Arc::clone(&server.published.read().await.current);
-        let from = captured_traversal_seed(&published.reads, "caller")?;
-        let to = captured_traversal_seed(&published.reads, "beacon")?;
         let calls = || QueryParams {
             query: "SELECT ?s ?t { ?s :calls ?t }".to_owned(),
             ..Default::default()
@@ -8676,32 +8675,7 @@ done
         let current = Arc::clone(&server.published.read().await.current);
         current.engine_inventory.clear().await;
         delay_inventory_revalidation(server, directory.path().canonicalize()?);
-        let result = server
-            .graph_query(calls())
-            .await
-            .map_err(|failure| format!("the query must answer inside its budget: {failure:?}"))?
-            .0
-            .result;
-        let QueryReadResult::Results(result) = result else {
-            return Err(format!("unexpected graph result: {result:?}").into());
-        };
-        assert!(
-            matches!(&result.answer, QueryAnswer::Bindings { bindings, .. }
-                if bindings.len() == 1
-                    && bindings[0].get("s") == Some(&RdfTerm::Iri { value: from })
-                    && bindings[0].get("t") == Some(&RdfTerm::Iri { value: to })),
-            "{:?}",
-            result.answer
-        );
-        assert!(
-            result.warnings.iter().any(|warning| matches!(
-                warning,
-                ReadWarning::EngineAnalysisUnavailable { language: Some(_), detail }
-                    if detail.contains("checked against the captured tree")
-            )),
-            "{:?}",
-            result.warnings
-        );
+        assert_readiness_failure(server.graph_query(calls()).await)?;
         server.engine_pool().await.shutdown().await;
         Ok(())
     }
@@ -12203,10 +12177,7 @@ done
             .await;
 
         assert!(detail.contains("the index settled at epoch 0"), "{detail}");
-        assert!(
-            detail.contains("workspace validation did not finish"),
-            "{detail}"
-        );
+        assert!(detail.contains("the read did not become ready"), "{detail}");
         assert!(detail.contains("capture and rebuild records"), "{detail}");
         assert!(detail.contains("25ms"), "{detail}");
         Ok(())

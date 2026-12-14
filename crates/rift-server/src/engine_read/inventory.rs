@@ -156,25 +156,7 @@ pub(super) async fn outgoing_calls(
     let mut answer: Option<GraphCalls> = None;
     let sources = super::DocumentSources::default();
     for file in reads.engine_inventory_files(std::slice::from_ref(seed), selection)? {
-        let raw = match file.read(engines, (selection, &sources), deadline).await {
-            Ok(raw) => raw,
-            Err(error)
-                if super::graph_engine_method_missing(&error)
-                    || error.slug()
-                        == rift_error::errors::server::search_coverage_unavailable::SLUG
-                    || error.slug() == rift_error::errors::lsp::engine_analyzing::SLUG =>
-            {
-                let mut captured =
-                    super::captured_graph_calls(reads, seed, TraversalDirection::Out)?;
-                captured.complete = false;
-                captured.edge_warnings.push(super::engine_analysis_warning(
-                    file.language,
-                    error.detail(),
-                ));
-                return Ok(captured);
-            }
-            Err(error) => return Err(error),
-        };
+        let raw = file.read(engines, (selection, &sources), deadline).await?;
         let Some(raw) = raw else { continue };
         let inventory = raw
             .resolve(reads, roots)?
@@ -404,17 +386,6 @@ struct InventoryReport {
 }
 
 impl InventoryReport {
-    fn locations(
-        positions: &[InventoryPosition],
-        answers: Vec<Vec<Location>>,
-    ) -> Vec<(SymbolFqdn, Vec<Location>)> {
-        positions
-            .iter()
-            .zip(answers)
-            .map(|(position, answer)| (position.symbol.clone(), answer))
-            .collect()
-    }
-
     fn supertypes(
         &mut self,
         seed: &SymbolFqdn,
@@ -489,8 +460,12 @@ async fn read_positions(
             .collect();
         if selection.references && session.capabilities().references {
             let answers = session.references_batch(&requests).await?;
-            let locations = InventoryReport::locations(chunk, answers);
-            report.references.extend(locations);
+            report.references.extend(
+                chunk
+                    .iter()
+                    .zip(answers)
+                    .map(|(position, answer)| (position.symbol.clone(), answer)),
+            );
         }
         if selection.types.definitions {
             types::read(session, path, chunk, &requests, maximum, &mut report).await?;

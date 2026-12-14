@@ -84,11 +84,15 @@ impl<'request> FlowAcquisition<'request> {
                 break traversal;
             }
             acquired.extend(addresses.iter().cloned());
+            let requests = addresses
+                .into_iter()
+                .map(super::claims::flow_request)
+                .collect::<Vec<_>>();
             let added = self
                 .server
                 .provider_claims(
                     self.resolved,
-                    &addresses.into_iter().collect::<Vec<_>>(),
+                    &requests,
                     &[
                         rift_protocol::read::TraversalDirection::Out,
                         rift_protocol::read::TraversalDirection::In,

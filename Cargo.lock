@@ -4645,6 +4645,7 @@ dependencies = [
  "lsp-types",
  "rapidfuzz",
  "rayon",
+ "rift-analysis",
  "rift-core",
  "rift-dependency",
  "rift-error",

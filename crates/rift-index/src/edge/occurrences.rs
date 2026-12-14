@@ -32,7 +32,7 @@ impl crate::WorkspaceIndex {
         request: &SymbolCandidatesParams,
     ) -> Result<BTreeSet<Membership>, SymbolUnavailableReason> {
         Ok(self
-            .symbol_candidates(&request.fqdn)
+            .symbol_candidates(request)
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?
             .in_local_context(context)
             .map_err(|_| SymbolUnavailableReason::Selection)?

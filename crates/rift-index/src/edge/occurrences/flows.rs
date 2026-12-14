@@ -313,7 +313,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
     ) -> Result<Vec<OccurrenceTarget>, SymbolUnavailableReason> {
         let catalog = self
             .index
-            .symbol_candidates(&request.fqdn)
+            .symbol_candidates(request)
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?
             .in_local_context(&self.context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;

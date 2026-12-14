@@ -40,12 +40,7 @@ impl RiftProxy {
             return Ok(Some(self.forward_read(request.clone()).await?));
         };
         let backend = self.source_selected_backend(request, params.source())?;
-        let key = symbol_backend(params.source())?.or_else(|| {
-            self.backends
-                .iter()
-                .find_map(|(key, selected)| std::ptr::eq(selected, backend).then(|| key.clone()))
-        });
-        let name = key.as_deref().unwrap_or("local");
+        let name = self.backend_key(backend).unwrap_or("local");
         let dispatched = dispatch_source(&params, name)?;
         let response = backend
             .forward_read(request_with_arguments(request, &dispatched)?)
@@ -86,33 +81,30 @@ impl RiftProxy {
         request: &CallToolRequestParams,
         source: Option<&rift_protocol::identity::SourceAddress>,
     ) -> Result<&Self, RiftError> {
-        let key = symbol_backend(source)?;
-        if let Some(key) = &key {
-            self.project_backend(request, key)?;
+        let Some(source) = source
+            .filter(|source| source.namespace() == rift_protocol::identity::SourceNamespace::Local)
+        else {
+            return Ok(self);
+        };
+        if let Some(key) = super::super::source::source_key(source) {
+            self.project_backend(request, &key)?;
         }
-        if let Some(source) = source
-            && source.namespace() == rift_protocol::identity::SourceNamespace::Local
-        {
-            let backend = self
-                .source_backend(source)
-                .map_err(|error| invalid("source", &error.message))?;
-            return match self
-                .backends
-                .iter()
-                .find(|(_, selected)| std::ptr::eq(*selected, backend))
-            {
-                Some((key, _)) => self.project_backend(request, key),
-                None => Ok(backend),
-            };
-        }
-        match key {
-            Some(key) => self.project_backend(request, &key),
-            None => Ok(self),
+        let backend = self
+            .source_backend(source)
+            .map_err(|error| invalid("source", &error.message))?;
+        match self.backend_key(backend) {
+            Some(key) => self.project_backend(request, key),
+            None => Ok(backend),
         }
     }
 
-    /// Reads the flows between two endpoints from the project their sources name, with each
-    /// source dispatched to that project's own `local` selectors.
+    fn backend_key(&self, backend: &Self) -> Option<&str> {
+        self.backends
+            .iter()
+            .find_map(|(key, selected)| std::ptr::eq(selected, backend).then_some(key.as_str()))
+    }
+
+    /// Reads flows in the project selected by their endpoint sources.
     async fn flow_read(
         &self,
         request: &CallToolRequestParams,
@@ -143,11 +135,7 @@ impl RiftProxy {
             Some(key) => Some(key),
             None => symbol_backend(params.to.source())?,
         }
-        .or_else(|| {
-            self.backends
-                .iter()
-                .find_map(|(key, selected)| std::ptr::eq(selected, from).then(|| key.clone()))
-        });
+        .or_else(|| self.backend_key(from).map(str::to_owned));
         let name = key.as_deref().unwrap_or("local");
         let mut dispatched = params.clone();
         for endpoint in [&mut dispatched.from, &mut dispatched.to] {
@@ -223,7 +211,6 @@ impl RiftProxy {
 #[cfg(test)]
 pub(in crate::proxy) fn dispatch_symbols_request(
     request: &CallToolRequestParams,
-    backend: &str,
 ) -> Result<CallToolRequestParams, RiftError> {
     let mut params: SymbolsParams = serde_json::from_value(
         request.arguments.clone().unwrap_or_default().into(),
@@ -235,7 +222,8 @@ pub(in crate::proxy) fn dispatch_symbols_request(
             .accepted(source.to_string())
             .error()
     })?;
-    params = dispatch_source(&params, backend)?;
+    let key = symbol_backend(params.source.as_ref())?;
+    params = dispatch_source(&params, key.as_deref().unwrap_or("local"))?;
     request_with_arguments(request, &params)
 }
 
