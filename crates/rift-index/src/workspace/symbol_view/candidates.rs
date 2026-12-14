@@ -79,6 +79,67 @@ impl WorkspaceIndex {
         }
         Ok(SymbolCandidateCatalog::new(rows, false))
     }
+
+    /// Candidates of the file modules of `language` that own a static use and that no
+    /// record declares: the module itself, with each file holding its uses as source.
+    pub(crate) fn module_candidates(
+        &self,
+        language: &str,
+    ) -> Result<SymbolCandidateCatalog, RiftError> {
+        let graph = self.normalized_graph();
+        let declared = (0..graph.record_count())
+            .filter_map(|position| graph.record_state(position)?.1)
+            .collect::<BTreeSet<_>>();
+        let syntax = rift_core::ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)?;
+        let origin = rift_core::ContributionOrigin::new(
+            Some(SourceLocation::Project { package: None }),
+            rift_protocol::read::SourceKind::Authored,
+        )?;
+        let mut modules = BTreeSet::new();
+        for row in self.static_uses() {
+            let Some(owner) = row.owner else { continue };
+            let module = owner.path().declarations().is_empty()
+                && owner.language().name == language
+                && !declared.contains(owner)
+                && rift_analysis::PackageAnalyzer::has_public_address(owner);
+            if module {
+                modules.insert((owner, row.source.unit().key().as_str()));
+            }
+        }
+        let mut rows = Vec::with_capacity(modules.len());
+        for (owner, path) in modules {
+            let Some(file) = self.files.get(path) else {
+                continue;
+            };
+            let member = ContributionReference::new(
+                syntax.clone(),
+                rift_core::ProviderSymbolId::for_symbol(owner.as_str())?,
+            );
+            let uri =
+                SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path.to_owned()))
+                    .range(TextRange {
+                        start: 0,
+                        end: file.source().len() as u64,
+                    })
+                    .build()?;
+            let name = owner.path().specifier();
+            let facts = rift_core::PortableSymbolFacts::new(
+                file.syntax().language().clone(),
+                &name,
+                &name,
+                rift_protocol::read::ExactKind("module".to_owned()),
+            )
+            .kinds(vec![rift_protocol::read::SymbolKind::Module]);
+            rows.push(CandidateContribution::new(
+                SymbolCandidateIdentity::new(owner.clone(), SymbolBinding::default(), member),
+                rift_analysis::PackageAnalyzer::owner_address(owner)?,
+                uri,
+                &facts,
+                &origin,
+            ));
+        }
+        Ok(SymbolCandidateCatalog::new(rows, false))
+    }
 }
 
 /// Candidates `request` selects among the records at `positions`, the current records its

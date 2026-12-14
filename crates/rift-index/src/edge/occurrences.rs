@@ -42,6 +42,68 @@ impl crate::WorkspaceIndex {
             .collect())
     }
 
+    /// Every captured static use and contribution edge of this snapshot as candidate-bound
+    /// records, in one pass per captured language whose static analysis resolves uses. Each
+    /// use is recorded by the language whose members it binds; a use that establishes no
+    /// target has no record.
+    ///
+    /// # Errors
+    /// Refuses missing candidate metadata, a context of another owner, and a context that
+    /// admits no member of a captured language, which the log names.
+    pub fn occurrence_records(
+        &self,
+        context: &LocalContext,
+    ) -> Result<Vec<StoredOccurrence>, SymbolUnavailableReason> {
+        accept_owner(self.namespace(), context)?;
+        let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
+            .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
+        let Some(provider) = self.normalized_graph().publications().provider(&syntax) else {
+            return Ok(Vec::new());
+        };
+        let revision = provider.revision().get();
+        let mut languages = BTreeMap::new();
+        for file in self.files() {
+            let language = file.syntax().language();
+            if produces_calls(language) {
+                languages.insert(language.identity_segment(), &language.name);
+            }
+        }
+        let mut records = Vec::new();
+        for language in languages.into_values() {
+            let mut members = OccurrenceMembers::new(self, language, context)
+                .and_then(|members| members.with_modules(self, language, context))
+                .inspect_err(|reason| {
+                    let reason = format!("{reason:?}");
+                    rift_tracing::warn!(
+                        component = "index",
+                        operation = "read.occurrences",
+                        language = %language,
+                        reason = %reason,
+                        "the candidates of this language are unavailable, so the read is refused"
+                    );
+                })?;
+            // A local declaration is the target of its own uses here, where a candidate read
+            // reaches it through its callable.
+            members.locals.clear();
+            let mut repeats = BTreeMap::new();
+            for row in self.static_uses() {
+                let mut found = members.static_use(&row, context)?;
+                number_use(&mut found, row.kind, &mut repeats);
+                if found.binds_member() {
+                    records.extend(members.records(&found, revision));
+                }
+            }
+            for edge in self.normalized_graph().edges() {
+                if let Some(found) = members.edge_use(edge, &syntax, context)?
+                    && found.binds_member()
+                {
+                    records.extend(members.records(&found, revision));
+                }
+            }
+        }
+        Ok(records)
+    }
+
     /// Publishes the captured static uses, contribution edges and `claims` of language engines
     /// and servers, of every kind, adjacent to the candidates `request` selects, in `directions`: uses their contributions own and uses
     /// that reach them, with their exact admitted candidate membership. Each record is keyed by
@@ -148,6 +210,15 @@ pub(crate) struct Use {
     provider: EdgeProvider,
     owners: Vec<usize>,
     targets: Vec<(usize, Option<SourceAddress>)>,
+    /// The package or runtime symbol reached when the snapshot holds no member of it.
+    release: Option<SymbolFqdn>,
+}
+
+impl Use {
+    /// Whether a member of the language this use was read under owns it or is its target.
+    fn binds_member(&self) -> bool {
+        !self.owners.is_empty() || !self.targets.is_empty()
+    }
 }
 
 impl OccurrenceMembers {
@@ -235,6 +306,38 @@ impl OccurrenceMembers {
         })
     }
 
+    /// Adds the file modules of `language` as members a use names as owner or target. A
+    /// module encloses nothing, so no coordinate reaches it.
+    fn with_modules(
+        mut self,
+        index: &crate::WorkspaceIndex,
+        language: &str,
+        context: &LocalContext,
+    ) -> Result<Self, SymbolUnavailableReason> {
+        let modules = index
+            .module_candidates(language)
+            .map_err(|_| SymbolUnavailableReason::ReadFailed)?
+            .in_local_context(context)
+            .map_err(|_| SymbolUnavailableReason::Selection)?;
+        for contribution in modules.contributions() {
+            let Some(coordinate) = local_coordinate(&contribution.source().uri)? else {
+                continue;
+            };
+            let position = self.contributions.len();
+            self.by_owner
+                .entry(contribution.identity().owner().clone())
+                .or_default()
+                .push(position);
+            self.by_reference
+                .entry(contribution.member().clone())
+                .or_default()
+                .push(position);
+            self.contributions.push(contribution.clone());
+            self.coordinates.push(coordinate);
+        }
+        Ok(self)
+    }
+
     pub(crate) fn contributions(&self) -> &[CandidateContribution] {
         &self.contributions
     }
@@ -315,6 +418,7 @@ impl OccurrenceMembers {
             producer: None,
             provider: EdgeProvider::Static,
             owners,
+            release: release(&row.target, &targets),
             targets,
         })
     }
@@ -354,6 +458,7 @@ impl OccurrenceMembers {
                 .get(reference)
                 .cloned()
                 .unwrap_or_default(),
+            release: release(edge.target(), &targets),
             targets,
         }))
     }
@@ -374,11 +479,8 @@ impl OccurrenceMembers {
             owners = self.owning(&unit).to_vec();
         }
         let target = row.target_source.as_ref().and_then(span_coordinate);
-        let targets = self.normalized_targets(
-            &NormalizedTarget::Symbol(row.to.clone()),
-            target.as_ref(),
-            context,
-        )?;
+        let named = NormalizedTarget::Symbol(row.to.clone());
+        let targets = self.normalized_targets(&named, target.as_ref(), context)?;
         Ok(Some(Use {
             source: local_source(&unit, context)?,
             key: format!("{}-{}", unit.1, unit.2),
@@ -391,6 +493,7 @@ impl OccurrenceMembers {
             producer: row.producer.clone(),
             provider: row.provider,
             owners,
+            release: release(&named, &targets),
             targets,
         }))
     }
@@ -485,20 +588,32 @@ impl OccurrenceMembers {
                 .map(|position| Some(OccurrenceOwner::from(&self.contributions[*position])))
                 .collect()
         };
-        let mut records = Vec::new();
-        for (target, scope) in &found.targets {
+        let members = found.targets.iter().map(|(target, scope)| {
             let target = &self.contributions[*target];
+            Some(OccurrenceTarget {
+                candidate: OccurrenceCandidate::from(target.identity()),
+                symbol: target.address().clone(),
+                source: Some(target.source().uri.clone()),
+                scope: scope.clone(),
+            })
+        });
+        // No release publication is selected here, so the release target names no source.
+        let release = found.release.as_ref().map(|symbol| {
+            Some(OccurrenceTarget {
+                candidate: rift_provider::release_candidate(symbol).ok()?,
+                symbol: rift_analysis::PackageAnalyzer::owner_address(symbol).ok()?,
+                source: None,
+                scope: None,
+            })
+        });
+        let mut records = Vec::new();
+        for target in members.chain(release).flatten() {
             for owner in &owners {
                 records.push(StoredOccurrence {
                     source: found.source.clone(),
                     key: found.key.clone(),
                     owner: owner.clone(),
-                    target: OccurrenceTarget {
-                        candidate: OccurrenceCandidate::from(target.identity()),
-                        symbol: target.address().clone(),
-                        source: Some(target.source().uri.clone()),
-                        scope: scope.clone(),
-                    },
+                    target: target.clone(),
                     kind: found.kind.clone(),
                     kinds: found.kinds.clone(),
                     provider: found.provider,
@@ -552,7 +667,7 @@ impl Publication<'_> {
                 .insert(found.key.clone());
         }
         if found.provider == EdgeProvider::Static && !competing {
-            self.complete &= !found.targets.is_empty();
+            self.complete &= !found.targets.is_empty() || found.release.is_some();
         }
         for record in self.members.records(found, self.revision) {
             if !reaches
@@ -570,6 +685,26 @@ impl Publication<'_> {
             self.records.extend(ranges(record, found.callee)?);
         }
         Ok(())
+    }
+}
+
+/// The package or runtime symbol `target` names when no member in `targets` holds it.
+fn release(
+    target: &NormalizedTarget,
+    targets: &[(usize, Option<SourceAddress>)],
+) -> Option<SymbolFqdn> {
+    use rift_protocol::identity::SymbolNamespace;
+    match target {
+        NormalizedTarget::Symbol(symbol)
+            if targets.is_empty()
+                && matches!(
+                    symbol.namespace(),
+                    SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
+                ) =>
+        {
+            Some(symbol.clone())
+        }
+        _ => None,
     }
 }
 

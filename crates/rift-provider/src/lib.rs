@@ -7,7 +7,7 @@ mod occurrence;
 pub mod traversal;
 pub use occurrence::{
     CandidateOccurrences, OccurrencePublication, OccurrenceRead, OccurrenceSelection,
-    PortableOccurrence,
+    PortableOccurrence, release_candidate,
 };
 
 pub use adapter::{

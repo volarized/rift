@@ -10,7 +10,7 @@ use rift_protocol::{
         Registry, ReleaseOrigin, SourceAddress, SymbolAddressNamespace, SymbolFqdn, SymbolNamespace,
     },
     mcp_edges::{EdgesParams, EdgesResult, SymbolEdgesResult},
-    occurrence::{OccurrenceCandidate, OccurrenceOwner, OccurrenceTarget, StoredOccurrence},
+    occurrence::{OccurrenceOwner, OccurrenceTarget, StoredOccurrence},
     read::{Edge, PackageIdentity, Pagination, RuntimeIdentity, TraversalDirection},
     revision::{Revision, RevisionPoint},
     source_bytes::selected_source_address,
@@ -290,7 +290,7 @@ impl ReleasedEdges {
                     self.registry.as_ref(),
                 )?);
             }
-            let identity = identity(&group.seed)?;
+            let identity = rift_provider::release_candidate(&group.seed)?;
             self.projections
                 .entry(group.seed)
                 .or_insert_with(|| CandidateEdgeProjection::new(selected))
@@ -340,17 +340,6 @@ impl ReleasedEdges {
     }
 }
 
-fn identity(id: &SymbolFqdn) -> Result<OccurrenceCandidate, RiftError> {
-    Ok(OccurrenceCandidate {
-        owner: id.clone(),
-        binding: SymbolBinding::default(),
-        provider: "global".into(),
-        member: rift_core::ProviderSymbolId::for_symbol(id.as_str())?
-            .as_str()
-            .into(),
-    })
-}
-
 fn occurrences(
     edge: &Edge,
     key: &str,
@@ -391,8 +380,8 @@ fn occurrences(
     if edge.providers.is_empty() {
         return Err(invalid());
     }
-    let owner_identity = identity(&edge.from)?;
-    let target_identity = identity(&edge.to)?;
+    let owner_identity = rift_provider::release_candidate(&edge.from)?;
+    let target_identity = rift_provider::release_candidate(&edge.to)?;
     edge.providers
         .iter()
         .map(|provider| {

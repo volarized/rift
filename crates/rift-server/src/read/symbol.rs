@@ -163,6 +163,19 @@ fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolFqdn) -> 
 }
 
 impl ReadService {
+    /// Every captured use of this snapshot as candidate-bound records, in one pass.
+    ///
+    /// # Errors
+    /// Returns the context failure; unavailable candidate metadata remains a typed outcome.
+    pub fn occurrence_records(
+        &self,
+    ) -> Result<
+        Result<Vec<rift_protocol::occurrence::StoredOccurrence>, SymbolUnavailableReason>,
+        RiftError,
+    > {
+        Ok(self.index.occurrence_records(&self.local_context()?))
+    }
+
     /// Reads an admitted occurrence publication through exact selected candidate membership.
     ///
     /// # Errors

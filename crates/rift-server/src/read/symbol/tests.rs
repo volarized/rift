@@ -1869,3 +1869,85 @@ fn flow_evidence_walks_callers_and_engine_claims_both_ways() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn occurrence_records_bind_file_modules_and_release_targets() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("entry.ts"),
+        "export * as tools from './tools.js';",
+    )?;
+    std::fs::write(directory.path().join("tools.ts"), "export const value = 1;")?;
+    std::fs::write(
+        directory.path().join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    std::fs::create_dir(directory.path().join("src"))?;
+    std::fs::write(
+        directory.path().join("src/lib.rs"),
+        "pub fn encode() -> Result<(), ()> { Ok(()) }\n",
+    )?;
+    let service = build(directory.path())?;
+    let records = service
+        .occurrence_records()?
+        .map_err(|error| format!("{error:?}"))?;
+    let ends = records
+        .iter()
+        .map(|record| {
+            let owner = record
+                .owner
+                .as_ref()
+                .map(|owner| owner.candidate.owner.as_str());
+            (
+                record.kind.0.as_str(),
+                owner,
+                record.target.candidate.owner.as_str(),
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let entry = "rift://symbol/local/~/typescript/@file/entry.ts";
+    let tools = "rift://symbol/local/~/typescript/@file/tools.ts";
+    for expected in [
+        ("imports", Some(entry), tools),
+        (
+            "aliases",
+            Some("rift://symbol/local/~/typescript/@file/entry.ts#tools"),
+            tools,
+        ),
+        (
+            "contains",
+            Some(tools),
+            "rift://symbol/local/~/typescript/@file/tools.ts#value",
+        ),
+    ] {
+        assert!(ends.contains(&expected), "{expected:?} in {ends:#?}");
+    }
+    let module = records
+        .iter()
+        .filter_map(|record| record.owner.as_ref())
+        .find(|owner| owner.candidate.owner.as_str() == tools)
+        .ok_or("module owner")?;
+    assert_eq!(module.member, tools, "the module is its own member");
+    assert_eq!(
+        module.source.to_string(),
+        "rift://source?namespace=local&project=local&worktree=local&path=tools.ts#0-23",
+        "the file is the source of its module"
+    );
+    let release = records
+        .iter()
+        .find(|record| record.target.candidate.provider == "global")
+        .ok_or_else(|| format!("a release target in {ends:#?}"))?;
+    assert!(
+        release.target.source.is_none(),
+        "no release publication is selected"
+    );
+    assert!(
+        release
+            .target
+            .candidate
+            .owner
+            .as_str()
+            .starts_with("rift://symbol/stdlib/")
+    );
+    Ok(())
+}
