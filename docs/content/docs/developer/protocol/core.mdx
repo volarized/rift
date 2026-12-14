@@ -53,7 +53,7 @@ its source context selects the package that declares it.
 A Rust method's fragment names the type, then the method: `Slot/written`. Every `impl`
 block of a type is a contribution of the type's symbol, and a method of the same name in two
 blocks, as in `impl Slot<u8>` and `impl Slot<u16>`, is two contributions of one method symbol.
-Generic arguments never enter the FQDN. A call edge names the method symbol, and its
+Generic arguments never enter the address. A call edge names the method symbol, and its
 `target_source` names the declaration the call resolves to.
 
 A package namespace starts with the authority that names the package. Yarn, pnpm, and Bun
@@ -116,7 +116,7 @@ source kind. A synthetic symbol carries neither a location nor a package. Depend
 standard-library symbols can carry facts even when their provider cannot return source bytes.
 The declaration's own source-catalog unit, where its location differs from the project, rides on
 a [`symbols`](/docs/mcp#tool-symbols) declaration binding, addressed by `unit` instead
-of the `path` a project declaration carries. The logical symbol FQDN remains separate from
+of the `path` a project declaration carries. The logical symbol address remains separate from
 that physical source address.
 
 ## Address codecs

@@ -12,6 +12,7 @@ walks over several edges.
 
 Parameters:
 
+- `context` - Source owner selected for this read.
 - `fqdn` (required) - Canonical symbol address, or a list of distinct addresses.
 - `registry` - Selects the defining registry of a package symbol.
 - `revision` - Selects a commit, release, or served tree.
@@ -38,6 +39,7 @@ owner. Use `edges` for the direct edges of one symbol.
 
 Parameters:
 
+- `context` - Source owner selected for this read.
 - `from` (required) - The symbol each flow starts at: the first caller.
 - `to` (required) - The symbol each flow ends at: the last callee.
 - `registry` - Selects the defining registry of a package pair.
@@ -59,6 +61,7 @@ it reached. The server records read warnings and bounds in its logs.
 
 Parameters:
 
+- `context` - Source owner selected independently of the query's symbol addresses.
 - `include` - Optional sections to attach to the query result.
 - `query` (required) - Query text in `language`.
 - `language` - The language of `query`.
@@ -77,6 +80,7 @@ discover FQDNs and search to read syntax structure.
 
 Parameters:
 
+- `context` - Source owner selected for this read.
 - `fqdn` (required) - Canonical symbol address, or a list of distinct addresses.
 - `registry` - Selects the defining registry of a package symbol.
 - `include` - Sections to add to the default `documentation` and `source` selections.

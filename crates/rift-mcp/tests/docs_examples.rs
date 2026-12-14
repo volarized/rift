@@ -419,7 +419,7 @@ async fn capture_routed_examples(examples: &mut Map<String, Value>) -> TestResul
         ),
         (
             "global-symbol-history",
-            json!({"fqdn": collected, "context": {"kind":"package","manager":"cargo","registry":"crates.io","name":"demo"}, "registry": "crates.io", "include": {"history":true}}),
+            json!({"fqdn": collected, "context": {"kind":"package","manager":"cargo","registry":"crates.io","name":"demo"}, "registry": "crates.io", "include": ["history"]}),
         ),
         (
             "runtime-symbol",
