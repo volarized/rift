@@ -901,8 +901,7 @@ impl GlobalClient {
             .inner
             .http
             .request(method, url)
-            .header(ACCEPT, "application/json, application/problem+json")
-            .header("rift-api-version", "2");
+            .header(ACCEPT, "application/json, application/problem+json");
         if self.inner.config.telemetry.disabled().await {
             request = request.header(reqwest::header::DNT, "1");
         }

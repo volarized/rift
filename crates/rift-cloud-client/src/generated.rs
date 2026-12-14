@@ -1169,124 +1169,6 @@ pub struct DocumentationLicenseFile {
 /// The first eight lowercase hex characters of a SHA-256. The full digest is computed and
 /// compared internally; only this short form ever reaches the wire.
 pub type Digest = String;
-/// One bounded warning with repeated conditions counted per source.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct DocumentationWarning {
-    /// One content owner: a regular source or decoded notebook cell.
-    pub source: DocumentationContentIdentity,
-    /// The collection step reporting incomplete documentation.
-    pub stage: DocumentationStage,
-    /// Why one documentation source is incomplete.
-    pub kind: DocumentationWarningKind,
-    /// Number of items omitted or truncated for this condition.
-    pub count: u64,
-}
-/// The collection step reporting incomplete documentation.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
-pub enum DocumentationStage {
-    /// Source selection and byte validation.
-    #[default]
-    Source,
-    /// Format parsing and block extraction.
-    Extract,
-    /// Authored link and declaration reference resolution.
-    Resolve,
-    /// Mapping metadata to existing ranked documents.
-    Index,
-}
-impl core::fmt::Display for DocumentationStage {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Source => write!(f, "source"),
-            Self::Extract => write!(f, "extract"),
-            Self::Resolve => write!(f, "resolve"),
-            Self::Index => write!(f, "index"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for DocumentationStage {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "source" => Ok(DocumentationStage::Source),
-            "extract" => Ok(DocumentationStage::Extract),
-            "resolve" => Ok(DocumentationStage::Resolve),
-            "index" => Ok(DocumentationStage::Index),
-            _ => {
-                Err(
-                    serde::de::Error::unknown_variant(
-                        &s,
-                        &["source", "extract", "resolve", "index"],
-                    ),
-                )
-            }
-        }
-    }
-}
-/// Why one documentation source is incomplete.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
-pub enum DocumentationWarningKind {
-    /// Source bytes or their format are unavailable.
-    #[default]
-    SourceUnavailable,
-    /// Retained source ends before an addressed range.
-    SourceTruncated,
-    /// Format and extension do not select a supported parser.
-    UnsupportedFormat,
-    /// Parser refused malformed source.
-    MalformedSource,
-    /// Recognized syntax was excluded from documentation metadata.
-    OmittedRange,
-    /// A configured or format bound stopped output.
-    LimitExceeded,
-}
-impl core::fmt::Display for DocumentationWarningKind {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::SourceUnavailable => write!(f, "source_unavailable"),
-            Self::SourceTruncated => write!(f, "source_truncated"),
-            Self::UnsupportedFormat => write!(f, "unsupported_format"),
-            Self::MalformedSource => write!(f, "malformed_source"),
-            Self::OmittedRange => write!(f, "omitted_range"),
-            Self::LimitExceeded => write!(f, "limit_exceeded"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for DocumentationWarningKind {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "source_unavailable" => Ok(DocumentationWarningKind::SourceUnavailable),
-            "source_truncated" => Ok(DocumentationWarningKind::SourceTruncated),
-            "unsupported_format" => Ok(DocumentationWarningKind::UnsupportedFormat),
-            "malformed_source" => Ok(DocumentationWarningKind::MalformedSource),
-            "omitted_range" => Ok(DocumentationWarningKind::OmittedRange),
-            "limit_exceeded" => Ok(DocumentationWarningKind::LimitExceeded),
-            _ => {
-                Err(
-                    serde::de::Error::unknown_variant(
-                        &s,
-                        &[
-                            "source_unavailable",
-                            "source_truncated",
-                            "unsupported_format",
-                            "malformed_source",
-                            "omitted_range",
-                            "limit_exceeded",
-                        ],
-                    ),
-                )
-            }
-        }
-    }
-}
 /// One search hit. Its file, symbol, documentation, or commit payload carries the canonical
 /// identity. Dependency and synthetic symbols can have no readable source; file hits cannot.
 pub use rift_protocol::read::SearchHit;
@@ -1344,11 +1226,8 @@ pub struct CommitHit {
     /// the second parent. Rift carries it opaquely and never orders two revisions by comparing
     /// their identifiers.
     pub revision: String,
-    /// The commit message, cut at `COMMIT_MESSAGE_BYTES_MAX` bytes on a character boundary.
+    /// The commit message, as the history store holds it.
     pub message: String,
-    /// Whether the message ran past `COMMIT_MESSAGE_BYTES_MAX` bytes, so `message` holds
-    /// its first bytes alone.
-    pub message_truncated: bool,
     /// The author one revision records, as committed: no `.mailmap` rewrites the name or the
     /// address.
     pub author: CommitAuthor,
@@ -1356,11 +1235,9 @@ pub struct CommitHit {
     /// the committer time, not the author time.
     pub timestamp: String,
     /// The paths the commit changed against the commit it was compared with, in path order,
-    /// at most `COMMIT_PATHS_MAX`. A path `[source]` leaves out of the index, or a lockfile
+    /// including every indexed path. A path `[source]` leaves out of the index, or a lockfile
     /// `[search.text] excluded_lockfiles` names, is not listed.
     pub paths: Vec<String>,
-    /// Whether the commit changed more paths than `paths` lists.
-    pub paths_truncated: bool,
 }
 /// Identity of one revision in the workspace's version-control history, spelled the way the
 /// version-control system spells it: a branch, tag, or commit id, optionally followed by
@@ -2872,6 +2749,124 @@ impl<'de> serde::Deserialize<'de> for SyntaxFramework {
             "angular" => Ok(SyntaxFramework::Angular),
             "tailwind" => Ok(SyntaxFramework::Tailwind),
             _ => Err(serde::de::Error::unknown_variant(&s, &["angular", "tailwind"])),
+        }
+    }
+}
+/// One bounded warning with repeated conditions counted per source.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct DocumentationWarning {
+    /// One content owner: a regular source or decoded notebook cell.
+    pub source: DocumentationContentIdentity,
+    /// The collection step reporting incomplete documentation.
+    pub stage: DocumentationStage,
+    /// Why one documentation source is incomplete.
+    pub kind: DocumentationWarningKind,
+    /// Number of items omitted or truncated for this condition.
+    pub count: u64,
+}
+/// The collection step reporting incomplete documentation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
+pub enum DocumentationStage {
+    /// Source selection and byte validation.
+    #[default]
+    Source,
+    /// Format parsing and block extraction.
+    Extract,
+    /// Authored link and declaration reference resolution.
+    Resolve,
+    /// Mapping metadata to existing ranked documents.
+    Index,
+}
+impl core::fmt::Display for DocumentationStage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Source => write!(f, "source"),
+            Self::Extract => write!(f, "extract"),
+            Self::Resolve => write!(f, "resolve"),
+            Self::Index => write!(f, "index"),
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for DocumentationStage {
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.to_ascii_lowercase().as_str() {
+            "source" => Ok(DocumentationStage::Source),
+            "extract" => Ok(DocumentationStage::Extract),
+            "resolve" => Ok(DocumentationStage::Resolve),
+            "index" => Ok(DocumentationStage::Index),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &["source", "extract", "resolve", "index"],
+                    ),
+                )
+            }
+        }
+    }
+}
+/// Why one documentation source is incomplete.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
+pub enum DocumentationWarningKind {
+    /// Source bytes or their format are unavailable.
+    #[default]
+    SourceUnavailable,
+    /// Retained source ends before an addressed range.
+    SourceTruncated,
+    /// Format and extension do not select a supported parser.
+    UnsupportedFormat,
+    /// Parser refused malformed source.
+    MalformedSource,
+    /// Recognized syntax was excluded from documentation metadata.
+    OmittedRange,
+    /// A configured or format bound stopped output.
+    LimitExceeded,
+}
+impl core::fmt::Display for DocumentationWarningKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::SourceUnavailable => write!(f, "source_unavailable"),
+            Self::SourceTruncated => write!(f, "source_truncated"),
+            Self::UnsupportedFormat => write!(f, "unsupported_format"),
+            Self::MalformedSource => write!(f, "malformed_source"),
+            Self::OmittedRange => write!(f, "omitted_range"),
+            Self::LimitExceeded => write!(f, "limit_exceeded"),
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for DocumentationWarningKind {
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.to_ascii_lowercase().as_str() {
+            "source_unavailable" => Ok(DocumentationWarningKind::SourceUnavailable),
+            "source_truncated" => Ok(DocumentationWarningKind::SourceTruncated),
+            "unsupported_format" => Ok(DocumentationWarningKind::UnsupportedFormat),
+            "malformed_source" => Ok(DocumentationWarningKind::MalformedSource),
+            "omitted_range" => Ok(DocumentationWarningKind::OmittedRange),
+            "limit_exceeded" => Ok(DocumentationWarningKind::LimitExceeded),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "source_unavailable",
+                            "source_truncated",
+                            "unsupported_format",
+                            "malformed_source",
+                            "omitted_range",
+                            "limit_exceeded",
+                        ],
+                    ),
+                )
+            }
         }
     }
 }

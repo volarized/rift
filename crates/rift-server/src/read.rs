@@ -3623,7 +3623,7 @@ pub(crate) mod tests {
         );
         assert!(refused.is_err());
         assert!(
-            serde_json::from_value::<rift_protocol::symbol_read::ExactSymbolParams>(
+            serde_json::from_value::<rift_protocol::symbol_read::SymbolCandidatesParams>(
                 json!({"fqdn": raw_address})
             )
             .is_err()

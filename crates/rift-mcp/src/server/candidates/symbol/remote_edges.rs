@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_cloud_client::{GlobalClient, edges::EdgeReadLimits};
+use rift_cloud_client::GlobalClient;
 use rift_error::{RiftError, errors};
 use rift_protocol::{
     context::PublicationAgreement,
@@ -74,14 +74,12 @@ pub(super) async fn read(
         .map_err(|_| read_failure(invalid()))?;
     let mut selection = SelectedEdges::new(selected.value).map_err(read_failure)?;
     let capabilities = within_deadline(deadline, "edges", client.capabilities()).await?;
-    let mut remaining = EdgeReadLimits { requests_max: 64 };
     for group in std::mem::take(&mut selection.groups).into_values() {
         let pages = acquire(
             &client,
             &params,
             &group,
             &capabilities,
-            &mut remaining,
             &mut agreement,
             deadline,
         )
@@ -299,7 +297,6 @@ async fn acquire(
     params: &EdgesParams,
     group: &ReleaseGroup,
     capabilities: &rift_cloud_client::Capabilities,
-    remaining: &mut EdgeReadLimits,
     agreement: &mut PublicationAgreement,
     deadline: RequestDeadline,
 ) -> Result<Vec<SymbolEdgesResult>, SymbolUnavailableReason> {
@@ -328,10 +325,6 @@ async fn acquire(
         .collect::<Vec<_>>();
     let mut answers = Vec::new();
     for ids in ids.chunks(ids_max) {
-        remaining.requests_max = remaining
-            .requests_max
-            .checked_sub(1)
-            .ok_or(SymbolUnavailableReason::ResultBound)?;
         let mut request = params.clone();
         request.fqdn = rift_protocol::symbol_read::SymbolAddresses::new(ids.to_vec())
             .map_err(|_| SymbolUnavailableReason::ResultBound)?;

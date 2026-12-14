@@ -154,7 +154,6 @@ struct FixtureState {
 
 #[derive(Debug, Eq, PartialEq)]
 struct CapturedRequest {
-    api_version: Option<String>,
     method: Method,
     path: String,
     query: Option<String>,
@@ -237,11 +236,6 @@ async fn fixture_handler(
     *state.last_path.lock().await = Some(path.clone());
     *state.last_query.lock().await = query.clone();
     state.request_log.lock().await.push(CapturedRequest {
-        api_version: parts
-            .headers
-            .get("rift-api-version")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned),
         method: parts.method,
         path: path.clone(),
         query: query.clone(),

@@ -15,7 +15,7 @@ use oas3::spec::{ObjectOrReference, ObjectSchema, Operation, Response, Schema, S
 use schemars::generate::SchemaSettings;
 use serde_json::{Value, json};
 
-use rift_protocol::documentation::{DocumentationContext, DocumentationHit};
+use rift_protocol::documentation::DocumentationHit;
 use rift_protocol::read::{
     PackageIdentity, SEARCH_PATTERN_CHARS_MAX, SourceUnitId, Symbol, SymbolFqdn,
 };
@@ -816,7 +816,6 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let _ = generator.subschema_for::<rift_protocol::identity::RegistryFilter>();
     let _ = generator.subschema_for::<SymbolFqdn>();
     let _ = generator.subschema_for::<DocumentationHit>();
-    let _ = generator.subschema_for::<DocumentationContext>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchHit>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchTraversal>();
     let _ = generator.subschema_for::<rift_protocol::mcp_symbol::SymbolsParams>();

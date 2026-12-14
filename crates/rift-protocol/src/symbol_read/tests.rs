@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
-use super::{CapturedViewId, ExactSymbolParams, ExactSymbolResult, SymbolContribution};
-use crate::read::{Symbol, SymbolFqdn, SymbolInclude};
+use super::{CapturedViewId, SymbolCandidatesParams, SymbolCandidatesResult, SymbolContribution};
+use crate::read::{Symbol, SymbolFqdn, SymbolHistory};
 
 const ID: &str = "rift://symbol/local/~/rust/app/parser/parse";
 const VIEW: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -32,49 +32,25 @@ fn declaration(path: &str, signature: u64, documentation: u64) -> Value {
 }
 
 #[test]
-fn exact_requests_validate_identity_and_reject_unknown_members() {
-    let request: ExactSymbolParams =
-        serde_json::from_value(json!({"fqdn": ID})).expect("valid fixture");
-    assert_eq!(request.fqdn.as_str(), ID);
+fn candidate_requests_validate_identity_and_metadata_selection() {
+    let id = "rift://symbol/rust/app/parser#parse";
+    let request: SymbolCandidatesParams =
+        serde_json::from_value(json!({"fqdn": id})).expect("request");
+    assert_eq!(request.fqdn.as_str(), id);
     assert!(request.include.is_empty());
-    assert_eq!(request.max_results, 10);
-    assert_eq!(request.page, 1);
-    assert_eq!(request.revision, None);
-    let empty: ExactSymbolParams =
-        serde_json::from_value(json!({"fqdn": ID, "include": {}})).expect("valid fixture");
-    assert!(empty.include.is_empty());
-    let history: ExactSymbolParams =
-        serde_json::from_value(json!({"fqdn": ID, "include": {"history": true}}))
-            .expect("valid fixture");
-    assert_eq!(
-        history.include,
-        SymbolInclude {
-            history: true,
-            ..SymbolInclude::default()
-        }
-    );
-    let source = serde_json::from_value::<ExactSymbolParams>(
-        json!({"fqdn": ID, "include": {"source": true}}),
-    )
-    .expect_err("a declaration's source is read by source address, never through `include`");
-    assert!(
-        source.to_string().contains("unknown field `source`"),
-        "{source}"
-    );
-    serde_json::from_value::<ExactSymbolParams>(json!({"fqdn": ID, "include": ["history"]}))
-        .expect_err("`include` is an object, never an array");
-
-    assert!(
-        serde_json::from_value::<ExactSymbolParams>(json!({"fqdn": ID, "unknown": true})).is_err()
-    );
-    for malformed in [
-        "parse",
-        "rift://symbol/rust/src/lib.rs/parse#",
-        "rift://symbol/local/~/rust/app/%70arse",
+    assert_eq!((request.page, request.max_results), (1, 10));
+    let selected: SymbolCandidatesParams =
+        serde_json::from_value(json!({"fqdn": id, "include": ["documentation", "signatures"]}))
+            .expect("metadata selection");
+    assert_eq!(selected.include.len(), 2);
+    for value in [
+        json!({"fqdn": "parse"}),
+        json!({"fqdn": id, "include": ["source"]}),
+        json!({"fqdn": id, "unknown": true}),
+        json!({}),
     ] {
-        assert!(serde_json::from_value::<ExactSymbolParams>(json!({"fqdn": malformed})).is_err());
+        assert!(serde_json::from_value::<SymbolCandidatesParams>(value).is_err());
     }
-    assert!(serde_json::from_value::<ExactSymbolParams>(json!({})).is_err());
 }
 
 #[test]
@@ -104,8 +80,10 @@ fn captured_view_requires_complete_key_and_unknown_fields_are_refused() {
         assert!(serde_json::from_value::<CapturedViewId>(json!(refused)).is_err());
     }
     assert!(
-        serde_json::from_value::<ExactSymbolParams>(json!({"fqdn": ID, "view": "01234567"}))
-            .is_err()
+        serde_json::from_value::<SymbolCandidatesParams>(
+            json!({"fqdn": "rift://symbol/rust/app/parser#parse", "view": "01234567"})
+        )
+        .is_err()
     );
 }
 
@@ -209,147 +187,53 @@ fn declaration_projection_references_one_object() {
 }
 
 #[test]
-fn source_less_success_stays_distinct_from_missing_and_unavailable() {
-    let requested = SymbolFqdn::parse(ID).expect("valid fixture");
-    let found = json!({
-        "outcome": "found",
-        "symbol": symbol(),
-        "revision": COMMIT_REVISION,
-        "declarations": [], "pagination":{"page":1,"pages":0,"max_results":10,"total":0}
-    });
-    let result: ExactSymbolResult = serde_json::from_value(found.clone()).expect("valid fixture");
-    assert!(result.is_valid_for(&requested));
-    assert_eq!(serde_json::to_value(result).expect("valid fixture"), found);
-    for altered in [Value::Null, json!("rift://symbol/local/~/rust/app/other")] {
-        let mut value = found.clone();
-        value["symbol"]["fqdn"] = altered;
-        let result: ExactSymbolResult = serde_json::from_value(value).expect("valid fixture");
-        assert!(!result.is_valid_for(&requested));
+fn candidate_answers_keep_empty_selection_distinct_from_unavailable() {
+    let request: SymbolCandidatesParams =
+        serde_json::from_value(json!({"fqdn": "rift://symbol/rust/app/parser#parse"}))
+            .expect("request");
+    let empty = SymbolCandidatesResult::source_page(&request, Vec::new());
+    assert!(empty.is_valid_for_request(&request));
+    let unavailable = SymbolCandidatesResult::unavailable(
+        &request,
+        super::SymbolUnavailableReason::NoResultsFound,
+    );
+    assert!(unavailable.is_valid_for_request(&request));
+    assert_ne!(empty, unavailable);
+    let schema =
+        serde_json::to_value(schemars::schema_for!(SymbolCandidatesParams)).expect("schema");
+    let validator = jsonschema::validator_for(&schema).expect("validator");
+    assert!(validator.is_valid(&serde_json::to_value(&request).expect("request")));
+    for limit in [0, 10001] {
+        assert!(!validator.is_valid(&json!({"fqdn": request.fqdn, "max_results": limit})));
     }
-    let mut released = found.clone();
-    released["revision"] = json!("rift://revision/cargo/app@1.0.0");
-    assert!(
-        !serde_json::from_value::<ExactSymbolResult>(released)
-            .expect("valid fixture")
-            .is_valid_for(&requested),
-        "a project answer never reports a release revision"
-    );
-    assert!(
-        SymbolFqdn::parse("rift://symbol/local").is_err(),
-        "an unparsed request identity is refused before selection"
-    );
-    let mut wrong_language = found;
-    wrong_language["symbol"]["language"] = json!("typescript");
-    assert!(
-        !serde_json::from_value::<ExactSymbolResult>(wrong_language)
-            .expect("valid fixture")
-            .is_valid_for(&requested)
-    );
-
-    let missing = json!({
-        "outcome": "missing",
-        "symbol_not_found": {"fqdn": ID, "alternatives": [{
-            "fqdn": "rift://symbol/local/~/rust/app/parser/read",
-            "name": "read",
-            "match_context": ["module", "name"]
-        }]},
-        "revision": COMMIT_REVISION
-    });
-    let result: ExactSymbolResult = serde_json::from_value(missing.clone()).expect("valid fixture");
-    assert!(result.is_valid_for(&requested));
-    assert_eq!(
-        serde_json::to_value(result).expect("valid fixture"),
-        missing
-    );
-    let unavailable = json!({"outcome": "unavailable", "fqdn": ID, "reason": "index_preparing"});
-    let result: ExactSymbolResult =
-        serde_json::from_value(unavailable.clone()).expect("valid fixture");
-    assert!(result.is_valid_for(&requested));
-    assert_eq!(
-        serde_json::to_value(result).expect("valid fixture"),
-        unavailable
-    );
-}
-
-#[test]
-fn exact_request_schema_advertises_codec_owners_and_declaration_bounds() {
-    let schema = serde_json::to_value(schemars::schema_for!(ExactSymbolParams)).expect("schema");
-    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
-    for id in [
-        ID,
-        "rift://symbol/local@sdk/~/rust/app#load",
-        "rift://symbol/local:docs/~/typescript/page#beacon",
-        "rift://symbol/local@sdk:docs/~/typescript/page#beacon",
-        "rift://symbol/npm/@types/node/~/typescript/node:buffer#Buffer",
-        "rift://symbol/stdlib/cpython/~/python/builtins#len",
-        "rift://symbol/cargo/demo/~/rust/demo#run",
-    ] {
-        SymbolFqdn::parse(id).expect("canonical fixture");
-        assert!(validator.is_valid(&json!({"fqdn": id})), "{id}");
-    }
-    for value in [
-        json!({"fqdn": "rift://symbol/rust/src/lib.rs/parse#"}),
-        json!({"fqdn": ID, "max_results": 0}),
-        json!({"fqdn": ID, "max_results": 10001}),
-        json!({"fqdn": ID, "declaration_cursor": ""}),
-        json!({"fqdn": ID, "name": "parse"}),
-    ] {
-        assert!(!validator.is_valid(&value), "{value}");
-    }
-    let view_schema = serde_json::to_value(schemars::schema_for!(CapturedViewId)).expect("schema");
-    let view_validator = jsonschema::validator_for(&view_schema).expect("schema compiles");
-    assert!(view_validator.is_valid(&json!(VIEW)));
-    assert!(!view_validator.is_valid(&json!(VIEW[..8].to_owned())));
-    assert!(!view_validator.is_valid(&json!(VIEW.to_uppercase())));
 }
 
 const PACKAGE_ID: &str = "rift://symbol/cargo/demo/~/rust/demo#run";
 
-/// A found package symbol whose history lists three release edges, newest release first.
-fn released_symbol() -> Value {
-    let mut symbol = symbol();
-    symbol["fqdn"] = json!(PACKAGE_ID);
-    symbol["name"] = json!("run");
+/// A package history listing three release edges, newest release first.
+fn released_history() -> Value {
     json!({
-        "outcome": "found",
-        "symbol": symbol,
-        "revision": "rift://revision/cargo/demo@1.1.0",
-        "declarations": [],
-        "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0},
-        "history": {
-            "symbol": PACKAGE_ID,
-            "edges": [
-                {"edge": "removed_in_release", "revision": "rift://revision/cargo/demo@2.0.0"},
-                {
-                    "edge": "changed_in_release",
-                    "revision": "rift://revision/cargo/demo@1.1.0",
-                    "change": "signature_changed"
-                },
-                {"edge": "introduced_in_release", "revision": "rift://revision/cargo/demo@1.0.0"}
-            ],
-            "complete": true
-        }
+        "symbol": PACKAGE_ID,
+        "edges": [
+            {"edge": "removed_in_release", "revision": "rift://revision/cargo/demo@2.0.0"},
+            {"edge": "changed_in_release", "revision": "rift://revision/cargo/demo@1.1.0", "change": "signature_changed"},
+            {"edge": "introduced_in_release", "revision": "rift://revision/cargo/demo@1.0.0"}
+        ],
+        "complete": true
     })
 }
 
 #[test]
-fn release_history_round_trips_in_the_served_schema() {
+fn release_history_round_trips_with_its_recorded_edges() {
     let requested = SymbolFqdn::parse(PACKAGE_ID).expect("valid fixture");
-    let found = released_symbol();
-    let schema = serde_json::to_value(schemars::schema_for!(ExactSymbolResult)).expect("schema");
+    let found = released_history();
+    let schema = serde_json::to_value(schemars::schema_for!(SymbolHistory)).expect("schema");
     let validator = jsonschema::validator_for(&schema).expect("schema compiles");
     assert!(validator.is_valid(&found), "{found}");
-    let result: ExactSymbolResult = serde_json::from_value(found.clone()).expect("valid fixture");
+    let result: SymbolHistory = serde_json::from_value(found.clone()).expect("valid fixture");
     assert!(result.is_valid_for(&requested));
     assert_eq!(serde_json::to_value(&result).expect("valid fixture"), found);
-    let ExactSymbolResult::Found {
-        history: Some(read),
-        ..
-    } = &result
-    else {
-        panic!("found answer carries its history");
-    };
-    let versions: Vec<_> = read
+    let versions: Vec<_> = result
         .edges
         .iter()
         .filter_map(|edge| edge.release()?.release_version())
@@ -361,9 +245,9 @@ fn release_history_round_trips_in_the_served_schema() {
 fn release_history_answers_only_for_its_package_owner() {
     let requested = SymbolFqdn::parse(PACKAGE_ID).expect("valid fixture");
     let altered = |member: &str, value: Value| {
-        let mut altered = released_symbol();
-        altered["history"][member] = value;
-        serde_json::from_value::<ExactSymbolResult>(altered)
+        let mut altered = released_history();
+        altered[member] = value;
+        serde_json::from_value::<SymbolHistory>(altered)
             .map(|result| result.is_valid_for(&requested))
     };
     let other_owner =
@@ -410,18 +294,16 @@ fn release_history_answers_only_for_its_package_owner() {
 #[test]
 fn a_project_history_carries_no_release_edge() {
     let project = SymbolFqdn::parse(ID).expect("valid fixture");
-    let mut local = released_symbol();
-    local["symbol"]["fqdn"] = json!(ID);
-    local["revision"] = json!(COMMIT_REVISION);
-    local["history"]["symbol"] = json!(ID);
+    let mut local = released_history();
+    local["symbol"] = json!(ID);
     assert!(
-        !serde_json::from_value::<ExactSymbolResult>(local.clone())
+        !serde_json::from_value::<SymbolHistory>(local.clone())
             .expect("valid fixture")
             .is_valid_for(&project)
     );
-    local["history"]["edges"] = json!([]);
+    local["edges"] = json!([]);
     assert!(
-        serde_json::from_value::<ExactSymbolResult>(local)
+        serde_json::from_value::<SymbolHistory>(local.clone())
             .expect("valid fixture")
             .is_valid_for(&project)
     );

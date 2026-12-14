@@ -1863,17 +1863,22 @@ mod tests {
                 expected
             );
         }
-        let mut params: rift_protocol::symbol_read::ExactSymbolParams = authored_example();
-        params.include = rift_protocol::read::SymbolInclude {
-            documentation: true,
-            history: true,
-        };
+        let mut params: rift_protocol::symbol_read::SymbolCandidatesParams =
+            serde_json::from_value(
+                serde_json::json!({"fqdn": "rift://symbol/rust/app/parser#parse"}),
+            )
+            .expect("candidate request");
+        params.include = [
+            rift_protocol::symbol_read::SymbolSourceInclude::Documentation,
+            rift_protocol::symbol_read::SymbolSourceInclude::Signatures,
+        ]
+        .into();
         let encoded = serde_json::to_value(&params).expect("canonical symbol request");
         assert_eq!(encoded["fqdn"], params.fqdn.as_str());
         assert!(encoded.get("name").is_none());
         assert_eq!(
             encoded["include"],
-            serde_json::json!({"documentation": true, "history": true})
+            serde_json::json!(["signatures", "documentation"])
         );
     }
 
@@ -2006,11 +2011,9 @@ mod tests {
             "hit": {"target": "commit", "commit": {
                 "revision": revision,
                 "message": "Bound comparisons at 512 changed paths\n",
-                "message_truncated": false,
                 "author": {"name": "Alice", "email": "alice@example.com"},
                 "timestamp": "2026-09-22T14:03:11+02:00",
                 "paths": ["crates/rift-server/src/change.rs"],
-                "paths_truncated": false
             }}
         }))
         .expect("a commit hit");

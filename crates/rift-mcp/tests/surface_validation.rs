@@ -1383,7 +1383,7 @@ async fn a_commit_search_hit_validates_against_the_served_output_schema() -> Tes
     let validators = tool_validators(&client.list_all_tools().await?)?;
     let (input_validator, output_validator) =
         validators.get("search").ok_or("search is advertised")?;
-    let request = json!({"query": "SELECT ?message ?message_truncated ?author_name ?email ?path ?paths_truncated { SERVICE :search { ?hit :query 'witness'; :target 'commit'; :hit ?entry . ?entry :commit ?commit . ?commit :message ?message; :message_truncated ?message_truncated; :author ?author; :paths ?paths; :paths_truncated ?paths_truncated . ?author :name ?author_name; :email ?email . ?paths :index 0; :value ?path } }"});
+    let request = json!({"query": "SELECT ?message ?author_name ?email ?path { SERVICE :search { ?hit :query 'witness'; :target 'commit'; :hit ?entry . ?entry :commit ?commit . ?commit :message ?message; :author ?author; :paths ?paths . ?author :name ?author_name; :email ?email . ?paths :index 0; :value ?path } }"});
     assert_validates(input_validator, &request, "commit search request");
 
     let deadline = tokio::time::Instant::now() + COMMIT_FILL_WAIT_MAX;
@@ -1415,11 +1415,9 @@ async fn a_commit_search_hit_validates_against_the_served_output_schema() -> Tes
     let row = &rows[0];
     for (field, expected) in [
         ("message", "introduce the change witness\n"),
-        ("message_truncated", "false"),
         ("author_name", "Rift Fixture"),
         ("email", "fixture@rift.invalid"),
         ("path", "change_witness.rs"),
-        ("paths_truncated", "false"),
     ] {
         assert_eq!(workspace_client::query::literal(row, field)?, expected);
     }
