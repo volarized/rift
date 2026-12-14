@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rift_protocol::documentation::{
-    DOCUMENTATION_BLOCKS_CEILING, DOCUMENTATION_REFERENCES_CEILING, DOCUMENTATION_SOURCES_CEILING,
     DocumentationBlock, DocumentationContentIdentity, DocumentationDigest, DocumentationLink,
     DocumentationReference, DocumentationReferenceCandidate, DocumentationReferenceEvidence,
     DocumentationSource, DocumentationUnresolvedReason,
@@ -16,7 +15,9 @@ use super::links::{DeclarationLinkMatch, DeclarationLinkNames, Destination, loca
 use super::references::{DeclarationNames, DocumentationDeclaration};
 use rift_error::{RiftError, errors};
 
-const RESOLUTION_DEPENDENCIES_MAX: usize = DOCUMENTATION_REFERENCES_CEILING as usize * 5;
+// Cache bounds affect reuse; every fact is resolved even when no cache is retained.
+const RESOLUTION_DEPENDENCIES_MAX: usize = 250_000_000;
+const RESOLUTION_BLOCKS_MAX: usize = 50_000_000;
 
 /// Current facts consumed by documentation link and declaration resolution.
 pub(super) struct ResolutionInput<'a> {
@@ -192,13 +193,12 @@ impl ResolutionCache {
     /// Reuses results for blocks whose raw facts and resolver dependencies are unchanged.
     ///
     /// The cache retains identities, ranges, authored spellings, and resolved metadata. Source
-    /// text remains with the caller. A missing or over-bound cache triggers one complete bounded
+    /// text remains with the caller. A missing or over-bound cache triggers one complete
     /// resolution pass and may omit the next cache.
     pub(super) fn resolve(
         previous: Option<&Self>,
         input: &ResolutionInput<'_>,
     ) -> Result<ResolutionOutput, RiftError> {
-        validate_input(input)?;
         let indexes = ResolverIndexes::new(input, previous)?;
         let facts = collect_block_facts(input)?;
         let plan = ResolutionPlan::new(previous, &facts, &indexes)?;
@@ -437,7 +437,7 @@ fn valid_previous<'a>(
         cache.revision.as_ref() == Some(revision)
             && cache.complete
             && cacheable
-            && cache.blocks.len() <= DOCUMENTATION_BLOCKS_CEILING as usize
+            && cache.blocks.len() <= RESOLUTION_BLOCKS_MAX
             && cache.states.len() <= RESOLUTION_DEPENDENCIES_MAX
             && cache.reverse.len() <= RESOLUTION_DEPENDENCIES_MAX
             && reverse_membership_count(&cache.reverse) <= RESOLUTION_DEPENDENCIES_MAX
@@ -726,25 +726,6 @@ fn assemble_output(
         unresolved_references,
         next_cache,
     })
-}
-
-fn validate_input(input: &ResolutionInput<'_>) -> Result<(), RiftError> {
-    super::references::validate_reference_counts(input.declarations.len(), 0)?;
-    if input.sources.len() > DOCUMENTATION_SOURCES_CEILING as usize
-        || input.blocks.len() > DOCUMENTATION_BLOCKS_CEILING as usize
-        || input
-            .resolvable_links
-            .len()
-            .saturating_add(input.fixed_unresolved_links.len())
-            > DOCUMENTATION_REFERENCES_CEILING as usize
-        || input.candidates.len() > DOCUMENTATION_REFERENCES_CEILING as usize
-        || input.fragments.len() > DOCUMENTATION_REFERENCES_CEILING as usize
-    {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("resolution")
-            .fail();
-    }
-    Ok(())
 }
 
 fn dependency_count(facts: &BTreeMap<DocumentationDigest, BlockFacts<'_>>) -> usize {

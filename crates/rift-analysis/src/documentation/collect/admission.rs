@@ -10,16 +10,10 @@ use rift_protocol::documentation::{
 use rift_protocol::read::TextRange;
 
 use super::{Collected, CollectedBlock, DocumentationInput, warn};
-use crate::documentation::DocumentationLimits;
 use crate::documentation::input::slice;
-use crate::documentation::publication::{contains, contains_link_range, text_fits, valid_text};
+use crate::documentation::publication::{contains, contains_link_range, valid_text};
 
-/// Leaves out each field of one source that its block or an accepted bound cannot hold.
-///
-/// The block, its text, and every other field stay, so one field never refuses a
-/// publication. A field past a bound counts as `limit_exceeded`, a field its block cannot
-/// place as `omitted_range`, in the collection coverage and in a warning of its source. The
-/// coverage keeps the whole count when the collection's warnings reach their bound.
+/// Leaves out fields whose ranges or identities cannot be placed in their block.
 ///
 /// # Errors
 ///
@@ -34,11 +28,10 @@ pub(super) fn leave_out_refused_fields(
     for candidate in &facts.candidates {
         addresses_source(input, &candidate.range, "reference.range")?;
     }
-    let limits = input.limits();
     let mut omissions = FieldOmissions::default();
     for block in &mut facts.blocks {
-        omissions.admit_headings(block, limits);
-        omissions.admit_language(block, limits);
+        omissions.admit_headings(block);
+        omissions.admit_language(block);
     }
     let blocks: BTreeMap<_, _> = facts
         .blocks
@@ -47,25 +40,19 @@ pub(super) fn leave_out_refused_fields(
         .collect();
     let mut addresses = BTreeSet::new();
     for links in [&mut facts.links, &mut facts.unresolved_links] {
-        links.retain(|link| omissions.admits_link(link, &blocks, limits, &mut addresses));
+        links.retain(|link| omissions.admits_link(link, &blocks, &mut addresses));
     }
     facts
         .candidates
-        .retain(|candidate| omissions.admits_candidate(candidate, &blocks, limits));
+        .retain(|candidate| omissions.admits_candidate(candidate, &blocks));
     let omitted = omissions.counted();
     facts.fields_omitted = omitted;
-    for (kind, count) in [
-        (
-            DocumentationWarningKind::LimitExceeded,
-            omitted.limit_exceeded,
-        ),
-        (
-            DocumentationWarningKind::OmittedRange,
-            omitted.omitted_range,
-        ),
-    ] {
-        warn(input, facts, kind, count);
-    }
+    warn(
+        input,
+        facts,
+        DocumentationWarningKind::OmittedRange,
+        omitted.omitted_range,
+    );
     Ok(())
 }
 
@@ -88,32 +75,24 @@ type LinkAddresses = BTreeSet<(DocumentationDigest, u64, u64)>;
 #[derive(Default)]
 struct FieldOmissions {
     counts: DocumentationFieldsOmitted,
-    /// Each left out heading once, however many blocks stand under it, with whether a bound
-    /// left it out.
-    headings: BTreeMap<(u32, String), bool>,
+    /// Each left out heading once, however many blocks stand under it.
+    headings: BTreeSet<(u32, String)>,
 }
 
 impl FieldOmissions {
     fn counted(self) -> DocumentationFieldsOmitted {
         let mut counts = self.counts;
-        for past_bound in self.headings.into_values() {
-            if past_bound {
-                counts.limit_exceeded += 1;
-            } else {
-                counts.omitted_range += 1;
-            }
-        }
+        counts.omitted_range += self.headings.len() as u64;
         counts
     }
 
-    fn admit_headings(&mut self, block: &mut CollectedBlock, limits: DocumentationLimits) {
+    fn admit_headings(&mut self, block: &mut CollectedBlock) {
         let mut previous_level = 0;
         block.heading_path.retain(|heading| {
             let DocumentationHeading { level, name } = heading;
-            let past_bound = *level > limits.heading_depth_max || !text_fits(name, Some(&limits));
             let placed = *level > previous_level && !name.is_empty();
-            if past_bound || !placed {
-                self.headings.insert((*level, name.clone()), past_bound);
+            if !placed {
+                self.headings.insert((*level, name.clone()));
                 return false;
             }
             previous_level = *level;
@@ -121,14 +100,10 @@ impl FieldOmissions {
         });
     }
 
-    fn admit_language(&mut self, block: &mut CollectedBlock, limits: DocumentationLimits) {
-        let refused = block
-            .language
-            .take_if(|language| !valid_text(language, Some(&limits)));
-        match refused {
-            Some(language) if language.is_empty() => self.counts.omitted_range += 1,
-            Some(_) => self.counts.limit_exceeded += 1,
-            None => {}
+    fn admit_language(&mut self, block: &mut CollectedBlock) {
+        let refused = block.language.take_if(|language| !valid_text(language));
+        if refused.is_some() {
+            self.counts.omitted_range += 1;
         }
     }
 
@@ -136,35 +111,31 @@ impl FieldOmissions {
         &mut self,
         link: &DocumentationLink,
         blocks: &BlockRanges<'_>,
-        limits: DocumentationLimits,
         addresses: &mut LinkAddresses,
     ) -> bool {
         let placed = blocks
             .get(&link.block)
             .is_some_and(|block| contains_link_range(block, &link.range))
             && addresses.insert((link.block.clone(), link.range.start, link.range.end));
-        self.admits(placed, text_fits(&link.authored, Some(&limits)))
+        self.admits(placed)
     }
 
     fn admits_candidate(
         &mut self,
         candidate: &DocumentationReferenceCandidate,
         blocks: &BlockRanges<'_>,
-        limits: DocumentationLimits,
     ) -> bool {
         let placed = blocks
             .get(&candidate.block)
             .is_some_and(|block| contains(block, &candidate.range));
-        self.admits(placed, text_fits(&candidate.authored, Some(&limits)))
+        self.admits(placed)
     }
 
-    fn admits(&mut self, placed: bool, fits: bool) -> bool {
-        match (placed, fits) {
-            (false, _) => self.counts.omitted_range += 1,
-            (true, false) => self.counts.limit_exceeded += 1,
-            (true, true) => return true,
+    fn admits(&mut self, placed: bool) -> bool {
+        if !placed {
+            self.counts.omitted_range += 1;
         }
-        false
+        placed
     }
 }
 
@@ -242,7 +213,6 @@ mod tests {
             .map(|warning| (warning.kind, warning.count))
             .collect();
         assert_eq!(facts.fields_omitted.omitted_range, 8);
-        assert_eq!(facts.fields_omitted.limit_exceeded, 0);
         // Two headings, one language, three links, two candidates.
         assert_eq!(warnings, [(DocumentationWarningKind::OmittedRange, 8)]);
     }

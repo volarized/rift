@@ -1406,36 +1406,6 @@ pub fn declare_archive_ranges(schema: &mut Schema) {
     }
 }
 
-/// Advertises the accepted documentation byte bounds on each quantity key.
-pub fn declare_documentation_ranges(schema: &mut Schema) {
-    use crate::configuration::ByteSize;
-    use crate::documentation::{
-        DOCUMENTATION_SOURCE_BYTES_CEILING, DOCUMENTATION_TEXT_BYTES_CEILING,
-        DOCUMENTATION_TOTAL_BYTES_CEILING, DocumentationConfiguration,
-    };
-    for (property, maximum) in [
-        (
-            property!(DocumentationConfiguration, max_file),
-            u64::from(DOCUMENTATION_SOURCE_BYTES_CEILING),
-        ),
-        (
-            property!(DocumentationConfiguration, max_total),
-            DOCUMENTATION_TOTAL_BYTES_CEILING,
-        ),
-        (
-            property!(DocumentationConfiguration, max_text),
-            u64::from(DOCUMENTATION_TEXT_BYTES_CEILING),
-        ),
-    ] {
-        annotate_property(
-            schema,
-            property,
-            RIFT_RANGE,
-            range(&ByteSize::from_bytes(1), &ByteSize::from_bytes(maximum)),
-        );
-    }
-}
-
 /// A [`SourceConfiguration`](crate::source::SourceConfiguration) states its `ByteSize`
 /// bound as `rift:range` on the key: schema validation alone cannot compare `"512mb"`
 /// against a ceiling, so the server enforces the bound at load and the schema carries it

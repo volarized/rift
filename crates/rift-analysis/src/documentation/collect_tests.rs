@@ -409,7 +409,7 @@ fn incremental_attached_comments_reuse_facts_when_an_unattached_identity_changes
 }
 
 #[test]
-fn reopening_source_inputs_keeps_exact_bytes_syntax_limits_and_partition() {
+fn reopening_source_inputs_keeps_exact_bytes_syntax_and_partition() {
     use std::sync::Arc;
 
     let text = Arc::new("/// Compass documentation.\npub struct Compass;\n".to_owned());
@@ -437,40 +437,27 @@ fn reopening_source_inputs_keeps_exact_bytes_syntax_limits_and_partition() {
     let identity = &sources.sources()[0].source().identity;
     let previous = collect_documentation(&sources, &[]).expect("input collected");
     let format = DocumentationSourceFormat::AttachedComment;
-    let limits = DocumentationLimits::default();
     let reopened = previous
-        .reuse_source_input(identity, &text, Some(&facts), format, 16, limits)
+        .reuse_source_input(identity, &text, Some(&facts), format, 16)
         .expect("prior input metadata");
     assert_eq!(reopened.source(), sources.sources()[0].source());
     assert!(std::ptr::eq(
         reopened.chunks(),
         sources.sources()[0].chunks()
     ));
-    let changed_limits = DocumentationLimits::from_configuration(&DocumentationConfiguration {
-        max_file: rift_protocol::configuration::ByteSize::from_bytes(128),
-        ..Default::default()
-    })
-    .expect("smaller source limit");
     let different_text = Arc::new((*text).clone());
     let different_facts = parse().shared_facts();
     let refused = [
-        (&different_text, Some(&facts), format, 16, limits),
-        (&text, Some(&different_facts), format, 16, limits),
-        (&text, None, format, 16, limits),
-        (&text, Some(&facts), format, 32, limits),
-        (
-            &text,
-            Some(&facts),
-            DocumentationSourceFormat::Markdown,
-            16,
-            limits,
-        ),
-        (&text, Some(&facts), format, 16, changed_limits),
+        (&different_text, Some(&facts), format, 16),
+        (&text, Some(&different_facts), format, 16),
+        (&text, None, format, 16),
+        (&text, Some(&facts), format, 32),
+        (&text, Some(&facts), DocumentationSourceFormat::Markdown, 16),
     ];
-    for (text, syntax, format, chunk_bytes, limits) in refused {
+    for (text, syntax, format, chunk_bytes) in refused {
         assert!(
             previous
-                .reuse_source_input(identity, text, syntax, format, chunk_bytes, limits)
+                .reuse_source_input(identity, text, syntax, format, chunk_bytes)
                 .is_none()
         );
     }
@@ -640,55 +627,31 @@ fn package_sibling_link_resolves_with_exact_source_unit() {
 }
 
 #[test]
-fn aggregate_block_limit_omits_source_and_keeps_later_source() {
-    let configuration = DocumentationConfiguration {
-        max_blocks: 4,
-        ..DocumentationConfiguration::default()
-    };
-    let limits = DocumentationLimits::from_configuration(&configuration).expect("accepted limits");
-    let block_count = configuration.max_blocks as usize / 2 + 1;
-    let large = "entry.\n\n".repeat(block_count);
-    let sources = DocumentationSourceSet::with_limits(
-        vec![
-            input("a.txt", &large),
-            input("b.txt", &large),
-            input("z.txt", "kept.\n"),
-        ],
-        &limits,
-    )
-    .expect("bounded source set");
-
-    let collection = collect_documentation(&sources, &[]).expect("bounded collection");
+fn aggregate_collection_keeps_every_source_block() {
+    let large = "entry.\n\n".repeat(3);
+    let sources = DocumentationSourceSet::new(vec![
+        input("a.txt", &large),
+        input("b.txt", &large),
+        input("z.txt", "kept.\n"),
+    ])
+    .expect("sources");
+    let collection = collect_documentation(&sources, &[]).expect("collection");
     let index = collection.index();
+    assert_eq!(index.blocks.len(), 7);
+    assert_eq!(index.coverage.parsed, 3);
+    let paths: std::collections::BTreeSet<_> = index
+        .blocks
+        .iter()
+        .map(|block| &block.source.source)
+        .collect();
     assert_eq!(
-        index.blocks.len(),
-        4,
-        "the aggregate fixture admits four blocks"
+        paths,
+        index
+            .sources
+            .iter()
+            .map(|source| &source.identity.source)
+            .collect()
     );
-    assert_eq!(index.coverage.selected, 3);
-    assert_eq!(index.coverage.parsed, 2);
-    assert_eq!(index.coverage.omitted, 1);
-    assert!(index.blocks.iter().any(|block| {
-        matches!(
-            &block.source.source,
-            DocumentationSourceIdentity::Project { path } if path.0 == "z.txt"
-        )
-    }));
-    assert!(!index.blocks.iter().any(|block| {
-        matches!(
-            &block.source.source,
-            DocumentationSourceIdentity::Project { path } if path.0 == "b.txt"
-        )
-    }));
-    assert!(index.warnings.iter().any(|warning| {
-        warning.kind == DocumentationWarningKind::LimitExceeded
-            && warning.stage == DocumentationStage::Extract
-            && warning.count == 1
-            && matches!(
-                &warning.source.source,
-                DocumentationSourceIdentity::Project { path } if path.0 == "b.txt"
-            )
-    }));
 }
 
 #[test]
@@ -861,7 +824,7 @@ fn supplied_markdown_syntax_produces_same_metadata_as_owned_parse() {
 }
 
 #[test]
-fn supplied_markdown_syntax_keeps_selected_parser_bounds() {
+fn supplied_markdown_syntax_keeps_every_parser_fact() {
     let text = "# Notes\n\nOne paragraph.\n\n## Notes\nTwo.\n";
     let path = rift_core::ProjectPath::new("README.md").expect("path");
     let syntax = MarkdownSyntaxProvider::default()
@@ -870,47 +833,10 @@ fn supplied_markdown_syntax_keeps_selected_parser_bounds() {
     let shared = input("README.md", text)
         .with_syntax(&syntax)
         .expect("matching syntax");
-    let sources = DocumentationSourceSet::new(vec![shared.clone()]).expect("default sources");
-    let default = collect_documentation(&sources, &[]).expect("default collection");
-    assert_eq!(default.index().coverage.parsed, 1);
-    assert!(!default.index().blocks.is_empty());
-
-    for configuration in [
-        DocumentationConfiguration {
-            max_syntax_elements: 1,
-            ..DocumentationConfiguration::default()
-        },
-        DocumentationConfiguration {
-            max_depth: 1,
-            ..DocumentationConfiguration::default()
-        },
-    ] {
-        let limits = DocumentationLimits::from_configuration(&configuration)
-            .expect("selected parser bounds");
-        let shared_sources = DocumentationSourceSet::with_limits(vec![shared.clone()], &limits)
-            .expect("shared source");
-        let owned_sources =
-            DocumentationSourceSet::with_limits(vec![input("README.md", text)], &limits)
-                .expect("owned source");
-        let shared_collection =
-            collect_documentation(&shared_sources, &[]).expect("bounded shared collection");
-        let owned_collection =
-            collect_documentation(&owned_sources, &[]).expect("bounded owned collection");
-        let index = shared_collection.index();
-        assert_eq!(index, owned_collection.index());
-        assert_eq!(index.coverage.selected, 1);
-        assert_eq!(index.coverage.parsed, 0);
-        assert_eq!(index.coverage.omitted, 1);
-        assert!(index.blocks.is_empty());
-        assert!(matches!(
-            index.warnings.as_slice(),
-            [DocumentationWarning {
-                kind: DocumentationWarningKind::MalformedSource,
-                count: 1,
-                ..
-            }]
-        ));
-    }
+    let sources = DocumentationSourceSet::new(vec![shared]).expect("sources");
+    let collection = collect_documentation(&sources, &[]).expect("collection");
+    assert_eq!(collection.index(), collect("README.md", text).index());
+    assert_eq!(collection.index().blocks.len(), 4);
 }
 
 #[test]
@@ -1084,35 +1010,14 @@ fn rst_double_underscore_reference_range_omits_markers() {
 }
 
 #[test]
-fn parser_bound_omits_one_source_and_collects_next_source() {
-    let mut nested = String::new();
-    for _ in 0..=rift_protocol::documentation::DOCUMENTATION_BLOCKS_MAX {
-        nested.push_str("item.\n\n");
-    }
-    let rst = DocumentationInput::new(source("guide.rst", &nested), &nested).expect("RST source");
+fn rst_collection_keeps_every_source() {
+    let text = "item.\n\n".repeat(128);
+    let rst = DocumentationInput::new(source("guide.rst", &text), &text).expect("RST source");
     let markdown = input("z-guide.md", "# Guide\n\nKept.\n");
     let sources = DocumentationSourceSet::new(vec![rst, markdown]).expect("sources");
-
-    let collection = collect_documentation(&sources, &[]).expect("partial collection");
-
-    assert_eq!(collection.index().coverage.selected, 2);
-    assert_eq!(collection.index().coverage.parsed, 1);
-    assert_eq!(collection.index().coverage.omitted, 1);
-    assert_eq!(collection.index().blocks.len(), 2);
-    assert!(collection.index().blocks.iter().all(|block| {
-        block.source.source
-            == DocumentationSourceIdentity::Project {
-                path: ProjectPath("z-guide.md".to_owned()),
-            }
-    }));
-    assert!(collection.index().warnings.iter().any(|warning| {
-        warning.source.source
-            == DocumentationSourceIdentity::Project {
-                path: ProjectPath("guide.rst".to_owned()),
-            }
-            && warning.kind == DocumentationWarningKind::LimitExceeded
-            && warning.stage == DocumentationStage::Extract
-    }));
+    let collection = collect_documentation(&sources, &[]).expect("collection");
+    assert_eq!(collection.index().coverage.parsed, 2);
+    assert_eq!(collection.index().blocks.len(), 130);
 }
 
 #[test]
@@ -1518,4 +1423,36 @@ fn removal_publishes_without_stale_blocks() {
     );
     assert_eq!(empty.index().coverage, DocumentationCoverage::default());
     assert!(collect("empty.txt", "").index().blocks.is_empty());
+}
+
+#[test]
+fn long_fragment_names_resolve_to_their_complete_target() {
+    let collection = collect("guide.md", "Body.\n");
+    let index = collection.index();
+    let name = "a".repeat((1 << 20) + 1);
+    let range = TextRange { start: 0, end: 4 };
+    let fragments = [DocumentationFragment {
+        source: index.sources[0].identity.clone(),
+        name: name.clone(),
+        range: range.clone(),
+    }];
+    let mut links = [DocumentationLink {
+        block: index.blocks[0].identity.clone(),
+        authored: format!("#{name}"),
+        range: range.clone(),
+        resolution: DocumentationLinkResolution::Unresolved {
+            reason: DocumentationUnresolvedReason::Missing,
+        },
+    }];
+    resolve_links(&index.sources, &index.blocks, &mut links, &fragments)
+        .expect("resolved fragment");
+    assert_eq!(
+        links[0].resolution,
+        DocumentationLinkResolution::Resolved {
+            target: DocumentationTarget::Source {
+                source: index.sources[0].identity.clone(),
+                range
+            }
+        }
+    );
 }

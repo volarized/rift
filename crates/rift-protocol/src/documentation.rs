@@ -4,7 +4,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::configuration::{ByteSize, ConfigurationViolation, first_out_of_range};
+use crate::configuration::{ConfigurationViolation, first_out_of_range};
 use crate::read::{
     Digest, Language, PathPattern, ProjectPath, SourceUnitId, SymbolFqdn, SymbolOrigin, TextRange,
 };
@@ -21,52 +21,10 @@ pub struct DocumentationDigest(
     pub String,
 );
 
-/// Selected sources one collection accepts.
-pub const DOCUMENTATION_SOURCES_MAX: u32 = 100_000;
-/// Supported selected sources one documentation collection accepts.
-pub const DOCUMENTATION_SOURCES_CEILING: u32 = 5_000_000;
-/// Source bytes one parser accepts.
-pub const DOCUMENTATION_SOURCE_BYTES_MAX: u32 = 4 << 20;
-/// Supported source bytes one documentation parser accepts.
-pub const DOCUMENTATION_SOURCE_BYTES_CEILING: u32 = 64 << 20;
-/// Source bytes one collection accepts together.
-pub const DOCUMENTATION_TOTAL_BYTES_MAX: u64 = 512 << 20;
-/// Supported source bytes one documentation collection accepts together.
-pub const DOCUMENTATION_TOTAL_BYTES_CEILING: u64 = 64 << 30;
-/// Blocks one collection retains. The fastapi corpus tree's translated documentation
-/// alone holds 124,000.
-pub const DOCUMENTATION_BLOCKS_MAX: u32 = 250_000;
-/// Supported blocks one documentation collection retains.
-pub const DOCUMENTATION_BLOCKS_CEILING: u32 = 50_000_000;
-/// Links or reference candidates one collection retains. The fastapi corpus tree holds
-/// 21,000 links and 52,000 unresolved reference spellings.
-pub const DOCUMENTATION_REFERENCES_MAX: u32 = 250_000;
-/// Supported links or reference candidates one documentation collection retains.
-pub const DOCUMENTATION_REFERENCES_CEILING: u32 = 50_000_000;
-/// Heading levels one block retains.
-pub const DOCUMENTATION_HEADING_DEPTH_MAX: u32 = 512;
-/// Supported heading levels one documentation block retains.
-pub const DOCUMENTATION_HEADING_DEPTH_CEILING: u32 = 65_536;
-/// Bytes one authored heading, destination, or reference spelling retains.
-pub const DOCUMENTATION_TEXT_BYTES_MAX: u32 = 4_096;
-/// Supported bytes one authored documentation spelling retains.
-pub const DOCUMENTATION_TEXT_BYTES_CEILING: u32 = 1 << 20;
 /// Bytes one documentation excerpt retains.
 pub const DOCUMENTATION_EXCERPT_BYTES_MAX: u32 = 16 << 10;
-/// License files one selected source may name.
-pub const DOCUMENTATION_LICENSE_FILES_MAX: u32 = 256;
-/// Default blocks one documentation layer holds.
-pub const DOCUMENTATION_LAYER_BLOCKS_MAX: u32 = 2_000_000;
-/// Supported blocks one documentation layer holds.
-pub const DOCUMENTATION_LAYER_BLOCKS_CEILING: u32 = 100_000_000;
-/// Default ranking identity mappings one documentation layer holds.
-pub const DOCUMENTATION_MAPPINGS_MAX: u32 = 6_000_000;
-/// Supported ranking identity mappings one documentation layer holds.
-pub const DOCUMENTATION_MAPPINGS_CEILING: u32 = 300_000_000;
 /// Bytes an authored notebook cell identifier may carry.
 pub const NOTEBOOK_CELL_ID_BYTES_MAX: u32 = 64;
-/// Physical JSON string ranges one selected cell may carry.
-pub const NOTEBOOK_SOURCE_RANGES_MAX: u32 = 250_000;
 
 /// The selected source's format.
 #[derive(
@@ -413,8 +371,6 @@ pub struct DocumentationCoverage {
     pub parsed: u32,
     /// Sources omitted because their format or content was refused.
     pub omitted: u32,
-    /// Sources whose output reached a collection bound.
-    pub truncated: u32,
     /// Fields left out of parsed sources, counted apart from the warnings a collection
     /// retains.
     pub fields_omitted: DocumentationFieldsOmitted,
@@ -425,8 +381,6 @@ pub struct DocumentationCoverage {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationFieldsOmitted {
-    /// Fields an accepted text or heading bound cannot hold.
-    pub limit_exceeded: u64,
     /// Fields their block cannot place: a range outside the block, a repeated link range,
     /// or a heading that is blank or out of level order.
     pub omitted_range: u64,
@@ -544,8 +498,6 @@ pub struct DocumentationContext {
 
 /// Entries `documentation.exclude` or `documentation.force_include` may hold, at most.
 pub const DOCUMENTATION_PATTERNS_MAX: usize = 512;
-/// Parser progress callbacks one documentation source may consume.
-pub const DOCUMENTATION_PROGRESS_CALLBACKS_MAX: u32 = 131_072;
 
 /// The `[documentation]` table: which documentation files the index collects beside the
 /// source. By default every Markdown, MDX, reStructuredText, plain text, and notebook file is
@@ -553,7 +505,6 @@ pub const DOCUMENTATION_PROGRESS_CALLBACKS_MAX: u32 = 131_072;
 /// translated copies.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
-#[schemars(transform = crate::schema::declare_documentation_ranges)]
 pub struct DocumentationConfiguration {
     /// Whether documentation files are collected at all. `false` collects none; the
     /// documentation comments attached to declarations stay.
@@ -566,39 +517,6 @@ pub struct DocumentationConfiguration {
     /// [`PathPattern`] syntax. A match `exclude` also names is still left out.
     #[schemars(length(max = 512))]
     pub force_include: Vec<PathPattern>,
-    /// Selected documentation sources one collection accepts.
-    #[schemars(range(min = 1, max = 5_000_000))]
-    pub max_sources: u32,
-    /// Source bytes one documentation parser accepts.
-    pub max_file: ByteSize,
-    /// Source bytes one documentation collection accepts together.
-    pub max_total: ByteSize,
-    /// Documentation blocks one collection retains.
-    #[schemars(range(min = 1, max = 50_000_000))]
-    pub max_blocks: u32,
-    /// Links, fragments, or reference candidates one collection retains.
-    #[schemars(range(min = 1, max = 50_000_000))]
-    pub max_references: u32,
-    /// Bytes one heading, language, destination, or reference spelling retains.
-    pub max_text: ByteSize,
-    /// Heading levels one documentation block retains.
-    #[schemars(range(min = 1, max = 65_536))]
-    pub max_heading_depth: u32,
-    /// Syntax syntax elements one documentation parser accepts.
-    #[schemars(range(min = 1, max = 100_000_000))]
-    pub max_syntax_elements: u32,
-    /// Nesting one documentation parser accepts.
-    #[schemars(range(min = 1, max = 65_536))]
-    pub max_depth: u32,
-    /// Progress callbacks one reStructuredText parser accepts.
-    #[schemars(range(min = 1, max = 4_294_967_295_u64))]
-    pub max_progress: u32,
-    /// Blocks one documentation layer holds across its collections.
-    #[schemars(range(min = 1, max = 100_000_000))]
-    pub max_layer_blocks: u32,
-    /// Ranking identity mappings one documentation layer holds.
-    #[schemars(range(min = 1, max = 300_000_000))]
-    pub max_mappings: u32,
 }
 
 impl Default for DocumentationConfiguration {
@@ -607,20 +525,6 @@ impl Default for DocumentationConfiguration {
             enabled: true,
             exclude: Vec::new(),
             force_include: Vec::new(),
-            max_sources: DOCUMENTATION_SOURCES_MAX,
-            max_file: ByteSize::from_bytes(u64::from(DOCUMENTATION_SOURCE_BYTES_MAX)),
-            max_total: ByteSize::from_bytes(DOCUMENTATION_TOTAL_BYTES_MAX),
-            max_blocks: DOCUMENTATION_BLOCKS_MAX,
-            max_references: DOCUMENTATION_REFERENCES_MAX,
-            max_text: ByteSize::from_bytes(u64::from(DOCUMENTATION_TEXT_BYTES_MAX)),
-            max_heading_depth: DOCUMENTATION_HEADING_DEPTH_MAX,
-            max_syntax_elements: u32::try_from(crate::configuration::SYNTAX_ELEMENTS_DEFAULT)
-                .expect("syntax element default fits u32"),
-            max_depth: u32::try_from(crate::configuration::SYNTAX_DEPTH_DEFAULT)
-                .expect("syntax depth default fits u32"),
-            max_progress: DOCUMENTATION_PROGRESS_CALLBACKS_MAX,
-            max_layer_blocks: DOCUMENTATION_LAYER_BLOCKS_MAX,
-            max_mappings: DOCUMENTATION_MAPPINGS_MAX,
         }
     }
 }
@@ -639,78 +543,6 @@ impl DocumentationConfiguration {
     /// key then list order.
     pub(crate) fn violation(&self) -> Option<ConfigurationViolation> {
         first_out_of_range([
-            (
-                "documentation.max_sources",
-                u64::from(self.max_sources),
-                1,
-                u64::from(DOCUMENTATION_SOURCES_CEILING),
-            ),
-            (
-                "documentation.max_file",
-                self.max_file.bytes(),
-                1,
-                u64::from(DOCUMENTATION_SOURCE_BYTES_CEILING),
-            ),
-            (
-                "documentation.max_total",
-                self.max_total.bytes(),
-                1,
-                DOCUMENTATION_TOTAL_BYTES_CEILING,
-            ),
-            (
-                "documentation.max_blocks",
-                u64::from(self.max_blocks),
-                1,
-                u64::from(DOCUMENTATION_BLOCKS_CEILING),
-            ),
-            (
-                "documentation.max_references",
-                u64::from(self.max_references),
-                1,
-                u64::from(DOCUMENTATION_REFERENCES_CEILING),
-            ),
-            (
-                "documentation.max_text",
-                self.max_text.bytes(),
-                1,
-                u64::from(DOCUMENTATION_TEXT_BYTES_CEILING),
-            ),
-            (
-                "documentation.max_heading_depth",
-                u64::from(self.max_heading_depth),
-                1,
-                u64::from(DOCUMENTATION_HEADING_DEPTH_CEILING),
-            ),
-            (
-                "documentation.max_syntax_elements",
-                u64::from(self.max_syntax_elements),
-                1,
-                crate::configuration::SYNTAX_ELEMENTS_MAX,
-            ),
-            (
-                "documentation.max_depth",
-                u64::from(self.max_depth),
-                1,
-                crate::configuration::SYNTAX_DEPTH_MAX,
-            ),
-            (
-                "documentation.max_progress",
-                u64::from(self.max_progress),
-                1,
-                u64::from(u32::MAX),
-            ),
-            (
-                "documentation.max_layer_blocks",
-                u64::from(self.max_layer_blocks),
-                1,
-                u64::from(DOCUMENTATION_LAYER_BLOCKS_CEILING),
-            ),
-            (
-                "documentation.max_mappings",
-                u64::from(self.max_mappings),
-                1,
-                u64::from(DOCUMENTATION_MAPPINGS_CEILING),
-            ),
             (
                 "documentation.exclude",
                 self.exclude.len() as u64,
@@ -748,17 +580,14 @@ mod tests {
         let mut written = serde_json::to_value(&coverage).expect("coverage");
         assert_eq!(
             written["fields_omitted"],
-            serde_json::json!({"limit_exceeded": 0, "omitted_range": 0})
+            serde_json::json!({"omitted_range": 0})
         );
         let read: DocumentationCoverage =
             serde_json::from_value(written.clone()).expect("stated zero counts");
         assert_eq!(read, coverage);
 
         let left_out = DocumentationCoverage {
-            fields_omitted: DocumentationFieldsOmitted {
-                limit_exceeded: 1,
-                omitted_range: 2,
-            },
+            fields_omitted: DocumentationFieldsOmitted { omitted_range: 2 },
             ..coverage
         };
         let read: DocumentationCoverage =

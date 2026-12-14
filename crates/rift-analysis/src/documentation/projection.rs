@@ -9,9 +9,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rift_protocol::documentation::{
-    DOCUMENTATION_SOURCES_MAX, DocumentationBlock, DocumentationContentIdentity,
-    DocumentationDigest, DocumentationSource, DocumentationSourceFormat,
-    DocumentationSourceIdentity,
+    DocumentationBlock, DocumentationContentIdentity, DocumentationDigest, DocumentationSource,
+    DocumentationSourceFormat, DocumentationSourceIdentity,
 };
 use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::TextRange;
@@ -19,46 +18,6 @@ use rift_ranking::{DocumentIdentity, RankedIdentity, RankingInput};
 
 use super::publication::DocumentationCollection;
 use rift_error::{RiftError, errors};
-
-/// Blocks one layer holds across its collections.
-///
-/// A layer joins every collection it is built over, and one dependency package's
-/// collection holds up to `DOCUMENTATION_BLOCKS_MAX` blocks by itself. The dependency
-/// packages of the Next.js corpus tree hold 722,000 blocks together.
-pub const LAYER_BLOCKS_MAX: usize =
-    rift_protocol::documentation::DOCUMENTATION_LAYER_BLOCKS_MAX as usize;
-
-/// Ranking identities one layer maps onto blocks, counted before duplicates collapse.
-///
-/// A block takes one mapping per chunk it overlaps, one per Markdown heading on its path,
-/// and one or two for its owning declaration, so mappings outnumber blocks about three to
-/// one: the dependency packages of the Next.js corpus tree hold 2.15 million.
-pub const LAYER_MAPPINGS_MAX: usize =
-    rift_protocol::documentation::DOCUMENTATION_MAPPINGS_MAX as usize;
-
-/// The bounds one layer is built under.
-#[derive(Clone, Copy, Debug)]
-struct LayerBounds {
-    sources: usize,
-    blocks: usize,
-    mappings: usize,
-}
-
-impl LayerBounds {
-    fn accepted(limits: &super::DocumentationLimits) -> Self {
-        Self {
-            sources: limits.sources_max as usize,
-            blocks: limits.layer_blocks_max as usize,
-            mappings: limits.mappings_max as usize,
-        }
-    }
-
-    const DEFAULT: Self = Self {
-        sources: DOCUMENTATION_SOURCES_MAX as usize,
-        blocks: LAYER_BLOCKS_MAX,
-        mappings: LAYER_MAPPINGS_MAX,
-    };
-}
 
 /// Which ranking documents receive documentation projection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -121,36 +80,16 @@ pub struct DocumentationLayer<'collection> {
     mappings: Vec<(DocumentIdentity, Mapping)>,
     blocks: Vec<(DocumentationDigest, BlockAddress)>,
     sources: Vec<(DocumentationContentIdentity, u32)>,
-    mapping_bound: usize,
 }
 
 mod retained_size;
 
 impl DocumentationLayer<'static> {
-    /// Builds one layer over shared collections within accepted bounds.
-    ///
-    /// # Errors
-    ///
-    /// Refuses duplicate identities and source, block, or mapping counts over their bounds.
-    pub fn shared_with_limits(
-        collections: impl IntoIterator<Item = Arc<DocumentationCollection>>,
-        limits: &super::DocumentationLimits,
-    ) -> Result<Self, RiftError> {
-        Self::build(
-            collections
-                .into_iter()
-                .map(HeldCollection::Shared)
-                .collect(),
-            LayerBounds::accepted(limits),
-        )
-    }
-
     /// Builds one layer over collections shared with their owners.
     ///
     /// # Errors
     ///
-    /// Refuses a source identity or block identity held by two collections, and source,
-    /// block, or mapping counts over their layer bounds.
+    /// Refuses a source identity or block identity held by two collections.
     pub fn shared(
         collections: impl IntoIterator<Item = Arc<DocumentationCollection>>,
     ) -> Result<Self, RiftError> {
@@ -159,7 +98,6 @@ impl DocumentationLayer<'static> {
                 .into_iter()
                 .map(HeldCollection::Shared)
                 .collect(),
-            LayerBounds::DEFAULT,
         )
     }
 }
@@ -179,48 +117,23 @@ impl<'collection> DocumentationLayer<'collection> {
                 .copied()
                 .map(HeldCollection::Borrowed)
                 .collect(),
-            LayerBounds::DEFAULT,
         )
     }
 
-    /// Builds one layer over borrowed collections within accepted bounds.
-    ///
-    /// # Errors
-    ///
-    /// Refuses duplicate identities and source, block, or mapping counts over their bounds.
-    pub fn borrowed_with_limits(
-        collections: &[&'collection DocumentationCollection],
-        limits: &super::DocumentationLimits,
-    ) -> Result<Self, RiftError> {
-        Self::build(
-            collections
-                .iter()
-                .copied()
-                .map(HeldCollection::Borrowed)
-                .collect(),
-            LayerBounds::accepted(limits),
-        )
-    }
-
-    fn build(
-        collections: Vec<HeldCollection<'collection>>,
-        bounds: LayerBounds,
-    ) -> Result<Self, RiftError> {
+    fn build(collections: Vec<HeldCollection<'collection>>) -> Result<Self, RiftError> {
         if u32::try_from(collections.len()).is_err() {
             return errors::analysis::documentation_limit_exceeded()
                 .field("projection.collections")
                 .fail();
         }
-        let sources = layer_sources(&collections, bounds.sources)?;
-        let blocks = layer_blocks(&collections, bounds.blocks)?;
-        let mappings = layer_mappings(&collections, bounds.mappings)?;
-        let mapping_bound = bounds.mappings;
+        let sources = layer_sources(&collections)?;
+        let blocks = layer_blocks(&collections)?;
+        let mappings = layer_mappings(&collections)?;
         Ok(Self {
             collections,
             mappings,
             blocks,
             sources,
-            mapping_bound,
         })
     }
 
@@ -228,7 +141,7 @@ impl<'collection> DocumentationLayer<'collection> {
     ///
     /// # Errors
     ///
-    /// Refuses unknown blocks, blocks without an owning symbol, or mappings over the bound.
+    /// Refuses unknown blocks or blocks without an owning symbol.
     pub fn associate_document(
         &mut self,
         identity: DocumentIdentity,
@@ -238,11 +151,6 @@ impl<'collection> DocumentationLayer<'collection> {
         let (owned, end) = self.owner_mapping(&identity, address);
         if owned {
             return Ok(());
-        }
-        if self.mappings.len() >= self.mapping_bound {
-            return errors::analysis::documentation_limit_exceeded()
-                .field("projection.mappings")
-                .fail();
         }
         self.mappings.insert(
             end,
@@ -269,12 +177,11 @@ impl<'collection> DocumentationLayer<'collection> {
     ///
     /// # Errors
     ///
-    /// Refuses unknown blocks, blocks without an owning symbol, or mappings over the bound.
+    /// Refuses unknown blocks or blocks without an owning symbol.
     pub fn associate_documents<'pair>(
         &mut self,
         pairs: impl IntoIterator<Item = (DocumentIdentity, &'pair DocumentationDigest)>,
     ) -> Result<(), RiftError> {
-        let held = self.mappings.len();
         let mut placed = BTreeSet::new();
         let mut pending = Vec::new();
         let mut refusal = None;
@@ -294,14 +201,6 @@ impl<'collection> DocumentationLayer<'collection> {
             let pair = (identity, address.collection, address.block);
             if placed.contains(&pair) {
                 continue;
-            }
-            if held + pending.len() >= self.mapping_bound {
-                refusal = Some(
-                    errors::analysis::documentation_limit_exceeded()
-                        .field("projection.mappings")
-                        .error(),
-                );
-                break;
             }
             pending.push((
                 pair.0.clone(),
@@ -563,8 +462,7 @@ impl<'layer> DocumentationProjection<'layer> {
     /// before projection.
     ///
     /// Each input is read once and each of its identities is looked up once per joined
-    /// layer, so the work is bounded by the inputs, which their producers already bound,
-    /// and by the mappings one identity holds, which [`LAYER_MAPPINGS_MAX`] bounds.
+    /// layer. Work grows with the inputs and the mappings each identity holds.
     ///
     /// # Errors
     ///
@@ -693,17 +591,8 @@ impl ProjectedOrder {
 /// Source identities across a layer's collections, sorted, each held by one collection.
 fn layer_sources(
     collections: &[HeldCollection<'_>],
-    bound: usize,
 ) -> Result<Vec<(DocumentationContentIdentity, u32)>, RiftError> {
-    let count = collections.iter().try_fold(0_usize, |count, held| {
-        count.checked_add(held.collection().index().sources.len())
-    });
-    if count.is_none_or(|count| count > bound) {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("projection.sources")
-            .fail();
-    }
-    let mut sources = Vec::with_capacity(count.unwrap_or_default());
+    let mut sources = Vec::new();
     for (position, held) in (0_u32..).zip(collections) {
         sources.extend(
             held.collection()
@@ -725,18 +614,14 @@ fn layer_sources(
 /// Block identities across a layer's collections, sorted, each held by one collection.
 fn layer_blocks(
     collections: &[HeldCollection<'_>],
-    bound: usize,
 ) -> Result<Vec<(DocumentationDigest, BlockAddress)>, RiftError> {
-    let count = collections.iter().try_fold(0_usize, |count, held| {
-        count.checked_add(held.collection().index().blocks.len())
-    });
-    if count.is_none_or(|count| count > bound) {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("projection.blocks")
-            .fail();
-    }
-    let mut blocks = Vec::with_capacity(count.unwrap_or_default());
+    let mut blocks = Vec::new();
     for (collection, held) in (0_u32..).zip(collections) {
+        u32::try_from(held.collection().index().blocks.len()).map_err(|_| {
+            errors::analysis::documentation_limit_exceeded()
+                .field("projection.blocks")
+                .error()
+        })?;
         blocks.extend(
             (0_u32..)
                 .zip(&held.collection().index().blocks)
@@ -760,17 +645,8 @@ fn layer_blocks(
 /// order a lookup answers in is the same either way.
 fn layer_mappings(
     collections: &[HeldCollection<'_>],
-    bound: usize,
 ) -> Result<Vec<(DocumentIdentity, Mapping)>, RiftError> {
     let derived = derive_mappings(collections)?;
-    let count = derived.iter().try_fold(0_usize, |count, additions| {
-        count.checked_add(additions.len())
-    });
-    if count.is_none_or(|count| count > bound) {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("projection.mappings")
-            .fail();
-    }
     let mut mappings = derived.into_iter().flatten().collect::<Vec<_>>();
     sort_by_key(&mut mappings);
     Ok(without_repeated_blocks(mappings))
@@ -1116,7 +992,7 @@ mod tests {
 
     use super::{
         DocumentationLayer, DocumentationProjection, DocumentationProjectionTarget, HeldCollection,
-        LayerBounds, owner_identities,
+        owner_identities,
     };
 
     fn source(path: &str, text: &str, format: DocumentationSourceFormat) -> DocumentationSource {
@@ -1268,7 +1144,6 @@ mod tests {
 
     fn bounded(
         collections: &[&DocumentationCollection],
-        bounds: LayerBounds,
     ) -> Result<DocumentationLayer<'static>, RiftError> {
         let shared = collections
             .iter()
@@ -1279,7 +1154,7 @@ mod tests {
                 ))
             })
             .collect();
-        DocumentationLayer::build(shared, bounds)
+        DocumentationLayer::build(shared)
     }
 
     #[test]
@@ -1336,7 +1211,7 @@ mod tests {
     }
 
     #[test]
-    fn layer_bounds_accept_the_exact_count_and_refuse_one_more() {
+    fn layer_keeps_every_collection() {
         let first = source_named("one.md");
         let second = source_named("two.md");
         let one = collection(
@@ -1361,37 +1236,9 @@ mod tests {
                 None,
             )],
         );
-        let exact = LayerBounds {
-            sources: 2,
-            blocks: 2,
-            mappings: 2,
-        };
-        let layer = bounded(&[&one, &two], exact).expect("exact bounds");
+        let layer = bounded(&[&one, &two]).expect("layer");
         assert_eq!(layer.block_count(), 2);
         assert_eq!(layer.mapping_count(), 2);
-        for (bounds, field) in [
-            (
-                LayerBounds {
-                    sources: 1,
-                    ..exact
-                },
-                "projection.sources",
-            ),
-            (LayerBounds { blocks: 1, ..exact }, "projection.blocks"),
-            (
-                LayerBounds {
-                    mappings: 1,
-                    ..exact
-                },
-                "projection.mappings",
-            ),
-        ] {
-            let error = bounded(&[&one, &two], bounds).expect_err("one past the bound");
-            assert_eq!(
-                crate::documentation::failure::context_value(&error, "field").as_deref(),
-                Some(field)
-            );
-        }
     }
 
     #[test]
@@ -1987,16 +1834,7 @@ mod tests {
     fn pairs_associated_in_one_pass_equal_pairs_associated_one_at_a_time() {
         let (collection, digests, unowned) = owned_blocks();
         let unknown = content_digest(b"absent");
-        let layer = |mappings| {
-            bounded(
-                &[&collection],
-                LayerBounds {
-                    sources: 2,
-                    blocks: 4,
-                    mappings,
-                },
-            )
-        };
+        let layer = || bounded(&[&collection]);
         let package = |name: &str| DocumentIdentity::new(name).expect("package identity");
         let guide = "rift://symbol/local/~/rust/@file/src/lib.rs#guide".to_string();
         // Repeated pairs, identities out of order, one identity over several blocks, and
@@ -2017,33 +1855,33 @@ mod tests {
         refused_block.insert(4, (package("c"), &unowned));
         let mut missing_block = accepted.clone();
         missing_block.insert(7, (package("c"), &unknown));
-        let held = layer(16).expect("layer").mapping_count();
+        let held = layer().expect("layer").mapping_count();
         let mut refusals = 0;
         for pairs in [&accepted, &refused_block, &missing_block] {
-            for mappings in held..=held + 9 {
-                let mut one_at_a_time = layer(mappings).expect("layer");
-                let expected = pairs.iter().try_for_each(|(identity, block)| {
-                    one_at_a_time.associate_document(identity.clone(), block)
-                });
-                let mut one_pass = layer(mappings).expect("layer");
-                let actual = one_pass.associate_documents(pairs.iter().cloned());
-                let slug = |result: &Result<(), RiftError>| {
-                    result
-                        .as_ref()
-                        .map_err(|error| error.slug().as_str().to_owned())
-                        .copied()
-                };
-                assert_eq!(slug(&actual), slug(&expected), "mappings={mappings}");
-                assert_eq!(
-                    format!("{:?}", one_pass.mappings),
-                    format!("{:?}", one_at_a_time.mappings),
-                    "mappings={mappings}"
-                );
-                refusals += usize::from(expected.is_err());
-            }
+            let mut one_at_a_time = layer().expect("layer");
+            let expected = pairs.iter().try_for_each(|(identity, block)| {
+                one_at_a_time.associate_document(identity.clone(), block)
+            });
+            let mut one_pass = layer().expect("layer");
+            let actual = one_pass.associate_documents(pairs.iter().cloned());
+            let slug = |result: &Result<(), RiftError>| {
+                result
+                    .as_ref()
+                    .map_err(|error| error.slug().as_str().to_owned())
+                    .copied()
+            };
+            assert_eq!(slug(&actual), slug(&expected));
+            assert_eq!(
+                format!("{:?}", one_pass.mappings),
+                format!("{:?}", one_at_a_time.mappings),
+            );
+            refusals += usize::from(expected.is_err());
         }
-        assert!(refusals > 0, "a bound or a block refuses some pass");
-        let mut complete = layer(16).expect("layer");
+        assert!(
+            refusals > 0,
+            "an unknown or unowned block refuses some pass"
+        );
+        let mut complete = layer().expect("layer");
         complete
             .associate_documents(accepted.iter().cloned())
             .expect("every pair fits");
@@ -2051,7 +1889,7 @@ mod tests {
     }
 
     #[test]
-    fn association_at_mapping_bound_keeps_existing_owner_and_refuses_new_owner() {
+    fn association_keeps_existing_and_new_owners() {
         let source = source(
             "src/lib.rs",
             "guide",
@@ -2069,15 +1907,7 @@ mod tests {
         );
         let identity = block.identity.clone();
         let collection = collection(vec![source], vec![block]);
-        let mut layer = bounded(
-            &[&collection],
-            LayerBounds {
-                sources: 1,
-                blocks: 1,
-                mappings: 2,
-            },
-        )
-        .expect("one owning symbol");
+        let mut layer = bounded(&[&collection]).expect("one owning symbol");
         let owner = DocumentIdentity::new("package-owner").expect("owner identity");
         layer
             .associate_document(owner.clone(), &identity)
@@ -2086,35 +1916,19 @@ mod tests {
             .associate_document(owner, &identity)
             .expect("existing association at bound");
         assert_eq!(layer.mapping_count(), 2);
-        let error = layer
+        layer
             .associate_document(
                 DocumentIdentity::new("another-owner").expect("identity"),
                 &identity,
             )
-            .expect_err("new association exceeds bound");
-        assert_eq!(
-            error.slug().as_str(),
-            "rift.analysis.documentation_limit_exceeded"
-        );
-        assert_eq!(
-            crate::documentation::failure::context_value(&error, "field").as_deref(),
-            Some("projection.mappings")
-        );
-        assert!(std::error::Error::source(&error).is_none());
-        assert_eq!(layer.mapping_count(), 2);
-        layer
-            .associate_document(
-                DocumentIdentity::new(symbol.as_str().to_owned()).expect("symbol FQDN"),
-                &identity,
-            )
-            .expect("original owner remains associated");
+            .expect("new owner association");
+        assert_eq!(layer.mapping_count(), 3);
     }
 
     #[test]
     fn encoded_heading_identity_refusal_retains_ranking_source() {
         let source = source_named("guide.md");
-        let heading =
-            "#".repeat(rift_protocol::documentation::DOCUMENTATION_TEXT_BYTES_MAX as usize);
+        let heading = "#".repeat(4_096);
         let block = block(
             &source,
             "guide",
@@ -2177,7 +1991,7 @@ mod tests {
         );
         let collection = collection(vec![source], vec![block]);
         let projection = DocumentationProjection::new(&collection).expect("projection");
-        let candidates = (0..=rift_protocol::documentation::DOCUMENTATION_BLOCKS_MAX)
+        let candidates = (0..=250_000)
             .map(|index| {
                 RankedIdentity::new(
                     DocumentIdentity::new(format!("candidate-{index}"))

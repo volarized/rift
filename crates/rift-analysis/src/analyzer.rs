@@ -1541,7 +1541,6 @@ fn publish(
     let mut records = Records {
         retained_source: limits.retained_source(),
         publication: limits.publication(),
-        documentation: limits.documentation(),
         ..Records::default()
     };
     for held in analyzed {
@@ -1757,17 +1756,10 @@ fn package_documentation(
     let DecodedPackageNotebooks {
         notebooks,
         omissions,
-    } = decode_package_notebooks(analyzed, &records.documentation).map_err(|error| {
-        errors::analysis::package_provider_failed()
-            .package(package_label(package))
-            .cause(error)
-            .error()
-    })?;
+    } = decode_package_notebooks(analyzed);
     let mut inputs = PackageDocumentationInputs {
         inputs: Vec::new(),
         omissions,
-        input_bytes: 0,
-        limits: records.documentation,
         retained_bytes_max: u64::from(
             records
                 .retained_source
@@ -1783,15 +1775,14 @@ fn package_documentation(
         records,
         &mut inputs,
     )?;
-    append_regular_inputs(package, origin, analyzed, &mut inputs)?;
-    append_attached_comment_inputs(analyzed, origin, package, &mut inputs)?;
-    let sources =
-        DocumentationSourceSet::with_limits(inputs.inputs, &inputs.limits).map_err(|error| {
-            errors::analysis::package_provider_failed()
-                .package(package_label(package))
-                .cause(error)
-                .error()
-        })?;
+    append_regular_inputs(origin, analyzed, &mut inputs);
+    append_attached_comment_inputs(analyzed, origin, &mut inputs);
+    let sources = DocumentationSourceSet::new(inputs.inputs).map_err(|error| {
+        errors::analysis::package_provider_failed()
+            .package(package_label(package))
+            .cause(error)
+            .error()
+    })?;
     let declarations = package_declarations(package, semantics, records)?;
     let notebook_cells = package_notebook_cells(analyzed, &notebooks);
     let collection = collect_documentation(&sources, &declarations)
@@ -1814,29 +1805,12 @@ fn package_documentation(
 struct PackageDocumentationInputs<'source> {
     inputs: Vec<DocumentationInput<'source>>,
     omissions: Vec<(DocumentationContentIdentity, DocumentationWarningKind)>,
-    input_bytes: u64,
-    limits: crate::documentation::DocumentationLimits,
     retained_bytes_max: u64,
 }
 
 impl PackageDocumentationInputs<'_> {
-    fn ensure_next(&self) -> Result<(), RiftError> {
-        self.limits.check_source_count(
-            self.inputs
-                .len()
-                .saturating_add(self.omissions.len())
-                .saturating_add(1),
-        )
-    }
-
-    fn omit(
-        &mut self,
-        identity: DocumentationContentIdentity,
-        kind: DocumentationWarningKind,
-    ) -> Result<(), RiftError> {
-        self.ensure_next()?;
+    fn omit(&mut self, identity: DocumentationContentIdentity, kind: DocumentationWarningKind) {
         self.omissions.push((identity, kind));
-        Ok(())
     }
 }
 
@@ -1877,31 +1851,12 @@ fn append_notebook_cell<'source>(
     records: &mut Records,
     inputs: &mut PackageDocumentationInputs<'source>,
 ) -> Result<(), RiftError> {
-    inputs.ensure_next().map_err(|error| {
-        errors::analysis::package_provider_failed()
-            .package(package_label(package))
-            .cause(error)
-            .error()
-    })?;
     let unit = wire_unit(held.placement.unit());
     let identity = DocumentationContentIdentity {
         source: DocumentationSourceIdentity::Package { unit: unit.clone() },
         cell: Some(cell.cell().clone()),
     };
     let source_bytes = u64::try_from(cell.text().len()).unwrap_or(u64::MAX);
-    if source_bytes > inputs.limits.source_bytes_max()
-        || inputs.input_bytes.saturating_add(source_bytes) > inputs.limits.total_bytes_max()
-    {
-        inputs
-            .omit(identity, DocumentationWarningKind::SourceUnavailable)
-            .map_err(|error| {
-                errors::analysis::package_provider_failed()
-                    .package(package_label(package))
-                    .cause(error)
-                    .error()
-            })?;
-        return Ok(());
-    }
     let source = documentation_source(
         identity.clone(),
         cell.text(),
@@ -1910,31 +1865,17 @@ fn append_notebook_cell<'source>(
         cell.declared_language().cloned(),
         cell.physical_ranges().to_vec(),
     );
-    let mut input = match DocumentationInput::with_limits(source, cell.text(), &inputs.limits) {
+    let mut input = match DocumentationInput::new(source, cell.text()) {
         Ok(input) => input,
         Err(error) => {
-            inputs
-                .omit(identity, documentation_warning_kind(&error))
-                .map_err(|error| {
-                    errors::analysis::package_provider_failed()
-                        .package(package_label(package))
-                        .cause(error)
-                        .error()
-                })?;
+            inputs.omit(identity, documentation_warning_kind(&error));
             return Ok(());
         }
     };
     let document_id = match content_chunk_identity(&identity, 0) {
         Ok(document_id) => document_id,
         Err(error) => {
-            inputs
-                .omit(identity, documentation_warning_kind(&error))
-                .map_err(|error| {
-                    errors::analysis::package_provider_failed()
-                        .package(package_label(package))
-                        .cause(error)
-                        .error()
-                })?;
+            inputs.omit(identity, documentation_warning_kind(&error));
             return Ok(());
         }
     };
@@ -1948,20 +1889,13 @@ fn append_notebook_cell<'source>(
         }]) {
             Ok(input) => input,
             Err(error) => {
-                inputs
-                    .omit(identity, documentation_warning_kind(&error))
-                    .map_err(|error| {
-                        errors::analysis::package_provider_failed()
-                            .package(package_label(package))
-                            .cause(error)
-                            .error()
-                    })?;
+                inputs.omit(identity, documentation_warning_kind(&error));
                 return Ok(());
             }
         };
     }
     inputs.inputs.push(input);
-    inputs.input_bytes = inputs.input_bytes.saturating_add(source_bytes);
+
     add_notebook_document(
         package,
         package_language,
@@ -2018,11 +1952,10 @@ fn add_notebook_document(
 }
 
 fn append_regular_inputs<'source>(
-    package: &SymbolNamespace,
     origin: &SymbolOrigin,
     analyzed: &'source [AnalyzedFile],
     inputs: &mut PackageDocumentationInputs<'source>,
-) -> Result<(), RiftError> {
+) {
     for held in analyzed {
         let Some(format) = documentation_format(held.file.path().as_str()) else {
             continue;
@@ -2030,61 +1963,26 @@ fn append_regular_inputs<'source>(
         if format == DocumentationSourceFormat::Notebook {
             continue;
         }
-        inputs.ensure_next().map_err(|error| {
-            errors::analysis::package_provider_failed()
-                .package(package_label(package))
-                .cause(error)
-                .error()
-        })?;
+
         let identity = DocumentationContentIdentity {
             source: DocumentationSourceIdentity::Package {
                 unit: wire_unit(held.placement.unit()),
             },
             cell: None,
         };
-        let source_bytes = u64::try_from(held.file.source().len()).unwrap_or(u64::MAX);
-        if source_bytes > inputs.limits.source_bytes_max()
-            || inputs.input_bytes.saturating_add(source_bytes) > inputs.limits.total_bytes_max()
-        {
-            inputs
-                .omit(identity, DocumentationWarningKind::SourceUnavailable)
-                .map_err(|error| {
-                    errors::analysis::package_provider_failed()
-                        .package(package_label(package))
-                        .cause(error)
-                        .error()
-                })?;
-            continue;
-        }
-        match package_file_input(
-            origin,
-            held,
-            format,
-            &inputs.limits,
-            inputs.retained_bytes_max,
-        ) {
+        match package_file_input(origin, held, format, inputs.retained_bytes_max) {
             Ok(input) => {
                 inputs.inputs.push(input);
-                inputs.input_bytes = inputs.input_bytes.saturating_add(source_bytes);
             }
-            Err(error) => inputs
-                .omit(identity, documentation_warning_kind(&error))
-                .map_err(|error| {
-                    errors::analysis::package_provider_failed()
-                        .package(package_label(package))
-                        .cause(error)
-                        .error()
-                })?,
+            Err(error) => inputs.omit(identity, documentation_warning_kind(&error)),
         }
     }
-    Ok(())
 }
 
 fn package_file_input<'source>(
     origin: &SymbolOrigin,
     held: &'source AnalyzedFile,
     format: DocumentationSourceFormat,
-    limits: &crate::documentation::DocumentationLimits,
     retained_bytes_max: u64,
 ) -> Result<DocumentationInput<'source>, RiftError> {
     let unit = wire_unit(held.placement.unit());
@@ -2094,7 +1992,7 @@ fn package_file_input<'source>(
     };
     let text = held.file.source();
     let source = documentation_source(identity, text, origin, format, None, Vec::new());
-    let mut input = DocumentationInput::with_limits(source, text, limits)?;
+    let mut input = DocumentationInput::new(source, text)?;
     if matches!(
         format,
         DocumentationSourceFormat::Markdown | DocumentationSourceFormat::Mdx
@@ -2118,13 +2016,9 @@ struct DecodedPackageNotebooks {
     omissions: Vec<(DocumentationContentIdentity, DocumentationWarningKind)>,
 }
 
-fn decode_package_notebooks(
-    analyzed: &[AnalyzedFile],
-    limits: &crate::documentation::DocumentationLimits,
-) -> Result<DecodedPackageNotebooks, RiftError> {
+fn decode_package_notebooks(analyzed: &[AnalyzedFile]) -> DecodedPackageNotebooks {
     let mut notebooks = Vec::with_capacity(analyzed.len());
     let mut omissions = Vec::new();
-    let mut selected = 0_usize;
     for held in analyzed {
         if documentation_format(held.file.path().as_str())
             != Some(DocumentationSourceFormat::Notebook)
@@ -2138,36 +2032,27 @@ fn decode_package_notebooks(
             },
             cell: None,
         };
-        match crate::documentation::notebook::decode_notebook_with_limits(
-            held.file.source(),
-            &identity,
-            limits,
-        ) {
+        match crate::documentation::notebook::decode_notebook(held.file.source(), &identity) {
             Ok(notebook) => {
-                selected = selected.saturating_add(notebook.cells().len());
-                limits.check_source_count(selected)?;
                 notebooks.push(Some(notebook));
             }
             Err(error) => {
-                selected = selected.saturating_add(1);
-                limits.check_source_count(selected)?;
                 omissions.push((identity, documentation_warning_kind(&error)));
                 notebooks.push(None);
             }
         }
     }
-    Ok(DecodedPackageNotebooks {
+    DecodedPackageNotebooks {
         notebooks,
         omissions,
-    })
+    }
 }
 
 fn append_attached_comment_inputs<'source>(
     analyzed: &'source [AnalyzedFile],
     origin: &SymbolOrigin,
-    package: &SymbolNamespace,
     inputs: &mut PackageDocumentationInputs<'source>,
-) -> Result<(), RiftError> {
+) {
     for held in analyzed {
         if !held
             .file
@@ -2178,23 +2063,16 @@ fn append_attached_comment_inputs<'source>(
         {
             continue;
         }
-        inputs.ensure_next().map_err(|error| {
-            errors::analysis::package_provider_failed()
-                .package(package_label(package))
-                .cause(error)
-                .error()
-        })?;
-        append_attached_comment(held, origin, package, inputs)?;
+
+        append_attached_comment(held, origin, inputs);
     }
-    Ok(())
 }
 
 fn append_attached_comment<'source>(
     held: &'source AnalyzedFile,
     origin: &SymbolOrigin,
-    package: &SymbolNamespace,
     inputs: &mut PackageDocumentationInputs<'source>,
-) -> Result<(), RiftError> {
+) {
     let source_text = held.file.source();
     let unit = wire_unit(held.placement.unit());
     let identity = DocumentationContentIdentity {
@@ -2202,19 +2080,6 @@ fn append_attached_comment<'source>(
         cell: None,
     };
     let source_bytes = u64::try_from(source_text.len()).unwrap_or(u64::MAX);
-    if source_bytes > inputs.limits.source_bytes_max()
-        || inputs.input_bytes.saturating_add(source_bytes) > inputs.limits.total_bytes_max()
-    {
-        inputs
-            .omit(identity, DocumentationWarningKind::SourceUnavailable)
-            .map_err(|error| {
-                errors::analysis::package_provider_failed()
-                    .package(package_label(package))
-                    .cause(error)
-                    .error()
-            })?;
-        return Ok(());
-    }
     let source = documentation_source(
         identity.clone(),
         source_text,
@@ -2223,20 +2088,13 @@ fn append_attached_comment<'source>(
         Some(held.file.syntax().language().clone()),
         Vec::new(),
     );
-    let mut input = match DocumentationInput::with_limits(source, source_text, &inputs.limits)
+    let mut input = match DocumentationInput::new(source, source_text)
         .and_then(|input| input.with_indexed_syntax(held.file.path(), held.file.syntax_facts()))
     {
         Ok(input) => input,
         Err(error) => {
-            inputs
-                .omit(identity, documentation_warning_kind(&error))
-                .map_err(|error| {
-                    errors::analysis::package_provider_failed()
-                        .package(package_label(package))
-                        .cause(error)
-                        .error()
-                })?;
-            return Ok(());
+            inputs.omit(identity, documentation_warning_kind(&error));
+            return;
         }
     };
     if source_bytes <= inputs.retained_bytes_max && !source_text.is_empty() {
@@ -2249,21 +2107,12 @@ fn append_attached_comment<'source>(
         }]) {
             Ok(input) => input,
             Err(error) => {
-                inputs
-                    .omit(identity, documentation_warning_kind(&error))
-                    .map_err(|error| {
-                        errors::analysis::package_provider_failed()
-                            .package(package_label(package))
-                            .cause(error)
-                            .error()
-                    })?;
-                return Ok(());
+                inputs.omit(identity, documentation_warning_kind(&error));
+                return;
             }
         };
     }
     inputs.inputs.push(input);
-    inputs.input_bytes = inputs.input_bytes.saturating_add(source_bytes);
-    Ok(())
 }
 
 fn package_declarations<'declaration>(
@@ -2433,7 +2282,6 @@ struct Records {
     retained_source: Option<RetainedSourceLimits>,
     retained_source_bytes: u64,
     publication: rift_protocol::configuration::PackageConfiguration,
-    documentation: crate::documentation::DocumentationLimits,
 }
 
 fn javascript_module_source(owner: &SymbolNamespace, held: &AnalyzedFile) -> bool {
@@ -5966,9 +5814,8 @@ class _Hidden(_Alone):
     }
 
     #[test]
-    fn oversized_selected_text_source_is_omitted_with_other_docs_retained() {
-        let oversized =
-            "x".repeat(rift_protocol::documentation::DOCUMENTATION_SOURCE_BYTES_MAX as usize + 1);
+    fn large_selected_text_source_is_collected_with_other_docs() {
+        let oversized = "x".repeat((4 << 20) + 1);
         let publication = analyzed(
             ShippedLanguage::Rust,
             vec![
@@ -5981,23 +5828,18 @@ class _Hidden(_Alone):
         );
         let documentation = &publication.documentation;
 
-        assert_eq!(documentation.coverage.omitted, 1);
-        assert!(documentation.sources.iter().any(|source| {
-            matches!(
-                &source.identity.source,
-                DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("/README.md")
-            )
-        }));
-        assert!(documentation.warnings.iter().any(|warning| {
-            warning.stage == DocumentationStage::Source
-                && warning.kind == DocumentationWarningKind::SourceUnavailable
-                && matches!(
-                    &warning.source.source,
-                    DocumentationSourceIdentity::Package { unit }
-                        if unit.0.ends_with("/docs/large.txt")
-                )
-        }));
+        let paths: std::collections::BTreeSet<_> = documentation
+            .sources
+            .iter()
+            .map(|source| match &source.identity.source {
+                DocumentationSourceIdentity::Package { unit } => {
+                    unit.0.rsplit('/').next().expect("file name")
+                }
+                DocumentationSourceIdentity::Project { .. } => panic!("package source"),
+            })
+            .collect();
+        assert_eq!(paths, ["README.md", "large.txt"].into());
+        assert_eq!(documentation.coverage.parsed, 2);
     }
 
     #[test]

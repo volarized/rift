@@ -3727,9 +3727,6 @@ impl WorkspaceIndex {
             declarations.inputs(),
             &documentation_selection(text_inclusion)?,
             checked_chunk_bytes_max(text_inclusion.chunk_bytes_max()),
-            &rift_analysis::documentation::DocumentationLimits::from_configuration(
-                text_inclusion.documentation(),
-            )?,
             reusable_documentation(previous),
         )?;
         let documentation_declarations = declarations.into_filed();
@@ -4050,9 +4047,6 @@ impl WorkspaceIndex {
             crate::documentation::DeclarationInputs::Scanned(&[]),
             &selection,
             checked_chunk_bytes_max(self.text_inclusion.chunk_bytes_max()),
-            &rift_analysis::documentation::DocumentationLimits::from_configuration(
-                self.text_inclusion.documentation(),
-            )?,
             None,
         )?;
         Ok((Arc::new(documentation), notebooks))
@@ -4098,9 +4092,6 @@ impl WorkspaceIndex {
             declarations.inputs(),
             &selection,
             checked_chunk_bytes_max(self.text_inclusion.chunk_bytes_max()),
-            &rift_analysis::documentation::DocumentationLimits::from_configuration(
-                self.text_inclusion.documentation(),
-            )?,
             Some((&self.documentation, &self.notebooks)),
         )?;
         Ok((Arc::new(documentation), notebooks))
@@ -4317,9 +4308,6 @@ impl WorkspaceIndex {
             declarations.inputs(),
             &documentation_selection(&text_inclusion)?,
             checked_chunk_bytes_max(text_inclusion.chunk_bytes_max()),
-            &rift_analysis::documentation::DocumentationLimits::from_configuration(
-                text_inclusion.documentation(),
-            )?,
             reusable_documentation(previous),
         )?;
         let documentation_declarations = declarations.into_filed();
@@ -4505,14 +4493,8 @@ impl WorkspaceIndex {
                     operation = "documentation.layer",
                     corpus = "project",
                     {
-                        let limits =
-                            rift_analysis::documentation::DocumentationLimits::from_configuration(
-                                self.text_inclusion.documentation(),
-                            )?;
-                        let mut layer = DocumentationLayer::shared_with_limits(
-                            [Arc::clone(&self.documentation)],
-                            &limits,
-                        )?;
+                        let mut layer =
+                            DocumentationLayer::shared([Arc::clone(&self.documentation)])?;
                         self.associate_documentation_owners(&mut layer)?;
                         Ok(layer)
                     }
@@ -11637,7 +11619,6 @@ mod tests {
                 enabled: true,
                 exclude: vec![PathPattern("README.md".to_owned())],
                 force_include: vec![PathPattern("CHANGELOG.md".to_owned())],
-                ..DocumentationConfiguration::default()
             });
         let index = indexed(root, &overridden);
         assert_eq!(
@@ -17184,13 +17165,9 @@ mod tests {
             &TextFileInclusion::default(),
         )
         .expect("captured index");
-        let limits = rift_analysis::documentation::DocumentationLimits::from_configuration(
-            index.text_inclusion.documentation(),
-        )
-        .expect("documentation bounds");
-        let mut layer =
-            DocumentationLayer::shared_with_limits([Arc::clone(&index.documentation)], &limits)
-                .expect("canonical owner layer");
+
+        let mut layer = DocumentationLayer::shared([Arc::clone(&index.documentation)])
+            .expect("canonical owner layer");
         let original_count = layer.mapping_count();
         let blocks = &index.documentation.index().blocks;
         assert_eq!(
@@ -17213,24 +17190,6 @@ mod tests {
             cached,
             index.documentation_layer().expect("same layer")
         ));
-        let configuration = rift_protocol::documentation::DocumentationConfiguration {
-            max_mappings: u32::try_from(original_count).expect("admitted mapping count"),
-            ..rift_protocol::documentation::DocumentationConfiguration::default()
-        };
-        let limits =
-            rift_analysis::documentation::DocumentationLimits::from_configuration(&configuration)
-                .expect("exact mapping bound");
-        let mut bounded =
-            DocumentationLayer::shared_with_limits([Arc::clone(&index.documentation)], &limits)
-                .expect("original mappings fit");
-        let error = index
-            .associate_documentation_owners(&mut bounded)
-            .expect_err("new mapping exceeds bound");
-        assert_eq!(
-            error.slug().as_str(),
-            "rift.analysis.documentation_limit_exceeded"
-        );
-        assert_eq!(bounded.mapping_count(), original_count);
     }
 
     #[test]
