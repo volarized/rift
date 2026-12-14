@@ -17,12 +17,12 @@ fn address(path: &str, range: Option<(u64, u64)>) -> SourceAddress {
 
 pub(super) fn compilation(module: &str) -> CompilationBindings {
     serde_json::from_value(serde_json::json!({
-        "unit":"rift://source/project/Client.java", "source":"rift://source?namespace=local&path=Client.java",
+        "unit":"rift://source?namespace=local&path=Client.java", "source":"rift://source?namespace=local&path=Client.java",
         "provider":"lsp", "provider_revision":3, "producer":{"name":"jvm.compiler","revision":"1"},
-        "owners":[{"candidate":{"owner":"rift://symbol/local/~/java/com/acme#Client/run", "binding":{"jpms.module":"reader"},"provider":"jvm","member":"reader:Client/run"},
+        "owners":[{"candidate":{"owner":"rift://symbol/java/com/acme#Client/run", "binding":{"jpms.module":"reader"},"provider":"jvm","member":"reader:Client/run"},
             "symbol":"rift://symbol/java/com/acme#Client/run", "provider":"jvm", "member":"run", "source":"rift://source?namespace=local&path=Client.java#0-40"}],
-        "claims":[], "declarations":[{"unit":"rift://source/project/Parser.kt", "range":{"start":10,"end":30}, "target":{
-            "candidate":{"owner":"rift://symbol/local/~/kotlin/com/acme#load", "binding":{
+        "claims":[], "declarations":[{"unit":"rift://source?namespace=local&path=Parser.kt", "range":{"start":10,"end":30}, "target":{
+            "candidate":{"owner":"rift://symbol/kotlin/com/acme#load", "binding":{
                 "jpms.module":module,"jpms.graph":"reader-v1", "maven.artifact":"com.acme:parser:jar:linux:1.0", "classpath.entry":"0","classloader":"application"},
                 "provider":"jvm", "member":format!("{module}:load")}, "symbol":"rift://symbol/kotlin/com/acme#load",
             "source":"rift://source?namespace=local&path=Parser.kt#0-60", "scope":"rift://source?namespace=local&path=Parser.kt#10-30"
@@ -33,7 +33,8 @@ pub(super) fn compilation(module: &str) -> CompilationBindings {
 pub(super) fn inventory() -> Inventory {
     let mut inventory = Inventory::default();
     for path in ["Client.java", "Parser.kt"] {
-        let unit = SourceUnitId::parse(&format!("rift://source/project/{path}")).expect("unit");
+        let unit = SourceUnitId::parse(&format!("rift://source?namespace=local&path={path}"))
+            .expect("unit");
         inventory
             .insert(
                 CollectionSource::new(
@@ -53,7 +54,7 @@ pub(super) fn inventory() -> Inventory {
 }
 
 pub(super) fn batch(inventory: &Inventory) -> Batch {
-    let unit = SourceUnitId::parse("rift://source/project/Parser.kt").expect("unit");
+    let unit = SourceUnitId::parse("rift://source?namespace=local&path=Parser.kt").expect("unit");
     Batch {
         bindings: None,
         coverage: Coverage::Complete,
@@ -125,13 +126,18 @@ fn unresolved_membership_preserves_physical_observations() {
 #[test]
 fn compilation_refuses_conflicting_membership_and_source_ownership() {
     let original = compilation("first");
-    let changes: [fn(&mut CompilationBindings); 9] = [
+    let changes: [fn(&mut CompilationBindings); 10] = [
         |c| c.declarations.push(c.declarations[0].clone()),
         |c| c.owners.push(c.owners[0].clone()),
         |c| c.owners[0].source = address("Other.java", Some((0, 40))),
         |c| c.provider_revision = 0,
         |c| c.unit = "invalid".into(),
         |c| c.source = address("Other.java", None),
+        |c| {
+            c.source =
+                SourceAddress::parse("rift://source?namespace=pypi&package=demo&path=Client.java")
+                    .expect("different source namespace");
+        },
         |c| c.declarations[0].unit = "invalid".into(),
         |c| c.owners[0].source = address("Client.java", None),
         |c| c.declarations[0].target.candidate.binding = SymbolBinding::default(),
@@ -144,7 +150,8 @@ fn compilation_refuses_conflicting_membership_and_source_ownership() {
     let inventory = inventory();
     let batch = batch(&inventory);
     let publication = CompilerPublication::new(original).expect("publication");
-    let other = SourceUnitId::parse("rift://source/project/Parser.kt").expect("other unit");
+    let other =
+        SourceUnitId::parse("rift://source?namespace=local&path=Parser.kt").expect("other unit");
     let mut input = CollectionInput::new(&inventory, &other).expect("input");
     assert!(
         publication
@@ -192,4 +199,24 @@ fn same_address_module_candidates_keep_exact_physical_selection() {
         assert_eq!(row.provider_revision, 3);
         assert_eq!(input.dependencies().len(), 1);
     }
+}
+
+#[test]
+fn compilation_preserves_selected_package_and_release_state() {
+    let mut selected = compilation("first");
+    selected.unit = "rift://source?namespace=maven&package=com.acme:demo&path=Client.java".into();
+    selected.source = SourceAddress::parse(
+        "rift://source?namespace=maven&package=com.acme:demo&revision=1.0.0&path=Client.java",
+    )
+    .expect("selected release");
+    selected.owners[0].source = selected
+        .source
+        .with_range(rift_protocol::read::TextRange { start: 0, end: 40 })
+        .expect("release contribution");
+    assert!(CompilerPublication::new(selected.clone()).is_ok());
+    selected.source = SourceAddress::parse(
+        "rift://source?namespace=maven&package=com.acme:other&revision=1.0.0&path=Client.java",
+    )
+    .expect("another package at the same path");
+    assert!(CompilerPublication::new(selected).is_err());
 }

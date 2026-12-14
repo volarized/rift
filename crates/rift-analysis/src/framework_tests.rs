@@ -42,7 +42,11 @@ fn each_publication_logs_one_framework_refusal_per_affected_source() {
             ..FrameworkContext::default()
         };
         for path in &paths {
-            let source = SyntaxSource { path, text };
+            let source = SyntaxSource {
+                path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            };
             let ordinary = parse(source);
             let (published, warnings, calls) = context
                 .apply_for_publication(source, None, limits, parse(source))

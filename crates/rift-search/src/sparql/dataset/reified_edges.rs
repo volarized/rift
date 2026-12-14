@@ -24,7 +24,7 @@ pub(super) struct EdgeEvidence {
 }
 
 fn span_key(span: &SourceUnitSpan) -> (String, u64, u64) {
-    (span.unit.0.clone(), span.range.start, span.range.end)
+    (span.unit.to_string(), span.range.start, span.range.end)
 }
 
 impl GraphDatasetBuilder {

@@ -63,7 +63,7 @@ impl TryFrom<&PackagePatternHit> for PackagePatternMatch {
             range: Some(text_range(&value.range)),
             line: Some(line),
             path: None,
-            unit: Some(protocol_unit(&value.unit)),
+            unit: Some(protocol_unit(&value.unit)?),
             traversal_path: None,
             distance: None,
             change: None,
@@ -115,7 +115,7 @@ fn declaration_hit(
         range: Some(text_range(&declaration.range)),
         line: Some(line),
         path: None,
-        unit: Some(protocol_unit(unit)),
+        unit: Some(protocol_unit(unit)?),
         traversal_path: None,
         distance: None,
         change: None,
@@ -176,7 +176,7 @@ impl TryFrom<&PackageSearchHit> for PackageSearchCandidate {
             range: Some(text_range(&value.range)),
             line: Some(line),
             path: None,
-            unit: Some(protocol_unit(&value.unit)),
+            unit: Some(protocol_unit(&value.unit)?),
             traversal_path: None,
             distance: None,
             change: None,
@@ -263,23 +263,42 @@ fn documentation_candidate(
 fn canonical_candidate(
     hit: rift_protocol::read::SearchHit,
 ) -> Result<PackageSearchCandidate, RiftError> {
-    use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+    use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
     let rift_protocol::read::SearchHitTarget::Symbol { symbol } = &hit.hit else {
         return Err(invalid("target"));
     };
     let id = symbol.fqdn.as_ref().ok_or_else(|| invalid("symbol.fqdn"))?;
-    let parsed =
-        SymbolFqdn::parse(id.as_str()).map_err(|source| invalid_source("symbol.fqdn", source))?;
+    let parsed = SymbolAddress::parse(id.as_str())
+        .map_err(|source| invalid_source("symbol.fqdn", source))?;
     if !symbol.name_is_public() || parsed.language() != symbol.language {
         return Err(invalid("symbol"));
     }
-    let package = match parsed.namespace() {
+    let source_owner = symbol
+        .origin
+        .package
+        .as_ref()
+        .map(rift_protocol::read::PackageIdentity::namespace)
+        .or_else(|| {
+            symbol
+                .origin
+                .runtime
+                .as_ref()
+                .map(rift_protocol::read::RuntimeIdentity::namespace)
+        })
+        .transpose()?
+        .ok_or_else(|| invalid("symbol.origin"))?;
+    if hit.unit.as_ref().is_some_and(|unit| {
+        unit.released_path()
+            .is_none_or(|(owner, _)| owner != source_owner.address_namespace())
+    }) {
+        return Err(invalid("symbol.origin"));
+    }
+    let package = match source_owner {
         SymbolNamespace::Package { .. } => {
             let package = symbol.origin.package.as_ref().filter(|package| {
-                package.namespace().is_ok_and(|owner| {
-                    parsed.matches_namespace(&owner)
-                        && owner.registry().as_ref() == symbol.registry.as_ref()
-                })
+                package
+                    .namespace()
+                    .is_ok_and(|owner| owner.registry().as_ref() == symbol.registry.as_ref())
             });
             if package.is_none() || symbol.origin.runtime.is_some() {
                 return Err(invalid("symbol.origin"));
@@ -289,11 +308,11 @@ fn canonical_candidate(
         SymbolNamespace::Runtime { .. } => {
             if symbol.registry.is_some()
                 || symbol.origin.package.is_some()
-                || symbol.origin.runtime.as_ref().is_none_or(|runtime| {
-                    runtime
-                        .namespace()
-                        .map_or(true, |owner| !parsed.matches_namespace(&owner))
-                })
+                || symbol
+                    .origin
+                    .runtime
+                    .as_ref()
+                    .is_none_or(|runtime| runtime.namespace().is_err())
             {
                 return Err(invalid("symbol.origin"));
             }
@@ -322,9 +341,9 @@ fn canonical_candidate(
 
 fn package_source_unit_prefix(
     package: &rift_protocol::read::PackageIdentity,
-    unit: &rift_protocol::read::SourceUnitId,
+    unit: &rift_protocol::read::SourceAddress,
 ) -> Result<String, RiftError> {
-    let parsed = rift_core::SourceUnitId::parse(&unit.0)
+    let parsed = rift_core::SourceUnitId::from_address(unit)
         .map_err(|source| invalid_source("source_identity", source))?;
     let owner = package
         .namespace()
@@ -332,7 +351,7 @@ fn package_source_unit_prefix(
     if parsed.source_owner() != Some(&owner.address_namespace()) {
         return Err(invalid("source_identity"));
     }
-    Ok(unit.0.clone())
+    Ok(unit.to_string())
 }
 
 fn protocol_documentation_hit(
@@ -380,7 +399,7 @@ fn protocol_documentation_block(
             .collect(),
         symbol: value
             .symbol
-            .map(|value| rift_protocol::read::SymbolFqdn::parse(&value))
+            .map(|value| rift_protocol::read::SymbolAddress::parse(&value))
             .transpose()?,
     })
 }
@@ -472,11 +491,11 @@ fn protocol_content_identity(
                 path: protocol_project_path(project.path, "documentation.source.path")?,
             }
         }
-        crate::DocumentationSourceIdentity::SourceUnitId(unit) => {
+        crate::DocumentationSourceIdentity::SourceAddress(unit) => {
             rift_core::SourceUnitId::parse(&unit.unit)
                 .map_err(|source| invalid_source("documentation.source.unit", source))?;
             protocol::DocumentationSourceIdentity::Package {
-                unit: protocol_unit(&unit.unit),
+                unit: protocol_unit(&unit.unit)?,
             }
         }
     };
@@ -501,7 +520,7 @@ fn protocol_content_identity(
 
 pub(crate) fn validate_documentation_context(
     context: &rift_protocol::documentation::DocumentationContext,
-    target: &rift_protocol::read::SymbolFqdn,
+    target: &rift_protocol::read::SymbolAddress,
     package: &rift_protocol::read::PackageIdentity,
 ) -> Result<(), RiftError> {
     rift_analysis::documentation::validate_documentation_context(context, target)
@@ -541,8 +560,9 @@ pub(crate) fn package_identity(value: &PackageIdentity) -> rift_protocol::read::
     }
 }
 
-fn protocol_unit(value: &str) -> rift_protocol::read::SourceUnitId {
-    rift_protocol::read::SourceUnitId(value.to_owned())
+fn protocol_unit(value: &str) -> Result<rift_protocol::read::SourceAddress, RiftError> {
+    rift_protocol::read::SourceAddress::parse(value)
+        .map_err(|source| invalid_source("unit", source))
 }
 
 fn text_range(value: &TextRange) -> rift_protocol::read::TextRange {
@@ -608,7 +628,7 @@ fn convert_symbol(
         fqdn: value
             .fqdn
             .clone()
-            .map(|value| rift_protocol::read::SymbolFqdn::parse(&value))
+            .map(|value| rift_protocol::read::SymbolAddress::parse(&value))
             .transpose()?,
         registry: Some(registry),
         language: language(&value.language)?,
@@ -626,7 +646,7 @@ fn convert_symbol(
         container: value
             .container
             .clone()
-            .map(|value| rift_protocol::read::SymbolFqdn::parse(&value))
+            .map(|value| rift_protocol::read::SymbolAddress::parse(&value))
             .transpose()?,
         modifiers: value.modifiers.clone().unwrap_or_default(),
         visibility: value.visibility.clone(),
@@ -781,7 +801,7 @@ fn convert_signature(
             .as_deref()
             .unwrap_or_default()
             .iter()
-            .map(|value| rift_protocol::read::SymbolFqdn::parse(value))
+            .map(|value| rift_protocol::read::SymbolAddress::parse(value))
             .collect::<Result<_, _>>()?,
         throws: value
             .throws
@@ -800,7 +820,7 @@ fn convert_signature_link(
 ) -> Result<rift_protocol::read::SignatureLink, RiftError> {
     Ok(rift_protocol::read::SignatureLink {
         range: text_range(&value.range),
-        symbol: rift_protocol::read::SymbolFqdn::parse(&value.symbol)
+        symbol: rift_protocol::read::SymbolAddress::parse(&value.symbol)
             .map_err(|source| invalid_source("symbol.signatures.links.symbol", source))?,
     })
 }
@@ -860,7 +880,7 @@ fn convert_type_expression(
         resolved: value
             .resolved
             .clone()
-            .map(|value| rift_protocol::read::SymbolFqdn::parse(&value))
+            .map(|value| rift_protocol::read::SymbolAddress::parse(&value))
             .transpose()?,
         extensions: convert_extensions(value.extensions.as_ref())?,
     })
@@ -940,7 +960,7 @@ mod tests {
     }
 
     fn symbol(package: &PackageIdentity) -> Symbol {
-        let id = "rift://symbol/cargo/helper/~/rust/helper#helper_beacon".to_owned();
+        let id = "rift://symbol/rust/helper#helper_beacon".to_owned();
         Symbol {
             fqdn: Some(id),
             registry: Some(package.registry.clone()),
@@ -963,7 +983,7 @@ mod tests {
     }
 
     fn unit() -> String {
-        "rift://source/cargo/helper/~/src/lib.rs".to_owned()
+        "rift://source?namespace=cargo&package=helper&path=src/lib.rs".to_owned()
     }
 
     fn documentation() -> rift_protocol::documentation::DocumentationHit {
@@ -971,11 +991,11 @@ mod tests {
             "documentation_revision":"0123abcd",
             "block": {
                 "identity":"1".repeat(64), "content_digest":"2".repeat(64),
-                "source":{"source":{"kind":"package","unit":"rift://source/cargo/helper/~/README.md"}},
+                "source":{"source":{"kind":"package","unit":"rift://source?namespace=cargo&package=helper&path=README.md"}},
                 "range":{"start":0,"end":40}, "line":1, "kind":"prose"
             },
             "source": {
-                "identity":{"source":{"kind":"package","unit":"rift://source/cargo/helper/~/README.md"}},
+                "identity":{"source":{"kind":"package","unit":"rift://source?namespace=cargo&package=helper&path=README.md"}},
                 "revision":"3".repeat(64), "content_digest":"4".repeat(64),
                 "origin":{"location":"dependency","source_kind":"authored","package":{"manager":"cargo","registry":"crates.io","name":"helper","version":"1.0.0"}},
                 "format":"markdown", "media_type":"text/markdown", "selection":"package_archive", "byte_length":40
@@ -995,12 +1015,12 @@ mod tests {
 
     fn documentation_context_and_target() -> (
         rift_protocol::documentation::DocumentationContext,
-        rift_protocol::read::SymbolFqdn,
+        rift_protocol::read::SymbolAddress,
     ) {
         use rift_protocol::documentation as docs;
-        use rift_protocol::read::{Digest, SymbolFqdn, TextRange as Range};
+        use rift_protocol::read::{Digest, SymbolAddress, TextRange as Range};
 
-        let target = SymbolFqdn::parse("rift://symbol/cargo/helper/~/rust/helper#helper_beacon")
+        let target = SymbolAddress::parse("rift://symbol/rust/helper#helper_beacon")
             .expect("canonical symbol FQDN");
         let context = docs::DocumentationContext {
             documentation_revision: Digest("0123abcd".to_owned()),
@@ -1016,7 +1036,6 @@ mod tests {
                 documentation: documentation(),
                 excerpt: Some("guide".to_owned()),
             }],
-            truncated: false,
             warnings: Vec::new(),
         };
         (context, target)
@@ -1057,9 +1076,10 @@ mod tests {
             {
                 let mut hit = original.clone();
                 hit.block.source.source = DocumentationSourceIdentity::Package {
-                    unit: rift_protocol::read::SourceUnitId(
-                        "rift://source/cargo/other/~/README.md".to_owned(),
-                    ),
+                    unit: rift_protocol::read::SourceAddress::parse(
+                        "rift://source?namespace=cargo&package=other&path=README.md",
+                    )
+                    .expect("source address"),
                 };
                 hit
             },
@@ -1115,9 +1135,10 @@ mod tests {
             rift_protocol::documentation::DocumentationDigest("1".repeat(64));
         let mut omitted = documentation().source.identity;
         omitted.source = docs::DocumentationSourceIdentity::Package {
-            unit: rift_protocol::read::SourceUnitId(
-                "rift://source/cargo/other/~/README.md".to_owned(),
-            ),
+            unit: rift_protocol::read::SourceAddress::parse(
+                "rift://source?namespace=cargo&package=other&path=README.md",
+            )
+            .expect("source address"),
         };
         context.warnings.push(docs::DocumentationWarning {
             source: omitted,
@@ -1200,11 +1221,9 @@ mod tests {
         );
         assert_eq!(
             candidate.identity,
-            rift_ranking::DocumentIdentity::new(
-                "rift://symbol/cargo/helper/~/rust/helper#helper_beacon"
-            )
-            .expect("document identity")
-            .scoped(&["crates.io"])
+            rift_ranking::DocumentIdentity::new("rift://symbol/rust/helper#helper_beacon")
+                .expect("document identity")
+                .scoped(&["crates.io"])
         );
         assert_eq!(candidate.hit.line, Some(3));
         assert_eq!(candidate.hit.matched_by.len(), 2);
@@ -1279,7 +1298,7 @@ mod tests {
         };
         assert_eq!(
             symbol.fqdn.as_ref().expect("fqdn").as_str().to_owned(),
-            "rift://symbol/cargo/helper/~/rust/helper#helper_beacon"
+            "rift://symbol/rust/helper#helper_beacon"
         );
         assert_eq!(symbol.documentation[0].text, "Beacon docs");
         assert_eq!(
@@ -1289,8 +1308,7 @@ mod tests {
         assert_eq!(symbol.extensions.0.len(), 1);
     }
 
-    /// A canonical hit's origin names the release of the owner its identity carries: an origin
-    /// of another package or runtime refuses.
+    /// A canonical hit's origin names the owner selected by its source unit.
     #[test]
     fn canonical_candidate_refuses_an_origin_of_another_owner() {
         let hit = |id: &str, language: &str, origin: serde_json::Value| {
@@ -1301,7 +1319,11 @@ mod tests {
                     "origin": origin
                 }},
                 "matched_by": ["name"], "range": {"start": 0, "end": 4}, "line": 1,
-                "unit": "rift://source/cargo/demo/~/src/lib.rs"
+                "unit": if language == "python" {
+                    "rift://source?namespace=stdlib&runtime=cpython&path=builtins.pyi"
+                } else {
+                    "rift://source?namespace=cargo&package=demo&path=src/lib.rs"
+                }
             }))
             .expect("canonical hit fixture")
         };
@@ -1315,8 +1337,8 @@ mod tests {
                 "runtime": name, "version": "3.12.9"
             }})
         };
-        let package_id = "rift://symbol/cargo/demo/~/rust/demo#beacon";
-        let runtime_id = "rift://symbol/stdlib/cpython/~/python/builtins#beacon";
+        let package_id = "rift://symbol/rust/demo#beacon";
+        let runtime_id = "rift://symbol/python/builtins#beacon";
         assert!(canonical_candidate(hit(package_id, "rust", package("demo"))).is_ok());
         assert!(canonical_candidate(hit(runtime_id, "python", runtime("cpython"))).is_ok());
         for (id, language, origin) in [
@@ -1369,7 +1391,7 @@ mod tests {
             contributing_fields: vec![PackageSearchHitContributingField::QualifiedName],
             additional_properties: HashMap::new(),
         };
-        hit.unit = "rift://source/cargo/other/~/src/lib.rs".to_owned();
+        hit.unit = "rift://source?namespace=cargo&package=other&path=src/lib.rs".to_owned();
         assert_response_field(
             &(PackageSearchCandidate::try_from(hit)).expect_err("registered refusal"),
             "source_identity",

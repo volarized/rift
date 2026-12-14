@@ -63,11 +63,9 @@ A name is a fact rather than a ranking request:
 
 <ReadExample name="symbol-name" />
 
-A symbol's fully qualified name (**FQDN**) is its canonical `rift://symbol/...` address.
-Search keeps owner-qualified identities for syntax queries. A syntax element relates to
-its symbol through `:of` and can carry a `:range` and `:source`. The [`symbols`](#tool-symbols)
-tool takes a public address containing the language, module and member path; its source
-address selects the context.
+A symbol address identifies a declaration by language, module and members.
+Pass the address returned by search in the `fqdn` field of `symbols`. A syntax element relates to
+its symbol through `:of` and can carry a `:range` and `:source`.
 
 ### Full-text search [#search-fulltext]
 
@@ -125,7 +123,7 @@ Global edge queries read facts already collected for the selected package or run
 A supported manifest that names a package links `rift://namespace/local` to that
 package's namespace. For example, a `pyproject.toml` with `[project]` name
 `utils` links to `rift://namespace/pypi/utils`. Both ends have type `:Namespace`.
-Workspace symbols keep their `local` FQDNs.
+Workspace symbol addresses stay unchanged when a request selects another context.
 
 ```sparql
 SELECT ?package WHERE {
@@ -241,8 +239,20 @@ are unavailable. Without `include`, the response omits signatures and documentat
 
 A candidate's `binding` contains its complete resolver facts. Pass that binding and a `source`
 address together to select their intersection. Selection occurs before grouping, bounds and
-paging. Local source addresses name the accepted project and worktree. A registered project or
-profile is selected through the source address; the public symbol address remains unchanged.
+paging.
+
+A symbol address stays the same across projects and profiles. The `context` field selects
+an accepted project registration for an exact read:
+
+```json
+{
+  "fqdn": "rift://symbol/rust/docs_sdk#load_config",
+  "context": { "kind": "named_local", "name": "docs_sdk" }
+}
+```
+
+A list shares one `context` and revision selection. Use separate requests to read addresses
+in different projects.
 
 Use `resources/read` for source bytes and [`edges`](#tool-edges) for edges. The local `symbols`
 result contains candidates and sources. Public HTTP symbol transport and release reads have
@@ -302,7 +312,7 @@ lookup by language engines.
 ## Edges [#tool-edges]
 
 `edges` reads the edges of each candidate of a symbol address. It accepts the `symbols` selectors:
-`fqdn`, `revision`, `source`, `binding`, `page`, and `max_results`. Rift selects candidates and
+`fqdn`, `context`, `revision`, `source`, `binding`, `page`, and `max_results`. Rift selects candidates and
 sources first, then reads their edges.
 
 `max_results` also bounds edge entries on that candidate page; claims at one physical occurrence
@@ -374,7 +384,7 @@ is still being built when that time ends, the read fails with the indexing progr
 agent can send the same request again later.
 
 `search` also reaches collected package and runtime facts. `symbols` selects candidates through
-their public address, source and binding. Edits to project source update the local index.
+their public address, `context`, source and binding. Edits to project source update the local index.
 See [Index](/docs/developer/architecture#index) for local updates.
 
 ## Reading results [#reads]
@@ -400,7 +410,7 @@ project code by adding `revision` to either tool. For example, this reads the fu
 
 ```json
 {
-  "fqdn": "rift://symbol/local/~/rust/example_project/config#load_config",
+  "fqdn": "rift://symbol/rust/example_project/config#load_config",
   "revision": "rift://revision/git/main"
 }
 ```

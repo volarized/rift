@@ -105,33 +105,6 @@ fn registration_model_refuses_nonstring_paths() {
 }
 
 #[test]
-fn accepted_registration_names_fit_the_canonical_local_scope() {
-    let schema =
-        serde_json::to_value(schemars::schema_for!(ProjectsConfiguration)).expect("schema");
-    let validator = jsonschema::validator_for(&schema).expect("registration schema");
-    let boundary = crate::identity::SYMBOL_FQDN_BYTES_MAX - "local@".len();
-    for (length, accepted) in [(boundary, true), (boundary + 1, false)] {
-        let name = "a".repeat(length);
-        let scope = format!("local@{name}");
-        let value = json!({name: "."});
-        let configuration: ProjectsConfiguration =
-            serde_json::from_value(value.clone()).expect("bounded registration shape");
-        assert_eq!(crate::identity::parse_local_scope(&scope).is_ok(), accepted);
-        assert_eq!(validator.is_valid(&value), accepted);
-        assert_eq!(configuration.validate().is_ok(), accepted);
-        if !accepted {
-            let error = configuration.validate().expect_err("invalid registration");
-            assert_eq!(error.slug().as_str(), "rift.core.configuration_invalid");
-            assert!(
-                error
-                    .context()
-                    .any(|(key, value)| key == "field" && value == "projects")
-            );
-        }
-    }
-}
-
-#[test]
 fn registration_names_refuse_a_profile_separator_in_codec_and_schema() {
     let schema =
         serde_json::to_value(schemars::schema_for!(ProjectsConfiguration)).expect("schema");

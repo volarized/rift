@@ -132,7 +132,7 @@ Implement `rift_collect::Collector` for an in-process Rust provider. The trait t
 
 Python modules can export `collect(request, read_source)` and be passed after `python.py`. JavaScript modules can export `collect(ts, request, readSource)` and be passed after the TypeScript entry point. Each call to `readSource` must finish before another starts. A module may also call the built-in collector directly. JavaScript can supply an AST and checker from its own program with the `identity` supplied by the collection host for that captured source.
 
-`rift-collect schema` emits the request and result schemas. The stdio adapter sends `extractor/extract` using Content-Length framed JSON-RPC. A collector can issue `facts/request` with a canonical `unit` while extraction is pending. The runner returns the admitted source or `null`. A physical target must include the digest and byte range of the inspected source. The runner validates occurrence, enclosing, and target coordinates before checkpointing. Collector code runs with the privileges of the caller. Use stdout for protocol messages and stderr for diagnostics.
+`rift-collect schema` emits the request and result schemas. The stdio adapter sends `extractor/extract` using Content-Length framed JSON-RPC. A collector can issue `facts/request` with a canonical `unit` while extraction is pending. The runner returns the admitted source or `null`. A physical target must include the captured identity and byte range of the inspected source. The runner validates occurrence, enclosing, and target coordinates before checkpointing. Collector code runs with the privileges of the caller. Use stdout for protocol messages and stderr for diagnostics.
 
 ## Component and stylesheet builds
 

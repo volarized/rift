@@ -13,7 +13,7 @@ use rift_index::{
     DatabasePool, LexicalIndexLimits, LexicalSearchIndex, LexicalStamp, PathChanges,
     WorkspaceDatabase, WorkspaceIndex, WorkspaceIndexLimits, capture_changes,
 };
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::{
     configuration::HistoryConfiguration,
     map::WorkspaceMap,
@@ -82,7 +82,7 @@ fn updated(previous: &ReadService, root: &Path) -> TestResult<ReadService> {
     Ok(previous.rebuilt(&changes)?)
 }
 
-fn symbol_facts(root: &Path) -> TestResult<(BTreeSet<SymbolFqdn>, BTreeSet<String>)> {
+fn symbol_facts(root: &Path) -> TestResult<(BTreeSet<SymbolAddress>, BTreeSet<String>)> {
     let index = WorkspaceIndex::build(
         root,
         WorkspaceIndexLimits::default(),
@@ -121,7 +121,10 @@ fn case_source_paths(root: &Path) -> TestResult<BTreeSet<String>> {
         .collect())
 }
 
-fn edge_rows(service: &ReadService, ids: &BTreeSet<SymbolFqdn>) -> TestResult<BTreeSet<EdgeRow>> {
+fn edge_rows(
+    service: &ReadService,
+    ids: &BTreeSet<SymbolAddress>,
+) -> TestResult<BTreeSet<EdgeRow>> {
     let edges = service.edges();
     if !edges.is_complete() || edges.dropped_edges() != 0 {
         return Err(format!(
@@ -151,7 +154,7 @@ fn edge_rows(service: &ReadService, ids: &BTreeSet<SymbolFqdn>) -> TestResult<BT
 fn symbol_pages(
     service: &ReadService,
     name: &str,
-    current_ids: &BTreeSet<SymbolFqdn>,
+    current_ids: &BTreeSet<SymbolAddress>,
     current_names: &BTreeSet<String>,
 ) -> TestResult<Vec<serde_json::Value>> {
     let mut pages = Vec::new();
@@ -185,7 +188,7 @@ fn symbol_pages(
 fn validate_symbol_page(
     result: &SymbolLookupResult,
     name: &str,
-    current_ids: &BTreeSet<SymbolFqdn>,
+    current_ids: &BTreeSet<SymbolAddress>,
     current_names: &BTreeSet<String>,
 ) -> TestResult {
     match result.warnings.as_slice() {
@@ -205,7 +208,7 @@ fn validate_symbol_page(
         {
             let distinct = alternatives
                 .iter()
-                .map(rift_protocol::identity::SymbolFqdn::as_str)
+                .map(rift_protocol::identity::SymbolAddress::as_str)
                 .collect::<BTreeSet<_>>();
             let expected = current_ids.len().min(SYMBOL_ALTERNATIVES_MAX);
             if alternatives.len() != expected
@@ -254,8 +257,7 @@ fn symbol_page_validation_rejects_incomplete_or_invalid_misses() -> TestResult {
         serde_json::json!("closest alternatives unavailable at the work bound");
     let mut unknown = wire["warnings"].clone();
     unknown[0]["alternatives"][0] = serde_json::json!(
-        rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolNamespace::Local,
+        rift_protocol::identity::SymbolAddress::new(
             &rift_protocol::read::Language {
                 name: "rust".to_owned(),
                 dialect: None
@@ -316,7 +318,7 @@ fn symbol_page_validation_rejects_incomplete_or_invalid_misses() -> TestResult {
 fn symbol_rows(
     service: &ReadService,
     names: &BTreeSet<String>,
-    current_ids: &BTreeSet<SymbolFqdn>,
+    current_ids: &BTreeSet<SymbolAddress>,
     current_names: &BTreeSet<String>,
 ) -> TestResult<BTreeSet<String>> {
     names
@@ -333,7 +335,7 @@ fn symbol_rows(
 fn assert_matches_cold(
     incremental: &ReadService,
     root: &Path,
-    symbol_fqdns: &BTreeSet<SymbolFqdn>,
+    symbol_fqdns: &BTreeSet<SymbolAddress>,
     symbol_names: &BTreeSet<String>,
 ) -> TestResult {
     let cold = build(root)?;
@@ -482,6 +484,9 @@ const STORED_FACT_QUERIES: &[&str] = &[
     "SELECT term, col, doc, cnt FROM lexical_documents_vocabulary ORDER BY term, col",
 ];
 
+/// Positions in [`STORED_FACT_QUERIES`] whose rows record file identity keys.
+const KEYED_FACT_QUERIES: [usize; 2] = [2, 4];
+
 type StoredFacts = Vec<Vec<Vec<rusqlite::types::Value>>>;
 
 fn stored_facts(path: &Path) -> TestResult<StoredFacts> {
@@ -601,9 +606,21 @@ async fn persisted_incremental_facts_match_cold_after_restart_and_restore() -> T
     write_tree_a(root)?;
     service = updated(&service, root)?;
     assert_persisted_matches_cold(&service, root, &database_path).await?;
+    // The unversioned tree keys each file by its stat record, and the rewrite moved
+    // every stat: the restored tree is another tree state with the first one's bytes.
+    // Its documentation sources and manifest record the new keys, as the cold build
+    // above does; every other stored fact returns.
+    let keyless = |facts: StoredFacts| {
+        facts
+            .into_iter()
+            .enumerate()
+            .filter(|(query, _)| !KEYED_FACT_QUERIES.contains(query))
+            .map(|(_, rows)| rows)
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        stored_facts(&database_path)?,
-        initial,
+        keyless(stored_facts(&database_path)?),
+        keyless(initial),
         "restored source restores all stored facts"
     );
     Ok(())

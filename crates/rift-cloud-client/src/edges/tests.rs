@@ -2,8 +2,8 @@ use super::{OperationFixture, operation_client};
 use rift_protocol::edge_read::{EdgeSearchRequest, EdgeSearchResult};
 use serde_json::{Value, json};
 
-const SEED: &str = "rift://symbol/cargo/demo/~/rust/demo#entry";
-const TARGET: &str = "rift://symbol/cargo/demo/~/rust/demo#helper";
+const SEED: &str = "rift://symbol/rust/demo#entry";
+const TARGET: &str = "rift://symbol/rust/demo#helper";
 
 pub(crate) fn request() -> EdgeSearchRequest {
     serde_json::from_value(json!({"edges":{"fqdn":SEED,"direction":"out","kinds":["calls"]},"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]})).expect("strict request")
@@ -62,10 +62,10 @@ async fn missing_edge_coverage_keeps_its_typed_reason() {
     );
 }
 
-fn page(start: u64, complete: bool, _next: Option<&str>) -> Value {
-    json!({"groups":[{"seed":SEED,"complete":complete,"edges":[{"id":format!("{start:08x}"),"edge":{"from":SEED,"to":TARGET,"kind":"call","kinds":["calls"],"derivation":"resolution","occurrence":{"unit":"rift://source/cargo/demo/~/src/lib.rs","range":{"start":start,"end":start+1}}}}]}],
+fn page(start: u64) -> Value {
+    json!({"groups":[{"seed":SEED,"edges":[{"id":format!("{start:08x}"),"edge":{"from":SEED,"to":TARGET,"kind":"call","kinds":["calls"],"derivation":"resolution","occurrence":{"unit":"rift://source?namespace=cargo&package=demo&path=src/lib.rs","range":{"start":start,"end":start+1}}}}]}],
         "symbols":[symbol(SEED,"entry"),symbol(TARGET,"helper")],
-        "sources":[{"unit":"rift://source/cargo/demo/~/src/lib.rs","digest":full_digest("...")}],
+        "sources":[{"unit":"rift://source?namespace=cargo&package=demo&path=src/lib.rs","digest":full_digest("...")}],
         "analyzer_revision":"analyzer-v1","corpus_revision":"corpus-v1","view":{"id":"a".repeat(64),"expires_at":"2099-01-01T00:00:00Z"}})
 }
 
@@ -82,9 +82,51 @@ fn limits() -> crate::edges::EdgeReadLimits {
 }
 
 #[tokio::test]
+async fn edge_symbol_owner_comes_from_its_selected_source() {
+    let mut request = request();
+    request.packages[0].name = "owner".to_owned();
+    let unit = "rift://source?namespace=cargo&package=owner&path=src/lib.rs";
+    for (declared_unit, accepted) in [
+        (unit, true),
+        (
+            "rift://source?namespace=cargo&package=other&path=src/lib.rs",
+            false,
+        ),
+    ] {
+        let mut selected = page(0);
+        selected["sources"][0]["unit"] = json!(unit);
+        selected["groups"][0]["edges"][0]["edge"]["occurrence"]["unit"] = json!(unit);
+        let origin =
+            json!({"location":"dependency","source_kind":"authored","package":request.packages[0]});
+        selected["symbols"][0]["symbol"]["origin"] = origin.clone();
+        selected["symbols"][0]["declarations"] = json!([{
+            "origin":origin,"unit":declared_unit,"range":{"start":0,"end":1},"line":1,
+            "signature_indices":[],"type_indices":[],"documentation_indices":[]
+        }]);
+        let (_server, client) = operation_client(OperationFixture::Edges {
+            pages: vec![selected],
+            advertised: true,
+        })
+        .await;
+        assert_eq!(
+            client.edge_pages(&request, limits()).await.is_ok(),
+            accepted
+        );
+    }
+    let mut selected = page(0);
+    selected["symbols"][0]["symbol"]["language"] = json!("python");
+    let (_server, client) = operation_client(OperationFixture::Edges {
+        pages: vec![selected],
+        advertised: true,
+    })
+    .await;
+    assert!(client.edge_pages(&request, limits()).await.is_err());
+}
+
+#[tokio::test]
 async fn raw_edge_pages_preserve_parallel_records_and_original_selection() {
     let (server, client) = operation_client(OperationFixture::Edges {
-        pages: vec![page(0, false, Some("1")), page(2, true, None)],
+        pages: vec![page(0), page(2)],
         advertised: true,
     })
     .await;
@@ -96,7 +138,6 @@ async fn raw_edge_pages_preserve_parallel_records_and_original_selection() {
         panic!("raw page");
     };
     assert_eq!(result.groups[0].edges.len(), 2);
-    assert!(result.groups[0].complete);
     assert_eq!(result.view.expires_at, "2099-01-01T00:00:00Z");
     assert!(result.sources[0].text.is_none());
     assert_eq!(result.sources[0].digest.as_str(), full_digest("..."));
@@ -138,7 +179,7 @@ async fn edge_ids_are_eight_hex_characters_and_may_collide_within_a_page() {
         ("0000000A", false),
         ("00000000", true),
     ] {
-        let mut selected = page(0, true, None);
+        let mut selected = page(0);
         let mut other = selected["groups"][0]["edges"][0].clone();
         other["id"] = json!(second);
         other["edge"]["occurrence"]["range"] = json!({"start":1,"end":2});
@@ -162,7 +203,7 @@ async fn edge_ids_are_eight_hex_characters_and_may_collide_within_a_page() {
 #[tokio::test]
 async fn complete_raw_pages_require_reached_symbol_and_physical_source_projections() {
     for omitted in ["symbols", "sources"] {
-        let mut selected = page(0, true, None);
+        let mut selected = page(0);
         selected[omitted] = json!([]);
         let (_server, client) = operation_client(OperationFixture::Edges {
             pages: vec![selected],
@@ -171,7 +212,7 @@ async fn complete_raw_pages_require_reached_symbol_and_physical_source_projectio
         .await;
         assert!(client.edge_pages(&request(), limits()).await.is_err());
     }
-    let mut selected = page(0, true, None);
+    let mut selected = page(0);
     selected["sources"][0]["text"] = json!("é");
     selected["sources"][0]["digest"] = json!(full_digest("é"));
     let mut request = request();
@@ -188,28 +229,16 @@ async fn complete_raw_pages_require_reached_symbol_and_physical_source_projectio
 }
 
 #[tokio::test]
-async fn raw_edge_coverage_warning_admits_only_retained_witnesses() {
+async fn raw_edge_missing_adjacency_refuses_even_with_retained_witnesses() {
     let warn = json!([{"code":"edge_coverage_missing","detail":"Some adjacency is missing."}]);
-    let mut partial = page(0, false, None);
+    let mut partial = page(0);
     partial["warnings"] = warn.clone();
     let (_server, client) = operation_client(OperationFixture::Edges {
         pages: vec![partial.clone()],
         advertised: true,
     })
     .await;
-    let result = client
-        .edge_pages(&request(), limits())
-        .await
-        .expect("witness");
-    let EdgeSearchResult::Page(result) = result else {
-        panic!("partial edge page");
-    };
-    assert_eq!(result.groups[0].edges.len(), 1);
-    assert!(!result.groups[0].complete);
-    assert_eq!(
-        serde_json::to_value(result.warnings).expect("warnings"),
-        warn
-    );
+    assert!(client.edge_pages(&request(), limits()).await.is_err());
 
     partial["groups"][0]["edges"] = json!([]);
     let (_server, client) = operation_client(OperationFixture::Edges {
@@ -222,23 +251,21 @@ async fn raw_edge_coverage_warning_admits_only_retained_witnesses() {
 
 #[tokio::test]
 async fn raw_edge_failure_never_exposes_a_partial_batch() {
-    let mut changed_view = page(2, true, None);
+    let mut changed_view = page(2);
     changed_view["view"]["expires_at"] = json!("2000-01-01T00:00:00Z");
-    let mut omitted = page(2, true, None);
+    let mut omitted = page(2);
     omitted["groups"] = json!([]);
-    let mut incomplete = page(2, true, None);
-    incomplete["groups"][0]["complete"] = json!(false);
-    let mut wrong_subject = page(2, true, None);
+    let mut wrong_subject = page(2);
     wrong_subject["groups"][0]["edges"][0]["edge"]["from"] = json!(TARGET);
-    let mut changed_revision = page(2, true, None);
+    let mut changed_revision = page(2);
     changed_revision["corpus_revision"] = json!("");
-    let mut duplicate = page(0, true, None);
+    let mut duplicate = page(0);
     let record = duplicate["groups"][0]["edges"][0].clone();
     duplicate["groups"][0]["edges"]
         .as_array_mut()
         .expect("records")
         .push(record);
-    let mut partial_warning = page(2, true, None);
+    let mut partial_warning = page(2);
     partial_warning["warnings"] = json!([{
         "code": "global_page_warning",
         "warning_code": "feature_unavailable"
@@ -246,7 +273,6 @@ async fn raw_edge_failure_never_exposes_a_partial_batch() {
     for second in [
         changed_view,
         omitted,
-        incomplete,
         wrong_subject,
         changed_revision,
         duplicate,
@@ -264,7 +290,7 @@ async fn raw_edge_failure_never_exposes_a_partial_batch() {
 #[tokio::test]
 async fn raw_edge_bound_and_capability_refusals_are_explicit() {
     let (server, client) = operation_client(OperationFixture::Edges {
-        pages: vec![page(0, true, None)],
+        pages: vec![page(0)],
         advertised: false,
     })
     .await;
@@ -279,7 +305,7 @@ async fn raw_edge_bound_and_capability_refusals_are_explicit() {
             .any(|request| request.path.ends_with("/edges"))
     );
     let (_server, client) = operation_client(OperationFixture::Edges {
-        pages: vec![page(0, true, None)],
+        pages: vec![page(0)],
         advertised: true,
     })
     .await;
@@ -302,7 +328,7 @@ async fn raw_edge_bound_and_capability_refusals_are_explicit() {
 
 #[tokio::test]
 async fn complete_empty_subject_is_authoritative_and_file_level_occurrence_survives() {
-    let mut empty = page(0, true, None);
+    let mut empty = page(0);
     empty["groups"][0]["edges"] = json!([]);
     let (_server, client) = operation_client(OperationFixture::Edges {
         pages: vec![empty],
@@ -316,11 +342,10 @@ async fn complete_empty_subject_is_authoritative_and_file_level_occurrence_survi
     else {
         panic!("page");
     };
-    assert!(result.groups[0].complete);
     assert!(result.groups[0].edges.is_empty());
-    let mut occurrence = page(0, true, None);
+    let mut occurrence = page(0);
     occurrence["groups"][0]["edges"] = json!([]);
-    occurrence["groups"][0]["occurrences"] = json!([{"id":"1".repeat(8),"occurrence":{"target":SEED,"source":{"unit":"rift://source/cargo/demo/~/src/lib.rs","range":{"start":0,"end":1}},"kind":"references"}}]);
+    occurrence["groups"][0]["occurrences"] = json!([{"id":"1".repeat(8),"occurrence":{"target":SEED,"source":{"unit":"rift://source?namespace=cargo&package=demo&path=src/lib.rs","range":{"start":0,"end":1}},"kind":"references"}}]);
     let mut incoming = request();
     incoming.edges.direction = rift_protocol::read::TraversalDirection::In;
     incoming.edges.kinds = vec![rift_protocol::read::EdgeKind::References];
@@ -368,7 +393,7 @@ async fn edge_page_windows_intersect_local_and_advertised_group_counts() {
 
 async fn assert_edge_page_window(local: usize, remote: u64, expected: i64, occurrences: bool) {
     let mut bounds = edge_bounds();
-    let mut pages = vec![page(0, false, Some("1")), page(1, true, None)];
+    let mut pages = vec![page(0), page(1)];
     if occurrences {
         bounds.max_occurrences = remote;
         for (index, page) in pages.iter_mut().enumerate() {
@@ -438,13 +463,13 @@ async fn assert_edge_page_window(local: usize, remote: u64, expected: i64, occur
 fn located_projection(identity: u64, edge: Option<u64>, start: u64) -> Value {
     json!({"id":format!("{identity:08x}"), "edge":edge.map(|id|format!("{id:08x}")),
         "occurrence":{"target":TARGET,"enclosing":SEED,
-        "source":{"unit":"rift://source/cargo/demo/~/src/lib.rs","range":{"start":start,"end":start+1}},"kind":"calls"}})
+        "source":{"unit":"rift://source?namespace=cargo&package=demo&path=src/lib.rs","range":{"start":start,"end":start+1}},"kind":"calls"}})
 }
 
 #[tokio::test]
 async fn merged_edge_providers_are_requested_and_default_edges_omit_them() {
     for included in [false, true] {
-        let mut selected = page(0, true, None);
+        let mut selected = page(0);
         if included {
             selected["groups"][0]["edges"][0]["edge"]["providers"] =
                 json!(["engine", "lsp", "static"]);
@@ -488,7 +513,7 @@ async fn merged_edge_providers_are_requested_and_default_edges_omit_them() {
 #[tokio::test]
 async fn raw_edge_pages_refuse_unmerged_edges_and_singular_wire_provider() {
     for singular in [false, true] {
-        let mut selected = page(0, true, None);
+        let mut selected = page(0);
         if singular {
             selected["groups"][0]["edges"][0]["edge"]["provider"] = json!("static");
         } else {
@@ -510,10 +535,10 @@ async fn raw_edge_pages_refuse_unmerged_edges_and_singular_wire_provider() {
 
 #[tokio::test]
 async fn raw_edge_pages_retain_every_original_record() {
-    let mut answer = page(0, true, None);
+    let mut answer = page(0);
     answer["groups"][0]["edges"] = Value::Array(
         (0..101)
-            .map(|start| page(start, true, None)["groups"][0]["edges"][0].clone())
+            .map(|start| page(start)["groups"][0]["edges"][0].clone())
             .collect(),
     );
     let (_server, client) = operation_client(OperationFixture::Edges {

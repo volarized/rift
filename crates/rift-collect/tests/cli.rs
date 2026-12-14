@@ -35,7 +35,7 @@ fn manifest(root: &Path, revision: &str) -> std::path::PathBuf {
             "context": "c".repeat(64),
             "category": "calls",
             "sources": [{
-                "unit": "rift://source/project/entry.py",
+                "unit": "rift://source?namespace=local&path=entry.py",
                 "path": "entry.py",
                 "filename": "entry.py"
             }]
@@ -270,8 +270,8 @@ async fn jvm_cli_uses_separate_checkpoints_for_syntax_and_compiler() {
             "revision": "a".repeat(64),
             "context": "b".repeat(64),
             "category": "calls",
-            "sources": [{"unit": "rift://source/project/Entry.java", "path": "Entry.java", "filename": "Entry.java", "bindings": {
-                "unit": "rift://source/project/Entry.java",
+            "sources": [{"unit": "rift://source?namespace=local&path=Entry.java", "path": "Entry.java", "filename": "Entry.java", "bindings": {
+                "unit": "rift://source?namespace=local&path=Entry.java",
                 "source": "rift://source?namespace=local&path=Entry.java",
                 "provider": "lsp", "provider_revision": 1,
                 "producer": {"name": "fixture.jvm", "revision": "1"},
@@ -346,7 +346,7 @@ async fn jvm_cli_publishes_compiler_targets_with_candidate_bindings() {
         "producer": "jvm.compiler", "revision": "a".repeat(64), "context": "b".repeat(64), "category": "calls",
         "sources": [
             {"unit": compilation.unit, "path": "Client.java", "filename": "Client.java"},
-            {"unit": "rift://source/project/Parser.kt", "path": "Parser.kt", "filename": "Parser.kt", "selected": false}
+            {"unit": "rift://source?namespace=local&path=Parser.kt", "path": "Parser.kt", "filename": "Parser.kt", "selected": false}
         ]
     }).to_string()).expect("manifest");
     let launch = |batch: &rift_collect::Batch| {

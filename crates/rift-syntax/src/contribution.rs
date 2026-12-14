@@ -8,7 +8,7 @@ use rift_core::{
     TreeRevision, declaration_address,
 };
 use rift_error::RiftError;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_provider::{ProviderPublication, PublicationLimits, SourceBlock};
 
 use crate::{SyntaxDocument, SyntaxFacts};
@@ -600,7 +600,7 @@ pub struct PlacedAlias {
     /// Provider-local qualified exported name.
     pub qualified_name: String,
     /// Established logical alias identity.
-    pub identity: SymbolFqdn,
+    pub identity: SymbolAddress,
     /// Defining declaration identity supplied to normalization.
     pub target_identity: String,
     /// Exact declaration binding selected by the export resolver.
@@ -617,20 +617,20 @@ pub struct PlacedAlias {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogicalDeclaration {
     /// Established target identity.
-    pub identity: SymbolFqdn,
+    pub identity: SymbolAddress,
     /// Language of that logical target.
     pub language: rift_protocol::read::Language,
 }
 
 /// Logical identities of physical declarations keyed by qualified name and ordinal.
-pub type ScopedIdentityAnchors = BTreeMap<String, BTreeMap<usize, SymbolFqdn>>;
+pub type ScopedIdentityAnchors = BTreeMap<String, BTreeMap<usize, SymbolAddress>>;
 
 /// Where one document's declarations are filed: origin, source unit, and identity path.
 ///
 /// `unit` is the [`SourceUnitId`] every declaration's binding names, and
-/// `identity_path` is the path segment each [`SymbolFqdn`] embeds after the
+/// `identity_path` is the path segment each [`SymbolAddress`] embeds after the
 /// language. The project placement files a document under
-/// `rift://source/project/<path>` with the path itself as the identity path;
+/// `rift://source?namespace=local&path=<path>` with the path itself as the identity path;
 /// a dependency placement names the package's own unit and embeds
 /// `<manager>/<name>@<version>/<path>` instead.
 #[derive(Debug, Clone, PartialEq)]
@@ -638,9 +638,9 @@ pub struct DocumentPlacement {
     origin: ContributionOrigin,
     unit: SourceUnitId,
     identity_path: String,
-    identity_anchors: Option<Arc<BTreeMap<String, SymbolFqdn>>>,
+    identity_anchors: Option<Arc<BTreeMap<String, SymbolAddress>>>,
     scoped_identity_anchors: Option<Arc<ScopedIdentityAnchors>>,
-    module: Option<SymbolFqdn>,
+    module: Option<SymbolAddress>,
     module_path: Vec<String>,
     aliases: Vec<PlacedAlias>,
     logical_declarations: BTreeMap<String, LogicalDeclaration>,
@@ -731,7 +731,7 @@ impl DocumentPlacement {
         }
     }
 
-    /// The project placement: `rift://source/project/<path>` with the path itself.
+    /// The project placement: `rift://source?namespace=local&path=<path>` with the path itself.
     ///
     /// # Errors
     ///
@@ -903,7 +903,7 @@ impl DocumentPlacement {
             &self.identity_path,
             anchors,
             scoped,
-            self.module.as_ref().map(SymbolFqdn::as_str),
+            self.module.as_ref().map(SymbolAddress::as_str),
             &self.module_path,
             aliases,
             declarations,
@@ -935,7 +935,7 @@ impl DocumentPlacement {
     /// A declaration the map does not name stays an unresolved fact: a physical provider
     /// key never becomes a public identity.
     #[must_use]
-    pub fn with_identity_anchors(mut self, anchors: BTreeMap<String, SymbolFqdn>) -> Self {
+    pub fn with_identity_anchors(mut self, anchors: BTreeMap<String, SymbolAddress>) -> Self {
         self.identity_anchors = (!anchors.is_empty()).then(|| Arc::new(anchors));
         self.scoped_identity_anchors = None;
         self
@@ -952,7 +952,7 @@ impl DocumentPlacement {
     #[must_use]
     pub fn with_shared_identity_anchors(
         mut self,
-        anchors: Option<Arc<BTreeMap<String, SymbolFqdn>>>,
+        anchors: Option<Arc<BTreeMap<String, SymbolAddress>>>,
         scoped: Option<Arc<ScopedIdentityAnchors>>,
     ) -> Self {
         self.identity_anchors = anchors.filter(|anchors| !anchors.is_empty());
@@ -962,13 +962,13 @@ impl DocumentPlacement {
 
     /// Shares the ordinary identity anchors held by this placement.
     #[must_use]
-    pub const fn shared_identity_anchors(&self) -> Option<&Arc<BTreeMap<String, SymbolFqdn>>> {
+    pub const fn shared_identity_anchors(&self) -> Option<&Arc<BTreeMap<String, SymbolAddress>>> {
         self.identity_anchors.as_ref()
     }
 
     /// Supplies the established module of the document.
     #[must_use]
-    pub fn with_module(mut self, module: Option<SymbolFqdn>) -> Self {
+    pub fn with_module(mut self, module: Option<SymbolAddress>) -> Self {
         self.module_path = module
             .as_ref()
             .map_or_else(Vec::new, |module| module.path().module().to_vec());
@@ -1002,7 +1002,7 @@ impl DocumentPlacement {
 
     /// The established module of the document.
     #[must_use]
-    pub const fn module(&self) -> Option<&SymbolFqdn> {
+    pub const fn module(&self) -> Option<&SymbolAddress> {
         self.module.as_ref()
     }
 
@@ -1015,7 +1015,7 @@ impl DocumentPlacement {
     /// Returns the current established identity for one qualified name, which every
     /// declaration spelling it shares.
     #[must_use]
-    pub fn logical_identity(&self, qualified_name: &str) -> Option<&SymbolFqdn> {
+    pub fn logical_identity(&self, qualified_name: &str) -> Option<&SymbolAddress> {
         self.logical_declarations
             .get(qualified_name)
             .map(|declaration| &declaration.identity)
@@ -1024,7 +1024,10 @@ impl DocumentPlacement {
 
     /// Returns the identity of this physical declaration, including any scoped override.
     #[must_use]
-    pub fn logical_identity_for_symbol(&self, symbol: &crate::SyntaxSymbol) -> Option<&SymbolFqdn> {
+    pub fn logical_identity_for_symbol(
+        &self,
+        symbol: &crate::SyntaxSymbol,
+    ) -> Option<&SymbolAddress> {
         self.logical_declarations
             .get(&symbol.qualified_name)
             .map(|declaration| &declaration.identity)
@@ -1058,7 +1061,7 @@ impl DocumentPlacement {
         .then_some(owner)
     }
 
-    fn syntax_identity_anchor(&self, symbol: &crate::SyntaxSymbol) -> Option<&SymbolFqdn> {
+    fn syntax_identity_anchor(&self, symbol: &crate::SyntaxSymbol) -> Option<&SymbolAddress> {
         self.scoped_identity_anchors
             .as_ref()
             .and_then(|groups| groups.get(&symbol.qualified_name))
@@ -1460,7 +1463,7 @@ fn enclosing_ordinal(latest: Option<&crate::SyntaxSymbol>, symbol: &crate::Synta
 
 /// Mints one syntax document's project source-unit identity.
 ///
-/// The spelling is `rift://source/project/<escaped path>`, the identity every
+/// The spelling is `rift://source?namespace=local&path=<escaped path>`, the identity every
 /// project-tree Contribution carries, so a consumer joining another provider's
 /// facts to this document addresses the same unit.
 ///
@@ -1504,7 +1507,7 @@ impl crate::SyntaxSymbol {
     fn placed_facts(
         &self,
         language: &rift_protocol::read::Language,
-        anchor: Option<&SymbolFqdn>,
+        anchor: Option<&SymbolAddress>,
     ) -> PortableSymbolFacts {
         let module = anchor.filter(|_| {
             language.name == "python" && self.qualified_name == crate::python::MODULE_QUALIFIED_NAME
@@ -1551,7 +1554,7 @@ impl crate::SyntaxSymbol {
 mod tests {
     use crate::provider::SyntaxLimits;
     use rift_core::{ProjectPath, ProviderRevision, SourceRevision, TreeRevision};
-    use rift_protocol::identity::SymbolFqdn;
+    use rift_protocol::identity::SymbolAddress;
 
     use super::{DocumentPlacement, PlacedAlias, SyntaxPublicationBuilder};
     use crate::{RustSyntaxProvider, SyntaxProvider, SyntaxSource};
@@ -1573,15 +1576,13 @@ mod tests {
         use std::{collections::BTreeMap, sync::Arc};
         let baseline = DocumentPlacement::project_path(&ProjectPath::new("file.ts").expect("path"))
             .expect("placement");
-        let id =
-            SymbolFqdn::parse("rift://symbol/local/~/typescript/fixture#original").expect("fqdn");
+        let id = SymbolAddress::parse("rift://symbol/typescript/fixture#original").expect("fqdn");
         let anchors = Arc::new(BTreeMap::from([("f".into(), id.clone())]));
         let scoped = Arc::new(BTreeMap::from([(
             "f".into(),
             BTreeMap::from([(
                 1,
-                SymbolFqdn::parse("rift://symbol/local/~/typescript/fixture#physical")
-                    .expect("fqdn"),
+                SymbolAddress::parse("rift://symbol/typescript/fixture#physical").expect("fqdn"),
             )]),
         )]));
         let shared = baseline
@@ -1628,6 +1629,9 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "pub struct Beacon; impl Beacon { pub fn run() {} }",
+                    identity: Some(rift_core::FileDigest::of(
+                        "pub struct Beacon; impl Beacon { pub fn run() {} }".as_bytes(),
+                    )),
                 },
                 SyntaxLimits::default(),
             )
@@ -1688,6 +1692,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "#[cfg(unix)]\nmod sys { pub fn open() {} }\n#[cfg(windows)]\nmod sys { pub fn open() {} }\n",
+                    identity: Some(rift_core::FileDigest::of("#[cfg(unix)]\nmod sys { pub fn open() {} }\n#[cfg(windows)]\nmod sys { pub fn open() {} }\n".as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -1734,16 +1739,21 @@ mod tests {
         let path = ProjectPath::new("src/facade.rs").expect("path");
         let text = "impl Task { pub fn start() {} }\npub use crate::task::{Job, Task};\nimpl Clone for Task { fn clone(&self) -> Self { Task } }\n";
         let document = provider
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("syntax document");
         let alias = |name: &str, module: &str| PlacedAlias {
             target_source: None,
             name: name.to_owned(),
             qualified_name: name.to_owned(),
-            identity: SymbolFqdn::parse(&format!(
-                "rift://symbol/local/~/rust/fixture/{module}/{name}"
-            ))
-            .expect("alias identity"),
+            identity: SymbolAddress::parse(&format!("rift://symbol/rust/fixture/{module}/{name}"))
+                .expect("alias identity"),
             target_identity: rift_core::declaration_address("rust", "src/task.rs", name, 0),
             module_target: None,
             range: crate::ByteRange { start: 32, end: 65 },
@@ -1806,6 +1816,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "pub struct Beacon;",
+                    identity: Some(rift_core::FileDigest::of("pub struct Beacon;".as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -1831,6 +1842,9 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "/// Beacon docs.\npub fn beacon(value: u8) -> u8 { value }\n",
+                    identity: Some(rift_core::FileDigest::of(
+                        "/// Beacon docs.\npub fn beacon(value: u8) -> u8 { value }\n".as_bytes(),
+                    )),
                 },
                 SyntaxLimits::default(),
             )
@@ -1877,6 +1891,7 @@ mod tests {
         let source = SyntaxSource {
             path: &path,
             text: "",
+            identity: Some(rift_core::FileDigest::of("".as_bytes())),
         };
         let document = provider
             .analyze(source, SyntaxLimits::default())
@@ -1917,6 +1932,10 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "pub fn spawn() {}\npub struct Runtime; impl Runtime { pub fn new() {} }",
+                    identity: Some(rift_core::FileDigest::of(
+                        "pub fn spawn() {}\npub struct Runtime; impl Runtime { pub fn new() {} }"
+                            .as_bytes(),
+                    )),
                 },
                 SyntaxLimits::default(),
             )
@@ -1966,7 +1985,7 @@ mod tests {
         );
         assert_eq!(
             spawn.source().map(|binding| binding.unit().to_string()),
-            Some("rift://source/cargo/tokio/~/src/lib.rs".to_owned())
+            Some("rift://source?namespace=cargo&package=tokio&path=src/lib.rs".to_owned())
         );
         assert_eq!(
             spawn.origin().location(),

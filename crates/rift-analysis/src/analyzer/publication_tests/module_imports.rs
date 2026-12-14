@@ -5,7 +5,7 @@ use rift_protocol::configuration::PackageConfiguration;
 use rift_protocol::read::{EdgeDerivation, EdgeProvider, SourceLocation};
 
 fn declaration_ends_with(id: &str, expected: &str) -> bool {
-    let identity = SymbolFqdn::parse(id).expect("published symbol");
+    let identity = SymbolAddress::parse(id).expect("published symbol");
     let declarations = identity.path();
     let mut declarations = declarations.declarations().iter().rev();
     expected
@@ -14,7 +14,7 @@ fn declaration_ends_with(id: &str, expected: &str) -> bool {
 }
 
 fn declaration_contains(id: &str, expected: &str) -> bool {
-    let identity = SymbolFqdn::parse(id).expect("published symbol");
+    let identity = SymbolAddress::parse(id).expect("published symbol");
     let expected = expected.split('/').collect::<Vec<_>>();
     let (name, parent) = expected.split_last().expect("expected declaration");
     identity
@@ -28,7 +28,7 @@ fn declaration_contains(id: &str, expected: &str) -> bool {
 }
 
 fn declaration_name(id: &str) -> String {
-    SymbolFqdn::parse(id)
+    SymbolAddress::parse(id)
         .expect("published symbol")
         .path()
         .declarations()
@@ -321,7 +321,7 @@ fn typescript_quoted_member_signatures_keep_the_written_name() {
             .iter()
             .find(|row| row.source == written)
             .expect("written member signature");
-        let identity = rift_protocol::identity::SymbolFqdn::parse(declaration.symbol.as_str())
+        let identity = rift_protocol::identity::SymbolAddress::parse(declaration.symbol.as_str())
             .expect("checked member identity");
         assert_eq!(
             identity.path().declarations().last().map(String::as_str),
@@ -616,7 +616,7 @@ fn package_retains_distinct_top_level_argument_properties_in_non_entry_files() {
     assert_ne!(second, named);
     assert!(declaration_ends_with(named.as_str(), "options/action"));
     assert!(publication.declarations.iter().all(|declaration| {
-        !declaration.unit.0.ends_with("/bin/nested.mjs")
+        !declaration.unit.as_str().ends_with("bin/nested.mjs")
             || !declaration.source.starts_with("action:")
     }));
 }
@@ -790,9 +790,9 @@ fn package_retains_private_properties_of_distinct_returned_literals() {
     assert!(property("opaque: 6").is_none());
 }
 
-const MODULE: &str = "rift://symbol/npm/app/~/typescript/app";
-const SIBLING: &str = "rift://symbol/npm/app/~/typescript/app/near";
-const DEPENDENCY: &str = "rift://symbol/npm/zod/~/typescript/zod#ZodType";
+const MODULE: &str = "rift://symbol/typescript/app";
+const SIBLING: &str = "rift://symbol/typescript/app/near";
+const DEPENDENCY: &str = "rift://symbol/typescript/zod#ZodType";
 const ENTRY: &str = "src/index.ts";
 const NEAR: &str = "src/near.ts";
 const MANIFEST: &str = r#"{"name":"app","version":"1.0.0","type":"module","exports":{".":{"types":"./src/index.ts"},"./near":{"types":"./src/near.ts"}},"dependencies":{"shape":"npm:zod@^4"}}"#;
@@ -854,9 +854,12 @@ fn module_imports_keep_exact_owners_ranges_and_existing_aliases() {
     assert_eq!(modules.len(), 2);
     let module = modules
         .iter()
-        .find(|object| object.fqdn.as_ref().map(SymbolFqdn::as_str) == Some(MODULE))
+        .find(|object| object.fqdn.as_ref().map(SymbolAddress::as_str) == Some(MODULE))
         .expect("checked importing module");
-    assert_eq!(module.fqdn.as_ref().map(SymbolFqdn::as_str), Some(MODULE));
+    assert_eq!(
+        module.fqdn.as_ref().map(SymbolAddress::as_str),
+        Some(MODULE)
+    );
     assert_eq!(module.name, "app");
     assert_eq!(module.origin.source_kind, SourceKind::Authored);
     assert!(module.origin.location.is_some());
@@ -876,7 +879,7 @@ fn module_imports_keep_exact_owners_ranges_and_existing_aliases() {
         .iter()
         .find(|unit| unit.path.0 == ENTRY)
         .expect("import source");
-    let owner = SymbolFqdn::parse(MODULE).expect("canonical module");
+    let owner = SymbolAddress::parse(MODULE).expect("canonical module");
     let imports = publication
         .edges
         .iter()
@@ -1135,7 +1138,7 @@ fn module_imports_refuse_competing_units_and_do_not_spend_an_edge_past_its_bound
             .all(|edge| edge.from.as_str() != MODULE)
     );
 
-    let module = SymbolFqdn::parse(MODULE).expect("canonical module");
+    let module = SymbolAddress::parse(MODULE).expect("canonical module");
     let sibling = files
         .iter_mut()
         .find(|held| held.file.path().as_str() == NEAR)
@@ -1183,7 +1186,7 @@ fn analyze_javascript_module(
 
 #[test]
 fn javascript_file_module_calls_keep_the_physical_entry_and_target() {
-    const MODULE: &str = "rift://symbol/npm/beacon/~/javascript/beacon";
+    const MODULE: &str = "rift://symbol/javascript/beacon";
     for (mode, suffix, source, target_text, import) in [
         (
             "module",
@@ -1247,7 +1250,7 @@ fn javascript_file_module_calls_keep_the_physical_entry_and_target() {
                 end: start + 7
             }
         );
-        let owner = SymbolFqdn::parse(MODULE).expect("canonical owner");
+        let owner = SymbolAddress::parse(MODULE).expect("canonical owner");
         assert_eq!(
             semantics
                 .edges()
@@ -1318,7 +1321,7 @@ fn assert_javascript_module_imports(
     module: &str,
     target: &str,
     source: &str,
-    unit: &SourceUnitId,
+    unit: &SourceAddress,
     import: bool,
 ) {
     let written_imports = found
@@ -1367,7 +1370,7 @@ fn assert_javascript_module_imports(
 
 #[test]
 fn javascript_file_module_calls_do_not_create_a_legacy_script_owner() {
-    const MODULE: &str = "rift://symbol/npm/beacon/~/javascript/beacon";
+    const MODULE: &str = "rift://symbol/javascript/beacon";
     let analysis = analyze_javascript_module(
         "commonjs",
         "index.js",
@@ -1387,8 +1390,8 @@ fn javascript_file_module_calls_do_not_create_a_legacy_script_owner() {
 
 #[test]
 fn javascript_file_module_calls_do_not_displace_typescript_module_imports() {
-    const JS: &str = "rift://symbol/npm/beacon/~/javascript/beacon";
-    const TS: &str = "rift://symbol/npm/beacon/~/typescript/beacon";
+    const JS: &str = "rift://symbol/javascript/beacon";
+    const TS: &str = "rift://symbol/typescript/beacon";
     let analysis = fixture::package_result_with_metadata(
         ShippedLanguage::TypeScript,
         vec![
@@ -1503,7 +1506,7 @@ export {{ owned, held }};
             .iter()
             .find(|unit| unit.path.0 == entry)
             .expect("physical entry");
-        let module = format!("rift://symbol/npm/beacon/~/{language}/beacon");
+        let module = format!("rift://symbol/{language}/beacon");
         let target_base = format!("{module}/{leaf}");
         let direct_end = source.find("const owned").expect("first declaration");
         assert_direct_module_runtime_roles(
@@ -1559,7 +1562,7 @@ fn module_runtime_range(at: usize, spelling: &str) -> TextRange {
 
 fn assert_direct_module_runtime_roles(
     publication: &PackagePublication,
-    unit: &SourceUnitId,
+    unit: &SourceAddress,
     source: &str,
     module: &str,
     target_base: &str,
@@ -1651,7 +1654,7 @@ fn assert_new_runtime_roles_follow_prior_package_edges(
     );
 }
 
-fn anonymous_callback_ids(publication: &PackagePublication) -> BTreeSet<&SymbolFqdn> {
+fn anonymous_callback_ids(publication: &PackagePublication) -> BTreeSet<&SymbolAddress> {
     publication
         .objects
         .iter()
@@ -1729,7 +1732,7 @@ fn npm_complete_file_modules_can_publish_without_outgoing_edges() {
                 unit.path.0 == entry && unit.source == source && unit.source_complete
             })
         );
-        let id = format!("rift://symbol/npm/beacon/~/{language}/beacon");
+        let id = format!("rift://symbol/{language}/beacon");
         let symbols = publication
             .objects
             .iter()
@@ -1880,8 +1883,8 @@ fn empty_file_modules_refuse_a_competing_selected_source() {
 
 #[test]
 fn empty_file_module_objects_follow_existing_module_edge_owners_at_the_cap() {
-    const ENTRY: &str = "rift://symbol/npm/beacon/~/javascript/beacon";
-    const WORKER: &str = "rift://symbol/npm/beacon/~/javascript/beacon/worker.mjs";
+    const ENTRY: &str = "rift://symbol/javascript/beacon";
+    const WORKER: &str = "rift://symbol/javascript/beacon/worker.mjs";
 
     let analysis = fixture::package_result_with_metadata(
         ShippedLanguage::JavaScript,
@@ -1970,7 +1973,7 @@ fn npm_commonjs_module_reads_follow_the_written_binding() {
         .iter()
         .find(|unit| unit.path.0 == "index.js")
         .expect("checked CommonJS unit");
-    let module = "rift://symbol/npm/beacon/~/javascript/beacon";
+    let module = "rift://symbol/javascript/beacon";
     let neighbor = format!("{module}/neighbor.js");
     for target in [module, neighbor.as_str()] {
         assert!(found.declarations.iter().any(|row| {
@@ -2033,7 +2036,7 @@ fn npm_constructor_calls_an_imported_stable_class_value() {
         .iter()
         .find(|unit| unit.path.0 == "index.mjs")
         .expect("checked constructor unit");
-    let module = "rift://symbol/npm/beacon/~/javascript/beacon";
+    let module = "rift://symbol/javascript/beacon";
     let from = format!("{module}#Holder/constructor");
     for (written, suffix, expected) in [
         ("new Target()", "Target", true),
@@ -2595,7 +2598,7 @@ fn assert_prior_literal_edges(bounded: &PackagePublication, input: &str) {
                     && source
                     && declaration_ends_with(edge.to.as_str(), to)
                     && edge.occurrence.as_ref().is_some_and(|occurrence| {
-                        occurrence.unit.0.ends_with("/lib/choose.mjs")
+                        occurrence.unit.as_str().ends_with("lib/choose.mjs")
                             && offset_in(occurrence.range.start) == start
                             && input.get(start..offset_in(occurrence.range.end)) == Some(text)
                     })
@@ -2788,7 +2791,7 @@ fn object_elements_of_a_written_call_array_keep_distinct_property_declarations()
             && declaration_ends_with(edge.to.as_str(), "keep")
             && edge.occurrence.as_ref().is_some_and(|site| {
                 site.range == module_runtime_range(start, call)
-                    && site.unit.0.ends_with("/reader.mjs")
+                    && site.unit.as_str().ends_with("reader.mjs")
             })
     }));
     let capped = non_entry_lexical_binding_analysis(SOURCE, 2);
@@ -2941,7 +2944,7 @@ fn npm_callback_parameter_keeps_a_same_named_module_export() {
             object.name == "item" && object.kinds.contains(&SymbolKind::Parameter)
         })
     );
-    let module = "rift://symbol/npm/beacon/~/javascript/beacon";
+    let module = "rift://symbol/javascript/beacon";
     let unit = found
         .units
         .iter()
@@ -3006,7 +3009,7 @@ fn npm_typescript_overloads_retain_their_physical_parameters() {
             .declarations
             .iter()
             .find(|row| {
-                row.unit.as_str().ends_with("/index.ts")
+                row.unit.as_str().ends_with("index.ts")
                     && offset_in(row.range.start) == start
                     && SOURCE
                         .get(start..offset_in(row.range.end))
@@ -3455,7 +3458,7 @@ fn non_entry_javascript_lexical_bindings_keep_their_physical_scope() {
     ]
     .map(|(text, name)| {
         (
-            format!("rift://symbol/npm/beacon/~/javascript/beacon/reader.mjs#{name}"),
+            format!("rift://symbol/javascript/beacon/reader.mjs#{name}"),
             module_runtime_range(module_scope.find(text).expect("written binding"), text),
             text,
         )
@@ -5076,7 +5079,7 @@ fn javascript_file_modules_keep_local_names_without_an_established_method() {
             .find(|row| row.source == written && row.range == module_runtime_range(start, written))
             .expect("physical local under a checked file module");
         assert!(!row.public);
-        let identity = rift_protocol::identity::SymbolFqdn::parse(row.symbol.as_str())
+        let identity = rift_protocol::identity::SymbolAddress::parse(row.symbol.as_str())
             .expect("checked identity");
         assert_eq!(identity.path().specifier(), "beacon/reader.mjs");
         assert!(
@@ -5527,7 +5530,7 @@ fn javascript_nested_property_arrays_keep_separate_written_slots() {
             .iter()
             .find(|row| &row.unit == unit && row.range == range && row.source == written)
             .unwrap_or_else(|| panic!("missing written nested array property {written}"));
-        let identity = SymbolFqdn::parse(row.symbol.as_str()).expect("property identity");
+        let identity = SymbolAddress::parse(row.symbol.as_str()).expect("property identity");
         let path = identity.path();
         let path = path.declarations();
         let parent = &path[path.len() - 2];
@@ -5589,7 +5592,7 @@ fn javascript_array_records_keep_separate_written_properties() {
     assert_eq!(first.symbol, repeated.symbol);
     assert_ne!(first.symbol, second.symbol);
     for row in [first, second] {
-        let identity = rift_protocol::identity::SymbolFqdn::parse(row.symbol.as_str())
+        let identity = rift_protocol::identity::SymbolAddress::parse(row.symbol.as_str())
             .expect("checked array property identity");
         assert_eq!(
             identity.path().declarations().first().map(String::as_str),
@@ -5871,7 +5874,7 @@ fn assert_returned_local_member_call(
         .filter(|edge| {
             edge.kinds == [EdgeKind::Calls]
                 && edge.occurrence.as_ref().is_some_and(|site| {
-                    site.unit.as_str().ends_with("/index.js") && site.range == location
+                    site.unit.as_str().ends_with("index.js") && site.range == location
                 })
         })
         .collect::<Vec<_>>();
@@ -5887,7 +5890,7 @@ fn assert_returned_local_member_call(
             .find(|row| row.symbol == call.to)
             .expect("authored member");
         assert_eq!(row.source, text);
-        assert!(row.source_complete && row.unit.as_str().ends_with("/factory.js"));
+        assert!(row.source_complete && row.unit.as_str().ends_with("factory.js"));
         let start = if text == "pulse" {
             factory.find("{ pulse,").expect("written shorthand") + "{ ".len()
         } else {
@@ -6206,7 +6209,7 @@ fn assert_callback_edge_capacity(
     found: &PackagePublication,
     files: &[AnalyzedFile],
     semantics: &WorkspaceSemantics,
-    callers: &BTreeSet<SymbolFqdn>,
+    callers: &BTreeSet<SymbolAddress>,
     first_enclosed: u64,
 ) {
     let enclosing = found
@@ -6432,7 +6435,7 @@ fn javascript_nested_array_elements_keep_checked_property_owners() {
             .iter()
             .find(|row| &row.unit == unit && row.range == range && row.source == written)
             .unwrap_or_else(|| panic!("missing written array element property {written}"));
-        let identity = SymbolFqdn::parse(row.symbol.as_str()).expect("property identity");
+        let identity = SymbolAddress::parse(row.symbol.as_str()).expect("property identity");
         let path = identity.path();
         let path = path.declarations();
         assert_eq!(path[path.len() - 2], owner);
@@ -6618,7 +6621,7 @@ fn typescript_follows_declarations_from_an_exact_runtime_export_root() {
             }));
         }
         assert!(publication.declarations.iter().any(|row| {
-            row.unit == unit("index.js").unit && row.symbol.as_str().ends_with("/beacon#runtime")
+            row.unit == unit("index.js").unit && row.symbol.as_str().ends_with("beacon#runtime")
         }));
         assert!(
             publication
@@ -6823,7 +6826,7 @@ fn typescript_relative_reexports_keep_checked_declarations_beside_runtime_wildca
         );
         assert!(
             publication.declarations.iter().any(|row| {
-                row.unit == unit("index.js").unit && row.symbol.as_str().ends_with("/beacon#kept")
+                row.unit == unit("index.js").unit && row.symbol.as_str().ends_with("beacon#kept")
             }),
             "runtime entry retains its own declaration"
         );
@@ -6963,7 +6966,7 @@ fn typescript_relative_imports_keep_checked_declarations_beside_runtime_wildcard
         );
     }
     assert!(publication.declarations.iter().any(|row| {
-        row.unit == unit("index.js").unit && row.symbol.as_str().ends_with("/beacon#kept")
+        row.unit == unit("index.js").unit && row.symbol.as_str().ends_with("beacon#kept")
     }));
 }
 
@@ -7043,7 +7046,7 @@ fn checked_private_import_keeps_the_runtime_same_manifest_closure() {
             assert_eq!(held.is_some(), admitted, "{path}");
             if let Some(held) = held {
                 assert!(held.source_complete && !held.public);
-                let identity = rift_protocol::identity::SymbolFqdn::parse(held.symbol.as_str())
+                let identity = rift_protocol::identity::SymbolAddress::parse(held.symbol.as_str())
                     .expect("checked private module identity");
                 assert_eq!(identity.path().specifier(), format!("beacon/{path}"));
                 assert_eq!(identity.path().declarations(), [name]);
@@ -7695,10 +7698,10 @@ fn assert_callback_reads_preserve_prior_records_at_the_cap(
     found: &PackagePublication,
     files: &[AnalyzedFile],
     semantics: &WorkspaceSemantics,
-    callbacks: &BTreeSet<&SymbolFqdn>,
-    existing: &SymbolFqdn,
+    callbacks: &BTreeSet<&SymbolAddress>,
+    existing: &SymbolAddress,
 ) {
-    let prior_owner = |id: &SymbolFqdn| id == existing || !callbacks.contains(id);
+    let prior_owner = |id: &SymbolAddress| id == existing || !callbacks.contains(id);
     let prior_objects = found
         .objects
         .iter()
@@ -8031,13 +8034,13 @@ fn checked_commonjs_default_function_keeps_the_physical_entry_module() {
                     && row.source == written
             })
         };
-        assert_eq!(source("/index.js", entry), complete, "{entry}");
-        assert_eq!(source("/client.js", CLIENT), complete, "{entry}");
+        assert_eq!(source("index.js", entry), complete, "{entry}");
+        assert_eq!(source("client.js", CLIENT), complete, "{entry}");
         assert_eq!(
             publication.edges.iter().any(|edge| {
                 edge.kinds == [EdgeKind::Imports]
                     && edge.occurrence.as_ref().is_some_and(|site| {
-                        site.unit.as_str().ends_with("/client.js")
+                        site.unit.as_str().ends_with("client.js")
                             && CLIENT.get(offset_in(site.range.start)..offset_in(site.range.end))
                                 == Some("'../'")
                     })
@@ -8488,8 +8491,8 @@ fn checked_commonjs_default_arrow_keeps_the_selected_entry_and_relative_importer
                     && row.source == source
             })
         };
-        let root = placed("/lib/index.js", entry);
-        let client = placed("/test/client.js", CLIENT);
+        let root = placed("lib/index.js", entry);
+        let client = placed("test/client.js", CLIENT);
         assert_eq!(root.is_some(), complete, "{entry}");
         assert_eq!(client.is_some(), complete, "{entry}");
         if let Some((root, client)) = root.zip(client) {
@@ -9119,11 +9122,8 @@ fn secondary_commonjs_callbacks_keep_separate_private_return_functions() {
     )
     .expect("entry CommonJS callbacks");
     for (analysis, module) in [
-        (
-            &contrast,
-            "rift://symbol/npm/beacon/~/javascript/beacon/worker.js",
-        ),
-        (&entry, "rift://symbol/npm/beacon/~/javascript/beacon"),
+        (&contrast, "rift://symbol/javascript/beacon/worker.js"),
+        (&entry, "rift://symbol/javascript/beacon"),
     ] {
         let written = "function configure(root) { return root; }";
         let expected = unproved
@@ -10132,7 +10132,7 @@ fn checked_callback_arguments_keep_distinct_written_quote_and_nested_pairs() {
             })
             .expect("exact written property retained")
     };
-    let parent = |id: &rift_protocol::read::SymbolFqdn| {
+    let parent = |id: &rift_protocol::read::SymbolAddress| {
         graph
             .objects
             .iter()

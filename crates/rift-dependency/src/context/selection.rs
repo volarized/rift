@@ -66,7 +66,7 @@ impl DependencyContext {
             .filter(|(held, _)| revision.is_none_or(|revision| held == revision));
         let first = selected.next().cloned();
         if selected.next().is_some() {
-            return Err(SelectionUnavailable::Ambiguous);
+            return Err(SelectionUnavailable::NoResults);
         }
         if first.is_none() && !recorded.is_empty() {
             return Err(SelectionUnavailable::Conflicting);
@@ -168,7 +168,7 @@ mod tests {
         };
         assert_eq!(
             context.select_release(&namespace, None),
-            Err(SelectionUnavailable::Ambiguous)
+            Err(SelectionUnavailable::NoResults)
         );
         let defining = namespace
             .with_registry(Some(&Registry::parse("crates.io").expect("registry")))
@@ -204,7 +204,7 @@ mod tests {
         );
         assert_eq!(
             context.select_release(&namespace, None),
-            Err(SelectionUnavailable::Ambiguous)
+            Err(SelectionUnavailable::NoResults)
         );
         assert_eq!(
             context
@@ -239,7 +239,7 @@ mod tests {
         .expect("version");
         assert_eq!(
             context.accept_release(&owner, None, &revision),
-            Err(SelectionUnavailable::Ambiguous)
+            Err(SelectionUnavailable::NoResults)
         );
         let mirror = Registry::parse("mirror.example/releases").expect("mirror");
         let selected = context

@@ -2,7 +2,7 @@
 
 use rift_core::{ContributionReference, PortableSymbolFacts};
 use rift_protocol::{
-    identity::{SourceAddress, SymbolAddress, SymbolFqdn},
+    identity::{SourceAddress, SymbolAddress},
     symbol_read::{
         CandidateSymbol, SYMBOL_MAX_RESULTS, SymbolBinding, SymbolCandidate,
         SymbolCandidatesParams, SymbolCandidatesResult, SymbolSource, SymbolSourceInclude,
@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 /// Public addresses and physical coordinates cannot replace this identity in graph reads.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct SymbolCandidateIdentity {
-    owner: SymbolFqdn,
+    owner: SymbolAddress,
     binding: SymbolBinding,
     member: ContributionReference,
 }
@@ -24,7 +24,7 @@ impl SymbolCandidateIdentity {
     /// Captures an internal owner and the provider's stable representative for an established group.
     #[must_use]
     pub const fn new(
-        owner: SymbolFqdn,
+        owner: SymbolAddress,
         binding: SymbolBinding,
         member: ContributionReference,
     ) -> Self {
@@ -36,7 +36,7 @@ impl SymbolCandidateIdentity {
     }
     /// Internal owner-qualified identity, independent of the public address.
     #[must_use]
-    pub const fn owner(&self) -> &SymbolFqdn {
+    pub const fn owner(&self) -> &SymbolAddress {
         &self.owner
     }
     /// Complete resolver facts under which this candidate applies.

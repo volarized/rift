@@ -72,7 +72,7 @@ export async function exportBuild(engine, manifest, build, root) {
     if (!selection || !Object.values(Language).includes(selection.language)) throw new Error("source has no selected compiler");
     const binding = { "web.build": build.id, "component.scope": selection.scope ?? path };
     const memberName = (language, name) => [Language.Vue, Language.Svelte].includes(language) ? name.split("/").map(fragment).join("/") : fragment(name);
-    const address = source.bindings?.source ?? `rift://source?namespace=local&path=${source.filename.split("/").map(encodeURIComponent).join("/")}`;
+    const address = source.bindings?.source ?? source.unit;
     const declarations = [];
     const anchors = new Map();
     const observations = [];
@@ -84,7 +84,7 @@ export async function exportBuild(engine, manifest, build, root) {
         provider: "engine", provider_revision: build.revision, producer: { name: "web.compiler", revision: build.producer_revision }, derivation: "resolution" } });
     };
     const target = (language, name, physical, scope, extra = {}, targetFile = source.filename) => ({
-      candidate: { owner: `rift://symbol/local/~/${language}/${targetFile.replace(/\.[^.]+$/, "").split("/").map(fragment).join("/")}#${memberName(language, name)}`,
+      candidate: { owner: `rift://symbol/${language}/${targetFile.replace(/\.[^.]+$/, "").split("/").map(fragment).join("/")}#${memberName(language, name)}`,
         binding: { ...binding, ...extra }, provider: "web", member: name },
       symbol: `rift://symbol/${language}/${targetFile.replace(/\.[^.]+$/, "").split("/").map(fragment).join("/")}#${memberName(language, name)}`,
       source: physical, scope,
@@ -357,7 +357,7 @@ export async function exportBuild(engine, manifest, build, root) {
       if (!entry || build.files[imported.unit]?.language !== Language.Css || !build.files[imported.unit]?.modules) throw new Error("CSS Module import has no selected module compilation");
       const sheet = await load(entry);
       const span = range(sheet.bytes, 0, sheet.text.length);
-      const address = `rift://source?namespace=local&path=${sheet.filename.split("/").map(encodeURIComponent).join("/")}`;
+      const address = sheet.bindings?.source ?? sheet.unit;
       const physical = `${address}#${span.start}-${span.end}`;
       add("imports", imported.span, target(Language.Css, Member.Default, physical, physical, { "css.module": String(build.files[imported.unit].modules) }, sheet.filename), span, sheet.unit);
       if (!compiledModules.has(sheet.unit)) {
@@ -367,7 +367,7 @@ export async function exportBuild(engine, manifest, build, root) {
     }
     for (const { block, sheet } of styles) {
       const sheetBytes = sheet.bytes;
-      const sheetAddress = `rift://source?namespace=local&path=${sheet.filename.split("/").map(encodeURIComponent).join("/")}`;
+      const sheetAddress = sheet.bindings?.source ?? sheet.unit;
       const root = engine.postcss.parse(block.text, { from: sheet.path });
       const definitions = new Map();
       const stylesheetBinding = { "css.scope": build.files[sheet.unit]?.scope ?? selection.scope ?? sheet.unit };
@@ -462,7 +462,7 @@ export async function exportBuild(engine, manifest, build, root) {
           })));
           compositionDefinitions.set(imported.path, definitions);
         }
-        const importedAddress = `rift://source?namespace=local&path=${imported.filename.split("/").map(encodeURIComponent).join("/")}`;
+        const importedAddress = imported.bindings?.source ?? imported.unit;
         for (const name of values.slice(0, from).filter(node => node.type === "word")) {
           if (!dependency.tokens[name.value]) continue;
           const at = block.offset + node.source.start.offset + node.toString().indexOf(node.value) + name.sourceIndex;
@@ -492,7 +492,7 @@ export async function exportBuild(engine, manifest, build, root) {
         if (!selectedPath && url.protocol !== "file:") continue;
         const imported = await load(selectedPath ?? fileURLToPath(url));
         const span = range(imported.bytes, 0, imported.text.length);
-        const physical = `rift://source?namespace=local&path=${imported.filename.split("/").map(encodeURIComponent).join("/")}#${span.start}-${span.end}`;
+        const physical = `${imported.bindings?.source ?? imported.unit}#${span.start}-${span.end}`;
         const selected = target(Language.Css, Member.Default, physical, physical, { "css.scope": build.files[imported.unit]?.scope ?? imported.unit }, imported.filename);
         const at = block.offset + node.source.start.offset;
         add("imports", range(sourceBytes, at, at + node.toString().length), selected, span, imported.unit);

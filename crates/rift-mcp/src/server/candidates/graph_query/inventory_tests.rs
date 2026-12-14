@@ -29,6 +29,7 @@ async fn edge_inventories_keep_identified_pairs_beside_unestablished_captures() 
     ] {
         let result = server
             .graph_query(QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 query: query.clone(),
                 ..Default::default()
             })
@@ -86,6 +87,7 @@ async fn edge_inventories_refuse_absences_and_aggregates_beside_unestablished_ca
     ] {
         let result = server
             .graph_query(QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 query: query.clone(),
                 ..Default::default()
             })
@@ -113,6 +115,7 @@ async fn edge_inventories_refuse_absences_and_aggregates_beside_unestablished_ca
 async fn assert_unestablished_capture(server: &RiftMcp) -> TestResult {
     let broken = server
         .graph_query(QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: "SELECT ?s { ?s a :Symbol; :name 'Broken' }".to_owned(),
             ..Default::default()
         })

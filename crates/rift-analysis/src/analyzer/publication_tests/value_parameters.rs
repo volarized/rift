@@ -131,7 +131,7 @@ fn parameters(
 
 #[test]
 fn package_rust_value_parameters_bind_their_reads_per_function() {
-    let module = "rift://symbol/cargo/beacon/~/rust/beacon";
+    let module = "rift://symbol/rust/beacon";
     let result = publication(ShippedLanguage::Rust, "src/lib.rs", RUST);
     let choose = "choose/parameter%23parameter0";
     let alternate = "alternate/parameter%23parameter0";
@@ -160,7 +160,7 @@ fn package_rust_value_parameters_bind_their_reads_per_function() {
 
 #[test]
 fn package_python_value_parameters_bind_their_reads_per_function() {
-    let module = "rift://symbol/pypi/beacon/~/python/pkg";
+    let module = "rift://symbol/python/pkg";
     let result = publication(ShippedLanguage::Python, "pkg/__init__.py", PYTHON);
     parameters(
         &result,
@@ -196,7 +196,7 @@ fn package_python_value_parameters_bind_their_reads_per_function() {
 
 #[test]
 fn package_typescript_value_parameters_bind_their_reads_per_function() {
-    let module = "rift://symbol/npm/beacon/~/typescript/beacon";
+    let module = "rift://symbol/typescript/beacon";
     let result = publication(ShippedLanguage::TypeScript, "index.ts", TYPESCRIPT);
     parameters(
         &result,
@@ -264,7 +264,7 @@ fn package_ecmascript_lexical_locals_bind_innermost_reads() {
         ),
         (
             ShippedLanguage::TypeScriptTsx,
-            "typescript:tsx",
+            "typescript",
             "index.tsx",
             "types",
         ),
@@ -288,7 +288,7 @@ fn package_ecmascript_lexical_locals_bind_innermost_reads() {
         .publication()
         .clone();
         result.validate_facts().expect("valid lexical publication");
-        let module = format!("rift://symbol/npm/beacon/~/{language}/beacon");
+        let module = format!("rift://symbol/{language}/beacon");
         let expected = [
             ("local", 2, "local%231"),
             ("local", 4, "local%232"),
@@ -351,7 +351,7 @@ fn ecmascript_binding_publication(
         ),
         (
             ShippedLanguage::TypeScriptTsx,
-            "typescript:tsx",
+            "typescript",
             "index.tsx",
             "types",
         ),
@@ -374,7 +374,7 @@ fn ecmascript_binding_publication(
     .publication()
     .clone();
     result.validate_facts().expect("valid binding publication");
-    let module = format!("rift://symbol/npm/beacon/~/{language}/beacon");
+    let module = format!("rift://symbol/{language}/beacon");
     let expected = expected_reads
         .iter()
         .map(|(name, occurrence, target)| {
@@ -647,7 +647,7 @@ fn ecmascript_shadow_modules(
         ),
         (
             ShippedLanguage::TypeScriptTsx,
-            "typescript:tsx",
+            "typescript",
             "index.tsx",
             "types",
         ),
@@ -688,7 +688,7 @@ fn ecmascript_shadow_modules(
         } else {
             String::new()
         };
-        let module = format!("rift://symbol/npm/beacon/~/{language}/beacon{suffix}");
+        let module = format!("rift://symbol/{language}/beacon{suffix}");
         let actual = result
             .declarations
             .iter()
@@ -744,11 +744,11 @@ fn assert_callback_local(publication: &PackagePublication, module: &str, name: &
     let object = publication
         .objects
         .iter()
-        .find(|object| object.fqdn.as_ref().map(SymbolFqdn::as_str) == Some(local.as_str()))
+        .find(|object| object.fqdn.as_ref().map(SymbolAddress::as_str) == Some(local.as_str()))
         .expect("callback local object");
     assert!(object.document_local, "{local}");
     assert_eq!(
-        object.container.as_ref().map(SymbolFqdn::as_str),
+        object.container.as_ref().map(SymbolAddress::as_str),
         Some(format!("{module}#$callback%230").as_str()),
         "{local}"
     );

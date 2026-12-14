@@ -7,8 +7,8 @@ use rift_error::RiftError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
-    Registry, SYMBOL_FQDN_BYTES_MAX, decode_source_unit_key, source_unit_address_error,
-    source_unit_path_is_valid, source_unit_spelling_error, source_unit_too_long,
+    Registry, SymbolAddressNamespace, SymbolNamespace, decode_source_unit_key,
+    source_unit_address_error, source_unit_path_is_valid, source_unit_spelling_error,
 };
 use crate::read::TextRange;
 
@@ -105,7 +105,7 @@ impl SourceNamespace {
 }
 
 /// A source's file path, fileless origin key or collected response URL.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum SourceTarget {
     /// Recorded, root-relative file path.
     Path(String),
@@ -116,6 +116,12 @@ pub enum SourceTarget {
 }
 
 impl SourceTarget {
+    /// The decoded path, fileless key or URL.
+    #[must_use]
+    pub fn value(&self) -> &str {
+        self.parts().1
+    }
+
     fn parts(&self) -> (&'static str, &str) {
         match self {
             Self::Path(value) => ("path", value),
@@ -126,13 +132,45 @@ impl SourceTarget {
 }
 
 /// A validated canonical source address. Parsing performs no file or state lookup.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// It holds its canonical spelling, which equality, order and hashing compare.
+#[derive(Clone, Debug)]
 pub struct SourceAddress {
     namespace: SourceNamespace,
     selectors: Vec<(String, String)>,
     target: SourceTarget,
     range: Option<TextRange>,
+    text: std::sync::Arc<str>,
 }
+
+impl PartialEq for SourceAddress {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for SourceAddress {}
+
+impl PartialOrd for SourceAddress {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SourceAddress {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.text.cmp(&other.text)
+    }
+}
+
+impl std::hash::Hash for SourceAddress {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text.hash(state);
+    }
+}
+
+/// Formats the canonical spelling of an address from its parts.
+struct Spelling<'address>(&'address SourceAddress);
 
 /// Collects source selectors before validating their combination and canonical spelling.
 #[derive(Clone, Debug)]
@@ -147,17 +185,109 @@ impl SourceAddress {
             selectors: Vec::new(),
             target,
             range: None,
+            text: std::sync::Arc::from(""),
         })
+    }
+
+    /// The file at `path` in the served project's saved worktree, with no state selector.
+    ///
+    /// # Errors
+    /// Refuses an invalid root-relative file path.
+    pub fn local_file(path: impl Into<String>) -> Result<Self, RiftError> {
+        Self::builder(SourceNamespace::Local, SourceTarget::Path(path.into())).build()
+    }
+
+    /// The canonical spelling.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// The shared canonical spelling, for retained-size accounting.
+    pub(crate) const fn spelling(&self) -> &std::sync::Arc<str> {
+        &self.text
+    }
+
+    fn spelled(mut self) -> Self {
+        self.text = std::sync::Arc::from(Spelling(&self).to_string());
+        self
+    }
+
+    /// The file at root-relative `path` under the package or runtime that defines it, across
+    /// its releases: no registry, revision or artifact selector.
+    ///
+    /// # Errors
+    /// Refuses a local owner, an invalid owner or path, and an encoded address above the limit.
+    pub fn released_file<R>(owner: &SymbolNamespace<R>, path: &str) -> Result<Self, RiftError> {
+        owner
+            .validate_coordinates()
+            .map_err(|_| source_unit_address_error())?;
+        let (namespace, selector, value) = match owner {
+            SymbolNamespace::Package { manager, name, .. } => (
+                match manager.as_str() {
+                    "cargo" => SourceNamespace::Cargo,
+                    "pypi" => SourceNamespace::Pypi,
+                    "npm" => SourceNamespace::Npm,
+                    "maven" => SourceNamespace::Maven,
+                    _ => return Err(source_unit_address_error()),
+                },
+                "package",
+                name,
+            ),
+            SymbolNamespace::Runtime { runtime } => (SourceNamespace::Stdlib, "runtime", runtime),
+            _ => return Err(source_unit_address_error()),
+        };
+        Self::builder(namespace, SourceTarget::Path(path.to_owned()))
+            .selector(selector, value.clone())
+            .build()
+    }
+
+    /// The root-relative path of a saved-worktree project file without a state selector.
+    #[must_use]
+    pub fn local_path(&self) -> Option<&str> {
+        match (&self.namespace, self.selectors.as_slice(), &self.target) {
+            (SourceNamespace::Local, [], SourceTarget::Path(path)) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// The defining package or runtime and root-relative path of a released file across its
+    /// releases, as [`Self::released_file`] spells it.
+    #[must_use]
+    pub fn released_path(&self) -> Option<(SymbolAddressNamespace, &str)> {
+        let SourceTarget::Path(path) = &self.target else {
+            return None;
+        };
+        let [(key, value)] = self.selectors.as_slice() else {
+            return None;
+        };
+        let owner = match (self.namespace, key.as_str()) {
+            (
+                SourceNamespace::Cargo
+                | SourceNamespace::Pypi
+                | SourceNamespace::Npm
+                | SourceNamespace::Maven,
+                "package",
+            ) => SymbolNamespace::Package {
+                manager: self.namespace.as_str().to_owned(),
+                registry: (),
+                name: value.clone(),
+            },
+            (SourceNamespace::Stdlib, "runtime") => SymbolNamespace::Runtime {
+                runtime: value.clone(),
+            },
+            _ => return None,
+        };
+        owner.validate_coordinates().ok()?;
+        Some((owner, path))
     }
 
     /// Splits selectors and the range before decoding each value exactly once.
     ///
     /// # Errors
-    /// Refuses retired forms, repeated or unknown selectors, invalid ranges, paths and escapes.
+    /// Refuses unknown namespaces, repeated or unknown selectors, invalid ranges, paths and
+    /// escapes.
     pub fn parse(value: &str) -> Result<Self, RiftError> {
-        if value.len() > SYMBOL_FQDN_BYTES_MAX {
-            return Err(source_unit_too_long());
-        }
         let address = value
             .strip_prefix(SOURCE_ADDRESS_PREFIX)
             .ok_or_else(source_unit_address_error)?;
@@ -202,13 +332,14 @@ impl SourceAddress {
             selectors,
             target: target.ok_or_else(source_unit_address_error)?,
             range,
+            text: std::sync::Arc::from(value),
         };
         address.validate()?;
         let order = namespace.selectors();
         address
             .selectors
             .sort_by_key(|(key, _)| order.iter().position(|held| *held == key));
-        if address.to_string() != value {
+        if Spelling(&address).to_string() != value {
             return Err(source_unit_spelling_error());
         }
         Ok(address)
@@ -229,6 +360,11 @@ impl SourceAddress {
             .map(|(_, value)| value.as_str())
     }
 
+    /// Every decoded origin and state selector, in canonical order.
+    pub fn selectors(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.selectors.iter().map(|(key, value)| (key, value))
+    }
+
     /// The decoded recorded path, fileless key or response URL.
     #[must_use]
     pub const fn target(&self) -> &SourceTarget {
@@ -246,18 +382,18 @@ impl SourceAddress {
     pub fn without_range(&self) -> Self {
         let mut address = self.clone();
         address.range = None;
-        address
+        address.spelled()
     }
 
     /// Selects another half-open byte range in the same source state.
     ///
     /// # Errors
-    /// Refuses reversed ranges, fileless keys and an encoded address above the byte limit.
+    /// Refuses reversed ranges, fileless keys.
     pub fn with_range(&self, range: TextRange) -> Result<Self, RiftError> {
         let mut address = self.clone();
         address.range = Some(range);
         address.validate()?;
-        Ok(address)
+        Ok(address.spelled())
     }
 
     fn validate(&self) -> Result<(), RiftError> {
@@ -314,9 +450,6 @@ impl SourceAddress {
         {
             return invalid();
         }
-        if self.to_string().len() > SYMBOL_FQDN_BYTES_MAX {
-            return Err(source_unit_too_long());
-        }
         Ok(())
     }
 }
@@ -346,31 +479,38 @@ impl SourceAddressBuilder {
         self.0
             .selectors
             .sort_by_key(|(key, _)| order.iter().position(|held| *held == key));
-        Ok(self.0)
+        Ok(self.0.spelled())
     }
 }
 
 impl fmt::Display for SourceAddress {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.text)
+    }
+}
+
+impl fmt::Display for Spelling<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let address = self.0;
         write!(
             formatter,
             "{SOURCE_ADDRESS_PREFIX}{}",
-            self.namespace.as_str()
+            address.namespace.as_str()
         )?;
-        for (key, value) in &self.selectors {
+        for (key, value) in &address.selectors {
             write!(
                 formatter,
                 "&{key}={}",
                 utf8_percent_encode(value, VALUE_ESCAPE_SET)
             )?;
         }
-        let (key, value) = self.target.parts();
+        let (key, value) = address.target.parts();
         write!(
             formatter,
             "&{key}={}",
             utf8_percent_encode(value, VALUE_ESCAPE_SET)
         )?;
-        if let Some(range) = &self.range {
+        if let Some(range) = &address.range {
             write!(formatter, "#{}-{}", range.start, range.end)?;
         }
         Ok(())
@@ -379,7 +519,7 @@ impl fmt::Display for SourceAddress {
 
 impl Serialize for SourceAddress {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string())
+        serializer.serialize_str(&self.text)
     }
 }
 
@@ -390,7 +530,7 @@ impl<'de> Deserialize<'de> for SourceAddress {
 }
 
 fn valid_value(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 4096 && !value.chars().any(char::is_control)
+    !value.is_empty() && !value.chars().any(char::is_control)
 }
 
 fn parse_range(fragment: &str) -> Result<TextRange, RiftError> {
@@ -435,7 +575,7 @@ impl schemars::JsonSchema for SourceAddress {
         .map(|namespace| schemars::json_schema!({"pattern": address_pattern(namespace)}));
         schemars::json_schema!({
             "type": "string",
-            "maxLength": SYMBOL_FQDN_BYTES_MAX,
+
             "oneOf": patterns,
             "not": {"anyOf": [
                 {"pattern": "&(?:path|submodule)=(?:/|[A-Za-z]:)"},
@@ -452,25 +592,33 @@ impl schemars::JsonSchema for SourceAddress {
 }
 
 fn address_pattern(namespace: SourceNamespace) -> String {
-    const VALUE: &str = r"(?:[A-Za-z0-9._~/:@!$'()*,;=-]|%[0-9A-F]{2})+";
-    const SEGMENT: &str = r"(?:\.*(?:[A-Za-z0-9_~:@!$'()*,;=-]|%[0-9A-F]{2})(?:[A-Za-z0-9._~:@!$'()*,;=-]|%[0-9A-F]{2})*|\.{3,})";
+    // An ASCII byte the codec escapes, or one complete UTF-8 character.
+    const ESCAPE: &str = concat!(
+        r"(?:%(?:[01][0-9A-F]|2[02356B]|3[CEF]|5[B-E]|60|7[B-DF])|",
+        super::utf8_multibyte_escape_pattern!(),
+        r")"
+    );
+    const LITERAL: &str = r"[A-Za-z0-9._~:@!$'()*,;=-]";
+    const NON_DOT: &str = r"[A-Za-z0-9_~:@!$'()*,;=-]";
     const RANGE: &str = r"(?:#(?:0|[1-9][0-9]*)-(?:0|[1-9][0-9]*))?";
+    let value = format!("(?:{LITERAL}|/|{ESCAPE})+");
+    let segment = format!(r"(?:\.*(?:{NON_DOT}|{ESCAPE})(?:{LITERAL}|{ESCAPE})*|\.{{3,}})");
     let selectors = namespace
         .selectors()
         .iter()
         .filter_map(|key| match *key {
             "revision" if namespace == SourceNamespace::Local => {
-                Some(format!("(?:&revision={VALUE}|&cached=true)?"))
+                Some(format!("(?:&revision={value}|&cached=true)?"))
             }
             "cached" => None,
-            "submodule" => Some(format!("(?:&submodule={SEGMENT}(?:/{SEGMENT})*)?")),
-            _ => Some(format!("(?:&{key}={VALUE})?")),
+            "submodule" => Some(format!("(?:&submodule={segment}(?:/{segment})*)?")),
+            _ => Some(format!("(?:&{key}={value})?")),
         })
         .collect::<String>();
     let target = if namespace == SourceNamespace::Url {
-        format!("&url={VALUE}{RANGE}")
+        format!("&url={value}{RANGE}")
     } else {
-        format!("(?:&path={SEGMENT}(?:/{SEGMENT})*{RANGE}|&key={VALUE})")
+        format!("(?:&path={segment}(?:/{segment})*{RANGE}|&key={value})")
     };
     format!(
         "^rift://source\\?namespace={}{selectors}{target}$",
@@ -478,22 +626,23 @@ fn address_pattern(namespace: SourceNamespace) -> String {
     )
 }
 
-impl get_size2::GetSize for SourceAddress {
-    fn get_heap_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        let (selectors, tracker) = self.selectors.get_heap_size_with_tracker(tracker);
-        let target = match &self.target {
-            SourceTarget::Path(value) | SourceTarget::Key(value) | SourceTarget::Url(value) => {
-                value
-            }
-        };
-        let (target, tracker) = target.get_heap_size_with_tracker(tracker);
-        (selectors.saturating_add(target), tracker)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_file_validates_paths_and_preserves_long_addresses() {
+        let path = "é".repeat(4_000);
+        let exact = SourceAddress::local_file(path.clone()).expect("long Unicode source path");
+        assert_eq!(SourceAddress::parse(exact.as_str()).expect("replay"), exact);
+        for path in [
+            "../outside.rs".to_owned(),
+            String::new(),
+            "a\\b.rs".to_owned(),
+        ] {
+            assert!(SourceAddress::local_file(path).is_err());
+        }
+    }
 
     #[test]
     fn round_trips_every_namespace_and_fileless_origins() {
@@ -561,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn fileless_keys_and_encoded_limits_round_trip_without_state_defaults() {
+    fn fileless_keys_round_trip_without_state_defaults() {
         for namespace in [
             SourceNamespace::Local,
             SourceNamespace::Git,
@@ -583,22 +732,22 @@ mod tests {
             assert!(address.with_range(TextRange { start: 0, end: 0 }).is_err());
         }
         let prefix = "rift://source?namespace=local&path=";
-        let budget = SYMBOL_FQDN_BYTES_MAX - prefix.len();
+        let budget = 8_192 - prefix.len();
         let path = format!("{}{}", "%".repeat(budget / 3), "x".repeat(budget % 3));
         let exact =
             SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path.clone()))
                 .build()
-                .expect("encoded ceiling");
-        assert_eq!(exact.to_string().len(), SYMBOL_FQDN_BYTES_MAX);
+                .expect("encoded source path");
+        assert_eq!(exact.to_string().len(), 8_192);
         assert_eq!(
-            SourceAddress::parse(&exact.to_string()).expect("encoded ceiling"),
+            SourceAddress::parse(&exact.to_string()).expect("encoded source path"),
             exact
         );
-        assert!(exact.with_range(TextRange { start: 0, end: 0 }).is_err());
+        assert!(exact.with_range(TextRange { start: 0, end: 0 }).is_ok());
         assert!(
             SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path + "x"))
                 .build()
-                .is_err()
+                .is_ok()
         );
         for name in ["café.rs", "cafe\u{301}.rs"] {
             let address =
@@ -645,10 +794,8 @@ mod tests {
     }
 
     #[test]
-    fn refuses_retired_forms_repeated_selectors_and_invalid_combinations() {
+    fn refuses_unknown_namespaces_repeated_selectors_and_invalid_combinations() {
         for value in [
-            "rift://source/project/src/lib.rs",
-            "rift://source/cargo/demo/~/src/lib.rs",
             "rift://source?namespace=project&path=a",
             "rift://source?path=a&namespace=local",
             "rift://source?namespace=local",
@@ -722,17 +869,6 @@ mod tests {
                 .build()
                 .is_err()
         );
-        assert!(
-            SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path("a".repeat(4097)))
-                .build()
-                .is_err()
-        );
-        assert!(SourceAddress::parse(&"a".repeat(SYMBOL_FQDN_BYTES_MAX + 1)).is_err());
-        assert!(
-            SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path("%".repeat(4096)))
-                .build()
-                .is_err()
-        );
     }
 
     #[test]
@@ -764,7 +900,6 @@ mod schema_tests {
         let schema =
             serde_json::to_value(schemars::schema_for!(SourceAddress)).expect("source schema");
         let validator = jsonschema::validator_for(&schema).expect("source pattern");
-        assert_eq!(schema["maxLength"], SYMBOL_FQDN_BYTES_MAX);
         for (value, accepted) in [
             ("rift://source?namespace=local&path=src/lib.rs#0-12", true),
             (
@@ -805,7 +940,12 @@ mod schema_tests {
             ),
             ("rift://source?namespace=local&path=.../file.rs", true),
             ("rift://source?namespace=local&path=.gitignore", true),
-            ("rift://source/project/src/lib.rs", false),
+            ("rift://source?namespace=local&path=caf%C3%A9.rs", true),
+            ("rift://source?namespace=local&path=%61", false),
+            ("rift://source?namespace=local&path=%FF", false),
+            ("rift://source?namespace=local&path=a%2Fb", false),
+            ("rift://source?namespace=local&key=a%2Fb", false),
+            ("rift://source?namespace=local&path=%C0%AF", false),
             ("rift://source?namespace=project&path=a", false),
             ("rift://source?namespace=local&path=a&path=b", false),
             (
@@ -856,7 +996,7 @@ mod schema_tests {
                 .expect("fileless source");
         assert!(key.with_range(TextRange { start: 0, end: 1 }).is_err());
         let span = crate::read::SourceUnitSpan {
-            unit: crate::read::SourceUnitId::project("src/é +&#%2F.rs"),
+            unit: crate::read::SourceAddress::local_file("src/é +&#%2F.rs").expect("local file"),
             range: TextRange { start: 1, end: 5 },
         };
         assert_eq!(
@@ -866,15 +1006,12 @@ mod schema_tests {
             "rift://source?namespace=local&path=src/%C3%A9%20%2B%26%23%252F.rs#1-5"
         );
         let released = crate::read::SourceUnitSpan {
-            unit: crate::read::SourceUnitId::parse("rift://source/cargo/demo/~/src/lib.rs")
-                .expect("internal released unit"),
+            unit: crate::read::SourceAddress::parse(
+                "rift://source?namespace=cargo&package=demo&path=src/lib.rs",
+            )
+            .expect("internal released unit"),
             range: TextRange { start: 1, end: 5 },
         };
         assert!(released.saved_worktree_address().is_err());
-        let invalid = crate::read::SourceUnitSpan {
-            unit: crate::read::SourceUnitId("rift://source/project/src%2Flib.rs".into()),
-            range: TextRange { start: 0, end: 1 },
-        };
-        assert!(invalid.saved_worktree_address().is_err());
     }
 }

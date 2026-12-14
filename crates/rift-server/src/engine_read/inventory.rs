@@ -13,7 +13,7 @@ use rift_core::ProjectPath;
 use rift_error::RiftError;
 use rift_lsp::{BatchAnswer, EngineSession, LineIndex, PositionEncoding};
 use rift_protocol::read::{
-    EdgeKind, EdgeProvider, ReadWarning, SymbolFqdn, SymbolKind, TraversalDirection,
+    EdgeKind, EdgeProvider, ReadWarning, SymbolAddress, SymbolKind, TraversalDirection,
 };
 use tokio::time::Instant;
 
@@ -47,7 +47,7 @@ pub struct EngineInventoryFile {
     language: rift_protocol::read::Language,
     target: ReferenceTarget,
     positions: Vec<InventoryPosition>,
-    seeds: BTreeSet<SymbolFqdn>,
+    seeds: BTreeSet<SymbolAddress>,
     call_sites: Vec<InventoryCallSite>,
     target_sites: Vec<targets::Site>,
     has_static_calls: bool,
@@ -55,7 +55,7 @@ pub struct EngineInventoryFile {
 
 #[derive(Clone, Debug)]
 struct InventoryPosition {
-    symbol: SymbolFqdn,
+    symbol: SymbolAddress,
     utf8: Position,
     utf16: Position,
     declared_type: Option<Vec<(Position, Position)>>,
@@ -70,14 +70,14 @@ impl ReadService {
     /// Returns an identity, source position, or declaration coverage failure.
     pub fn engine_inventory_files(
         &self,
-        seeds: &[SymbolFqdn],
+        seeds: &[SymbolAddress],
         selection: EngineInventorySelection,
     ) -> Result<Vec<EngineInventoryFile>, RiftError> {
         let mut grouped = BTreeMap::<ProjectPath, EngineInventoryFile>::new();
         let mut lines = BTreeMap::new();
         let mut declared_types = BTreeMap::new();
         for seed in seeds {
-            let identity = SymbolFqdn::parse(seed.as_str())?;
+            let identity = SymbolAddress::parse(seed.as_str())?;
             for declaration in all_edge_declarations(self, &identity)? {
                 let file = declaration.file;
                 let symbol = declaration.symbol;
@@ -142,7 +142,7 @@ pub(super) async fn outgoing_calls(
     reads: &ReadService,
     engines: &EnginePool,
     roots: &CalleeRoots,
-    seed: &SymbolFqdn,
+    seed: &SymbolAddress,
     deadline: Instant,
 ) -> Result<GraphCalls, RiftError> {
     let selection = EngineInventorySelection {
@@ -211,13 +211,13 @@ pub struct EngineInventoryAnswer {
     selection: EngineInventorySelection,
     encoding: PositionEncoding,
     calls: Vec<InventoryCalls>,
-    references: Vec<(SymbolFqdn, Vec<Location>)>,
+    references: Vec<(SymbolAddress, Vec<Location>)>,
     reference_definitions: super::ReferenceDefinitions,
-    types: Vec<(SymbolFqdn, Vec<Location>)>,
+    types: Vec<(SymbolAddress, Vec<Location>)>,
     heritage: Vec<InventoryHeritage>,
     definitions: Vec<InventoryDefinition>,
     targets: Vec<targets::Answer>,
-    definition_callers: BTreeSet<SymbolFqdn>,
+    definition_callers: BTreeSet<SymbolAddress>,
     warnings: Vec<ReadWarning>,
 }
 
@@ -225,9 +225,9 @@ pub struct EngineInventoryAnswer {
 #[derive(Debug)]
 pub struct EngineInventory {
     /// Outgoing calls for each declaration the engine prepared.
-    pub calls: Vec<(SymbolFqdn, GraphCalls)>,
+    pub calls: Vec<(SymbolAddress, GraphCalls)>,
     /// Incoming references for each declaration the engine read.
-    pub references: Vec<(SymbolFqdn, GraphReferences)>,
+    pub references: Vec<(SymbolAddress, GraphReferences)>,
     /// Inferred type edges between canonical declarations.
     pub types: Vec<rift_protocol::index::StoredEdge>,
     /// Inheritance and implementation edges between canonical declarations.
@@ -369,26 +369,26 @@ impl EngineInventoryFile {
 
 #[derive(Debug)]
 struct InventoryCalls {
-    symbol: SymbolFqdn,
+    symbol: SymbolAddress,
     calls: Option<Vec<CallHierarchyOutgoingCall>>,
 }
 
 struct InventoryReport {
     encoding: PositionEncoding,
     calls: Vec<InventoryCalls>,
-    references: Vec<(SymbolFqdn, Vec<Location>)>,
+    references: Vec<(SymbolAddress, Vec<Location>)>,
     reference_definitions: super::ReferenceDefinitions,
-    types: Vec<(SymbolFqdn, Vec<Location>)>,
+    types: Vec<(SymbolAddress, Vec<Location>)>,
     heritage: Vec<InventoryHeritage>,
     definitions: Vec<InventoryDefinition>,
     targets: Vec<targets::Answer>,
-    definition_callers: BTreeSet<SymbolFqdn>,
+    definition_callers: BTreeSet<SymbolAddress>,
 }
 
 impl InventoryReport {
     fn supertypes(
         &mut self,
-        seed: &SymbolFqdn,
+        seed: &SymbolAddress,
         selected: lsp_types::SymbolKind,
         neighbors: Vec<lsp_types::TypeHierarchyItem>,
         selection: EngineInventorySelection,
@@ -418,7 +418,7 @@ impl InventoryReport {
 
 #[derive(Debug)]
 struct InventoryHeritage {
-    seed: SymbolFqdn,
+    seed: SymbolAddress,
     kind: EdgeKind,
     direction: TraversalDirection,
     location: Location,
@@ -583,7 +583,7 @@ impl EngineInventoryAnswer {
             provider: self.provider,
             trees: [&self.workspace_root, reads.index().root()],
             source: file.source(),
-            unit: crate::read::source_unit_id(&self.path),
+            unit: crate::read::file_id(&self.path),
             direction: TraversalDirection::Out,
         };
         let mut calls = Vec::new();
@@ -592,7 +592,7 @@ impl EngineInventoryAnswer {
             if reported.calls.is_none() && self.definition_callers.contains(&seed) {
                 continue;
             }
-            let identity = SymbolFqdn::parse(seed.as_str())?;
+            let identity = SymbolAddress::parse(seed.as_str())?;
             let captured = CapturedCalls::read(reads, &identity, TraversalDirection::Out);
             let answer = match reported.calls {
                 Some(calls) => {
@@ -674,9 +674,9 @@ fn resolve_references(
     root: &std::path::Path,
     (encoding, provider): (PositionEncoding, EdgeProvider),
     selection: EngineInventorySelection,
-    reports: Vec<(SymbolFqdn, Vec<Location>)>,
+    reports: Vec<(SymbolAddress, Vec<Location>)>,
     definitions: super::ReferenceDefinitions,
-) -> Result<Vec<(SymbolFqdn, GraphReferences)>, RiftError> {
+) -> Result<Vec<(SymbolAddress, GraphReferences)>, RiftError> {
     let reference_definitions = std::sync::Arc::new(definitions);
     let mut mapping = super::ReferenceMapping::new(reads, root, encoding, provider)?;
     let mut references = Vec::new();
@@ -708,7 +708,7 @@ impl ReadService {
         &self,
         root: &std::path::Path,
         encoding: PositionEncoding,
-        reported: Vec<(SymbolFqdn, Vec<Location>)>,
+        reported: Vec<(SymbolAddress, Vec<Location>)>,
         provider: EdgeProvider,
     ) -> Result<Vec<rift_protocol::index::StoredEdge>, RiftError> {
         let roots = [
@@ -738,7 +738,7 @@ impl ReadService {
         roots: &[rift_lsp::TreeRoot; 2],
         encoding: PositionEncoding,
         locations: Vec<Location>,
-    ) -> Result<BTreeSet<SymbolFqdn>, RiftError> {
+    ) -> Result<BTreeSet<SymbolAddress>, RiftError> {
         let mut targets = BTreeSet::new();
         for location in locations {
             let path = roots[0]
@@ -795,7 +795,7 @@ impl InventoryPosition {
         uri: &lsp_types::Uri,
         at: Position,
         prepared: Vec<lsp_types::TypeHierarchyItem>,
-        items: &mut Vec<(SymbolFqdn, lsp_types::TypeHierarchyItem)>,
+        items: &mut Vec<(SymbolAddress, lsp_types::TypeHierarchyItem)>,
     ) {
         for item in prepared {
             if item.uri == *uri && item.selection_range.start <= at && at < item.selection_range.end
@@ -848,7 +848,7 @@ fn selected_heritage(selection: EngineInventorySelection, kind: EdgeKind) -> boo
 
 async fn read_supertypes(
     session: &mut EngineSession,
-    items: Vec<(SymbolFqdn, lsp_types::TypeHierarchyItem)>,
+    items: Vec<(SymbolAddress, lsp_types::TypeHierarchyItem)>,
     selection: EngineInventorySelection,
     report: &mut InventoryReport,
 ) -> Result<(), RiftError> {
@@ -888,7 +888,7 @@ fn resolve_heritage(
         if item.kind == EdgeKind::Implements && item.direction == TraversalDirection::In {
             super::heritage_edges::edge_implementation(
                 reads,
-                &SymbolFqdn::parse(item.seed.as_str())?,
+                &SymbolAddress::parse(item.seed.as_str())?,
                 &path,
                 (item.location.range, encoding),
                 neighbor,
@@ -911,7 +911,7 @@ fn resolve_heritage(
         } else if item.direction == TraversalDirection::In {
             super::heritage_edges::edge_impl_header(
                 reads,
-                &SymbolFqdn::parse(item.seed.as_str())?,
+                &SymbolAddress::parse(item.seed.as_str())?,
                 &path,
                 (item.location.range, encoding),
                 item.kind,
@@ -926,7 +926,7 @@ fn resolve_heritage(
 #[derive(Clone, Debug)]
 struct InventoryCallSite {
     name: String,
-    caller: SymbolFqdn,
+    caller: SymbolAddress,
     source: rift_protocol::read::SourceUnitSpan,
     utf8: Position,
     utf16: Position,
@@ -937,7 +937,7 @@ struct InventoryCallSite {
 struct InventoryDefinition {
     name: String,
     at: u64,
-    caller: SymbolFqdn,
+    caller: SymbolAddress,
     source: rift_protocol::read::SourceUnitSpan,
     locations: Vec<Location>,
 }
@@ -945,7 +945,7 @@ struct InventoryDefinition {
 fn inventory_call_sites(
     reads: &ReadService,
     file: &rift_index::IndexedFile,
-    seeds: &BTreeSet<SymbolFqdn>,
+    seeds: &BTreeSet<SymbolAddress>,
 ) -> Result<Vec<InventoryCallSite>, RiftError> {
     let Some(facts) = file.syntax().static_facts() else {
         return Ok(Vec::new());
@@ -987,7 +987,7 @@ fn inventory_call_sites(
             at: offset as u64,
             caller,
             source: rift_protocol::read::SourceUnitSpan {
-                unit: crate::read::source_unit_id(file.path()),
+                unit: crate::read::file_id(file.path()),
                 range: rift_protocol::read::TextRange {
                     start: call.range.start,
                     end: call.range.end,
@@ -1004,7 +1004,7 @@ async fn read_definitions(
     session: &mut EngineSession,
     path: &ProjectPath,
     sites: &[InventoryCallSite],
-    callers: BTreeSet<SymbolFqdn>,
+    callers: BTreeSet<SymbolAddress>,
     selection: EngineInventorySelection,
     report: &mut InventoryReport,
 ) -> Result<(), RiftError> {
@@ -1044,11 +1044,11 @@ fn resolve_definitions(
     reads: &ReadService,
     (packages, workspace_root): (&CalleeRoots, &std::path::Path),
     encoding: PositionEncoding,
-    callers: BTreeSet<SymbolFqdn>,
+    callers: BTreeSet<SymbolAddress>,
     definitions: Vec<InventoryDefinition>,
     provider: EdgeProvider,
     source_complete: bool,
-) -> Result<Vec<(SymbolFqdn, GraphCalls)>, RiftError> {
+) -> Result<Vec<(SymbolAddress, GraphCalls)>, RiftError> {
     let mut calls: BTreeMap<_, _> = callers
         .into_iter()
         .map(|caller| {
@@ -1066,7 +1066,7 @@ fn resolve_definitions(
         if definition.locations.is_empty() {
             answer.complete = false;
         }
-        let caller = SymbolFqdn::parse(definition.caller.as_str())?;
+        let caller = SymbolAddress::parse(definition.caller.as_str())?;
         for location in definition.locations {
             let file = super::callee_file(
                 packages,
@@ -1115,7 +1115,7 @@ fn resolve_definitions(
     calls
         .into_iter()
         .map(|(seed, answer)| {
-            let identity = SymbolFqdn::parse(seed.as_str())?;
+            let identity = SymbolAddress::parse(seed.as_str())?;
             let captured = CapturedCalls::read(reads, &identity, TraversalDirection::Out);
             Ok((seed, captured.combine_external(answer)))
         })
@@ -1281,7 +1281,7 @@ mod tests {
             panic!("one caller")
         };
         assert!(answer.complete);
-        let spelled = SymbolFqdn::parse("rift://symbol/cargo/dependency/~/rust/dependency#alias")
+        let spelled = SymbolAddress::parse("rift://symbol/rust/dependency#alias")
             .expect("canonical symbol FQDN");
         assert_eq!(
             answer.local,
@@ -1305,9 +1305,9 @@ mod tests {
     }
 
     fn assert_package_call_replaces_local(
-        calls: Vec<(SymbolFqdn, GraphCalls)>,
+        calls: Vec<(SymbolAddress, GraphCalls)>,
         site: &InventoryCallSite,
-        spelled: &SymbolFqdn,
+        spelled: &SymbolAddress,
     ) {
         let seed = calls[0].0.clone();
         let merged = calls::merge_calls(

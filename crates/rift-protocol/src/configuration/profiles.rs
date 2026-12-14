@@ -150,9 +150,7 @@ pub(super) fn violation(configuration: &WorkspaceConfiguration) -> Option<Config
     }
     let mut roots = Vec::<&str>::new();
     for (name, profile) in &configuration.profiles {
-        let detail = if !valid_registration_name(name)
-            || name.len() > crate::identity::SYMBOL_FQDN_BYTES_MAX - "local:".len()
-        {
+        let detail = if !valid_registration_name(name) {
             Some("profile name is not canonical")
         } else if !valid_root(&profile.root) {
             Some("profile root must name a folder below this project using forward slashes")

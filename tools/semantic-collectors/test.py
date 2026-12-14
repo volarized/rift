@@ -53,7 +53,7 @@ def gradle_inputs(environment: dict[str, str]) -> None:
                     "category": "calls",
                     "sources": [
                         {
-                            "unit": "rift://source/project/entry.py",
+                            "unit": "rift://source?namespace=local&path=entry.py",
                             "path": "entry.py",
                             "filename": "entry.py",
                         }

@@ -6,7 +6,7 @@ use std::path::Path;
 use rift_core::ProjectPath;
 use rift_error::{RiftError, errors};
 use rift_protocol::configuration::SyntaxFrameworkConfiguration;
-use rift_protocol::read::{ReadWarning, SourceUnitId, SyntaxFramework};
+use rift_protocol::read::{ReadWarning, SourceAddress, SyntaxFramework};
 use rift_syntax::{AngularTemplate, ByteRange, SyntaxDocument, SyntaxLimits, SyntaxSource};
 
 use crate::analyzer::module::typescript::PACKAGE_MANIFEST;
@@ -177,11 +177,16 @@ impl FrameworkContext {
         if let Some(violation) = configuration.violation() {
             return Err(rift_core::configuration_violation_error(&violation));
         }
+        let identities = sources
+            .iter()
+            .filter_map(|source| Some((source.path(), source.identity()?)))
+            .collect();
         let sources: BTreeMap<_, _> = sources
             .iter()
             .map(|source| (source.path(), source.text()))
             .collect();
         let inputs = FrameworkInputs {
+            identities,
             manifests: sources
                 .keys()
                 .filter(|path| file_name(path) == PACKAGE_MANIFEST)
@@ -268,7 +273,11 @@ impl FrameworkContext {
         let Some(provider) = rift_syntax::registry::provider_for_extension(extension(path)) else {
             return Ok(());
         };
-        let source = SyntaxSource { path, text };
+        let source = SyntaxSource {
+            path,
+            text,
+            identity: inputs.identities.get(path).copied(),
+        };
         self.provider_calls += 1;
         let document = match provider.analyze(source, limits) {
             Ok(document) => document,
@@ -421,13 +430,16 @@ impl FrameworkContext {
 }
 
 struct FrameworkInputs<'source> {
+    identities: BTreeMap<&'source ProjectPath, rift_core::FileDigest>,
     sources: BTreeMap<&'source ProjectPath, &'source str>,
     manifests: BTreeSet<&'source str>,
 }
 
 fn warning(path: &ProjectPath, framework: SyntaxFramework, detail: &str) -> ReadWarning {
     ReadWarning::FrameworkContextUnresolved {
-        unit: SourceUnitId::project(path.as_str()),
+        unit: SourceAddress::local_file(path.as_str()).unwrap_or_else(|error| {
+            panic!("a nonempty validated project file path must form a source address: {error}")
+        }),
         framework,
         detail: detail.to_owned(),
     }

@@ -16,19 +16,12 @@
 //! which is a range of that file text.
 
 use data_encoding::HEXLOWER;
-use rift_core::constants::{DIGEST_WIRE_CHARS, SOURCE_UNIT_ID_BYTES_MAX, SOURCE_UNIT_URI_PREFIX};
+use rift_core::constants::{DIGEST_WIRE_CHARS, SOURCE_ADDRESS_PREFIX};
 use rift_core::{Language, PackageIdentity, ProjectPath, SourceUnitId};
 use sha2::{Digest as _, Sha256};
 
 use rift_error::{RiftError, errors};
 
-/// Bytes one document identity may hold.
-///
-/// The wire bounds a declaration address and a source unit address at the same
-/// ceiling, so an address a caller can be handed is one this shape can publish.
-/// A shorter ceiling here would refuse a document for a legal path, which is
-/// why it reads the wire's own constant rather than restating its value.
-pub const IDENTITY_BYTES_MAX: usize = SOURCE_UNIT_ID_BYTES_MAX;
 /// Bytes the `name` and `qualified_name` fields may hold, matching the wire's
 /// symbol-name maximum.
 pub const NAME_BYTES_MAX: usize = 4_096;
@@ -323,21 +316,12 @@ impl DocumentIdentity {
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when the value is empty or runs past
-    /// [`IDENTITY_BYTES_MAX`].
+    /// Returns [`RiftError`] when the value is empty.
     pub fn new(value: impl Into<String>) -> Result<Self, RiftError> {
         let value = value.into();
         if value.is_empty() {
             return errors::ranking::document_identity_empty()
                 .subject("identity")
-                .fail();
-        }
-        if value.len() > IDENTITY_BYTES_MAX {
-            return errors::ranking::document_field_length()
-                .subject("identity")
-                .field("document.identity")
-                .limit(IDENTITY_BYTES_MAX)
-                .required(value.len())
                 .fail();
         }
         Ok(Self(value))
@@ -366,7 +350,7 @@ impl DocumentIdentity {
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when the spelling runs past [`IDENTITY_BYTES_MAX`].
+    /// Returns [`RiftError`] when the constructed identity is empty.
     pub fn for_unit(unit: &SourceUnitId, qualified_name: &str) -> Result<Self, RiftError> {
         Self::new(format!("{unit}{UNIT_QUALIFIER_SEPARATOR}{qualified_name}"))
     }
@@ -375,7 +359,7 @@ impl DocumentIdentity {
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when the identity runs past [`IDENTITY_BYTES_MAX`].
+    /// Returns [`RiftError`] when the constructed identity is empty.
     pub fn for_documentation_block(digest: &str) -> Result<Self, RiftError> {
         Self::new(format!("\u{1f}documentation-block/{digest}"))
     }
@@ -385,7 +369,7 @@ impl DocumentIdentity {
     #[must_use]
     pub fn as_unit(&self) -> Option<(&str, &str)> {
         self.0
-            .starts_with(SOURCE_UNIT_URI_PREFIX)
+            .starts_with(SOURCE_ADDRESS_PREFIX)
             .then(|| self.0.split_once(UNIT_QUALIFIER_SEPARATOR))
             .flatten()
     }
@@ -718,7 +702,7 @@ impl std::fmt::Display for CorpusRevision {
 mod tests {
     use super::{
         CorpusRevision, DocumentFields, DocumentIdentity, DocumentKind, DocumentLocation, FieldSet,
-        IDENTITY_BYTES_MAX, IndexDocument, NAME_BYTES_MAX, SearchableField,
+        IndexDocument, NAME_BYTES_MAX, SearchableField,
     };
     use rift_core::constants::DIGEST_WIRE_CHARS;
     use rift_core::{Language, PackageIdentity, ProjectPath};
@@ -751,22 +735,6 @@ mod tests {
                 .slug(),
             ErrorSlug::new("rift.ranking.document_identity_empty")
         );
-    }
-
-    #[test]
-    fn test_an_identity_past_the_byte_bound_is_refused() {
-        assert_eq!(
-            DocumentIdentity::new("i".repeat(IDENTITY_BYTES_MAX + 1))
-                .expect_err("an overlong identity must be refused")
-                .slug(),
-            ErrorSlug::new("rift.ranking.document_field_length")
-        );
-    }
-
-    #[test]
-    fn test_an_identity_at_the_byte_bound_is_accepted() {
-        let value = "i".repeat(IDENTITY_BYTES_MAX);
-        assert_eq!(identity(&value).as_str().len(), IDENTITY_BYTES_MAX);
     }
 
     #[test]

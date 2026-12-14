@@ -48,8 +48,8 @@ pub struct SyntaxFactsParts {
     pub left_out_declarations: usize,
     /// Complete Markdown structure, when present.
     pub markdown_facts: Option<crate::MarkdownFacts>,
-    /// Digest recorded for the original source bytes.
-    pub source_digest: FileDigest,
+    /// Identity key recorded for the original source.
+    pub source_identity: FileDigest,
 }
 
 /// All Markdown fields needed for checked construction.
@@ -312,9 +312,6 @@ pub(crate) fn validate_symbols(
 ) -> Result<(), RiftError> {
     if source.len() > limits.source_bytes_max() {
         return Err(errors::syntax::facts_source_too_large().error());
-    }
-    if parts.source_digest != FileDigest::of(source.as_bytes()) {
-        return Err(errors::syntax::facts_source_mismatch().error());
     }
     count(
         parts

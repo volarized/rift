@@ -1,20 +1,20 @@
 use serde::Deserialize;
 
-use super::{PackageAnalysisWarning, ProjectPath, SourceUnitId, TextRange};
+use super::{PackageAnalysisWarning, ProjectPath, SourceAddress, TextRange};
 
 #[derive(Deserialize)]
 #[serde(tag = "code", deny_unknown_fields, rename_all = "snake_case")]
 pub(super) enum WarningInput {
     IdentityUnresolved {
         #[serde(default, deserialize_with = "present")]
-        unit: (bool, Option<SourceUnitId>),
+        unit: (bool, Option<SourceAddress>),
         #[serde(default, deserialize_with = "present")]
         range: (bool, Option<TextRange>),
         qualified_name: String,
     },
     ObjectUnavailable {
         #[serde(default, deserialize_with = "present")]
-        unit: (bool, Option<SourceUnitId>),
+        unit: (bool, Option<SourceAddress>),
         #[serde(default, deserialize_with = "present")]
         range: (bool, Option<TextRange>),
         qualified_name: String,
@@ -123,7 +123,7 @@ impl PackageAnalysisWarning {
 }
 
 pub(crate) fn object_is_valid(
-    unit: Option<&SourceUnitId>,
+    unit: Option<&SourceAddress>,
     range: Option<&TextRange>,
     field: &str,
     bound: u64,
@@ -134,12 +134,10 @@ pub(crate) fn object_is_valid(
         && bound > 0
 }
 
-fn source_is_valid(unit: Option<&SourceUnitId>, range: Option<&TextRange>) -> bool {
+fn source_is_valid(unit: Option<&SourceAddress>, range: Option<&TextRange>) -> bool {
     match (unit, range) {
         (None, None) => true,
-        (Some(unit), Some(range)) => {
-            SourceUnitId::parse(unit.as_str()).is_ok() && range.start <= range.end
-        }
+        (Some(_), Some(range)) => range.start <= range.end,
         _ => false,
     }
 }
@@ -166,17 +164,20 @@ mod tests {
         for (fields, accepted) in [
             (json!({}), true),
             (
-                json!({"unit":"rift://source/project/lib.rs","range":{"start":0,"end":8}}),
+                json!({"unit":"rift://source?namespace=local&path=lib.rs","range":{"start":0,"end":8}}),
                 true,
             ),
             (json!({"unit":null,"range":null}), true),
-            (json!({"unit":"rift://source/project/lib.rs"}), false),
+            (
+                json!({"unit":"rift://source?namespace=local&path=lib.rs"}),
+                false,
+            ),
             (json!({"range":{"start":0,"end":8}}), false),
             (json!({"unit":null}), false),
             (json!({"range":null}), false),
             (json!({"unit":null,"range":{"start":0,"end":8}}), false),
             (
-                json!({"unit":"rift://source/project/lib.rs","range":null}),
+                json!({"unit":"rift://source?namespace=local&path=lib.rs","range":null}),
                 false,
             ),
         ] {
@@ -208,8 +209,8 @@ mod tests {
     #[test]
     fn unresolved_identity_refuses_invalid_unit_and_reversed_range() {
         for value in [
-            json!({"code":"identity_unresolved","qualified_name":"start","unit":"rift://source/project/../lib.rs","range":{"start":0,"end":8}}),
-            json!({"code":"identity_unresolved","qualified_name":"start","unit":"rift://source/project/lib.rs","range":{"start":8,"end":0}}),
+            json!({"code":"identity_unresolved","qualified_name":"start","unit":"rift://source?namespace=local&path=../lib.rs","range":{"start":0,"end":8}}),
+            json!({"code":"identity_unresolved","qualified_name":"start","unit":"rift://source?namespace=local&path=lib.rs","range":{"start":8,"end":0}}),
         ] {
             assert!(serde_json::from_value::<PackageAnalysisWarning>(value).is_err());
         }
@@ -242,8 +243,8 @@ mod tests {
             assert!(serde_json::from_value::<PackageAnalysisWarning>(value).is_err());
         }
         for fields in [
-            json!({"unit":"rift://source/project/../lib.rs","range":{"start":0,"end":8}}),
-            json!({"unit":"rift://source/project/lib.rs","range":{"start":8,"end":0}}),
+            json!({"unit":"rift://source?namespace=local&path=../lib.rs","range":{"start":0,"end":8}}),
+            json!({"unit":"rift://source?namespace=local&path=lib.rs","range":{"start":8,"end":0}}),
         ] {
             let mut value = valid.clone();
             value

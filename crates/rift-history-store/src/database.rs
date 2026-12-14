@@ -1106,8 +1106,7 @@ impl StoreReads {
         })
     }
 
-    /// The declarations `commit` changed, in path and qualified-name order, at most
-    /// `limit` of them.
+    /// Every declaration `commit` changed, in path and qualified-name order.
     ///
     /// # Errors
     ///
@@ -1115,19 +1114,17 @@ impl StoreReads {
     pub fn changed_declarations(
         &self,
         commit: &StoredCommit,
-        limit: usize,
     ) -> Result<Vec<DeclarationKey>, RiftError> {
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         timed(QUERY_OPERATION, || {
             self.scope
                 .prepare(
                     &self.connection,
                     "SELECT path, qualified_name FROM @changed_declarations WHERE commit_row = ?1 \
-                     ORDER BY path, qualified_name LIMIT ?2",
+                     ORDER BY path, qualified_name",
                 )
                 .and_then(|mut statement| {
                     statement
-                        .query_map(params![commit.row, limit], |row| {
+                        .query_map(params![commit.row], |row| {
                             Ok(DeclarationKey {
                                 path: row.get(0)?,
                                 qualified_name: row.get(1)?,

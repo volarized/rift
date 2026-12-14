@@ -54,10 +54,7 @@ fn package_rust_thread_local_static_has_exact_read_target() {
                 && row.to == declaration.symbol
         })
         .expect("read targets exact authored static");
-    assert_eq!(
-        read.to.as_str(),
-        "rift://symbol/cargo/beacon/~/rust/beacon#VALUE"
-    );
+    assert_eq!(read.to.as_str(), "rift://symbol/rust/beacon#VALUE");
     let occurrence = read.occurrence.as_ref().expect("read occurrence");
     let start = u64::try_from(SOURCE.find("VALUE.with").expect("read")).expect("offset");
     assert_eq!(
@@ -100,7 +97,7 @@ fn package_rust_thread_local_statics_keep_names_kinds_and_visibility() {
                 );
                 assert_eq!(
                     declaration.symbol.as_str(),
-                    format!("rift://symbol/cargo/beacon/~/rust/beacon#{name}")
+                    format!("rift://symbol/rust/beacon#{name}")
                 );
                 assert_eq!(declaration.public, public);
                 let object = publication
@@ -264,19 +261,13 @@ fn package_rust_value_receivers_and_operands_have_exact_reads() {
                 .iter()
                 .filter(|row| {
                     row.kinds == [EdgeKind::Reads]
-                        && row.to.as_str() == "rift://symbol/cargo/beacon/~/rust/beacon#VALUE"
+                        && row.to.as_str() == "rift://symbol/rust/beacon#VALUE"
                 })
                 .collect::<Vec<_>>();
             assert_eq!(reads.len(), 1, "{source}: exactly one read");
             let read = reads[0];
-            assert_eq!(
-                read.from.as_str(),
-                "rift://symbol/cargo/beacon/~/rust/beacon#read"
-            );
-            assert_eq!(
-                read.to.as_str(),
-                "rift://symbol/cargo/beacon/~/rust/beacon#VALUE"
-            );
+            assert_eq!(read.from.as_str(), "rift://symbol/rust/beacon#read");
+            assert_eq!(read.to.as_str(), "rift://symbol/rust/beacon#VALUE");
             let occurrence = read.occurrence.as_ref().expect("read occurrence");
             let start = u64::try_from(source.rfind("VALUE").expect("read name")).expect("offset");
             assert_eq!(
@@ -309,11 +300,7 @@ fn package_rust_value_receivers_and_operands_respect_local_shadowing() {
                     .filter(|_| declaration.starts_with("const ") && binding.starts_with("let "))
                     .map(|(start, _)| {
                         let start = u64::try_from(start).expect("offset");
-                        (
-                            "rift://symbol/cargo/beacon/~/rust/beacon#read",
-                            start,
-                            start + 5,
-                        )
+                        ("rift://symbol/rust/beacon#read", start, start + 5)
                     })
                     .collect::<Vec<_>>();
                 assert_eq!(value_reads(&publication), expected, "{source}");
@@ -323,7 +310,7 @@ fn package_rust_value_receivers_and_operands_respect_local_shadowing() {
     }
 }
 
-const VALUE_URI: &str = "rift://symbol/cargo/beacon/~/rust/beacon#VALUE";
+const VALUE_URI: &str = "rift://symbol/rust/beacon#VALUE";
 
 const VALUE_DECLARATIONS: [&str; 3] = [
     "static VALUE: i32 = 2;",
@@ -350,9 +337,9 @@ fn value_reads(publication: &PackagePublication) -> Vec<(&str, u64, u64)> {
 
 #[test]
 fn package_rust_value_reads_cover_every_expression_position() {
-    let read = "rift://symbol/cargo/beacon/~/rust/beacon#read";
-    let item = "rift://symbol/cargo/beacon/~/rust/beacon#B";
-    let variant = "rift://symbol/cargo/beacon/~/rust/beacon#E/A";
+    let read = "rift://symbol/rust/beacon#read";
+    let item = "rift://symbol/rust/beacon#B";
+    let variant = "rift://symbol/rust/beacon#E/A";
     let cases = [
         ("pub fn read() -> i32 { VALUE[0] }", read),
         (
@@ -426,11 +413,7 @@ fn package_rust_value_assignment_target_is_not_read() {
     let start = u64::try_from(source.rfind("VALUE").expect("read name")).expect("offset");
     assert_eq!(
         value_reads(&publication),
-        [(
-            "rift://symbol/cargo/beacon/~/rust/beacon#write",
-            start,
-            start + 5
-        )]
+        [("rift://symbol/rust/beacon#write", start, start + 5)]
     );
     publication.validate_facts().expect("valid publication");
 }
@@ -459,11 +442,7 @@ fn package_rust_value_reads_in_every_position_respect_local_shadowing() {
                     .filter(|_| declaration.starts_with("const ") && binding.starts_with("let "))
                     .map(|(start, _)| {
                         let start = u64::try_from(start).expect("offset");
-                        (
-                            "rift://symbol/cargo/beacon/~/rust/beacon#read",
-                            start,
-                            start + 5,
-                        )
+                        ("rift://symbol/rust/beacon#read", start, start + 5)
                     })
                     .collect::<Vec<_>>();
                 assert_eq!(value_reads(&publication), expected, "{source}");

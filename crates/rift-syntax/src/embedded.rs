@@ -124,7 +124,7 @@ pub(crate) fn append(
         symbols,
         has_errors,
     )
-    .with_source_witness(source.text)
+    .with_source_witness(source)
     .with_syntax_limits(limits)
     .with_left_out_declarations(omitted))
 }

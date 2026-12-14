@@ -17,7 +17,7 @@ use super::{
 use crate::static_resolution::{ExternalOccurrence, StaticOccurrence};
 use get_size2::{GetSize as _, GetSizeTracker};
 use rift_core::{DeclarationBinding, ReferenceRole, SourceRange, SourceUnitId};
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::EdgeDerivation;
 use rift_protocol::read::EdgeKind;
 use rift_protocol::revision::Revision;
@@ -63,8 +63,8 @@ impl Attributes {
 
     fn edge(
         self,
-        from: &SymbolFqdn,
-        to: &SymbolFqdn,
+        from: &SymbolAddress,
+        to: &SymbolAddress,
         occurrence: DeclarationBinding,
         target: Option<Arc<TargetEvidence>>,
     ) -> Edge {
@@ -84,11 +84,12 @@ impl Attributes {
 
 #[derive(Clone, Copy)]
 pub(super) struct View<'a> {
-    pub(super) from: &'a SymbolFqdn,
-    to: &'a SymbolFqdn,
+    pub(super) from: &'a SymbolAddress,
+    to: &'a SymbolAddress,
     binding: &'a DeclarationBinding,
     target_source: Option<&'a DeclarationBinding>,
     target_revision: Option<&'a Revision>,
+    target_owner: Option<&'a rift_protocol::identity::SymbolNamespace>,
     attributes: Attributes,
 }
 
@@ -100,6 +101,10 @@ impl<'a> View<'a> {
             binding: &edge.occurrence,
             target_source: edge.target_source(),
             target_revision: edge.target_revision(),
+            target_owner: edge
+                .target
+                .as_ref()
+                .and_then(|target| target.owner.as_ref()),
             attributes: Attributes::new(
                 edge.kind,
                 edge.static_callee,
@@ -114,7 +119,7 @@ impl<'a> View<'a> {
         occurrence: &'a StaticOccurrence,
         definitions: &mut DefinitionCursor<'a>,
         spans: &'a DefinitionSpans,
-        modules: &'a BTreeMap<SourceUnitId, SymbolFqdn>,
+        modules: &'a BTreeMap<SourceUnitId, SymbolAddress>,
         mode: FileModuleReference,
     ) -> Option<Self> {
         if occurrence.edge_kind.is_some() && occurrence.edge_from.is_none() {
@@ -132,6 +137,7 @@ impl<'a> View<'a> {
             binding: &occurrence.binding,
             target_source: occurrence.target_binding.as_ref(),
             target_revision: None,
+            target_owner: None,
             attributes: Attributes::new(
                 occurrence
                     .edge_kind
@@ -152,7 +158,7 @@ impl<'a> View<'a> {
         occurrence: &'a ExternalOccurrence,
         definitions: &mut DefinitionCursor<'a>,
         spans: &'a DefinitionSpans,
-        modules: &'a BTreeMap<SourceUnitId, SymbolFqdn>,
+        modules: &'a BTreeMap<SourceUnitId, SymbolAddress>,
     ) -> Option<Self> {
         Some(Self {
             from: occurrence
@@ -163,6 +169,7 @@ impl<'a> View<'a> {
             binding: &occurrence.binding,
             target_source: occurrence.target_binding.as_ref(),
             target_revision: occurrence.target_revision.as_ref(),
+            target_owner: Some(&occurrence.target_owner),
             attributes: Attributes::new(
                 occurrence
                     .edge_kind
@@ -184,7 +191,7 @@ impl<'a> View<'a> {
             self.from,
             self.to,
             self.binding.clone(),
-            TargetEvidence::new(self.target_source, self.target_revision),
+            TargetEvidence::new(self.target_source, self.target_revision, self.target_owner),
         )
     }
 }
@@ -192,8 +199,8 @@ impl<'a> View<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Candidate {
     lane: u8,
-    from: SymbolFqdn,
-    to: SymbolFqdn,
+    from: SymbolAddress,
+    to: SymbolAddress,
     range: SourceRange,
     target: Option<Arc<TargetEvidence>>,
     attributes: Attributes,
@@ -215,17 +222,23 @@ impl Candidate {
                 .as_ref()
                 .and_then(|target| target.revision.as_deref())
                 == view.target_revision
+            && self
+                .target
+                .as_ref()
+                .and_then(|target| target.owner.as_ref())
+                == view.target_owner
             && self.attributes == view.attributes
     }
 
     fn key(
         &self,
     ) -> (
-        &SymbolFqdn,
-        &SymbolFqdn,
+        &SymbolAddress,
+        &SymbolAddress,
         EdgeKind,
         SourceRange,
         Option<&Revision>,
+        Option<&rift_protocol::identity::SymbolNamespace>,
     ) {
         (
             &self.from,
@@ -235,6 +248,9 @@ impl Candidate {
             self.target
                 .as_ref()
                 .and_then(|target| target.revision.as_deref()),
+            self.target
+                .as_ref()
+                .and_then(|target| target.owner.as_ref()),
         )
     }
 
@@ -251,8 +267,8 @@ impl Candidate {
 #[derive(Debug)]
 struct Unit {
     inputs: Box<[Candidate]>,
-    from: Vec<SymbolFqdn>,
-    to: Vec<SymbolFqdn>,
+    from: Vec<SymbolAddress>,
+    to: Vec<SymbolAddress>,
     static_count: usize,
 }
 
@@ -293,7 +309,11 @@ impl Cursor<'_> {
                 from: row.from.clone(),
                 to: row.to.clone(),
                 range: row.binding.range(),
-                target: TargetEvidence::new(row.target_source, row.target_revision),
+                target: TargetEvidence::new(
+                    row.target_source,
+                    row.target_revision,
+                    row.target_owner,
+                ),
                 attributes: row.attributes,
             });
         self.read += 1;
@@ -303,8 +323,8 @@ impl Cursor<'_> {
 #[derive(Default)]
 struct Changes {
     units: BTreeSet<SourceUnitId>,
-    outgoing: BTreeMap<SymbolFqdn, Vec<Edge>>,
-    incoming: BTreeMap<SymbolFqdn, Vec<Edge>>,
+    outgoing: BTreeMap<SymbolAddress, Vec<Edge>>,
+    incoming: BTreeMap<SymbolAddress, Vec<Edge>>,
 }
 
 impl Changes {
@@ -372,7 +392,7 @@ impl Changes {
 
 fn update(
     prior: Option<&Adjacency>,
-    patches: BTreeMap<SymbolFqdn, Vec<Edge>>,
+    patches: BTreeMap<SymbolAddress, Vec<Edge>>,
     changed: &BTreeSet<SourceUnitId>,
     deduplicate: bool,
 ) -> Adjacency {
@@ -689,16 +709,16 @@ mod tests {
         DeclarationBinding, FileDigest, ReferenceRole, SourcePath, SourceRange, SourceResolverId,
         SourceUnitId,
     };
-    use rift_protocol::identity::SymbolFqdn;
+    use rift_protocol::identity::SymbolAddress;
     use rift_protocol::read::EdgeKind;
     use rift_provider::NormalizedTarget;
 
     use super::{CANDIDATE_BYTES, INPUT_BYTES_MAX, candidate_material_fits};
     use crate::static_resolution::{StaticOccurrence, StaticResolution};
 
-    fn callee() -> SymbolFqdn {
-        let identity = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolNamespace::Local,
+    fn callee() -> SymbolAddress {
+        let identity = crate::PackageAnalyzer::symbol_address(
+            &(rift_protocol::identity::SymbolNamespace::Local),
             &rift_core::Language {
                 name: "rust".to_owned(),
                 dialect: None,
@@ -709,7 +729,7 @@ mod tests {
             ),
         )
         .expect("canonical fixture identity");
-        SymbolFqdn::parse(identity.as_str()).expect("fixture symbol")
+        SymbolAddress::parse(identity.as_str()).expect("fixture symbol")
     }
 
     fn occurrence(start: u64, edge_kind: Option<EdgeKind>) -> StaticOccurrence {
@@ -725,7 +745,7 @@ mod tests {
             ),
             target: NormalizedTarget::Symbol(callee()),
             target_binding: None,
-            source_digest: FileDigest::of(b"capacity fixture"),
+            source_identity: FileDigest::of(b"capacity fixture"),
             callee_range: rift_syntax::ByteRange {
                 start,
                 end: start + 1,

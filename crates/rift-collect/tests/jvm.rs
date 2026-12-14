@@ -10,7 +10,8 @@ use rift_core::SourceUnitId;
 
 #[tokio::test]
 async fn jvm_syntax_records_valid_utf8_sites_from_parser_filenames() {
-    let unit = SourceUnitId::parse("rift://source/project/Client.java").expect("fixture unit");
+    let unit = SourceUnitId::parse("rift://source?namespace=local&path=Client.java")
+        .expect("fixture unit");
     let source = "public class Client { void run() { café(); } void café() {} }";
     let admitted = CollectionSource::new(
         super::CAPTURE,
@@ -43,7 +44,8 @@ async fn jvm_syntax_records_valid_utf8_sites_from_parser_filenames() {
 
 #[tokio::test]
 async fn unsupported_source_does_not_emit_observations() {
-    let unit = SourceUnitId::parse("rift://source/project/Readme.md").expect("fixture unit");
+    let unit =
+        SourceUnitId::parse("rift://source?namespace=local&path=Readme.md").expect("fixture unit");
     let admitted = CollectionSource::new(
         super::CAPTURE,
         unit.clone(),

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rift_dependency::{DependencyContext, STANDARD_LIBRARY_MANAGER, StandardLibrary};
 use rift_error::RiftError;
 use rift_protocol::dependencies::PackageAvailability;
-use rift_protocol::identity::{SymbolAddressNamespace, SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SymbolAddress, SymbolAddressNamespace, SymbolNamespace};
 use rift_protocol::read::{Edge, PackageIdentity, RuntimeIdentity, SourceUnitSpan};
 use rift_protocol::revision::Revision;
 use rift_search::sparql::{EdgeReification, GraphDatasetBuilder, SymbolRelation};
@@ -15,9 +15,9 @@ use super::AcquiredAdjacency;
 
 #[derive(Default)]
 pub(super) struct TargetAmbiguity {
-    contributions: BTreeMap<(SymbolFqdn, Option<Revision>), Option<SourceUnitSpan>>,
+    contributions: BTreeMap<(SymbolAddress, Option<Revision>), Option<SourceUnitSpan>>,
     versions: BTreeMap<SymbolAddressNamespace, Option<String>>,
-    multiple_contributions: BTreeSet<(SymbolFqdn, Option<Revision>)>,
+    multiple_contributions: BTreeSet<(SymbolAddress, Option<Revision>)>,
 }
 
 impl TargetAmbiguity {
@@ -106,7 +106,7 @@ impl TargetAmbiguity {
 
     fn observe(
         &mut self,
-        id: &SymbolFqdn,
+        id: &SymbolAddress,
         contribution: Option<&SourceUnitSpan>,
         revision: Option<&Revision>,
     ) {
@@ -117,8 +117,10 @@ impl TargetAmbiguity {
                 contribution,
             );
         }
-        if let Some(version) = revision.and_then(Revision::release_version) {
-            observe(&mut self.versions, id.namespace(), &version.to_owned());
+        if let Some((owner, version)) =
+            revision.and_then(|revision| Some((revision.owner()?, revision.release_version()?)))
+        {
+            observe(&mut self.versions, owner, &version.to_owned());
         }
     }
 
@@ -133,21 +135,26 @@ impl TargetAmbiguity {
         if edge.occurrence.is_none() {
             return Ok(());
         }
-        let namespace = edge.to.namespace();
+        let namespace = edge.target_revision.as_ref().and_then(Revision::owner);
         let key = (edge.to.clone(), edge.target_revision.clone());
         let contribution = if let Some(contribution) = &edge.target_source
             && (self.multiple_contributions.contains(&key)
                 || self.contributions.get(&key).is_some_and(Option::is_none)
-                || namespace.is_local() && input.has_multiple_contributions(&edge.to)?)
+                || namespace
+                    .as_ref()
+                    .is_none_or(rift_protocol::identity::SymbolNamespace::is_local)
+                    && input.has_multiple_contributions(&edge.to)?)
         {
             Some(contribution)
         } else {
             None
         };
-        let revision = edge
-            .target_revision
-            .as_ref()
-            .filter(|_| self.versions.get(&namespace).is_some_and(Option::is_none));
+        let revision = edge.target_revision.as_ref().filter(|_| {
+            namespace
+                .as_ref()
+                .and_then(|owner| self.versions.get(owner))
+                .is_some_and(Option::is_none)
+        });
         if contribution.is_some() || revision.is_some() {
             dataset.insert_reified_edge(edge, relation, selection, (contribution, revision))?;
         }

@@ -624,14 +624,6 @@ error_namespace! {
         },
     }
 
-    source_unit_id_too_long {
-        message = "source-unit identity exceeds its protocol byte limit",
-        action = "correct the reported field and resend the request",
-        fields = {
-            identity: required(string),
-        },
-    }
-
     symbol_fqdn_invalid {
         message = "symbol FQDN is not canonical: {violation}",
         action = "supply a canonical rift://symbol/ address",

@@ -3,9 +3,9 @@ use rift_error::{ErrorValue, RiftError};
 use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult};
 use serde_json::{Value, json};
 
-const ID: &str = "rift://symbol/cargo/tokio/~/rust/tokio#Beacon";
+const ID: &str = "rift://symbol/rust/tokio#Beacon";
 const RELEASE: &str = "rift://revision/cargo/tokio@1.50.0";
-const OTHER_ID: &str = "rift://symbol/cargo/tokio/~/rust/tokio#Other";
+const OTHER_ID: &str = "rift://symbol/rust/tokio#Other";
 
 fn error_field<'error>(error: &'error RiftError, key: &str) -> Option<&'error str> {
     error.fields().iter().find_map(|field| {
@@ -29,7 +29,7 @@ fn revision(value: &str) -> rift_protocol::revision::Revision {
 }
 
 fn request() -> ExactSymbolParams {
-    serde_json::from_value(json!({"fqdn": ID})).expect("request")
+    serde_json::from_value(json!({"fqdn": ID, "context":{"kind":"package","manager":"cargo","registry":"crates.io","name":"tokio"}})).expect("request")
 }
 
 fn found(declarations: Vec<Value>) -> ExactSymbolResult {
@@ -52,7 +52,7 @@ fn declaration(end: usize) -> Value {
         "origin": {"location": "dependency", "source_kind": "authored", "package": {
             "manager": "cargo", "registry": "crates.io", "name": "tokio", "version": "1.50.0"
         }},
-        "unit": "rift://source/cargo/tokio/~/src/lib.rs",
+        "unit": "rift://source?namespace=cargo&package=tokio&path=src/lib.rs",
         "range": {"start": 0, "end": end},
         "line": 1,
         "signature_indices": [],
@@ -91,7 +91,7 @@ fn exact_answer_rejects_a_different_release_or_captured_view() {
     let mut request = request();
     let mut result = found(Vec::new());
     if let ExactSymbolResult::Found { symbol, .. } = &mut result {
-        symbol.fqdn = Some(rift_protocol::read::SymbolFqdn::parse(OTHER_ID).expect("identity"));
+        symbol.fqdn = Some(rift_protocol::read::SymbolAddress::parse(OTHER_ID).expect("identity"));
     }
     assert!(!valid_result(&request, &result, 100));
     request.revision = Some(revision("rift://revision/cargo/tokio@1.49.0"));
@@ -119,7 +119,7 @@ fn exact_answer_enforces_projection_and_declaration_bounds() {
     let result = found(vec![declaration(18)]);
     assert!(valid_result(&request, &result, 100));
     let mut foreign = declaration(18);
-    foreign["unit"] = json!("rift://source/cargo/other/~/src/lib.rs");
+    foreign["unit"] = json!("rift://source?namespace=cargo&package=other&path=src/lib.rs");
     assert!(!valid_result(&request, &found(vec![foreign]), 100));
     request.max_results = 1;
     let result = found(vec![declaration(18), declaration(14)]);
@@ -132,7 +132,7 @@ fn requested_history_names_releases_of_the_symbol_owner() {
     request.include.history = true;
     let with_history = |edges: Value| {
         let mut value = serde_json::to_value(found(Vec::new())).expect("found");
-        value["history"] = json!({"symbol": ID, "edges": edges, "complete": false});
+        value["history"] = json!({"symbol": ID, "edges": edges});
         serde_json::from_value::<ExactSymbolResult>(value).expect("found with history")
     };
     let releases = json!([
@@ -158,12 +158,12 @@ fn requested_history_names_releases_of_the_symbol_owner() {
 #[test]
 fn request_rejects_local_owners_revision_and_malformed_continuation() {
     let local: ExactSymbolParams = serde_json::from_value(json!({
-        "fqdn": "rift://symbol/local/~/rust/Beacon"
+        "fqdn": "rift://symbol/rust/Beacon"
     }))
     .expect("local request");
     assert_request_field(
         &validate_request(&local.clone().into()).expect_err("local owner"),
-        "fqdn",
+        "context",
     );
     let mut request = request();
     request.page = 0;
@@ -290,11 +290,10 @@ fn exact_response_keeps_service_problem_separate_from_unavailable() {
 }
 
 fn documented_result() -> Value {
-    let content =
-        json!({"source": {"kind": "package", "unit": "rift://source/cargo/tokio/~/README.md"}});
+    let content = json!({"source": {"kind": "package", "unit": "rift://source?namespace=cargo&package=tokio&path=README.md"}});
     let mut result = serde_json::to_value(found(vec![declaration(18)])).expect("found");
     result["documentation"] = json!({
-        "documentation_revision": "0123abcd", "truncated": false,
+        "documentation_revision": "0123abcd",
         "references": [{
             "reference": {"identity": "5".repeat(64), "block": "1".repeat(64),
                 "target": ID, "range": {"start": 1, "end": 7},
@@ -357,7 +356,7 @@ fn canonical_documentation_keeps_original_associations_and_refuses_tampered_fact
         ),
         (
             "/documentation/references/0/documentation/source/identity/source/unit",
-            json!("rift://source/cargo/other/~/README.md"),
+            json!("rift://source?namespace=cargo&package=other&path=README.md"),
         ),
         (
             "/documentation/references/0/documentation/source/revision",
@@ -371,7 +370,7 @@ fn canonical_documentation_keeps_original_associations_and_refuses_tampered_fact
         ("/declarations/0/origin/package/version", json!("1.49.0")),
         (
             "/declarations/0/unit",
-            json!("rift://source/cargo/other/~/src/lib.rs"),
+            json!("rift://source?namespace=cargo&package=other&path=src/lib.rs"),
         ),
     ] {
         let mut changed_result = original.clone();
@@ -392,7 +391,7 @@ fn canonical_documentation_keeps_original_associations_and_refuses_tampered_fact
     ));
     let mut warning = original;
     warning["documentation"]["warnings"] = json!([{
-        "source": {"source": {"kind": "package", "unit": "rift://source/cargo/other/~/README.md"}},
+        "source": {"source": {"kind": "package", "unit": "rift://source?namespace=cargo&package=other&path=README.md"}},
         "stage": "source", "kind": "source_unavailable", "count": 1
     }]);
     assert!(!valid_result(
@@ -406,8 +405,8 @@ fn canonical_documentation_keeps_original_associations_and_refuses_tampered_fact
 
 #[test]
 fn canonical_runtime_documentation_preserves_exact_runtime_source_owner() {
-    let id = "rift://symbol/stdlib/node/~/javascript/fs#readFileSync";
-    let unit = "rift://source/stdlib/node/~/doc/api/fs.md";
+    let id = "rift://symbol/javascript/fs#readFileSync";
+    let unit = "rift://source?namespace=stdlib&runtime=node&path=doc/api/fs.md";
     let mut value = documented_result();
     value["symbol"]["fqdn"] = json!(id);
     value["symbol"]
@@ -433,7 +432,10 @@ fn canonical_runtime_documentation_preserves_exact_runtime_source_owner() {
         "location": "stdlib", "source_kind": "authored", "runtime": {"runtime": "node", "version": "26.11.1"}
     });
     let mut request = request();
-    request.fqdn = rift_protocol::read::SymbolFqdn::parse(id).expect("runtime identity");
+    request.fqdn = rift_protocol::read::SymbolAddress::parse(id).expect("runtime identity");
+    request.context = rift_protocol::identity::SymbolNamespace::Runtime {
+        runtime: "node".into(),
+    };
     request.include.documentation = true;
     let result = serde_json::from_value(value.clone()).expect("runtime result");
     assert!(valid_result(&request, &result, 100));
