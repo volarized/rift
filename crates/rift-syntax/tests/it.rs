@@ -14,6 +14,5 @@ mod restore;
 mod rust_static;
 mod signature_and_documentation;
 mod static_facts_restore;
-mod tailwind;
 mod web_components;
 mod wide_syntax_element_extraction;

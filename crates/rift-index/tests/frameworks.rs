@@ -5,10 +5,8 @@ use std::path::Path;
 
 use rift_core::{LanguageFileSelections, ProjectPath, SourceVisibility, TextFileInclusion};
 use rift_index::{WorkspaceIndex, WorkspaceIndexLimits, WorkspaceIndexWarning};
-use rift_protocol::configuration::{
-    SyntaxFrameworkConfiguration, TailwindVersion, WorkspaceConfiguration,
-};
-use rift_protocol::read::{PathPattern, SyntaxFramework};
+use rift_protocol::configuration::{SyntaxFrameworkConfiguration, WorkspaceConfiguration};
+use rift_protocol::read::PathPattern;
 use rift_syntax::{ShippedLanguage, SyntaxLimits, SyntaxOrigin, SyntaxSource};
 
 #[test]
@@ -85,80 +83,14 @@ fn write(root: &Path, path: &str, source: &str) {
 fn build(root: &Path, configuration: &WorkspaceConfiguration) -> WorkspaceIndex {
     WorkspaceIndex::build_with_languages(
         root,
-        WorkspaceIndexLimits::default(),
+        WorkspaceIndexLimits::default()
+            .with_syntax_configuration(&configuration.providers.syntax)
+            .expect("configured syntax bounds"),
         &SourceVisibility::default(),
         &TextFileInclusion::from(configuration),
         &LanguageFileSelections::from(configuration),
     )
     .expect("workspace framework index")
-}
-
-fn utility(index: &WorkspaceIndex, path: &str, name: &str) -> bool {
-    index
-        .file(&ProjectPath::new(path).expect("source path"))
-        .expect("indexed source")
-        .syntax()
-        .symbols()
-        .iter()
-        .any(|symbol| symbol.kind == "utility" && symbol.name == name)
-}
-
-#[test]
-fn tailwind_package_and_stylesheet_changes_invalidate_context_on_rescan() {
-    let directory = tempfile::tempdir().expect("workspace directory");
-    let root = directory.path();
-    write(
-        root,
-        "package.json",
-        "{\"devDependencies\":{\"tailwindcss\":\"4.1.0\"}}",
-    );
-    write(root, "theme.css", "@import 'tailwindcss';");
-    write(root, "view.html", "<p class=\"flex\"></p>");
-    let configured = WorkspaceConfiguration::default();
-    let original = build(root, &configured);
-    assert!(utility(&original, "view.html", "flex"));
-    write(root, "package.json", "{}");
-    let removed = original
-        .rescanned(&SourceVisibility::default())
-        .expect("package evidence rescan");
-    assert!(!utility(&removed, "view.html", "flex"));
-    assert!(utility(&original, "view.html", "flex"));
-    write(
-        root,
-        "package.json",
-        "{\"devDependencies\":{\"tailwindcss\":\"4.1.0\"}}",
-    );
-    let restored = removed
-        .rescanned(&SourceVisibility::default())
-        .expect("package evidence restored");
-    assert!(utility(&restored, "view.html", "flex"));
-    write(root, "theme.css", "p {color:red;}");
-    let no_import = restored
-        .rescanned(&SourceVisibility::default())
-        .expect("stylesheet evidence rescan");
-    assert!(!utility(&no_import, "view.html", "flex"));
-    assert!(no_import.warnings().iter().any(|warning| matches!(
-        warning,
-        WorkspaceIndexWarning::FrameworkContextUnresolved {
-            framework: SyntaxFramework::Tailwind,
-            ..
-        }
-    )));
-    write(
-        root,
-        "package.json",
-        "{\"devDependencies\":{\"tailwindcss\":\"3.4.1\"}}",
-    );
-    write(root, "tailwind.config.js", "export default {};");
-    let legacy = no_import
-        .rescanned(&SourceVisibility::default())
-        .expect("legacy configuration evidence");
-    assert!(utility(&legacy, "view.html", "flex"));
-    fs::remove_file(root.join("tailwind.config.js")).expect("remove legacy configuration");
-    let no_config = legacy
-        .rescanned(&SourceVisibility::default())
-        .expect("legacy configuration removal");
-    assert!(!utility(&no_config, "view.html", "flex"));
 }
 
 #[test]
@@ -224,7 +156,7 @@ fn angular_workspace_keeps_owned_templates_separate_from_plain_html() {
 }
 
 #[test]
-fn explicit_framework_context_applies_without_package_evidence_and_keeps_dynamic_warnings() {
+fn explicit_angular_context_applies_without_package_evidence() {
     let directory = tempfile::tempdir().expect("workspace directory");
     let root = directory.path();
     write(
@@ -237,11 +169,8 @@ fn explicit_framework_context_applies_without_package_evidence_and_keeps_dynamic
     configuration.providers.syntax.frameworks = vec![SyntaxFrameworkConfiguration {
         include: vec![PathPattern("view.html".to_owned())],
         angular: true,
-        tailwind: Some(TailwindVersion::V4),
     }];
     let index = build(root, &configuration);
-    assert!(utility(&index, "view.html", "flex"));
-    assert!(!utility(&index, "plain.html", "flex"));
     assert_eq!(
         index
             .file(&ProjectPath::new("view.html").expect("view path"))
@@ -251,59 +180,12 @@ fn explicit_framework_context_applies_without_package_evidence_and_keeps_dynamic
             .identity_segment(),
         "html:angular"
     );
-    assert!(index.warnings().iter().any(|warning| matches!(
-        warning,
-        WorkspaceIndexWarning::FrameworkContextUnresolved {
-            framework: SyntaxFramework::Tailwind,
-            ..
-        }
-    )));
 }
 
 #[test]
-fn workspace_tailwind_lockfile_pin_changes_resolved_major_version() {
+fn workspace_publishes_assigned_members_and_global_augmentation() {
     let directory = tempfile::tempdir().expect("workspace directory");
     let root = directory.path();
-    write(
-        root,
-        "package.json",
-        "{\"devDependencies\":{\"tailwindcss\":\"^4.0.0\"}}",
-    );
-    write(
-        root,
-        "package-lock.json",
-        "{\"lockfileVersion\":3,\"packages\":{\"node_modules/tailwindcss\":{\"version\":\"4.1.0\"}}}",
-    );
-    write(root, "theme.css", "@import 'tailwindcss';");
-    write(root, "view.html", "<p class=\"flex\"></p>");
-    let pinned = build(root, &WorkspaceConfiguration::default());
-    assert!(utility(&pinned, "view.html", "flex"));
-    write(
-        root,
-        "package-lock.json",
-        "{\"lockfileVersion\":3,\"packages\":{\"node_modules/tailwindcss\":{\"version\":\"3.4.1\"}}}",
-    );
-    let legacy = pinned
-        .rescanned(&SourceVisibility::default())
-        .expect("lockfile pin rescan");
-    assert!(!utility(&legacy, "view.html", "flex"));
-    write(root, "tailwind.config.js", "export default {};");
-    let configured = legacy
-        .rescanned(&SourceVisibility::default())
-        .expect("legacy evidence rescan");
-    assert!(utility(&configured, "view.html", "flex"));
-}
-
-#[test]
-fn tailwind_workspace_publishes_assigned_members_and_ordinary_syntax_for_refused_interpretation() {
-    let directory = tempfile::tempdir().expect("workspace directory");
-    let root = directory.path();
-    write(
-        root,
-        "package.json",
-        "{\"devDependencies\":{\"tailwindcss\":\"4.1.0\"}}",
-    );
-    write(root, "theme.css", "@import 'tailwindcss';");
     write(
         root,
         "page.jsx",
@@ -323,7 +205,6 @@ fn tailwind_workspace_publishes_assigned_members_and_ordinary_syntax_for_refused
     write(root, "other.js", "export function other() {}\n");
     let index = build(root, &WorkspaceConfiguration::default());
 
-    assert!(utility(&index, "page.jsx", "flex"));
     let page = index
         .file(&ProjectPath::new("page.jsx").expect("source path"))
         .expect("indexed page");
@@ -340,7 +221,7 @@ fn tailwind_workspace_publishes_assigned_members_and_ordinary_syntax_for_refused
     let augmented = index
         .file(&types)
         .expect("syntax of the global augmentation");
-    assert_eq!(augmented.syntax().origin(), SyntaxOrigin::Framework);
+    assert_eq!(augmented.syntax().origin(), SyntaxOrigin::Provider);
     assert!(
         augmented
             .syntax()
@@ -348,10 +229,6 @@ fn tailwind_workspace_publishes_assigned_members_and_ordinary_syntax_for_refused
             .iter()
             .any(|symbol| symbol.qualified_name == "global.JSX.Intrinsic")
     );
-    assert!(index.warnings().iter().all(|warning| !matches!(
-        warning,
-        WorkspaceIndexWarning::FrameworkContextUnresolved { path, .. } if path == &types
-    )));
 
     let refused_path = ProjectPath::new("refused.d.ts").expect("refused source path");
     let refused = index
@@ -365,14 +242,6 @@ fn tailwind_workspace_publishes_assigned_members_and_ordinary_syntax_for_refused
             .iter()
             .any(|symbol| symbol.qualified_name == "global.Hidden")
     );
-    assert!(index.warnings().iter().any(|warning| matches!(
-        warning,
-        WorkspaceIndexWarning::FrameworkContextUnresolved {
-            path,
-            framework: SyntaxFramework::Tailwind,
-            detail,
-        } if path == &refused_path && detail.contains("failed validation")
-    )));
     assert!(
         index
             .file(&ProjectPath::new("other.js").expect("source path"))

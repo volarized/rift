@@ -1372,8 +1372,10 @@ adding a language is one definition plus one list entry.
 
 Java and Kotlin use separate grammars for `.java`, `.kt`, and `.kts` files. Declarations keep their
 names, package and enclosing type, and authored byte ranges. `rift-collect static` records the
-names at call, reference, and import sites. `rift-collect lsp` uses those positions to resolve
-targets in its supplied source inventory.
+names at call, reference, and import sites. The compiler collector resolves
+those occurrences under the selected compilation. JVM semantic publication requires exact
+candidate bindings and retains unmatched physical observations as unresolved. Module-path
+entries remain separate from the classpath, and javac applies the selected root modules' graph.
 
 <VersionBadge version="v0.0.66" languages={["HTML", "CSS", "Vue", "Svelte", "Angular", "C", "C++", "Cython", "JSONC"]} />
 
@@ -1409,24 +1411,8 @@ owns literal inline templates and external templates inside that component's pac
 unrelated HTML file keeps ordinary HTML syntax. Dynamic or escaped templates, missing templates,
 and template sources outside the component package produce `framework_context_unresolved` warnings.
 
-Tailwind context requires an exact supported package version or an npm lockfile version, plus
-applicable configuration or stylesheet evidence. A captured npm lockfile pin takes precedence
-over the declared version. An invalid or unsupported pin leaves context unresolved. Version 3
-uses `tailwind.config.*` or captured
-`@tailwind` syntax. Version 4 uses a captured CSS import of `tailwindcss`. Explicit
-[`providers.syntax.frameworks`](/docs/developer/configuration#providers) entries supply context
-when captured evidence leaves it unresolved.
-
-Under that context, static HTML, JSX, Angular, Vue, and Svelte classes publish authored utility
-and variant names. CSS publishes `@apply` names, version 3 custom utilities inside
-`@layer utilities`, and version 4 `@utility`, `@custom-variant`, and `@theme` names. Configuration,
-stylesheet, and theme references retain their authored ranges. Dynamic class expressions keep
-their original syntax and produce warnings. Rift does not choose a conditional branch or
-construct names from an expression. These facts do not establish whether a compiler generates
-a utility.
-
 Context applies after raw parsing. Raw cached facts keep their parser identity and source
-digest. Changed package, component, configuration, or stylesheet evidence rebuilds framework
+digest. Changed package or component evidence rebuilds framework
 facts over the current bytes. `SyntaxFacts` records `SyntaxOrigin::Provider` for raw facts and
 `SyntaxOrigin::Framework` for contextual facts. `SyntaxFactsParts` retains that origin through
 checked restoration. Package raw reuse accepts only provider origin, including raw embedded

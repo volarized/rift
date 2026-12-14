@@ -4352,11 +4352,12 @@ dependencies = [
 name = "rift-collect"
 version = "0.0.125"
 dependencies = [
- "lsp-types",
  "rift-core",
  "rift-error",
  "rift-lsp",
+ "rift-protocol",
  "rift-syntax",
+ "rift-tracing",
  "schemars 1.2.3",
  "serde",
  "serde_json",

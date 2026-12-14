@@ -63,8 +63,10 @@ pub enum ShippedLanguage {
     Python,
     /// Java.
     Java,
-    /// Kotlin, including scripts.
+    /// Kotlin sources.
     Kotlin,
+    /// Kotlin scripts.
+    KotlinScript,
 }
 
 impl ShippedLanguage {
@@ -123,6 +125,7 @@ impl ShippedLanguage {
             Self::Python => ("python", None),
             Self::Java => ("java", None),
             Self::Kotlin => ("kotlin", None),
+            Self::KotlinScript => ("kotlin", Some("kts")),
             Self::Html => ("html", None),
             Self::HtmlAngular => ("html", Some("angular")),
             Self::Css => ("css", None),
@@ -195,6 +198,7 @@ pub fn definitions() -> &'static [&'static dyn LanguageDefinition] {
         &PythonDefinition,
         &crate::jvm::JvmLanguage::Java,
         &crate::jvm::JvmLanguage::Kotlin,
+        &crate::jvm::KotlinScriptDefinition,
         &HtmlDefinition,
         &AngularDefinition,
         &CssDefinition,
@@ -455,6 +459,8 @@ mod tests {
             ("cjs", ShippedLanguage::JavaScript),
             ("mts", ShippedLanguage::TypeScript),
             ("cts", ShippedLanguage::TypeScript),
+            ("kt", ShippedLanguage::Kotlin),
+            ("kts", ShippedLanguage::KotlinScript),
         ] {
             let provider = crate::registry::provider_for_extension(extension)
                 .unwrap_or_else(|| panic!("a shipped language claims {extension}"));

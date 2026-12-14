@@ -199,15 +199,29 @@ fn captured_framework_charge_counts_template_capacity_and_checked_source() {
     let path = rift_core::ProjectPath::new("component.ts").expect("path");
     let text = "import {Component} from '@angular/core'; @Component({template:`<p>{{ title }}</p>`}) class Beacon {}";
     let sources = [rift_analysis::PackageSource::new(&path, text)];
+    let identity = rift_core::FileIdentity::Blob {
+        id: rift_core::GitBlobId::from_bytes([0; 20]),
+        length: text.len() as u64,
+    };
+    let file = super::super::TextSourceFile::from_identity(
+        path.clone(),
+        text.into(),
+        identity,
+        false,
+        None,
+    );
+    assert_eq!(file.identity, Some(identity));
     let context = rift_analysis::FrameworkContext::resolve(
         &sources,
         &[],
         rift_syntax::SyntaxLimits::default(),
         &|| false,
+        &|_| file.identity,
     )
     .expect("framework context");
-    let digest = rift_core::FileDigest::of(text.as_bytes());
-    let retained = context.for_source(&path, &digest).expect("checked source");
+    let retained = context
+        .for_source(&path, Some(identity))
+        .expect("checked source");
     assert_eq!(retained.templates.len(), 1);
     let (heap, _) = retained.get_heap_size_with_tracker(StandardTracker::default());
     assert_eq!(
@@ -216,7 +230,13 @@ fn captured_framework_charge_counts_template_capacity_and_checked_source() {
     );
     assert!(
         context
-            .for_source(&path, &rift_core::FileDigest::of(b"changed"))
+            .for_source(
+                &path,
+                Some(rift_core::FileIdentity::Blob {
+                    id: rift_core::GitBlobId::from_bytes([1; 20]),
+                    length: 7
+                })
+            )
             .is_none()
     );
     let empty = rift_analysis::ResolvedFramework::default();
@@ -281,14 +301,11 @@ fn captured_object_inventory_stays_complete_beside_an_unresolved_framework() {
         "export function construct_core(): number {\n  return 1;\n}\n",
     )
     .expect("plain source");
+    fs::write(root.path().join("docs/package.json"), "{\"name\":\"docs\"}")
+        .expect("framework manifest");
     fs::write(
-        root.path().join("docs/package.json"),
-        "{\"name\":\"docs\",\"devDependencies\":{\"tailwindcss\":\"^4.0.0\"}}",
-    )
-    .expect("framework manifest");
-    fs::write(
-        root.path().join("docs/layout.tsx"),
-        "export function DocsLayout() {\n  return <div className=\"flex\" />;\n}\n",
+        root.path().join("docs/layout.ts"),
+        "import {Component} from '@angular/core'; @Component({template: selected}) export class DocsLayout {}",
     )
     .expect("framework source");
     let build = || {
@@ -310,7 +327,7 @@ fn captured_object_inventory_stays_complete_beside_an_unresolved_framework() {
         index.warnings()
     );
     let language = index
-        .file(&rift_core::ProjectPath::new("docs/layout.tsx").expect("path"))
+        .file(&rift_core::ProjectPath::new("docs/layout.ts").expect("path"))
         .expect("framework source stays indexed")
         .syntax()
         .language()

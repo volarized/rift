@@ -59,10 +59,13 @@ impl WorkspaceIndex {
             files: self.files.clone(),
             frameworks: self
                 .files
-                .iter()
-                .filter_map(|(path, file)| {
+                .keys()
+                .filter_map(|path| {
                     self.frameworks
-                        .for_source(path, file.syntax().source_digest()?)
+                        .for_source(
+                            path,
+                            self.text_files.get(path).and_then(|file| file.identity),
+                        )
                         .map(|context| (path.clone(), context.clone()))
                 })
                 .collect(),

@@ -30,9 +30,16 @@ impl JvmLanguage {
     /// The grammar that claims `extension`, without its leading dot.
     #[must_use]
     pub fn from_extension(extension: &str) -> Option<Self> {
-        [Self::Java, Self::Kotlin]
-            .into_iter()
-            .find(|language| language.matches_extension(extension))
+        let language = crate::registry::provider_for_extension(extension)?.language();
+        if language == &ShippedLanguage::Java.language() {
+            Some(Self::Java)
+        } else if language == &ShippedLanguage::Kotlin.language()
+            || language == &ShippedLanguage::KotlinScript.language()
+        {
+            Some(Self::Kotlin)
+        } else {
+            None
+        }
     }
 
     /// The grammar that claims a parser filename, including either path separator.
@@ -57,9 +64,8 @@ impl JvmLanguage {
         source: SyntaxSource<'_>,
         limits: SyntaxLimits,
         kind: JvmOccurrenceKind,
-        maximum: usize,
     ) -> Result<JvmOccurrences, RiftError> {
-        occurrences::collect(&Rules::new(self), source, limits, kind, maximum)
+        occurrences::collect(&Rules::new(self), source, limits, kind)
     }
 }
 
@@ -74,7 +80,7 @@ impl LanguageDefinition for JvmLanguage {
     fn extensions(&self) -> &'static [&'static str] {
         match self {
             Self::Java => &["java"],
-            Self::Kotlin => &["kt", "kts"],
+            Self::Kotlin => &["kt"],
         }
     }
 
@@ -162,5 +168,23 @@ impl SyntaxProvider for JvmSyntaxProvider {
             }
             _ => Vec::new(),
         }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct KotlinScriptDefinition;
+
+impl LanguageDefinition for KotlinScriptDefinition {
+    fn shipped(&self) -> ShippedLanguage {
+        ShippedLanguage::KotlinScript
+    }
+    fn extensions(&self) -> &'static [&'static str] {
+        &["kts"]
+    }
+    fn syntax_provider(&self) -> Box<dyn SyntaxProvider> {
+        Box::new(JvmSyntaxProvider {
+            jvm: JvmLanguage::Kotlin,
+            language: self.shipped().language(),
+        })
     }
 }

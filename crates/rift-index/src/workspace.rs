@@ -473,6 +473,7 @@ pub struct TextSourceFile {
     path: ProjectPath,
     content: Arc<String>,
     digest: FileDigest,
+    identity: Option<FileIdentity>,
     state_digest: FileDigest,
     executable: bool,
     read: Option<ReadRecord>,
@@ -495,17 +496,12 @@ impl TextSourceFile {
     #[cfg(test)]
     pub(crate) fn from_content(path: ProjectPath, content: String) -> Self {
         let digest = FileDigest::of(content.as_bytes());
-        Self::keyed(path, content, digest, false, None)
+        Self::keyed(path, content, digest, false, None, None)
     }
 
     /// One catalog file keyed by `identity`, which names its content without a read:
     /// a committed blob, or the stat a build read under.
     ///
-    /// A read no boundary proved has neither: its file is no clean tracked blob, and its
-    /// stat may be the stat of other bytes written in the same clock tick, as on every
-    /// filesystem whose status change time is not verified. Nothing but the bytes names
-    /// such a file, so it is keyed by a digest of its content, the last resort: a start
-    /// then keys the unchanged file as the earlier one did and does not index it again.
     pub(crate) fn from_identity(
         path: ProjectPath,
         content: String,
@@ -513,12 +509,8 @@ impl TextSourceFile {
         executable: bool,
         read: Option<ReadRecord>,
     ) -> Self {
-        let digest = if read.is_some_and(|read| !read.proven) {
-            FileDigest::of(content.as_bytes())
-        } else {
-            FileDigest::of_identity(identity)
-        };
-        Self::keyed(path, content, digest, executable, read)
+        let digest = FileDigest::of_identity(identity);
+        Self::keyed(path, content, digest, executable, Some(identity), read)
     }
 
     fn keyed(
@@ -526,12 +518,14 @@ impl TextSourceFile {
         content: String,
         digest: FileDigest,
         executable: bool,
+        identity: Option<FileIdentity>,
         read: Option<ReadRecord>,
     ) -> Self {
         Self {
             path,
             content: Arc::new(content),
             digest,
+            identity,
             state_digest: digest.file_state(executable),
             executable,
             read,
@@ -551,6 +545,7 @@ impl TextSourceFile {
             path,
             content,
             digest,
+            identity: Some(read.identity),
             state_digest: digest.file_state(executable),
             executable,
             read: Some(read),
@@ -564,6 +559,7 @@ impl TextSourceFile {
         Self {
             state_digest: self.digest.file_state(executable),
             executable,
+            identity: read.map(|read| read.identity).or(self.identity),
             read,
             ..self.clone()
         }
@@ -1665,6 +1661,12 @@ impl IndexContents {
             language.frameworks(),
             limits,
             cancelled,
+            &|path| {
+                self.text_files
+                    .get(path)
+                    .or_else(|| self.framework_sources.get(path))
+                    .and_then(|file| file.identity)
+            },
         )?;
         for source in &sources {
             self.warnings
@@ -1744,7 +1746,8 @@ impl IndexContents {
                 continue;
             }
 
-            match framework_syntax(&context, &path, file.source(), &absolute, provider, limits) {
+            let captured = self.text_files.get(&path).map(AsRef::as_ref);
+            match framework_syntax(&context, &file, captured, &absolute, provider, limits) {
                 Ok((document, warnings)) => {
                     let warnings = framework_warnings(&path, &warnings);
                     self.warnings.extend(warnings.iter().cloned());
@@ -1819,15 +1822,17 @@ impl IndexContents {
 
 fn framework_syntax(
     context: &rift_analysis::FrameworkContext,
-    path: &ProjectPath,
-    text: &str,
+    file: &IndexedFile,
+    captured: Option<&TextSourceFile>,
     absolute: &Path,
     provider: &dyn SyntaxProvider,
     limits: SyntaxLimits,
 ) -> Result<(SyntaxDocument, Vec<rift_protocol::read::ReadWarning>), RiftError> {
+    let (path, text) = (file.path(), file.source());
+    let identity = captured.and_then(|file| file.identity);
     let document = analyze_source(path, text, absolute, provider, limits)?;
     context
-        .apply_for_publication(SyntaxSource { path, text }, limits, document)
+        .apply_for_publication(SyntaxSource { path, text }, identity, limits, document)
         .map(|(document, warnings, _)| (document, warnings))
         .map_err(|error| {
             errors::index::workspace_syntax()
@@ -4217,6 +4222,7 @@ impl WorkspaceIndex {
                     path: path.clone(),
                     content: Arc::clone(&state.source),
                     digest: state.content,
+                    identity: state.read.map(|read| read.identity),
                     state_digest: state.state,
                     executable: state.executable,
                     read: state.read,
@@ -5031,7 +5037,6 @@ impl WorkspaceIndex {
     }
 
     fn lexical_context(&self, path: &ProjectPath) -> FileDigest {
-        use rift_protocol::configuration::TailwindVersion;
         let mut hash = Sha256::new();
         hash.update([
             u8::from(self.files.contains_key(path)),
@@ -5039,15 +5044,7 @@ impl WorkspaceIndex {
             u8::from(self.notebooks.contains_key(path)),
         ]);
         if let Some(context) = self.frameworks.for_path(path) {
-            hash.update([
-                1,
-                u8::from(context.angular),
-                match context.tailwind {
-                    None => 0,
-                    Some(TailwindVersion::V3) => 3,
-                    Some(TailwindVersion::V4) => 4,
-                },
-            ]);
+            hash.update([1, u8::from(context.angular)]);
             for range in &context.templates {
                 hash.update(range.start.to_le_bytes());
                 hash.update(range.end.to_le_bytes());
@@ -5150,6 +5147,7 @@ impl WorkspaceIndex {
             file.source.to_owned(),
             file.digest,
             file.executable,
+            None,
             None,
         );
         let read = self
@@ -6135,6 +6133,7 @@ impl WorkspaceIndex {
                         path,
                         text: text_file.content(),
                     },
+                    text_file.identity,
                     self.limits.syntax(),
                     document,
                 )
@@ -6270,6 +6269,7 @@ impl WorkspaceIndex {
                     path,
                     text: file.source(),
                 },
+                self.text_files.get(path).and_then(|file| file.identity),
                 self.limits.syntax(),
                 syntax,
             )
@@ -20091,7 +20091,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_with_no_proven_record_is_keyed_by_its_content() {
+    fn a_file_with_no_proven_record_is_keyed_by_its_captured_stat() {
         let directory = tempfile::tempdir().expect("temporary workspace");
         let root = directory.path();
         fs::write(
@@ -20113,22 +20113,17 @@ mod tests {
                 .map(TextSourceFile::digest)
         };
         assert!(key(&published).is_some());
-        // No blob id and no proven stat name the racy file, so its content does, and
-        // another start keys it the same.
-        assert_eq!(key(&published), Some(FileDigest::of(b"pub fn racy() {}\n")));
+        let identity = FileIdentity::Stat(rift_core::FileStat::of(
+            &fs::metadata(root.join("racy.rs")).expect("captured stat"),
+        ));
+        assert_eq!(key(&published), Some(FileDigest::of_identity(identity)));
         let restarted = indexed(root, &TextFileInclusion::default());
         assert_eq!(key(&restarted), key(&published));
-        // A file a boundary proved keeps the key of its record, where the filesystem
-        // gives a boundary.
         let manifest = published
             .text_file(&project("Cargo.toml"))
             .expect("manifest");
-        if manifest.read_record().is_some_and(|read| read.proven) {
-            assert_ne!(
-                manifest.digest(),
-                FileDigest::of(manifest.content().as_bytes())
-            );
-        }
+        let read = manifest.read_record().expect("captured record");
+        assert_eq!(manifest.digest(), FileDigest::of_identity(read.identity));
     }
 
     #[test]
@@ -20182,11 +20177,7 @@ mod framework_cache_tests {
     fn ordinary_edits_keep_framework_context_and_component_edits_replace_it() {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();
-        fs::write(
-            root.join("package.json"),
-            r#"{"dependencies":{"tailwindcss":"^3.4.0"}}"#,
-        )
-        .expect("manifest");
+        fs::write(root.join("package.json"), "{}").expect("manifest");
         let source = ProjectPath::new("component.ts").expect("source path");
         let template = ProjectPath::new("view.html").expect("template path");
         fs::write(root.join(source.as_str()), "export class Beacon {}").expect("source");
@@ -20198,12 +20189,6 @@ mod framework_cache_tests {
             &TextFileInclusion::default(),
         )
         .expect("index");
-        assert!(
-            first
-                .warnings
-                .iter()
-                .any(|warning| warning.path() == &source)
-        );
 
         let rebuild = |previous: &WorkspaceIndex, text: &str| {
             fs::write(root.join(source.as_str()), text).expect("save source");
@@ -20242,14 +20227,10 @@ mod framework_cache_tests {
     fn framework_facts_keep_raw_cache_alive_across_publications() {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();
-        std::fs::write(
-            root.join("package.json"),
-            r#"{"dependencies":{"tailwindcss":"3.4.0"}}"#,
-        )
-        .expect("manifest");
-        std::fs::write(root.join("tailwind.config.js"), "export default {};")
-            .expect("configuration");
-        std::fs::write(root.join("view.html"), "<div class=\"flex\"></div>").expect("source");
+        std::fs::write(root.join("package.json"), "{}").expect("manifest");
+        std::fs::write(root.join("component.ts"), "import {Component} from '@angular/core'; @Component({templateUrl:'./view.html'}) export class Beacon {}")
+            .expect("component");
+        std::fs::write(root.join("view.html"), "<div>{{title}}</div>").expect("source");
         let limits = WorkspaceIndexLimits::default();
         let cache = WorkspaceContentCache::default();
         let first = WorkspaceIndex::build_with_languages_cancellable_and_cache(
@@ -20270,15 +20251,13 @@ mod framework_cache_tests {
             provider,
         );
         let raw = raw.expect("raw facts remain alive after contextual facts replace file");
-        assert!(raw.symbols().iter().all(|symbol| symbol.kind != "utility"));
-        assert!(
-            first
-                .file(&path)
-                .expect("file")
-                .syntax()
-                .symbols()
-                .iter()
-                .any(|symbol| symbol.kind == "utility")
+        assert_eq!(
+            raw.language(),
+            &rift_syntax::ShippedLanguage::Html.language()
+        );
+        assert_eq!(
+            first.file(&path).expect("file").syntax().language(),
+            &rift_syntax::ShippedLanguage::HtmlAngular.language()
         );
         let notes = ProjectPath::new("NOTES.txt").expect("notes path");
         let source = "Project notes.";
@@ -20308,7 +20287,8 @@ mod framework_cache_tests {
             &raw,
             &retained.expect("next publication retains raw facts")
         ));
-        std::fs::write(root.join("package.json"), "{}").expect("remove evidence");
+        std::fs::write(root.join("component.ts"), "export class Beacon {}")
+            .expect("remove component ownership");
         let ordinary = second
             .rescanned(&SourceVisibility::default())
             .expect("ordinary rescan");

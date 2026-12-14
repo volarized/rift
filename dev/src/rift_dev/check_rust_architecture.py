@@ -43,6 +43,8 @@ EXPECTED_EDGES = {
     "rift-collect -> rift-core",
     "rift-collect -> rift-error",
     "rift-collect -> rift-lsp",
+    "rift-collect -> rift-protocol",
+    "rift-collect -> rift-tracing",
     "rift-collect -> rift-syntax",
     "rift-core -> rift-protocol",
     "rift-core -> rift-error",
