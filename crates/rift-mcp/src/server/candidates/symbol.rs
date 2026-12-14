@@ -106,13 +106,36 @@ impl RiftMcp {
             .cloned()
             .or(revision)
             .ok_or_else(unavailable_release)?;
-        let symbols = params
+        let mut symbols = Vec::with_capacity(params.fqdn.as_slice().len());
+        for ((address, identity), first) in params
             .fqdn
             .iter()
+            .zip(exact.fqdn.iter())
             .zip(answer.value.symbols)
-            .map(|(address, exact)| release::candidates(&params.candidate(address), exact))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(read_failure)?;
+        {
+            let mut pages = Vec::new();
+            if let ExactSymbolResult::Found {
+                revision,
+                pagination,
+                ..
+            } = &first
+            {
+                for page in 2..=pagination.pages {
+                    let request = release::exact_page(&exact, identity, revision, page);
+                    let more = within_deadline(
+                        deadline,
+                        "symbols",
+                        client.symbols_with_evidence(&request),
+                    )
+                    .await?;
+                    pages.extend(more.value.symbols);
+                }
+            }
+            pages.insert(0, first);
+            symbols.push(
+                release::candidates(&params.candidate(address), pages).map_err(read_failure)?,
+            );
+        }
         Ok(Json(SymbolsResult {
             revision,
             symbols,

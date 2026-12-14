@@ -3,9 +3,8 @@
 use rift_core::{ContributionReference, PortableSymbolFacts};
 use rift_protocol::{
     identity::{SourceAddress, SymbolAddress, SymbolFqdn},
-    read::SOURCE_READ_BYTES_MAX,
     symbol_read::{
-        CandidateSymbol, SYMBOL_MAX_RESULTS, SYMBOL_SOURCES_MAX, SymbolBinding, SymbolCandidate,
+        CandidateSymbol, SYMBOL_MAX_RESULTS, SymbolBinding, SymbolCandidate,
         SymbolCandidatesParams, SymbolCandidatesResult, SymbolSource, SymbolSourceInclude,
         SymbolUnavailableReason,
     },
@@ -206,17 +205,12 @@ impl SymbolCandidateCatalog {
         if !valid_page {
             return Err(SymbolUnavailableReason::ResultBound);
         }
-        let selected = self.selected(request)?;
-        let byte_limit = usize::try_from(SOURCE_READ_BYTES_MAX)
-            .map_err(|_| SymbolUnavailableReason::ResultBound)?;
-        let candidates = selected
+        let candidates = self
+            .selected(request)?
             .into_iter()
             .map(|(identity, contributions)| project(identity, &contributions, request))
             .collect::<Result<Vec<_>, _>>()?;
-        let answer = SymbolCandidatesResult::source_page(request, candidates);
-        rift_protocol::message::encode_bounded(&answer, byte_limit)
-            .map_err(|_| SymbolUnavailableReason::ResultBound)?;
-        Ok(answer)
+        Ok(SymbolCandidatesResult::source_page(request, candidates))
     }
     fn selected<'catalog>(
         &'catalog self,
@@ -226,7 +220,6 @@ impl SymbolCandidateCatalog {
         SymbolUnavailableReason,
     > {
         let mut selected = BTreeMap::<_, Vec<_>>::new();
-        let mut count = 0_usize;
         for contribution in &self.contributions {
             if contribution.symbol.fqdn != request.fqdn {
                 continue;
@@ -241,10 +234,6 @@ impl SymbolCandidateCatalog {
             if !request.accepts_source(&contribution.source.uri) {
                 continue;
             }
-            if count >= SYMBOL_SOURCES_MAX {
-                return Err(SymbolUnavailableReason::ResultBound);
-            }
-            count = count.saturating_add(1);
             selected
                 .entry(&contribution.identity)
                 .or_default()

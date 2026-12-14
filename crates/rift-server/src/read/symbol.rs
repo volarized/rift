@@ -61,8 +61,7 @@ impl ReadService {
     /// Reads independent symbol candidates from the selected immutable publication, in the
     /// local source context accepted by the owning router.
     ///
-    /// Full bindings and sources select contributions before grouping, bounds and paging.
-    /// Locator metadata remains in the index when a response exceeds its bound.
+    /// Full bindings and sources select contributions before grouping and source paging.
     ///
     /// # Errors
     /// Returns the captured provider failure when source metadata cannot be assembled, and

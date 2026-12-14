@@ -12,13 +12,6 @@ use crate::{
 
 use super::{SYMBOL_MAX_RESULTS, SymbolUnavailableReason};
 
-/// Most resolver facts in one candidate binding.
-pub const SYMBOL_BINDING_FACTS_MAX: usize = 64;
-/// Most encoded bytes in one candidate binding.
-pub const SYMBOL_BINDING_BYTES_MAX: usize = 65_536;
-/// Most selected contributions admitted before candidate paging.
-pub const SYMBOL_SOURCES_MAX: usize = 10_000;
-
 /// Complete resolver facts distinguishing candidates that can share source bytes.
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(
@@ -28,21 +21,18 @@ pub const SYMBOL_SOURCES_MAX: usize = 10_000;
 pub struct SymbolBinding(BTreeMap<String, String>);
 
 impl SymbolBinding {
-    /// Accepts bounded, nonempty resolver fact names and values.
+    /// Accepts nonempty resolver fact names and values.
     ///
     /// # Errors
-    /// Refuses excessive counts, encoded bytes, empty values or control characters.
+    /// Refuses empty names or values and control characters.
     pub fn new(facts: BTreeMap<String, String>) -> Result<Self, &'static str> {
-        let valid = facts.len() <= SYMBOL_BINDING_FACTS_MAX
-            && facts.iter().all(|(key, value)| {
-                [key, value]
-                    .iter()
-                    .all(|value| !value.is_empty() && !value.chars().any(char::is_control))
-            });
-        let bytes = crate::message::encode_bounded(&facts, SYMBOL_BINDING_BYTES_MAX)
-            .map_err(|_| "invalid candidate binding")?;
-        if !valid || bytes.len() > SYMBOL_BINDING_BYTES_MAX {
-            return Err("candidate binding exceeds its count or byte bound, or has invalid facts");
+        let valid = facts.iter().all(|(key, value)| {
+            [key, value]
+                .iter()
+                .all(|value| !value.is_empty() && !value.chars().any(char::is_control))
+        });
+        if !valid {
+            return Err("candidate binding has an empty fact or a control character");
         }
         Ok(Self(facts))
     }
@@ -79,9 +69,7 @@ impl JsonSchema for SymbolBinding {
     }
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        let mut schema = <BTreeMap<String, String>>::json_schema(generator);
-        crate::schema::restrict_symbol_binding(&mut schema);
-        schema
+        <BTreeMap<String, String>>::json_schema(generator)
     }
 }
 
@@ -97,7 +85,7 @@ pub enum SymbolSourceInclude {
     Documentation,
 }
 
-/// Selects contributions before grouping, result bounds and candidate paging.
+/// Selects contributions before grouping and source paging.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolCandidatesParams {
@@ -221,7 +209,6 @@ pub struct SymbolCandidate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<SymbolBinding>,
     /// Selected contributions, including metadata for fileless origins.
-    #[schemars(length(max = SYMBOL_SOURCES_MAX))]
     pub sources: Vec<SymbolSource>,
 }
 
@@ -233,7 +220,7 @@ pub enum SymbolCandidatesResult {
     Unavailable {
         /// Requested public symbol address.
         fqdn: SymbolAddress,
-        /// Typed selection, coverage or result-bound failure.
+        /// Typed selection, coverage or page failure.
         reason: SymbolUnavailableReason,
     },
     /// The selection is established. Empty candidates prove absence only on the first page.
@@ -290,7 +277,6 @@ impl SymbolCandidatesResult {
                                     == binding
                             })
                             && !candidate.sources.is_empty()
-                            && candidate.sources.len() <= SYMBOL_SOURCES_MAX
                             && candidate.sources.iter().all(|source| {
                                 request.source_matches(&source.uri, true)
                                     && (request.include.contains(&SymbolSourceInclude::Signatures)
@@ -444,30 +430,18 @@ mod tests {
     }
 
     #[test]
-    fn full_binding_validation_enforces_count_bytes_and_nonempty_facts() {
-        let facts = (0..SYMBOL_BINDING_FACTS_MAX)
-            .map(|index| (format!("input{index}"), "selected".into()))
+    fn binding_validation_accepts_complete_fact_maps_and_refuses_empty_facts() {
+        let facts = (0..1_000)
+            .map(|index| (format!("input{index}"), "x".repeat(100)))
             .collect::<BTreeMap<_, _>>();
-        let accepted = SymbolBinding::new(facts.clone()).expect("exact count");
+        let accepted = SymbolBinding::new(facts).expect("complete fact map");
         let json = serde_json::to_value(&accepted).expect("wire binding");
         assert_eq!(
             serde_json::from_value::<SymbolBinding>(json).expect("binding round trip"),
             accepted
         );
-        let mut excessive = facts;
-        excessive.insert("extra".into(), "value".into());
-        assert!(SymbolBinding::new(excessive).is_err());
         for (key, value) in [("", "value"), ("key", ""), ("key", "line\nfeed")] {
             assert!(SymbolBinding::new(BTreeMap::from([(key.into(), value.into())])).is_err());
         }
-        assert!(
-            SymbolBinding::new(BTreeMap::from([(
-                "key".into(),
-                "x".repeat(SYMBOL_BINDING_BYTES_MAX)
-            )]))
-            .is_err()
-        );
-        let schema = schemars::schema_for!(SymbolBinding);
-        assert_eq!(schema.as_value()["maxProperties"], SYMBOL_BINDING_FACTS_MAX);
     }
 }

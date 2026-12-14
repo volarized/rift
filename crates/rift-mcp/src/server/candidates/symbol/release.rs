@@ -9,7 +9,7 @@ use rift_protocol::read::{Language, Symbol, SymbolInclude};
 use rift_protocol::revision::Revision;
 use rift_protocol::source_bytes::selected_source_address;
 use rift_protocol::symbol_read::{
-    CandidateSymbol, ExactSymbolResult, ExactSymbolsParams, SYMBOL_SOURCES_MAX, SymbolBinding,
+    CandidateSymbol, ExactSymbolResult, ExactSymbolsParams, SYMBOL_MAX_RESULTS, SymbolBinding,
     SymbolCandidate, SymbolCandidatesParams, SymbolCandidatesResult, SymbolContribution,
     SymbolFqdns, SymbolSource, SymbolSourceInclude, SymbolUnavailableReason,
 };
@@ -88,8 +88,8 @@ pub(super) fn source_release(
     }
 }
 
-/// The exact read naming the internal identity of each requested address at one release,
-/// with room for every source the candidate contract admits.
+/// The first page of the exact read naming the internal identity of each requested address
+/// at one release.
 ///
 /// # Errors
 /// Refuses an address the owner cannot hold, such as a module file the source does not name.
@@ -117,8 +117,24 @@ pub(super) fn exact_request(
         include: SymbolInclude::default(),
         revision,
         page: 1,
-        max_results: SYMBOL_SOURCES_MAX as u64,
+        max_results: SYMBOL_MAX_RESULTS,
     })
+}
+
+/// Page `page` of the exact read of one found `identity`, pinned to the `revision` its
+/// first page established.
+pub(super) fn exact_page(
+    first: &ExactSymbolsParams,
+    identity: &SymbolFqdn,
+    revision: &Revision,
+    page: u64,
+) -> ExactSymbolsParams {
+    ExactSymbolsParams {
+        fqdn: SymbolFqdns::one(identity.clone()),
+        revision: Some(revision.clone()),
+        page,
+        ..first.clone()
+    }
 }
 
 /// The owner-qualified identity `address` names in `owner`. A module whose file is its
@@ -150,44 +166,45 @@ fn file_is_module(language: &Language) -> bool {
     matches!(language.name.as_str(), "javascript" | "typescript")
 }
 
-/// The candidates `request` selects from one exact release answer: the declarations whose
-/// source addresses the request's source selects, as one candidate, paged by source.
+/// The candidates `request` selects from every page of one exact release answer: the
+/// declarations whose source addresses the request's source selects, as one candidate,
+/// paged by source.
 pub(super) fn candidates(
     request: &SymbolCandidatesParams,
-    answer: ExactSymbolResult,
+    pages: Vec<ExactSymbolResult>,
 ) -> Result<SymbolCandidatesResult, RiftError> {
-    let (symbol, revision, declarations, total) = match answer {
-        ExactSymbolResult::Found {
-            symbol,
-            revision,
-            declarations,
-            pagination,
-            ..
-        } => (symbol, revision, declarations, pagination.total),
-        ExactSymbolResult::Missing { .. } => {
-            return Ok(SymbolCandidatesResult::source_page(request, Vec::new()));
-        }
-        ExactSymbolResult::Unavailable { reason, .. } => {
-            return Ok(SymbolCandidatesResult::unavailable(request, reason));
-        }
-    };
-    if u64::try_from(declarations.len()).ok() != Some(total) {
-        return Ok(SymbolCandidatesResult::unavailable(
-            request,
-            SymbolUnavailableReason::ResultBound,
-        ));
-    }
-    let origin = symbol.registry.clone().map(ReleaseOrigin::from);
-    let mut sources = Vec::with_capacity(declarations.len());
-    for declaration in &declarations {
-        let Some(span) = declaration.span() else {
-            continue;
+    let mut found = None;
+    let mut sources = Vec::new();
+    for page in pages {
+        let (symbol, revision, declarations) = match page {
+            ExactSymbolResult::Found {
+                symbol,
+                revision,
+                declarations,
+                ..
+            } => (symbol, revision, declarations),
+            ExactSymbolResult::Missing { .. } => {
+                return Ok(SymbolCandidatesResult::source_page(request, Vec::new()));
+            }
+            ExactSymbolResult::Unavailable { reason, .. } => {
+                return Ok(SymbolCandidatesResult::unavailable(request, reason));
+            }
         };
-        let uri = selected_source_address(&span, &revision, origin.as_ref())?;
-        if request.accepts_source(&uri) {
-            sources.push(source(request, &symbol, declaration, uri));
+        let origin = symbol.registry.clone().map(ReleaseOrigin::from);
+        for declaration in &declarations {
+            let Some(span) = declaration.span() else {
+                continue;
+            };
+            let uri = selected_source_address(&span, &revision, origin.as_ref())?;
+            if request.accepts_source(&uri) {
+                sources.push(source(request, &symbol, declaration, uri));
+            }
         }
+        found.get_or_insert(symbol);
     }
+    let Some(symbol) = found else {
+        return Ok(SymbolCandidatesResult::source_page(request, Vec::new()));
+    };
     let unbound = request.binding.as_ref().is_none_or(SymbolBinding::is_empty);
     if sources.is_empty() || !unbound {
         return Ok(SymbolCandidatesResult::unavailable(
