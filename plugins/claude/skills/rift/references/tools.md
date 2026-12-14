@@ -10,8 +10,8 @@ The server records missing source evidence and comparison bounds in its operator
 
 Parameters:
 
-- `from` - State before the change.
-- `to` - State after the change.
+- `from` - State before the change; omitted selectors use Source defaults.
+- `to` - State after the change; omitted selectors use Source defaults.
 
 ## edges
 

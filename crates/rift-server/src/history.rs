@@ -14,10 +14,10 @@ use rift_history_store::edges::{CoChangeTally, edge_commit};
 use rift_history_store::{StoreReader, StoreReads, StoredCommit};
 use rift_index::SymbolMatch;
 use rift_protocol::change::ChangeKind;
-use rift_protocol::configuration::{HISTORY_REVISIONS_MAX, HistoryConfiguration, HistoryStrategy};
+use rift_protocol::configuration::{HistoryConfiguration, HistoryStrategy};
 use rift_protocol::read::{
-    CO_CHANGE_COMMIT_DECLARATIONS_MAX, HistoryCommit, HistoryEdge, ProjectPath as WireProjectPath,
-    ReadWarning, RevisionId, SymbolFqdn, SymbolHistory,
+    HistoryCommit, HistoryEdge, ProjectPath as WireProjectPath, RevisionId, SymbolFqdn,
+    SymbolHistory,
 };
 use rift_protocol::revision::Revision;
 
@@ -64,27 +64,13 @@ impl StoredHistory {
         Arc::clone(&self.progress)
     }
 
-    /// The `history_store_filling` warning a commit search over `reads`
-    /// carries, or `None` when the store holds every commit the latest fill
-    /// selects and, under `everything`, the commit `HEAD` names in the
-    /// workspace at `root`.
-    ///
-    /// A store missing `HEAD`'s commit was planned against an older head, so
-    /// the read asks the history task to fill, as a lagging timeline does.
-    /// Before the task's first plan lands there is nothing to compare with,
-    /// and no warning.
+    /// Logs pending history work and requests a fill when the selected head is absent.
     ///
     /// # Errors
-    ///
-    /// Returns [`RiftError`] when `HEAD` does not resolve or the store cannot
-    /// be read.
-    pub(crate) fn filling(
-        &self,
-        reads: &StoreReads,
-        root: &Path,
-    ) -> Result<Option<ReadWarning>, RiftError> {
+    /// Returns the repository or store error when the selected head cannot be checked.
+    pub(crate) fn filling(&self, reads: &StoreReads, root: &Path) -> Result<(), RiftError> {
         let Some(counts) = self.progress.counts() else {
-            return Ok(None);
+            return Ok(());
         };
         let head_missing = match self.strategy {
             HistoryStrategy::Everything => {
@@ -97,7 +83,17 @@ impl StoredHistory {
         if head_missing {
             (self.lagging)();
         }
-        Ok(counts.filling_warning(head_missing))
+        if head_missing || counts.owed > 0 {
+            rift_tracing::warn!(
+                component = "history",
+                operation = "history.read",
+                analyzed = counts.analyzed(),
+                total = counts.total(),
+                head_missing,
+                "history store has pending commits"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -163,33 +159,6 @@ impl FillCounts {
     pub const fn total(self) -> u64 {
         self.total
     }
-
-    /// The warning these counts call for: one while the store lacks a
-    /// selected commit, or the served `HEAD` commit when `head_missing`.
-    fn filling_warning(self, head_missing: bool) -> Option<ReadWarning> {
-        let analyzed = self.analyzed();
-        let detail = match (head_missing, self.owed) {
-            (true, _) => format!(
-                "the history store has not analyzed the commit HEAD names yet, and holds \
-                 {analyzed} of the {} commits its latest fill selects, so a commit it has \
-                 not reached answers nothing; the fill runs in the background, and a later \
-                 search answers the rest",
-                self.total
-            ),
-            (false, 0) => return None,
-            (false, _) => format!(
-                "the history store holds {analyzed} of the {} commits its latest fill \
-                 selects, so a commit it has not reached answers nothing; the fill runs in \
-                 the background, and a later search answers the rest",
-                self.total
-            ),
-        };
-        Some(ReadWarning::HistoryStoreFilling {
-            analyzed,
-            total: self.total,
-            detail,
-        })
-    }
 }
 
 impl std::fmt::Debug for StoredHistory {
@@ -237,8 +206,6 @@ impl SymbolTimelines {
             Some(revision) => repository.resolve(&revision.0),
             None => repository.resolve("HEAD"),
         }?;
-        let revisions_max =
-            usize::try_from(history.max_revisions.min(HISTORY_REVISIONS_MAX)).unwrap_or(usize::MAX);
         let span = rift_tracing::debug_span!(
             "symbols",
             component = "index",
@@ -256,7 +223,7 @@ impl SymbolTimelines {
                 .capability("symbol history requires an attached contribution store")
                 .error()
         })?;
-        let source = StoredTimelines::open(stored, &start, revision.is_some(), revisions_max)?;
+        let source = StoredTimelines::open(stored, &start, revision.is_some())?;
         Ok(Self {
             _span: span,
             source,
@@ -269,9 +236,9 @@ impl SymbolTimelines {
     /// symbol's `co_changes` edges over every commit those timelines list. The history is
     /// complete when every merged timeline is.
     ///
-    /// Work is one timeline per distinct path, each under the `max_revisions` bound;
+    /// Work is one timeline per distinct path;
     /// `bindings` is the index's bounded page of the symbol's declarations. Co-change
-    /// reads at most [`CO_CHANGE_COMMIT_DECLARATIONS_MAX`] declarations past one per
+    /// reads at most [`256`] declarations past one per
     /// listed commit, using the owners captured by that comparison.
     ///
     /// # Errors
@@ -333,15 +300,13 @@ impl SymbolTimelines {
         });
         let mut tally = CoChangeTally::new(identity.clone());
         self.source.count_co_changes(&touched, &mut tally)?;
-        let (co_changes, co_changes_truncated) = tally.into_edges();
+        let co_changes = tally.into_edges();
         edges.extend(co_changes);
-        if !complete || co_changes_truncated.is_some() {
+        if !complete {
             rift_tracing::warn!(
                 component = "history",
                 operation = "history.read",
-                commits_past_bound = co_changes_truncated.map_or(0, |cut| cut.commits_past_bound),
-                symbols_past_bound = co_changes_truncated.map_or(0, |cut| cut.symbols_past_bound),
-                "selected history evidence or a history bound ended the timeline"
+                "selected history evidence ended the timeline"
             );
         }
         Ok(SymbolHistory {
@@ -389,7 +354,6 @@ struct StoredTimelines {
     reads: StoreReads,
     first_parent: bool,
     start: Option<String>,
-    revisions_max: usize,
 }
 
 impl StoredTimelines {
@@ -404,7 +368,6 @@ impl StoredTimelines {
         stored: &StoredHistory,
         served: &ResolvedRevision,
         revision_read: bool,
-        revisions_max: usize,
     ) -> Result<Self, RiftError> {
         let reads = stored.connect()?;
         let start = match (stored.strategy, revision_read) {
@@ -422,7 +385,6 @@ impl StoredTimelines {
             reads,
             first_parent: stored.strategy == HistoryStrategy::Everything,
             start,
-            revisions_max,
         })
     }
 
@@ -445,7 +407,7 @@ impl StoredTimelines {
         let mut path = matched.file.path().as_str().to_owned();
         let mut next = Some(start);
         let mut incomplete = false;
-        for _ in 0..self.revisions_max {
+        loop {
             let Some(id) = next else {
                 timeline.complete = !incomplete;
                 break;
@@ -534,9 +496,7 @@ impl StoredTimelines {
             return Ok(());
         }
         for commit in touched {
-            let owners = self
-                .reads
-                .changed_owners(commit, CO_CHANGE_COMMIT_DECLARATIONS_MAX + 1)?;
+            let owners = self.reads.changed_owners(commit)?;
             tally.count_commit(&owners);
         }
         Ok(())
@@ -723,11 +683,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn timeline_cut_by_the_revision_bound_is_incomplete() -> TestResult {
-        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    fn timeline_keeps_every_commit() -> TestResult {
         let (directory, service) = shared_path_fixture()?;
         let bounded = HistoryConfiguration {
-            max_revisions: 1,
             ..HistoryConfiguration::default()
         };
         let timeline = beacon_timeline(directory.path(), &service, &bounded)?;
@@ -737,9 +695,8 @@ pub(crate) mod tests {
                 .iter()
                 .filter(|edge| edge_commit(edge).is_some())
                 .count(),
-            1
+            2
         );
-        assert_operator_warning(&mut drain, "history.read");
         Ok(())
     }
 
@@ -897,11 +854,9 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A commit changing more declarations than the co-change bound ties the symbol to none
-    /// of them and is counted, while a narrow commit still ties the two it changed.
+    /// A sweeping introduction retains every contribution partner beside a later edit.
     #[test]
-    fn a_sweeping_commit_counts_toward_no_co_change_and_is_counted() -> TestResult {
-        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    fn a_sweeping_commit_keeps_every_co_change_partner() -> TestResult {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         rift_history::fixture::init(root);
@@ -909,7 +864,7 @@ pub(crate) mod tests {
             root.join("Cargo.toml"),
             "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\n[lib]\npath = \"lib.rs\"\n",
         )?;
-        let fillers = (0..CO_CHANGE_COMMIT_DECLARATIONS_MAX)
+        let fillers = (0..256)
             .map(|index| format!("pub fn filler_{index}() {{}}\n"))
             .collect::<Vec<_>>()
             .concat();
@@ -929,33 +884,14 @@ pub(crate) mod tests {
         let timeline = stored_timeline(root, &service, &history, &stored, "beacon")?;
 
         let partner = timeline_identity(&service, service.index().symbols("partner", 1)?[0])?;
-        assert_eq!(
-            edge_rows(&timeline),
-            [
-                "changed_in lib.rs".to_owned(),
-                "introduced_in lib.rs".to_owned(),
-                format!("co_changes {} 1", partner.as_str()),
-            ]
-        );
-        let records = drain.queued_records();
-        let fields = records
-            .iter()
-            .find(|record| record.operation() == "history.read" && record.level() == "warn")
-            .ok_or("history warning")?
-            .fields();
-        let fields: serde_json::Value = serde_json::from_str(fields)?;
-        let commits_past_bound: u64 = fields
-            .get("commits_past_bound")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("commits past bound")?
-            .parse()?;
-        let symbols_past_bound: u64 = fields
-            .get("symbols_past_bound")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("symbols past bound")?
-            .parse()?;
-        assert_eq!(commits_past_bound, 1);
-        assert_eq!(symbols_past_bound, 0);
+        let rows = edge_rows(&timeline);
+        assert_eq!(rows.len(), 264);
+        for number in 0..256 {
+            let name = format!("filler_{number}");
+            let symbol = timeline_identity(&service, service.index().symbols(&name, 1)?[0])?;
+            assert!(rows.contains(&format!("co_changes {symbol} 1")));
+        }
+        assert!(rows.contains(&format!("co_changes {} 2", partner.as_str())));
         Ok(())
     }
 
@@ -1100,12 +1036,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_stored_timeline_past_the_window_is_incomplete() -> TestResult {
-        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    fn a_stored_timeline_reaches_the_first_commit() -> TestResult {
         let (directory, service) = shared_path_fixture()?;
         let folder = tempfile::tempdir()?;
         let history = HistoryConfiguration {
-            max_revisions: 1,
             ..HistoryConfiguration::default()
         };
         let store = filled_store(directory.path(), folder.path(), &history)?;
@@ -1114,7 +1048,6 @@ pub(crate) mod tests {
         let timeline =
             stored_timeline(directory.path(), &service, &history, &stored, "beacon_one")?;
 
-        assert_operator_warning(&mut drain, "history.read");
         assert_eq!(edge_rows(&timeline)[0], "changed_in lib.rs");
         assert_eq!(
             timeline
@@ -1122,7 +1055,7 @@ pub(crate) mod tests {
                 .iter()
                 .filter(|edge| edge_commit(edge).is_some())
                 .count(),
-            1
+            2
         );
         Ok(())
     }
@@ -1326,13 +1259,11 @@ pub(crate) mod tests {
         let (everything, _) = stored(&store, HistoryStrategy::Everything);
         selective.progress().record_plan(2, 1);
         everything.progress().record_plan(2, 1);
-        let counts = selective.progress().counts().ok_or("a plan landed")?;
-
-        let warning = selective.filling(&selective.connect()?, unversioned.path())?;
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        selective.filling(&selective.connect()?, unversioned.path())?;
         let refused = everything.filling(&everything.connect()?, unversioned.path());
 
-        assert!(warning.is_some());
-        assert_eq!(warning, counts.filling_warning(false));
+        assert_operator_warning(&mut drain, "history.read");
         assert_eq!(lagged.load(Ordering::SeqCst), 0);
         assert!(refused.is_err(), "`everything` reads the commit HEAD names");
         let rendered = format!("{selective:?}");

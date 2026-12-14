@@ -21,10 +21,6 @@ const HASH_CUT: usize = 8;
 const SCORE_TOLERANCE: f64 = 1e-6;
 /// Label of the history section.
 const HISTORY_LABEL: &str = "history:";
-/// Line after the message of a cut commit.
-const MESSAGE_TRUNCATED_LINE: &str = "message truncated";
-/// Tail of the label of a cut path list.
-const PATHS_TRUNCATED_TAIL: &str = "+ paths | truncated";
 
 /// The tool whose answer the text states.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -582,7 +578,7 @@ fn commit_states(item: &Item<'_>, facts: &[&str], hit: &Value, at: &str) -> Resu
     commit_paths_states(item, commit, &at)
 }
 
-/// Checks the subject line, and the truncation line exactly when the message was cut.
+/// Checks the full subject line.
 fn commit_message_states(item: &Item<'_>, commit: &Value, at: &str) -> Result<(), String> {
     let message = text_at(commit, "/message").unwrap_or_default();
     let subject = visible(message.split('\n').next().unwrap_or_default());
@@ -592,18 +588,10 @@ fn commit_message_states(item: &Item<'_>, commit: &Value, at: &str) -> Result<()
             format!("no line equals the subject `{subject}`")
         })?;
     }
-    let cut = commit
-        .get("message_truncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    require(
-        item.has_line(MESSAGE_TRUNCATED_LINE) == cut,
-        &format!("{at}.message_truncated"),
-        || format!("`{MESSAGE_TRUNCATED_LINE}` must appear exactly when the flag is {cut}"),
-    )
+    Ok(())
 }
 
-/// Checks every path, and the cut label exactly when the paths were cut.
+/// Checks every changed path.
 fn commit_paths_states(item: &Item<'_>, commit: &Value, at: &str) -> Result<(), String> {
     let paths: Vec<&str> = commit
         .get("paths")
@@ -620,22 +608,7 @@ fn commit_paths_states(item: &Item<'_>, commit: &Value, at: &str) -> Result<(), 
             || format!("no line equals `{wanted}`"),
         )?;
     }
-    let cut = commit
-        .get("paths_truncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let label_written = item
-        .plain_lines()
-        .iter()
-        .any(|line| line.ends_with(PATHS_TRUNCATED_TAIL));
-    let label = format!("{}{PATHS_TRUNCATED_TAIL}", paths.len());
-    // The layout writes no paths block for an empty list, so a cut flag there states nothing.
-    let expected = cut && !paths.is_empty();
-    require(
-        label_written == expected && (!expected || item.has_line(&label)),
-        &format!("{at}.paths_truncated"),
-        || format!("`{label}` must appear exactly when the flag is {cut}"),
-    )
+    Ok(())
 }
 
 /// Checks one `symbols` hit against its lines.
@@ -759,11 +732,11 @@ mod tests {
                         "commit": {
                             "revision": "9c1d4e7a1b2c3d4e5f60",
                             "message": "Bound comparisons\n\nA body line",
-                            "message_truncated": true,
+
                             "author": { "name": "Alice", "email": "alice@example.com" },
                             "timestamp": "2026-09-22T14:03:00+02:00",
                             "paths": ["a.rs", "b.rs"],
-                            "paths_truncated": true
+
                         }
                     }
                 },
@@ -818,12 +791,10 @@ mod tests {
 \t\tBound comparisons
 
 \t\tA body line
-\t\tmessage truncated
 
-\t\t2+ paths | truncated
+\t\t2 paths:
 \t\t\ta.rs
 \t\t\tb.rs
-\t\t\t...
 
 \tat rift://symbol/local/~/rust/@file/src/m.rs#main
 
@@ -1687,13 +1658,13 @@ mod tests {
             &format!("{path}[0]"),
         )?;
         search_refusal(
-            "\t\t\t...\n\n\tat rift",
-            "\t\t\t...\n\t[3] x\n\n\tat rift",
+            "\t\t\tb.rs\n\n\tat rift",
+            "\t\t\tb.rs\n\t[3] x\n\n\tat rift",
             "[3]",
         )?;
         search_refusal(
-            "\t\t\t...\n\n\tat rift",
-            "\t\t\t...\n\tat rift",
+            "\t\t\tb.rs\n\n\tat rift",
+            "\t\t\tb.rs\n\tat rift",
             &format!("{path}[0]"),
         )
     }
@@ -1806,28 +1777,6 @@ mod tests {
             "$.results[1].hit.commit.message",
         )?;
         search_refusal("\t\t\tb.rs\n", "", "$.results[1].hit.commit.paths[1]")
-    }
-
-    #[test]
-    fn truncation_flags_state_their_lines_exactly() -> Result<(), String> {
-        let message = "$.results[1].hit.commit.message_truncated";
-        let paths = "$.results[1].hit.commit.paths_truncated";
-        search_refusal("\t\tmessage truncated\n", "", message)?;
-        search_refusal("2+ paths | truncated", "2 paths:", paths)?;
-        let clear = |pointer: &str| with(search_answer(), pointer, json!(false));
-        let failure = refused(
-            Tool::Search,
-            SEARCH_TEXT,
-            &clear("/results/1/hit/commit/message_truncated")?,
-        )?;
-        assert!(failure.contains(message), "{failure}");
-        let failure = refused(
-            Tool::Search,
-            SEARCH_TEXT,
-            &clear("/results/1/hit/commit/paths_truncated")?,
-        )?;
-        assert!(failure.contains(paths), "{failure}");
-        Ok(())
     }
 
     #[test]

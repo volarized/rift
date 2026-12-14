@@ -1115,7 +1115,6 @@ disable them:
 [providers.history]
 enabled = true
 strategy = "everything"
-max_revisions = 100
 batch_commits = 25
 batch_size = "1000000b"
 cpu_share = 0.25
@@ -1137,8 +1136,6 @@ background, and the configuration allows you to describe:
 - `releases` - tag names or tag patterns such as `v1.*`, at most 64, which `selective` requires and
   no other strategy accepts. A pattern that does not compile as a glob, such as the unclosed class
   `v[1`, is refused
-- `max_revisions` - how many revisions the store holds, 1 to 100000: commits under `everything`,
-  releases under `selective`
 - `batch_commits` - how many commits one store write holds, 1 to 10000
 - `batch_size` - how many parsed bytes one store write holds past its first commit, 1kb to 1gb
 - `cpu_share` - the share of one core the fill parses at, above 0.0 up to 1.0

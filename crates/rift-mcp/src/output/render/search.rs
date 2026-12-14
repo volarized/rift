@@ -14,8 +14,6 @@ use super::layout::{self, Lines, Page};
 use super::walk;
 use crate::output::text::{TextError, TextWriter};
 
-/// Text shown after the message of a commit that was cut.
-const MESSAGE_TRUNCATED: &str = "message truncated";
 /// Heading of a documentation hit whose block has none.
 const DOCUMENTATION_HEADING: &str = "documentation";
 /// Label of the newest retained revision that held a hit the served tree no longer holds.
@@ -295,11 +293,9 @@ fn commit_hit(
     let CommitHit {
         revision,
         message,
-        message_truncated,
         author,
         timestamp,
         paths,
-        paths_truncated,
     } = commit;
     let mut facts = Facts::default();
     facts.push_value(cut_hash(&revision.0));
@@ -313,10 +309,7 @@ fn commit_hit(
         lines.blank()?;
         lines.verbatim(0, body)?;
     }
-    if *message_truncated {
-        lines.line(0, MESSAGE_TRUNCATED)?;
-    }
-    path_lines(lines, paths, *paths_truncated)
+    path_lines(lines, paths)
 }
 
 /// The first line of a commit message, and the lines after the blank line that follows it.
@@ -330,27 +323,20 @@ fn split_message(message: &str) -> (&str, &str) {
 /// Writes the changed paths under a counted label. No paths write nothing.
 ///
 /// A truncated list says so in its label and ends with a line of dots.
-fn path_lines(
-    lines: &mut Lines<'_>,
-    paths: &[ProjectPath],
-    truncated: bool,
-) -> Result<(), TextError> {
+fn path_lines(lines: &mut Lines<'_>, paths: &[ProjectPath]) -> Result<(), TextError> {
     let count = paths.len();
     if count == 0 {
         return Ok(());
     }
     lines.blank()?;
-    let label = match (truncated, count) {
-        (true, _) => format!("{count}+ paths | truncated"),
-        (false, 1) => "1 path:".to_owned(),
-        (false, _) => format!("{count} paths:"),
+    let label = if count == 1 {
+        "1 path:".to_owned()
+    } else {
+        format!("{count} paths:")
     };
     lines.line(0, &label)?;
     for path in paths {
         lines.line(PATH_INDENT, &path.0)?;
-    }
-    if truncated {
-        lines.line(PATH_INDENT, "...")?;
     }
     Ok(())
 }

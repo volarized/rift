@@ -8,7 +8,6 @@ use rift_protocol::read::ProjectPath as WireProjectPath;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::read::results_truncation_warning;
 use rift_protocol::read::{ReadWarning, ResultOrder};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -667,7 +666,8 @@ fn change_orders_two_moved_declarations_of_one_symbol_before_paging() -> TestRes
 
     let limits = WorkspaceIndexLimits::default().with_read_bounds(64, 1)?;
     let answer = fixture.under(limits).baseline_to_head()?;
-    assert_eq!(starts(&answer.results), [0]);
+    assert_eq!(starts(&answer.results), [0, 17]);
+    assert_eq!(answer.pagination.total, 2);
     Ok(())
 }
 
@@ -894,22 +894,27 @@ fn change_compares_contributions_beside_many_nondeclaration_files() -> TestResul
     Ok(())
 }
 
-/// The result bound cuts a comparison's hit set the way it cuts every other
-/// search answer, and the answer names the bound it reached.
+/// Paging visits every change beyond the workspace result bound.
 #[test]
-fn change_stops_at_the_result_bound_and_warns() -> TestResult {
+fn change_pages_the_full_result_set() -> TestResult {
     let base = [("src/lib.rs", "pub fn kept() {}\n")];
     let head = [("src/added.rs", "pub fn first() {}\npub fn second() {}\n")];
     let limits = WorkspaceIndexLimits::new(64, 1_000_000, 262_144, 8, 1)?;
     let fixture = Fixture::revisions(&base, &head, &[])?.under(limits);
 
-    let answer = fixture.baseline_to_head()?;
-
-    assert_eq!(answer.results.len(), 1, "{answer:?}");
+    let mut all = Vec::new();
+    for number in 1..=2 {
+        let answer = fixture.search(&json!({"change":{"from":{"revision":"baseline"},"to":{"revision":"HEAD"}},"max_results":1,"page":number}))?;
+        assert_eq!(answer.pagination.total, 2);
+        assert_eq!(answer.results.len(), 1);
+        assert!(answer.warnings.is_empty(), "{answer:?}");
+        all.extend(changes(&answer));
+    }
     assert_eq!(
-        answer.warnings,
-        vec![results_truncation_warning(1)],
-        "{answer:?}"
+        all.iter()
+            .map(|row| row.0.as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from(["first", "second"])
     );
     Ok(())
 }
@@ -1362,7 +1367,11 @@ fn shared_comparison_distinguishes_head_cached_and_saved_contributions() -> Test
     ] {
         let answer = local_change(
             root.path(),
-            &ChangeParams { from, to },
+            &ChangeParams {
+                from,
+                to,
+                ..Default::default()
+            },
             &current,
             current.workspace_limits(),
         )?;
@@ -1407,6 +1416,7 @@ fn shared_comparison_detects_a_manifest_binding_change_without_source_edits() ->
                 ..Default::default()
             },
             to: LocalState::default(),
+            ..Default::default()
         },
         &current,
         current.workspace_limits(),
@@ -1460,6 +1470,7 @@ fn binding_dependents_follow_authored_module_routes_across_directories() -> Test
                 ..Default::default()
             },
             to: LocalState::default(),
+            ..Default::default()
         },
         &current,
         current.workspace_limits(),
@@ -1491,6 +1502,7 @@ fn uncovered_removal_emits_an_operator_warning() -> TestResult {
                 ..Default::default()
             },
             to: LocalState::default(),
+            ..Default::default()
         },
         &current,
         current.workspace_limits(),
@@ -1512,6 +1524,7 @@ fn distinct_repositories_never_pair_provider_local_references() -> TestResult {
     let answer = local_change(
         root.path(),
         &ChangeParams {
+            max_results: Some(100),
             from: LocalState {
                 revision: Some("HEAD".into()),
                 ..Default::default()
@@ -1521,6 +1534,7 @@ fn distinct_repositories_never_pair_provider_local_references() -> TestResult {
                 cached: true,
                 ..Default::default()
             },
+            ..Default::default()
         },
         &current,
         current.workspace_limits(),
@@ -1566,6 +1580,7 @@ fn local_tool_and_sparql_producer_expose_the_same_comparison() -> TestResult {
         &ChangeParams {
             from: selection.from.clone(),
             to: selection.to.clone(),
+            ..Default::default()
         },
         &current,
         current.workspace_limits(),
@@ -1610,6 +1625,7 @@ fn shared_comparison_pairs_a_cached_rename_by_blob_identity() -> TestResult {
                 cached: true,
                 ..Default::default()
             },
+            ..Default::default()
         },
         &current,
         current.workspace_limits(),
@@ -1646,11 +1662,13 @@ fn each_project_resolves_its_own_saved_repository() -> TestResult {
     let answer = local_change(
         root.path(),
         &ChangeParams {
+            max_results: Some(100),
             from: LocalState::default(),
             to: LocalState {
                 project: Some("other".into()),
                 ..Default::default()
             },
+            ..Default::default()
         },
         &current,
         current.workspace_limits(),
@@ -1703,6 +1721,7 @@ fn submodule_sides_keep_distinct_repository_and_source_identities() -> TestResul
         let answer = local_change(
             root.path(),
             &ChangeParams {
+                max_results: Some(100),
                 from: LocalState {
                     revision: Some("HEAD".into()),
                     submodule: Some("first".into()),
@@ -1714,6 +1733,7 @@ fn submodule_sides_keep_distinct_repository_and_source_identities() -> TestResul
                     submodule: Some("second".into()),
                     ..Default::default()
                 },
+                ..Default::default()
             },
             &current,
             current.workspace_limits(),
@@ -1797,6 +1817,7 @@ fn each_worktree_profile_keeps_a_reusable_source_selection() -> TestResult {
         &ChangeParams {
             from,
             to: to.clone(),
+            ..Default::default()
         },
         &current,
         current.workspace_limits(),
@@ -1908,6 +1929,7 @@ fn a_conflicted_cached_path_leaves_other_path_additions_complete() -> TestResult
                 cached: true,
                 ..Default::default()
             },
+            ..Default::default()
         },
         &current,
         current.workspace_limits(),
@@ -1928,9 +1950,9 @@ fn assert_operator_warning(drain: &mut rift_tracing::LogDrain, operation: &str) 
     );
 }
 
-/// Unestablished removals leave room for established additions at the result bound.
+/// Paging established additions keeps uncertain removals out of every page.
 #[test]
-fn uncertain_changes_do_not_consume_the_local_result_bound() -> TestResult {
+fn uncertain_changes_do_not_consume_a_result_page() -> TestResult {
     let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
     let fixture = Fixture::revisions(
         &[("a.rs", "pub fn before() {}\n")],
@@ -1946,6 +1968,7 @@ fn uncertain_changes_do_not_consume_the_local_result_bound() -> TestResult {
     let answer = local_change(
         fixture.directory.path(),
         &ChangeParams {
+            max_results: Some(1),
             from: LocalState {
                 revision: Some("baseline".into()),
                 ..Default::default()
@@ -1954,6 +1977,7 @@ fn uncertain_changes_do_not_consume_the_local_result_bound() -> TestResult {
                 revision: Some("HEAD".into()),
                 ..Default::default()
             },
+            ..Default::default()
         },
         &current,
         limits,
@@ -1964,14 +1988,9 @@ fn uncertain_changes_do_not_consume_the_local_result_bound() -> TestResult {
         changed_path(&serde_json::to_value(&answer.changes[0].after)?),
         Some("z.rs".to_owned())
     );
-    let records = drain.queued_records();
-    assert!(
-        records
-            .iter()
-            .any(|record| record.operation() == "change.compare"
-                && record.message() == "contribution changes exceeded the result bound"),
-        "{records:?}"
-    );
+    assert_eq!(answer.pagination.total, 2);
+    assert_eq!(answer.pagination.pages, 2);
+    assert_operator_warning(&mut drain, "change.compare");
     Ok(())
 }
 
@@ -2070,7 +2089,11 @@ fn change_identities_round_trip_project_worktree_profile_and_git_states() -> Tes
     ] {
         let answer = local_change(
             root.path(),
-            &ChangeParams { from, to },
+            &ChangeParams {
+                from,
+                to,
+                ..Default::default()
+            },
             &current,
             current.workspace_limits(),
         )?;
@@ -2142,6 +2165,7 @@ fn deleted_module_declarations_rebind_unchanged_sources_on_both_committed_sides(
                 revision: Some("HEAD".into()),
                 ..Default::default()
             },
+            ..Default::default()
         },
         &current,
         current.workspace_limits(),
@@ -2183,6 +2207,7 @@ fn changed_package_metadata_rebinds_unchanged_committed_typescript() -> TestResu
                 revision: Some("HEAD".into()),
                 ..Default::default()
             },
+            ..Default::default()
         },
         &current,
         current.workspace_limits(),
@@ -2218,12 +2243,7 @@ fn history_compares_binding_dependents_of_a_changed_cargo_manifest() -> TestResu
     let repository = Repository::open(fixture.directory.path())?;
     let before = repository.resolve("baseline")?;
     let after = repository.resolve("HEAD")?;
-    let blobs = repository.changed_blobs(
-        Some(&before),
-        &after,
-        &|_| true,
-        fixture.limits.revision_tree_entries_max(),
-    )?;
+    let blobs = repository.changed_blobs(Some(&before), &after, &|_| true)?;
     let (changes, covered, _) = committed_changes(
         fixture.directory.path(),
         (Some(&before), &after, blobs.blobs()),
@@ -2237,5 +2257,44 @@ fn history_compares_binding_dependents_of_a_changed_cargo_manifest() -> TestResu
     )?;
     assert!(covered);
     assert!(changes.iter().any(|change| matches!((&change.before, &change.after), (Some(before), Some(after)) if before != after && before.to_string().contains("beacon") && after.to_string().contains("beacon"))));
+    Ok(())
+}
+
+/// The tool pages every established contribution from the selected repository states.
+#[test]
+fn local_change_pages_the_full_comparison() -> TestResult {
+    let fixture = Fixture::revisions(
+        &[("lib.rs", "pub fn kept() {}\n")],
+        &[("added.rs", "pub fn first() {}\npub fn second() {}\n")],
+        &[],
+    )?;
+    let root = fixture.directory.path();
+    let current = ReadService::build(
+        root,
+        fixture.limits,
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+        HistoryConfiguration::default(),
+    )?;
+    let mut sources = std::collections::BTreeSet::new();
+    for number in 1..=2 {
+        let params = serde_json::from_value(
+            json!({"from":{"revision":"baseline"},"to":{"revision":"HEAD"},"max_results":1,"page":number}),
+        )?;
+        let answer = local_change(root, &params, &current, fixture.limits)?;
+        assert_eq!(answer.pagination.total, 2);
+        assert_eq!(answer.pagination.pages, 2);
+        assert_eq!(answer.changes.len(), 1);
+        assert_eq!(answer.changes[0].kind, ChangeKind::Added);
+        sources.insert(
+            answer.changes[0]
+                .after
+                .as_ref()
+                .ok_or("added source")?
+                .source
+                .to_string(),
+        );
+    }
+    assert_eq!(sources.len(), 2);
     Ok(())
 }

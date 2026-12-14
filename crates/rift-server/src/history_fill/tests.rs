@@ -41,16 +41,14 @@ fn analysis(root: &Path, history: &HistoryConfiguration) -> TestResult<HistoryAn
     Ok(analysis)
 }
 
-fn everything(max_revisions: u64) -> HistoryConfiguration {
+fn everything() -> HistoryConfiguration {
     HistoryConfiguration {
-        max_revisions,
         ..HistoryConfiguration::default()
     }
 }
 
-fn selective(max_revisions: u64, releases: &[&str]) -> HistoryConfiguration {
+fn selective(releases: &[&str]) -> HistoryConfiguration {
     HistoryConfiguration {
-        max_revisions,
         strategy: HistoryStrategy::Selective,
         releases: releases
             .iter()
@@ -107,7 +105,7 @@ fn rev(root: &Path, spelling: &str) -> TestResult<String> {
 fn a_plan_selects_the_window_newest_first_with_each_first_parent() -> TestResult {
     let directory = three_commits()?;
     let root = directory.path();
-    let analysis = analysis(root, &everything(2))?;
+    let analysis = analysis(root, &everything())?;
 
     let plan = analysis.plan(&HashMap::new())?;
 
@@ -116,7 +114,14 @@ fn a_plan_selects_the_window_newest_first_with_each_first_parent() -> TestResult
         .iter()
         .map(|pending| pending.revision().commit_id())
         .collect();
-    assert_eq!(pending, [rev(root, "HEAD")?, rev(root, "HEAD~1")?]);
+    assert_eq!(
+        pending,
+        [
+            rev(root, "HEAD")?,
+            rev(root, "HEAD~1")?,
+            rev(root, "HEAD~2")?
+        ]
+    );
     assert_eq!(
         plan.pending()[1].held(),
         HeldCommit {
@@ -125,7 +130,7 @@ fn a_plan_selects_the_window_newest_first_with_each_first_parent() -> TestResult
         },
         "the oldest windowed commit is still compared with its parent"
     );
-    assert_eq!(plan.keep().len(), 2);
+    assert_eq!(plan.keep().len(), 3);
     Ok(())
 }
 
@@ -133,7 +138,7 @@ fn a_plan_selects_the_window_newest_first_with_each_first_parent() -> TestResult
 fn a_plan_owes_nothing_for_a_commit_held_under_the_same_base() -> TestResult {
     let directory = three_commits()?;
     let root = directory.path();
-    let analysis = analysis(root, &everything(10))?;
+    let analysis = analysis(root, &everything())?;
     let first = analysis.plan(&HashMap::new())?;
     let mut stored: HashMap<String, HeldCommit> = first
         .pending()
@@ -166,7 +171,7 @@ fn a_plan_owes_nothing_for_a_commit_held_under_the_same_base() -> TestResult {
 }
 
 #[test]
-fn the_default_branch_window_is_bounded_and_shared_with_linked_worktrees() -> TestResult {
+fn the_default_branch_history_is_shared_with_linked_worktrees() -> TestResult {
     let directory = three_commits()?;
     let root = directory.path();
     let others = tempfile::tempdir()?;
@@ -188,27 +193,35 @@ fn the_default_branch_window_is_bounded_and_shared_with_linked_worktrees() -> Te
     let default = rev(root, "HEAD")?;
     let side = rev(&linked, "HEAD")?;
     for checkout in [root, linked.as_path()] {
-        let plan = analysis(checkout, &everything(1))?.plan(&HashMap::new())?;
+        let plan = analysis(checkout, &everything())?.plan(&HashMap::new())?;
         let pending: Vec<_> = plan
             .pending()
             .iter()
             .map(|change| change.revision().commit_id())
             .collect();
-        assert_eq!(pending, [default.clone(), side.clone()]);
-        assert_eq!(plan.keep().len(), 2);
+        assert_eq!(
+            pending,
+            [
+                default.clone(),
+                rev(root, "HEAD~1")?,
+                rev(root, "HEAD~2")?,
+                side.clone()
+            ]
+        );
+        assert_eq!(plan.keep().len(), 4);
     }
     git(
         root,
         &["worktree", "remove", linked.to_str().expect("linked path")],
     );
-    let plan = analysis(root, &everything(1))?.plan(&HashMap::new())?;
-    assert_eq!(plan.keep().len(), 1);
+    let plan = analysis(root, &everything())?.plan(&HashMap::new())?;
+    assert_eq!(plan.keep().len(), 3);
     assert!(plan.keep().contains(&default));
     Ok(())
 }
 
 #[test]
-fn a_selection_bound_keeps_the_first_selected_commits_across_worktrees() -> TestResult {
+fn a_plan_keeps_every_selected_commit_across_worktrees() -> TestResult {
     let directory = three_commits()?;
     let root = directory.path();
     let others = tempfile::tempdir()?;
@@ -230,20 +243,14 @@ fn a_selection_bound_keeps_the_first_selected_commits_across_worktrees() -> Test
     let default = rev(root, "HEAD")?;
     let parent = rev(root, "HEAD~1")?;
     let side = rev(&linked, "HEAD")?;
-    let selected = |bound| -> TestResult<(Vec<String>, usize)> {
-        let plan = analysis(root, &everything(2))?
-            .with_selection_bound(bound)
-            .plan(&HashMap::new())?;
-        let pending = plan
-            .pending()
-            .iter()
-            .map(|change| change.revision().commit_id())
-            .collect();
-        Ok((pending, plan.keep().len()))
-    };
-    assert_eq!(selected(1)?, (vec![default.clone()], 1));
-    assert_eq!(selected(2)?, (vec![default.clone(), parent.clone()], 2));
-    assert_eq!(selected(10)?, (vec![default, parent, side], 3));
+    let plan = analysis(root, &everything())?.plan(&HashMap::new())?;
+    let pending = plan
+        .pending()
+        .iter()
+        .map(|change| change.revision().commit_id())
+        .collect::<Vec<_>>();
+    assert_eq!(pending, vec![default, parent, rev(root, "HEAD~2")?, side]);
+    assert_eq!(plan.keep().len(), 4);
     Ok(())
 }
 
@@ -257,7 +264,7 @@ fn a_selective_plan_keeps_the_newest_releases_in_version_order() -> TestResult {
     git(root, &["tag", "v0.0.x", "HEAD~1"]);
     git(root, &["tag", "other-1.0.0", "HEAD~1"]);
 
-    let plan = analysis(root, &selective(2, &["v0.0.*"]))?.plan(&HashMap::new())?;
+    let plan = analysis(root, &selective(&["v0.0.*"]))?.plan(&HashMap::new())?;
 
     let pending: Vec<(String, HeldCommit)> = plan
         .pending()
@@ -277,6 +284,13 @@ fn a_selective_plan_keeps_the_newest_releases_in_version_order() -> TestResult {
             (
                 rev(root, "HEAD~1")?,
                 HeldCommit {
+                    base: Some(rev(root, "HEAD~2")?),
+                    boundary: false
+                }
+            ),
+            (
+                rev(root, "HEAD~2")?,
+                HeldCommit {
                     base: None,
                     boundary: true
                 }
@@ -284,7 +298,6 @@ fn a_selective_plan_keeps_the_newest_releases_in_version_order() -> TestResult {
         ],
         "v0.0.10 follows v0.0.9 in version order, and the oldest kept release is compared with nothing"
     );
-    assert_eq!(plan.releases_past_bound(), 1);
     let unversioned: Vec<(&str, &str)> = plan
         .unversioned()
         .iter()
@@ -298,7 +311,7 @@ fn a_selective_plan_keeps_the_newest_releases_in_version_order() -> TestResult {
 fn a_release_pattern_that_is_no_glob_refuses_the_analysis() -> TestResult {
     let directory = three_commits()?;
 
-    let refused = analysis(directory.path(), &selective(2, &["v[0"]))
+    let refused = analysis(directory.path(), &selective(&["v[0"]))
         .err()
         .ok_or("an unclosed class is no tag pattern")?;
 
@@ -364,7 +377,7 @@ fn rust_changes(
 #[test]
 fn an_analyzed_commit_compares_each_contribution_and_pairs_renamed_paths() -> TestResult {
     let directory = three_commits()?;
-    let analysis = analysis(directory.path(), &everything(10))?;
+    let analysis = analysis(directory.path(), &everything())?;
     let plan = analysis.plan(&HashMap::new())?;
     let head = analysis
         .analyze(&plan.pending()[0], &|| false)?
@@ -427,7 +440,7 @@ fn a_commit_records_one_change_for_every_declaration_of_a_name() -> TestResult {
         "#[cfg(unix)]\npub fn tick() { 1; }\n#[cfg(windows)]\npub fn tick() { 3; }\n",
     )?;
     commit_all(root, "edit the second contribution");
-    let record = head_record(&analysis(root, &everything(10))?)?;
+    let record = head_record(&analysis(root, &everything())?)?;
     let changed = rust_changes(&record);
     assert_eq!(changed.len(), 1);
     assert_eq!(changed[0].change.kind, ChangeKind::Modified);
@@ -438,7 +451,7 @@ fn a_commit_records_one_change_for_every_declaration_of_a_name() -> TestResult {
 #[test]
 fn an_analysis_asked_to_stop_answers_nothing() -> TestResult {
     let directory = three_commits()?;
-    let analysis = analysis(directory.path(), &everything(10))?;
+    let analysis = analysis(directory.path(), &everything())?;
     assert!(
         analysis
             .analyze(&analysis.plan(&HashMap::new())?.pending()[0], &|| true)?
@@ -451,7 +464,7 @@ fn an_analysis_asked_to_stop_answers_nothing() -> TestResult {
 fn a_release_compared_with_nothing_writes_its_facts_alone() -> TestResult {
     let directory = three_commits()?;
     git(directory.path(), &["tag", "v1.0.0", "HEAD"]);
-    let record = head_record(&analysis(directory.path(), &selective(10, &["v*"]))?)?;
+    let record = head_record(&analysis(directory.path(), &selective(&["v*"]))?)?;
     assert!(record.boundary);
     assert!(record.contributions.is_empty());
     Ok(())
@@ -483,7 +496,7 @@ fn bounded_source(
     commit_all(root, "grow source");
     let analysis = HistoryAnalysis::open(
         root,
-        &everything(10),
+        &everything(),
         (
             &SourceVisibility::default(),
             &TextFileInclusion::default(),
@@ -563,7 +576,7 @@ fn a_declaration_moved_unchanged_into_a_new_file_pairs_one_to_one() -> TestResul
         "src/to.rs",
         "pub fn travelled() { let x = 1; }\npub fn arrived() {}\n",
     )])?;
-    let record = head_record(&analysis(directory.path(), &everything(10))?)?;
+    let record = head_record(&analysis(directory.path(), &everything())?)?;
     assert!(rust_changes(&record).iter().any(|row| {
         row.change.kind == ChangeKind::Modified
             && row
@@ -591,7 +604,7 @@ fn an_ambiguous_move_keeps_each_unpaired_contribution_incomplete() -> TestResult
     write(root, "one.rs", "pub fn travelled() {}\n")?;
     write(root, "two.rs", "pub fn travelled() {}\n")?;
     commit_all(root, "place competing declarations");
-    let analysis = analysis(root, &everything(10))?;
+    let analysis = analysis(root, &everything())?;
     let plan = analysis.plan(&HashMap::new())?;
     let analyzed = analysis
         .analyze(&plan.pending()[0], &|| false)?
@@ -612,7 +625,7 @@ fn a_commit_changing_a_lockfile_writes_no_row_for_it() -> TestResult {
     let root = directory.path();
     write(root, "package-lock.json", "{}\n")?;
     commit_all(root, "lock dependencies");
-    let record = head_record(&analysis(root, &everything(10))?)?;
+    let record = head_record(&analysis(root, &everything())?)?;
     assert!(record.contributions.iter().all(|row| {
         row.change
             .after
@@ -624,23 +637,15 @@ fn a_commit_changing_a_lockfile_writes_no_row_for_it() -> TestResult {
 }
 
 #[test]
-fn a_commit_changing_more_paths_than_the_bound_is_refused() -> TestResult {
+fn a_commit_keeps_every_changed_path() -> TestResult {
     let directory = three_commits()?;
     rift_history::fixture::commit_wide_folder(directory.path(), 3, "refs/heads/main");
-    let analysis = analysis(directory.path(), &everything(1))?.with_collection_bounds(2, 1)?;
+    let analysis = analysis(directory.path(), &everything())?;
     let plan = analysis.plan(&HashMap::new())?;
-    let error = analysis
-        .analyze(&plan.pending()[0], &|| false)
-        .expect_err("three changed paths exceed the configured two-path bound");
-    assert_eq!(
-        error.slug(),
-        rift_error::errors::history::tree_too_large::SLUG
-    );
-    assert!(
-        error
-            .context()
-            .any(|(key, value)| key == "entries_max" && value == "2")
-    );
+    let record = analysis
+        .analyze(&plan.pending()[0], &|| false)?
+        .ok_or("analyzed commit")?;
+    assert_eq!(record.record().paths.len(), 3);
     Ok(())
 }
 
@@ -648,7 +653,7 @@ fn a_commit_changing_more_paths_than_the_bound_is_refused() -> TestResult {
 fn a_committed_path_the_project_contract_forbids_is_changed_with_no_declaration() -> TestResult {
     let directory = three_commits()?;
     rift_history::fixture::commit_raw_path(directory.path(), b"src\\evil.rs", "refs/heads/main");
-    assert!(head_record(&analysis(directory.path(), &everything(1))?).is_err());
+    assert!(head_record(&analysis(directory.path(), &everything())?).is_err());
     Ok(())
 }
 
@@ -666,7 +671,7 @@ fn a_file_a_symbolic_link_replaced_removes_its_declarations() -> TestResult {
     write(root, "target.rs", "pub fn target() {}\n")?;
     commit_all(root, "introduce beacon");
     rift_history::fixture::commit_symlink_in_place(root, "lib.rs", "target.rs", "refs/heads/main");
-    let record = head_record(&analysis(root, &everything(1))?)?;
+    let record = head_record(&analysis(root, &everything())?)?;
     assert!(!record.complete);
     Ok(())
 }
@@ -675,7 +680,7 @@ fn a_file_a_symbolic_link_replaced_removes_its_declarations() -> TestResult {
 fn a_changed_blob_the_object_store_cannot_read_refuses_the_analysis() -> TestResult {
     let directory = three_commits()?;
     rift_history::fixture::commit_missing_blob(directory.path(), "lost.rs", "refs/heads/main");
-    assert!(head_record(&analysis(directory.path(), &everything(1))?).is_err());
+    assert!(head_record(&analysis(directory.path(), &everything())?).is_err());
     Ok(())
 }
 
@@ -684,7 +689,7 @@ fn a_changed_blob_that_is_not_utf8_keeps_coverage_incomplete() -> TestResult {
     let directory = three_commits()?;
     fs::write(directory.path().join("src/binary.rs"), [0xff, 0xfe, 0xfd])?;
     commit_all(directory.path(), "add binary source");
-    let record = head_record(&analysis(directory.path(), &everything(1))?)?;
+    let record = head_record(&analysis(directory.path(), &everything())?)?;
     assert!(!record.boundary);
     assert!(!record.complete);
     assert!(
@@ -702,7 +707,7 @@ fn declarations_moved_out_of_one_file_into_two_pair_in_new_path_order() -> TestR
         ("src/one.rs", "pub fn travelled() { let x = 1; }\n"),
         ("src/two.rs", "pub fn stays() {}\n"),
     ])?;
-    let record = head_record(&analysis(directory.path(), &everything(10))?)?;
+    let record = head_record(&analysis(directory.path(), &everything())?)?;
     assert!(
         rust_changes(&record)
             .iter()
@@ -731,7 +736,7 @@ fn changed_blob_analysis_keeps_coverage_and_byte_charges_per_path() -> TestResul
     commit_all(root, "capture repository");
     write(root, "lib.rs", "pub fn beacon() -> u8 { 2 }\n")?;
     commit_all(root, "edit one source");
-    let collector = analysis(root, &everything(10))?;
+    let collector = analysis(root, &everything())?;
     let plan = collector.plan(&HashMap::new())?;
     let analyzed = collector
         .analyze(&plan.pending()[0], &|| false)?
@@ -756,7 +761,7 @@ fn changed_blob_analysis_keeps_coverage_and_byte_charges_per_path() -> TestResul
         "pub fn beacon() -> u8 { 2 }\npub fn added() {}\n",
     )?;
     commit_all(root, "add source beside unreadable bytes");
-    let record = head_record(&analysis(root, &everything(10))?)?;
+    let record = head_record(&analysis(root, &everything())?)?;
     assert!(!record.complete);
     assert!(!record.boundary);
     assert!(

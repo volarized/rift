@@ -95,15 +95,11 @@ fn a_comparison_over_lfs_paths_starts_no_driver_and_stores_nothing() {
     let repository = Repository::open(root).expect("repository");
     let head = repository.resolve("HEAD").expect("head");
     let files = repository
-        .tree_files(
-            &head,
-            &|path| {
-                Path::new(path)
-                    .extension()
-                    .is_some_and(|extension| extension == "bin")
-            },
-            16,
-        )
+        .tree_files(&head, &|path| {
+            Path::new(path)
+                .extension()
+                .is_some_and(|extension| extension == "bin")
+        })
         .expect("files");
     let mut forms = repository.working_forms().expect("working forms");
     for file in &files {
@@ -152,7 +148,7 @@ fn the_base_side_converts_built_in_filters_and_runs_no_driver() {
     let head = repository.resolve("HEAD").expect("head");
 
     let files = repository
-        .tree_files(&head, &|path| path != ".gitattributes", 16)
+        .tree_files(&head, &|path| path != ".gitattributes")
         .expect("files");
     let mut converter = repository.working_forms().expect("working forms");
     let forms: Vec<WorkingForm> = files
@@ -184,7 +180,7 @@ fn a_working_form_past_the_byte_bound_refuses_the_blob() {
     commit_all(root, "base");
     let repository = Repository::open(root).expect("repository");
     let head = repository.resolve("HEAD").expect("head");
-    let files = repository.tree_files(&head, &|_| true, 16).expect("files");
+    let files = repository.tree_files(&head, &|_| true).expect("files");
     let mut converter = repository.working_forms().expect("working forms");
 
     let error = converter
@@ -263,7 +259,7 @@ fn a_boolean_working_tree_encoding_refuses_conversion_with_its_attribute_detail(
         fs::write(root.join(".gitattributes"), format!("*.rs {attribute}\n")).expect("attributes");
         let repository = Repository::open(root).expect("repository");
         let head = repository.resolve("HEAD").expect("head");
-        let files = repository.tree_files(&head, &|_| true, 16).expect("files");
+        let files = repository.tree_files(&head, &|_| true).expect("files");
         let mut converter = repository.working_forms().expect("working forms");
         let error = converter
             .form(&files[0], 1024)
@@ -306,7 +302,7 @@ fn a_workspace_below_the_repository_root_reads_its_own_paths() {
         let repository = Repository::open(&root.join("sub")).expect("repository");
         let base = repository.resolve("HEAD").expect("base");
 
-        let files = repository.tree_files(&base, &|_| true, 16).expect("files");
+        let files = repository.tree_files(&base, &|_| true).expect("files");
         let mut forms = repository.working_forms().expect("working forms");
         let form = forms.form(&files[0], 1024).expect("working form");
 

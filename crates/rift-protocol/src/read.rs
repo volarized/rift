@@ -108,11 +108,11 @@ pub(crate) const LANGUAGE_IDENTITY_BYTES_MAX: usize = LANGUAGE_WORD_BYTES_MAX * 
 // `search` so this module stays below its size bound; re-exporting them here keeps every
 // existing `rift_protocol::read::SearchParams`-style path resolving.
 pub use crate::search::{
-    COMMIT_MESSAGE_BYTES_MAX, COMMIT_PATHS_MAX, CommitHit, GraphHop, HopDirection, MatchedField,
-    PathPattern, PathPatternViolation, PathSelector, ResultOrder, SEARCH_PATTERN_CHARS_MAX,
-    SEARCH_TRAVERSAL_DEPTH_DEFAULT, SEARCH_TRAVERSAL_DEPTH_MAX, SEARCH_TRAVERSAL_DEPTH_MIN,
-    SEARCH_TRAVERSAL_KINDS_MAX, SearchHit, SearchHitTarget, SearchInclude, SearchParams,
-    SearchParamsTarget, SearchResult, SearchTraversal, TraversalDirection,
+    CommitHit, GraphHop, HopDirection, MatchedField, PathPattern, PathPatternViolation,
+    PathSelector, ResultOrder, SEARCH_PATTERN_CHARS_MAX, SEARCH_TRAVERSAL_DEPTH_DEFAULT,
+    SEARCH_TRAVERSAL_DEPTH_MAX, SEARCH_TRAVERSAL_DEPTH_MIN, SEARCH_TRAVERSAL_KINDS_MAX, SearchHit,
+    SearchHitTarget, SearchInclude, SearchParams, SearchParamsTarget, SearchResult,
+    SearchTraversal, TraversalDirection,
 };
 // Diagnostic-family models (`Diagnostic`, its context, and their neighbors) live in
 // `diagnostic` so this module stays below its size bound; re-exporting them here keeps every
@@ -1682,29 +1682,6 @@ pub enum ReadWarning {
         #[schemars(length(max = 4096))]
         detail: String,
     },
-    /// The history store the server fills in the background has not analyzed every commit
-    /// `[providers.history]` selects, so a commit search answers from the `analyzed` ones
-    /// alone and a commit the store has not reached answers nothing. The fill runs newest
-    /// first and continues without a request; a later search answers the rest.
-    HistoryStoreFilling {
-        /// Commits the history store holds of the ones its latest fill selects.
-        analyzed: u64,
-        /// Commits the history store's latest fill selects.
-        total: u64,
-        /// Why the warning was raised - prose for a reader; nothing keys on it.
-        #[schemars(length(max = 4096))]
-        detail: String,
-    },
-    /// The comparison reached `paths_max` changed paths and stopped there, so declarations
-    /// in the changed paths past it are missing from this answer. Narrow the comparison
-    /// with `paths`, or name two sides that differ in fewer files.
-    ChangeTruncated {
-        /// Changed paths the comparison stopped at, equal to the bound it reached.
-        paths_max: u64,
-        /// Why the warning was raised - prose for a reader; nothing keys on it.
-        #[schemars(length(max = 4096))]
-        detail: String,
-    },
     /// Global access is disabled under `[global] enabled = false`, so the answer carries no
     /// package facts.
     GlobalAccessDisabled,
@@ -2707,20 +2684,11 @@ pub enum SymbolKind {
     Generator,
 }
 
-/// Most declarations one commit may change and still count toward co-change edges. A commit
-/// changing more of them, such as a sweeping rename, counts toward none.
-/// The server records the bound in its operator logs.
-pub const CO_CHANGE_COMMIT_DECLARATIONS_MAX: usize = 256;
-
-/// Most `co_changes` edges one symbol history answers. The symbols changed in the most shared
-/// commits come first; the server records the bound in its operator logs.
-pub const CO_CHANGE_SYMBOLS_MAX: usize = 32;
-
 /// One symbol's history as edges from the symbol to the points that touched it. A project
 /// symbol's history names commits and the symbols changed beside it: it follows first
 /// parents from the served revision, or the selected releases in version order, through the
 /// commits the history store holds, and follows the declaration's file across a rename that
-/// kept its bytes. It is bounded by `[providers.history] max_revisions` and by a shallow
+/// kept its bytes. It stops at a shallow
 /// clone's boundary. A package or runtime symbol's history names the collected releases of
 /// its namespace that introduced, changed, or removed its declaration, and carries only release
 /// edges.
@@ -3797,19 +3765,6 @@ mod tests {
     fn every_tier_warning_round_trips_under_its_code_tag() {
         let cases = [
             (
-                ReadWarning::HistoryStoreFilling {
-                    analyzed: 40,
-                    total: 100,
-                    detail: "the history store has analyzed 40 of 100 commits".to_owned(),
-                },
-                json!({
-                    "code": "history_store_filling",
-                    "analyzed": 40,
-                    "total": 100,
-                    "detail": "the history store has analyzed 40 of 100 commits",
-                }),
-            ),
-            (
                 ReadWarning::LexicalRankingUnavailable {
                     detail: "the full-text index did not open".to_owned(),
                 },
@@ -4212,7 +4167,6 @@ mod tests {
             "package_unavailable",
             "package_context_degraded",
             "edge_coverage_missing",
-            "history_store_filling",
         ] {
             assert!(
                 codes.contains(&json!({ "const": code, "type": "string" })),

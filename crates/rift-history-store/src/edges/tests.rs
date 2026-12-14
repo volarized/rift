@@ -74,7 +74,7 @@ fn a_tally_counts_each_bound_partner_once_per_commit_and_skips_itself() {
     let first = [key("a.rs", "a"), key("b.rs", "b"), key("b.rs", "b")];
     tally.count_commit(&first);
     tally.count_commit(&[key("b.rs", "b"), key("c.rs", "c")]);
-    let (edges, truncation) = tally.into_edges();
+    let edges = tally.into_edges();
     assert_eq!(
         edges,
         [
@@ -89,35 +89,22 @@ fn a_tally_counts_each_bound_partner_once_per_commit_and_skips_itself() {
         ],
         "most shared commits first; the symbol itself and unbound keys count toward nothing"
     );
-    assert_eq!(truncation, None);
 }
 
 #[test]
-fn a_commit_at_the_declaration_bound_counts_and_one_past_it_does_not() {
+fn a_sweeping_commit_keeps_every_partner() {
     let mut tally = CoChangeTally::new(symbol("a"));
-    tally.count_commit(&keys("at", CO_CHANGE_COMMIT_DECLARATIONS_MAX));
-    tally.count_commit(&keys("past", CO_CHANGE_COMMIT_DECLARATIONS_MAX + 1));
-    let (edges, truncation) = tally.into_edges();
-    assert_eq!(edges.len(), CO_CHANGE_SYMBOLS_MAX);
-    assert_eq!(
-        truncation,
-        Some(CoChangeTruncation {
-            commits_past_bound: 1,
-            symbols_past_bound: u64::try_from(
-                CO_CHANGE_COMMIT_DECLARATIONS_MAX - CO_CHANGE_SYMBOLS_MAX
-            )
-            .unwrap_or(u64::MAX),
-        })
-    );
+    tally.count_commit(&keys("at", 256));
+    tally.count_commit(&keys("past", 257));
+    assert_eq!(tally.into_edges().len(), 513);
 }
 
 #[test]
-fn a_tally_at_the_symbol_bound_answers_every_partner_in_symbol_order() {
+fn a_tally_answers_every_partner_in_symbol_order() {
     let mut tally = CoChangeTally::new(symbol("a"));
-    tally.count_commit(&keys("p", CO_CHANGE_SYMBOLS_MAX));
-    let (edges, truncation) = tally.into_edges();
-    assert_eq!(edges.len(), CO_CHANGE_SYMBOLS_MAX);
-    assert_eq!(truncation, None);
+    tally.count_commit(&keys("p", 64));
+    let edges = tally.into_edges();
+    assert_eq!(edges.len(), 64);
     let symbols: Vec<&str> = edges
         .iter()
         .filter_map(|edge| match edge {

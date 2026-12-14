@@ -1029,9 +1029,6 @@ impl ReadService {
         }
         let repository = Repository::open(root)?;
         let resolved = repository.resolve(&rev.0)?;
-        let limits = limits.with_revision_tree_entries(
-            usize::try_from(history.tree_entries).unwrap_or(usize::MAX),
-        )?;
         let index = WorkspaceIndex::at_revision_with_owner_and_cache(
             (&repository, owner),
             &resolved,
@@ -1084,12 +1081,11 @@ impl ReadService {
     pub fn seed_repository_syntax(
         &self,
         visibility: &SourceVisibility,
-        commits_max: usize,
         cache: &WorkspaceContentCache,
         progress: (&rift_index::FileProgress, &dyn Fn() -> bool),
     ) -> Result<(), RiftError> {
         self.index
-            .seed_repository_syntax(visibility, commits_max, cache, progress)
+            .seed_repository_syntax(visibility, cache, progress)
     }
 
     /// Derives lexical rows for retained commit file versions the served generation does
@@ -1120,7 +1116,7 @@ impl ReadService {
         bounds: rift_index::repository_generation::RepositoryLexicalBounds,
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<CoreProjectPath>)>,
-        base: (&SourceVisibility, usize),
+        base: &SourceVisibility,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<bool, RiftError> {
         self.publish_repository_generation_on(
@@ -1148,7 +1144,7 @@ impl ReadService {
         ),
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<CoreProjectPath>)>,
-        base: (&SourceVisibility, usize),
+        base: &SourceVisibility,
         progress: (&Arc<rift_index::FileProgress>, &dyn Fn() -> bool),
     ) -> Result<bool, RiftError> {
         self.index.publish_repository_generation_on(
@@ -1177,7 +1173,6 @@ impl ReadService {
     pub fn seed_repository_generations(
         &self,
         visibility: &SourceVisibility,
-        commits_max: usize,
         policy: &str,
         cache: &WorkspaceContentCache,
         (files, cancelled): (&Arc<rift_index::FileProgress>, &dyn Fn() -> bool),
@@ -1185,7 +1180,7 @@ impl ReadService {
         if let Some(view) = cache.repository_view(self.index.namespace(), policy)? {
             let view = view.with_files(Arc::clone(files), rift_index::WriteStep::Generations);
             self.index
-                .seed_repository_generations(visibility, commits_max, &view, cancelled)?;
+                .seed_repository_generations(visibility, &view, cancelled)?;
         }
         files.grow(rift_index::WriteStep::Generations, 0);
         Ok(())
@@ -4550,7 +4545,7 @@ pub(crate) mod tests {
         let repository = rift_history::Repository::open(directory.path())?;
         let start = repository.resolve("HEAD")?;
         let summaries = repository
-            .first_parent_window(&start, 2)?
+            .first_parent_window(&start)?
             .iter()
             .map(|commit| repository.commit_facts(commit.revision()))
             .collect::<Result<Vec<_>, _>>()?
@@ -4709,7 +4704,7 @@ pub(crate) mod tests {
         let repository = rift_history::Repository::open(directory.path())?;
         let start = repository.resolve("HEAD")?;
         let summaries = repository
-            .first_parent_window(&start, 2)?
+            .first_parent_window(&start)?
             .iter()
             .map(|commit| repository.commit_facts(commit.revision()))
             .collect::<Result<Vec<_>, _>>()?
@@ -4761,7 +4756,7 @@ pub(crate) mod tests {
         let repository = rift_history::Repository::open(directory.path())?;
         let start = repository.resolve("HEAD")?;
         let summaries = repository
-            .first_parent_window(&start, 2)?
+            .first_parent_window(&start)?
             .iter()
             .map(|commit| repository.commit_facts(commit.revision()))
             .collect::<Result<Vec<_>, _>>()?

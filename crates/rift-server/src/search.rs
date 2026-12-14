@@ -2395,11 +2395,11 @@ impl Tower {
             "hit": {"target": "commit", "commit": {
                 "revision": revision,
                 "message": "Fix the release notes\n",
-                "message_truncated": false,
+
                 "author": {"name": "Rift Fixture", "email": "fixture@rift.invalid"},
                 "timestamp": "2026-01-01T00:03:00+00:00",
                 "paths": ["NOTES.md"],
-                "paths_truncated": false
+
             }}
         });
         let hit = serde_json::from_value(wire)?;
@@ -4927,11 +4927,11 @@ impl Tower {
             "hit": {"target": "commit", "commit": {
                 "revision": revision,
                 "message": "Bound comparisons\n",
-                "message_truncated": false,
+
                 "author": {"name": "Alice", "email": "alice@example.com"},
                 "timestamp": "2026-09-22T14:03:11+02:00",
                 "paths": [],
-                "paths_truncated": false
+
             }},
             "score": score,
             "matched_by": ["content"],

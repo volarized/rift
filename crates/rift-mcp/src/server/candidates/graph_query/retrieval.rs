@@ -32,7 +32,7 @@ impl RiftMcp {
 ///
 /// A producer bound never refuses the retrieval: a page that reports a producer bound
 /// (`results_truncated`, `lexical_ranking_truncated`, `pattern_matches_truncated`,
-/// `query_narrowed`, `change_truncated`) is held as the producer answered it, and the
+/// `query_narrowed`) is held as the producer answered it, and the
 /// acquisition stops at `solutions_max` rows, at `literal_bytes_max` bytes, or after
 /// [`PRODUCER_PAGES_MAX`] pages with what it holds. The evaluation then answers and pages
 /// over those rows, so `pagination.total` counts what the producer returned. Each cut is
@@ -305,7 +305,6 @@ fn is_producer_bound(warning: &ReadWarning) -> bool {
             | ReadWarning::LexicalRankingTruncated { .. }
             | ReadWarning::PatternMatchesTruncated { .. }
             | ReadWarning::QueryNarrowed { .. }
-            | ReadWarning::ChangeTruncated { .. }
     )
 }
 
@@ -378,7 +377,6 @@ fn incomplete_retrieval(warning: &ReadWarning) -> bool {
             | ReadWarning::LocalIndexPreparing { .. }
             | ReadWarning::LexicalRankingUnavailable { .. }
             | ReadWarning::PatternIndexPreparing { .. }
-            | ReadWarning::HistoryStoreFilling { .. }
             | ReadWarning::GlobalAccessDisabled
             | ReadWarning::GlobalPageWarning { .. }
             | ReadWarning::PackageAbsent { .. }

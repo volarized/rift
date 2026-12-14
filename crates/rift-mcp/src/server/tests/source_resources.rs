@@ -261,6 +261,7 @@ async fn change_identities_read_resources_in_a_linked_project_profile() -> TestR
                 worktree: Some(checkout.to_str().ok_or("worktree")?.into()),
                 ..Default::default()
             },
+            ..Default::default()
         }))
         .await?
         .0;

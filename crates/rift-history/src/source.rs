@@ -225,22 +225,15 @@ impl GitSourceSelection {
 
     /// Lists selected regular files under the same policy for index and commit states.
     ///
-    /// Each visited index or tree entry counts against `entries_max`. Submodules and
-    /// symlinks are excluded. Conflicts and intent-to-add entries are omitted and named
+    /// Submodules and symlinks are excluded. Conflicts and intent-to-add entries are omitted and named
     /// by `uncovered_paths`, so callers cannot infer absence at those paths.
     ///
     /// # Errors
-    /// Refuses unreadable or invalid paths and exhausted bounds.
-    pub fn files(
-        &self,
-        includes: &dyn Fn(&str) -> bool,
-        entries_max: usize,
-    ) -> Result<Vec<TreeFile>, RiftError> {
+    /// Refuses unreadable or invalid paths.
+    pub fn files(&self, includes: &dyn Fn(&str) -> bool) -> Result<Vec<TreeFile>, RiftError> {
         match &self.state {
-            SelectedState::Commit(revision) => {
-                self.repository.tree_files(revision, includes, entries_max)
-            }
-            SelectedState::Index(index) => self.index_files(index, includes, entries_max),
+            SelectedState::Commit(revision) => self.repository.tree_files(revision, includes),
+            SelectedState::Index(index) => self.index_files(index, includes),
         }
     }
 
@@ -267,16 +260,9 @@ impl GitSourceSelection {
         &self,
         index: &gix::worktree::Index,
         includes: &dyn Fn(&str) -> bool,
-        entries_max: usize,
     ) -> Result<Vec<TreeFile>, RiftError> {
         let mut files = Vec::new();
-        for (visited, entry) in index.entries().iter().enumerate() {
-            if visited == entries_max {
-                return errors::history::tree_too_large()
-                    .limit("revision_tree_entries_max")
-                    .entries_max(entries_max)
-                    .fail();
-            }
+        for entry in index.entries() {
             let Some(path) = self.repository.workspace_relative(entry.path(index))? else {
                 continue;
             };
@@ -426,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn index_and_commit_inventories_share_identity_filtering_and_bounds() -> TestResult {
+    fn index_and_commit_inventories_share_identity_filtering() -> TestResult {
         let root = tempfile::tempdir()?;
         init(root.path());
         fs::write(root.path().join("before.rs"), "pub fn beacon() {}")?;
@@ -442,12 +428,12 @@ mod tests {
         assert_eq!(original.blob(), renamed.blob());
         assert_ne!(original.path(), renamed.path());
         assert!(cached.entry("before.rs")?.is_none());
-        assert_eq!(committed.files(&|_| true, 2)?.len(), 2);
-        assert_eq!(cached.files(&|_| true, 2)?.len(), 2);
+        assert_eq!(committed.files(&|_| true)?.len(), 2);
+        assert_eq!(cached.files(&|_| true)?.len(), 2);
         for selection in [&committed, &cached] {
-            assert_eq!(selection.files(&|path| path == "other.rs", 2)?.len(), 1);
-            assert!(selection.files(&|_| true, 1).is_err());
-            assert!(selection.files(&|_| false, 0).is_err());
+            assert_eq!(selection.files(&|path| path == "other.rs")?.len(), 1);
+            assert_eq!(selection.files(&|_| true)?.len(), 2);
+            assert!(selection.files(&|_| false)?.is_empty());
         }
         assert!(committed.revision().is_some());
         assert!(cached.revision().is_none());
@@ -505,7 +491,7 @@ mod tests {
             selection.uncovered_paths()?.into_iter().collect::<Vec<_>>(),
             ["file"]
         );
-        assert!(selection.files(&|_| true, 16)?.is_empty());
+        assert!(selection.files(&|_| true)?.is_empty());
         assert!(selection.file("file").is_err());
         Ok(())
     }

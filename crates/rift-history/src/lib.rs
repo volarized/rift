@@ -18,5 +18,5 @@ pub use source::{GitSourceFile, GitSourceSelection, GitSourceState, validate_sav
 
 pub use commits::{ChangedBlob, ChangedBlobs, CommitFacts, TaggedCommit, WindowCommit};
 pub use git_index::{GitIndexSnapshot, GitIndexSource};
-pub use repository::{REVISION_TREE_ENTRIES_MAX, Repository, ResolvedRevision, TreeFile};
+pub use repository::{Repository, ResolvedRevision, TreeFile};
 pub use working::{WorkingForm, WorkingForms};

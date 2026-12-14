@@ -92,7 +92,6 @@ pub struct WorkspaceIndexLimits {
     workspace_bytes_max: usize,
     declarations_max: usize,
     edges_max: usize,
-    revision_tree_entries_max: usize,
     directory_depth_max: usize,
     results_max: usize,
     symbol_alternatives_work_max: usize,
@@ -125,10 +124,6 @@ impl WorkspaceIndexLimits {
             declarations_max: WORKSPACE_DECLARATIONS_MAX_DEFAULT,
             edges_max: usize::try_from(rift_protocol::source::SOURCE_EDGES_DEFAULT)
                 .unwrap_or(usize::MAX),
-            revision_tree_entries_max: usize::try_from(
-                rift_protocol::configuration::HISTORY_TREE_ENTRIES_DEFAULT,
-            )
-            .unwrap_or(usize::MAX),
             directory_depth_max,
             results_max,
             symbol_alternatives_work_max: usize::try_from(
@@ -145,36 +140,6 @@ impl WorkspaceIndexLimits {
         .validated()
     }
 
-    /// Replaces the entry bound a committed revision tree is collected under.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when the bound is outside the accepted history range.
-    pub fn with_revision_tree_entries(
-        mut self,
-        revision_tree_entries_max: usize,
-    ) -> Result<Self, RiftError> {
-        let value = u64::try_from(revision_tree_entries_max).unwrap_or(u64::MAX);
-        if !(1..=rift_protocol::configuration::HISTORY_TREE_ENTRIES_MAX).contains(&value) {
-            return Err(rift_core::configuration_violation_error(
-                &rift_protocol::configuration::ConfigurationViolation::LimitOutOfRange {
-                    field: "providers.history.tree_entries",
-                    value,
-                    min: 1,
-                    max: rift_protocol::configuration::HISTORY_TREE_ENTRIES_MAX,
-                },
-            ));
-        }
-        self.revision_tree_entries_max = revision_tree_entries_max;
-        Ok(self)
-    }
-
-    /// Most entries one committed revision tree visits before its listing is refused.
-    #[must_use]
-    pub const fn revision_tree_entries_max(self) -> usize {
-        self.revision_tree_entries_max
-    }
-
     /// Refuses any bound that is zero, so no build runs under a bound it cannot meet.
     ///
     /// # Errors
@@ -187,14 +152,13 @@ impl WorkspaceIndexLimits {
         Ok(self)
     }
 
-    const fn bounds(self) -> [usize; 10] {
+    const fn bounds(self) -> [usize; 9] {
         [
             self.files_max,
             self.file_bytes_max,
             self.workspace_bytes_max,
             self.declarations_max,
             self.edges_max,
-            self.revision_tree_entries_max,
             self.directory_depth_max,
             self.results_max,
             self.symbol_alternatives_work_max,
@@ -422,10 +386,6 @@ impl Default for WorkspaceIndexLimits {
             declarations_max: WORKSPACE_DECLARATIONS_MAX_DEFAULT,
             edges_max: usize::try_from(rift_protocol::source::SOURCE_EDGES_DEFAULT)
                 .unwrap_or(usize::MAX),
-            revision_tree_entries_max: usize::try_from(
-                rift_protocol::configuration::HISTORY_TREE_ENTRIES_DEFAULT,
-            )
-            .unwrap_or(usize::MAX),
             directory_depth_max: usize::try_from(
                 rift_protocol::source::SOURCE_DIRECTORY_DEPTH_DEFAULT,
             )
@@ -4816,7 +4776,7 @@ impl WorkspaceIndex {
         bounds: crate::repository_generation::RepositoryLexicalBounds,
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<ProjectPath>)>,
-        (visibility, commits_max): (&SourceVisibility, usize),
+        visibility: &SourceVisibility,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<bool, RiftError> {
         self.publish_repository_generation_on(
@@ -4824,7 +4784,7 @@ impl WorkspaceIndex {
             (bounds, None),
             refresh,
             changed,
-            (visibility, commits_max),
+            visibility,
             (&Arc::default(), cancelled),
         )
     }
@@ -4845,7 +4805,7 @@ impl WorkspaceIndex {
         ),
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<ProjectPath>)>,
-        (visibility, commits_max): (&SourceVisibility, usize),
+        visibility: &SourceVisibility,
         (files, cancelled): (&Arc<crate::FileProgress>, &dyn Fn() -> bool),
     ) -> Result<bool, RiftError> {
         use crate::repository_generation::PublishResult;
@@ -4879,9 +4839,7 @@ impl WorkspaceIndex {
         let default = if let Some(default) = default {
             match view.commit(&default.commit_id())? {
                 Some(cached) => Some(cached),
-                None => {
-                    self.seed_repository_generations(visibility, commits_max, &view, cancelled)?
-                }
+                None => self.seed_repository_generations(visibility, &view, cancelled)?,
             }
         } else {
             None

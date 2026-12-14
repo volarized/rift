@@ -35,8 +35,7 @@ pub use engine_read::{
 };
 pub use history::{FillCounts, FillProgress, StoredHistory};
 pub use history_fill::{
-    AnalyzedCommit, FillPlan, HistoryAnalysis, PendingCommit, RELEASE_TAGS_MAX, UnversionedTag,
-    release_version,
+    AnalyzedCommit, FillPlan, HistoryAnalysis, PendingCommit, UnversionedTag, release_version,
 };
 pub use read::{
     DependencyContextState, InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, ReadService,

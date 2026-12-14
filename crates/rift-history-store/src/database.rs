@@ -1005,21 +1005,6 @@ impl StoreReads {
         })
     }
 
-    /// Captured contribution changes, in comparison order, up to `limit` records.
-    ///
-    /// # Errors
-    /// Refuses unreadable rows and records that do not match the current schema.
-    pub fn contribution_changes(
-        &self,
-        commit: &StoredCommit,
-        limit: usize,
-    ) -> Result<Vec<crate::ContributionRecord>, RiftError> {
-        self.read_contribution_records(
-            "SELECT record FROM @contribution_changes WHERE commit_row=?1 ORDER BY position LIMIT ?2",
-            params![commit.row, i64::try_from(limit).unwrap_or(i64::MAX)],
-        )
-    }
-
     /// Reads only the captured changes for one owner at one source path.
     ///
     /// # Errors
@@ -1036,20 +1021,19 @@ impl StoreReads {
         )
     }
 
-    /// Reads distinct established owners across a commit before applying the answer bound.
+    /// Reads distinct established owners across a commit.
     ///
     /// # Errors
     /// Refuses unreadable rows or invalid owner addresses.
     pub fn changed_owners(
         &self,
         commit: &StoredCommit,
-        limit: usize,
     ) -> Result<Vec<rift_protocol::identity::SymbolFqdn>, RiftError> {
         let owners: Vec<String> = timed(QUERY_OPERATION, || {
             self.scope.prepare(&self.connection,
-                "SELECT DISTINCT owner FROM @contribution_changes WHERE commit_row=?1 AND owner IS NOT NULL ORDER BY owner LIMIT ?2")
+                "SELECT DISTINCT owner FROM @contribution_changes WHERE commit_row=?1 AND owner IS NOT NULL ORDER BY owner")
                 .and_then(|mut statement| statement.query_map(
-                    params![commit.row, i64::try_from(limit).unwrap_or(i64::MAX)], |row| row.get(0))?.collect())
+                    params![commit.row], |row| row.get(0))?.collect())
                 .map_err(|source| errors::history_store::database()
                     .operation("read changed owners").detail(source).error())
         })?;
@@ -1092,22 +1076,15 @@ impl StoreReads {
     ///
     /// # Errors
     /// Refuses unreadable or malformed stored comparison records.
-    pub fn changed_paths(
-        &self,
-        commit: &StoredCommit,
-        limit: usize,
-    ) -> Result<Vec<String>, RiftError> {
+    pub fn changed_paths(&self, commit: &StoredCommit) -> Result<Vec<String>, RiftError> {
         self.scope
             .prepare(
                 &self.connection,
-                "SELECT path FROM @changed_paths WHERE commit_row=?1 ORDER BY path LIMIT ?2",
+                "SELECT path FROM @changed_paths WHERE commit_row=?1 ORDER BY path",
             )
             .and_then(|mut statement| {
                 statement
-                    .query_map(
-                        params![commit.row, i64::try_from(limit).unwrap_or(i64::MAX)],
-                        |row| row.get(0),
-                    )?
+                    .query_map(params![commit.row], |row| row.get(0))?
                     .collect()
             })
             .map_err(|source| {
@@ -1144,25 +1121,24 @@ impl StoreReads {
     }
 
     /// The ids of the commits whose message matches the full-text `query`,
-    /// newest first, at most `limit` of them.
+    /// newest first.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when `SQLite` refuses the query, a malformed
     /// full-text query included.
-    pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<String>, RiftError> {
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    pub fn search_messages(&self, query: &str) -> Result<Vec<String>, RiftError> {
         timed(QUERY_OPERATION, || {
             self.scope
                 .prepare(
                     &self.connection,
                     "SELECT @commits.id FROM @commit_text \
                  JOIN @commits ON @commits.row = @commit_text.rowid \
-                 WHERE @commit_text MATCH ?1 ORDER BY @commits.time DESC, @commits.id LIMIT ?2",
+                 WHERE @commit_text MATCH ?1 ORDER BY @commits.time DESC, @commits.id",
                 )
                 .and_then(|mut statement| {
                     statement
-                        .query_map(params![query, limit], |row| row.get(0))?
+                        .query_map(params![query], |row| row.get(0))?
                         .collect()
                 })
                 .map_err(|source| {

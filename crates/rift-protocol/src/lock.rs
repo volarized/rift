@@ -136,8 +136,6 @@ pub enum IndexSyncMode {
 pub struct IndexSyncRequest {
     /// Which rows the sync refreshes.
     pub mode: IndexSyncMode,
-    /// Most Git revisions the sync selects from the default branch or release window.
-    pub max_revisions: u64,
 }
 
 /// Where a server's index job, a sync or a compaction, stands.

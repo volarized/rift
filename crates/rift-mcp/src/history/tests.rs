@@ -102,7 +102,6 @@ fn history_task(root: &Path, gate: Option<AnalysisGate>) -> TestResult<HistoryTa
         bounds: FillBounds::from_configuration(&history),
         activity: Arc::new(IdleTracker::new()),
         warned_tags: HashSet::new(),
-        warned_past_bound: 0,
         gate,
     })
 }
@@ -233,7 +232,7 @@ fn two_analyzers_and_two_strategies_key_distinct_history_scopes() -> TestResult 
 }
 
 #[tokio::test]
-async fn a_served_sync_pass_holds_at_most_its_revision_bound_across_worktrees() -> TestResult {
+async fn a_served_sync_pass_holds_every_selected_revision_across_worktrees() -> TestResult {
     let directory = committed_workspace("")?;
     let root = directory.path();
     fs::write(root.join("lib.rs"), "pub fn beacon() { let _third = 3; }\n")?;
@@ -257,8 +256,7 @@ async fn a_served_sync_pass_holds_at_most_its_revision_bound_across_worktrees() 
     }
     let task = history_task(root, None)?;
     let (answer, answered) = tokio::sync::oneshot::channel();
-    let pass = super::BoundedPass {
-        revisions: 1,
+    let pass = super::HistoryPass {
         full: false,
         answer,
     };
@@ -275,23 +273,21 @@ async fn a_served_sync_pass_holds_at_most_its_revision_bound_across_worktrees() 
         .ok_or("a committed workspace opens its history store")?;
     let work = super::PassWork {
         store: Arc::clone(&task.store),
-        open: opened.bounded,
+        open: opened.open,
         stop: CancellationToken::new(),
     };
 
     let filler = super::run_pass(None, &work, pass).await;
 
     assert!(filler.is_some(), "the pass hands the fill lock back");
-    assert_eq!(answered.await??, 1);
-    assert_eq!(held(&task)?, 1);
-    assert_eq!(
+    assert_eq!(answered.await??, 6);
+    assert_eq!(held(&task)?, 6);
+    assert!(
         task.store
             .reader()
             .connect()?
             .held()?
-            .into_keys()
-            .collect::<Vec<_>>(),
-        [head_of(root)?]
+            .contains_key(&head_of(root)?)
     );
     Ok(())
 }
@@ -341,7 +337,7 @@ async fn a_running_fill_gives_way_to_a_served_pass_at_its_batch_boundary() -> Te
     tokio::task::spawn_blocking(move || entered_rx.recv()).await??;
     let pass = tokio::spawn({
         let lane = lane.clone();
-        async move { lane.sync_bounded(1, false).await }
+        async move { lane.sync(false).await }
     });
     while !lane.writer.pass_waits() {
         tokio::time::sleep(FILL_POLL).await;
@@ -350,7 +346,7 @@ async fn a_running_fill_gives_way_to_a_served_pass_at_its_batch_boundary() -> Te
 
     let revisions = tokio::time::timeout(FILL_WAIT_MAX, pass).await???;
 
-    assert_eq!(revisions, 1);
+    assert_eq!(revisions, 5);
     assert!(
         analyzed.load(std::sync::atomic::Ordering::SeqCst) < 5,
         "the pass ran before the fill analyzed every commit"
@@ -445,7 +441,7 @@ async fn the_lanes_of_two_worktrees_write_one_store_through_one_filler() -> Test
         &cancellation,
     )
     .await?;
-    let revisions = tokio::time::timeout(FILL_WAIT_MAX, second.sync_bounded(3, false)).await??;
+    let revisions = tokio::time::timeout(FILL_WAIT_MAX, second.sync(false)).await??;
 
     assert_eq!(revisions, 3, "the pass wrote every commit it selects");
     assert!(Arc::ptr_eq(&first.writer, &second.writer));
@@ -508,7 +504,7 @@ async fn a_lane_that_stops_with_a_pass_waiting_leaves_the_other_lanes_filling() 
     let second = start(&linked, ANALYZER_A, Arc::new(IdleTracker::new()), &stopped).await?;
     let pass = tokio::spawn({
         let second = second.clone();
-        async move { second.sync_bounded(1, false).await }
+        async move { second.sync(false).await }
     });
     while !first.writer.pass_waits() {
         tokio::time::sleep(FILL_POLL).await;
@@ -594,7 +590,7 @@ async fn a_pass_writes_after_another_lane_stopped_in_the_middle_of_a_batch() -> 
     stopped.cancel();
     let pass = tokio::spawn({
         let second = second.clone();
-        async move { second.sync_bounded(3, false).await }
+        async move { second.sync(false).await }
     });
     while !first.writer.pass_waits() {
         tokio::time::sleep(FILL_POLL).await;
@@ -1159,10 +1155,9 @@ async fn a_panicking_analysis_ends_the_fill_and_is_logged() -> TestResult {
 }
 
 #[test]
-fn an_unversioned_release_tag_warns_once_and_the_bound_warns_when_its_count_changes() -> TestResult
-{
+fn an_unversioned_release_tag_warns_once_while_all_releases_are_selected() -> TestResult {
     let directory = committed_workspace(
-        "[providers.history]\nstrategy = \"selective\"\nreleases = [\"v*\"]\nmax_revisions = 1\n",
+        "[providers.history]\nstrategy = \"selective\"\nreleases = [\"v*\"]\n",
     )?;
     let root = directory.path();
     git(root, &["tag", "v1.0.0", "HEAD~1"]);
@@ -1172,6 +1167,7 @@ fn an_unversioned_release_tag_warns_once_and_the_bound_warns_when_its_count_chan
 
     let mut task = history_task(root, None)?;
     let plan = task.analysis.plan(&HashMap::new())?;
+    assert_eq!(plan.keep().len(), 2);
     task.record_releases(&plan);
     task.record_releases(&plan);
     drop(recorder);
@@ -1186,8 +1182,6 @@ fn an_unversioned_release_tag_warns_once_and_the_bound_warns_when_its_count_chan
         [
             "a release tag holds no version once the pattern's literal text is stripped, so \
              the history store leaves it out",
-            "the release patterns select more releases than max_revisions, so the history \
-             store keeps the newest",
         ]
     );
     assert!(records[0].1.contains("vnext"), "{records:?}");

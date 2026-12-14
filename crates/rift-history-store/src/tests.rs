@@ -39,6 +39,35 @@ fn changed(path: &str, old: Option<&str>, new: Option<&str>) -> ContributionReco
     }
 }
 
+/// Round-trips every fixture path through the indexed production reader.
+fn assert_captured(
+    reads: &crate::StoreReads,
+    commit: &crate::StoredCommit,
+    expected: &[ContributionRecord],
+) -> TestResult {
+    for record in expected {
+        let owner = record
+            .after
+            .as_ref()
+            .or(record.before.as_ref())
+            .ok_or("captured owner")?;
+        let identity = record
+            .change
+            .after
+            .as_ref()
+            .or(record.change.before.as_ref())
+            .ok_or("captured source")?;
+        let rift_protocol::identity::SourceTarget::Path(path) = identity.source.target() else {
+            return Err("path source".into());
+        };
+        assert_eq!(
+            reads.contribution_changes_for(commit, owner, path)?,
+            std::slice::from_ref(record)
+        );
+    }
+    Ok(())
+}
+
 /// One commit changing `src/lib.rs`'s `parse` and moving `old.rs` to `new.rs`.
 fn commit(id: &str, base: Option<&str>, time: i64, message: &str) -> CommitRecord {
     let paths = vec![
@@ -120,7 +149,11 @@ fn missing_store_tables_retain_each_read_operation_and_sqlite_source() -> TestRe
         .connection()
         .execute_batch("DROP TABLE contribution_changes")?;
     let error = reads
-        .contribution_changes(&head, 10)
+        .contribution_changes_for(
+            &head,
+            &rift_protocol::identity::SymbolFqdn::parse("rift://symbol/local/~/rust/app/parse")?,
+            "src/lib.rs",
+        )
         .expect_err("missing table");
     assert_eq!(
         sqlite_refusal(&error, "read contribution changes").to_string(),
@@ -221,8 +254,8 @@ fn refused_child_writes_roll_back_prior_commits_and_message_index_entries() -> T
         let reads = store.reader().connect()?;
         assert!(reads.commit("c4")?.is_none());
         assert!(reads.commit("c5")?.is_none());
-        assert!(reads.search_messages("Unpublished", 10)?.is_empty());
-        assert_eq!(reads.search_messages("lexical", 10)?, ["c3", "c1"]);
+        assert!(reads.search_messages("Unpublished")?.is_empty());
+        assert_eq!(reads.search_messages("lexical")?, ["c3", "c1"]);
     }
     Ok(())
 }
@@ -260,8 +293,8 @@ fn refused_child_deletes_roll_back_trim_and_commit_replacement() -> TestResult {
         assert_eq!(stored_row_counts(filler.connection())?, before);
         filler.check_message_index()?;
         let reads = store.reader().connect()?;
-        assert_eq!(reads.search_messages("release", 10)?, ["c2"]);
-        assert!(reads.search_messages("Replacement", 10)?.is_empty());
+        assert_eq!(reads.search_messages("release")?, ["c2"]);
+        assert!(reads.search_messages("Replacement")?.is_empty());
     }
     Ok(())
 }
@@ -310,7 +343,7 @@ fn incompatible_history_table_is_rebuilt_and_accepts_contributions() -> TestResu
         .write_batch(std::slice::from_ref(&record))?;
     let reads = store.reader().connect()?;
     let held = reads.commit("rebuilt")?.ok_or("rebuilt commit")?;
-    assert_eq!(reads.contribution_changes(&held, 10)?, record.contributions);
+    assert_captured(&reads, &held, &record.contributions)?;
     Ok(())
 }
 
@@ -326,42 +359,40 @@ fn a_reader_answers_commits_declarations_renames_and_message_terms() -> TestResu
     assert_eq!(head.author.name, "Rift Fixture");
     assert_eq!(head.author.email, "fixture@rift.invalid");
     assert_eq!(head.summary(), Some("Fix lexical ranking"));
-    let captured = reads.contribution_changes(&head, 10)?;
-    assert_eq!(
-        captured,
-        commit("c3", Some("c2"), 30, "Fix lexical ranking").contributions
-    );
+    assert_captured(
+        &reads,
+        &head,
+        &commit("c3", Some("c2"), 30, "Fix lexical ranking").contributions,
+    )?;
     assert!(reads.commit("absent")?.is_none());
 
     let root = reads.commit("c1")?.ok_or("c1 is held")?;
     assert_eq!(root.message, "Add lexical search\n\nThe body.");
     assert_eq!(root.summary(), Some("Add lexical search"));
 
-    assert_eq!(reads.search_messages("lexical", 10)?, ["c3", "c1"]);
-    assert_eq!(reads.search_messages("release", 10)?, ["c2"]);
-    assert_eq!(reads.search_messages("lexical", 1)?, ["c3"]);
+    assert_eq!(reads.search_messages("lexical")?, ["c3", "c1"]);
+    assert_eq!(reads.search_messages("release")?, ["c2"]);
+    assert_eq!(reads.search_messages("lexical")?, ["c3", "c1"]);
     assert_eq!(reads.chain_head()?.as_deref(), Some("c3"));
     Ok(())
 }
 
 #[test]
-fn changed_paths_answer_in_path_order_up_to_the_limit() -> TestResult {
+fn changed_paths_answer_every_path_in_order() -> TestResult {
     let folder = tempfile::tempdir()?;
     let store = filled(folder.path(), "aa")?;
     let reads = store.reader().connect()?;
     let commit = reads.commit("c2")?.ok_or("c2 is held")?;
 
     assert_eq!(
-        reads.changed_paths(&commit, 10)?,
+        reads.changed_paths(&commit)?,
         ["new.rs", "old.rs", "src/lib.rs"]
     );
-    assert_eq!(reads.changed_paths(&commit, 2)?, ["new.rs", "old.rs"]);
-    assert!(reads.changed_paths(&commit, 0)?.is_empty());
     Ok(())
 }
 
 #[test]
-fn changed_declarations_answer_in_key_order_up_to_the_limit() -> TestResult {
+fn changed_declarations_are_selected_by_owner_and_path() -> TestResult {
     let folder = tempfile::tempdir()?;
     let store = HistoryStore::open(&StoreLocation::new(folder.path(), "aa"))?;
     let mut filler = store.filler()?.ok_or("the first filler takes the lock")?;
@@ -372,10 +403,12 @@ fn changed_declarations_answer_in_key_order_up_to_the_limit() -> TestResult {
     filler.write_batch(&[record])?;
     let reads = store.reader().connect()?;
     let commit = reads.commit("c1")?.ok_or("c1 is held")?;
-    let records = reads.contribution_changes(&commit, 10)?;
-    assert_eq!(records.len(), 3);
-    assert_eq!(reads.contribution_changes(&commit, 2)?, records[..2]);
-    assert!(reads.contribution_changes(&commit, 0)?.is_empty());
+    let records = reads.contribution_changes_for(
+        &commit,
+        &rift_protocol::identity::SymbolFqdn::parse("rift://symbol/local/~/rust/app/parse")?,
+        "src/lib.rs",
+    )?;
+    assert_eq!(records, vec![changed("src/lib.rs", Some("a"), Some("b"))]);
     Ok(())
 }
 
@@ -397,7 +430,7 @@ fn a_filler_reports_what_it_holds_and_replaces_a_commit_held_under_another_base(
     assert_eq!(held["c2"].base, None);
     assert!(held["c2"].boundary);
     let reads = store.reader().connect()?;
-    assert_eq!(reads.search_messages("again", 10)?, ["c2"]);
+    assert_eq!(reads.search_messages("again")?, ["c2"]);
     filler.check_message_index()?;
     Ok(())
 }
@@ -413,7 +446,7 @@ fn trim_keeps_the_window_union_and_the_message_index_stays_valid() -> TestResult
     assert_eq!(filler.trim(&keep)?, 0, "a second trim deletes nothing");
 
     let reads = store.reader().connect()?;
-    assert_eq!(reads.search_messages("lexical", 10)?, ["c3"]);
+    assert_eq!(reads.search_messages("lexical")?, ["c3"]);
     assert!(reads.commit("c1")?.is_none());
     filler.check_message_index()?;
     let rows: i64 =
@@ -453,7 +486,7 @@ fn a_second_filler_is_refused_while_readers_read() -> TestResult {
     let second = HistoryStore::open(&location)?;
     assert!(second.filler()?.is_none(), "one filler at a time");
     let reads = second.reader().connect()?;
-    assert_eq!(reads.search_messages("fix", 10)?.len(), 2);
+    assert_eq!(reads.search_messages("fix")?.len(), 2);
     let refused = reads.connection().execute("DELETE FROM commits", []);
     assert!(refused.is_err(), "a read connection writes nothing");
     Ok(())
@@ -652,7 +685,7 @@ fn a_store_error_names_its_operation_and_the_drivers_text() -> TestResult {
     let reads = store.reader().connect()?;
 
     let refused = reads
-        .search_messages("\"unbalanced", 10)
+        .search_messages("\"unbalanced")
         .expect_err("a malformed full-text query refuses");
 
     let rendered = refused.to_string();
@@ -978,15 +1011,15 @@ fn repository_scopes_share_the_database_and_isolate_history_search_trim_and_swee
     writer.check_message_index()?;
     other_writer.check_message_index()?;
     let read = first.reader().connect()?;
-    assert_eq!(read.search_messages("needle", 1)?, ["next"]);
-    assert!(read.search_messages("foreign", 10)?.is_empty());
+    assert_eq!(read.search_messages("needle")?, ["next", "same"]);
+    assert!(read.search_messages("foreign")?.is_empty());
     assert_eq!(read.chain_head()?.as_deref(), Some("next"));
     let other = second.reader();
     let other_read = other.connect()?;
-    assert_eq!(other_read.search_messages("needle", 1)?, ["same"]);
+    assert_eq!(other_read.search_messages("needle")?, ["same"]);
     assert_eq!(other_read.chain_head()?.as_deref(), Some("same"));
     let commit = other_read.commit("same")?.ok_or("foreign commit")?;
-    assert_eq!(other_read.changed_paths(&commit, 10)?, ["foreign.rs"]);
+    assert_eq!(other_read.changed_paths(&commit)?, ["foreign.rs"]);
     assert_eq!(writer.trim(&BTreeSet::from(["same".into()]))?, 1);
     assert_eq!(other_read.held()?.len(), 1);
     drop(second);
@@ -1006,7 +1039,7 @@ fn repository_scopes_share_the_database_and_isolate_history_search_trim_and_swee
             .get::<_, String>(0))?,
         "keep"
     );
-    assert_eq!(read.search_messages("needle", 10)?, ["same"]);
+    assert_eq!(read.search_messages("needle")?, ["same"]);
     Ok(())
 }
 
@@ -1061,10 +1094,7 @@ fn a_stale_store_is_rebuilt_and_contribution_bindings_round_trip() -> TestResult
         .write_batch(std::slice::from_ref(&record))?;
     let reads = store.reader().connect()?;
     let captured = reads.commit("captured")?.ok_or("captured commit")?;
-    assert_eq!(
-        reads.contribution_changes(&captured, 10)?,
-        record.contributions
-    );
+    assert_captured(&reads, &captured, &record.contributions)?;
     Ok(())
 }
 
@@ -1092,8 +1122,7 @@ fn indexed_changes_keep_distinct_owners_after_ownerless_and_repeated_rows() -> T
     let held = reads.commit("c1")?.ok_or("commit")?;
     assert!(!held.complete);
     assert!(!held.boundary);
-    assert_eq!(reads.changed_owners(&held, 3)?, vec![second.clone(), first]);
-    assert_eq!(reads.changed_owners(&held, 1)?, vec![second.clone()]);
+    assert_eq!(reads.changed_owners(&held)?, vec![second.clone(), first]);
     assert_eq!(
         reads.contribution_changes_for(&held, &second, "partner.rs")?,
         vec![partner]
@@ -1135,7 +1164,7 @@ fn rebuilding_one_stale_scope_preserves_another_owners_history() -> TestResult {
     assert!(rebuilt.reader().connect()?.commit("lost")?.is_none());
     let reads = second_store.reader().connect()?;
     let held = reads.commit("kept")?.ok_or("other owner retained")?;
-    assert_eq!(reads.contribution_changes(&held, 10)?, kept.contributions);
+    assert_captured(&reads, &held, &kept.contributions)?;
     rebuilt
         .filler()?
         .ok_or("rebuilt filler")?

@@ -4,10 +4,6 @@ use std::path::{Path, PathBuf};
 
 use rift_error::{RiftError, ctx, errors};
 
-/// Tree entries one revision listing may visit, files and directories alike.
-/// The traversal refuses a larger tree rather than truncating it silently.
-pub const REVISION_TREE_ENTRIES_MAX: usize = 65_536;
-
 /// One revision resolved to the commit it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedRevision {
@@ -235,20 +231,16 @@ impl Repository {
     /// Lists the revision's committed regular files inside the workspace
     /// whose workspace-relative path passes `includes`, sorted by path.
     ///
-    /// Symbolic links and submodules are never listed. The traversal counts
-    /// every visited tree entry against `entries_max`, which defaults to
-    /// [`REVISION_TREE_ENTRIES_MAX`], and stops descending once the budget is
-    /// spent, and refuses the listing rather than truncating it.
+    /// Symbolic links and submodules are never listed.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] for an unreadable object store, a committed
-    /// non-UTF-8 path inside the workspace, or a tree over the entry bound.
+    /// non-UTF-8 path inside the workspace.
     pub fn tree_files(
         &self,
         revision: &ResolvedRevision,
         includes: &dyn Fn(&str) -> bool,
-        entries_max: usize,
     ) -> Result<Vec<TreeFile>, RiftError> {
         let commit = self.inner.find_commit(revision.commit).map_err(|error| {
             errors::history::storage()
@@ -262,21 +254,15 @@ impl Repository {
                 .detail(&error)
                 .error()
         })?;
-        let mut recorder = BoundedRecorder::new(entries_max);
+        let mut recorder = gix::traverse::tree::Recorder::default();
         tree.traverse().depthfirst(&mut recorder).map_err(|error| {
             errors::history::storage()
                 .operation("walk commit tree")
                 .detail(&error)
                 .error()
         })?;
-        if recorder.exhausted {
-            return errors::history::tree_too_large()
-                .limit("revision_tree_entries_max")
-                .entries_max(entries_max)
-                .fail();
-        }
         let mut files = Vec::new();
-        for record in recorder.inner.records {
+        for record in recorder.records {
             if !record.mode.is_blob() {
                 continue;
             }
@@ -448,33 +434,21 @@ impl RecordedChange {
     }
 }
 
-/// A [`gix::diff::tree::Recorder`] behind a path budget: it tracks the
-/// compared path the way gix's own recorder does, and keeps the blob changes
-/// inside the workspace that pass `includes`, up to `paths_max`. The budget
-/// counts accepted paths alone, so a revision pair differing only in files
-/// the workspace policy excludes never reports itself truncated.
+/// Records every changed regular file accepted by the workspace policy.
 pub(crate) struct ChangedPathRecorder<'a> {
     inner: gix::diff::tree::Recorder,
     prefix: &'a [u8],
     includes: &'a dyn Fn(&str) -> bool,
-    paths_max: usize,
     changes: Vec<RecordedChange>,
-    pub(crate) truncated: bool,
 }
 
 impl<'a> ChangedPathRecorder<'a> {
-    pub(crate) fn new(
-        prefix: &'a [u8],
-        includes: &'a dyn Fn(&str) -> bool,
-        paths_max: usize,
-    ) -> Self {
+    pub(crate) fn new(prefix: &'a [u8], includes: &'a dyn Fn(&str) -> bool) -> Self {
         Self {
             inner: gix::diff::tree::Recorder::default(),
             prefix,
             includes,
-            paths_max,
             changes: Vec::new(),
-            truncated: false,
         }
     }
 
@@ -538,10 +512,6 @@ impl gix::diff::tree::Visit for ChangedPathRecorder<'_> {
         let Some(path) = self.accepted(self.inner.path()) else {
             return std::ops::ControlFlow::Continue(());
         };
-        if self.changes.len() >= self.paths_max {
-            self.truncated = true;
-            return std::ops::ControlFlow::Break(());
-        }
         self.changes.push(RecordedChange { path, old, new });
         std::ops::ControlFlow::Continue(())
     }
@@ -549,76 +519,6 @@ impl gix::diff::tree::Visit for ChangedPathRecorder<'_> {
 
 /// The comparison's per-change instruction, spelled once.
 type ChangeVisitAction = std::ops::ControlFlow<()>;
-
-/// A [`gix::traverse::tree::Recorder`] behind an entry budget: every visited
-/// entry spends one unit, and a spent budget stops descent and recording, so
-/// the walk's work stays proportional to `entries_max` plus the breadth
-/// already queued when the budget ran out.
-struct BoundedRecorder {
-    inner: gix::traverse::tree::Recorder,
-    budget: usize,
-    exhausted: bool,
-}
-
-impl BoundedRecorder {
-    fn new(entries_max: usize) -> Self {
-        Self {
-            inner: gix::traverse::tree::Recorder::default(),
-            budget: entries_max,
-            exhausted: false,
-        }
-    }
-
-    /// Spends one unit of the entry budget; `false` once it is exhausted.
-    fn spend(&mut self) -> bool {
-        if self.budget == 0 {
-            self.exhausted = true;
-            return false;
-        }
-        self.budget -= 1;
-        true
-    }
-}
-
-impl gix::traverse::tree::Visit for BoundedRecorder {
-    fn pop_back_tracked_path_and_set_current(&mut self) {
-        self.inner.pop_back_tracked_path_and_set_current();
-    }
-
-    fn pop_front_tracked_path_and_set_current(&mut self) {
-        self.inner.pop_front_tracked_path_and_set_current();
-    }
-
-    fn push_back_tracked_path_component(&mut self, component: &gix::bstr::BStr) {
-        self.inner.push_back_tracked_path_component(component);
-    }
-
-    fn push_path_component(&mut self, component: &gix::bstr::BStr) {
-        self.inner.push_path_component(component);
-    }
-
-    fn pop_path_component(&mut self) {
-        self.inner.pop_path_component();
-    }
-
-    fn visit_tree(&mut self, entry: &gix::objs::tree::EntryRef<'_>) -> TreeVisitAction {
-        if !self.spend() {
-            // The budget is spent: never descend into further subtrees.
-            return std::ops::ControlFlow::Break(());
-        }
-        self.inner.visit_tree(entry)
-    }
-
-    fn visit_nontree(&mut self, entry: &gix::objs::tree::EntryRef<'_>) -> TreeVisitAction {
-        if !self.spend() {
-            return std::ops::ControlFlow::Continue(true);
-        }
-        self.inner.visit_nontree(entry)
-    }
-}
-
-/// The traversal's per-entry instruction, spelled once.
-type TreeVisitAction = std::ops::ControlFlow<(), bool>;
 
 /// The kind of the object a revision resolved to, for the refusal that
 /// names it.
@@ -826,7 +726,7 @@ mod tests {
         let base = repository.resolve("baseline").expect("base resolves");
         let head = repository.resolve("HEAD").expect("head resolves");
         let changed = repository
-            .changed_blobs(Some(&base), &head, &include_all, 64)
+            .changed_blobs(Some(&base), &head, &include_all)
             .expect("comparison");
 
         assert_eq!(
@@ -837,7 +737,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["gone.rs", "lib.rs", "nested/added.rs"]
         );
-        assert!(!changed.is_truncated());
     }
 
     /// Two revisions holding one tree answer no changed path at all.
@@ -847,16 +746,15 @@ mod tests {
         let repository = Repository::open(directory.path()).expect("repository");
         let head = repository.resolve("HEAD").expect("head resolves");
         let changed = repository
-            .changed_blobs(Some(&head), &head, &include_all, 64)
+            .changed_blobs(Some(&head), &head, &include_all)
             .expect("comparison");
         assert!(changed.blobs().is_empty());
-        assert!(!changed.is_truncated());
     }
 
     /// The path bound counts the paths that pass `includes`, and a
     /// comparison that reaches it answers what fit and says so.
     #[test]
-    fn test_changed_blobs_stops_at_the_path_bound_and_reports_truncation() {
+    fn test_changed_blobs_collects_every_selected_path() {
         let directory = repository_fixture();
         let root = directory.path();
         git(root, &["tag", "baseline"]);
@@ -870,11 +768,10 @@ mod tests {
         let base = repository.resolve("baseline").expect("base resolves");
         let head = repository.resolve("HEAD").expect("head resolves");
         let changed = repository
-            .changed_blobs(Some(&base), &head, &include_all, 2)
+            .changed_blobs(Some(&base), &head, &include_all)
             .expect("comparison");
 
-        assert_eq!(changed.blobs().len(), 2);
-        assert!(changed.is_truncated());
+        assert_eq!(changed.blobs().len(), 4);
     }
 
     /// The predicate drops paths before the budget is spent, so a pair
@@ -899,11 +796,10 @@ mod tests {
         let head = repository.resolve("HEAD").expect("head resolves");
         let outside_vendor = |path: &str| !path.starts_with("vendor/");
         let changed = repository
-            .changed_blobs(Some(&base), &head, &outside_vendor, 2)
+            .changed_blobs(Some(&base), &head, &outside_vendor)
             .expect("comparison");
 
         assert!(changed.blobs().is_empty());
-        assert!(!changed.is_truncated());
     }
 
     /// A workspace below the repository root lists changed paths relative to
@@ -924,7 +820,7 @@ mod tests {
         let base = repository.resolve("baseline").expect("base resolves");
         let head = repository.resolve("HEAD").expect("head resolves");
         let changed = repository
-            .changed_blobs(Some(&base), &head, &include_all, 64)
+            .changed_blobs(Some(&base), &head, &include_all)
             .expect("comparison");
 
         assert_eq!(
@@ -952,7 +848,7 @@ mod tests {
         let base = repository.resolve("baseline").expect("base resolves");
         let head = repository.resolve("HEAD").expect("head resolves");
         let changed = repository
-            .changed_blobs(Some(&base), &head, &include_all, 64)
+            .changed_blobs(Some(&base), &head, &include_all)
             .expect("comparison");
 
         assert!(changed.blobs().is_empty());
@@ -970,7 +866,7 @@ mod tests {
         let base = repository.resolve("main").expect("base resolves");
         let broken = repository.resolve("broken").expect("broken resolves");
         let error = repository
-            .changed_blobs(Some(&base), &broken, &include_all, 64)
+            .changed_blobs(Some(&base), &broken, &include_all)
             .expect_err("an unreadable tree must refuse");
 
         assert_eq!(error.slug(), errors::history::storage::SLUG);
@@ -1073,22 +969,18 @@ mod tests {
         let repository = Repository::open(directory.path()).expect("repository");
         let head = repository.resolve("HEAD").expect("head resolves");
         let all: Vec<String> = repository
-            .tree_files(&head, &include_all, REVISION_TREE_ENTRIES_MAX)
+            .tree_files(&head, &include_all)
             .expect("listing")
             .iter()
             .map(|file| file.path().to_owned())
             .collect();
         assert_eq!(all, ["README.md", "lib.rs", "src/extra.rs"]);
         let rust_only: Vec<String> = repository
-            .tree_files(
-                &head,
-                &|path| {
-                    Path::new(path)
-                        .extension()
-                        .is_some_and(|extension| extension == "rs")
-                },
-                REVISION_TREE_ENTRIES_MAX,
-            )
+            .tree_files(&head, &|path| {
+                Path::new(path)
+                    .extension()
+                    .is_some_and(|extension| extension == "rs")
+            })
             .expect("filtered listing")
             .iter()
             .map(|file| file.path().to_owned())
@@ -1107,7 +999,7 @@ mod tests {
         )
         .expect("uncommitted source");
         let listed: Vec<String> = repository
-            .tree_files(&head, &include_all, REVISION_TREE_ENTRIES_MAX)
+            .tree_files(&head, &include_all)
             .expect("listing")
             .iter()
             .map(|file| file.path().to_owned())
@@ -1128,7 +1020,7 @@ mod tests {
         let repository = Repository::open(directory.path()).expect("repository");
         let head = repository.resolve("HEAD").expect("head resolves");
         let listed: Vec<String> = repository
-            .tree_files(&head, &include_all, REVISION_TREE_ENTRIES_MAX)
+            .tree_files(&head, &include_all)
             .expect("listing")
             .iter()
             .map(|file| file.path().to_owned())
@@ -1148,7 +1040,7 @@ mod tests {
         let repository = Repository::open(&workspace).expect("repository");
         let head = repository.resolve("HEAD").expect("head resolves");
         let listed: Vec<String> = repository
-            .tree_files(&head, &include_all, REVISION_TREE_ENTRIES_MAX)
+            .tree_files(&head, &include_all)
             .expect("listing")
             .iter()
             .map(|file| file.path().to_owned())
@@ -1161,7 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tree_files_refuses_a_tree_over_the_entry_bound() {
+    fn test_tree_files_collects_every_selected_file() {
         let directory = repository_fixture();
         fs::create_dir_all(directory.path().join("src")).expect("directory");
         fs::write(directory.path().join("src/extra.rs"), "pub fn extra() {}\n").expect("source");
@@ -1169,17 +1061,8 @@ mod tests {
         commit_all(directory.path(), "grow the tree");
         let repository = Repository::open(directory.path()).expect("repository");
         let head = repository.resolve("HEAD").expect("head resolves");
-        let error = repository
-            .tree_files(&head, &include_all, 2)
-            .expect_err("four entries must refuse a two-entry budget");
-        assert_eq!(error.slug(), errors::history::tree_too_large::SLUG);
-        assert!(
-            error
-                .context()
-                .any(|(key, value)| key == "entries_max" && value == "2")
-        );
         let exactly_enough = repository
-            .tree_files(&head, &include_all, 4)
+            .tree_files(&head, &include_all)
             .expect("a budget covering every entry lists the tree");
         assert_eq!(exactly_enough.len(), 3, "three files beside one directory");
     }
@@ -1189,9 +1072,7 @@ mod tests {
         let directory = repository_fixture();
         let repository = Repository::open(directory.path()).expect("repository");
         let head = repository.resolve("HEAD").expect("head resolves");
-        let files = repository
-            .tree_files(&head, &include_all, REVISION_TREE_ENTRIES_MAX)
-            .expect("listing");
+        let files = repository.tree_files(&head, &include_all).expect("listing");
         let bytes = repository
             .blob_bytes(&files[0], 4_096)
             .expect("bytes within bound");
@@ -1245,14 +1126,6 @@ mod tests {
                 "resolved_kind",
             ),
             (
-                errors::history::tree_too_large()
-                    .limit("revision_tree_entries_max")
-                    .entries_max(4_usize)
-                    .error(),
-                errors::history::tree_too_large::SLUG,
-                "entries_max",
-            ),
-            (
                 errors::history::blob_too_large()
                     .path(Path::new("src/lib.rs"))
                     .bytes_max(4_usize)
@@ -1260,14 +1133,6 @@ mod tests {
                     .error(),
                 errors::history::blob_too_large::SLUG,
                 "bytes_max",
-            ),
-            (
-                errors::history::too_many_tags()
-                    .limit("tags_max")
-                    .tags_max(4_usize)
-                    .error(),
-                errors::history::too_many_tags::SLUG,
-                "tags_max",
             ),
             (
                 errors::history::path_unrepresentable()
@@ -1295,19 +1160,20 @@ mod tests {
     }
 
     #[test]
-    fn test_tree_files_stops_descending_once_the_budget_is_spent() {
+    fn test_tree_files_collects_nested_files() {
         let directory = repository_fixture();
         fs::create_dir_all(directory.path().join("src")).expect("directory");
         fs::write(directory.path().join("src/extra.rs"), "pub fn extra() {}\n").expect("source");
         commit_all(directory.path(), "grow below a directory");
         let repository = Repository::open(directory.path()).expect("repository");
         let head = repository.resolve("HEAD").expect("head resolves");
-        // Budget 1: the root's first entry spends it, so the `src` subtree
-        // is refused before the walk ever descends into it.
-        let error = repository
-            .tree_files(&head, &include_all, 1)
-            .expect_err("a subtree past the budget must refuse, not descend");
-        assert_eq!(error.slug(), errors::history::tree_too_large::SLUG);
+        let files = repository
+            .tree_files(&head, &include_all)
+            .expect("nested tree");
+        assert_eq!(
+            files.iter().map(TreeFile::path).collect::<Vec<_>>(),
+            ["lib.rs", "src/extra.rs"]
+        );
     }
 
     /// The loose object file holding `commit_id`.
@@ -1353,11 +1219,11 @@ mod tests {
         let repository = Repository::open(root).expect("repository");
 
         let error = repository
-            .tree_files(&head, &include_all, 16)
+            .tree_files(&head, &include_all)
             .expect_err("missing commit");
         assert_missing_object(&error, "read commit", &object_id);
         let error = repository
-            .changed_blobs(Some(&head), &head, &include_all, 16)
+            .changed_blobs(Some(&head), &head, &include_all)
             .expect_err("missing commit");
         assert_missing_object(&error, "read commit", &object_id);
         drop(repository);
@@ -1366,14 +1232,14 @@ mod tests {
         let restored = Repository::open(root).expect("repository");
         assert_eq!(
             restored
-                .tree_files(&head, &include_all, 16)
+                .tree_files(&head, &include_all)
                 .expect("files")
                 .len(),
             1
         );
         assert!(
             restored
-                .changed_blobs(Some(&head), &head, &include_all, 16)
+                .changed_blobs(Some(&head), &head, &include_all)
                 .expect("comparison")
                 .blobs()
                 .is_empty()
@@ -1395,11 +1261,11 @@ mod tests {
         let repository = Repository::open(root).expect("repository");
 
         let error = repository
-            .tree_files(&head, &include_all, 16)
+            .tree_files(&head, &include_all)
             .expect_err("missing tree");
         assert_missing_object(&error, "read commit tree", &object_id);
         let error = repository
-            .changed_blobs(Some(&head), &head, &include_all, 16)
+            .changed_blobs(Some(&head), &head, &include_all)
             .expect_err("missing tree");
         assert_missing_object(&error, "read commit tree", &object_id);
         drop(repository);
@@ -1408,7 +1274,7 @@ mod tests {
         let restored = Repository::open(root).expect("repository");
         assert_eq!(
             restored
-                .tree_files(&head, &include_all, 16)
+                .tree_files(&head, &include_all)
                 .expect("files")
                 .len(),
             1
@@ -1422,9 +1288,7 @@ mod tests {
         let root = directory.path();
         let repository = Repository::open(root).expect("repository");
         let head = repository.resolve("HEAD").expect("head");
-        let files = repository
-            .tree_files(&head, &include_all, 16)
-            .expect("files");
+        let files = repository.tree_files(&head, &include_all).expect("files");
         let object_id = files[0].blob_id();
         drop(repository);
         let path = loose_object(root, &object_id);
@@ -1432,9 +1296,7 @@ mod tests {
         fs::remove_file(&path).expect("remove blob");
         let repository = Repository::open(root).expect("repository");
         assert_eq!(
-            repository
-                .tree_files(&head, &include_all, 16)
-                .expect("files"),
+            repository.tree_files(&head, &include_all).expect("files"),
             files
         );
         let error = repository
@@ -1461,7 +1323,7 @@ mod tests {
         let broken = repository.resolve("broken").expect("broken branch");
         let object_id = "0123456789abcdef0123456789abcdef01234567";
         let error = repository
-            .tree_files(&broken, &include_all, 16)
+            .tree_files(&broken, &include_all)
             .expect_err("missing subtree");
         assert_missing_object(&error, "walk commit tree", object_id);
     }
@@ -1473,7 +1335,7 @@ mod tests {
         let repository = Repository::open(directory.path()).expect("repository");
         let raw = repository.resolve("raw").expect("raw branch resolves");
         let error = repository
-            .tree_files(&raw, &include_all, REVISION_TREE_ENTRIES_MAX)
+            .tree_files(&raw, &include_all)
             .expect_err("a committed non-UTF-8 path must refuse");
         assert_eq!(error.slug(), errors::history::path_unrepresentable::SLUG);
         assert!(

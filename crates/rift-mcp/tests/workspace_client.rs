@@ -349,7 +349,6 @@ pub(crate) async fn populated_answer(
                 ReadWarning::LexicalRankingUnavailable { .. }
                     | ReadWarning::StaleIndex { .. }
                     | ReadWarning::PatternIndexPreparing { .. }
-                    | ReadWarning::HistoryStoreFilling { .. }
             );
         }
         if !pending {

@@ -615,7 +615,6 @@ max_concurrent = 2
 
 [providers.history]
 enabled = true
-max_revisions = 500
 
 [search.ranking]
 identifier_weight = 0.3

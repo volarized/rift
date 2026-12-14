@@ -278,25 +278,14 @@ pub enum SearchHitTarget {
     },
 }
 
-/// Most bytes of a commit message one [`CommitHit`] carries; a longer message is cut at
-/// the last character boundary within the bound.
-pub const COMMIT_MESSAGE_BYTES_MAX: usize = 4_096;
-
-/// Most changed paths one [`CommitHit`] lists.
-pub const COMMIT_PATHS_MAX: usize = 32;
-
 /// One commit whose message matched a commit search, as the history store holds it.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommitHit {
     /// The commit id, as the workspace's version control spells it.
     pub revision: RevisionId,
-    /// The commit message, cut at `COMMIT_MESSAGE_BYTES_MAX` bytes on a character boundary.
-    #[schemars(length(max = COMMIT_MESSAGE_BYTES_MAX))]
+    /// The full commit message.
     pub message: String,
-    /// Whether the message ran past `COMMIT_MESSAGE_BYTES_MAX` bytes, so `message` holds
-    /// its first bytes alone.
-    pub message_truncated: bool,
     /// Who authored the commit, as the version control records it.
     pub author: CommitAuthor,
     /// When the commit was committed, as RFC 3339 date-time carrying the recorded offset:
@@ -304,12 +293,9 @@ pub struct CommitHit {
     #[schemars(length(max = 64))]
     pub timestamp: String,
     /// The paths the commit changed against the commit it was compared with, in path order,
-    /// at most `COMMIT_PATHS_MAX`. A path `[source]` leaves out of the index, or a lockfile
+    /// A path `[source]` leaves out of the index, or a lockfile
     /// `[search.text] excluded_lockfiles` names, is not listed.
-    #[schemars(length(max = COMMIT_PATHS_MAX))]
     pub paths: Vec<ProjectPath>,
-    /// Whether the commit changed more paths than `paths` lists.
-    pub paths_truncated: bool,
 }
 
 /// Most characters one search `pattern` may hold, the unit the schema's `maxLength`
@@ -725,7 +711,7 @@ pub enum SearchParamsTarget {
                     "commit": {
                         "revision": "9c1d4e7a2b8f03d5e6a1c4b7d9e2f0a3b5c8d1e4",
                         "message": "Bound comparisons at 512 changed paths\n\nA comparison that reaches the bound answers from the paths that fit and warns change_truncated.\n",
-                        "message_truncated": false,
+
                         "author": {
                             "name": "Alice",
                             "email": "alice@example.com"
@@ -735,7 +721,7 @@ pub enum SearchParamsTarget {
                             "crates/rift-protocol/src/search.rs",
                             "crates/rift-server/src/change.rs"
                         ],
-                        "paths_truncated": false
+
                     }
                 }
             }

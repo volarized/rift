@@ -2207,11 +2207,11 @@ mod tests {
             "hit": {"target": "commit", "commit": {
                 "revision": revision,
                 "message": "Bound comparisons at 512 changed paths\n",
-                "message_truncated": false,
+
                 "author": {"name": "Alice", "email": "alice@example.com"},
                 "timestamp": "2026-09-22T14:03:11+02:00",
                 "paths": ["crates/rift-server/src/change.rs"],
-                "paths_truncated": false
+
             }}
         }))
         .expect("a commit hit");

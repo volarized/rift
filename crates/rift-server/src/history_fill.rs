@@ -12,18 +12,10 @@ use rift_error::errors;
 use rift_history::{Repository, ResolvedRevision};
 use rift_history_store::{CommitRecord, HeldCommit};
 use rift_index::WorkspaceIndexLimits;
-use rift_protocol::configuration::{
-    ConfigurationViolation, HISTORY_RELEASE_TAGS_DEFAULT, HISTORY_RELEASE_TAGS_MAX,
-    HISTORY_REVISIONS_MAX, HISTORY_TREE_ENTRIES_DEFAULT, HISTORY_TREE_ENTRIES_MAX,
-    HistoryConfiguration, HistoryStrategy,
-};
+use rift_protocol::configuration::{HistoryConfiguration, HistoryStrategy};
 use rift_protocol::read::CommitAuthor;
 
 use crate::read::RiftError;
-
-/// Default bound for tags one release selection reads.
-pub const RELEASE_TAGS_MAX: usize = 65_536;
-const _: () = assert!(RELEASE_TAGS_MAX as u64 == HISTORY_RELEASE_TAGS_DEFAULT);
 
 /// The characters that open a wildcard in a tag pattern: the literal text a
 /// release selection strips ends before the first of them.
@@ -71,7 +63,6 @@ pub struct FillPlan {
     pending: Vec<PendingCommit>,
     needs_trim: bool,
     unversioned: Vec<UnversionedTag>,
-    releases_past_bound: usize,
 }
 
 impl FillPlan {
@@ -99,13 +90,6 @@ impl FillPlan {
     #[must_use]
     pub fn unversioned(&self) -> &[UnversionedTag] {
         &self.unversioned
-    }
-
-    /// Releases the patterns selected past `max_revisions`, which the store
-    /// does not hold.
-    #[must_use]
-    pub const fn releases_past_bound(&self) -> usize {
-        self.releases_past_bound
     }
 }
 
@@ -226,13 +210,7 @@ pub struct HistoryAnalysis {
     visible: rift_index::RevisionPaths,
     language: rift_index::WorkspaceLanguagePolicy,
     strategy: HistoryStrategy,
-    revisions_max: usize,
-    /// Commits one plan selects in total, across the default branch and every live
-    /// worktree; unbounded unless [`Self::with_selection_bound`] sets it.
-    selected_max: usize,
     releases: Option<ReleasePatterns>,
-    tree_entries_max: usize,
-    release_tags_max: usize,
 }
 
 impl HistoryAnalysis {
@@ -244,7 +222,7 @@ impl HistoryAnalysis {
     ///
     /// Returns [`RiftError`] when no repository versions `root`, a
     /// `[source]` or language pattern does not compile, or a release
-    /// pattern is no tag pattern, or a collection bound is outside its accepted range.
+    /// pattern is no tag pattern.
     pub fn open(
         root: &Path,
         history: &HistoryConfiguration,
@@ -261,9 +239,7 @@ impl HistoryAnalysis {
             HistoryStrategy::Everything => None,
             HistoryStrategy::Selective => Some(ReleasePatterns::compile(&history.releases)?),
         };
-        let revisions_max =
-            usize::try_from(history.max_revisions.min(HISTORY_REVISIONS_MAX)).unwrap_or(usize::MAX);
-        Self {
+        Ok(Self {
             root: repository.root().to_path_buf(),
             common_directory: repository.common_directory().to_path_buf(),
             visibility: visibility.clone(),
@@ -278,64 +254,8 @@ impl HistoryAnalysis {
                 text_inclusion,
             )?,
             strategy: history.strategy,
-            revisions_max,
-            selected_max: usize::MAX,
             releases,
-            tree_entries_max: usize::try_from(HISTORY_TREE_ENTRIES_DEFAULT).unwrap_or(usize::MAX),
-            release_tags_max: RELEASE_TAGS_MAX,
-        }
-        .with_collection_bounds(
-            usize::try_from(history.tree_entries).unwrap_or(usize::MAX),
-            usize::try_from(history.release_tags).unwrap_or(usize::MAX),
-        )
-    }
-
-    /// Replaces the entry and tag bounds one history collection runs under.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when a bound is outside the accepted history range.
-    pub fn with_collection_bounds(
-        mut self,
-        tree_entries_max: usize,
-        release_tags_max: usize,
-    ) -> Result<Self, RiftError> {
-        for (field, value, maximum) in [
-            (
-                "providers.history.tree_entries",
-                tree_entries_max,
-                HISTORY_TREE_ENTRIES_MAX,
-            ),
-            (
-                "providers.history.release_tags",
-                release_tags_max,
-                HISTORY_RELEASE_TAGS_MAX,
-            ),
-        ] {
-            let value = u64::try_from(value).unwrap_or(u64::MAX);
-            if !(1..=maximum).contains(&value) {
-                return Err(rift_core::configuration_violation_error(
-                    &ConfigurationViolation::LimitOutOfRange {
-                        field,
-                        value,
-                        min: 1,
-                        max: maximum,
-                    },
-                ));
-            }
-        }
-        self.tree_entries_max = tree_entries_max;
-        self.release_tags_max = release_tags_max;
-        Ok(self)
-    }
-
-    /// The same analysis whose plan selects at most `selected_max` commits in total: the
-    /// first ones in selection order, the default branch's newest first, then each live
-    /// worktree's changes. The store keeps only those.
-    #[must_use]
-    pub const fn with_selection_bound(mut self, selected_max: usize) -> Self {
-        self.selected_max = selected_max;
-        self
+        })
     }
 
     /// The common git directory the history store of this repository lives
@@ -352,10 +272,8 @@ impl HistoryAnalysis {
 
     /// What the store owes the strategy, given what it `held`.
     ///
-    /// Under `everything` the store keeps the default branch's newest `max_revisions`
-    /// first-parent commits and each live worktree's newest commits outside the default
-    /// branch, up to the same bound. Under `selective` it keeps the newest `max_revisions` releases
-    /// in version order, each compared with the release before it.
+    /// Keeps first-parent history from the default branch and live worktrees, or every
+    /// selected release in version order.
     ///
     /// # Errors
     ///
@@ -366,14 +284,6 @@ impl HistoryAnalysis {
             _ => self.default_branch_window()?,
         };
         let mut plan = selected;
-        if plan.pending.len() > self.selected_max {
-            plan.pending.truncate(self.selected_max);
-            plan.keep = plan
-                .pending
-                .iter()
-                .map(|pending| pending.revision.commit_id())
-                .collect();
-        }
         plan.needs_trim = held.keys().any(|id| !plan.keep.contains(id));
         plan.pending
             .retain(|pending| held.get(&pending.revision.commit_id()) != Some(&pending.held()));
@@ -397,22 +307,22 @@ impl HistoryAnalysis {
             }
         };
         if let Some(default) = &default {
-            include(repository.first_parent_window(default, self.revisions_max)?);
+            include(repository.first_parent_window(default)?);
         }
         for head in repository.live_heads()? {
             let window = match &default {
-                Some(default) => repository.worktree_changes(&head, default, self.revisions_max)?,
-                None => repository.first_parent_window(&head, self.revisions_max)?,
+                Some(default) => repository.worktree_changes(&head, default)?,
+                None => repository.first_parent_window(&head)?,
             };
             include(window);
         }
         Ok(plan)
     }
 
-    /// The newest `max_revisions` releases `releases` selects, each compared
+    /// Every release `releases` selects, each compared
     /// with the one before it in version order, the oldest with nothing.
     fn selected_releases(&self, releases: &ReleasePatterns) -> Result<FillPlan, RiftError> {
-        let tagged = self.repository()?.tagged_commits(self.release_tags_max)?;
+        let tagged = self.repository()?.tagged_commits()?;
         let mut plan = FillPlan::default();
         let mut versioned: Vec<(semver::Version, String, ResolvedRevision)> = Vec::new();
         for tag in tagged {
@@ -430,10 +340,8 @@ impl HistoryAnalysis {
         versioned.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
         let mut seen: HashSet<String> = HashSet::new();
         versioned.retain(|(_, _, revision)| seen.insert(revision.commit_id()));
-        plan.releases_past_bound = versioned.len().saturating_sub(self.revisions_max);
-        let kept = &versioned[plan.releases_past_bound..];
         let mut base: Option<&ResolvedRevision> = None;
-        for (_, _, revision) in kept {
+        for (_, _, revision) in &versioned {
             plan.keep.insert(revision.commit_id());
             plan.pending.push(PendingCommit {
                 revision: revision.clone(),
@@ -449,10 +357,7 @@ impl HistoryAnalysis {
     /// Analyzes one pending commit into the rows it writes. `cancelled` is
     /// asked before and after the bounded comparison; cancellation publishes no record.
     ///
-    /// A commit compared with nothing writes its facts and no path. A commit
-    /// whose changed paths pass `providers.history.tree_entries` writes none of
-    /// them and retains missing-evidence state internally; a timeline through it
-    /// logs that the commit's contribution changes could not be established.
+    /// A history boundary records its commit facts without inventing prior evidence.
     ///
     /// # Errors
     ///
@@ -489,27 +394,14 @@ impl HistoryAnalysis {
         if cancelled() {
             return Ok(None);
         }
-        let changed = repository.changed_blobs(
-            pending.base.as_ref(),
-            &pending.revision,
-            &|path| {
+        let changed =
+            repository.changed_blobs(pending.base.as_ref(), &pending.revision, &|path| {
                 self.visible.includes(path) && !self.language.excludes_lockfile(Path::new(path))
-            },
-            self.tree_entries_max,
-        )?;
-        if changed.is_truncated() {
-            return errors::history::tree_too_large()
-                .limit("revision_tree_entries_max")
-                .entries_max(self.tree_entries_max)
-                .fail();
-        }
-        let limits = self
-            .limits
-            .with_revision_tree_entries(self.tree_entries_max)?;
+            })?;
         let (contributions, complete, parsed_bytes) = crate::change::committed_changes(
             &self.root,
             (pending.base.as_ref(), &pending.revision, changed.blobs()),
-            limits,
+            self.limits,
             (&self.visibility, &self.inclusion, &self.languages),
             &self.cache,
         )?;

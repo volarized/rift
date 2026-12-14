@@ -50,7 +50,6 @@ impl WorkspaceIndex {
     pub fn seed_repository_syntax(
         &self,
         visibility: &SourceVisibility,
-        commits_max: usize,
         cache: &crate::WorkspaceContentCache,
         (files_written, cancelled): (&crate::FileProgress, &dyn Fn() -> bool),
     ) -> Result<(), RiftError> {
@@ -67,8 +66,7 @@ impl WorkspaceIndex {
         let language = self.language_policy();
         let paths = RevisionPaths::build(self.root(), visibility)?;
         let includes = |path: &str| paths.includes(path);
-        let selection_max = bounds.revision_tree_entries_max();
-        let baseline = repository.tree_files(&head, &includes, selection_max)?;
+        let baseline = repository.tree_files(&head, &includes)?;
         let seed = |files: &[TreeFile]| -> Result<(), RiftError> {
             files_written.grow(crate::WriteStep::Syntax, files.len());
             let mut workspace_bytes = 0;
@@ -103,20 +101,13 @@ impl WorkspaceIndex {
             Ok(())
         };
         seed(&baseline)?;
-        let window = repository.first_parent_window(&head, commits_max)?;
+        let window = repository.first_parent_window(&head)?;
         for pair in window.windows(2) {
             let delta = repository.changed_blobs(
                 Some(pair[1].revision()),
                 pair[0].revision(),
                 &includes,
-                selection_max,
             )?;
-            if delta.is_truncated() {
-                return errors::history::storage()
-                    .operation("compare default branch revisions")
-                    .detail("the changed path count exceeds the revision tree bound")
-                    .fail();
-            }
             let older = delta
                 .blobs()
                 .iter()
@@ -299,11 +290,7 @@ impl WorkspaceIndex {
         cache: crate::WorkspaceContentCache,
     ) -> Result<Self, RiftError> {
         let visible = RevisionPaths::build(repository.root(), visibility)?;
-        let listed = repository.tree_files(
-            revision,
-            &|path| visible.includes(path),
-            limits.revision_tree_entries_max(),
-        )?;
+        let listed = repository.tree_files(revision, &|path| visible.includes(path))?;
         Self::from_git_files(
             (repository, owner),
             (&listed, None),
@@ -671,7 +658,7 @@ mod tests {
         )?;
         let cache = crate::WorkspaceContentCache::default().for_workspace(root)?;
         let files = crate::FileProgress::over(4);
-        index.seed_repository_syntax(&visibility, 2, &cache, (&files, &|| false))?;
+        index.seed_repository_syntax(&visibility, &cache, (&files, &|| false))?;
         // The seed is one of four write steps, so finishing it moves a quarter of each file.
         assert_eq!(
             files.read(),
@@ -680,7 +667,7 @@ mod tests {
         );
         let provider =
             rift_syntax::registry::provider_for_extension("rs").ok_or("Rust provider")?;
-        for (source, saved) in [(oldest, false), (previous, true), (latest, true)] {
+        for (source, saved) in [(oldest, true), (previous, true), (latest, true)] {
             fs::write(root.join("probe.rs"), source)?;
             let id = rift_history::fixture::hash_object(root, "probe.rs");
             let mut bytes = [0_u8; 20];

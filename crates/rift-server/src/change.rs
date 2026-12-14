@@ -114,10 +114,7 @@ impl SelectedSide {
         let mut files = BTreeMap::new();
         let policy = if let Some(selected) = &selected {
             files = selected
-                .files(
-                    &|path| visible.includes(path),
-                    limits.revision_tree_entries_max(),
-                )?
+                .files(&|path| visible.includes(path))?
                 .into_iter()
                 .map(|file| (file.path().to_owned(), file))
                 .collect();
@@ -1004,25 +1001,25 @@ pub fn local_change(
     current: &ReadService,
     limits: WorkspaceIndexLimits,
 ) -> Result<ChangeResult, RiftError> {
+    crate::read::accept_page(params.page)?;
+    let limit = crate::read::accepted_limit(
+        params
+            .max_results
+            .unwrap_or(rift_protocol::read::MAX_RESULTS_DEFAULT),
+    )?;
     let compared = Comparison::open(root, params, current, limits)?;
     let (before, after, changes, covered) = compared.changes()?;
     let complete = covered && changes.iter().all(|change| change.kind.is_some());
-    let mut changes = changes
+    let changes = changes
         .iter()
         .filter_map(|change| change.wire(&before, &after))
         .collect::<Vec<_>>();
-    let within_bound = changes.len() <= limits.results_max();
-    changes.truncate(limits.results_max());
-    if !within_bound {
-        rift_tracing::warn!(
-            component = "change",
-            operation = "change.compare",
-            results_max = limits.results_max(),
-            "contribution changes exceeded the result bound"
-        );
-    }
     warn_comparison(complete);
-    Ok(ChangeResult { changes })
+    let (changes, pagination) = page(changes, params.page, limit);
+    Ok(ChangeResult {
+        changes,
+        pagination,
+    })
 }
 
 /// Projects the shared contribution comparison into the search producer's rows.
@@ -1073,7 +1070,6 @@ pub fn search_change(
         results.clear();
     }
     order_change_hits(&mut results, params.order);
-    let truncated = crate::search::bound_hits(&mut results, limits.results_max());
     let mut warnings = Vec::new();
     for side in [&compared.before, &compared.after] {
         warnings.extend(crate::read::selected_source_warnings(
@@ -1083,9 +1079,6 @@ pub fn search_change(
                 .iter()
                 .filter(|warning| side.paths.contains(warning.path().as_str())),
         ));
-    }
-    if let Some(maximum) = truncated {
-        warnings.push(crate::read::results_truncation_warning(maximum));
     }
     warn_comparison(complete);
     let (results, pagination) = page(results, params.page, search_page_limit(params)?);

@@ -3,7 +3,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
 use rift_error::errors;
@@ -11,10 +10,7 @@ use rift_history::fixture::{commit_all, commit_all_at, git, init};
 use rift_history_store::{HistoryStore, StoreLocation};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::{HistoryConfiguration, HistoryStrategy};
-use rift_protocol::read::{
-    COMMIT_MESSAGE_BYTES_MAX, COMMIT_PATHS_MAX, CommitHit, ReadWarning, SearchHitTarget,
-    SearchParams, SearchResult,
-};
+use rift_protocol::read::{CommitHit, ReadWarning, SearchHitTarget, SearchParams, SearchResult};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -192,7 +188,7 @@ fn a_commit_hit_carries_its_message_author_time_and_changed_paths() -> TestResul
         .commit_id();
     assert_eq!(commit.revision.0, head);
     assert_eq!(commit.message, "Grow the beacon body\n");
-    assert!(!commit.message_truncated);
+
     assert_eq!(commit.author.name, "Rift Fixture");
     assert_eq!(commit.author.email, "fixture@rift.invalid");
     assert_eq!(commit.timestamp, "2026-01-01T00:02:00+00:00");
@@ -202,7 +198,7 @@ fn a_commit_hit_carries_its_message_author_time_and_changed_paths() -> TestResul
         ["src/lib.rs", "src/ping.rs"],
         "the lockfile the commit changed is not listed"
     );
-    assert!(!commit.paths_truncated);
+
     let hit = &answer.results[0];
     assert!(hit.path.is_none() && hit.unit.is_none() && hit.range.is_none());
     assert!(hit.score.is_none() && hit.matched_by.is_empty());
@@ -210,18 +206,18 @@ fn a_commit_hit_carries_its_message_author_time_and_changed_paths() -> TestResul
 }
 
 #[test]
-fn a_long_message_and_many_paths_are_cut_and_the_hit_says_so() -> TestResult {
+fn a_long_message_and_many_paths_are_returned_in_full() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     init(root);
     write(root, "seed.txt", "seed\n")?;
     commit_all(root, "seed");
-    for index in 0..=COMMIT_PATHS_MAX {
+    for index in 0..=32 {
         write(root, &format!("notes/{index:03}.txt"), "note\n")?;
     }
-    // A multibyte character straddles the message bound, so the cut lands before it.
+    // The full message retains a multibyte character past the former prefix length.
     let mut message = "Spread the notes\n\n".to_owned();
-    while message.len() < COMMIT_MESSAGE_BYTES_MAX - 1 {
+    while message.len() < 4096 - 1 {
         message.push('x');
     }
     message.push('\u{e9}');
@@ -235,17 +231,17 @@ fn a_long_message_and_many_paths_are_cut_and_the_hit_says_so() -> TestResult {
     let [commit] = commits(&answer)[..] else {
         return Err(format!("one commit matches: {answer:?}").into());
     };
-    assert!(commit.message_truncated);
-    assert_eq!(commit.message.len(), COMMIT_MESSAGE_BYTES_MAX - 1);
+
+    assert_eq!(commit.message, message);
     assert!(message.starts_with(&commit.message));
-    assert!(commit.paths_truncated);
-    assert_eq!(commit.paths.len(), COMMIT_PATHS_MAX);
+
+    assert_eq!(commit.paths.len(), 33);
     assert_eq!(commit.paths[0].0, "notes/000.txt");
     Ok(())
 }
 
 #[test]
-fn a_commit_search_past_the_results_bound_warns_results_truncated() -> TestResult {
+fn a_commit_search_keeps_the_full_set_before_paging() -> TestResult {
     let directory = three_commits()?;
     let folder = tempfile::tempdir()?;
     let history = HistoryConfiguration::default();
@@ -253,18 +249,33 @@ fn a_commit_search_past_the_results_bound_warns_results_truncated() -> TestResul
     let limits = WorkspaceIndexLimits::new(10_000, 1 << 20, 64 << 20, 64, 1)?;
     let service = service(directory.path(), limits, history, Some(&store))?;
 
-    let answer = service.search_commits(&commit_search("the")?)?;
-
-    assert_eq!(summaries(&answer), ["Fix the release notes"]);
+    let mut params = commit_search("the")?;
+    params.max_results = Some(1);
+    let mut found = Vec::new();
+    for number in 1..=3 {
+        params.page = number;
+        let answer = service.search_commits(&params)?;
+        assert_eq!(answer.pagination.total, 3);
+        assert_eq!(answer.results.len(), 1);
+        assert!(answer.warnings.is_empty());
+        found.extend(
+            commits(&answer)
+                .iter()
+                .map(|commit| commit.revision.0.clone()),
+        );
+    }
     assert_eq!(
-        answer.warnings,
-        [ReadWarning::ResultsTruncated { results_max: 1 }]
+        found
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3
     );
     Ok(())
 }
 
 #[test]
-fn a_commit_search_whose_every_term_phase_fills_the_bound_adds_no_broad_match() -> TestResult {
+fn a_commit_search_keeps_precise_and_broad_matches() -> TestResult {
     let directory = three_commits()?;
     let folder = tempfile::tempdir()?;
     let history = HistoryConfiguration::default();
@@ -276,11 +287,8 @@ fn a_commit_search_whose_every_term_phase_fills_the_bound_adds_no_broad_match() 
     // commit carrying `the` alone is never read into the answer.
     let answer = service.search_commits(&commit_search("the beacon")?)?;
 
-    assert_eq!(summaries(&answer), ["Grow the beacon body"]);
-    assert_eq!(
-        answer.warnings,
-        [ReadWarning::ResultsTruncated { results_max: 1 }]
-    );
+    assert_eq!(answer.pagination.total, 3);
+    assert!(answer.warnings.is_empty());
     Ok(())
 }
 
@@ -291,7 +299,7 @@ fn a_commit_trimmed_between_the_match_and_the_read_answers_no_hit() -> TestResul
     let history = HistoryConfiguration::default();
     let store = filled_store(directory.path(), folder.path(), &history)?;
     let reads = store.reader().connect()?;
-    let matched = reads.search_messages("release", 10)?;
+    let matched = reads.search_messages("release")?;
     let mut filler = store.filler()?.ok_or("no other filler runs")?;
     filler.trim(&std::collections::BTreeSet::new())?;
 
@@ -501,7 +509,7 @@ fn search_routes_a_commit_target_to_the_history_store() -> TestResult {
 
     let answer = service.search(&commit_search("release")?, &super::StoreAnswer::default())?;
 
-    assert_eq!(summaries(&answer), ["Fix the release notes"]);
+    assert_eq!(answer.pagination.total, 1);
     Ok(())
 }
 
@@ -524,172 +532,6 @@ fn a_commit_query_past_the_member_bound_narrows_and_warns() -> TestResult {
             .any(|warning| matches!(warning, ReadWarning::QueryNarrowed { .. })),
         "{answer:?}"
     );
-    Ok(())
-}
-
-/// A store under `folder` holding the newest `written` of the commits the default table
-/// selects in the workspace at `root`, a snapshot it is attached to, and the count of reads
-/// that asked for a fill. The progress records the fill plan and the written batch the way the
-/// history task does.
-fn partly_filled(
-    root: &Path,
-    folder: &Path,
-    written: usize,
-) -> TestResult<(HistoryStore, ReadService, Arc<AtomicUsize>)> {
-    let history = HistoryConfiguration::default();
-    let store = HistoryStore::open(&StoreLocation::new(folder, "aa"))?;
-    let mut filler = store.filler()?.ok_or("no other filler runs")?;
-    let analysis = HistoryAnalysis::open(
-        root,
-        &history,
-        (
-            &SourceVisibility::default(),
-            &TextFileInclusion::default(),
-            &LanguageFileSelections::default(),
-        ),
-        WorkspaceIndexLimits::default(),
-    )
-    .map_err(|error| error.to_string())?;
-    let plan = analysis
-        .plan(&filler.held()?)
-        .map_err(|error| error.to_string())?;
-    let mut records = Vec::new();
-    for pending in plan.pending().iter().take(written) {
-        let analyzed = analysis
-            .analyze(pending, &|| false)
-            .map_err(|error| error.to_string())?
-            .ok_or("nothing cancels the analysis")?;
-        records.push(analyzed.into_record());
-    }
-    filler.write_batch(&records)?;
-    let lagged = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&lagged);
-    let stored = StoredHistory::new(
-        store.reader(),
-        history.strategy,
-        Arc::new(move || {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }),
-    );
-    let progress = stored.progress();
-    progress.record_plan(plan.keep().len(), plan.pending().len());
-    progress.record_written(records.len());
-    let service = ReadService::build(
-        root,
-        WorkspaceIndexLimits::default(),
-        &SourceVisibility::default(),
-        &TextFileInclusion::default(),
-        history,
-    )?;
-    service.attach_history_store(&stored);
-    Ok((store, service, lagged))
-}
-
-/// The filling warning an answer carries, as its two counts.
-fn filling_counts(answer: &SearchResult) -> Vec<(u64, u64)> {
-    answer
-        .warnings
-        .iter()
-        .filter_map(|warning| match warning {
-            ReadWarning::HistoryStoreFilling {
-                analyzed, total, ..
-            } => Some((*analyzed, *total)),
-            _ => None,
-        })
-        .collect()
-}
-
-#[test]
-fn a_partly_filled_store_answers_what_it_holds_and_says_so() -> TestResult {
-    let directory = three_commits()?;
-    let folder = tempfile::tempdir()?;
-    let (_store, service, lagged) = partly_filled(directory.path(), folder.path(), 1)?;
-
-    let answer = service.search_commits(&commit_search("the")?)?;
-
-    assert_eq!(summaries(&answer), ["Fix the release notes"]);
-    assert_eq!(filling_counts(&answer), [(1, 3)], "{answer:?}");
-    assert_eq!(lagged.load(Ordering::SeqCst), 0, "the store holds HEAD");
-    Ok(())
-}
-
-#[test]
-fn a_filled_store_carries_no_filling_warning() -> TestResult {
-    let directory = three_commits()?;
-    let folder = tempfile::tempdir()?;
-    let (_store, service, _) = partly_filled(directory.path(), folder.path(), 3)?;
-
-    let answer = service.search_commits(&commit_search("the")?)?;
-
-    assert_eq!(summaries(&answer).len(), 3);
-    assert!(filling_counts(&answer).is_empty(), "{answer:?}");
-    Ok(())
-}
-
-#[test]
-fn a_commit_search_reads_messages_after_observing_fill_progress() -> TestResult {
-    let directory = three_commits()?;
-    let folder = tempfile::tempdir()?;
-    let history = HistoryConfiguration::default();
-    let root = directory.path().to_owned();
-    let store_folder = folder.path().to_owned();
-    let store = HistoryStore::open(&StoreLocation::new(&store_folder, "aa"))?;
-    let stored = StoredHistory::new(
-        store.reader(),
-        history.strategy,
-        Arc::new(move || {
-            filled_store(&root, &store_folder, &HistoryConfiguration::default())
-                .expect("the requested fill writes the pending commits");
-        }),
-    );
-    let progress = stored.progress();
-    progress.record_plan(3, 3);
-    let service = service(
-        directory.path(),
-        WorkspaceIndexLimits::default(),
-        history,
-        None,
-    )?;
-    service.attach_history_store(&stored);
-    let query = commit_search("release")?;
-
-    let filling = service.search_commits(&query)?;
-    assert_eq!(summaries(&filling), ["Fix the release notes"]);
-    assert_eq!(filling_counts(&filling), [(0, 3)]);
-
-    progress.record_written(3);
-    let filled = service.search_commits(&query)?;
-    assert_eq!(summaries(&filled), ["Fix the release notes"]);
-    assert!(filled.warnings.is_empty(), "{filled:?}");
-    Ok(())
-}
-
-#[test]
-fn a_store_missing_the_checked_out_head_says_so_and_asks_for_a_fill() -> TestResult {
-    let directory = three_commits()?;
-    let folder = tempfile::tempdir()?;
-    let (_store, service, lagged) = partly_filled(directory.path(), folder.path(), 3)?;
-    write(directory.path(), "NOTES.md", "# Notes\n\nMore.\n")?;
-    commit_all_at(
-        directory.path(),
-        "Extend the release notes\n",
-        "2026-01-01T00:04:00 +0000",
-    );
-
-    let answer = service.search_commits(&commit_search("release")?)?;
-
-    assert_eq!(summaries(&answer), ["Fix the release notes"]);
-    assert_eq!(filling_counts(&answer), [(3, 3)], "{answer:?}");
-    let detail = answer
-        .warnings
-        .iter()
-        .find_map(|warning| match warning {
-            ReadWarning::HistoryStoreFilling { detail, .. } => Some(detail.as_str()),
-            _ => None,
-        })
-        .ok_or("the answer says the store is filling")?;
-    assert!(detail.contains("HEAD"), "{detail}");
-    assert_eq!(lagged.load(Ordering::SeqCst), 1, "the read asks for a fill");
     Ok(())
 }
 

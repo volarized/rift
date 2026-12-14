@@ -113,9 +113,7 @@ async fn run(
         IndexSyncMode::Full => SyncMode::Full,
     };
     let record = |progress: IndexProgress| record_step(&mut locked(&status), progress);
-    let result = server
-        .sync_served(mode, request.max_revisions, &record)
-        .await;
+    let result = server.sync_served(mode, &record).await;
     let mut held = locked(&status);
     match result {
         Ok(synced) => {
@@ -178,9 +176,6 @@ pub(crate) async fn start_sync(State(syncs): State<ServedSyncs>, body: Bytes) ->
         Ok(request) => request,
         Err(error) => return (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()).into_response(),
     };
-    if let Err(error) = crate::index_management::accept_revisions(request.max_revisions) {
-        return (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()).into_response();
-    }
     match syncs.start(request) {
         Ok(status) => json(StatusCode::ACCEPTED, &status),
         Err(running) => json(StatusCode::CONFLICT, &running),

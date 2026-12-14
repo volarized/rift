@@ -1028,14 +1028,10 @@ fn prune_keeps_only_the_checkouts_unless_told_a_count_and_covers_every_served_in
     // The extra keeps its own profiles only as its own repository: inside the root's, the
     // root's configuration decides.
     git(&root.join("beta"), &["init", "-q"])?;
-    let synced = rift(root, home.path(), &["index", "sync", "--max-revisions=3"])?;
+    let synced = rift(root, home.path(), &["index", "sync"])?;
     assert!(synced.status.success(), "{synced:?}");
 
-    let kept = json(&rift(
-        root,
-        home.path(),
-        &["index", "prune", "--revisions=3", "--json"],
-    )?)?;
+    let kept = json(&rift(root, home.path(), &["index", "prune", "--json"])?)?;
     assert_eq!(kept["outcome"], "pruned", "{kept}");
     assert_eq!(kept["revisions"], 0, "three kept of three: {kept}");
 
@@ -1052,11 +1048,11 @@ fn prune_keeps_only_the_checkouts_unless_told_a_count_and_covers_every_served_in
     assert!(stderr.contains("1 of 1 trimming"), "{stderr}");
     let stdout = String::from_utf8(pruned.stdout)?;
     assert!(
-        stdout.contains("Removed ") && !stdout.contains("Removed 0 "),
-        "the revisions behind the checkout go: {stdout}"
+        stdout.contains("Removed 0 "),
+        "selected history stays: {stdout}"
     );
     let again = json(&rift(root, home.path(), &["index", "prune", "--json"])?)?;
-    assert_eq!(again["revisions"], 0, "only the checkout is left: {again}");
+    assert_eq!(again["revisions"], 0, "selected history stays: {again}");
 
     let all = json(&rift(
         root,

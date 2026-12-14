@@ -222,11 +222,10 @@ fn commit_hit() -> CommitHit {
     CommitHit {
         revision: RevisionId("1f2080e49da12fee4431e6872630509355cd62d1".to_owned()),
         message: "Fix the cache\n\nBody line".to_owned(),
-        message_truncated: false,
+
         author: author(),
         timestamp: "2026-08-21T14:03:22+00:00".to_owned(),
         paths: vec![project_path("src/a.rs"), project_path("src/b.rs")],
-        paths_truncated: false,
     }
 }
 
@@ -2184,15 +2183,14 @@ fn a_commit_among_several_hits_has_marker_indent_and_empty_blank_lines() {
 }
 
 #[test]
-fn a_truncated_message_ends_with_the_truncation_line_directly_after_it() {
+fn a_full_commit_message_ends_directly_after_its_body() {
     let with_body = CommitHit {
-        message_truncated: true,
         paths: Vec::new(),
         ..commit_hit()
     };
     let subject_only = CommitHit {
         message: "Fix the cache".to_owned(),
-        message_truncated: true,
+
         paths: Vec::new(),
         ..commit_hit()
     };
@@ -2204,19 +2202,17 @@ fn a_truncated_message_ends_with_the_truncation_line_directly_after_it() {
             "\t\tFix the cache",
             "",
             "\t\tBody line",
-            "\t\tmessage truncated",
             "\t[2] 1f2080e4 | Alice <alice@example.com> | 2026-08-21 14:03 +00:00",
             "\t\tFix the cache",
-            "\t\tmessage truncated",
         ],
     );
 }
 
 #[test]
-fn truncated_paths_are_labelled_and_missing_paths_write_no_label() {
+fn all_commit_paths_are_labelled_and_missing_paths_write_no_label() {
     let truncated = CommitHit {
         message: "Fix".to_owned(),
-        paths_truncated: true,
+
         ..commit_hit()
     };
     golden(
@@ -2226,16 +2222,15 @@ fn truncated_paths_are_labelled_and_missing_paths_write_no_label() {
             "\t1f2080e4 | Alice <alice@example.com> | 2026-08-21 14:03 +00:00",
             "\tFix",
             "",
-            "\t2+ paths | truncated",
+            "\t2 paths:",
             "\t\tsrc/a.rs",
             "\t\tsrc/b.rs",
-            "\t\t...",
         ],
     );
     let none = CommitHit {
         message: "Fix".to_owned(),
         paths: Vec::new(),
-        paths_truncated: true,
+
         ..commit_hit()
     };
     let output = rendered(&commit_answer(none));

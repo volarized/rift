@@ -59,7 +59,7 @@ impl LocalState {
 }
 
 /// Independent local states compared by both change surfaces.
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [{"from":{"revision":"HEAD"},"to":{}}]))]
 pub struct ChangeParams {
@@ -69,6 +69,29 @@ pub struct ChangeParams {
     /// State after the change; omitted selectors use Source defaults.
     #[serde(default)]
     pub to: LocalState,
+    /// Results per page, at most 10,000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1_u64, max = crate::read::PAGE_LIMIT_MAX))]
+    pub max_results: Option<u64>,
+    /// The 1-based page to show from the full comparison.
+    #[serde(default = "default_page")]
+    #[schemars(range(min = 1_u64))]
+    pub page: u64,
+}
+
+const fn default_page() -> u64 {
+    1
+}
+
+impl Default for ChangeParams {
+    fn default() -> Self {
+        Self {
+            from: LocalState::default(),
+            to: LocalState::default(),
+            max_results: None,
+            page: default_page(),
+        }
+    }
 }
 
 /// One contribution's Source address, binding and optional public symbol address.
@@ -116,8 +139,10 @@ pub struct ContributionChange {
 /// Established contribution changes.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-#[schemars(extend("examples" = [{"changes":[]}]))]
+#[schemars(extend("examples" = [{"changes":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]))]
 pub struct ChangeResult {
     /// Shared comparison records in stable order.
     pub changes: Vec<ContributionChange>,
+    /// The requested page and full comparison size.
+    pub pagination: crate::read::Pagination,
 }
