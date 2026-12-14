@@ -895,7 +895,7 @@ fn same_source(
         && ShippedLanguage::of(&unit.language) == Some(ShippedLanguage::Rust)
         && identity.source_owner() == Some(&publication.namespace.address_namespace())
         && identity.key().as_str() == path.as_str()
-        && digest == FileDigest::of(unit.source.as_bytes())
+        && digest.as_bytes() == &unit.file_digest
         && file_digest(digest) == unit.content_digest
 }
 
@@ -1019,7 +1019,7 @@ fn unit_definitions<'publication>(
     let Ok(path) = ProjectPath::new(&unit.path.0) else {
         return BTreeMap::new();
     };
-    let digest = FileDigest::of(unit.source.as_bytes());
+    let digest = FileDigest::from_bytes(unit.file_digest);
     if !same_source(publication, &path, digest, unit) {
         return BTreeMap::new();
     }
@@ -1135,6 +1135,7 @@ fn collect_file<'a>(
             break;
         };
         work = left;
+        // Engine expansion text has no file capture or revision key.
         let expansion_digest = FileDigest::of(observation.expansion.as_bytes());
         let owner = scopes.owner(&original, site.invocation, associated, existing, objects);
         let Some(owner) = owner else {
@@ -1834,6 +1835,7 @@ fn append(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_capture::static_digest;
     use rift_protocol::producer::{ProducerName, ProducerRevision};
     use rift_syntax::ShippedLanguage;
 
@@ -1852,16 +1854,18 @@ pub mod api {
 
     #[test]
     fn static_expansion_owns_a_single_identifier_macro_before_admission() {
-        let source = SOURCE.replace("($name:ident $(,)?)", "($name:ident)");
+        let source: &'static String = Box::leak(Box::new(
+            SOURCE.replace("($name:ident $(,)?)", "($name:ident)"),
+        ));
         let path = ProjectPath::new("src/lib.rs").expect("fixture path");
         let syntax = SyntaxLimits::DEFAULT;
-        let digest = FileDigest::of(source.as_bytes());
-        let sites = PackageAnalyzer::rust_lsp_macro_sites(&path, &source, syntax);
+        let digest = static_digest(source);
+        let sites = PackageAnalyzer::rust_lsp_macro_sites(&path, source, syntax);
         assert_eq!(sites.len(), 1);
         let site = sites[0];
         let names = PackageAnalyzer::rust_lsp_macro_name_sites(
             &path,
-            &source,
+            source,
             site.invocation,
             EXPANSION,
             syntax,
@@ -1910,7 +1914,7 @@ pub mod api {
             identities.iter().collect::<BTreeSet<_>>().len(),
             "no duplicate objects"
         );
-        assert_static_expansion(&combined, &source, definition_range);
+        assert_static_expansion(&combined, source, definition_range);
     }
 
     /// Asserts one statically expanded struct and field, their provenance, and the field write.
@@ -1987,7 +1991,7 @@ pub mod api {
     fn local_expansion_keeps_the_authored_name_and_refuses_unproved_names() {
         let path = ProjectPath::new("src/lib.rs").expect("fixture path");
         let syntax = SyntaxLimits::DEFAULT;
-        let digest = FileDigest::of(SOURCE.as_bytes());
+        let digest = static_digest(SOURCE);
         let sites = PackageAnalyzer::rust_lsp_macro_sites(&path, SOURCE, syntax);
         assert_eq!(sites.len(), 1);
         let site = sites[0];
@@ -2046,7 +2050,7 @@ pub mod api {
 
         let mut refused = base.clone();
         assert_eq!(
-            apply(&mut refused, FileDigest::of(b"other"), observation, limits).admitted,
+            apply(&mut refused, static_digest("other"), observation, limits).admitted,
             0
         );
         let mut refused_observation = |observation| {
@@ -2084,7 +2088,8 @@ pub mod api {
     fn selected_cross_file_macro_requires_the_exact_ancestor_definition() {
         const MACRO: &str = "macro_rules! declare_type { ($name:ident) => { pub struct $name; }; }";
         const INVOCATION: &str = "declare_type!(Produced);";
-        let source = format!("{MACRO}\npub mod api; pub mod sibling;");
+        let source: &'static String =
+            Box::leak(Box::new(format!("{MACRO}\npub mod api; pub mod sibling;")));
         let root = ProjectPath::new("src/lib.rs").expect("root path");
         let child = ProjectPath::new("src/api.rs").expect("invocation path");
         let sibling = ProjectPath::new("src/sibling.rs").expect("other module path");
@@ -2107,21 +2112,21 @@ pub mod api {
             revision: ProducerRevision::parse("1").expect("producer revision"),
         };
         let base = authored_macro_fixture(vec![
-            ("src/lib.rs", &source),
+            ("src/lib.rs", source),
             ("src/api.rs", INVOCATION),
             ("src/sibling.rs", MACRO),
         ]);
         for (path, digest, accepted) in [
-            (&root, FileDigest::of(source.as_bytes()), 1),
-            (&root, FileDigest::of(b"changed"), 0),
-            (&sibling, FileDigest::of(MACRO.as_bytes()), 0),
+            (&root, static_digest(source), 1),
+            (&root, static_digest("changed"), 0),
+            (&sibling, static_digest(MACRO), 0),
         ] {
             let mut publication = base.clone();
             let report = PackageAnalyzer::admit_rust_lsp_macro_items(
                 &mut publication,
                 &[RustLspMacroFile {
                     path: &child,
-                    digest: FileDigest::of(INVOCATION.as_bytes()),
+                    digest: static_digest(INVOCATION),
                     expansions: &[RustLspMacroItems {
                         site,
                         definition: RustLspMacroDefinition {
@@ -2247,7 +2252,7 @@ pub enum Node<'a> {
         ));
         let definition = VARIANT_SOURCE.find("describe").expect("macro name");
         let definition = u64::try_from(definition).expect("source offset");
-        let digest = FileDigest::of(VARIANT_SOURCE.as_bytes());
+        let digest = static_digest(VARIANT_SOURCE);
         let observation = RustLspMacroItems {
             site,
             definition: RustLspMacroDefinition {
@@ -2390,8 +2395,10 @@ pub mod shadow {
             let manifest = ProjectPath::new("Cargo.toml").expect("fixture manifest");
             let manifest_source =
                 format!("[package]\nname='{name}'\nversion='1.0.0'\nedition='2024'\n");
-            let metadata = [crate::PackageSource::new(&manifest, &manifest_source)];
-            let sources = [crate::PackageSource::new(&unit, DEPENDENCY_SOURCE)];
+            let metadata = [crate::PackageSource::new(&manifest, &manifest_source)
+                .with_file_digest(crate::test_capture::digest(&manifest_source))];
+            let sources = [crate::PackageSource::new(&unit, DEPENDENCY_SOURCE)
+                .with_file_digest(static_digest(DEPENDENCY_SOURCE))];
             let limits = ExactPackageLimits::new(8, 16_384);
             let input = crate::ExactPackageInput::new(&owner, &language, &origin, &sources, limits)
                 .expect("checked dependency input")
@@ -2480,7 +2487,7 @@ pub mod shadow {
                 observations.push(RustLspMacroItems {
                     definition: RustLspMacroDefinition {
                         path: &self.unit,
-                        digest: FileDigest::of(CONSUMER_SOURCE.as_bytes()),
+                        digest: static_digest(CONSUMER_SOURCE),
                         range: SourceRange::new(local, local + 6).expect("local macro range"),
                     },
                     ..observations[2]
@@ -2495,7 +2502,7 @@ pub mod shadow {
                 &mut result,
                 &[RustLspMacroFile {
                     path: &self.unit,
-                    digest: FileDigest::of(CONSUMER_SOURCE.as_bytes()),
+                    digest: static_digest(CONSUMER_SOURCE),
                     expansions: &observations,
                 }],
                 dependencies,
@@ -2510,7 +2517,7 @@ pub mod shadow {
     #[test]
     fn dependency_macro_names_keep_consumer_identity_and_definition_provenance() {
         let fixture = DependencyCase::new();
-        let digest = FileDigest::of(DEPENDENCY_SOURCE.as_bytes());
+        let digest = static_digest(DEPENDENCY_SOURCE);
         let accepted = fixture.observe(&[fixture.authority()], digest, fixture.limits, true);
         for name in ["Bare", "Qualified", "StillQualified", "Shadowed"] {
             let declaration = accepted
@@ -2575,7 +2582,7 @@ pub mod shadow {
     #[test]
     fn dependency_macro_definitions_keep_the_registry_when_coordinates_match() {
         let fixture = DependencyCase::with_package("beacon", "mirror.example");
-        let digest = FileDigest::of(DEPENDENCY_SOURCE.as_bytes());
+        let digest = static_digest(DEPENDENCY_SOURCE);
         let accepted = fixture.observe(&[fixture.authority()], digest, fixture.limits, true);
         assert_eq!(
             accepted.declarations.len(),
@@ -2598,7 +2605,7 @@ pub mod shadow {
     #[test]
     fn dependency_definition_refusals_and_caps_preserve_local_macro_names() {
         let fixture = DependencyCase::new();
-        let digest = FileDigest::of(DEPENDENCY_SOURCE.as_bytes());
+        let digest = static_digest(DEPENDENCY_SOURCE);
         let local = fixture.observe(&[], digest, fixture.limits, true);
         assert_eq!(
             local.declarations.len(),
@@ -2606,7 +2613,7 @@ pub mod shadow {
         );
         for (dependencies, asserted_digest) in [
             (vec![fixture.authority(), fixture.authority()], digest),
-            (vec![fixture.authority()], FileDigest::of(b"changed")),
+            (vec![fixture.authority()], static_digest("changed")),
             (
                 vec![RustLspMacroDependency {
                     locator: &fixture.unit,
@@ -2728,7 +2735,7 @@ mod shadow {
                     site,
                     definition: RustLspMacroDefinition {
                         path: &self.dependency.locator,
-                        digest: FileDigest::of(DEPENDENCY_SOURCE.as_bytes()),
+                        digest: static_digest(DEPENDENCY_SOURCE),
                         range: self.definition,
                     },
                     expansion,
@@ -2740,7 +2747,7 @@ mod shadow {
                 &mut result,
                 &[RustLspMacroFile {
                     path: &self.dependency.unit,
-                    digest: FileDigest::of(MEMBERS_SOURCE.as_bytes()),
+                    digest: static_digest(MEMBERS_SOURCE),
                     expansions: &observations,
                 }],
                 dependencies,
@@ -2858,26 +2865,26 @@ mod shadow {
             "pub union SomeUnion { value: u8 }",
             "unsafe extern { pub type SomeUnion; }",
         ] {
-            let source = format!(
+            let source: &'static String = Box::leak(Box::new(format!(
                 "{declaration}\n\
                  macro_rules! publish {{ ($name:ident) => {{}}; }}\n\
                  impl SomeUnion {{ support::define!(fn f(&self);); }}\n\
                  publish!(C);"
-            );
-            let digest = FileDigest::of(source.as_bytes());
+            )));
+            let digest = static_digest(source);
             let token = |text: &str, name: &str| {
                 let offset = text.find(name).expect("written token");
                 SourceRange::new(offset as u64, (offset + name.len()) as u64).expect("token range")
             };
             let member_site = PackageAnalyzer::rust_lsp_dependency_macro_member_sites(
                 path,
-                &source,
+                source,
                 limits.syntax(),
             )[0];
             let expansion = "fn f(&self) {}";
             let names = PackageAnalyzer::rust_lsp_macro_member_name_sites(
                 path,
-                &source,
+                source,
                 member_site.invocation,
                 expansion,
                 limits.syntax(),
@@ -2886,13 +2893,13 @@ mod shadow {
                 site: member_site,
                 definition: RustLspMacroDefinition {
                     path: &fixture.locator,
-                    digest: FileDigest::of(DEPENDENCY_SOURCE.as_bytes()),
+                    digest: static_digest(DEPENDENCY_SOURCE),
                     range: token(DEPENDENCY_SOURCE, "define"),
                 },
                 expansion,
                 names: &names,
             };
-            let mut graph = authored_macro_fixture(vec![(path.as_str(), &source)]);
+            let mut graph = authored_macro_fixture(vec![(path.as_str(), source)]);
             let members = PackageAnalyzer::admit_rust_lsp_macro_items_with_dependencies(
                 &mut graph,
                 &[RustLspMacroFile {
@@ -2906,11 +2913,11 @@ mod shadow {
             )
             .expect("checked member publication");
             let constant = RustLspMacroItems {
-                site: PackageAnalyzer::rust_lsp_macro_sites(path, &source, limits.syntax())[0],
+                site: PackageAnalyzer::rust_lsp_macro_sites(path, source, limits.syntax())[0],
                 definition: RustLspMacroDefinition {
                     path,
                     digest,
-                    range: token(&source, "publish"),
+                    range: token(source, "publish"),
                 },
                 expansion: "impl SomeUnion { fn f(&self) {} const C: u8 = 0; }",
                 names: &[],
@@ -2923,7 +2930,7 @@ mod shadow {
                         digest,
                         expansions: &[constant],
                     },
-                    declarations: &[(token(&source, "C"), true)],
+                    declarations: &[(token(source, "C"), true)],
                 }],
                 &producer,
                 limits,
@@ -3009,7 +3016,7 @@ mod shadow {
             .expect("export byte position");
         let definition = RustLspMacroDefinition {
             path: &fixture.locator,
-            digest: FileDigest::of(DEPENDENCY_SOURCE.as_bytes()),
+            digest: static_digest(DEPENDENCY_SOURCE),
             range: SourceRange::new(start, start + 6).expect("exact export token"),
         };
         let root_row = RustLspMacroItems {
@@ -3043,7 +3050,7 @@ mod shadow {
                 &mut graph,
                 &[RustLspMacroFile {
                     path: &fixture.unit,
-                    digest: FileDigest::of(source.as_bytes()),
+                    digest: static_digest(source),
                     expansions: &observed,
                 }],
                 &[fixture.authority()],
@@ -3083,16 +3090,17 @@ mod shadow {
                              fn written_second(&self) -> Option<u16> { None }";
 
     fn assert_typed_trait_method_admission(prefix: &str) {
-        let source =
-            TRAIT_METHOD_SOURCE.replace("pub trait Reader", &format!("{prefix}pub trait Reader"));
+        let source: &'static String = Box::leak(Box::new(
+            TRAIT_METHOD_SOURCE.replace("pub trait Reader", &format!("{prefix}pub trait Reader")),
+        ));
         let path = ProjectPath::new("src/lib.rs").expect("fixture unit");
         let limits = ExactPackageLimits::new(16, 2 * 1024 * 1024);
-        let digest = FileDigest::of(source.as_bytes());
+        let digest = static_digest(source);
         let token = |name: &str| {
             let offset = source.find(name).expect("written fixture token");
             SourceRange::new(offset as u64, (offset + name.len()) as u64).expect("range")
         };
-        let sites = PackageAnalyzer::rust_lsp_trait_macro_sites(&path, &source, limits.syntax());
+        let sites = PackageAnalyzer::rust_lsp_trait_macro_sites(&path, source, limits.syntax());
         assert_eq!(sites.len(), 1);
         let observation = RustLspMacroItems {
             site: sites[0],
@@ -3224,7 +3232,7 @@ mod shadow {
     fn macro_constants_require_retained_nominal_and_exact_native_roles() {
         let path = ProjectPath::new("src/lib.rs").expect("fixture unit");
         let limits = ExactPackageLimits::new(16, 2 * 1024 * 1024);
-        let digest = FileDigest::of(CONSTANT_SOURCE.as_bytes());
+        let digest = static_digest(CONSTANT_SOURCE);
         let token = |name: &str| {
             let offset = CONSTANT_SOURCE.find(name).expect("written claim");
             SourceRange::new(offset as u64, (offset + name.len()) as u64).expect("token range")
@@ -3285,7 +3293,7 @@ mod shadow {
                 &mut base.clone(),
                 observation,
                 &labels,
-                FileDigest::of(b"stale"),
+                static_digest("stale"),
                 limits
             )
             .admitted,
@@ -3363,7 +3371,7 @@ mod shadow {
             revision: ProducerRevision::parse("1").expect("revision"),
         };
         let limits = ExactPackageLimits::new(16, 2 * 1024 * 1024);
-        let local = format!("{DEFINITION}\n{WRITTEN}");
+        let local: &'static String = Box::leak(Box::new(format!("{DEFINITION}\n{WRITTEN}")));
         let direct = "unsafe extern \"C\" { pub fn stable(item: u8) -> i32; }";
         for (root, source, consumer, definition, authorized) in [
             ("", local.as_str(), "src/lib.rs", "src/lib.rs", true),
@@ -3389,7 +3397,7 @@ mod shadow {
                 false,
             ),
         ] {
-            let owned_root = format!("{root}\n{direct}");
+            let owned_root: &'static String = Box::leak(Box::new(format!("{root}\n{direct}")));
             let fixture = if consumer == "src/lib.rs" {
                 vec![("src/lib.rs", source)]
             } else {
@@ -3418,7 +3426,7 @@ mod shadow {
                 site,
                 definition: RustLspMacroDefinition {
                     path: &defining,
-                    digest: FileDigest::of(defining_source.as_bytes()),
+                    digest: static_digest(defining_source),
                     range: SourceRange::new(definition_offset, definition_offset + 11)
                         .expect("definition range"),
                 },
@@ -3440,7 +3448,7 @@ mod shadow {
             let file = RustLspForeignDeclarationFile {
                 macros: RustLspMacroFile {
                     path: &path,
-                    digest: FileDigest::of(source.as_bytes()),
+                    digest: static_digest(source),
                     expansions: &[expansion],
                 },
                 declarations: &exact,
@@ -3537,7 +3545,7 @@ mod shadow {
             site: PackageAnalyzer::rust_lsp_macro_sites(&path, STATIC_WRITTEN, limits.syntax())[0],
             definition: RustLspMacroDefinition {
                 path: &defining,
-                digest: FileDigest::of(STATIC_DEFINITION.as_bytes()),
+                digest: static_digest(STATIC_DEFINITION),
                 range: written_at(STATIC_DEFINITION, "imports"),
             },
             expansion: STATIC_EMITTED,
@@ -3549,7 +3557,7 @@ mod shadow {
             &[RustLspForeignDeclarationFile {
                 macros: RustLspMacroFile {
                     path: &path,
-                    digest: FileDigest::of(STATIC_WRITTEN.as_bytes()),
+                    digest: static_digest(STATIC_WRITTEN),
                     expansions: &[expansion],
                 },
                 declarations: labels,
@@ -3627,9 +3635,10 @@ mod shadow {
                 } else {
                     (body, "")
                 };
-                let source = format!("{FOREIGN_DEFINITION} {body}");
+                let source: &'static String =
+                    Box::leak(Box::new(format!("{FOREIGN_DEFINITION} {body}")));
                 let declared = foreign_module_publication(
-                    vec![("src/lib.rs", &source)],
+                    vec![("src/lib.rs", source)],
                     "src/lib.rs",
                     "src/lib.rs",
                     true,
@@ -3669,9 +3678,10 @@ mod shadow {
                 } else {
                     body
                 };
-                let source = format!("{FOREIGN_DEFINITION} {body}");
+                let source: &'static String =
+                    Box::leak(Box::new(format!("{FOREIGN_DEFINITION} {body}")));
                 let declared = foreign_module_publication(
-                    vec![("src/lib.rs", &source)],
+                    vec![("src/lib.rs", source)],
                     "src/lib.rs",
                     "src/lib.rs",
                     !before,
@@ -3734,9 +3744,10 @@ mod shadow {
                     } else {
                         body
                     };
-                    let source = format!("{DEFINITION} {body}");
+                    let source: &'static String =
+                        Box::leak(Box::new(format!("{DEFINITION} {body}")));
                     item_publication(
-                        vec![("src/lib.rs", &source)],
+                        vec![("src/lib.rs", source)],
                         "src/lib.rs",
                         "src/lib.rs",
                         if inline { "/inner" } else { "" },
@@ -3752,10 +3763,11 @@ mod shadow {
     fn macro_constant_and_trait_publications_check_ancestor_order_and_shadowing() {
         const DEFINITION: &str =
             "macro_rules! declare_items { ($($tokens:tt)*) => { $($tokens)* }; }";
-        let before = format!("{DEFINITION} pub mod branch;");
-        let after = format!("pub mod branch; {DEFINITION}");
-        let shadow = format!("{DEFINITION} pub mod deeper;");
-        let late_shadow = format!("pub mod deeper; {DEFINITION}");
+        let before: &'static String = Box::leak(Box::new(format!("{DEFINITION} pub mod branch;")));
+        let after: &'static String = Box::leak(Box::new(format!("pub mod branch; {DEFINITION}")));
+        let shadow: &'static String = Box::leak(Box::new(format!("{DEFINITION} pub mod deeper;")));
+        let late_shadow: &'static String =
+            Box::leak(Box::new(format!("pub mod deeper; {DEFINITION}")));
         for trait_method in [false, true] {
             for (root, branch, selected, authorized) in [
                 (after.as_str(), "pub mod deeper;", "src/lib.rs", false),
@@ -3776,8 +3788,8 @@ mod shadow {
     }
 
     fn ancestor_item_publication(
-        root: &str,
-        branch: &str,
+        root: &'static str,
+        branch: &'static str,
         selected: &str,
         authorized: bool,
         trait_method: bool,
@@ -3804,7 +3816,7 @@ mod shadow {
     }
 
     fn item_publication(
-        files: Vec<(&str, &str)>,
+        files: Vec<(&str, &'static str)>,
         consumer: &str,
         selected: &str,
         module: &str,
@@ -3843,7 +3855,7 @@ mod shadow {
             site,
             definition: RustLspMacroDefinition {
                 path: &defining,
-                digest: FileDigest::of(defining_source.as_bytes()),
+                digest: static_digest(defining_source),
                 range: token(defining_source, "declare_items"),
             },
             expansion: emitted,
@@ -3851,7 +3863,7 @@ mod shadow {
         }];
         let macros = RustLspMacroFile {
             path: &path,
-            digest: FileDigest::of(source.as_bytes()),
+            digest: static_digest(source),
             expansions: &expansions,
         };
         let producer = FactProducer {
@@ -3908,8 +3920,10 @@ mod shadow {
 
     #[test]
     fn foreign_macro_publication_checks_ancestor_order_and_shadowing() {
-        let before = format!("{FOREIGN_DEFINITION} pub mod api;");
-        let after = format!("pub mod api; {FOREIGN_DEFINITION}");
+        let before: &'static String =
+            Box::leak(Box::new(format!("{FOREIGN_DEFINITION} pub mod api;")));
+        let after: &'static String =
+            Box::leak(Box::new(format!("pub mod api; {FOREIGN_DEFINITION}")));
         for (root, authorized) in [(&after, false), (&before, true)] {
             foreign_module_publication(
                 vec![("src/lib.rs", root), ("src/api.rs", FOREIGN_WRITTEN)],
@@ -3918,9 +3932,12 @@ mod shadow {
                 authorized,
             );
         }
-        let root = format!("{FOREIGN_DEFINITION} pub mod branch;");
-        let shadow = format!("{FOREIGN_DEFINITION} pub mod deeper;");
-        let late_shadow = format!("pub mod deeper; {FOREIGN_DEFINITION}");
+        let root: &'static String =
+            Box::leak(Box::new(format!("{FOREIGN_DEFINITION} pub mod branch;")));
+        let shadow: &'static String =
+            Box::leak(Box::new(format!("{FOREIGN_DEFINITION} pub mod deeper;")));
+        let late_shadow: &'static String =
+            Box::leak(Box::new(format!("pub mod deeper; {FOREIGN_DEFINITION}")));
         for (branch, definition, authorized) in [
             (shadow.as_str(), "src/lib.rs", false),
             (shadow.as_str(), "src/branch.rs", true),
@@ -3950,9 +3967,12 @@ mod shadow {
                 authorized,
             );
         }
-        let inline = format!("pub mod deeper {{ {FOREIGN_WRITTEN} }}");
-        let shadowed_inline = format!("{FOREIGN_DEFINITION} {inline}");
-        let duplicate_inline = format!("{inline} pub mod deeper {{}}");
+        let inline: &'static String =
+            Box::leak(Box::new(format!("pub mod deeper {{ {FOREIGN_WRITTEN} }}")));
+        let shadowed_inline: &'static String =
+            Box::leak(Box::new(format!("{FOREIGN_DEFINITION} {inline}")));
+        let duplicate_inline: &'static String =
+            Box::leak(Box::new(format!("{inline} pub mod deeper {{}}")));
         for (branch, authorized) in [
             (inline.as_str(), true),
             (shadowed_inline.as_str(), false),
@@ -3969,11 +3989,18 @@ mod shadow {
 
     #[test]
     fn foreign_macro_publication_checks_ancestor_consumer_shadows() {
-        let root = format!("{FOREIGN_DEFINITION} pub mod api;");
-        let local = format!("{FOREIGN_DEFINITION} {FOREIGN_WRITTEN}");
-        let late_local = format!("{FOREIGN_WRITTEN} {FOREIGN_DEFINITION}");
-        let imported = format!("#[macro_use] mod definitions; {FOREIGN_WRITTEN}");
-        let late_import = format!("{FOREIGN_WRITTEN} #[macro_use] mod definitions;");
+        let root: &'static String =
+            Box::leak(Box::new(format!("{FOREIGN_DEFINITION} pub mod api;")));
+        let local: &'static String =
+            Box::leak(Box::new(format!("{FOREIGN_DEFINITION} {FOREIGN_WRITTEN}")));
+        let late_local: &'static String =
+            Box::leak(Box::new(format!("{FOREIGN_WRITTEN} {FOREIGN_DEFINITION}")));
+        let imported: &'static String = Box::leak(Box::new(format!(
+            "#[macro_use] mod definitions; {FOREIGN_WRITTEN}"
+        )));
+        let late_import: &'static String = Box::leak(Box::new(format!(
+            "{FOREIGN_WRITTEN} #[macro_use] mod definitions;"
+        )));
         for (source, authorized) in [
             (local.as_str(), false),
             (late_local.as_str(), true),
@@ -4062,12 +4089,17 @@ mod shadow {
 
     #[test]
     fn foreign_macro_publication_checks_module_chains_and_selected_sources() {
-        let inline = format!("pub mod branch {{ pub mod deeper {{ {FOREIGN_WRITTEN} }} }}");
-        let inline_definition =
-            format!("#[macro_use] mod definitions {{ {FOREIGN_DEFINITION} }} pub mod api;");
-        let shadowed = format!("{FOREIGN_DEFINITION} pub mod deeper;");
-        let root_shadowed =
-            format!("#[macro_use] mod definitions; {FOREIGN_DEFINITION} pub mod branch;");
+        let inline: &'static String = Box::leak(Box::new(format!(
+            "pub mod branch {{ pub mod deeper {{ {FOREIGN_WRITTEN} }} }}"
+        )));
+        let inline_definition: &'static String = Box::leak(Box::new(format!(
+            "#[macro_use] mod definitions {{ {FOREIGN_DEFINITION} }} pub mod api;"
+        )));
+        let shadowed: &'static String =
+            Box::leak(Box::new(format!("{FOREIGN_DEFINITION} pub mod deeper;")));
+        let root_shadowed: &'static String = Box::leak(Box::new(format!(
+            "#[macro_use] mod definitions; {FOREIGN_DEFINITION} pub mod branch;"
+        )));
         for (root, branch, consumer, definition, authorized) in [
             (
                 "#[macro_use] mod definitions; #[macro_use] mod other; pub mod branch;",
@@ -4174,17 +4206,18 @@ mod shadow {
             true,
         );
         for (attribute, authorized) in [("#[macro_use]", true), ("", false)] {
-            let root =
-                format!("{attribute} mod definitions {{ {FOREIGN_DEFINITION} }} {FOREIGN_WRITTEN}");
+            let root: &'static String = Box::leak(Box::new(format!(
+                "{attribute} mod definitions {{ {FOREIGN_DEFINITION} }} {FOREIGN_WRITTEN}"
+            )));
             foreign_module_publication(
                 vec![("src/lib.rs", root.as_str())],
                 "src/lib.rs",
                 "src/lib.rs",
                 authorized,
             );
-            let root = format!(
+            let root: &'static String = Box::leak(Box::new(format!(
                 "{attribute} mod definitions {{ {FOREIGN_DEFINITION} }} pub mod api {{ {FOREIGN_WRITTEN} }}"
-            );
+            )));
             foreign_module_publication(
                 vec![("src/lib.rs", root.as_str())],
                 "src/lib.rs",
@@ -4216,7 +4249,7 @@ mod shadow {
         "declare_abi! { pub fn first(item: u32) -> i32; pub fn second(item: u8) -> i32; }";
 
     fn foreign_module_publication(
-        files: Vec<(&str, &str)>,
+        files: Vec<(&str, &'static str)>,
         consumer: &str,
         definition: &str,
         authorized: bool,
@@ -4244,7 +4277,7 @@ mod shadow {
             site,
             definition: RustLspMacroDefinition {
                 path: &defining,
-                digest: FileDigest::of(definition_source.as_bytes()),
+                digest: static_digest(definition_source),
                 range: SourceRange::new(offset, offset + 11).expect("definition range"),
             },
             expansion: emitted,
@@ -4264,7 +4297,7 @@ mod shadow {
         let file = RustLspForeignDeclarationFile {
             macros: RustLspMacroFile {
                 path: &path,
-                digest: FileDigest::of(source.as_bytes()),
+                digest: static_digest(source),
                 expansions: &expansions,
             },
             declarations: &exact,
@@ -4355,7 +4388,7 @@ mod shadow {
         let mut graph = base.clone();
         let refused = RustLspForeignDeclarationFile {
             macros: RustLspMacroFile {
-                digest: FileDigest::of(b"changed"),
+                digest: static_digest("changed"),
                 ..file.macros
             },
             ..file
@@ -4388,16 +4421,11 @@ mod shadow {
         assert_eq!(graph.edges, base.edges);
     }
 
-    fn authored_macro_fixture(files: Vec<(&str, &str)>) -> PackagePublication {
-        fixture::package_result_with_metadata(
-            ShippedLanguage::Rust,
-            files,
-            None,
-            Some(("Cargo.toml", MANIFEST)),
-        )
-        .expect("authored fixture")
-        .publication()
-        .clone()
+    fn authored_macro_fixture(files: Vec<(&str, &'static str)>) -> PackagePublication {
+        fixture::captured_analysis(ShippedLanguage::Rust, files, Some(("Cargo.toml", MANIFEST)))
+            .expect("authored fixture")
+            .publication()
+            .clone()
     }
 
     fn assert_authored_contribution(

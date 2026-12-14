@@ -477,8 +477,10 @@ fn identity_anchors_with_roots(
     {
         return BTreeMap::new();
     }
-    let digest = source.source_digest();
-    if syntax.source_digest() != Some(&digest) {
+    if source
+        .file_digest()
+        .is_some_and(|digest| syntax.file_digest() != Some(&digest))
+    {
         return BTreeMap::new();
     }
     let local_fallback = input.namespace().is_local() && input.import_roots().is_empty();

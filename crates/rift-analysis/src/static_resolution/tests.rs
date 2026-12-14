@@ -1773,7 +1773,7 @@ fn resolve_unshared(
 fn resolution(
     language: &str,
     sources: &[(&str, &str)],
-    metadata: &[(&str, &str)],
+    metadata: &[(&str, &'static str)],
     work_max: usize,
 ) -> StaticResolution {
     resolution_by(language, sources, metadata, work_max, &resolve_unshared)
@@ -1791,7 +1791,7 @@ type Pass<'pass> = &'pass dyn Fn(
 fn resolution_by(
     language: &str,
     sources: &[(&str, &str)],
-    metadata: &[(&str, &str)],
+    metadata: &[(&str, &'static str)],
     work_max: usize,
     pass: Pass<'_>,
 ) -> StaticResolution {
@@ -1814,7 +1814,7 @@ fn parse_sources(sources: &[(&str, &str)]) -> Vec<ParsedSource> {
 fn resolution_from_parsed(
     language: &str,
     sources: &[(&str, &str)],
-    metadata: &[(&str, &str)],
+    metadata: &[(&str, &'static str)],
     work_max: usize,
     parsed: &[ParsedSource],
     pass: Pass<'_>,
@@ -1828,7 +1828,7 @@ fn resolution_from_parsed(
 fn resolution_with_contents(
     language: &str,
     sources: &[(&str, &str)],
-    metadata: &[(&str, &str)],
+    metadata: &[(&str, &'static str)],
     work_max: usize,
     parsed: &[ParsedSource],
     contents: &[Option<&std::sync::Arc<String>>],
@@ -1842,7 +1842,10 @@ fn resolution_with_contents(
     let context = metadata_paths
         .iter()
         .zip(metadata)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| {
+            PackageSource::new(path, text)
+                .with_file_digest(crate::test_capture::static_digest(text))
+        })
         .collect::<Vec<_>>();
     let selected = parsed
         .iter()
@@ -1935,7 +1938,7 @@ fn resolution_with_contents(
 fn resolve_rust_shared(
     texts: &[(&str, std::sync::Arc<String>)],
     parsed: &[ParsedSource],
-    manifest: (&str, &str),
+    manifest: (&str, &'static str),
     previous: Option<&super::StaticReplay>,
 ) -> StaticResolution {
     let sources = texts
@@ -2232,7 +2235,7 @@ fn typescript_1738_json_module_imports_keep_the_written_file() {
             &sources,
             &[
                 ("package.json", r#"{"type":"module"}"#),
-                ("tsconfig.json", &config),
+                ("tsconfig.json", Box::leak(config.into_boxed_str())),
             ],
             WORK_MAX,
             &parsed,
@@ -2867,8 +2870,8 @@ fn typescript_1738_relative_imports_use_the_compiler_and_importer_modes() {
                 ("file.mts", "export function direct() { return 1; }"),
             ],
             &[
-                ("tsconfig.json", &config),
-                ("package.json", &manifest),
+                ("tsconfig.json", Box::leak(config.into_boxed_str())),
+                ("package.json", Box::leak(manifest.into_boxed_str())),
                 (
                     "folder/package.json",
                     r#"{"type":"commonjs","types":"main.d.ts","main":"main.js"}"#,
@@ -3326,7 +3329,13 @@ fn captured_static_replay_follows_an_installed_package_entry_language() {
         ("./entry.ts", "rift://symbol/npm/pkg/~/typescript/pkg#run"),
     ] {
         let manifest = format!("{{\"name\":\"pkg\",\"exports\":\"{entry}\"}}");
-        let metadata = [APP, ("node_modules/pkg/package.json", manifest.as_str())];
+        let metadata = [
+            APP,
+            (
+                "node_modules/pkg/package.json",
+                Box::leak(manifest.into_boxed_str()),
+            ),
+        ];
         let cold = resolution_from_parsed(
             "typescript",
             &[IMPORTER],
@@ -3755,8 +3764,8 @@ fn captured_rust_replay_keeps_the_namespace_and_configuration_current() {
 
 fn check_rust_replay_artifacts(
     sources: &[(&str, &str)],
-    enabled: (&str, &str),
-    disabled: (&str, &str),
+    enabled: (&str, &'static str),
+    disabled: (&str, &'static str),
     main: &ProjectPath,
     cached: &std::sync::Arc<[u8]>,
 ) {

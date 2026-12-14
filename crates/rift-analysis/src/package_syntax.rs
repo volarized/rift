@@ -20,8 +20,8 @@ use rift_protocol::identity::SymbolNamespace;
 /// establish agreement with the parser dependencies its build resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageSyntaxIdentity {
-    /// Digest of the complete source bytes.
-    pub source_digest: FileDigest,
+    /// Identity retained by source capture; absent identities cannot be reused.
+    pub source_digest: Option<FileDigest>,
     /// Actual provider language, including its dialect.
     pub language: Language,
     /// Effective bounds used by the provider.
@@ -114,7 +114,7 @@ impl<'source> PackageSyntaxSource<'source> {
             file,
             owner,
             identity: PackageSyntaxIdentity {
-                source_digest: file.source_digest(),
+                source_digest: file.file_digest(),
                 language,
                 limits,
                 analyzer_digest: analyzer_digest(),
@@ -195,6 +195,10 @@ impl<'source> PackageSyntaxSource<'source> {
                         },
                         self.identity.limits,
                     )
+                    .map(|document| match self.file.file_digest() {
+                        Some(digest) => document.with_file_digest(digest),
+                        None => document,
+                    })
                     .map_err(|error| {
                         error
                             .with(ErrorContext::new(
@@ -215,12 +219,13 @@ impl<'source> PackageSyntaxSource<'source> {
     }
 
     pub(crate) fn accepts(&self, syntax: &PackageSyntax) -> bool {
-        self.provider.is_some()
+        self.file.file_digest().is_some()
+            && self.provider.is_some()
             && syntax.facts.origin() == rift_syntax::SyntaxOrigin::Provider
             && self.identity == syntax.identity
             && syntax.facts.language() == &self.identity.language
             && syntax.facts.syntax_limits() == Some(self.identity.limits)
-            && syntax.facts.source_digest() == Some(&self.identity.source_digest)
+            && syntax.facts.file_digest() == self.identity.source_digest.as_ref()
             && self.file.text().len() <= self.identity.limits.source_bytes_max()
     }
 
@@ -238,4 +243,29 @@ pub struct PackageSyntaxWork {
     pub provider_calls: u64,
     /// Files accepting supplied facts without invoking their syntax provider.
     pub reused_files: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn syntax_reuse_requires_captured_source_identity() -> Result<(), RiftError> {
+        let path = ProjectPath::new("lib.rs")?;
+        let owner = SymbolNamespace::Local;
+        let language = rift_syntax::ShippedLanguage::Rust.language();
+        let file = PackageSource::new(&path, "pub fn open() {}\n");
+        let source = PackageSyntaxSource::new(file, &owner, &language, SyntaxLimits::default());
+        let syntax = source.parse()?;
+        assert!(!source.accepts(&syntax));
+        let digest = crate::test_capture::digest(file.text());
+        let source = PackageSyntaxSource::new(
+            file.with_file_digest(digest),
+            &owner,
+            &language,
+            SyntaxLimits::default(),
+        );
+        assert!(source.accepts(&source.parse()?));
+        Ok(())
+    }
 }

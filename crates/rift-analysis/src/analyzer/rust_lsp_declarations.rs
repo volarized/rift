@@ -188,7 +188,7 @@ fn matches_source(
     };
     identity.source_owner() == Some(&publication.namespace.address_namespace())
         && identity.key().as_str() == file.path.as_str()
-        && file.digest == FileDigest::of(unit.source.as_bytes())
+        && file.digest.as_bytes() == &unit.file_digest
         && file_digest(file.digest) == unit.content_digest
 }
 

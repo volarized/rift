@@ -16,7 +16,7 @@ use rift_syntax::{ShippedLanguage, SyntaxFacts, SyntaxFactsParts, SyntaxLimits, 
 fn analyze(
     version: &str,
     shipped: ShippedLanguage,
-    files: &[(&str, &str)],
+    files: &[(&str, &'static str)],
     limits: SyntaxLimits,
     supplied: impl FnMut(&PackageSyntaxSource<'_>) -> Option<PackageSyntax>,
 ) -> Result<PackageAnalysis, RiftError> {
@@ -26,7 +26,7 @@ fn analyze(
 fn analyze_with_library(
     version: &str,
     shipped: ShippedLanguage,
-    files: &[(&str, &str)],
+    files: &[(&str, &'static str)],
     limits: SyntaxLimits,
     supplied: impl FnMut(&PackageSyntaxSource<'_>) -> Option<PackageSyntax>,
     library: Option<&str>,
@@ -57,7 +57,10 @@ fn analyze_with_library(
     let sources: Vec<_> = paths
         .iter()
         .zip(files)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| {
+            PackageSource::new(path, text)
+                .with_file_digest(super::test_capture::static_digest(text))
+        })
         .collect();
     let (metadata_name, mut metadata_text) = match shipped {
         ShippedLanguage::Rust => (
@@ -83,7 +86,8 @@ fn analyze_with_library(
         metadata_text.push_str("'\n");
     }
     let metadata_path = ProjectPath::new(metadata_name).expect("metadata path");
-    let metadata = [PackageSource::new(&metadata_path, &metadata_text)];
+    let metadata = [PackageSource::new(&metadata_path, &metadata_text)
+        .with_file_digest(super::test_capture::digest(&metadata_text))];
     let context = if metadata_text.is_empty() {
         &[][..]
     } else {
@@ -228,9 +232,8 @@ fn checked_restored(syntax: &PackageSyntax, text: &str) -> PackageSyntax {
                 .expect("restored grammar kind")
         });
     }
-    let digest = rift_core::FileDigest::of(text.as_bytes());
-    assert_eq!(syntax.identity().source_digest, digest);
-    let restored = SyntaxFacts::from_parts(
+    let digest = *facts.source_digest().expect("provider witness");
+    let mut restored = SyntaxFacts::from_parts(
         text,
         syntax.identity().limits,
         SyntaxFactsParts {
@@ -250,6 +253,7 @@ fn checked_restored(syntax: &PackageSyntax, text: &str) -> PackageSyntax {
         },
     )
     .expect("checked restored facts");
+    restored.set_file_digest(syntax.identity().source_digest.expect("captured identity"));
     assert_eq!(&restored, facts.as_ref());
     PackageSyntax::new(syntax.identity().clone(), Arc::new(restored))
 }
@@ -406,21 +410,34 @@ fn captured_static_occurrences_survive_package_fact_restoration() {
     let source = "pub fn target() {}\npub fn caller() { target(); target(); }\n";
     let files = [("src/lib.rs", source)];
     let mut retained = Vec::new();
-    let first = analyze(
+    let first = analyze_with_library(
         "1.0.0",
         ShippedLanguage::Rust,
         &files,
         SyntaxLimits::default(),
         |source| capture(source, &mut retained),
+        Some("src/lib.rs"),
     )
     .expect("first package");
+    assert_eq!(
+        first
+            .publication()
+            .edges
+            .iter()
+            .filter(|edge| edge.kinds.contains(&EdgeKind::Calls))
+            .count(),
+        2,
+        "fresh publication: {:?}",
+        first.publication()
+    );
     let restored = [checked_restored(&retained[0], source)];
-    let reused = analyze(
+    let reused = analyze_with_library(
         "1.0.0",
         ShippedLanguage::Rust,
         &files,
         SyntaxLimits::default(),
         |source| lookup(source, &restored),
+        Some("src/lib.rs"),
     )
     .expect("restored package");
     let publication = reused.publication();
@@ -651,7 +668,7 @@ fn incompatible_recorded_inputs_fall_back_to_current_provider() {
     let valid = &retained[0];
     let mut identities = Vec::new();
     let mut identity = valid.identity().clone();
-    identity.source_digest = rift_core::FileDigest::of(b"different bytes");
+    identity.source_digest = Some(super::test_capture::static_digest("different bytes"));
     identities.push(identity);
     let mut identity = valid.identity().clone();
     identity.language = ShippedLanguage::Python.language();
@@ -1000,11 +1017,13 @@ fn a_member_name_no_record_retains_is_left_out_of_the_package() {
         let text = format!(
             "export const o = {{ '{control}a': 1, '{control}b'() {{ return o; }}, kept: 2 }};\n"
         );
+        let text: &'static str = Box::leak(text.into_boxed_str());
+
         let mut retained = Vec::new();
         let analysis = analyze(
             "1.0.0",
             ShippedLanguage::TypeScript,
-            &[("index.js", &text)],
+            &[("index.js", text)],
             SyntaxLimits::default(),
             |source| capture(source, &mut retained),
         )
@@ -1032,7 +1051,7 @@ fn a_member_name_no_record_retains_is_left_out_of_the_package() {
             "{control:?}"
         );
         for syntax in &retained {
-            checked_restored(syntax, &text);
+            checked_restored(syntax, text);
         }
     }
 }

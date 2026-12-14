@@ -159,7 +159,7 @@ fn supplied_angular_template_facts_are_refused_when_current_context_is_unresolve
 }
 
 fn checked_facts(text: &str, limits: SyntaxLimits, facts: &SyntaxFacts) -> SyntaxFacts {
-    SyntaxFacts::from_parts(
+    let mut restored = SyntaxFacts::from_parts(
         text,
         limits,
         SyntaxFactsParts {
@@ -178,7 +178,11 @@ fn checked_facts(text: &str, limits: SyntaxLimits, facts: &SyntaxFacts) -> Synta
             source_digest: *facts.source_digest().expect("source witness"),
         },
     )
-    .expect("checked facts retain origin")
+    .expect("checked facts retain origin");
+    if let Some(digest) = facts.file_digest() {
+        restored.set_file_digest(*digest);
+    }
+    restored
 }
 
 #[test]
@@ -205,11 +209,13 @@ fn raw_embedded_provider_facts_remain_reusable_after_checked_restoration() {
     ] {
         let path = ProjectPath::new(name).expect("source path");
         let limits = SyntaxLimits::default();
+        let digest = super::test_capture::static_digest(text);
         let raw = shipped
             .definition()
             .syntax_provider()
             .analyze(SyntaxSource { path: &path, text }, limits)
-            .expect("raw embedded source");
+            .expect("raw embedded source")
+            .with_file_digest(digest);
         let restored = checked_facts(text, limits, raw.facts());
         assert_eq!(restored.origin(), SyntaxOrigin::Provider);
         assert!(
@@ -218,7 +224,7 @@ fn raw_embedded_provider_facts_remain_reusable_after_checked_restoration() {
                 .iter()
                 .any(|symbol| symbol.name == "lamp")
         );
-        let sources = [PackageSource::new(&path, text)];
+        let sources = [PackageSource::new(&path, text).with_file_digest(digest)];
         let language = ShippedLanguage::TypeScript.language();
         let input = ExactPackageInput::new(
             &owner,

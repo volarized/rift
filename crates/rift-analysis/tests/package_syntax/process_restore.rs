@@ -157,6 +157,7 @@ type Scope = (Option<[u64; 2]>, Option<Vec<[u64; 2]>>);
 struct CapturedFacts {
     language: Language,
     source_digest: [u8; 32],
+    file_digest: [u8; 32],
     analyzer_digest: String,
     limits: [u64; 3],
     symbols: Vec<CapturedSymbol>,
@@ -171,7 +172,15 @@ impl CapturedFacts {
         let identity = syntax.identity();
         Self {
             language: identity.language.clone(),
-            source_digest: *identity.source_digest.as_bytes(),
+            source_digest: *syntax
+                .facts()
+                .source_digest()
+                .expect("source witness")
+                .as_bytes(),
+            file_digest: *identity
+                .source_digest
+                .expect("captured identity")
+                .as_bytes(),
             analyzer_digest: identity.analyzer_digest.clone(),
             limits: [
                 identity.limits.source_bytes_max(),
@@ -236,7 +245,7 @@ impl CapturedFacts {
         let limits = SyntaxLimits::new(limits[0], limits[1], limits[2]).expect("recorded limits");
         let names = SyntaxNames::new(&self.language).expect("recorded provider");
         let digest = rift_core::FileDigest::from_bytes(self.source_digest);
-        let facts = SyntaxFacts::from_parts(
+        let mut facts = SyntaxFacts::from_parts(
             SOURCE,
             limits,
             SyntaxFactsParts {
@@ -296,9 +305,11 @@ impl CapturedFacts {
             },
         )
         .expect("checked facts");
+        let file_digest = rift_core::FileDigest::from_bytes(self.file_digest);
+        facts.set_file_digest(file_digest);
         PackageSyntax::new(
             rift_analysis::PackageSyntaxIdentity {
-                source_digest: digest,
+                source_digest: Some(file_digest),
                 language: self.language,
                 limits,
                 analyzer_digest: self.analyzer_digest,
@@ -319,6 +330,10 @@ fn restored_facts_in_child() {
         serde_json::from_slice(&std::fs::read(path).expect("fixture bytes")).expect("fixture JSON");
     assert!(captured.symbols.len() <= 16, "fixture declaration bound");
     let syntax = captured.restore();
+    crate::test_capture::retain_static(
+        SOURCE,
+        syntax.identity().source_digest.expect("captured identity"),
+    );
     let files = [("src/moved.rs", SOURCE)];
     let restored = analyze_with_library(
         "2.0.0",

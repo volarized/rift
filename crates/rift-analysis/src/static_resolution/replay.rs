@@ -346,8 +346,12 @@ impl RustContext {
                 let path = source.path().as_str();
                 path == "Cargo.toml" || path.ends_with("/Cargo.toml")
             })
-            .map(|source| (source.path().clone(), source.source_digest()))
-            .collect();
+            .map(|source| {
+                source
+                    .file_digest()
+                    .map(|digest| (source.path().clone(), digest))
+            })
+            .collect::<Option<_>>()?;
         let configuration = namespace.rust_configuration().map(|(manifest, flags)| {
             (
                 manifest.clone(),
@@ -2510,5 +2514,56 @@ fn one_unit<K: Ord, V: Clone>(values: &BTreeMap<K, V>, unit: &K) -> Result<Optio
 fn append_unit<K: Clone + Ord, V: Clone>(map: &mut BTreeMap<K, V>, unit: &K, value: Option<&V>) {
     if let Some(value) = value {
         map.insert(unit.clone(), value.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_replay_context_requires_captured_manifest_identity() -> Result<(), rift_error::RiftError>
+    {
+        let path = ProjectPath::new("Cargo.toml")?;
+        let language = ShippedLanguage::Rust.language();
+        let namespace = rift_protocol::identity::SymbolNamespace::Local;
+        let source = crate::PackageSource::new(&path, "[package]\nname='app'\nversion='0.1.0'\n");
+        let files = [source];
+        let input = ModulePlacementInput::project(
+            &namespace,
+            &language,
+            &files,
+            &[],
+            &[],
+            crate::ExactPackageLimits::new(10, 1024),
+        )?;
+        assert!(RustContext::captured(&input).is_none());
+        let digest = crate::test_capture::digest(source.text());
+        let files = [source.with_file_digest(digest)];
+        let input = ModulePlacementInput::project(
+            &namespace,
+            &language,
+            &files,
+            &[],
+            &[],
+            crate::ExactPackageLimits::new(10, 1024),
+        )?;
+        let context = RustContext::captured(&input).expect("captured manifest");
+        assert_eq!(context.manifests, [(path.clone(), digest)]);
+        let input = ModulePlacementInput::project(
+            &namespace,
+            &language,
+            &[],
+            &files,
+            &[],
+            crate::ExactPackageLimits::new(10, 1024),
+        )?;
+        assert_eq!(
+            RustContext::captured(&input)
+                .expect("context manifest")
+                .manifests,
+            [(path, digest)]
+        );
+        Ok(())
     }
 }

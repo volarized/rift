@@ -43,8 +43,11 @@ impl IndexedFile {
         source: Arc<String>,
         digest: FileDigest,
         executable: bool,
-        syntax: Arc<SyntaxFacts>,
+        mut syntax: Arc<SyntaxFacts>,
     ) -> Self {
+        if syntax.file_digest() != Some(&digest) {
+            Arc::make_mut(&mut syntax).set_file_digest(digest);
+        }
         let declarations = EnclosingDefinitions::new(
             syntax
                 .symbols()

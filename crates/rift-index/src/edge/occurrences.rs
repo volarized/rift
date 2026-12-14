@@ -24,24 +24,6 @@ type Members<'a> = BTreeMap<Coordinate, Vec<&'a CandidateContribution>>;
 type Owners = BTreeMap<SourceUnitId, EnclosingDefinitions<(u64, u64)>>;
 
 impl crate::WorkspaceIndex {
-    /// The candidate memberships `request` selects under `context`.
-    fn selected_members(
-        &self,
-        context: &LocalContext,
-        request: &SymbolCandidatesParams,
-    ) -> Result<BTreeSet<Membership>, SymbolUnavailableReason> {
-        let selection = self
-            .symbol_candidates(&request.fqdn)
-            .map_err(|_| SymbolUnavailableReason::ReadFailed)?
-            .in_local_context(context)
-            .map_err(|_| SymbolUnavailableReason::Selection)?;
-        Ok(selection
-            .selected_contributions(request)?
-            .into_iter()
-            .map(membership)
-            .collect())
-    }
-
     /// Publishes the captured static uses, contribution edges and `claims` of language engines
     /// and servers, of every kind, adjacent to
     /// the candidates `request` selects, in `directions`: uses their contributions own and uses
@@ -63,12 +45,17 @@ impl crate::WorkspaceIndex {
         let catalog = self
             .occurrence_candidates(&request.fqdn.language().name)
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?
+            .with_contributions(claims.contributions.clone())
             .in_local_context(context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
         let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
             .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
         let members = member_coordinates(catalog.contributions())?;
-        let selected = self.selected_members(context, request)?;
+        let selected = catalog
+            .selected_contributions(request)?
+            .into_iter()
+            .map(membership)
+            .collect();
         let provider = self
             .normalized_graph()
             .publications()
@@ -122,6 +109,7 @@ impl crate::WorkspaceIndex {
             context.clone(),
             self.occurrence_evidence()?,
         )
+        .map(|publication| publication.with_contributions(claims.contributions.clone()))
     }
 }
 
@@ -310,36 +298,7 @@ struct Use<'a> {
     producer: Option<rift_protocol::producer::FactProducer>,
     provider: EdgeProvider,
     owners: Vec<Member<'a>>,
-    targets: Vec<Target<'a>>,
-}
-
-enum Target<'a> {
-    Member(ScopedMember<'a>),
-    Binding(Box<OccurrenceTarget>),
-}
-
-impl Target<'_> {
-    fn selected(&self, selected: &BTreeSet<Membership>) -> bool {
-        matches!(self, Self::Member(((_, member), _)) if selected.contains(&membership(member)))
-    }
-
-    fn occurrence(
-        &self,
-        context: &LocalContext,
-    ) -> Result<OccurrenceTarget, SymbolUnavailableReason> {
-        Ok(match self {
-            Self::Member(((_, target), scope)) => OccurrenceTarget {
-                candidate: OccurrenceCandidate::from(target.identity()),
-                symbol: target.address().clone(),
-                source: Some(target.source().uri.clone()),
-                scope: scope
-                    .as_ref()
-                    .map(|scope| local_source(scope, context))
-                    .transpose()?,
-            },
-            Self::Binding(target) => target.as_ref().clone(),
-        })
-    }
+    targets: Vec<ScopedMember<'a>>,
 }
 
 impl<'a> Publication<'a> {
@@ -386,10 +345,7 @@ impl<'a> Publication<'a> {
             owners,
             targets: self
                 .members
-                .targets(&row.target, row.target_source.map(coordinate).as_ref())
-                .into_iter()
-                .map(Target::Member)
-                .collect(),
+                .targets(&row.target, row.target_source.map(coordinate).as_ref()),
         };
         self.add(&found)
     }
@@ -433,10 +389,7 @@ impl<'a> Publication<'a> {
             owners,
             targets: self
                 .members
-                .targets(edge.target(), edge.target_source().map(coordinate).as_ref())
-                .into_iter()
-                .map(Target::Member)
-                .collect(),
+                .targets(edge.target(), edge.target_source().map(coordinate).as_ref()),
         };
         self.add(&found)
     }
@@ -462,43 +415,9 @@ impl<'a> Publication<'a> {
                 span_coordinate(source).ok_or(SymbolUnavailableReason::CorruptPublication)
             })
             .transpose()?;
-        let mut targets = self
+        let targets = self
             .members
-            .targets(&NormalizedTarget::Symbol(row.to.clone()), target.as_ref())
-            .into_iter()
-            .map(Target::Member)
-            .collect::<Vec<_>>();
-        if targets.is_empty()
-            && self.outgoing
-            && owners
-                .iter()
-                .any(|(_, owner)| self.selected.contains(&membership(owner)))
-            && let Some(target) = target.as_ref()
-        {
-            let namespace = row
-                .to
-                .namespace()
-                .with_registry(None)
-                .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
-            accept_owner(&namespace, self.context)?;
-            let source = local_source(target, self.context)?;
-            targets.push(Target::Binding(Box::new(OccurrenceTarget {
-                candidate: OccurrenceCandidate {
-                    owner: row.to.clone(),
-                    binding: rift_protocol::symbol_read::SymbolBinding::default(),
-                    provider: row.provider.as_ref().to_owned(),
-                    member: source.to_string(),
-                },
-                symbol: rift_analysis::PackageAnalyzer::symbol_address(
-                    &namespace,
-                    &row.to.language(),
-                    &row.to.path(),
-                )
-                .map_err(|_| SymbolUnavailableReason::CorruptPublication)?,
-                source: Some(source),
-                scope: None,
-            })));
-        }
+            .targets(&NormalizedTarget::Symbol(row.to.clone()), target.as_ref());
         let found = Use {
             source: local_source(&unit, self.context)?,
             unit: unit.0.clone(),
@@ -533,7 +452,7 @@ impl<'a> Publication<'a> {
             && found
                 .targets
                 .iter()
-                .any(|target| target.selected(&self.selected));
+                .any(|((_, target), _)| selected(target));
         let leaves = self.outgoing && found.owners.iter().any(|(_, owner)| selected(owner));
         let competing = self.contested.is_some();
         if competing == (leaves || reaches) {
@@ -564,8 +483,16 @@ impl<'a> Publication<'a> {
                 .collect()
         };
         let rank = specificity(&found.kinds);
-        for target in &found.targets {
-            let target = target.occurrence(self.context)?;
+        for ((_, target), scope) in &found.targets {
+            let target = OccurrenceTarget {
+                candidate: OccurrenceCandidate::from(target.identity()),
+                symbol: target.address().clone(),
+                source: Some(target.source().uri.clone()),
+                scope: scope
+                    .as_ref()
+                    .map(|scope| local_source(scope, self.context))
+                    .transpose()?,
+            };
             for owner in &owners {
                 let record = StoredOccurrence {
                     source: found.source.clone(),

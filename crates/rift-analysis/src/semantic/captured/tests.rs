@@ -1400,6 +1400,8 @@ fn a_configuration_flag_change_with_the_same_files_equals_its_cold_build() {
         &manifest,
         "[package]\nname = 'first'\nversion = '0.1.0'\n[features]\nprimary = []\n",
     )];
+    let metadata =
+        metadata.map(|source| source.with_file_digest(crate::test_capture::digest(source.text())));
     let language = Language::from_identity_segment("rust").expect("Rust language");
     let sources = files
         .iter()

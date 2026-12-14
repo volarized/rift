@@ -74,6 +74,7 @@ impl PackageAnalyzer {
     /// Returns a typed refusal when the source or number of captures exceeds its bound.
     pub fn rust_lsp_operator_sites(
         source: &str,
+        digest: FileDigest,
         sites_max: usize,
     ) -> Result<Vec<RustLspOperatorSite>, RiftError> {
         static QUERY: OnceLock<Result<RustQuery, RiftError>> = OnceLock::new();
@@ -81,7 +82,6 @@ impl PackageAnalyzer {
             .get_or_init(|| RustQuery::new(OPERATORS))
             .as_ref()
             .map_err(Clone::clone)?;
-        let digest = FileDigest::of(source.as_bytes());
         Ok(query
             .captures(source, sites_max)?
             .into_iter()
@@ -358,7 +358,7 @@ pub(super) fn checked_units<'a>(
             {
                 return None;
             }
-            let digest = FileDigest::of(unit.source.as_bytes());
+            let digest = FileDigest::from_bytes(unit.file_digest);
             if file_digest(digest) != unit.content_digest {
                 return None;
             }
@@ -382,6 +382,7 @@ pub(super) fn checked_units<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_capture::static_digest;
     use rift_protocol::producer::{ProducerName, ProducerRevision};
     use rift_syntax::ShippedLanguage;
 
@@ -409,19 +410,18 @@ pub fn combine(left: Counter, right: Counter) -> Counter {
 
     #[test]
     fn rust_lsp_calls_require_a_checked_operator_and_a_unique_implementation() {
-        let analysis = super::super::fixture::package_result(
+        let publication = super::super::fixture::captured_analyzed(
             ShippedLanguage::Rust,
             vec![("src/lib.rs", SOURCE)],
-            None,
-        )
-        .expect("authored Rust package");
-        let publication = analysis.publication();
+        );
+        let publication = &publication;
         let producer = FactProducer {
             name: ProducerName::parse("rust-analyzer").expect("producer"),
             revision: ProducerRevision::parse("0.0.1").expect("producer revision"),
         };
         let path = ProjectPath::new("src/lib.rs").expect("physical path");
-        let sites = PackageAnalyzer::rust_lsp_operator_sites(SOURCE, 16).expect("checked sites");
+        let sites = PackageAnalyzer::rust_lsp_operator_sites(SOURCE, static_digest(SOURCE), 16)
+            .expect("checked sites");
         assert_eq!(sites.len(), 2);
         let operator = range_of("left + right");
         let site = sites[1];
@@ -429,7 +429,7 @@ pub fn combine(left: Counter, right: Counter) -> Counter {
         assert_eq!(site.range().end(), operator.start() + 6);
         let method = range_of("fn add(");
         let target_name = SourceRange::new(method.start() + 3, method.start() + 6).expect("name");
-        let digest = FileDigest::of(SOURCE.as_bytes());
+        let digest = static_digest(SOURCE);
         let valid = RustLspOperatorDefinition {
             source: &path,
             site,
@@ -473,7 +473,7 @@ pub fn combine(left: Counter, right: Counter) -> Counter {
             ..valid
         };
         let stale = RustLspOperatorDefinition {
-            target_digest: FileDigest::of(b"unrelated bytes"),
+            target_digest: static_digest("unrelated bytes"),
             ..valid
         };
         let wrong_name = RustLspOperatorDefinition {

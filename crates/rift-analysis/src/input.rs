@@ -378,12 +378,6 @@ impl<'source> PackageSource<'source> {
         Ok(self)
     }
 
-    #[cfg(feature = "collector")]
-    pub(crate) fn source_digest(self) -> rift_core::FileDigest {
-        self.source_digest
-            .unwrap_or_else(|| rift_core::FileDigest::of(self.text.as_bytes()))
-    }
-
     /// Explicit physical source unit, when supplied.
     #[must_use]
     pub const fn source_unit(self) -> Option<&'source SourceUnitId> {
@@ -1076,12 +1070,12 @@ mod tests {
         assert_eq!(source.text(), text);
         let checked = rift_core::FileDigest::of(text.as_bytes());
         assert_eq!(source.source_digest, Some(checked));
-        assert_eq!(source.source_digest(), checked);
+        assert_eq!(source.file_digest(), Some(checked));
         let copied = source;
         assert_eq!(copied.source_digest, Some(checked));
         let ordinary = PackageSource::new(&alias, text);
         assert_eq!(ordinary.source_digest, None);
-        assert_eq!(ordinary.source_digest(), checked);
+        assert_eq!(ordinary.file_digest(), None);
         assert!(
             PackageSource::new(&alias, text)
                 .with_source_unit(&unit, &external)
@@ -1113,7 +1107,7 @@ mod tests {
             &language,
             rift_syntax::SyntaxLimits::default(),
         );
-        assert_eq!(syntax.identity().source_digest, checked);
+        assert_eq!(syntax.identity().source_digest, Some(checked));
         let files = [source];
         let input = ExactPackageInput::new(
             &namespace,

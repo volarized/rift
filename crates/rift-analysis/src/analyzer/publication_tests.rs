@@ -91,7 +91,9 @@ fn python_publication_with_limits(
     let sources = paths
         .iter()
         .zip(files)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| {
+            PackageSource::new(path, text).with_file_digest(crate::test_capture::digest(text))
+        })
         .collect::<Vec<_>>();
     let roots = if modules.is_empty() {
         Vec::new()

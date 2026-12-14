@@ -123,26 +123,22 @@ pub(super) fn prepare(
     }
 }
 
+/// The shipped ECMAScript entry language of a physical module.
+fn module_language(language: &rift_protocol::read::Language) -> Option<EcmaScriptLanguage> {
+    let shipped = rift_syntax::ShippedLanguage::of(language)?;
+    shipped
+        .is_ecmascript()
+        .then_some(if shipped.is_typescript() {
+            EcmaScriptLanguage::TypeScript
+        } else {
+            EcmaScriptLanguage::JavaScript
+        })
+}
+
 /// Records which ambient names of a placed file stay public. A restricted file keeps them
 /// all when it is loaded and none otherwise; a deep-importable file no entry loads withdraws
 /// its ambient roots. Relative augmentations take their identities once every module is
 /// placed, so their names are taken from the syntax and follow the other ambient modules.
-/// The entry language of a file whose physical module this pass may place: JavaScript or
-/// TypeScript, in the default dialect or as TSX.
-fn module_language(language: &rift_protocol::read::Language) -> Option<EcmaScriptLanguage> {
-    let entry = EcmaScriptLanguage::parse(&language.name).filter(|language| {
-        matches!(
-            language,
-            EcmaScriptLanguage::JavaScript | EcmaScriptLanguage::TypeScript
-        )
-    })?;
-    let dialect = language
-        .dialect
-        .as_deref()
-        .is_none_or(|value| EcmaScriptLanguage::Tsx.matches(value));
-    dialect.then_some(entry)
-}
-
 fn record_ambient_names(
     file: &SelectedFile<'_>,
     ambient: &BTreeMap<String, SymbolFqdn>,
@@ -639,6 +635,7 @@ fn is_foreign(path: &str, foreign: &BTreeSet<String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rift_syntax::ShippedLanguage;
 
     #[test]
     fn wildcard_1721_tries_all_captures_with_subpath_specificity() {
@@ -717,5 +714,22 @@ mod tests {
                 "{exports}"
             );
         }
+    }
+    #[test]
+    fn module_entry_language_uses_shipped_dialects() {
+        for definition in rift_syntax::definitions() {
+            let shipped = definition.shipped();
+            let expected = match shipped {
+                ShippedLanguage::JavaScript => Some(EcmaScriptLanguage::JavaScript),
+                ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx => {
+                    Some(EcmaScriptLanguage::TypeScript)
+                }
+                _ => None,
+            };
+            assert_eq!(module_language(&shipped.language()), expected);
+        }
+        let mut language = ShippedLanguage::JavaScript.language();
+        language.dialect = Some("tsx".to_owned());
+        assert_eq!(module_language(&language), None);
     }
 }

@@ -158,6 +158,12 @@ impl SymbolCandidateCatalog {
             complete,
         }
     }
+    /// Includes additional admitted provider contributions in candidate selection.
+    #[must_use]
+    pub fn with_contributions(mut self, contributions: Vec<CandidateContribution>) -> Self {
+        self.contributions.extend(contributions);
+        self
+    }
     /// Applies replay selectors established by the local source-state reader.
     ///
     /// # Errors

@@ -1245,7 +1245,9 @@ mod tests {
                 end: target_start + u64::try_from("pub fn generated() {}".len())?,
             },
         });
+        let contribution = generated_contribution(&path, file.syntax().language(), &edge)?;
         let answer = GraphCalls {
+            contributions: vec![contribution],
             edges: vec![edge],
             complete: true,
             ..GraphCalls::default()
@@ -1257,7 +1259,59 @@ mod tests {
             site,
             &answer,
         )?;
+        assert_eq!(
+            answer.contributions[0]
+                .identity()
+                .member()
+                .symbol()
+                .as_str(),
+            "generated-function"
+        );
         Ok(())
+    }
+
+    fn generated_contribution(
+        path: &ProjectPath,
+        language: &rift_protocol::read::Language,
+        edge: &rift_protocol::index::StoredEdge,
+    ) -> Result<rift_provider::CandidateContribution, Box<dyn std::error::Error>> {
+        let owner = edge.to.clone();
+        Ok(rift_provider::CandidateContribution::new(
+            rift_provider::SymbolCandidateIdentity::new(
+                owner,
+                rift_protocol::symbol_read::SymbolBinding::new(BTreeMap::from([(
+                    "features".to_owned(),
+                    "generated".to_owned(),
+                )]))?,
+                rift_core::ContributionReference::new(
+                    rift_core::ProviderId::new("fixture.engine")?,
+                    rift_core::ProviderSymbolId::new("generated-function")?,
+                ),
+            ),
+            rift_protocol::identity::SymbolAddress::parse("rift://symbol/rust/fixture#generated")?,
+            rift_protocol::identity::SourceAddress::builder(
+                rift_protocol::identity::SourceNamespace::Local,
+                rift_protocol::identity::SourceTarget::Path(path.to_string()),
+            )
+            .range(
+                edge.target_source
+                    .as_ref()
+                    .ok_or("target source")?
+                    .range
+                    .clone(),
+            )
+            .build()?,
+            &rift_core::PortableSymbolFacts::new(
+                language.clone(),
+                "generated",
+                "fixture::generated",
+                rift_core::ExactKind("function".to_owned()),
+            ),
+            &rift_core::ContributionOrigin::new(
+                Some(rift_core::SourceLocation::Project { package: None }),
+                rift_core::SourceKind::Authored,
+            )?,
+        ))
     }
 
     fn assert_definition_claims(
@@ -1281,17 +1335,9 @@ mod tests {
         .map_err(|reason| format!("{reason:?}"))?;
         let request: SymbolCandidatesParams =
             serde_json::from_value(serde_json::json!({"fqdn":address}))?;
-        let mut rows = answer.edges.clone();
-        for edge in &answer.edges {
-            for kind in [EdgeKind::References, EdgeKind::Reads] {
-                let mut claim = edge.clone();
-                claim.kind = rift_protocol::read::ExactKind(kind.as_ref().to_owned());
-                claim.kinds = vec![kind];
-                rows.push(claim);
-            }
-        }
         let claims = rift_index::ProviderClaims {
-            rows,
+            contributions: answer.contributions.clone(),
+            rows: answer.edges.clone(),
             coverage: BTreeMap::from([(EdgeProvider::Lsp, true)]),
         };
         let publication = reads
@@ -1343,6 +1389,31 @@ mod tests {
             rift_protocol::read::EdgeDerivation::Resolution
         );
         assert_eq!(claim.kinds, [EdgeKind::Calls]);
+        let incoming = rift_provider::OccurrenceSelection {
+            symbol: SymbolCandidatesParams {
+                fqdn: claim.target.symbol.clone(),
+                source: claim.target.source.clone(),
+                binding: Some(claim.target.candidate.binding.clone()),
+                ..selection.symbol.clone()
+            },
+            direction: TraversalDirection::In,
+            ..selection
+        };
+        let publication = reads
+            .index()
+            .occurrence_publication(
+                &context,
+                &incoming.symbol,
+                &[TraversalDirection::In],
+                &claims,
+            )
+            .map_err(|reason| format!("{reason:?}"))?;
+        let read = reads
+            .occurrence_read(&publication, &context, &incoming)?
+            .map_err(|reason| format!("{reason:?}"))?;
+        assert_eq!(read.candidates.len(), 1);
+        assert_eq!(read.candidates[0].records.len(), 1);
+        assert_eq!(read.candidates[0].identity.owner(), &answer.edges[0].to);
         Ok(())
     }
 

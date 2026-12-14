@@ -14,6 +14,20 @@ const EXTERNAL: &str = "rift://symbol/stdlib/cpython/~/python/builtins#len";
 const SOURCE: &str = "def leaf():\n    return len(())\n";
 const OTHER_SOURCE: &str = "def helper():\n    return 0\n";
 
+fn captured_key(source: &str) -> [u8; 32] {
+    use rift_protocol::file_identity::{FileIdentity, FileStat};
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "rift-record-capture-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&path, source).expect("fixture bytes");
+    let stat = FileStat::of(&std::fs::metadata(&path).expect("fixture stat"));
+    std::fs::remove_file(path).expect("remove fixture");
+    *crate::FileDigest::of_identity(FileIdentity::Stat(stat)).as_bytes()
+}
+
 fn publication() -> PackagePublication {
     let owner = json!({
         "kind": "package", "manager": "pypi", "registry": "pypi.org", "name": "demo"
@@ -40,7 +54,8 @@ fn publication() -> PackagePublication {
         "revision": "rift://revision/pypi/demo@1.0.0",
         "units": [{
             "unit": UNIT, "path": "demo/__init__.py", "language": "python",
-            "content_digest": "00000000", "source": SOURCE, "source_complete": true,
+            "content_digest": "00000000", "file_digest": captured_key(SOURCE),
+            "source": SOURCE, "source_complete": true,
             "digest": "00000000"
         }],
         "objects": [
@@ -107,7 +122,8 @@ fn with_other_unit(publication: &mut PackagePublication) {
     publication.units.push(
         serde_json::from_value(json!({
             "unit": OTHER_UNIT, "path": "demo/other.py", "language": "python",
-            "content_digest": "00000000", "source": OTHER_SOURCE, "source_complete": true,
+            "content_digest": "00000000", "file_digest": captured_key(OTHER_SOURCE),
+            "source": OTHER_SOURCE, "source_complete": true,
             "digest": "00000000"
         }))
         .expect("second unit"),

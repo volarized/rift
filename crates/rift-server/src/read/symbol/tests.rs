@@ -1195,6 +1195,7 @@ fn engine_claims_compare_with_static_uses_at_one_call_site() -> TestResult {
         rift_protocol::identity::SymbolFqdn::parse(&first.as_str().replace("#first", "#second"))?;
     let claim = |to| engine_call(&owner, to, &call.key);
     let claims = rift_index::ProviderClaims {
+        contributions: Vec::new(),
         rows: vec![claim(first.clone())?, claim(second)?],
         coverage: BTreeMap::from([(EdgeProvider::Engine, true)]),
     };
@@ -1347,6 +1348,7 @@ fn incoming_edges_keep_competing_claims_at_a_selected_use() -> TestResult {
     let first = call.target.candidate.owner.as_str();
     let second = SymbolFqdn::parse(&first.replace("#first", "#second"))?;
     let claims = rift_index::ProviderClaims {
+        contributions: Vec::new(),
         rows: vec![engine_call(owner, second, &call.key)?],
         coverage: BTreeMap::from([(EdgeProvider::Engine, true)]),
     };

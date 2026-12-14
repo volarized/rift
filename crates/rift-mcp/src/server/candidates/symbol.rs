@@ -681,8 +681,10 @@ mod tests {
         assert!(
             matches!(
                 absent.symbols.as_slice(),
-                [rift_protocol::mcp_edges::SymbolEdgesResult::Candidates { candidates, .. }]
-                    if candidates.is_empty()
+                [rift_protocol::mcp_edges::SymbolEdgesResult::Unavailable {
+                    reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
+                    ..
+                }]
             ),
             "{absent:#?}"
         );

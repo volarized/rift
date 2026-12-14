@@ -463,7 +463,7 @@ impl<'a> ImportedOwners<'a> {
             if !same_source(
                 publication,
                 &path,
-                FileDigest::of(unit.source.as_bytes()),
+                FileDigest::from_bytes(unit.file_digest),
                 unit,
             ) {
                 continue;

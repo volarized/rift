@@ -110,6 +110,7 @@ pub struct OccurrenceRead {
 #[derive(Clone, Debug)]
 pub struct OccurrencePublication {
     records: Vec<StoredOccurrence>,
+    contributions: Vec<CandidateContribution>,
     coverage: BTreeMap<EdgeProvider, bool>,
     context: LocalContext,
     evidence: PublicationEvidence,
@@ -133,11 +134,19 @@ impl OccurrencePublication {
             }
         }
         Ok(Self {
+            contributions: Vec::new(),
             records,
             coverage,
             context,
             evidence,
         })
+    }
+
+    /// Retains admitted engine candidates for selection alongside the captured catalog.
+    #[must_use]
+    pub fn with_contributions(mut self, contributions: Vec<CandidateContribution>) -> Self {
+        self.contributions = contributions;
+        self
     }
 
     /// Original claims, without address projection or span deduplication.
@@ -186,6 +195,7 @@ impl OccurrencePublication {
         let complete = self.covers(&request.providers);
         let catalog = catalog
             .clone()
+            .with_contributions(self.contributions.clone())
             .in_local_context(context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
         let selected = catalog.selected_contributions(&request.symbol)?;

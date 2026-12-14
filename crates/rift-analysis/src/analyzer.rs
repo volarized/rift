@@ -336,7 +336,11 @@ fn analyzed_file(
     let parsed = IndexedFile::new_with_shared_syntax(
         file.path().clone(),
         file.text().to_owned().into(),
-        source.identity().source_digest,
+        source
+            .identity()
+            .source_digest
+            .or_else(|| facts.source_digest().copied())
+            .ok_or_else(|| errors::analysis::package_input_identity_invalid().error())?,
         false,
         facts,
     );
@@ -2530,9 +2534,9 @@ impl Records {
             .iter()
             .map(|unit| (unit.unit.as_str(), (unit.source.as_str(), &unit.language)))
             .collect::<BTreeMap<_, _>>();
-        let digests = analyzed
+        let witnesses = analyzed
             .iter()
-            .map(|held| (held.placement.unit(), held.file.digest()))
+            .filter_map(|held| Some((held.placement.unit(), *held.file.syntax().source_digest()?)))
             .collect::<BTreeMap<_, _>>();
         let mut occurrences = BTreeMap::new();
         for occurrence in semantics.static_occurrences() {
@@ -2540,7 +2544,7 @@ impl Records {
                 continue;
             };
             let unit = occurrence.binding.unit().to_string();
-            if digests.get(occurrence.binding.unit()) != Some(&occurrence.source_digest) {
+            if witnesses.get(occurrence.binding.unit()) != Some(&occurrence.source_digest) {
                 continue;
             }
             let range = occurrence.callee_range;
@@ -2607,6 +2611,7 @@ impl Records {
             path: path.clone(),
             language: language.clone(),
             content_digest: content_digest.clone(),
+            file_digest: *held.file.digest().as_bytes(),
             source: if publishes_document {
                 retained.text.clone()
             } else {
@@ -4669,7 +4674,7 @@ mod tests {
         let source = "def exit(status: int) -> None: ...\n";
         let readme = "# Runtime\n\nExact selected runtime documentation.\n";
         let files = [
-            PackageSource::new(&path, source),
+            PackageSource::new(&path, source).with_file_digest(crate::test_capture::digest(source)),
             PackageSource::new(&readme_path, readme),
         ];
         let input = ExactPackageInput::new(
@@ -4877,7 +4882,7 @@ mod tests {
     #[test]
     fn test_a_publication_that_does_not_decode_is_analyzed_again() {
         let files = vec![("src/lib.rs", "pub fn spawn() {}\n")];
-        let publication = analyzed(ShippedLanguage::Rust, files.clone());
+        let publication = super::fixture::captured_analyzed(ShippedLanguage::Rust, files.clone());
         let stored = rift_core::package_records::encode_package_publication(&publication)
             .expect("publication encodes");
         let mut frame: serde_json::Value =
@@ -4889,7 +4894,7 @@ mod tests {
         let stale = canonical_json(&frame).expect("stale record file");
         assert!(rift_core::package_records::decode_package_publication(stale.as_bytes()).is_err());
 
-        let again = analyzed(ShippedLanguage::Rust, files);
+        let again = super::fixture::captured_analyzed(ShippedLanguage::Rust, files);
         assert_eq!(again, publication);
         let restored = rift_core::package_records::decode_package_publication(
             rift_core::package_records::encode_package_publication(&again)
@@ -5547,8 +5552,8 @@ class _Hidden(_Alone):
     #[test]
     fn test_equal_package_bytes_produce_an_equal_publication() {
         let source = vec![("src/lib.rs", "pub fn spawn() {}\n")];
-        let first = analyzed(ShippedLanguage::Rust, source.clone());
-        let second = analyzed(ShippedLanguage::Rust, source);
+        let first = super::fixture::captured_analyzed(ShippedLanguage::Rust, source.clone());
+        let second = super::fixture::captured_analyzed(ShippedLanguage::Rust, source);
 
         assert_eq!(first, second);
         assert_eq!(
@@ -5559,21 +5564,15 @@ class _Hidden(_Alone):
 
     #[test]
     fn test_input_file_order_does_not_change_the_publication() {
-        let forward = analyzed(
+        let files = vec![
+            ("src/a.rs", "pub fn alpha() {}\n"),
+            ("src/b.rs", "pub fn beta() {}\n"),
+        ];
+        let forward = super::fixture::captured_analyzed(ShippedLanguage::Rust, files.clone());
+        let reversed = super::fixture::captured_analyzed(
             ShippedLanguage::Rust,
-            vec![
-                ("src/a.rs", "pub fn alpha() {}\n"),
-                ("src/b.rs", "pub fn beta() {}\n"),
-            ],
+            files.into_iter().rev().collect(),
         );
-        let reversed = analyzed(
-            ShippedLanguage::Rust,
-            vec![
-                ("src/b.rs", "pub fn beta() {}\n"),
-                ("src/a.rs", "pub fn alpha() {}\n"),
-            ],
-        );
-
         assert_eq!(
             canonical_json(&forward).expect("canonical"),
             canonical_json(&reversed).expect("canonical")
@@ -5582,20 +5581,21 @@ class _Hidden(_Alone):
 
     #[test]
     fn test_changing_one_declaration_changes_only_its_own_records() {
-        let before = analyzed(
+        let (root, unchanged) = ("mod a; mod b;\n", "pub fn beta() {}\n");
+        let before = super::fixture::captured_analyzed(
             ShippedLanguage::Rust,
             vec![
-                ("src/lib.rs", "mod a; mod b;\n"),
+                ("src/lib.rs", root),
                 ("src/a.rs", "pub fn alpha() {}\n"),
-                ("src/b.rs", "pub fn beta() {}\n"),
+                ("src/b.rs", unchanged),
             ],
         );
-        let after = analyzed(
+        let after = super::fixture::captured_analyzed(
             ShippedLanguage::Rust,
             vec![
-                ("src/lib.rs", "mod a; mod b;\n"),
+                ("src/lib.rs", root),
                 ("src/a.rs", "pub fn alpha(count: u8) {}\n"),
-                ("src/b.rs", "pub fn beta() {}\n"),
+                ("src/b.rs", unchanged),
             ],
         );
 
@@ -5906,7 +5906,8 @@ class _Hidden(_Alone):
         let notebook = r#"{"cells":[{"cell_type":"markdown","id":"guide","source":"Notebook text."}],"metadata":{}}"#;
         let files = [
             PackageSource::new(&readme_path, readme),
-            PackageSource::new(&notebook_path, notebook),
+            PackageSource::new(&notebook_path, notebook)
+                .with_file_digest(crate::test_capture::digest(notebook)),
         ];
         let unit = rift_core::SourceUnitId::for_package(&package, &notebook_path)
             .expect("package source unit accepts exact package name and path");
