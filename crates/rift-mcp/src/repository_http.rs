@@ -1201,7 +1201,7 @@ mod tests {
                 .collect::<Vec<_>>();
             if let [id] = ids.as_slice() {
                 break (
-                    rift_protocol::identity::SymbolFqdn::parse(id)?,
+                    rift_protocol::read::SymbolAddress::parse(id)?,
                     response.structured_content.as_ref().ok_or("query result")?["revision"].clone(),
                 );
             }
@@ -1216,7 +1216,7 @@ mod tests {
         let response = service
             .call_tool(
                 CallToolRequestParams::new("symbols").with_arguments(
-                    serde_json::json!({"fqdn": rift_analysis::PackageAnalyzer::symbol_address(&selected.namespace().with_registry(None)?, &selected.language(), &selected.path())?})
+                    serde_json::json!({"fqdn": selected})
                         .as_object()
                         .cloned()
                         .ok_or("tool arguments must be an object")?,

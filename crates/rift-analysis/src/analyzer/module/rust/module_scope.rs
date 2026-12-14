@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_syntax::{
     ByteRange, RustKeyword, RustSymbolKind, StaticBindingKind, StaticRustUse, SyntaxSymbol,
 };
@@ -21,7 +21,7 @@ impl<'a> ModuleScope<'a> {
     pub(super) fn new(
         file: &SelectedFile<'_>,
         namespace: &'a [String],
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
     ) -> Self {
         let modules = module_items(file)
             .filter(|symbol| RustSymbolKind::Module.matches(symbol.kind))

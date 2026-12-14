@@ -95,7 +95,7 @@ fn inline_import_type_qualifiers_use_checked_relative_declarations() {
             .iter()
             .find(|row| {
                 row.symbol.as_str().ends_with("#Shape")
-                    && row.unit.as_str().ends_with("/lib/contract.d.ts")
+                    && row.unit.as_str().ends_with("lib/contract.d.ts")
             })
             .expect("written target declaration");
         assert!(
@@ -182,7 +182,7 @@ fn inline_import_specifiers_keep_the_written_declaration_module() {
                 .declarations
                 .iter()
                 .find(|row| {
-                    row.symbol == edge.to && row.unit.as_str().ends_with("/lib/contract.d.ts")
+                    row.symbol == edge.to && row.unit.as_str().ends_with("lib/contract.d.ts")
                 })
                 .expect("retained declaration module");
             assert!(source.source_complete && source.range.start == 0);
@@ -397,7 +397,7 @@ fn checked_inline_import_type_alias_does_not_recover_a_competing_owner() {
         .declarations
         .iter()
         .filter(|row| {
-            row.unit.as_str().ends_with("/lib/consumer.d.ts")
+            row.unit.as_str().ends_with("lib/consumer.d.ts")
                 && row.symbol.as_str().ends_with("consumer.d.ts#Public")
         })
         .map(|row| row.source.as_str())

@@ -44,7 +44,7 @@ error_namespace! {
     }
 
     facts_source_mismatch {
-        message = "syntax facts source digest does not match",
+        message = "syntax facts were captured from another source",
         action = "parse the supplied source again",
         fields = {},
     }

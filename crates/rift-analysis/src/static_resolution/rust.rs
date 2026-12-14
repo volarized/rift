@@ -20,7 +20,7 @@ const RECEIVER_DEPTH_MAX: usize = 64;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
     ByteRange, RustKeyword, RustSymbolKind, StaticBindingKind, StaticCall, StaticCallLookup,
@@ -65,7 +65,7 @@ pub(super) enum ExternCallee<'source> {
 #[derive(Default)]
 pub(super) struct Namespaces<'source> {
     files: BTreeMap<&'source str, FileModulePaths<'source>>,
-    shared_files: BTreeMap<(&'source str, &'source SymbolFqdn), FileModulePaths<'source>>,
+    shared_files: BTreeMap<(&'source str, &'source SymbolAddress), FileModulePaths<'source>>,
     /// The file scopes where type aliases declare their right-hand types.
     source_files: super::replay::Files<'source>,
     values: BTreeMap<Vec<String>, Option<Target<'source>>>,

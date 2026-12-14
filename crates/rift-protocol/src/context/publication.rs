@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::SourceDigest;
 
-use super::{CONTEXT_SELECTIONS_MAX, ContextOwner, SelectedRelease, SelectionUnavailable};
+use super::{ContextOwner, SelectedRelease, SelectionUnavailable};
 
 pub(super) const CONTEXT_BYTES_MAX: usize = 16 * 1024 * 1024;
 
@@ -50,7 +50,7 @@ impl PublicationEvidence {
                 && !value.chars().any(char::is_control)
         });
         if !valid {
-            return Err(SelectionUnavailable::EvidenceAbsent);
+            return Err(SelectionUnavailable::NoResults);
         }
         Ok(Self {
             analyzer_revision: analyzer_revision.to_owned(),
@@ -88,7 +88,6 @@ struct SelectedPublication {
 #[derive(Debug, Default)]
 pub struct ReadPublications {
     selections: BTreeMap<SelectionKey, SelectedPublication>,
-    bytes: usize,
 }
 
 impl ReadPublications {
@@ -98,7 +97,7 @@ impl ReadPublications {
     /// release and artifact require equal resolver inputs and covering publication evidence.
     ///
     /// # Errors
-    /// Refuses changed inputs or publications, and excessive retained state.
+    /// Refuses changed inputs or publications.
     pub fn admit(
         &mut self,
         selected: &SelectedRelease,
@@ -121,19 +120,6 @@ impl ReadPublications {
             }
             return held.evidence.accept(evidence);
         }
-        let bytes = serde_json::to_vec(&(
-            selected.owner(),
-            selected.revision(),
-            selected.artifact(),
-            evidence,
-        ))
-        .map_err(|_| SelectionUnavailable::Bound)?
-        .len()
-        .saturating_add(selected.inputs().bytes());
-        let total = self.bytes.saturating_add(bytes);
-        if self.selections.len() >= CONTEXT_SELECTIONS_MAX || total > CONTEXT_BYTES_MAX {
-            return Err(SelectionUnavailable::Bound);
-        }
         self.selections.insert(
             key,
             SelectedPublication {
@@ -142,7 +128,6 @@ impl ReadPublications {
                 evidence: evidence.clone(),
             },
         );
-        self.bytes = total;
         Ok(())
     }
 }

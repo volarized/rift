@@ -51,7 +51,7 @@ fn local_named_and_profile_context_preserve_captured_paths_and_metadata() {
             rift_syntax::source_unit_for_path(context.files()[0].path())
                 .expect("physical project source")
                 .to_string(),
-            "rift://source/project/src/lib.rs",
+            "rift://source?namespace=local&path=src/lib.rs",
         );
     }
 }

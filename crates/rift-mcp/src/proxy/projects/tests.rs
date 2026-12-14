@@ -486,35 +486,6 @@ fn primary_profile_overlapping_a_registered_project_or_its_profile_is_refused() 
 }
 
 #[test]
-fn project_profile_scope_past_the_identity_bound_is_refused() -> TestResult {
-    let bound = rift_protocol::identity::SYMBOL_FQDN_BYTES_MAX;
-    let project = "p".repeat(bound / 2);
-    let profile = "d".repeat(bound - "local@:".len() - project.len());
-    let (_directory, primary, _api) =
-        project_fixture(&format!("[profiles.{profile}]\nroot = 'docs'\n"))?;
-    let configuration = saved(&[(project.as_str(), "../api")]);
-    let accepted = Registrations::accept(&primary, &configuration.projects, &[], None)?
-        .with_profiles(&primary, &configuration)?;
-    assert_eq!(
-        accepted.names().count(),
-        2,
-        "the exact scope bound is accepted"
-    );
-    let longer = format!("{profile}d");
-    let (_directory, primary, _api) =
-        project_fixture(&format!("[profiles.{longer}]\nroot = 'docs'\n"))?;
-    let refused = Registrations::accept(&primary, &configuration.projects, &[], None)?
-        .with_profiles(&primary, &configuration)
-        .expect_err("a scope past the identity bound is unaddressable");
-    assert_profile_refusal(
-        &refused,
-        &format!("{project}:{longer}"),
-        "the scope of a registered project's profile exceeds the symbol FQDN byte bound",
-    );
-    Ok(())
-}
-
-#[test]
 fn cli_registrations_the_primary_also_serves_are_refused_unless_saved() -> TestResult {
     let (_directory, primary, _api) = project_fixture("")?;
     std::fs::create_dir_all(primary.join("vendor/app"))?;

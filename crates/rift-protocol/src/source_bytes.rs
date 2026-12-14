@@ -168,97 +168,88 @@ pub fn is_collected_source(uri: &SourceAddress) -> bool {
     }
 }
 
-/// Converts an internal source key only after its owner and state were selected.
+/// Selects the state of a source file the answer's revision and release origin name.
 ///
 /// # Errors
-/// Refuses inconsistent owners, missing registry origins and unsupported source resolvers.
+/// Refuses inconsistent owners, missing registry origins and unsupported sources.
 pub fn selected_source_address(
     span: &crate::read::SourceUnitSpan,
     revision: &crate::revision::Revision,
     origin: Option<&crate::identity::ReleaseOrigin>,
 ) -> Result<SourceAddress, rift_error::RiftError> {
-    use crate::identity::{SymbolNamespace, parse_source_unit_identity, source_unit_is_project};
+    use crate::identity::SymbolNamespace;
     use crate::revision::RevisionPoint;
-    let (owner, path) = parse_source_unit_identity(span.unit.as_str())?;
     let invalid = || {
         rift_error::errors::server::read_invalid()
             .field("uri")
             .violation("source owner and selected state must agree")
             .error()
     };
-    let builder = match (owner.as_ref(), revision.point()) {
-        (None, RevisionPoint::Tree(_)) if source_unit_is_project(span.unit.as_str())? => {
-            SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path))
+    let builder = if let Some(path) = span.unit.local_path() {
+        let builder =
+            SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path.to_owned()));
+        match revision.point() {
+            RevisionPoint::Tree(_) => builder,
+            RevisionPoint::Commit(commit) => builder.selector("revision", commit),
+            RevisionPoint::Release(..) | RevisionPoint::Reference(_) => return Err(invalid()),
         }
-        (None, RevisionPoint::Commit(commit)) if source_unit_is_project(span.unit.as_str())? => {
-            SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path))
-                .selector("revision", commit)
-        }
-        (
-            None,
-            RevisionPoint::Release(selected @ SymbolNamespace::Runtime { runtime }, version),
-        ) if is_runtime_stub_source(
-            span.unit.as_str(),
-            selected,
-            &Language::from_identity_segment("python").map_err(|_| invalid())?,
-        ) =>
+    } else {
+        let SourceTarget::Path(path) = span.unit.target() else {
+            return Err(invalid());
+        };
+        let RevisionPoint::Release(owner, version) = revision.point() else {
+            return Err(invalid());
+        };
+        if span
+            .unit
+            .selector("revision")
+            .is_some_and(|held| held != version)
         {
-            SourceAddress::builder(SourceNamespace::Stdlib, SourceTarget::Path(path))
-                .selector("runtime", runtime)
-                .selector("revision", version)
+            return Err(invalid());
         }
-        (Some(SymbolNamespace::Runtime { runtime }), RevisionPoint::Release(selected, version))
-            if owner.as_ref() == Some(selected) =>
-        {
-            SourceAddress::builder(SourceNamespace::Stdlib, SourceTarget::Path(path))
-                .selector("runtime", runtime)
-                .selector("revision", version)
+        let target = SourceTarget::Path(path.to_owned());
+        match owner {
+            SymbolNamespace::Runtime { runtime }
+                if span.unit.namespace() == SourceNamespace::Stdlib
+                    && span.unit.selector("runtime") == Some(runtime.as_str()) =>
+            {
+                SourceAddress::builder(SourceNamespace::Stdlib, target)
+                    .selector("runtime", runtime)
+                    .selector("revision", version)
+            }
+            SymbolNamespace::Package { manager, name, .. }
+                if span.unit.namespace().as_str() == manager
+                    && span.unit.selector("package") == Some(name.as_str()) =>
+            {
+                let registry = origin
+                    .and_then(crate::identity::ReleaseOrigin::registry)
+                    .ok_or_else(invalid)?;
+                if span
+                    .unit
+                    .selector("registry")
+                    .is_some_and(|held| held != registry.as_str())
+                {
+                    return Err(invalid());
+                }
+                let builder = SourceAddress::builder(span.unit.namespace(), target)
+                    .selector("registry", registry.as_str())
+                    .selector("package", name)
+                    .selector("revision", version);
+                match span.unit.selector("artifact") {
+                    Some(artifact) => builder.selector("artifact", artifact),
+                    None => builder,
+                }
+            }
+            _ => return Err(invalid()),
         }
-        (
-            Some(SymbolNamespace::Package { manager, name, .. }),
-            RevisionPoint::Release(selected, version),
-        ) if owner.as_ref() == Some(selected) => {
-            let namespace = match manager.as_str() {
-                "cargo" => SourceNamespace::Cargo,
-                "pypi" => SourceNamespace::Pypi,
-                "npm" => SourceNamespace::Npm,
-                "maven" => SourceNamespace::Maven,
-                _ => return Err(invalid()),
-            };
-            let registry = origin
-                .and_then(crate::identity::ReleaseOrigin::registry)
-                .ok_or_else(invalid)?;
-            SourceAddress::builder(namespace, SourceTarget::Path(path))
-                .selector("registry", registry.as_str())
-                .selector("package", name)
-                .selector("revision", version)
-        }
-        _ => return Err(invalid()),
     };
     builder.range(span.range.clone()).build()
 }
 
-/// Whether an internal unit is a pinned Python standard-library stub for this runtime.
+/// Whether `path` is a pinned typeshed standard-library stub, as
+/// `typeshed-<commit>/stdlib/<module>.pyi`, which the `CPython` runtime serves.
 #[must_use]
-pub fn is_runtime_stub_source(
-    unit: &str,
-    owner: &crate::identity::SymbolAddressNamespace,
-    language: &Language,
-) -> bool {
-    if !matches!(owner, crate::identity::SymbolNamespace::Runtime { runtime } if runtime == "cpython")
-        || language.name != "python"
-        || language.dialect.is_some()
-    {
-        return false;
-    }
-    let Some(path) = unit.strip_prefix("rift://source/external/") else {
-        return false;
-    };
-    let Ok((None, path)) =
-        crate::identity::parse_source_unit_identity(&format!("rift://source/external/{path}"))
-    else {
-        return false;
-    };
+pub fn is_typeshed_stub_path(path: &str) -> bool {
     let Some((commit, stub)) = path.split_once('/') else {
         return false;
     };
@@ -275,22 +266,74 @@ pub fn is_runtime_stub_source(
     })
 }
 
+/// Whether a source file is a pinned Python standard-library stub of this runtime.
+#[must_use]
+pub fn is_runtime_stub_source(
+    unit: &SourceAddress,
+    owner: &crate::identity::SymbolAddressNamespace,
+    language: &Language,
+) -> bool {
+    matches!(owner, crate::identity::SymbolNamespace::Runtime { runtime } if runtime == "cpython")
+        && language.name == "python"
+        && language.dialect.is_none()
+        && unit
+            .released_path()
+            .is_some_and(|(held, path)| &held == owner && is_typeshed_stub_path(path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         identity::Registry,
-        read::{SourceUnitId, SourceUnitSpan},
+        read::{SourceAddress, SourceUnitSpan},
         revision::Revision,
     };
 
     #[test]
+    fn selected_artifacts_retain_distinct_replayable_addresses() {
+        let revision = Revision::parse("rift://revision/pypi/demo@1.0.0").expect("release");
+        let origin = Registry::parse("pypi.org").expect("registry").into();
+        let mut selected = Vec::new();
+        for artifact in ["demo-py3-none-any.whl", "demo-cp313-manylinux.whl"] {
+            let uri = SourceAddress::parse(&format!(
+                "rift://source?namespace=pypi&registry=pypi.org&package=demo&revision=1.0.0&artifact={artifact}&path=demo/__init__.py"
+            )).expect("selected artifact");
+            let span = SourceUnitSpan {
+                unit: uri,
+                range: TextRange { start: 2, end: 9 },
+            };
+            let uri =
+                selected_source_address(&span, &revision, Some(&origin)).expect("selected bytes");
+            assert_eq!(uri.selector("artifact"), Some(artifact));
+            assert_eq!(uri.range(), Some(&span.range));
+            assert_eq!(
+                SourceAddress::parse(uri.as_str()).expect("replay address"),
+                uri
+            );
+            selected.push(uri);
+        }
+        assert_ne!(selected[0], selected[1]);
+        let span = SourceUnitSpan {
+            unit: selected.remove(0),
+            range: TextRange { start: 3, end: 8 },
+        };
+        let other_revision =
+            Revision::parse("rift://revision/pypi/demo@2.0.0").expect("other release");
+        assert!(selected_source_address(&span, &other_revision, Some(&origin)).is_err());
+        let other_origin = Registry::parse("mirror.example.com")
+            .expect("mirror")
+            .into();
+        assert!(selected_source_address(&span, &revision, Some(&other_origin)).is_err());
+    }
+
+    #[test]
     fn selected_addresses_require_matching_owner_and_exact_state() {
         let span = |unit: &str| SourceUnitSpan {
-            unit: SourceUnitId::parse(unit).expect("internal source unit"),
+            unit: SourceAddress::parse(unit).expect("internal source unit"),
             range: TextRange { start: 2, end: 9 },
         };
-        let local = span("rift://source/project/src/lib.rs");
+        let local = span("rift://source?namespace=local&path=src/lib.rs");
         let commit =
             Revision::parse(&format!("rift://revision/git/{}", "a".repeat(40))).expect("commit");
         assert_eq!(
@@ -303,7 +346,7 @@ mod tests {
             )
         );
         let release = Revision::parse("rift://revision/cargo/demo@1.0.0").expect("release");
-        let package = span("rift://source/cargo/demo/~/src/lib.rs");
+        let package = span("rift://source?namespace=cargo&package=demo&path=src/lib.rs");
         let origin = Registry::parse("crates.io").expect("registry").into();
         let uri =
             selected_source_address(&package, &release, Some(&origin)).expect("package bytes");
@@ -317,7 +360,7 @@ mod tests {
         assert!(selected_source_address(&package, &commit, Some(&origin)).is_err());
         let other = Revision::parse("rift://revision/cargo/other@1.0.0").expect("other owner");
         assert!(selected_source_address(&package, &other, Some(&origin)).is_err());
-        let runtime = span("rift://source/stdlib/rust/~/core/src/lib.rs");
+        let runtime = span("rift://source?namespace=stdlib&runtime=rust&path=core/src/lib.rs");
         let release =
             Revision::parse("rift://revision/stdlib/rust@1.98.0").expect("runtime release");
         assert_eq!(

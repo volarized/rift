@@ -36,7 +36,11 @@ fn angular_latest_grammar_rules_remain_available_and_restore() {
     ];
     let path = ProjectPath::new("component.html").expect("fixture path");
     for (text, kind) in cases {
-        let source = SyntaxSource { path: &path, text };
+        let source = SyntaxSource {
+            path: &path,
+            text,
+            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+        };
         let document = AngularSyntaxProvider::default()
             .analyze(source, SyntaxLimits::default())
             .expect("Angular template");

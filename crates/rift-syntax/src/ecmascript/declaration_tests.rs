@@ -12,7 +12,14 @@ use crate::typescript::{TypeScriptDialect, TypeScriptSyntaxProvider};
 fn analyze(provider: &dyn SyntaxProvider, path: &str, text: &str) -> SyntaxDocument {
     let path = rift_core::ProjectPath::new(path).expect("fixture path");
     let document = provider
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("fixture source");
     assert!(!document.has_errors());
     document

@@ -12,6 +12,7 @@ Continue with `edge_cursor` from `next_cursor`, keeping the selection, direction
 
 Parameters:
 
+- `context` - Source owner selected for this read.
 - `fqdn` (required) - Public symbol address, or a bounded list of distinct addresses.
 - `revision` - State of the selected workspace.
 - `source` - Selects contributions before candidate grouping.
@@ -44,6 +45,7 @@ owner. Use `edges` for the direct edges of one symbol.
 
 Parameters:
 
+- `context` - Source owner selected for this read.
 - `from` (required) - The symbol each flow starts at: the first caller.
 - `to` (required) - The symbol each flow ends at: the last callee.
 - `registry` - Selects the defining registry of a package pair.
@@ -64,6 +66,7 @@ it reached. The server records read warnings and bounds in its logs.
 
 Parameters:
 
+- `context` - Source owner selected independently of the query's symbol addresses.
 - `include` - Optional sections to attach to the query result.
 - `query` (required) - Query text in `language`.
 - `language` - The language of `query`.
@@ -81,6 +84,7 @@ Use source addresses with `resources/read` to read bytes.
 
 Parameters:
 
+- `context` - Source owner selected for this read.
 - `fqdn` (required) - Public symbol address, or a bounded list of distinct addresses.
 - `revision` - State of the selected workspace.
 - `source` - Selects contributions before candidate grouping and result bounds.

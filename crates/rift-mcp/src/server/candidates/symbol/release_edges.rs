@@ -7,7 +7,8 @@ use rift_protocol::{
     context::LocalContext,
     edge_read::{EdgeInclude, EdgeSearchPage, EdgeSearchRequest, EdgeSearchResult, EdgeSelection},
     identity::{
-        Registry, ReleaseOrigin, SourceAddress, SymbolAddressNamespace, SymbolFqdn, SymbolNamespace,
+        Registry, ReleaseOrigin, SourceAddress, SymbolAddress, SymbolAddressNamespace,
+        SymbolNamespace,
     },
     mcp_edges::{EdgesParams, EdgesResult, SymbolEdgesResult},
     occurrence::{OccurrenceCandidate, OccurrenceOwner, OccurrenceTarget, StoredOccurrence},
@@ -57,6 +58,7 @@ impl RiftMcp {
                 params.source.as_ref(),
                 params.fqdn.as_slice(),
                 params.revision.as_ref(),
+                params.context.registry(),
                 deadline,
             )
             .await?;
@@ -93,8 +95,8 @@ impl RiftMcp {
 }
 
 struct ReleasedEdges {
-    selected: BTreeMap<SymbolFqdn, Vec<SourceAddress>>,
-    projections: BTreeMap<SymbolFqdn, CandidateEdgeProjection>,
+    selected: BTreeMap<SymbolAddress, Vec<SourceAddress>>,
+    projections: BTreeMap<SymbolAddress, CandidateEdgeProjection>,
     revision: Revision,
     registry: Option<Registry>,
     context: LocalContext,
@@ -109,7 +111,7 @@ impl ReleasedEdges {
         params: &EdgesParams,
         exact: &rift_protocol::symbol_read::ExactSymbolsParams,
         answers: Vec<ExactSymbolResult>,
-    ) -> Result<BTreeMap<SymbolFqdn, SymbolUnavailableReason>, ToolFailure> {
+    ) -> Result<BTreeMap<SymbolAddress, SymbolUnavailableReason>, ToolFailure> {
         let mut unavailable = BTreeMap::new();
         for ((address, identity), first) in params.fqdn.iter().zip(exact.fqdn.iter()).zip(answers) {
             let pages = release_symbol_pages(client, deadline, exact, identity, first).await?;
@@ -139,7 +141,7 @@ impl ReleasedEdges {
         params: &EdgesParams,
         owner: &SymbolAddressNamespace,
         identities: &SymbolFqdns,
-        mut unavailable: BTreeMap<SymbolFqdn, SymbolUnavailableReason>,
+        mut unavailable: BTreeMap<SymbolAddress, SymbolUnavailableReason>,
     ) -> Result<EdgesResult, RiftError> {
         let ids = identities
             .iter()
@@ -195,7 +197,7 @@ impl ReleasedEdges {
         client: &rift_cloud_client::GlobalClient,
         params: &EdgesParams,
         owner: &SymbolAddressNamespace,
-        ids: Vec<SymbolFqdn>,
+        ids: Vec<SymbolAddress>,
         evidence: &rift_protocol::context::PublicationEvidence,
     ) -> Result<(), RiftError> {
         let capabilities = client.capabilities().await?;
@@ -308,7 +310,7 @@ impl ReleasedEdges {
     fn finish(
         &mut self,
         request: &rift_protocol::symbol_read::SymbolCandidatesParams,
-        id: &SymbolFqdn,
+        id: &SymbolAddress,
         params: &EdgesParams,
     ) -> Result<SymbolEdgesResult, RiftError> {
         let present = self
@@ -345,7 +347,7 @@ impl ReleasedEdges {
     }
 }
 
-fn identity(id: &SymbolFqdn) -> Result<OccurrenceCandidate, RiftError> {
+fn identity(id: &SymbolAddress) -> Result<OccurrenceCandidate, RiftError> {
     Ok(OccurrenceCandidate {
         owner: id.clone(),
         binding: SymbolBinding::default(),
@@ -359,7 +361,7 @@ fn identity(id: &SymbolFqdn) -> Result<OccurrenceCandidate, RiftError> {
 fn occurrences(
     edge: &Edge,
     key: &str,
-    sources: &BTreeMap<SymbolFqdn, Vec<SourceAddress>>,
+    sources: &BTreeMap<SymbolAddress, Vec<SourceAddress>>,
     revision: &Revision,
     registry: Option<&Registry>,
 ) -> Result<Vec<StoredOccurrence>, RiftError> {
@@ -406,14 +408,14 @@ fn occurrences(
                 key: key.to_owned(),
                 owner: Some(OccurrenceOwner {
                     candidate: owner_identity.clone(),
-                    symbol: rift_analysis::PackageAnalyzer::owner_address(&edge.from)?,
+                    symbol: edge.from.clone(),
                     provider: "global".into(),
                     member: owner_identity.member.clone(),
                     source: owner.clone(),
                 }),
                 target: OccurrenceTarget {
                     candidate: target_identity.clone(),
-                    symbol: rift_analysis::PackageAnalyzer::owner_address(&edge.to)?,
+                    symbol: edge.to.clone(),
                     source: target_source.clone(),
                     scope: None,
                 },

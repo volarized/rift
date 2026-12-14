@@ -2,7 +2,7 @@ use super::*;
 use rift_core::{ContributionOrigin, PortableSymbolFacts, SourceKind, SourceLocation};
 use rift_protocol::{
     context::{PublicationEvidence, ResolverInputs},
-    identity::{SymbolAddress, SymbolFqdn},
+    identity::SymbolAddress,
     occurrence::StoredOccurrence,
     read::{EdgeDerivation, ExactKind, Language},
     symbol_read::SymbolBinding,
@@ -25,7 +25,7 @@ fn context() -> LocalContext {
     .expect("context")
 }
 fn contribution(member: &str, path: &str) -> CandidateContribution {
-    let owner = SymbolFqdn::parse("rift://symbol/local/~/typescript/app#run").expect("owner");
+    let owner = SymbolAddress::parse("rift://symbol/typescript/app#run").expect("owner");
     let reference = ContributionReference::new(
         ProviderId::new("syntax").expect("provider"),
         ProviderSymbolId::new(member).expect("member"),

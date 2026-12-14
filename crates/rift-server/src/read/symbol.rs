@@ -1,7 +1,7 @@
 //! Symbol candidate and presence reads at the revision a service serves.
 
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::revision::Revision;
 use rift_protocol::symbol_read::SymbolUnavailableReason;
 
@@ -122,7 +122,7 @@ impl ReadService {
     /// index read failure.
     pub fn symbol_presence(
         &self,
-        id: &SymbolFqdn,
+        id: &SymbolAddress,
         revision: Option<&Revision>,
     ) -> Result<SymbolPresence, RiftError> {
         self.accept_revision(revision)?;
@@ -142,11 +142,11 @@ impl ReadService {
     }
 }
 
-fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolFqdn) -> bool {
+fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolAddress) -> bool {
     if !index.exact_coverage_complete(identity) {
         return false;
     }
-    if identity.language().name != "javascript" || !identity.namespace().is_local() {
+    if identity.language().name != "javascript" {
         return true;
     }
     if identity.path().is_file() {

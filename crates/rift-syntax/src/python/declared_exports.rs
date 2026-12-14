@@ -673,7 +673,14 @@ mod tests {
     fn listed(text: &str) -> Vec<String> {
         let path = ProjectPath::new("mod.py").expect("path");
         let document = crate::PythonSyntaxProvider::default()
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("source");
         let facts = document.facts();
         assert_retained(text, facts);

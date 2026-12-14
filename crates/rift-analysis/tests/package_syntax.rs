@@ -57,7 +57,9 @@ fn analyze_with_library(
     let sources: Vec<_> = paths
         .iter()
         .zip(files)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| {
+            PackageSource::new(path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
+        })
         .collect();
     let (metadata_name, mut metadata_text) = match shipped {
         ShippedLanguage::Rust => (
@@ -229,7 +231,7 @@ fn checked_restored(syntax: &PackageSyntax, text: &str) -> PackageSyntax {
         });
     }
     let digest = rift_core::FileDigest::of(text.as_bytes());
-    assert_eq!(syntax.identity().source_digest, digest);
+    assert_eq!(syntax.identity().source_identity, digest);
     let restored = SyntaxFacts::from_parts(
         text,
         syntax.identity().limits,
@@ -246,7 +248,7 @@ fn checked_restored(syntax: &PackageSyntax, text: &str) -> PackageSyntax {
             macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
             scope: facts.scope().map(<[_]>::to_vec),
             static_facts: facts.static_facts().cloned(),
-            source_digest: digest,
+            source_identity: digest,
         },
     )
     .expect("checked restored facts");
@@ -531,7 +533,7 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
             .expect("root object")
             .as_str()
             .to_owned(),
-        "rift://symbol/cargo/beacon/~/rust/beacon#open"
+        "rift://symbol/rust/beacon#open"
     );
     assert_eq!(
         object_at(&reused, "src/changed.rs", "close")
@@ -540,7 +542,7 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
             .expect("module object")
             .as_str()
             .to_owned(),
-        "rift://symbol/cargo/beacon/~/rust/beacon/changed#close"
+        "rift://symbol/rust/beacon/changed#close"
     );
     assert_eq!(
         reused.publication().revision.to_string(),
@@ -548,9 +550,10 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
     );
     for symbol in &reused.publication().declarations {
         assert!(
-            rift_protocol::identity::SymbolFqdn::parse(symbol.symbol.as_str())
-                .expect("canonical declaration")
-                .matches_namespace(&reused.publication().namespace),
+            reused
+                .publication()
+                .revision
+                .answers_for(&reused.publication().namespace),
             "{}",
             symbol.symbol.as_str().to_owned()
         );
@@ -651,7 +654,7 @@ fn incompatible_recorded_inputs_fall_back_to_current_provider() {
     let valid = &retained[0];
     let mut identities = Vec::new();
     let mut identity = valid.identity().clone();
-    identity.source_digest = rift_core::FileDigest::of(b"different bytes");
+    identity.source_identity = rift_core::FileDigest::of(b"different bytes");
     identities.push(identity);
     let mut identity = valid.identity().clone();
     identity.language = ShippedLanguage::Python.language();

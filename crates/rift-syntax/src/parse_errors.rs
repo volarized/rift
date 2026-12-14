@@ -345,7 +345,11 @@ mod tests {
             ("ts", "class Container { method() {}", &[][..]),
         ] {
             let path = ProjectPath::new(format!("main.{extension}")).expect("source path");
-            let source = SyntaxSource { path: &path, text };
+            let source = SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            };
             let provider = crate::registry::provider_for_extension(extension).expect("provider");
             let document = provider
                 .analyze(source, SyntaxLimits::DEFAULT)
@@ -399,7 +403,11 @@ mod tests {
             ("py", "class Broken[???]:\n    pass\n", &["Broken"][..]),
         ] {
             let path = ProjectPath::new(format!("main.{extension}")).expect("source path");
-            let source = SyntaxSource { path: &path, text };
+            let source = SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            };
             let provider = crate::registry::provider_for_extension(extension).expect("provider");
             let document = provider
                 .analyze(source, SyntaxLimits::DEFAULT)
@@ -441,7 +449,11 @@ mod tests {
             ("pub type Broken<-1> = Item;", &["Broken"][..]),
         ] {
             let path = ProjectPath::new("main.rs").expect("source path");
-            let source = SyntaxSource { path: &path, text };
+            let source = SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            };
             let provider = crate::registry::provider_for_extension("rs").expect("provider");
             let document = provider
                 .analyze(source, SyntaxLimits::DEFAULT)
@@ -504,7 +516,11 @@ mod tests {
             ),
         ] {
             let path = ProjectPath::new(format!("main.{extension}")).expect("source path");
-            let source = SyntaxSource { path: &path, text };
+            let source = SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            };
             let provider = crate::registry::provider_for_extension(extension).expect("provider");
             let document = provider
                 .analyze(source, SyntaxLimits::DEFAULT)
@@ -533,7 +549,11 @@ mod tests {
     fn facts_keep_the_validation_answer_and_copies_validate_again() {
         let path = ProjectPath::new("main.py").expect("source path");
         let text = "def ok():\n    pass\ndef broken(: pass\n";
-        let source = SyntaxSource { path: &path, text };
+        let source = SyntaxSource {
+            path: &path,
+            text,
+            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+        };
         let provider = PythonSyntaxProvider::default();
         let facts = provider
             .analyze(source, SyntaxLimits::DEFAULT)
@@ -556,6 +576,7 @@ mod tests {
         let other = SyntaxSource {
             path: &path,
             text: "",
+            identity: Some(rift_core::FileDigest::of("".as_bytes())),
         };
         assert_eq!(
             facts.invalid_declarations(other, SyntaxLimits::DEFAULT),
@@ -576,7 +597,11 @@ mod tests {
         let path = ProjectPath::new("src/lib.rs").expect("source path");
         let text = "outer! { inner!(); }\nfn body() { let value = vec![format!(\"{}\", 1)]; }\n\
                     mod nested { item!(); }\n";
-        let source = SyntaxSource { path: &path, text };
+        let source = SyntaxSource {
+            path: &path,
+            text,
+            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+        };
         let facts = crate::RustSyntaxProvider::default()
             .analyze(source, SyntaxLimits::DEFAULT)
             .expect("source facts")
@@ -638,6 +663,9 @@ mod tests {
         let source = SyntaxSource {
             path: &path,
             text: "def beacon():\n    pass\n",
+            identity: Some(rift_core::FileDigest::of(
+                "def beacon():\n    pass\n".as_bytes(),
+            )),
         };
         let provider = PythonSyntaxProvider::default();
         for (limits, slug) in [
@@ -673,6 +701,7 @@ mod tests {
         let source = SyntaxSource {
             path: &path,
             text: "",
+            identity: Some(rift_core::FileDigest::of("".as_bytes())),
         };
         let language =
             rift_protocol::read::Language::from_identity_segment("unknown").expect("language");
@@ -721,7 +750,11 @@ mod tests {
             ),
         ] {
             let path = ProjectPath::new(format!("main.{extension}")).expect("source path");
-            let source = SyntaxSource { path: &path, text };
+            let source = SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            };
             let provider = crate::registry::provider_for_extension(extension).expect("provider");
             let document = provider
                 .analyze(source, SyntaxLimits::DEFAULT)
