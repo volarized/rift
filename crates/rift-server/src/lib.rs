@@ -38,9 +38,10 @@ pub use history_fill::{
     release_version,
 };
 pub use read::{
-    DependencyContextState, InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, ReadService,
-    ReadServiceBuild, RetainedViewLimits, SourceStateSelection, SymbolPresence, accept_page,
-    accepted_limit, accepted_max_results, selected_source_syntax, wire_digest,
+    CandidateEdgeProjection, DependencyContextState, InventoryCoverage, LocalSymbolViewInput,
+    LocalSymbolViews, ReadService, ReadServiceBuild, RetainedViewLimits, SourceStateSelection,
+    SymbolPresence, accept_page, accepted_limit, accepted_max_results, page_candidate_edges,
+    selected_source_syntax, wire_digest,
 };
 pub use recommendations::{
     LspRecommendation, LspRecommendationBatch, LspRecommendationInputs, LspRecommendationStatus,

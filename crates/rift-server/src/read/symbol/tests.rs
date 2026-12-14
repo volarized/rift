@@ -1124,9 +1124,12 @@ fn reject_edge_cursors(
     let bytes = data_encoding::BASE64URL_NOPAD.decode(first_cursor.as_bytes())?;
     let mut invalid_offset: serde_json::Value = serde_json::from_slice(&bytes)?;
     for offset in [3, 4] {
-        invalid_offset[2] = serde_json::json!(offset);
+        invalid_offset[3] = serde_json::json!(offset);
         invalid.push(data_encoding::BASE64URL_NOPAD.encode(&serde_json::to_vec(&invalid_offset)?));
     }
+    let mut publication: serde_json::Value = serde_json::from_slice(&bytes)?;
+    publication[2]["analyzer_revision"] = serde_json::json!("another-analysis");
+    invalid.push(data_encoding::BASE64URL_NOPAD.encode(&serde_json::to_vec(&publication)?));
     for cursor in invalid {
         assert!(matches!(
             read(1, Some(&cursor))?,
