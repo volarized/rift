@@ -51,73 +51,6 @@ impl Drop for QueryGuard {
 }
 
 impl RiftMcp {
-    /// Reads the flows from `params.from` to `params.to`: the same bounded walk over call
-    /// edges `SERVICE :flows` runs, seeded with the pair, in the served project tree.
-    pub(in crate::server) async fn local_flows(
-        &self,
-        params: &rift_protocol::mcp_flows::FlowsParams,
-    ) -> Result<rift_protocol::mcp_flows::FlowsResult, ToolFailure> {
-        use rift_protocol::mcp_flows::FlowsResult;
-
-        let limit = usize::try_from(params.max_results).unwrap_or(usize::MAX);
-        if let Some(git) = params
-            .revision
-            .as_ref()
-            .and_then(rift_protocol::revision::Revision::git_revision)
-        {
-            let params = params.clone();
-            let Json(flows) = self
-                .read_at(Some(git), move |reads| {
-                    reads.accept_revision(params.revision.as_ref())?;
-                    let mut warnings = Vec::new();
-                    let flows =
-                        edges::stored_flows(reads, &params.from, &params.to, limit, &mut warnings)?;
-                    Ok(FlowsResult {
-                        revision: reads.served_revision()?,
-                        flows,
-                        from: params.from,
-                        to: params.to,
-                        warnings,
-                    })
-                })
-                .await?;
-            return Ok(flows);
-        }
-        let deadline = self.request_deadline().await;
-        let resolved = self
-            .published_workspace(super::super::wire::ErrorPhase::Read, deadline)
-            .await?;
-        let resolved = self.with_known_dependency_context(resolved, deadline).await;
-        resolved
-            .published
-            .configuration
-            .accepted_for_tool(super::super::wire::ErrorPhase::Read)?;
-        let reads = &resolved.published.reads;
-        reads
-            .accept_revision(params.revision.as_ref())
-            .map_err(read_failure)?;
-        let revision = reads.served_revision().map_err(read_failure)?;
-        let mut acquisition =
-            edges::FlowAcquisition::new(self, &resolved, GraphLimits::default(), deadline);
-        let acquired = Box::pin(acquisition.acquire_pair(&params.from, &params.to))
-            .await
-            .map_err(read_failure)?;
-        acquisition.validate().await.map_err(read_failure)?;
-        let mut warnings = Vec::new();
-        let flows = acquired
-            .between(&params.from, &params.to, limit, &mut warnings)
-            .map_err(read_failure)?;
-        warnings.extend(resolved.stale.clone());
-        warnings.extend(resolved.context_pending.clone());
-        Ok(FlowsResult {
-            from: params.from.clone(),
-            to: params.to.clone(),
-            revision,
-            flows,
-            warnings,
-        })
-    }
-
     pub(in crate::server) async fn graph_query(
         &self,
         params: QueryParams,
@@ -289,7 +222,6 @@ impl RiftMcp {
                 query,
                 selected.as_ref(),
                 local_semantics,
-                limits,
                 deadline,
             )
             .await?
@@ -313,7 +245,7 @@ impl RiftMcp {
         };
         let retrieved = match tokio::time::timeout_at(
             deadline.at(),
-            Box::pin(self.prepare_retrievals(&resolved, query, limits, deadline)),
+            Box::pin(self.prepare_retrievals(&resolved, query, deadline)),
         )
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))??
@@ -353,13 +285,12 @@ impl RiftMcp {
         &self,
         resolved: &super::super::ResolvedWorkspace,
         query: &GraphQuery,
-        limits: GraphLimits,
         deadline: RequestDeadline,
     ) -> Result<Result<Vec<AcquiredRetrieval>, SearchUnavailable>, ToolFailure> {
         use edges::FlowAcquisition;
 
         let mut retrieved = Vec::new();
-        let mut acquisition = FlowAcquisition::new(self, resolved, limits, deadline);
+        let acquisition = FlowAcquisition::new(self, resolved, deadline);
         for selection in query.retrieval_requests() {
             let (result, publication) = match Box::pin(self.query_retrieval(selection)).await? {
                 Ok(result) => result,
@@ -368,16 +299,18 @@ impl RiftMcp {
             let flows = if let Some(limit) = selection.flow_limit {
                 let ranked = result.as_ref();
                 let ranked_rows = ranked.results.len();
-                let flow_acquisition = &mut acquisition;
+                let flow_acquisition = &acquisition;
                 let acquired = rift_tracing::traced!(
                     component = "search",
                     operation = "search.flows.acquire",
                     ranked_rows = ranked_rows,
-                    async move { Box::pin(flow_acquisition.acquire(ranked)).await }
+                    async move {
+                        Box::pin(flow_acquisition.acquire(ranked, limit, selection.flow_page)).await
+                    }
                 )
                 .await;
                 match acquired {
-                    Ok(flows) => Some((limit, flows)),
+                    Ok(flows) => Some(flows),
                     Err(error) if lacks_coverage(&error) => {
                         return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
                     }
@@ -392,7 +325,6 @@ impl RiftMcp {
                 publication,
             });
         }
-        acquisition.validate().await.map_err(read_failure)?;
         Ok(Ok(retrieved))
     }
     async fn prepare_edges(
@@ -401,13 +333,11 @@ impl RiftMcp {
         query: &GraphQuery,
         selected: Option<&AdjacencySelection>,
         local_semantics: Option<SemanticInventory>,
-        limits: GraphLimits,
         deadline: RequestDeadline,
     ) -> Result<Result<AcquiredAdjacency, SearchUnavailable>, ToolFailure> {
         let acquire = async {
             if let Some(selected) = selected {
-                self.acquire_adjacency(resolved, selected, limits, deadline)
-                    .await
+                self.acquire_adjacency(resolved, selected, deadline).await
             } else if let Some(required) = local_semantics {
                 Ok(Ok(self
                     .acquire_semantic_inventory(resolved, required, deadline)
@@ -423,10 +353,13 @@ impl RiftMcp {
                 Err(edges::coverage_failure())
             }
         };
-        let result = tokio::time::timeout_at(deadline.at(), Box::pin(acquire))
-            .await
-            .map_err(|_| read_failure(deadline_failure(deadline.budget())))?;
+        let Ok(result) = tokio::time::timeout_at(deadline.at(), Box::pin(acquire)).await else {
+            return Err(read_failure(self.readiness_failure(deadline).await));
+        };
         match result {
+            Err(error) if error.slug() == errors::lsp::engine_analyzing::SLUG => {
+                Err(read_failure(self.readiness_failure(deadline).await))
+            }
             Ok(acquired) => Ok(acquired),
             Err(error) if lacks_coverage(&error) => {
                 Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)))
@@ -500,7 +433,7 @@ struct AcquiredGraph {
 
 struct AcquiredRetrieval {
     result: Box<SearchResult>,
-    flows: Option<(usize, edges::AcquiredFlows)>,
+    flows: Option<edges::AcquiredFlows>,
     publication: rift_protocol::context::PublicationAgreement,
 }
 
@@ -513,14 +446,7 @@ fn accept_acquired_publications(
     let mut agreement = PublicationAgreement::default();
     let observations = std::iter::once(&acquired.publication)
         .chain(exact.map(|exact| &exact.publication))
-        .chain(retrieved.iter().flat_map(|retrieved| {
-            std::iter::once(&retrieved.publication).chain(
-                retrieved
-                    .flows
-                    .as_ref()
-                    .map(|(_, flows)| &flows.publication),
-            )
-        }));
+        .chain(retrieved.iter().map(|retrieved| &retrieved.publication));
     for observation in observations {
         agreement.join(observation)?;
     }
@@ -542,11 +468,11 @@ fn project_retrievals(
 ) -> Result<ProjectedRetrievals, RiftError> {
     let mut coverage = ProjectedRetrievals::Complete;
     for (selection, entry) in query.retrieval_requests().iter().zip(retrieved) {
-        let Some((limit, flows)) = entry.flows.take() else {
+        let Some(flows) = entry.flows.take() else {
             dataset.insert_retrieval(selection, &entry.result)?;
             continue;
         };
-        let (flows, partial) = flows.finish(limit, warnings);
+        let (flows, partial) = flows.finish(warnings);
         if partial {
             if flows.paths.is_empty() || !query.admits_partial_rows() {
                 return Ok(ProjectedRetrievals::Unavailable);
@@ -2364,7 +2290,7 @@ mod tests {
         let entry = if unavailable {
             json!({"fqdn":graph_address(ROOT),"outcome":"unavailable","reason":"no_results_found"})
         } else {
-            json!({"fqdn":graph_address(ROOT),"candidates":[candidate],"pagination":{"page":1,"pages":1,"max_results":request["max_results"],"total":1}})
+            json!({"fqdn":graph_address(ROOT),"candidates":[candidate],"pagination":{"page":1,"pages":1,"max_results":request["max_results"],"total":2}})
         };
         json!({"revision":RELEASE,"symbols":[entry]})
     }

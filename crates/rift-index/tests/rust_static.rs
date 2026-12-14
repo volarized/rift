@@ -245,8 +245,38 @@ fn test_rust_reexport_and_implementation_of_one_type_are_two_symbols() {
     }
 }
 
+fn candidate_source_spans(
+    index: &WorkspaceIndex,
+    id: &SymbolFqdn,
+) -> Vec<rift_protocol::read::SourceUnitSpan> {
+    let request = serde_json::from_value(serde_json::json!({
+        "fqdn": rift_analysis::PackageAnalyzer::owner_address(id).expect("public address"),
+    }))
+    .expect("candidate request");
+    let rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { candidates, .. } = index
+        .symbol_candidates(&request)
+        .expect("catalog")
+        .read(&request)
+    else {
+        panic!("selected candidates")
+    };
+    candidates
+        .into_iter()
+        .flat_map(|candidate| candidate.sources)
+        .map(|source| {
+            let rift_protocol::identity::SourceTarget::Path(path) = source.uri.target() else {
+                panic!("physical source")
+            };
+            rift_protocol::read::SourceUnitSpan {
+                unit: rift_protocol::read::SourceUnitId::project(path),
+                range: source.uri.range().expect("source range").clone(),
+            }
+        })
+        .collect()
+}
+
 /// The semantic index ranks a symbol's definition before its implementations (#1025).
-/// The public contribution page follows source order over the same physical declarations.
+/// Candidate source ranges name the same physical declarations.
 #[test]
 fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
     for module in ["facade", "zfacade"] {
@@ -293,18 +323,17 @@ fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
                 "{module}: {name}"
             );
             assert_eq!(held[0].file.path().as_str(), "src/task.rs");
-            let (read, _) = index
-                .declarations_by_identity_page(&id, 0, 10)
-                .expect("declarations");
-            let spans = read
-                .iter()
-                .map(|contribution| contribution.span().expect("contribution span"))
-                .collect::<Vec<_>>();
+            let mut spans = candidate_source_spans(&index, &id);
+            spans.sort();
             assert_eq!(spans.len(), count);
             assert!(spans.windows(2).all(|pair| pair[0] < pair[1]), "{spans:?}");
-            let (contributions, _) = index
-                .contributions_by_identity_page(&id, 0, 10)
+            let (mut contributions, _) = index
+                .symbols_by_identity_page(&id, 0, 10)
                 .expect("contributions");
+            contributions.sort_by(|left, right| {
+                (left.file.path(), left.symbol.item_range.start)
+                    .cmp(&(right.file.path(), right.symbol.item_range.start))
+            });
             for (contribution, span) in contributions.into_iter().zip(&spans) {
                 assert_eq!(
                     span.unit,

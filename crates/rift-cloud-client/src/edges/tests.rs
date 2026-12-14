@@ -257,3 +257,23 @@ async fn repository_edge_references_answer_with_the_selected_commit() {
     );
     assert!(client.edges_with_evidence(&selected).await.is_err());
 }
+
+#[tokio::test]
+async fn raw_edge_pages_retain_every_original_record() {
+    let mut answer = page();
+    let source = SOURCE.replace("0-100", "0-1000");
+    answer["symbols"][0]["candidates"][0]["sources"] = json!([source]);
+    answer["symbols"][0]["candidates"][0]["edges"][0]["from"] = json!(source);
+    answer["symbols"][0]["candidates"][0]["edges"][0]["entries"] = Value::Array(
+        (0..101)
+            .map(|start| json!({"range":{"start":start,"end":start+1},"derivation":"resolution"}))
+            .collect(),
+    );
+    let answer = read(answer).await.expect("all original records");
+    let rift_protocol::mcp_edges::SymbolEdgesResult::Candidates { candidates, .. } =
+        &answer.symbols[0]
+    else {
+        panic!("candidate edges")
+    };
+    assert_eq!(candidates[0].edges[0].entries.len(), 101);
+}

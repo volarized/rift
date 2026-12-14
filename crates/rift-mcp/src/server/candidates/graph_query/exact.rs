@@ -9,7 +9,7 @@ use rift_protocol::revision::Revision;
 use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::SymbolAddresses;
 use rift_protocol::symbol_read::{
-    SymbolCandidate, SymbolCandidatesResult, SymbolUnavailableReason,
+    SYMBOL_MAX_RESULTS, SymbolCandidate, SymbolCandidatesResult, SymbolUnavailableReason,
 };
 use rift_search::sparql::{
     GraphDatasetBuilder, GraphFact, GraphLimits, GraphQuery, RevisionIri, SymbolAddress,
@@ -109,11 +109,8 @@ impl RiftMcp {
             .client(&configuration)
             .await?
             .with_read_context(crate::global::importer_context(context)?)?;
-        let answer = client.symbols_with_evidence(&request).await?;
         let mut publication = rift_protocol::context::PublicationAgreement::default();
-        publication
-            .observe(&answer.evidence)
-            .map_err(crate::global::publication_failure)?;
+        let answer = candidate_pages(&client, &request, &mut publication).await?;
         let mut facts = ExactFacts {
             revision: RevisionIri::parse(&revision.to_string())?,
             symbol: None,
@@ -123,7 +120,7 @@ impl RiftMcp {
                 .is_some_and(|selected| selected.source),
             publication,
         };
-        let Some(entry) = answer.value.symbols.into_iter().next() else {
+        let Some(entry) = answer.symbols.into_iter().next() else {
             return Err(coverage_failure());
         };
         match entry {
@@ -138,7 +135,7 @@ impl RiftMcp {
                 if candidates.is_empty() && pagination.total == 0 {
                     return Ok(Ok(Some(facts)));
                 }
-                if candidates.len() != 1 || pagination.total != 1 {
+                if candidates.len() != 1 {
                     return Ok(Err(unavailable(SymbolUnavailableReason::Selection)));
                 }
                 let candidate = &candidates[0];
@@ -176,8 +173,58 @@ pub(super) fn candidate_request(
         binding: None,
         include: std::collections::BTreeSet::new(),
         page: 1,
-        max_results: 2,
+        max_results: SYMBOL_MAX_RESULTS,
     })
+}
+
+/// Every source page of one candidate read at one publication. A candidate whose sources
+/// span pages appears on each page with that page's sources; its pages merge into one.
+pub(super) async fn candidate_pages(
+    client: &rift_cloud_client::GlobalClient,
+    request: &SymbolsParams,
+    publication: &mut rift_protocol::context::PublicationAgreement,
+) -> Result<rift_protocol::mcp_symbol::SymbolsResult, RiftError> {
+    let mut answer = client.symbols_with_evidence(request).await?;
+    publication
+        .observe(&answer.evidence)
+        .map_err(crate::global::publication_failure)?;
+    let pages = match answer.value.symbols.first() {
+        Some(SymbolCandidatesResult::Candidates { pagination, .. }) => pagination.pages,
+        _ => 1,
+    };
+    for page in 2..=pages {
+        let more = client
+            .symbols_with_evidence(&SymbolsParams {
+                page,
+                ..request.clone()
+            })
+            .await?;
+        publication
+            .observe(&more.evidence)
+            .map_err(crate::global::publication_failure)?;
+        let (
+            Some(SymbolCandidatesResult::Candidates { candidates, .. }),
+            Some(SymbolCandidatesResult::Candidates {
+                candidates: next, ..
+            }),
+        ) = (
+            answer.value.symbols.first_mut(),
+            more.value.symbols.into_iter().next(),
+        )
+        else {
+            return Err(coverage_failure());
+        };
+        for candidate in next {
+            match candidates
+                .iter_mut()
+                .find(|held| held.symbol == candidate.symbol && held.binding == candidate.binding)
+            {
+                Some(held) => held.sources.extend(candidate.sources),
+                None => candidates.push(candidate),
+            }
+        }
+    }
+    Ok(answer.value)
 }
 
 pub(super) fn candidate_owner(candidate: &SymbolCandidate) -> Result<SymbolNamespace, RiftError> {
@@ -248,7 +295,7 @@ mod tests {
             "rift://symbol/typescript/@acme/ui/src/Panel#Panel"
         );
         assert_eq!(request.revision, Some(revision));
-        assert_eq!(request.max_results, 2);
+        assert_eq!(request.max_results, SYMBOL_MAX_RESULTS);
     }
 
     #[test]

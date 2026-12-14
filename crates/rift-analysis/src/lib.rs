@@ -25,7 +25,6 @@ mod semantic;
 mod source;
 #[cfg(feature = "collector")]
 mod static_resolution;
-mod traversal;
 
 #[cfg(feature = "collector")]
 pub use analyzer::{
@@ -67,7 +66,6 @@ pub use semantic::{
 };
 #[cfg(feature = "collector")]
 pub use source::{FileDigest, IndexedFile};
-pub use traversal::{TraversalWalk, walk_traversal_capped, walk_traversal_capped_async};
 
 #[cfg(feature = "collector")]
 mod package_syntax;

@@ -305,6 +305,11 @@ lookup by language engines.
 `fqdn`, `revision`, `source`, `binding`, `page`, and `max_results`. Rift selects candidates and
 sources first, then reads their edges.
 
+`max_results` also bounds edge entries on that candidate page; claims at one physical occurrence
+stay together, even when they exceed the limit. When the answer carries `next_cursor`, repeat the
+selection, direction and `max_results` with that value as `edge_cursor`. Continue each symbol
+separately until `next_cursor` is omitted, then advance the candidate `page`.
+
 An edge points from a source contribution to a symbol. Rift groups occurrences by owning
 contribution, target candidate, provider, and exact `kind`, for every kind a provider establishes:
 calls, imports, reads, writes, references, structural relations and the rest. Each entry is one
@@ -324,24 +329,35 @@ Use [`search`](#tool-search) for walks over several edges.
 
 ## Flows [#tool-flows]
 
-`flows` reads the flows from the symbol `from` to the symbol `to`: the paths of call edges that
-lead from one to the other, shortest first, each listing its steps in call order. Both symbols
-belong to one namespace, and `max_results` bounds the flows returned, from 1 to 32. This request
-reads the flow from `load_default_config` through `load_config` to `parse_config`:
+`flows` reads the flows from `from` to `to`: the paths of edges that lead from one to the other,
+shortest first, each listing its steps in order. An endpoint is a public symbol address, a source
+address, or an object with `fqdn` and the `source` and `binding` selectors of
+[`symbols`](#tool-symbols). A source address selects the contribution at that range, or the
+callable scope inside a contribution, such as one closure. `max_results` bounds the flows
+returned on one page, from 1 to 32. Continue with `next_cursor` as `cursor`, keeping
+the same endpoints and `revision`. Path enumeration stops at the page end. This request reads the flow from `load_default_config` through
+`load_config` to `parse_config`:
 
 <ReadExample name="flows" />
 
 The answer repeats `from` and `to`, names the `revision` it read, and lists each flow under
-`flows` with its `steps`, `from` first and `to` last. A git `revision` reads the flows from stored
-call edges.
+`flows` with its `steps`, `from` first and `to` last. Each step after the first names the exact
+`kind` of the edge that reaches it. A step names its `source` when its address has several
+contributions or the walk entered a callable scope, and its `binding` when several candidates
+share the address. A call through a parameter, a closure, or a generator continues only into the
+target its analysis established. A closure or generator body runs only through the call or
+resume that enters it.
 
-When a provider covers only part of the required calls, the server returns the usable paths and
-logs `edge_coverage_missing`. A discovery bound that cuts the walk logs `traversal_truncated`.
+When providers disagree on a target, or one symbol address has several targets, that branch
+stops and its claims are listed under `unresolved` as edges, also when no flow remains. Selectors
+that disagree answer `unavailable` with `selection`. An endpoint or walk that finds nothing
+answers `unavailable` with `no_results_found`. The server logs stopped branches for the operator.
 
 `SERVICE :flows` runs the same walk inside [`search`](#tool-search), seeded with symbols matched
 by ranked text. The caller supplies a constant string in `:query` and may supply an integer
-`:max_results` from 1 to 32, whose default is 5. The service applies it to whole flows, so an
-outer `LIMIT` or `OFFSET` counts rows and can split a flow's steps. `:steps` links a flow to its
+`:max_results` from 1 to 32, whose default is 5, and a one-based `:page`, whose default is 1.
+All matched seeds and connected claims remain available. Pages list whole flows in descending
+score and then candidate order; advancing `:page` continues that ordering. An outer `LIMIT` or `OFFSET` counts rows and can split a flow's steps. `:steps` links a flow to its
 steps, each with a zero-based `:index` and a `:value` naming the symbol. The destination step of a
 call can carry several `:evidence` occurrences, each with a `:range` for the call site.
 

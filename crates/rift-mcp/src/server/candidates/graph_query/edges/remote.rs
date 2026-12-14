@@ -130,7 +130,6 @@ async fn metadata(
     remaining: &mut rift_cloud_client::edges::EdgeReadLimits,
 ) -> Result<BTreeMap<rift_protocol::identity::SymbolAddress, Vec<SymbolCandidate>>, RiftError> {
     let mut candidates = BTreeMap::new();
-    let mut metadata_bytes = 0_u64;
     for addresses in wanted
         .into_iter()
         .collect::<Vec<_>>()
@@ -147,18 +146,6 @@ async fn metadata(
         };
         claim(remaining)?;
         let metadata = client.symbols_with_evidence(&params).await?;
-        let maximum = remaining
-            .bytes_max
-            .checked_sub(metadata_bytes)
-            .ok_or_else(coverage_failure)?;
-        let encoded = crate::proxy::encode_bounded(
-            &metadata.value,
-            usize::try_from(maximum).map_err(|_| coverage_failure())?,
-        )
-        .map_err(|_| coverage_failure())?;
-        metadata_bytes = metadata_bytes
-            .checked_add(encoded.len() as u64)
-            .ok_or_else(coverage_failure)?;
         agreement
             .observe(&metadata.evidence)
             .map_err(|_| coverage_failure())?;
@@ -276,7 +263,6 @@ async fn enrich(
     page: &mut RemotePage,
 ) -> Result<(), RiftError> {
     let mut files = BTreeMap::new();
-    let mut source_bytes = 0_u64;
     for candidate in candidates.into_values().flatten() {
         let registry = candidate
             .sources
@@ -311,10 +297,6 @@ async fn enrich(
                     else {
                         return Err(coverage_failure());
                     };
-                    source_bytes = source_bytes
-                        .checked_add(text.len() as u64)
-                        .filter(|bytes| *bytes <= remaining.bytes_max)
-                        .ok_or_else(coverage_failure)?;
                     slot.insert(text.clone());
                 }
                 let text = files.get(&physical).ok_or_else(coverage_failure)?;

@@ -218,10 +218,10 @@ async fn search_query_and_traversal_merge_carry_both_matched_by_entries_and_the_
     Ok(())
 }
 
-/// The engine lane resolves references alone, so an `implements` asked for beside them has
-/// no lane. The server logs the missing coverage and serves the available hits.
+/// A kinds list walks every relation it names: the references the engine resolved reach
+/// both callers, and `implements`, which no claim here holds, adds nothing.
 #[tokio::test]
-async fn search_traversal_over_an_unproduced_kind_serves_the_coverage_warning() -> TestResult {
+async fn search_traversal_over_a_kind_list_follows_each_named_relation() -> TestResult {
     let (_directory, client, _server_task) =
         served_workspace(CALL_GRAPH_FILES, Some(ENGINE.to_owned())).await?;
 
@@ -240,14 +240,7 @@ async fn search_traversal_over_an_unproduced_kind_serves_the_coverage_warning() 
     .await?;
 
     assert_eq!(symbol_names(&structured), ["branch_a", "branch_b"]);
-
-    assert_eq!(warnings.len(), 1, "{structured}");
-    assert_eq!(
-        warnings[0]["code"],
-        json!("edge_coverage_missing"),
-        "{structured}"
-    );
-    assert_eq!(warnings[0]["kinds"], json!(["implements"]), "{structured}");
+    assert!(warnings.is_empty(), "{structured}");
 
     client.cancel().await?;
     Ok(())
@@ -1284,8 +1277,8 @@ async fn search_traversal_outgoing_depth_two_reaches_the_callees_of_the_callees(
 }
 
 /// `query` and an outgoing walk merge as an incoming walk does, and kinds filter on
-/// `calls`: `references` has no outgoing lane, so asking for it alone refuses and beside
-/// `calls` it warns.
+/// `calls`: no claim leaves `root` as a reference, so asking for `references` alone refuses
+/// and beside `calls` it adds nothing.
 #[tokio::test]
 async fn search_traversal_outgoing_merges_with_query_and_filters_on_calls() -> TestResult {
     let (_directory, client, _server_task) =
@@ -1321,8 +1314,7 @@ async fn search_traversal_outgoing_merges_with_query_and_filters_on_calls() -> T
     )
     .await?;
     assert_eq!(symbol_names(&warned), ["branch_a", "branch_b"], "{warned}");
-    assert_eq!(warned_warnings[0]["code"], json!("edge_coverage_missing"));
-    assert_eq!(warned_warnings[0]["kinds"], json!(["references"]));
+    assert!(warned_warnings.is_empty(), "{warned}");
 
     let code = refusal_code(
         &client,
@@ -2064,6 +2056,39 @@ fn callee_hit(structured: &Value, name: &str) -> TestResult<Value> {
         .ok_or_else(|| format!("{name} must be a hit: {structured}").into())
 }
 
+/// Follows the dependency hit `hit` through `symbols` with its public address and the
+/// collected source of the release it names: one candidate, `greet`'s exact source, and
+/// its bytes.
+async fn read_dependency_hit(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    hit: &Value,
+) -> TestResult {
+    let (manager, name, version) = global_api::GREETING;
+    let package = rift_protocol::identity::SourceAddress::parse(&format!(
+        "rift://source?namespace={manager}&registry=pypi.org&package={name}&revision={version}&path=greeting/core.py"
+    ))?;
+    let declaration = "def greet(name: str) -> str:\n    return name";
+    let id = hit["hit"]["symbol"]["fqdn"]
+        .as_str()
+        .ok_or("hit identity")?;
+    let candidate = workspace_client::follow_release_symbol(
+        client,
+        id,
+        &package,
+        &package,
+        0..declaration.len() as u64,
+        declaration,
+    )
+    .await?;
+    assert_eq!(candidate["symbol"]["name"], "greet", "{candidate}");
+    assert_eq!(candidate["symbol"]["kind"], "function", "{candidate}");
+    assert_eq!(
+        candidate["sources"][0]["origin"]["package"], hit["hit"]["symbol"]["origin"]["package"],
+        "{candidate}"
+    );
+    Ok(())
+}
+
 /// A standard library callee's position goes to the global API as `stdlib/python` at the
 /// release the resolution served, at typeshed's own path, and the answered declaration ends
 /// the edge: the callee is a hit addressed by its unit, and nothing drops.
@@ -2235,6 +2260,7 @@ async fn search_traversal_outgoing_names_a_dependency_callee_and_counts_one_answ
     .await?;
     assert_eq!(symbol_names(&hello), ["greet"], "{hello}");
     let greet = callee_hit(&hello, "greet")?;
+    read_dependency_hit(&client, &greet).await?;
     assert_eq!(
         greet["hit"]["symbol"]["fqdn"],
         json!(global_api::named_identity(&global_api::NAMED_POSITIONS[1])),

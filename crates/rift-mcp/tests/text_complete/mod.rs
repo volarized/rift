@@ -65,7 +65,8 @@ fn text_states(tool: &str, result: &CallToolResult) -> Result<(), String> {
 }
 
 /// Checks a `flows` answer: each flow opens its numbered block counting its hops, lists its first
-/// step, then each further step led by the kind of the edge that reaches it.
+/// step, then each further step led by the exact kind of the edge that reaches it, each step
+/// followed by its source when the answer names one.
 fn flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
     let mut lines = text.lines();
     for (index, flow) in structured["flows"]
@@ -83,8 +84,12 @@ fn flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), S
         }
         for step in steps {
             let symbol = step["symbol"].as_str().ok_or("$.flows[].steps[].symbol")?;
-            let line_text = match step.get("kind") {
+            let symbol = match step.get("source").and_then(serde_json::Value::as_str) {
+                Some(source) => format!("{symbol} {source}"),
                 None => symbol.to_owned(),
+            };
+            let line_text = match step.get("kind") {
+                None => symbol.clone(),
                 Some(kind) => {
                     let kind = kind.as_str().ok_or("$.flows[].steps[].kind")?;
                     format!("↳ [{kind}] {symbol}")
@@ -639,7 +644,7 @@ mod tests {
     fn query_answers_refuse_diagnostics_in_either_representation() {
         let structured = json!({
             "answer": { "result": "boolean", "value": true },
-            "warnings": [{ "code": "traversal_truncated", "detail": "flow discovery reached the provider request bound" }]
+            "warnings": [{ "code": "engine_analysis_unavailable", "detail": "language engine unavailable" }]
         });
         assert!(text_states(SEARCH_TOOL, &result_of(ASK_TRUE, structured.clone())).is_err());
         let mut without_warnings = structured;
@@ -647,8 +652,7 @@ mod tests {
             .as_object_mut()
             .expect("query result")
             .remove("warnings");
-        let warned =
-            format!("{ASK_TRUE}warning | flow discovery reached the provider request bound\n");
+        let warned = format!("{ASK_TRUE}warning | language engine unavailable\n");
         assert!(text_states(SEARCH_TOOL, &result_of(&warned, without_warnings)).is_err());
     }
 }

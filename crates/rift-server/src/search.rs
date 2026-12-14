@@ -56,9 +56,7 @@ use crate::read::{
     CURRENT_TREE_ALONE, ReadService, RiftError, accepted_limit, excerpt, is_git_revision, page,
     project_path, source_warnings, text_range, validate_requested_packages, wire_symbol,
 };
-use crate::traversal::{
-    TraversalReport, collect_traversal_hits, traversal_truncation_warning, validate_traversal,
-};
+use crate::traversal::{collect_traversal_hits, validate_traversal};
 
 /// What the search store answered for one request, and the shares the three ranking
 /// inputs fuse under.
@@ -460,7 +458,6 @@ impl ReadService {
                 (&mut results, &mut warnings),
             )?;
         }
-        let mut traversal_report = TraversalReport::default();
         // `validate_search` refuses a `traversal` naming no `seed`, and one beside
         // `change`, so a walk here always starts at its `seed`.
         if let Some(traversal) = params.traversal.as_ref()
@@ -470,7 +467,7 @@ impl ReadService {
                 SearchParamsTarget::All | SearchParamsTarget::Symbol
             )
         {
-            traversal_report = collect_traversal_hits(
+            collect_traversal_hits(
                 self,
                 selected.matcher.as_ref(),
                 self.index().root(),
@@ -488,7 +485,7 @@ impl ReadService {
         order_hits(&mut results, params.order);
         let (output, payload_warnings) = finish(results, &selected, payloads, limit)?;
         warnings.extend(payload_warnings);
-        Ok((output, Self::search_warnings(warnings, traversal_report)))
+        Ok((output, warnings))
     }
 
     fn populate_search_payloads(
@@ -582,20 +579,6 @@ impl ReadService {
             )?;
         }
         Ok(())
-    }
-
-    /// The warnings one search answer carries: those the collection gathered - the
-    /// snapshot's own and the force-included files it left out - then what the traversal
-    /// lane reported.
-    fn search_warnings(
-        mut warnings: Vec<ReadWarning>,
-        traversal: TraversalReport,
-    ) -> Vec<ReadWarning> {
-        warnings.extend(traversal.coverage_missing);
-        if traversal.truncated {
-            warnings.push(traversal_truncation_warning());
-        }
-        warnings
     }
 
     /// Compiles `selector` into the files the request reaches: no matcher when neither

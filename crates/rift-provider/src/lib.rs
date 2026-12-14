@@ -4,9 +4,10 @@ mod adapter;
 mod assembly;
 mod fact;
 mod occurrence;
+pub mod traversal;
 pub use occurrence::{
-    CandidateOccurrences, OCCURRENCE_PUBLICATION_BYTES_MAX, OCCURRENCE_TARGETS_MAX,
-    OccurrencePublication, OccurrenceRead, OccurrenceSelection, PortableOccurrence,
+    CandidateOccurrences, OccurrencePublication, OccurrenceRead, OccurrenceSelection,
+    PortableOccurrence,
 };
 
 pub use adapter::{

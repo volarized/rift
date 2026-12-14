@@ -1,5 +1,5 @@
 use super::*;
-use rift_protocol::{identity::SourceAddress, symbol_read::SymbolBinding};
+use rift_protocol::symbol_read::SymbolBinding;
 
 fn builder() -> ContributionBuilder {
     Contribution::builder(
@@ -30,39 +30,21 @@ fn builder() -> ContributionBuilder {
     ))
 }
 #[test]
-fn candidate_source_metadata_validates_coordinates_and_retains_full_binding() {
-    let address =
-        SourceAddress::parse("rift://source?namespace=local&path=lib.rs#0-12").expect("address");
+fn candidate_binding_is_retained_and_an_empty_one_is_absent() {
     let binding = SymbolBinding::new(std::collections::BTreeMap::from([
         ("module".into(), "reader".into()),
         ("graph".into(), "one".into()),
     ]))
     .expect("binding");
     let contribution = builder()
-        .source_address(address.clone())
         .candidate_binding(binding.clone())
         .build()
         .expect("admitted contribution");
-    assert_eq!(contribution.source_address(), Some(&address));
     assert_eq!(contribution.candidate_binding(), Some(&binding));
     let retained = get_size2::GetSize::get_heap_size(&contribution);
     assert!(retained > get_size2::GetSize::get_heap_size(&builder().build().expect("baseline")));
     let copied = contribution.clone();
     assert_eq!(copied, contribution);
-    assert_eq!(copied.source_address(), Some(&address));
-    for address in [
-        "rift://source?namespace=local&path=other.rs#0-12",
-        "rift://source?namespace=local&path=lib.rs#0-13",
-        "rift://source?namespace=local&key=other",
-    ] {
-        assert!(
-            builder()
-                .source_address(SourceAddress::parse(address).expect("address"))
-                .build()
-                .is_err(),
-            "{address}"
-        );
-    }
     assert!(
         builder()
             .candidate_binding(SymbolBinding::default())

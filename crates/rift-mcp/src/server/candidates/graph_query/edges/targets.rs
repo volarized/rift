@@ -9,7 +9,10 @@ use rift_protocol::revision::Revision;
 use rift_search::sparql::RevisionIri;
 use rift_server::{CalleePackage, PackageCallee};
 
-use super::{AdjacencyWalk, candidate_request, candidate_symbol, claim_request, coverage_failure};
+use super::{
+    AdjacencyWalk, candidate_pages, candidate_request, candidate_symbol, claim_request,
+    coverage_failure,
+};
 
 #[derive(Clone)]
 pub(super) struct NamedTarget {
@@ -155,28 +158,22 @@ impl AdjacencyWalk<'_> {
                     continue;
                 }
                 claim_request(&mut self.remaining, &mut self.reached)?;
-                let answer = client
-                    .symbols_with_evidence(&candidate_request(
-                        &declaration.id,
-                        &declaration.revision,
-                        registry,
-                    )?)
-                    .await?;
-                self.acquired
-                    .publication
-                    .observe(&answer.evidence)
-                    .map_err(crate::global::publication_failure)?;
-                let revision = answer.value.revision;
+                let answer = candidate_pages(
+                    &client,
+                    &candidate_request(&declaration.id, &declaration.revision, registry)?,
+                    &mut self.acquired.publication,
+                )
+                .await?;
+                let revision = answer.revision;
                 let Some(rift_protocol::symbol_read::SymbolCandidatesResult::Candidates {
                     mut candidates,
-                    pagination,
                     ..
-                }) = answer.value.symbols.into_iter().next()
+                }) = answer.symbols.into_iter().next()
                 else {
                     named.push(None);
                     continue;
                 };
-                if candidates.len() != 1 || pagination.total != 1 {
+                if candidates.len() != 1 {
                     named.push(None);
                     continue;
                 }
@@ -223,37 +220,27 @@ impl AdjacencyWalk<'_> {
             .accepted_for_tool(super::super::super::super::wire::ErrorPhase::Read)
             .map_err(|_| coverage_failure())?;
         let callees = callees.to_vec();
-        let maximum = usize::try_from(self.remaining.bytes_max).unwrap_or(usize::MAX);
         let end = self.deadline.at();
         let mut analyses = std::mem::take(&mut self.installed_analyses);
         let (targets, analyses) = self
             .server
             .blocking
             .run("capture installed engine targets", move || {
-                let mut retained = 0usize;
                 let mut targets = Vec::with_capacity(callees.len());
                 for callee in callees {
-                    if tokio::time::Instant::now() >= end || retained == maximum {
-                        targets.push(None);
-                        continue;
+                    if tokio::time::Instant::now() >= end {
+                        return Err(rift_error::errors::server::read_unavailable()
+                            .operation("edge target capture")
+                            .detail(
+                                "the readiness deadline expired while capturing installed targets",
+                            )
+                            .error());
                     }
                     let target = analyses.target(callee, &roots, &tree, &configuration).ok();
                     let target = target.filter(|target| {
                         !type_target(kind) || target.symbol.kinds.contains(&SymbolKind::Type)
                     });
-                    if let Some(target) = target {
-                        if let Some(bytes) = retained
-                            .checked_add(target.retained_bytes())
-                            .filter(|bytes| *bytes <= maximum)
-                        {
-                            retained = bytes;
-                            targets.push(Some(target));
-                        } else {
-                            targets.push(None);
-                        }
-                    } else {
-                        targets.push(None);
-                    }
+                    targets.push(target);
                 }
                 Ok((targets, analyses))
             })
@@ -282,13 +269,6 @@ impl AdjacencyWalk<'_> {
                 named.push(None);
                 continue;
             }
-            self.remaining.bytes_max = self
-                .remaining
-                .bytes_max
-                .checked_sub(
-                    u64::try_from(target.retained_bytes()).map_err(|_| coverage_failure())?,
-                )
-                .ok_or_else(coverage_failure)?;
             named.push(Some(NamedTarget {
                 id: identity.clone(),
                 contribution: Some(target.target_source.clone()),

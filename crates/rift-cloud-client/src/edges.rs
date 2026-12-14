@@ -10,10 +10,6 @@ use crate::{GlobalClient, contract, failure, response};
 pub struct EdgeReadLimits {
     /// Most HTTP pages acquired for this batch.
     pub requests_max: u64,
-    /// Most original edge records retained across all pages.
-    pub records_max: u64,
-    /// Most serialized edge bytes retained across all pages.
-    pub bytes_max: u64,
 }
 
 impl GlobalClient {

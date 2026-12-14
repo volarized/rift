@@ -81,6 +81,9 @@ async fn search_symbols(
     call_tool(client, "search", args).await
 }
 
+/// The bytes of `beacon` in the collected `demo` release's `src/lib.rs`.
+const BEACON_RANGE: std::ops::Range<u64> = 26..44;
+
 /// The configured package list naming the collected `demo` release. The fixture tables
 /// already open `[dependencies]`, so the list lands as an array of tables below it.
 const DEMO_PACKAGE: &str = "[[dependencies.packages]]\nmanager = \"cargo\"\nregistry = \"crates.io\"\nname = \"demo\"\nversion = \"1.0.0\"\n";
@@ -2709,6 +2712,54 @@ async fn a_package_read_names_the_release_the_workspace_pins() -> TestResult {
         .map(|body| body["revision"].clone())
         .collect::<Vec<_>>();
     assert_eq!(asked, [json!(release)]);
+    // The source names the package alone; the workspace's pin selects the release.
+    let package = rift_protocol::identity::SourceAddress::parse(
+        "rift://source?namespace=cargo&package=demo&path=src/lib.rs",
+    )?;
+    let pinned = rift_protocol::identity::SourceAddress::parse(
+        "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs",
+    )?;
+    let candidate = workspace_client::follow_release_symbol(
+        &client,
+        &id,
+        &package,
+        &pinned,
+        BEACON_RANGE,
+        "pub fn beacon() {}",
+    )
+    .await?;
+    assert_eq!(candidate["symbol"]["name"], "beacon", "{candidate}");
+    let absent = workspace_client::symbol_request(&global_api::collected_identity(
+        SymbolFixture::Valid,
+        "absent",
+    ))?["fqdn"]
+        .clone();
+    let missing = call_tool(
+        &client,
+        "symbols",
+        json!({"fqdn": absent, "source": pinned}),
+    )
+    .await?;
+    assert_eq!(missing["revision"], release, "{missing:#}");
+    assert_eq!(
+        missing["symbols"],
+        json!([{"fqdn": absent, "candidates": [], "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}}]),
+        "{missing:#}"
+    );
+    let at_revision = failed_call(
+        client
+            .call_tool(tool_request(
+                "symbols",
+                &json!({"fqdn": absent, "source": pinned, "revision": "rift://revision/git/main"}),
+            ))
+            .await,
+    )?;
+    assert_eq!(
+        at_revision.code,
+        ErrorCode::InvalidRequest,
+        "{}",
+        at_revision.text
+    );
     drop(directory);
     client.cancel().await?;
     server_task.await?;

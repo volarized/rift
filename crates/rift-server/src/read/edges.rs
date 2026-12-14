@@ -7,11 +7,11 @@ use rift_protocol::{
     context::LocalContext,
     identity::SourceAddress,
     mcp_edges::{
-        CANDIDATE_EDGES_MAX, CandidateEdge, CandidateEdges, EdgeEntry, EdgeTargetBinding,
-        EdgesInclude, SymbolEdgesResult,
+        CandidateEdge, CandidateEdges, EdgeEntry, EdgeTargetBinding, EdgesInclude,
+        SymbolEdgesResult,
     },
     occurrence::{OccurrenceCandidate, StoredOccurrence},
-    read::{EdgeProvider, Pagination, TraversalDirection},
+    read::{Pagination, TextRange, TraversalDirection},
     symbol_read::{SymbolBinding, SymbolCandidatesParams, SymbolUnavailableReason},
 };
 use rift_provider::{CandidateOccurrences, OccurrenceSelection, SymbolCandidateIdentity};
@@ -19,15 +19,8 @@ use rift_provider::{CandidateOccurrences, OccurrenceSelection, SymbolCandidateId
 use super::ReadService;
 
 /// Grouping of occurrences into one edge: owning contribution and candidate, target candidate,
-/// provider, exact kind and portable kinds.
-type EdgeKey = (
-    String,
-    Vec<u8>,
-    OccurrenceCandidate,
-    EdgeProvider,
-    String,
-    Vec<u8>,
-);
+/// exact kind, portable kind and compatible target evidence.
+type EdgeKey = (String, Vec<u8>, OccurrenceCandidate, String, Vec<u8>);
 /// One physical occurrence with its target evidence.
 type EntryKey = (String, String, Vec<u8>);
 
@@ -49,6 +42,7 @@ impl ReadService {
         request: &SymbolCandidatesParams,
         directions: &[TraversalDirection],
         include: EdgesInclude,
+        edge_cursor: Option<&str>,
         context: &LocalContext,
         claims: &rift_index::ProviderClaims,
     ) -> Result<SymbolEdgesResult, RiftError> {
@@ -98,7 +92,7 @@ impl ReadService {
         let Some(pagination) = pagination else {
             return unavailable(SymbolUnavailableReason::Selection);
         };
-        let candidates = candidates
+        let mut candidates: Vec<_> = candidates
             .into_iter()
             .map(|(identity, adjacency)| CandidateEdges {
                 binding: binding(identity.binding()),
@@ -116,11 +110,100 @@ impl ReadService {
                     .collect(),
             })
             .collect();
+        let mut selection = request.clone();
+        selection.revision = Some(self.served_revision()?);
+        let next_cursor = match page(&mut candidates, &selection, directions, edge_cursor) {
+            Ok(cursor) => cursor,
+            Err(reason) => return unavailable(reason),
+        };
         Ok(SymbolEdgesResult::Candidates {
             fqdn: request.fqdn.clone(),
             candidates,
             pagination,
+            next_cursor,
         })
+    }
+}
+
+/// Pages entries in candidate, edge and range order, keeping every claim at one physical
+/// occurrence together, including claims grouped under a different target or provider.
+fn page(
+    candidates: &mut [CandidateEdges],
+    request: &SymbolCandidatesParams,
+    directions: &[TraversalDirection],
+    cursor: Option<&str>,
+) -> Result<Option<String>, SymbolUnavailableReason> {
+    let invalid = || SymbolUnavailableReason::Selection;
+    let start = match cursor {
+        None => 0,
+        Some(cursor) => {
+            let bytes = data_encoding::BASE64URL_NOPAD
+                .decode(cursor.as_bytes())
+                .map_err(|_| invalid())?;
+            let (selection, selected_directions, offset): (
+                SymbolCandidatesParams,
+                Vec<TraversalDirection>,
+                u64,
+            ) = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            if &selection != request || selected_directions != directions {
+                return Err(invalid());
+            }
+            usize::try_from(offset).map_err(|_| invalid())?
+        }
+    };
+    let mut occurrences = BTreeMap::new();
+    let mut counts = Vec::<u64>::new();
+    let occurrence = |candidate, from: &SourceAddress, entry: &EdgeEntry| {
+        (
+            candidate,
+            from.without_range().to_string(),
+            entry.range.as_ref().map(|range| (range.start, range.end)),
+            entry.source.as_ref().map(ToString::to_string),
+        )
+    };
+    for (candidate, adjacency) in candidates.iter().enumerate() {
+        for edge in &adjacency.edges {
+            for entry in &edge.entries {
+                let next = counts.len();
+                let position = *occurrences
+                    .entry(occurrence(candidate, &edge.from, entry))
+                    .or_insert_with(|| {
+                        counts.push(0);
+                        next
+                    });
+                counts[position] = counts[position].saturating_add(1);
+            }
+        }
+    }
+    if start > counts.len() || (cursor.is_some() && start == counts.len()) {
+        return Err(invalid());
+    }
+    let mut end = start;
+    let mut entries = 0_u64;
+    for count in &counts[start..] {
+        if end > start && entries.saturating_add(*count) > request.max_results {
+            break;
+        }
+        entries = entries.saturating_add(*count);
+        end += 1;
+    }
+    for (candidate, adjacency) in candidates.iter_mut().enumerate() {
+        for edge in &mut adjacency.edges {
+            edge.entries.retain(|entry| {
+                let key = occurrence(candidate, &edge.from, entry);
+                occurrences
+                    .get(&key)
+                    .is_some_and(|position| (start..end).contains(position))
+            });
+        }
+        adjacency.edges.retain(|edge| !edge.entries.is_empty());
+    }
+    if end == counts.len() {
+        Ok(None)
+    } else {
+        let offset = u64::try_from(end).map_err(|_| invalid())?;
+        let bytes = encoded(&(request, directions, offset))?;
+        Ok(Some(data_encoding::BASE64URL_NOPAD.encode(&bytes)))
     }
 }
 
@@ -129,91 +212,110 @@ fn binding(binding: &SymbolBinding) -> Option<SymbolBinding> {
 }
 
 fn encoded(value: &impl serde::Serialize) -> Result<Vec<u8>, SymbolUnavailableReason> {
-    rift_protocol::message::encode_bounded(value, rift_provider::OCCURRENCE_PUBLICATION_BYTES_MAX)
-        .map_err(|_| SymbolUnavailableReason::ResultBound)
+    serde_json::to_vec(value).map_err(|_| SymbolUnavailableReason::CorruptPublication)
 }
 
-/// Adds the selected owned records of `candidate` as grouped edges. Ownerless uses establish no
-/// source contribution and stay out of edge reads. Records that link several ranges of one
-/// occurrence give one entry at the widest range.
+/// Adds the owned records of `candidate` as grouped edges: its selected records and the
+/// competing claims at their uses, each grouped by its own target. Ownerless uses establish no
+/// source contribution and stay out of edge reads. Every record at one physical occurrence
+/// gives its entry at the widest range any record links to that occurrence, so the claims of
+/// several providers at one use name one range.
 fn project(
     candidate: &CandidateOccurrences,
     direction: TraversalDirection,
     include: EdgesInclude,
     adjacency: &mut Adjacency,
 ) -> Result<(), SymbolUnavailableReason> {
-    for record in candidate
-        .selected
-        .iter()
-        .filter_map(|index| candidate.records.get(*index))
-    {
-        let Some(owner) = &record.owner else {
-            continue;
-        };
-        let incoming = direction == TraversalDirection::In;
-        let key = (
-            owner.source.to_string(),
-            encoded(&owner.candidate)?,
-            record.target.candidate.clone(),
-            record.provider,
-            record.kind.0.clone(),
-            encoded(&record.kinds)?,
-        );
-        if !adjacency.edges.contains_key(&key) && adjacency.edges.len() >= CANDIDATE_EDGES_MAX {
-            return Err(SymbolUnavailableReason::ResultBound);
-        }
-        let (edge, entries) = adjacency.edges.entry(key).or_insert_with(|| {
-            (
-                CandidateEdge {
-                    from: owner.source.clone(),
-                    from_symbol: incoming.then(|| owner.symbol.clone()),
-                    from_binding: incoming
-                        .then(|| binding(&owner.candidate.binding))
-                        .flatten(),
-                    to: record.target.symbol.clone(),
-                    providers: std::collections::BTreeSet::new(),
-                    kind: record.kind.clone(),
-                    kinds: record.kinds.clone(),
-                    entries: Vec::new(),
-                },
-                BTreeMap::new(),
-            )
-        });
-        if include.providers {
-            edge.providers.insert(record.provider);
-        }
-        let entry = entry(record, &owner.source);
-        let key = (
+    let occurrence = |record: &StoredOccurrence| {
+        (
             record.source.without_range().to_string(),
             record.key.clone(),
-            encoded(&(
-                &entry.target_source,
-                &entry.target_binding,
-                entry.derivation,
-                entry.confidence,
-                &entry.producer,
-            ))?,
-        );
-        let wider = |kept: &EdgeEntry| width(&entry) > width(kept);
-        match entries.get(&key) {
-            Some(kept) if !wider(kept) => {}
-            _ => {
-                entries.insert(key, entry);
+        )
+    };
+    let mut widest = BTreeMap::<_, TextRange>::new();
+    for record in &candidate.records {
+        if let Some(range) = record.source.range() {
+            widest
+                .entry(occurrence(record))
+                .and_modify(|kept| {
+                    if width(range) > width(kept) {
+                        kept.clone_from(range);
+                    }
+                })
+                .or_insert_with(|| range.clone());
+        }
+    }
+    for portable in &candidate.portable {
+        for index in &portable.records {
+            let record = &candidate.records[*index];
+            let Some(owner) = &record.owner else {
+                continue;
+            };
+            let incoming = direction == TraversalDirection::In;
+            let key = (
+                owner.source.to_string(),
+                encoded(&owner.candidate)?,
+                record.target.candidate.clone(),
+                record.kind.0.clone(),
+                encoded(&(portable.kind, &portable.target))?,
+            );
+            let (edge, entries) = adjacency.edges.entry(key).or_insert_with(|| {
+                (
+                    CandidateEdge {
+                        from: owner.source.clone(),
+                        from_symbol: incoming.then(|| owner.symbol.clone()),
+                        from_binding: incoming
+                            .then(|| binding(&owner.candidate.binding))
+                            .flatten(),
+                        to: record.target.symbol.clone(),
+                        providers: std::collections::BTreeSet::new(),
+                        kind: record.kind.clone(),
+                        kinds: portable.kind.into_iter().collect(),
+                        entries: Vec::new(),
+                    },
+                    BTreeMap::new(),
+                )
+            });
+            if include.providers {
+                edge.providers.insert(record.provider);
             }
+            let source = match widest.get(&occurrence(record)) {
+                Some(range) => record
+                    .source
+                    .with_range(range.clone())
+                    .map_err(|_| SymbolUnavailableReason::CorruptPublication)?,
+                None => record.source.clone(),
+            };
+            let entry = entry(record, &source, &owner.source);
+            let (unit, occurrence) = occurrence(record);
+            let key = (
+                unit,
+                occurrence,
+                encoded(&(
+                    &entry.target_source,
+                    &entry.target_binding,
+                    entry.derivation,
+                    entry.confidence,
+                    &entry.producer,
+                ))?,
+            );
+            entries.entry(key).or_insert(entry);
         }
     }
     Ok(())
 }
 
-fn width(entry: &EdgeEntry) -> u64 {
-    entry
-        .range
-        .as_ref()
-        .map_or(0, |range| range.end.saturating_sub(range.start))
+const fn width(range: &TextRange) -> u64 {
+    range.end.saturating_sub(range.start)
 }
 
-fn entry(record: &StoredOccurrence, from: &SourceAddress) -> EdgeEntry {
-    let local = record.source.without_range() == from.without_range();
+/// The entry of `record` at `occurrence`, relative to the owner at `from`.
+pub(super) fn entry(
+    record: &StoredOccurrence,
+    occurrence: &SourceAddress,
+    from: &SourceAddress,
+) -> EdgeEntry {
+    let local = occurrence.without_range() == from.without_range();
     let target = &record.target;
     let (range, source) = match &target.scope {
         Some(scope)
@@ -228,8 +330,8 @@ fn entry(record: &StoredOccurrence, from: &SourceAddress) -> EdgeEntry {
     };
     let facts = binding(&target.candidate.binding);
     EdgeEntry {
-        range: local.then(|| record.source.range().cloned()).flatten(),
-        source: (!local).then(|| record.source.clone()),
+        range: local.then(|| occurrence.range().cloned()).flatten(),
+        source: (!local).then(|| occurrence.clone()),
         derivation: record.derivation,
         confidence: record.confidence,
         target_source: target.source.clone(),

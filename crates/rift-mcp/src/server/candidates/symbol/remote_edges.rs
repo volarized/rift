@@ -74,11 +74,7 @@ pub(super) async fn read(
         .map_err(|_| read_failure(invalid()))?;
     let mut selection = SelectedEdges::new(selected.value).map_err(read_failure)?;
     let capabilities = within_deadline(deadline, "edges", client.capabilities()).await?;
-    let mut remaining = EdgeReadLimits {
-        requests_max: 64,
-        records_max: 10_000,
-        bytes_max: 16 * 1024 * 1024,
-    };
+    let mut remaining = EdgeReadLimits { requests_max: 64 };
     for group in std::mem::take(&mut selection.groups).into_values() {
         let pages = acquire(
             &client,
@@ -153,6 +149,7 @@ impl SelectedEdges {
                         fqdn,
                         candidates: projected,
                         pagination,
+                        next_cursor: None,
                     });
                 }
             }
@@ -367,13 +364,6 @@ async fn acquire(
         agreement
             .observe(&answer.evidence)
             .map_err(|_| SymbolUnavailableReason::ViewContext)?;
-        let bytes = serde_json::to_vec(&answer.value)
-            .map_err(|_| SymbolUnavailableReason::ResultBound)?
-            .len();
-        remaining.bytes_max = remaining
-            .bytes_max
-            .checked_sub(bytes as u64)
-            .ok_or(SymbolUnavailableReason::ResultBound)?;
         answers.extend(answer.value.symbols);
     }
     Ok(answers)

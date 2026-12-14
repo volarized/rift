@@ -168,8 +168,8 @@ pub(crate) async fn prepared_corpus(
                 ("from", "calls_callee", "traversal_caller.py"),
                 ("to", "callee", "traversal_callee.py"),
             ] {
-                request[field] =
-                    json!(crate::workspace_client::captured_seed(client, name, path).await?);
+                let id = crate::workspace_client::captured_seed(client, name, path).await?;
+                request[field] = crate::workspace_client::symbol_request(&id)?["fqdn"].clone();
             }
         }
         if *tool == "search" {

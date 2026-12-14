@@ -2025,11 +2025,11 @@ pub struct SymbolsParams {
     pub binding: Option<std::collections::HashMap<String, String>>,
     /// Metadata requested beside each source, including sources without bytes.
     pub include: Option<Vec<SymbolsParamsInclude>>,
-    /// One-based candidate page after selection.
+    /// One-based source page after selection.
     #[validate(range(min = 1))]
     #[default(Some(1u64))]
     pub page: Option<u64>,
-    /// Candidates per page, at most 10,000.
+    /// Sources per page, at most 10,000.
     #[validate(range(min = 1, max = 10000))]
     #[default(Some(10u64))]
     pub max_results: Option<u64>,
@@ -2598,7 +2598,11 @@ pub struct EdgesParams {
     #[validate(range(min = 1))]
     #[default(Some(1u64))]
     pub page: Option<u64>,
-    /// Candidates per page, at most 10,000.
+    /// Opaque continuation of one requested symbol's entries on the selected candidate page.
+    /// The caller **MUST** continue that symbol with the same selection, direction and `max_results`.
+    pub edge_cursor: Option<String>,
+    /// Candidates and edge entries per page, at most 10,000. A physical occurrence
+    /// with several claims stays together and can exceed the entry limit.
     #[validate(range(min = 1, max = 10000))]
     #[default(Some(10u64))]
     pub max_results: Option<u64>,
@@ -2631,7 +2635,7 @@ pub struct EdgesResult {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(untagged)]
 pub enum SymbolEdgesResult {
-    /// The selection or its coverage could not be established.
+    /// The selection could not be established.
     #[default]
     Object(SymbolEdgesResultObject),
     /// The candidate selection is established.
@@ -2644,7 +2648,7 @@ pub struct CandidateEdges {
     pub binding: Option<std::collections::HashMap<String, String>>,
     /// Selected contributions of the candidate.
     pub sources: Vec<String>,
-    /// Edges of the selected directions. Empty adjacency keeps its candidate.
+    /// This page of edges in the selected directions. Empty adjacency keeps its candidate.
     pub edges: Vec<CandidateEdge>,
 }
 /// Occurrences of one source contribution reaching one target candidate under one exact kind.
@@ -2818,8 +2822,6 @@ pub struct ReadWarning {
     /// Providers whose Contribution carries a differing value for at least one
     /// presentation field, sorted and deduplicated.
     pub providers: Option<Vec<String>>,
-    /// Symbols the walk visited before it stopped, equal to the bound it hit.
-    pub visited: Option<u64>,
     /// The requested kinds no lane populates, in the request's own order,
     /// deduplicated. Absent when every requested kind has a lane.
     pub kinds: Option<Vec<EdgeKind>>,
@@ -4449,7 +4451,7 @@ pub struct DeclarationPositionResultObject2 {
     /// Why an exact selection cannot establish presence or definite absence.
     pub reason: SymbolUnavailableReason,
 }
-/// The selection or its coverage could not be established.
+/// The selection could not be established.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct SymbolEdgesResultObject {
@@ -4470,6 +4472,8 @@ pub struct SymbolEdgesResultObject2 {
     pub candidates: Vec<CandidateEdges>,
     /// The requested page and the size of its complete result set.
     pub pagination: Pagination,
+    /// Opaque continuation of edge entries within this candidate page.
+    pub next_cursor: Option<String>,
 }
 
 /// Stable warning code.

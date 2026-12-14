@@ -1,6 +1,7 @@
 pub use rift_analysis::{EDGES_MAX, Edge, EdgeStore};
 
 mod occurrences;
+pub use occurrences::{AddressChoices, OccurrenceFlowEvidence};
 
 /// Claims of language engines and servers for one read, with the coverage each established.
 #[derive(Clone, Debug, Default)]
@@ -25,7 +26,7 @@ impl crate::WorkspaceIndex {
         Result<rift_provider::OccurrenceRead, rift_protocol::symbol_read::SymbolUnavailableReason>,
         rift_error::RiftError,
     > {
-        let catalog = self.symbol_candidates(&request.symbol.fqdn)?;
+        let catalog = self.symbol_candidates(&request.symbol)?;
         let evidence = match self.occurrence_evidence() {
             Ok(evidence) => evidence,
             Err(reason) => return Ok(Err(reason)),

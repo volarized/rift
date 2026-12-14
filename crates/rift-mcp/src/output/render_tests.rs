@@ -8,7 +8,7 @@ use rift_protocol::read::{
     Extensions, HistoryChange, HistoryCommit, HistoryEdge, Language, PackageIdentity, Pagination,
     ProjectPath, ReadWarning, RevisionId, Signature, SourceKind, SourceLocationKind, SourceUnitId,
     Symbol, SymbolFqdn, SymbolHistory, SymbolKind, SymbolLookupHit, SymbolLookupResult,
-    SymbolOrigin, SymbolSyntaxPage, SymbolVersionKind, TextRange,
+    SymbolOrigin, SymbolVersionKind, TextRange,
 };
 use rift_protocol::revision::Revision;
 use rift_protocol::search::{
@@ -23,6 +23,66 @@ use strum::VariantArray;
 use super::facts::{cut_hash, date_of, moment_of, spaced_name, wire_name, wire_names};
 use super::{Render, text_of};
 use crate::output::text::{INDENT_UNIT, OutputOverflow, TextError, TextWriter};
+
+#[derive(serde::Serialize)]
+struct SyntaxFixture {
+    fqdn: SymbolFqdn,
+    declarations: Vec<rift_protocol::contributions_read::ContributionDeclaration>,
+    pagination: Pagination,
+    revision: Revision,
+    warnings: Vec<ReadWarning>,
+}
+
+fn syntax_fixture() -> SyntaxFixture {
+    use rift_protocol::read::SourceUnitSpan;
+    use rift_protocol::source_bytes::SourceSyntaxElement;
+    let source = "pub struct Config {\n    pub root: std::path::PathBuf,\n}";
+    let span = SourceUnitSpan {
+        unit: SourceUnitId::project("src/config.rs"),
+        range: TextRange {
+            start: 0,
+            end: source.len() as u64,
+        },
+    };
+    let uri = rift_protocol::identity::SourceAddress::parse(
+        "rift://source?namespace=local&path=src/config.rs",
+    )
+    .expect("source address");
+    let root = SourceSyntaxElement {
+        unit: uri.clone(),
+        contribution: Some(
+            uri.with_range(span.range.clone())
+                .expect("declaration range"),
+        ),
+        range: span.range.clone(),
+        language: Language::from_identity_segment("rust").expect("Rust language"),
+        kind: ExactKind("struct_item".into()),
+        kinds: Vec::new(),
+        index: 0,
+        parent: None,
+    };
+    let mut name = root.clone();
+    let start = source.find("Config").expect("declaration name") as u64;
+    name.range = TextRange {
+        start,
+        end: start + "Config".len() as u64,
+    };
+    name.kind = ExactKind("type_identifier".into());
+    name.index = 1;
+    name.parent = Some(0);
+    let declaration =
+        rift_server::selected_source_syntax(&span, &[root, name], &span.range, source, &mut {
+            rift_protocol::read::SOURCE_READ_BYTES_MAX
+        })
+        .expect("selected source syntax");
+    SyntaxFixture {
+        fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/app/config#Config").expect("symbol"),
+        declarations: vec![declaration],
+        pagination: Pagination::new(1, 10, 1),
+        revision: tree_revision(),
+        warnings: Vec::new(),
+    }
+}
 
 fn rendered<T: Render>(answer: &T) -> String {
     text_of(answer).expect("answer renders")
@@ -1655,7 +1715,7 @@ fn no_line_of_a_sample_of_each_tool_starts_with_a_space() {
     let mut texts = vec![
         rendered(&example::<SearchResult>(0)),
         rendered(&example::<SymbolLookupResult>(0)),
-        rendered(&source_symbols(&example::<SymbolSyntaxPage>(0))),
+        rendered(&source_symbols(&syntax_fixture())),
         rendered(&error_data(ErrorCode::InternalError, "first")),
         rendered(&search_result(
             vec![readme_hit(), main_hit(), reload_hit()],
@@ -2806,7 +2866,7 @@ fn a_search_value_holding_a_delimiter_is_quoted_and_others_stay_bare() {
 
 #[test]
 fn a_contributions_read_keeps_syntax_details_in_json() {
-    let mut answer = example::<SymbolSyntaxPage>(0);
+    let mut answer = syntax_fixture();
     answer.declarations[0].syntax[0].kind = ExactKind("a | b".to_owned());
     let text = rendered(&source_symbols(&answer));
     assert!(!text.contains("a | b"), "{text}");
@@ -3109,7 +3169,7 @@ fn control_characters_in_symbol_lookup_facts_are_escaped() {
     assert!(output.contains("\n\t\t\ta\\tb\n"), "{output}");
 }
 
-fn syntax_query(page: &SymbolSyntaxPage) -> super::QueryOutput {
+fn syntax_query(page: &SyntaxFixture) -> super::QueryOutput {
     use rift_protocol::query::{QueryAnswer, QueryReadResult, QueryResult};
     use rift_search::sparql::{
         GraphDataset, GraphLimits, GraphQuery, QueryCancellation, RevisionIri,
@@ -3158,7 +3218,7 @@ fn syntax_query(page: &SymbolSyntaxPage) -> super::QueryOutput {
     .into()
 }
 
-fn source_symbols(page: &SymbolSyntaxPage) -> rift_protocol::mcp_symbol::SymbolsResult {
+fn source_symbols(page: &SyntaxFixture) -> rift_protocol::mcp_symbol::SymbolsResult {
     use rift_protocol::{
         identity::{SourceAddress, SourceNamespace, SourceTarget},
         symbol_read::{CandidateSymbol, SymbolCandidate, SymbolCandidatesResult, SymbolSource},
@@ -3201,7 +3261,7 @@ fn source_symbols(page: &SymbolSyntaxPage) -> rift_protocol::mcp_symbol::Symbols
 
 #[test]
 fn contributions_render_declaration_location_and_source_without_an_empty_edges_heading() {
-    let answer = example::<SymbolSyntaxPage>(0);
+    let answer = syntax_fixture();
     let text = rendered(&source_symbols(&answer));
     let declaration = &answer.declarations[0];
     assert!(text.contains("candidate:"), "{text}");
@@ -3222,7 +3282,7 @@ fn contributions_render_declaration_location_and_source_without_an_empty_edges_h
 
 #[test]
 fn contributions_render_empty_declarations_and_continuation() {
-    let mut answer = example::<SymbolSyntaxPage>(0);
+    let mut answer = syntax_fixture();
     answer.declarations.clear();
     answer.pagination = Pagination::new(2, 10, 20);
     let response = source_symbols(&answer);
@@ -3439,7 +3499,7 @@ fn identities_are_written_whole_and_hashes_are_cut() {
         symbols.lines().any(|line| line == entry(symbol_fqdn)),
         "{symbols}"
     );
-    let mut answer = example::<SymbolSyntaxPage>(0);
+    let mut answer = syntax_fixture();
     answer.fqdn = SymbolFqdn::parse(symbol_fqdn).expect("canonical symbol FQDN");
     let contributions = rendered(&source_symbols(&answer));
     assert!(
@@ -3480,7 +3540,7 @@ fn an_answer_over_the_byte_limit_yields_no_text() {
 fn the_compact_text_of_every_authored_example_is_shorter_in_bytes_than_its_json_text() {
     assert_text_shorter_than_json::<SearchResult>();
     assert_text_shorter_than_json::<SymbolLookupResult>();
-    let answer = source_symbols(&example::<SymbolSyntaxPage>(0));
+    let answer = source_symbols(&syntax_fixture());
     assert!(rendered(&answer).len() < serde_json::to_string(&answer).expect("source answer").len());
 }
 
@@ -3650,14 +3710,8 @@ fn output_allocation_cost() {
 
     measure_allocations::<SearchResult>("search");
     measure_allocations::<SymbolLookupResult>("symbols");
-    measure_answers(
-        "symbols_sources",
-        vec![source_symbols(&example::<SymbolSyntaxPage>(0))],
-    );
-    measure_answers(
-        "search_syntax",
-        vec![syntax_query(&example::<SymbolSyntaxPage>(0))],
-    );
+    measure_answers("symbols_sources", vec![source_symbols(&syntax_fixture())]);
+    measure_answers("search_syntax", vec![syntax_query(&syntax_fixture())]);
 }
 
 #[test]
@@ -3804,6 +3858,7 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
                     }],
                 }],
                 pagination: Pagination::new(1, 10, 1),
+                next_cursor: Some("second-page".to_owned()),
             },
             serde_json::from_value(serde_json::json!({
                 "fqdn": "rift://symbol/rust/app/c#C",
@@ -3833,6 +3888,7 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
                     edges: Vec::new(),
                 }],
                 pagination: Pagination::new(1, 10, 1),
+                next_cursor: None,
             },
             SymbolEdgesResult::Unavailable {
                 fqdn: address(unread),
@@ -3856,7 +3912,7 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
     assert_eq!(
         text,
         format!(
-            "{id}\ncandidate:\n{from}\ncalls | {from} | rift://symbol/rust/app/b#B | static\n20-23 | {target} | resolution\n\nrift://symbol/rust/app/c#C\ncandidate:\n{target}\ncalls | {id} | cfg: unix | rift://symbol/rust/app/c#C\n20-23 | {target} | resolution | scope 4-9\n20-23 | {target} | heuristic | confidence 0.5 | scope 11-19 | cfg: unix | demo-indexer 0.6.1\n\n{lonely}\ncandidate:\n{from}\n\n{unread}\nunavailable | NoResultsFound\n"
+            "{id}\nnext_cursor: second-page\ncandidate:\n{from}\ncalls | {from} | rift://symbol/rust/app/b#B | static\n20-23 | {target} | resolution\n\nrift://symbol/rust/app/c#C\ncandidate:\n{target}\ncalls | {id} | cfg: unix | rift://symbol/rust/app/c#C\n20-23 | {target} | resolution | scope 4-9\n20-23 | {target} | heuristic | confidence 0.5 | scope 11-19 | cfg: unix | demo-indexer 0.6.1\n\n{lonely}\ncandidate:\n{from}\n\n{unread}\nunavailable | NoResultsFound\n"
         )
     );
 }
@@ -3982,30 +4038,14 @@ fn tree_revision() -> rift_protocol::revision::Revision {
     rift_protocol::revision::Revision::tree("0000000000000000.1").expect("tree revision")
 }
 
-const FLOW_CONFIG: &str = "rift://symbol/local/~/rust/example_project/config";
-
-/// The symbol `name` of the example project's `config` module.
-fn config_symbol(name: &str) -> SymbolFqdn {
-    SymbolFqdn::parse(&format!("{FLOW_CONFIG}#{name}")).expect("a symbol of the example project")
-}
-
 #[test]
 fn a_flow_leads_each_step_with_the_kind_of_its_edge() {
     let mut out = TextWriter::new(1 << 10);
     let hops = [
-        (Some(EdgeKind::Calls), "rift://symbol/local/~/rust/app#run"),
-        (
-            Some(EdgeKind::HasType),
-            "rift://symbol/local/~/rust/app#Config",
-        ),
-        (
-            Some(EdgeKind::Extends),
-            "rift://symbol/local/~/rust/app#Base",
-        ),
-        (
-            Some(EdgeKind::Imports),
-            "rift://symbol/local/~/rust/app/io#read",
-        ),
+        (Some("calls"), "rift://symbol/local/~/rust/app#run"),
+        (Some("has_type"), "rift://symbol/local/~/rust/app#Config"),
+        (Some("extends"), "rift://symbol/local/~/rust/app#Base"),
+        (Some("imports"), "rift://symbol/local/~/rust/app/io#read"),
         (None, "rift://symbol/local/~/rust/app/io#close"),
     ];
     super::flow::chain(
@@ -4029,73 +4069,120 @@ fn a_flow_leads_each_step_with_the_kind_of_its_edge() {
     );
 }
 
+/// A walked flows answer from `load_default_config` to `parse_config` over `flows`.
+fn walked_flows(
+    flows: Vec<rift_protocol::mcp_flows::CandidateFlow>,
+) -> rift_protocol::mcp_flows::FlowsToolResult {
+    use rift_protocol::mcp_flows::{FlowEndpoint, FlowsToolResult};
+
+    FlowsToolResult::Flows {
+        next_cursor: None,
+        from: FlowEndpoint::Symbol(config_address("load_default_config")),
+        to: FlowEndpoint::Symbol(config_address("parse_config")),
+        revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),
+        flows,
+        unresolved: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+fn config_address(name: &str) -> rift_protocol::identity::SymbolAddress {
+    rift_protocol::identity::SymbolAddress::parse(&format!(
+        "rift://symbol/rust/example_project/config#{name}"
+    ))
+    .expect("a symbol address")
+}
+
 #[test]
 fn flows_render_one_step_per_line_a_blank_line_between_two_flows() {
-    use rift_protocol::mcp_flows::{Flow, FlowStep, FlowsResult};
+    use rift_protocol::mcp_flows::{CandidateFlow, CandidateFlowStep};
+    use rift_protocol::read::ExactKind;
 
-    let step = |symbol: SymbolFqdn, kind: Option<EdgeKind>| FlowStep { symbol, kind };
-    let from = config_symbol("load_default_config");
-    let to = config_symbol("parse_config");
-    let answer = FlowsResult {
-        from: from.clone(),
-        to: to.clone(),
-        revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),
-        flows: vec![
-            Flow {
-                steps: vec![
-                    step(from.clone(), None),
-                    step(to.clone(), Some(EdgeKind::Calls)),
-                ],
-            },
-            Flow {
-                steps: vec![
-                    step(from, None),
-                    step(config_symbol("load_config"), Some(EdgeKind::References)),
-                    step(to, Some(EdgeKind::Calls)),
-                ],
-            },
-        ],
-        warnings: Vec::new(),
+    let step = |name: &str, kind: Option<&str>| CandidateFlowStep {
+        symbol: config_address(name),
+        kind: kind.map(|kind| ExactKind(kind.to_owned())),
+        source: None,
+        binding: None,
     };
+    let answer = walked_flows(vec![
+        CandidateFlow {
+            steps: vec![
+                step("load_default_config", None),
+                step("parse_config", Some("calls")),
+            ],
+        },
+        CandidateFlow {
+            steps: vec![
+                step("load_default_config", None),
+                step("load_config", Some("references")),
+                step("parse_config", Some("calls")),
+            ],
+        },
+    ]);
     golden(
         &answer,
         &[
             "flow 1 (1 hop):",
-            "\trift://symbol/local/~/rust/example_project/config#load_default_config",
-            "\t↳ [calls] rift://symbol/local/~/rust/example_project/config#parse_config",
+            "\trift://symbol/rust/example_project/config#load_default_config",
+            "\t↳ [calls] rift://symbol/rust/example_project/config#parse_config",
             "",
             "flow 2 (2 hops):",
-            "\trift://symbol/local/~/rust/example_project/config#load_default_config",
-            "\t↳ [references] rift://symbol/local/~/rust/example_project/config#load_config",
-            "\t↳ [calls] rift://symbol/local/~/rust/example_project/config#parse_config",
+            "\trift://symbol/rust/example_project/config#load_default_config",
+            "\t↳ [references] rift://symbol/rust/example_project/config#load_config",
+            "\t↳ [calls] rift://symbol/rust/example_project/config#parse_config",
+            "commit 1f2080e4",
+        ],
+    );
+}
+
+/// An unavailable flows answer from `load_default_config` to `parse_config`.
+fn unavailable_flows(
+    reason: rift_protocol::symbol_read::SymbolUnavailableReason,
+) -> rift_protocol::mcp_flows::FlowsToolResult {
+    use rift_protocol::mcp_flows::{FlowEndpoint, FlowsToolResult};
+
+    FlowsToolResult::Unavailable {
+        from: FlowEndpoint::Symbol(config_address("load_default_config")),
+        to: FlowEndpoint::Symbol(config_address("parse_config")),
+        revision: Revision::commit(&"1f2080e4".repeat(5)).expect("a hex commit id"),
+        reason,
+        unresolved: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+#[test]
+fn no_flow_names_the_requested_pair() {
+    use rift_protocol::symbol_read::SymbolUnavailableReason;
+
+    golden(
+        &unavailable_flows(SymbolUnavailableReason::NoResultsFound),
+        &[
+            "no flow from rift://symbol/rust/example_project/config#load_default_config \
+             to rift://symbol/rust/example_project/config#parse_config",
             "commit 1f2080e4",
         ],
     );
 }
 
 #[test]
-fn no_flow_names_the_requested_pair() {
-    use rift_protocol::mcp_flows::FlowsResult;
+fn an_unavailable_flow_walk_names_its_reason() {
+    use rift_protocol::symbol_read::SymbolUnavailableReason;
 
-    let answer = FlowsResult {
-        from: config_symbol("load_default_config"),
-        to: config_symbol("parse_config"),
-        revision: tree_revision(),
-        flows: Vec::new(),
-        warnings: Vec::new(),
-    };
     golden(
-        &answer,
+        &unavailable_flows(SymbolUnavailableReason::Selection),
         &[
-            "no flow from rift://symbol/local/~/rust/example_project/config#load_default_config \
-             to rift://symbol/local/~/rust/example_project/config#parse_config",
+            "flows from rift://symbol/rust/example_project/config#load_default_config \
+             to rift://symbol/rust/example_project/config#parse_config",
+            "unavailable | Selection",
+            "commit 1f2080e4",
         ],
     );
 }
 
 #[test]
 fn syntax_allocation_fixture_keeps_every_element_and_source() {
-    let page = example::<SymbolSyntaxPage>(0);
+    let page = syntax_fixture();
     let answer = syntax_query(&page);
     let text = rendered(&answer);
     let structured = serde_json::to_value(&answer).expect("syntax output JSON");

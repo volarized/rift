@@ -1964,13 +1964,6 @@ pub fn declare_symbol_lookup_result_empty_defaults(schema: &mut Schema) {
     declare_empty_array_defaults(schema, &[property!(SymbolLookupResult, warnings)]);
 }
 
-/// A [`SymbolSyntaxPage`](crate::read::SymbolSyntaxPage) states `default: []` on `warnings`.
-/// Syntax rows remain required.
-pub fn declare_contributions_result_empty_defaults(schema: &mut Schema) {
-    use crate::read::SymbolSyntaxPage;
-    declare_empty_array_defaults(schema, &[property!(SymbolSyntaxPage, warnings)]);
-}
-
 /// A [`SearchHit`] states `default: []` on `matched_by`.
 pub fn declare_search_hit_empty_defaults(schema: &mut Schema) {
     use crate::read::SearchHit;
@@ -2057,14 +2050,6 @@ pub fn declare_workspace_map_empty_defaults(schema: &mut Schema) {
 pub fn declare_map_module_empty_defaults(schema: &mut Schema) {
     use crate::map::MapModule;
     declare_empty_array_defaults(schema, &[property!(MapModule, children)]);
-}
-
-/// Limits the complete resolver facts admitted by candidate binding validation.
-pub(crate) fn restrict_symbol_binding(schema: &mut Schema) {
-    schema.insert(
-        keyword::MAX_PROPERTIES.into(),
-        json!(crate::symbol_read::SYMBOL_BINDING_FACTS_MAX),
-    );
 }
 
 #[cfg(test)]
@@ -3023,11 +3008,6 @@ mod tests {
                 serde_json::to_value(schema_for!(crate::read::SymbolLookupResult)).expect("schema"),
                 vec![("warnings", array.clone())],
             ),
-            (
-                "SymbolSyntaxPage",
-                serde_json::to_value(schema_for!(crate::read::SymbolSyntaxPage)).expect("schema"),
-                vec![("warnings", array)],
-            ),
         ]);
     }
 
@@ -3079,7 +3059,7 @@ mod tests {
 
     #[test]
     fn rule_properties_exist_in_model_schemas() {
-        let cases: [(&str, Value, &[&str]); 7] = [
+        let cases: [(&str, Value, &[&str]); 6] = [
             (
                 "PackageContextEntry",
                 serde_json::to_value(schema_for!(crate::dependencies::PackageContextEntry))
@@ -3101,11 +3081,6 @@ mod tests {
             (
                 "SymbolLookupParams",
                 serde_json::to_value(schema_for!(crate::read::SymbolLookupParams)).expect("schema"),
-                &["revision"],
-            ),
-            (
-                "SymbolSyntaxParams",
-                serde_json::to_value(schema_for!(crate::read::SymbolSyntaxParams)).expect("schema"),
                 &["revision"],
             ),
             (
