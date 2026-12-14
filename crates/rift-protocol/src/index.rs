@@ -27,10 +27,9 @@ pub use crate::stored_edge::StoredEdge;
 
 use crate::documentation::DocumentationIndex;
 use crate::identity::SymbolNamespace;
-use crate::producer::{FactCoverage, FactKind, FactProducer};
+use crate::producer::FactProducer;
 use crate::read::{
-    Digest, EdgeKind, Language, ProjectPath, SourceUnitId, Symbol, SymbolFqdn, SymbolOrigin,
-    TextRange,
+    Digest, Language, ProjectPath, SourceAddress, Symbol, SymbolFqdn, SymbolOrigin, TextRange,
 };
 use crate::revision::Revision;
 
@@ -105,9 +104,6 @@ pub struct PackagePublication {
     /// Selected immutable artifact when the caller established its identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<PackageArtifact>,
-    /// Independent coverage of each selected language. Unknown applicability is not
-    /// complete, even when every selected source was parsed.
-    pub coverage: Vec<PackageCoverage>,
     /// Every search document, in document identity order.
     #[schemars(length(max = 55_000_000))]
     pub documents: Vec<PackageDocument>,
@@ -120,36 +116,6 @@ pub struct PackagePublication {
     pub warnings: Vec<PackageAnalysisWarning>,
 }
 
-/// Independent coverage of one selected language and its edge kinds.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PackageCoverage {
-    /// Language this coverage describes.
-    pub language: Language,
-    /// Every source in the accepted inventory was retained and analyzed.
-    pub inventory_complete: bool,
-    /// Every retained object and binding has an established canonical identity.
-    pub identity_complete: bool,
-    /// Selected artifact and platform or export conditions establish this scope.
-    pub applicability_complete: bool,
-    /// Coverage of each edge kind, independent of identity lookup.
-    pub edges: Vec<EdgeCoverage>,
-    /// The fact kinds produced for this language, each with its producer. An entry makes no
-    /// completeness claim, and a kind no entry names was not produced.
-    pub facts: Vec<FactCoverage>,
-}
-
-impl PackageCoverage {
-    /// Whether `producer` produced facts of `kind` for this language; `None` names the
-    /// built-in analyzer.
-    #[must_use]
-    pub fn covers(&self, kind: FactKind, producer: Option<&FactProducer>) -> bool {
-        self.facts
-            .iter()
-            .any(|fact| fact.kind == kind && fact.producer.as_ref() == producer)
-    }
-}
-
 /// One place a unit's source names a symbol.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -157,7 +123,7 @@ pub struct PackageOccurrence {
     /// The symbol the source names at `range`.
     pub symbol: SymbolFqdn,
     /// The unit carrying the occurrence.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// The occurrence's byte range inside its unit. It resolves to a syntax element of the
     /// unit.
     pub range: TextRange,
@@ -173,22 +139,12 @@ pub struct PackageOccurrence {
     pub producer: Option<FactProducer>,
 }
 
-/// Coverage of one edge kind within a selected language.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct EdgeCoverage {
-    /// Edge kind this coverage describes.
-    pub kind: EdgeKind,
-    /// Whether every edge in the accepted scope was captured.
-    pub complete: bool,
-}
-
 /// One analyzed file of a package.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageSourceUnit {
     /// The unit this file is filed under.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// The file's path relative to the package root.
     pub path: ProjectPath,
     /// The language whose provider parsed it.
@@ -220,7 +176,7 @@ pub struct PackageSymbol {
     /// Where the declaration came from: the package, and whether it was authored.
     pub origin: SymbolOrigin,
     /// The unit the declaration was read from.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// The declaration's byte range inside its unit.
     pub range: TextRange,
     /// The grammar kind of the declaration's item syntax element, the syntax element spanning `range`,
@@ -273,7 +229,7 @@ pub struct PackageDocument {
     /// What the document ranks.
     pub kind: PackageDocumentKind,
     /// The unit the document was built from.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// The language whose provider parsed the unit.
     pub language: Language,
     /// Logical namespace of the document, across releases.
@@ -325,7 +281,7 @@ pub enum PackageAnalysisWarning {
     IdentityUnresolved {
         /// Physical source unit carrying the retained facts.
         #[serde(skip_serializing_if = "Option::is_none")]
-        unit: Option<SourceUnitId>,
+        unit: Option<SourceAddress>,
         /// Original declaration range in that unit.
         #[serde(skip_serializing_if = "Option::is_none")]
         range: Option<TextRange>,
@@ -337,7 +293,7 @@ pub enum PackageAnalysisWarning {
     ObjectUnavailable {
         /// Physical source unit carrying the retained facts, when one exists.
         #[serde(skip_serializing_if = "Option::is_none")]
-        unit: Option<SourceUnitId>,
+        unit: Option<SourceAddress>,
         /// Original declaration range in that unit.
         #[serde(skip_serializing_if = "Option::is_none")]
         range: Option<TextRange>,

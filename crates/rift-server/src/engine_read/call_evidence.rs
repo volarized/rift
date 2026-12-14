@@ -3,9 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::SymbolFqdn;
-use rift_protocol::read::{
-    EdgeKind, ReadWarning, SourceUnitId, SourceUnitSpan, TextRange, TraversalDirection,
-};
+use rift_protocol::read::{EdgeKind, ReadWarning, SourceUnitSpan, TextRange, TraversalDirection};
 
 use crate::ReadService;
 
@@ -139,8 +137,12 @@ fn reference_witness<'a>(
     positions: &'a BTreeMap<CallKey, SourceUnitSpan>,
     record: &CallCorroboration,
 ) -> Option<&'a SourceUnitSpan> {
-    let start = (record.authored.unit.0.clone(), record.callee.start, 0);
-    let end = (record.authored.unit.0.clone(), record.callee.end, u64::MAX);
+    let start = (record.authored.unit.to_string(), record.callee.start, 0);
+    let end = (
+        record.authored.unit.to_string(),
+        record.callee.end,
+        u64::MAX,
+    );
     positions
         .range(start..=end)
         .map(|(_, source)| source)
@@ -238,7 +240,7 @@ impl<'read> CapturedCalls<'read> {
             };
             let neighbor = SymbolFqdn::parse(neighbor.as_str()).expect("canonical symbol FQDN");
             let binding = edge.occurrence();
-            let unit = SourceUnitId(binding.unit().to_string());
+            let unit = binding.unit().address();
             let span = SourceUnitSpan {
                 unit,
                 range: TextRange {
@@ -351,10 +353,9 @@ fn rust_trait_method(
         .iter()
         .filter(|item| item.range.encloses(declaration.symbol.item_range))
         .min_by_key(|item| item.range.end - item.range.start)?;
-    let unit = rift_core::SourceUnitId::parse(
-        crate::read::source_unit_id(declaration.file.path()).as_str(),
-    )
-    .ok()?;
+    let unit =
+        rift_core::SourceUnitId::parse(crate::read::file_id(declaration.file.path()).as_str())
+            .ok()?;
     Some(reads.edges().outgoing(&owner).iter().any(|edge| {
         let location = edge.occurrence();
         edge.kind() == EdgeKind::Implements
@@ -377,7 +378,7 @@ fn caller_contains(
         let [declaration] = declarations.as_slice() else {
             return None;
         };
-        (count == 1 && crate::read::source_unit_id(declaration.file.path()) == occurrence.unit)
+        (count == 1 && crate::read::file_id(declaration.file.path()) == occurrence.unit)
             .then_some(declaration.symbol.item_range)
     };
     let (Some(outer), Some(inner)) = (declaration(engine), declaration(authored)) else {
@@ -394,7 +395,7 @@ fn caller_contains(
 type CallKey = (String, u64, u64);
 
 fn call_key(span: &SourceUnitSpan) -> CallKey {
-    (span.unit.0.clone(), span.range.start, span.range.end)
+    (span.unit.to_string(), span.range.start, span.range.end)
 }
 
 struct CallEvidence {
@@ -440,8 +441,8 @@ impl CallEvidence {
         let name = self
             .locations
             .range(
-                (span.unit.0.clone(), callee.start, 0)
-                    ..=(span.unit.0.clone(), callee.end, u64::MAX),
+                (span.unit.to_string(), callee.start, 0)
+                    ..=(span.unit.to_string(), callee.end, u64::MAX),
             )
             .filter(move |((_, start, end), _)| start < end && *end <= callee.end);
         let full = self
@@ -525,8 +526,10 @@ mod tests {
     #[test]
     fn reference_witness_excludes_arguments_and_other_source_units() {
         let text = "leaf(argument)";
-        let unit = super::SourceUnitId("rift://source/project/lib.rs".to_owned());
-        let span = |unit: super::SourceUnitId, start, end| super::SourceUnitSpan {
+        let unit =
+            rift_protocol::read::SourceAddress::parse("rift://source?namespace=local&path=lib.rs")
+                .expect("source address");
+        let span = |unit: rift_protocol::read::SourceAddress, start, end| super::SourceUnitSpan {
             unit,
             range: super::TextRange { start, end },
         };
@@ -548,7 +551,10 @@ mod tests {
             (span(unit, 4, 4), false),
             (
                 span(
-                    super::SourceUnitId("rift://source/project/other.rs".to_owned()),
+                    rift_protocol::read::SourceAddress::parse(
+                        "rift://source?namespace=local&path=other.rs",
+                    )
+                    .expect("source address"),
                     0,
                     4,
                 ),
@@ -719,7 +725,7 @@ mod tests {
             "{initializer:?}"
         );
         let observed = super::SourceUnitSpan {
-            unit: super::SourceUnitId(edge.occurrence().unit().to_string()),
+            unit: edge.occurrence().unit().address(),
             range: TextRange {
                 start,
                 end: start + 6,
@@ -756,10 +762,11 @@ mod tests {
 
     #[test]
     fn authored_call_evidence_matches_full_and_identifier_ranges_only() {
-        use rift_protocol::read::{SourceUnitId, SourceUnitSpan, TextRange};
+        use rift_protocol::read::{SourceAddress, SourceUnitSpan, TextRange};
 
         let span = |start, end| SourceUnitSpan {
-            unit: SourceUnitId("rift://source/project/src/lib.rs".to_owned()),
+            unit: SourceAddress::parse("rift://source?namespace=local&path=src/lib.rs")
+                .expect("source address"),
             range: TextRange { start, end },
         };
         let call = span(10, 32);
@@ -869,11 +876,12 @@ mod tests {
 
     #[test]
     fn independent_call_providers_keep_original_agreement_and_conflict_evidence() {
-        use rift_protocol::read::{SourceUnitId, SourceUnitSpan, TextRange};
+        use rift_protocol::read::{SourceAddress, SourceUnitSpan, TextRange};
         use std::collections::BTreeSet;
 
         let span = |start, end| SourceUnitSpan {
-            unit: SourceUnitId("rift://source/project/src/lib.rs".to_owned()),
+            unit: SourceAddress::parse("rift://source?namespace=local&path=src/lib.rs")
+                .expect("source address"),
             range: TextRange { start, end },
         };
         let static_target = SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#target")

@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 
 use rift_analysis::documentation::{DocumentationCollection, keyed_changes};
 use rift_protocol::documentation::{
-    DocumentationBlock, DocumentationContentIdentity, DocumentationCoverage, DocumentationDigest,
-    DocumentationIndex, DocumentationLink, DocumentationReference, DocumentationReferenceCandidate,
+    DocumentationBlock, DocumentationContentIdentity, DocumentationDigest, DocumentationIndex,
+    DocumentationLink, DocumentationReference, DocumentationReferenceCandidate,
     DocumentationSource, DocumentationWarning,
 };
 use rift_protocol::read::Digest;
@@ -38,7 +38,7 @@ pub(crate) const METADATA_BYTES_MAX: usize =
     rift_protocol::configuration::LEXICAL_DOCUMENTATION_BYTES_DEFAULT as usize;
 const MANIFEST_ID: i64 = 1;
 
-/// What describes the whole collection: its revisions, its coverage, and its warnings.
+/// What describes the whole collection: its revisions and warnings.
 #[derive(Debug, toasty::Model)]
 #[table = "documentation_manifest"]
 pub(crate) struct DocumentationManifestRecord {
@@ -75,7 +75,6 @@ pub(crate) struct DocumentationReferenceRecord {
 struct CollectionFields<'index> {
     documentation_revision: &'index Digest,
     selection_digest: &'index DocumentationDigest,
-    coverage: &'index DocumentationCoverage,
     warnings: &'index [DocumentationWarning],
 }
 
@@ -85,7 +84,6 @@ struct CollectionFields<'index> {
 struct StoredCollectionFields {
     documentation_revision: Digest,
     selection_digest: DocumentationDigest,
-    coverage: DocumentationCoverage,
     warnings: Vec<DocumentationWarning>,
 }
 
@@ -136,7 +134,6 @@ impl EncodedDocumentation {
         let manifest = serde_json::to_string(&CollectionFields {
             documentation_revision: &index.documentation_revision,
             selection_digest: &index.selection_digest,
-            coverage: &index.coverage,
             warnings: &index.warnings,
         })
         .map_err(|error| {
@@ -516,7 +513,6 @@ fn assembled(
         links: Vec::new(),
         references: Vec::new(),
         unresolved_references: Vec::new(),
-        coverage: fields.coverage,
         warnings: fields.warnings,
     };
     for records in sources {

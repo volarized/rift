@@ -121,67 +121,27 @@ async fn search_reaches_the_mdx_file_and_the_extensionless_justfile() -> TestRes
     Ok(())
 }
 
-const DECLARATION_READS: &[(&str, &str, Option<&str>)] = &[
-    (
-        "rust/rift_live_fixture#Point/x",
-        "field_declaration",
-        Some("rust/rift_live_fixture#Point"),
-    ),
-    ("rust/rift_live_fixture#Bits", "union_item", None),
-    (
-        "rust/rift_live_fixture#Shape/Unit",
-        "associated_type",
-        Some("rust/rift_live_fixture#Shape"),
-    ),
-    (
-        "rust/rift_live_fixture#a/inner",
-        "function",
-        Some("rust/rift_live_fixture#a"),
-    ),
-    (
-        "rust/rift_live_fixture#b/inner",
-        "function",
-        Some("rust/rift_live_fixture#b"),
-    ),
-    ("rust/rift_live_fixture#Round", "export", None),
-    (
-        "javascript/@file/main.js#outer/local",
-        "variable",
-        Some("javascript/@file/main.js#outer"),
-    ),
-    (
-        "javascript/@file/main.js#obj/method",
-        "method",
-        Some("javascript/@file/main.js#obj"),
-    ),
-    (
-        "javascript/@file/main.js#default/anon",
-        "method",
-        Some("javascript/@file/main.js#default"),
-    ),
-    (
-        "javascript/@file/main.js#Widget/count",
-        "property",
-        Some("javascript/@file/main.js#Widget"),
-    ),
-    ("javascript/@file/main.js#major", "variable", None),
-    ("javascript/@file/main.js#mi", "variable", None),
-    ("python/pkg", "module", None),
-    ("python/pkg#Model", "export", None),
-    ("python/pkg/models#A", "variable", None),
-    ("python/pkg/models#B", "variable", None),
-    ("python/pkg/models#Pair", "type_alias", None),
-    ("python/pkg/models#FLAG", "variable", None),
-    (
-        "python/pkg/models#Model/save",
-        "method",
-        Some("python/pkg/models#Model"),
-    ),
-    (
-        "python/pkg/models#Model/name",
-        "variable",
-        Some("python/pkg/models#Model"),
-    ),
+const DECLARATION_READS: &[(&str, &str)] = &[
+    ("rust/rift_live_fixture#Point/x", "field_declaration"),
+    ("rust/rift_live_fixture#Bits", "union_item"),
+    ("rust/rift_live_fixture#Shape/Unit", "associated_type"),
+    ("rust/rift_live_fixture#a/inner", "function"),
+    ("rust/rift_live_fixture#b/inner", "function"),
+    ("rust/rift_live_fixture#Round", "export"),
+    ("javascript/@file/main.js#outer/local", "variable"),
+    ("javascript/@file/main.js#obj/method", "method"),
+    ("javascript/@file/main.js#default/anon", "method"),
+    ("javascript/@file/main.js#Widget/count", "property"),
+    ("javascript/@file/main.js#major", "variable"),
+    ("javascript/@file/main.js#mi", "variable"),
+    ("python/pkg", "module"),
+    ("python/pkg#Model", "export"),
+    ("python/pkg/models#A", "variable"),
+    ("python/pkg/models#B", "variable"),
+    ("python/pkg/models#Pair", "type_alias"),
+    ("python/pkg/models#FLAG", "variable"),
+    ("python/pkg/models#Model/save", "method"),
+    ("python/pkg/models#Model/name", "variable"),
 ];
 
 /// The served map once the dependency context is read. The prepared files are served
@@ -201,7 +161,7 @@ async fn known_map(
     }
 }
 
-/// Declaration facts retain their containers and public import paths through the CLI.
+/// Nested declarations and public import paths remain addressable through the CLI.
 ///
 /// The one served fixture here that keeps the shipped `[dependencies]` table, so each
 /// native runner starts a server over its own `rustc`, Node.js, and Python.
@@ -265,25 +225,19 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         rust["version"], version,
         "the server probed this machine's own toolchain: {map:#}"
     );
-    for &(path, kind, container) in DECLARATION_READS {
+    for &(path, kind) in DECLARATION_READS {
         let id = format!("rift://symbol/local/~/{path}");
-        let answer = proxied_call(
-            &client,
-            "symbols",
-            &json!({"fqdn":id, "page":1, "max_results":10}),
-        )
-        .await?;
-        assert_eq!(answer["symbol"]["fqdn"], id, "{answer}");
-        assert_eq!(answer["symbol"]["kind"], kind, "{answer}");
-        let expected = container.map(|path| format!("rift://symbol/local/~/{path}"));
-        assert_eq!(
-            answer["symbol"]["container"].as_str(),
-            expected.as_deref(),
-            "{answer}"
-        );
+        let mut request = crate::workspace_client::symbol_request(&id)?;
+        request["page"] = json!(1);
+        request["max_results"] = json!(10);
+        let answer = proxied_call(&client, "symbols", &request).await?;
+        assert_eq!(answer["fqdn"], request["fqdn"], "{answer}");
+        let candidates = answer["candidates"].as_array().ok_or("symbol candidates")?;
+        assert_eq!(candidates.len(), 1, "{answer}");
+        assert_eq!(candidates[0]["symbol"]["kind"], kind, "{answer}");
         if kind != "export" {
             assert_eq!(
-                answer["declarations"].as_array().map(Vec::len),
+                candidates[0]["sources"].as_array().map(Vec::len),
                 Some(1),
                 "{answer}"
             );
@@ -302,19 +256,24 @@ async fn declaration_pages(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
 ) -> TestResult {
     let id = "rift://symbol/local/~/rust/rift_live_fixture#Point/x";
-    let request = json!({"fqdn":id, "page":1, "max_results":1});
-    let symbol = proxied_call(client, "symbols", &request).await?;
-    let revision = symbol["revision"].as_str().ok_or("symbol revision")?;
+    let mut request = crate::workspace_client::symbol_request(id)?;
+    request["page"] = json!(1);
+    request["max_results"] = json!(1);
+    let result = harness::proxied_result(client, "symbols", &request).await?;
+    let root = result.structured_content.ok_or("structured symbols")?;
+    let symbol = &root["symbols"][0];
+    let revision = root["revision"].as_str().ok_or("symbol revision")?;
     assert_eq!(
         symbol["pagination"],
         json!({"page":1,"pages":1,"max_results":1,"total":1})
     );
     assert!(
-        symbol["symbol"]["kinds"]
+        symbol["candidates"][0]["symbol"]["kinds"]
             .as_array()
             .ok_or("symbol kinds")?
             .contains(&json!("member"))
     );
+    let public_id = request["fqdn"].clone();
     let query = format!(
         "SELECT ?kind {{ ?element a :SyntaxElement; :of <{id}>; :index 0; :kind ?kind }} ORDER BY ?kind"
     );
@@ -331,8 +290,8 @@ async fn declaration_pages(
     for (tool, request, field) in [
         (
             "symbols",
-            json!({"fqdn":id,"revision":revision,"page":2,"max_results":1}),
-            "declarations",
+            json!({"fqdn":public_id,"revision":revision,"page":2,"max_results":1}),
+            "candidates",
         ),
         (
             "search",
@@ -340,7 +299,13 @@ async fn declaration_pages(
             "bindings",
         ),
     ] {
-        let answer = proxied_call(client, tool, &request).await?;
+        let result = harness::proxied_result(client, tool, &request).await?;
+        let root = result.structured_content.ok_or("structured page")?;
+        let answer = if tool == "symbols" {
+            &root["symbols"][0]
+        } else {
+            &root
+        };
         let rows = if tool == "search" {
             &answer["answer"][field]
         } else {
@@ -351,7 +316,7 @@ async fn declaration_pages(
             answer["pagination"],
             json!({"page":2,"pages":1,"max_results":1,"total":1})
         );
-        assert_eq!(answer["revision"], revision);
+        assert_eq!(root["revision"], revision);
     }
 
     Ok(())

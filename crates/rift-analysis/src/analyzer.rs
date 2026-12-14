@@ -37,12 +37,11 @@ use rift_protocol::documentation::{
 };
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::index::{
-    PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning, PackageCoverage, PackageDocument,
-    PackageDocumentKind, PackageOccurrence, PackagePublication, PackageSourceUnit, PackageSymbol,
+    PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning, PackageDocument, PackageDocumentKind,
+    PackageOccurrence, PackagePublication, PackageSourceUnit, PackageSymbol,
 };
-use rift_protocol::producer::{FactCoverage, FactKind};
 use rift_protocol::read::{
-    Digest, EdgeKind, ExactKind, Language, ProjectPath, SourceLocationKind, SourceUnitId, Symbol,
+    Digest, EdgeKind, ExactKind, Language, ProjectPath, SourceAddress, SourceLocationKind, Symbol,
     SymbolKind, SymbolOrigin, TextRange,
 };
 use rift_syntax::{
@@ -72,25 +71,9 @@ mod publication_tests;
 
 #[cfg(test)]
 mod retained_tests;
-mod rust_lsp_declarations;
-mod rust_lsp_macro_items;
-pub use rust_lsp_macro_items::{
-    RustLspForeignDeclarationFile, RustLspForeignDeclarationRole, RustLspMacroAdmission,
-    RustLspMacroConstantFile, RustLspMacroDefinition, RustLspMacroDependency, RustLspMacroFile,
-    RustLspMacroItems, RustLspMacroSite, RustLspTraitMethodFile,
-};
-mod rust_lsp_macro_references;
-pub use rust_lsp_macro_references::{RustLspMacroReference, RustLspMacroReferenceEdges};
-mod rust_lsp_operators;
 
 use join::ModuleRole;
 pub use join::StubForm;
-pub use rust_lsp_declarations::{
-    RustLspDeclaration, RustLspDeclarationAdmission, RustLspDeclarationFile,
-};
-pub use rust_lsp_operators::{
-    RustLspOperatorDefinition, RustLspOperatorEdges, RustLspOperatorSite,
-};
 
 pub(super) fn package_label(owner: &SymbolNamespace) -> String {
     match owner {
@@ -143,9 +126,9 @@ impl AnalyzedFile {
             captured: None,
             replay_facts: None,
             replay_content: None,
-            replay_key: None,
             replay_placement: None,
             placement: &self.placement,
+            identity: self.file.digest(),
         }
     }
 
@@ -301,6 +284,7 @@ fn analyzed_file(
     let source = crate::PackageSyntaxSource::new(
         file,
         input.namespace(),
+        input.release_version(),
         input.language(),
         input.limits().syntax(),
     );
@@ -323,8 +307,8 @@ fn analyzed_file(
             rift_syntax::SyntaxSource {
                 path: file.path(),
                 text: file.text(),
+                identity: Some(source.identity().source_identity),
             },
-            None,
             input.limits().syntax(),
             document,
         )?;
@@ -337,11 +321,7 @@ fn analyzed_file(
     let parsed = IndexedFile::new_with_shared_syntax(
         file.path().clone(),
         file.text().to_owned().into(),
-        source
-            .identity()
-            .source_digest
-            .or_else(|| facts.source_digest().copied())
-            .ok_or_else(|| errors::analysis::package_input_identity_invalid().error())?,
+        source.identity().source_identity,
         false,
         facts,
     );
@@ -476,14 +456,13 @@ impl PackageAnalyzer {
             .files()
             .iter()
             .chain(input.context_sources())
-            .copied()
+            .map(|source| source.with_identity(input.source_identity(*source)))
             .collect::<Vec<_>>();
         let context = crate::FrameworkContext::resolve(
             &sources,
             input.frameworks(),
             input.limits().syntax(),
             &|| false,
-            &|_| None,
         )?;
         let mut warnings = context.warnings().to_vec();
         let mut syntax_work = crate::PackageSyntaxWork {
@@ -1322,6 +1301,7 @@ fn place_namespace(
             path: held.file.path(),
             source: held.file.source(),
             syntax: held.file.syntax(),
+            identity: held.file.digest(),
         })
         .collect::<Vec<_>>();
     let mut namespace = module::prepare(input, &selected);
@@ -1501,12 +1481,11 @@ fn place_rust_library_root(held: &mut AnalyzedFile, root: &SymbolFqdn) {
     let [name] = qualified_path.as_slice() else {
         return;
     };
-    let source = held.file.source();
     let Some(syntax) = held
         .file
         .syntax()
         .clone()
-        .with_rust_library_root(name, source)
+        .with_rust_library_root(name, held.file.syntax_source())
     else {
         return;
     };
@@ -1521,10 +1500,10 @@ fn place_rust_module_source(held: &mut AnalyzedFile, module: &SymbolFqdn) {
     let Some(name) = qualified_path.last() else {
         return;
     };
-    held.rust_module_source =
-        held.file
-            .syntax()
-            .rust_module_source(name, held.file.path(), held.file.source());
+    held.rust_module_source = held
+        .file
+        .syntax()
+        .rust_module_source(name, held.file.syntax_source());
 }
 
 /// Renders the canonical publication over the analyzed files.
@@ -1565,7 +1544,7 @@ fn publish(
     let retained_syntax_complete = records.retained_syntax(analyzed);
     records.edges(package, semantics, analyzed, limits.edges_max())?;
     let revision = input.release()?;
-    records.static_occurrences(semantics, analyzed, &revision, limits.edges_max());
+    records.static_occurrences(semantics, analyzed, &revision);
     let (documentation, notebook_cells) = package_documentation(
         package,
         input.language(),
@@ -1597,7 +1576,7 @@ fn publish(
             u64::try_from(limit).unwrap_or(u64::MAX),
         ));
     }
-    let coverage = publication_coverage(
+    log_publication_gaps(
         analyzed,
         &records,
         unresolved_exports,
@@ -1626,7 +1605,6 @@ fn publish(
             revision,
             source_digest,
             units: records.units,
-            coverage,
             objects: records.objects,
             declarations: records.declarations,
             edges: records.edges,
@@ -1684,12 +1662,12 @@ fn retained_declaration_ranges(source: &str, symbol: &rift_syntax::SyntaxSymbol)
             })
 }
 
-fn publication_coverage(
+fn log_publication_gaps(
     analyzed: &[AnalyzedFile],
     records: &Records,
     unresolved_exports: bool,
     retained_syntax_complete: bool,
-) -> Vec<PackageCoverage> {
+) {
     let languages = analyzed
         .iter()
         .map(|held| {
@@ -1700,54 +1678,41 @@ fn publication_coverage(
     let units = records
         .units
         .iter()
-        .map(|unit| (&unit.unit.0, unit.source_complete))
+        .map(|unit| (&unit.unit, unit.source_complete))
         .collect::<BTreeMap<_, _>>();
-    languages
-        .into_values()
-        .map(|language| {
-            let selected = analyzed
+    for language in languages.into_values() {
+        let selected = analyzed
+            .iter()
+            .filter(|held| held.file.syntax().language() == &language);
+        let mut inventory_complete = true;
+        let mut syntax_complete = true;
+        for held in selected {
+            inventory_complete &= units.get(&held.placement.unit().address()) == Some(&true);
+            inventory_complete &=
+                held.file.syntax().left_out_declaration_count() == 0 || retained_syntax_complete;
+            syntax_complete &= held.file.syntax().declaration_syntax_complete()
+                && held.file.syntax().left_out_declaration_count() == 0;
+        }
+        let identity_complete = !records.symbols_truncated
+            && !records.identity_incomplete
+            && records
+                .objects
                 .iter()
-                .filter(|held| held.file.syntax().language() == &language);
-            let mut inventory_complete = true;
-            let mut syntax_complete = true;
-            for held in selected {
-                inventory_complete &= units.get(&held.placement.unit().to_string()) == Some(&true);
-                inventory_complete &= held.file.syntax().left_out_declaration_count() == 0
-                    || retained_syntax_complete;
-                syntax_complete &= held.file.syntax().declaration_syntax_complete()
-                    && held.file.syntax().left_out_declaration_count() == 0;
-            }
-            let mut facts = vec![FactCoverage {
-                kind: FactKind::Edges,
-                producer: None,
-            }];
-            if records
-                .occurrence_languages
-                .contains(&language.identity_segment())
-            {
-                facts.push(FactCoverage {
-                    kind: FactKind::Occurrences,
-                    producer: None,
-                });
-            }
-            PackageCoverage {
-                facts,
+                .filter(|object| object.language == language)
+                .all(|object| object.fqdn.is_some())
+            && syntax_complete
+            && !unresolved_exports;
+        if !inventory_complete || !identity_complete {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "package.publish",
+                language = %language.name,
                 inventory_complete,
-                identity_complete: !records.symbols_truncated
-                    && !records.identity_incomplete
-                    && records
-                        .objects
-                        .iter()
-                        .filter(|object| object.language == language)
-                        .all(|object| object.fqdn.is_some())
-                    && syntax_complete
-                    && !unresolved_exports,
-                language,
-                applicability_complete: false,
-                edges: Vec::new(),
-            }
-        })
-        .collect::<Vec<_>>()
+                identity_complete,
+                "package analysis left source or identity facts unresolved"
+            );
+        }
+    }
 }
 
 fn package_documentation(
@@ -1923,7 +1888,7 @@ fn add_notebook_document(
     package_language: &Language,
     held: &AnalyzedFile,
     cell: &crate::documentation::notebook::NotebookCellContent,
-    unit: &SourceUnitId,
+    unit: &SourceAddress,
     document_id: String,
     records: &mut Records,
 ) -> Result<(), RiftError> {
@@ -2002,7 +1967,10 @@ fn package_file_input<'source>(
         cell: None,
     };
     let text = held.file.source();
-    let source = documentation_source(identity, text, origin, format, None, Vec::new());
+    let mut source = documentation_source(identity, text, origin, format, None, Vec::new());
+    let digest = crate::documentation::file_identity_digest(held.file.digest());
+    source.revision = digest.clone();
+    source.content_digest = digest;
     let mut input = DocumentationInput::new(source, text)?;
     if matches!(
         format,
@@ -2012,7 +1980,7 @@ fn package_file_input<'source>(
     }
     if u64::try_from(text.len()).unwrap_or(u64::MAX) <= retained_bytes_max && !text.is_empty() {
         input = input.with_chunks(vec![DocumentationChunk {
-            identity: unit.0,
+            identity: unit.to_string(),
             range: TextRange {
                 start: 0,
                 end: u64::try_from(text.len()).unwrap_or(u64::MAX),
@@ -2091,7 +2059,7 @@ fn append_attached_comment<'source>(
         cell: None,
     };
     let source_bytes = u64::try_from(source_text.len()).unwrap_or(u64::MAX);
-    let source = documentation_source(
+    let mut source = documentation_source(
         identity.clone(),
         source_text,
         origin,
@@ -2099,6 +2067,9 @@ fn append_attached_comment<'source>(
         Some(held.file.syntax().language().clone()),
         Vec::new(),
     );
+    let digest = crate::documentation::file_identity_digest(held.file.digest());
+    source.revision = digest.clone();
+    source.content_digest = digest;
     let mut input = match DocumentationInput::new(source, source_text)
         .and_then(|input| input.with_indexed_syntax(held.file.path(), held.file.syntax_facts()))
     {
@@ -2110,7 +2081,7 @@ fn append_attached_comment<'source>(
     };
     if source_bytes <= inputs.retained_bytes_max && !source_text.is_empty() {
         input = match input.with_chunks(vec![DocumentationChunk {
-            identity: unit.0,
+            identity: unit.to_string(),
             range: TextRange {
                 start: 0,
                 end: u64::try_from(source_text.len()).unwrap_or(u64::MAX),
@@ -2159,7 +2130,7 @@ fn package_declarations<'declaration>(
         let facts = bindings
             .get(&(
                 declaration.symbol.as_str(),
-                declaration.unit.0.clone(),
+                declaration.unit.to_string(),
                 declaration.range.start,
                 declaration.range.end,
             ))
@@ -2283,7 +2254,6 @@ struct Records {
     declarations: Vec<PackageSymbol>,
     edges: Vec<rift_protocol::index::StoredEdge>,
     occurrences: Vec<PackageOccurrence>,
-    occurrence_languages: BTreeSet<String>,
     documents: Vec<PackageDocument>,
     warnings: Vec<PackageAnalysisWarning>,
     symbols_truncated: bool,
@@ -2350,18 +2320,17 @@ fn javascript_declaration_scopes(syntax: &SyntaxFacts) -> Option<crate::Enclosin
 
 impl Records {
     fn sort_publication(&mut self) {
-        self.units
-            .sort_by(|left, right| left.unit.0.cmp(&right.unit.0));
+        self.units.sort_by(|left, right| left.unit.cmp(&right.unit));
         self.declarations.sort_by(|left, right| {
             (
                 &left.symbol.as_str().to_owned(),
-                &left.unit.0,
+                left.unit.as_str(),
                 left.range.start,
                 left.range.end,
             )
                 .cmp(&(
                     &right.symbol.as_str().to_owned(),
-                    &right.unit.0,
+                    right.unit.as_str(),
                     right.range.start,
                     right.range.end,
                 ))
@@ -2377,28 +2346,27 @@ impl Records {
         semantics: &WorkspaceSemantics,
         analyzed: &[AnalyzedFile],
         revision: &rift_protocol::revision::Revision,
-        limit: usize,
     ) {
         let sources = self
             .units
             .iter()
-            .map(|unit| (unit.unit.as_str(), (unit.source.as_str(), &unit.language)))
+            .map(|unit| (unit.unit.as_str(), unit.source.as_str()))
             .collect::<BTreeMap<_, _>>();
-        let witnesses = analyzed
+        let digests = analyzed
             .iter()
-            .filter_map(|held| Some((held.placement.unit(), *held.file.syntax().source_digest()?)))
+            .map(|held| (held.placement.unit(), held.file.digest()))
             .collect::<BTreeMap<_, _>>();
         let mut occurrences = BTreeMap::new();
         for occurrence in semantics.static_occurrences() {
             let rift_provider::NormalizedTarget::Symbol(target) = &occurrence.target else {
                 continue;
             };
-            let unit = occurrence.binding.unit().to_string();
-            if witnesses.get(occurrence.binding.unit()) != Some(&occurrence.source_digest) {
+            let unit = occurrence.binding.unit().address();
+            if digests.get(occurrence.binding.unit()) != Some(&occurrence.source_identity) {
                 continue;
             }
             let range = occurrence.callee_range;
-            let Some((source, language)) = sources.get(unit.as_str()) else {
+            let Some(source) = sources.get(unit.as_str()) else {
                 continue;
             };
             let bytes = usize::try_from(range.start)
@@ -2409,11 +2377,6 @@ impl Records {
                 continue;
             }
             let key = (unit, range.start, range.end, target);
-            if occurrences.len() == limit && !occurrences.contains_key(&key) {
-                break;
-            }
-            self.occurrence_languages
-                .insert(language.identity_segment());
             let contribution = occurrence.target_binding.as_ref();
             let held = occurrences.entry(key).or_insert(contribution);
             if held.is_none() {
@@ -2429,7 +2392,7 @@ impl Records {
                         .answers_for_symbol(symbol)
                         .then(|| revision.clone()),
                     symbol: symbol.clone(),
-                    unit: SourceUnitId(unit),
+                    unit,
                     range: TextRange { start, end },
                     producer: None,
                 },
@@ -2490,14 +2453,14 @@ impl Records {
         &mut self,
         package: &SymbolNamespace,
         language: &Language,
-        unit: &SourceUnitId,
+        unit: &SourceAddress,
         path: &ProjectPath,
         retained: RetainedSource,
         content_digest: Digest,
     ) -> Result<(), RiftError> {
         let name = file_name(path);
         let document = PackageDocument {
-            identity: unit.0.clone(),
+            identity: unit.to_string(),
             kind: PackageDocumentKind::File,
             unit: unit.clone(),
             language: language.clone(),
@@ -2535,7 +2498,7 @@ impl Records {
         let units = self
             .units
             .iter()
-            .map(|unit| (unit.unit.0.clone(), unit.source_complete))
+            .map(|unit| (unit.unit.to_string(), unit.source_complete))
             .collect::<BTreeMap<_, _>>();
         let mut modules = BTreeMap::new();
         let sources = analyzed
@@ -2602,9 +2565,9 @@ impl Records {
                         .ok()
                         .zip(usize::try_from(span.range.end).ok())
                         .filter(|(start, end)| start <= end)
-                        .and_then(|(start, end)| sources.get(&span.unit.0)?.get(start..end))
+                        .and_then(|(start, end)| sources.get(span.unit.as_str())?.get(start..end))
                         .is_some();
-                    if !units.contains_key(&span.unit.0) {
+                    if !units.contains_key(span.unit.as_str()) {
                         self.identity_incomplete = true;
                         continue;
                     }
@@ -2905,9 +2868,9 @@ impl Records {
                     .ok()
                     .zip(usize::try_from(span.range.end).ok())
                     .filter(|(start, end)| start < end)
-                    .and_then(|(start, end)| sources.get(&span.unit.0)?.get(start..end))
+                    .and_then(|(start, end)| sources.get(span.unit.as_str())?.get(start..end))
                     .is_some();
-                if !units.contains_key(&span.unit.0) {
+                if !units.contains_key(span.unit.as_str()) {
                     self.identity_incomplete = true;
                     continue;
                 }
@@ -2964,7 +2927,7 @@ impl Records {
         let admitted = self
             .units
             .iter()
-            .map(|unit| unit.unit.0.clone())
+            .map(|unit| unit.unit.to_string())
             .collect::<BTreeSet<_>>();
         for record in semantics.graph().records() {
             if record
@@ -3053,13 +3016,13 @@ impl Records {
         let admitted = self
             .units
             .iter()
-            .map(|unit| unit.unit.0.clone())
+            .map(|unit| unit.unit.to_string())
             .collect::<BTreeSet<_>>();
         for held in analyzed {
             let unit = wire_unit(held.placement.unit());
             complete &= held.file.syntax().left_out_declaration_count()
                 == held.file.syntax().left_out_symbols().len();
-            if !admitted.contains(&unit.0) {
+            if !admitted.contains(unit.as_str()) {
                 complete = false;
                 continue;
             }
@@ -3497,8 +3460,8 @@ fn file_digest(digest: crate::FileDigest) -> Digest {
     digest.wire()
 }
 
-fn wire_unit(unit: &CoreSourceUnitId) -> SourceUnitId {
-    SourceUnitId(unit.to_string())
+fn wire_unit(unit: &CoreSourceUnitId) -> SourceAddress {
+    unit.address()
 }
 
 fn wire_path(path: &CoreProjectPath) -> ProjectPath {
@@ -3513,16 +3476,14 @@ fn parsed_file(
     package_language: &Language,
     syntax_limits: rift_syntax::SyntaxLimits,
 ) -> Result<IndexedFile, RiftError> {
+    let source =
+        crate::PackageSyntaxSource::new(file, package, "", package_language, syntax_limits);
     Ok(IndexedFile::new_with_shared_syntax(
         file.path().clone(),
         file.text().to_owned().into(),
-        crate::FileDigest::of(file.text().as_bytes()),
+        source.identity().source_identity,
         false,
-        std::sync::Arc::clone(
-            crate::PackageSyntaxSource::new(file, package, package_language, syntax_limits)
-                .parse()?
-                .facts(),
-        ),
+        std::sync::Arc::clone(source.parse()?.facts()),
     ))
 }
 
@@ -3562,16 +3523,7 @@ fn placement_of(
                 .error()
         })?,
     };
-    let address = unit.to_string();
-    let identity_path = address
-        .strip_prefix("rift://source/")
-        .ok_or_else(|| {
-            errors::analysis::package_identity_invalid()
-                .package(package_label(package))
-                .path(Path::new(path.as_str()))
-                .error()
-        })?
-        .to_owned();
+    let identity_path = unit.identity_path();
     Ok(DocumentPlacement::new(
         file.origin().unwrap_or(origin).clone(),
         unit,
@@ -4501,7 +4453,7 @@ mod tests {
                     .expect("release analysis");
                 assert!(publication.publication().declarations.iter().any(|row| {
                     row.symbol.as_str().ends_with("/chosen#serve")
-                        && row.unit.as_str().ends_with("/src/chosen.rs")
+                        && row.unit.as_str().ends_with("src/chosen.rs")
                 }));
             } else {
                 assert!(selected.is_err(), "manifest release differs from the owner");
@@ -4529,7 +4481,7 @@ mod tests {
         let source = "def exit(status: int) -> None: ...\n";
         let readme = "# Runtime\n\nExact selected runtime documentation.\n";
         let files = [
-            PackageSource::new(&path, source).with_file_digest(crate::test_capture::digest(source)),
+            PackageSource::new(&path, source).with_identity(crate::test_capture::digest(source)),
             PackageSource::new(&readme_path, readme),
         ];
         let input = ExactPackageInput::new(
@@ -4548,7 +4500,8 @@ mod tests {
         assert_eq!(publication.namespace, owner);
         assert_eq!(publication.units.len(), 2);
         assert!(publication.units.iter().any(|unit| {
-            unit.unit.as_str() == "rift://source/stdlib/cpython/~/sys/__init__.pyi"
+            unit.unit.as_str()
+                == "rift://source?namespace=stdlib&runtime=cpython&path=sys/__init__.pyi"
         }));
         assert!(!publication.objects.is_empty());
         assert!(publication.objects.iter().all(|object| {
@@ -4566,7 +4519,7 @@ mod tests {
                 && source.origin.runtime.as_ref() == Some(&runtime)
                 && matches!(&source.identity.source,
                     DocumentationSourceIdentity::Package { unit }
-                    if unit.as_str() == "rift://source/stdlib/cpython/~/README.md")
+                    if unit.as_str() == "rift://source?namespace=stdlib&runtime=cpython&path=README.md")
         }));
     }
 
@@ -4649,29 +4602,20 @@ mod tests {
         });
         let files = vec![("pkg/a.py", source.as_str()), ("pkg/b.py", source.as_str())];
         let raised = rift_syntax::SyntaxLimits::new(8 << 20, 4_000_000, 512).expect("bounds");
-        let mut parsed: Option<crate::PackageSyntax> = None;
         let mut provider_calls = 0;
-        let mut reused_files = 0;
         let result = super::fixture::package_result_with_syntax(
             ShippedLanguage::Python,
             files,
             Some(raised),
             None,
             |source| {
-                if let Some(syntax) = &parsed {
-                    assert!(source.accepts(syntax));
-                    reused_files += 1;
-                    return Some(syntax.clone());
-                }
                 let syntax = source.parse().expect("fixture syntax");
                 assert_eq!(syntax.facts().symbols().len(), per_file + 1);
                 provider_calls += 1;
-                parsed = Some(syntax.clone());
                 Some(syntax)
             },
         );
-        assert_eq!(provider_calls, 1);
-        assert_eq!(reused_files, 1);
+        assert_eq!(provider_calls, 2);
         let Err(error) = result else {
             panic!("a package past the declaration bound must be refused");
         };
@@ -4790,7 +4734,7 @@ mod tests {
         );
         assert_eq!(
             document_identities(&publication, PackageDocumentKind::File),
-            ["rift://source/cargo/beacon/~/src/lib.rs"]
+            ["rift://source?namespace=cargo&package=beacon&path=src/lib.rs"]
         );
         assert_eq!(
             publication.revision.to_string(),
@@ -4934,7 +4878,7 @@ mod tests {
         );
         assert_eq!(
             block.chunks[0].identity,
-            "rift://source/cargo/beacon/~/src/lib.rs"
+            "rift://source?namespace=cargo&package=beacon&path=src/lib.rs"
         );
     }
 
@@ -5141,6 +5085,7 @@ class Service {
                     rift_syntax::SyntaxSource {
                         path: &path,
                         text: source,
+                        identity: None,
                     },
                     SyntaxLimits::default(),
                 )
@@ -5562,7 +5507,7 @@ class _Hidden(_Alone):
             changed_documents,
             [
                 "rift://symbol/cargo/beacon/~/rust/beacon/a#alpha",
-                "rift://source/cargo/beacon/~/src/a.rs",
+                "rift://source?namespace=cargo&package=beacon&path=src/a.rs",
             ],
             "the changed declaration's own document and its file's document move"
         );
@@ -5706,7 +5651,7 @@ class _Hidden(_Alone):
         assert_eq!(cells.len(), 2, "{cells:?}");
         assert_eq!(cells[0].unit, cells[1].unit);
         assert_ne!(cells[0].identity, cells[1].identity);
-        assert!(cells.iter().all(|cell| cell.identity != cell.unit.0));
+        assert!(cells.iter().all(|cell| cell.identity != cell.unit.as_str()));
 
         let artifact = rift_core::package_records::encode_package_publication(&publication)
             .expect("notebook cells encode");
@@ -5736,23 +5681,22 @@ class _Hidden(_Alone):
             publication
                 .documents
                 .iter()
-                .all(|document| !document.unit.0.ends_with("/notebooks/broken.ipynb"))
+                .all(|document| !document.unit.as_str().ends_with("notebooks/broken.ipynb"))
         );
-        assert!(documentation.coverage.selected >= 3);
-        assert_eq!(documentation.coverage.omitted, 1);
         assert!(documentation.sources.iter().any(|source| {
             matches!(
                 &source.identity.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("/README.md")
+                    if unit.as_str().ends_with("README.md")
             )
         }));
         assert!(documentation.blocks.iter().any(|block| {
             block.source.source
                 == DocumentationSourceIdentity::Package {
-                    unit: rift_protocol::read::SourceUnitId(
-                        "rift://source/cargo/beacon/~/README.md".to_owned(),
-                    ),
+                    unit: rift_protocol::read::SourceAddress::parse(
+                        "rift://source?namespace=cargo&package=beacon&path=README.md",
+                    )
+                    .expect("source address"),
                 }
         }));
         assert!(
@@ -5768,7 +5712,7 @@ class _Hidden(_Alone):
                 && matches!(
                     &warning.source.source,
                     DocumentationSourceIdentity::Package { unit }
-                        if unit.0.ends_with("/notebooks/broken.ipynb")
+                        if unit.as_str().ends_with("notebooks/broken.ipynb")
                 )
         }));
     }
@@ -5800,14 +5744,14 @@ class _Hidden(_Alone):
         let files = [
             PackageSource::new(&readme_path, readme),
             PackageSource::new(&notebook_path, notebook)
-                .with_file_digest(crate::test_capture::digest(notebook)),
+                .with_identity(crate::test_capture::digest(notebook)),
         ];
         let unit = rift_core::SourceUnitId::for_package(&package, &notebook_path)
             .expect("package source unit accepts exact package name and path");
         assert_eq!(
             unit.to_string(),
             format!(
-                "rift://source/cargo/{}/~/notebooks/{}guide.ipynb",
+                "rift://source?namespace=cargo&package={}&path=notebooks/{}guide.ipynb",
                 package.name,
                 "%25".repeat(percent_bytes)
             )
@@ -5825,7 +5769,7 @@ class _Hidden(_Alone):
         let publication = analysis.publication();
         let notebook_source = DocumentationContentIdentity {
             source: DocumentationSourceIdentity::Package {
-                unit: rift_protocol::read::SourceUnitId(unit.to_string()),
+                unit: unit.address(),
             },
             cell: Some(rift_protocol::documentation::NotebookCell {
                 identity: rift_protocol::documentation::NotebookCellIdentity::Authored {
@@ -5835,14 +5779,11 @@ class _Hidden(_Alone):
             }),
         };
 
-        assert_eq!(publication.documentation.coverage.selected, 2);
-        assert_eq!(publication.documentation.coverage.parsed, 1);
-        assert_eq!(publication.documentation.coverage.omitted, 1);
         assert!(publication.documentation.blocks.iter().any(|block| {
             matches!(
                 &block.source.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("/README.md")
+                    if unit.as_str().ends_with("README.md")
             )
         }));
         assert!(
@@ -5856,7 +5797,7 @@ class _Hidden(_Alone):
             publication
                 .documents
                 .iter()
-                .all(|document| document.unit.0 != unit.to_string())
+                .all(|document| document.unit.as_str() != unit.to_string())
         );
         assert!(publication.documentation.warnings.iter().any(|warning| {
             warning.source == notebook_source
@@ -5881,18 +5822,17 @@ class _Hidden(_Alone):
         );
         let documentation = &publication.documentation;
 
-        let paths: std::collections::BTreeSet<_> = documentation
+        let units: Vec<_> = documentation
             .sources
             .iter()
             .map(|source| match &source.identity.source {
-                DocumentationSourceIdentity::Package { unit } => {
-                    unit.0.rsplit('/').next().expect("file name")
-                }
+                DocumentationSourceIdentity::Package { unit } => unit.as_str(),
                 DocumentationSourceIdentity::Project { .. } => panic!("package source"),
             })
             .collect();
-        assert_eq!(paths, ["README.md", "large.txt"].into());
-        assert_eq!(documentation.coverage.parsed, 2);
+        assert_eq!(units.len(), 2);
+        assert!(units.iter().any(|unit| unit.ends_with("README.md")));
+        assert!(units.iter().any(|unit| unit.ends_with("docs/large.txt")));
     }
 
     #[test]
@@ -5922,46 +5862,45 @@ class _Hidden(_Alone):
         .expect("captured bounded library root");
         let publication = analysis.publication();
         let documentation = &publication.documentation;
-        let markdown_unit = format!("rift://source/cargo/beacon/~/{markdown_path}");
-        let rst_unit = format!("rift://source/cargo/beacon/~/{rst_path}");
-        let attached_unit = format!("rift://source/cargo/beacon/~/{attached_path}");
+        let markdown_unit =
+            format!("rift://source?namespace=cargo&package=beacon&path={markdown_path}");
+        let rst_unit = format!("rift://source?namespace=cargo&package=beacon&path={rst_path}");
+        let attached_unit =
+            format!("rift://source?namespace=cargo&package=beacon&path={attached_path}");
 
-        assert_eq!(documentation.coverage.selected, 3);
-        assert_eq!(documentation.coverage.parsed, 3);
-        assert_eq!(documentation.coverage.omitted, 0);
         assert!(documentation.sources.iter().any(|source| {
             matches!(
                 &source.identity.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0 == markdown_unit
+                    if unit.as_str() == markdown_unit
             )
         }));
         assert!(documentation.sources.iter().any(|source| {
             matches!(
                 &source.identity.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0 == rst_unit
+                    if unit.as_str() == rst_unit
             )
         }));
         assert!(documentation.sources.iter().any(|source| {
             matches!(
                 &source.identity.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0 == attached_unit
+                    if unit.as_str() == attached_unit
             )
         }));
         assert!(documentation.blocks.iter().any(|block| {
             matches!(
                 &block.source.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("README.md")
+                    if unit.as_str().ends_with("README.md")
             )
         }));
         assert!(documentation.blocks.iter().any(|block| {
             matches!(
                 &block.source.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("guide.rst")
+                    if unit.as_str().ends_with("guide.rst")
             )
         }));
         assert!(documentation.blocks.iter().any(|block| {
@@ -5969,7 +5908,7 @@ class _Hidden(_Alone):
                 && matches!(
                     &block.source.source,
                     DocumentationSourceIdentity::Package { unit }
-                        if unit.0 == attached_unit
+                        if unit.as_str() == attached_unit
                 )
         }));
     }

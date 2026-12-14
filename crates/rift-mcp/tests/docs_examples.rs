@@ -166,13 +166,13 @@ ORDER BY ?caller"#,
     ),
     (
         "changes",
-        r#"SELECT ?symbol ?kind ?base_path ?head_path {
+        r#"SELECT ?symbol ?kind ?before ?after {
   SERVICE :search {
-    ?hit :change '{"base":"baseline","head":"HEAD"}'^^rdf:JSON;
+    ?hit :change '{"from": {"revision": "baseline"},"to": {"revision": "HEAD"}}'^^rdf:JSON;
          :symbol ?symbol; :change ?change .
     ?change :kind ?kind .
-    OPTIONAL { ?change :base_path ?base_path }
-    OPTIONAL { ?change :head_path ?head_path }
+    OPTIONAL { ?change :before ?b . ?b :source ?before }
+    OPTIONAL { ?change :after ?a . ?a :source ?after }
   }
 }
 ORDER BY ?symbol ?kind"#,

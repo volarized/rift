@@ -272,7 +272,7 @@ pub(crate) fn typeshed_stdlib_unit(
     owner: &rift_protocol::identity::SymbolAddressNamespace,
     language: &Language,
 ) -> bool {
-    rift_protocol::source_bytes::is_runtime_stub_source(&unit.to_string(), owner, language)
+    rift_protocol::source_bytes::is_runtime_stub_source(&unit.address(), owner, language)
 }
 
 /// Whether `origin` names `owner` at the answered release `version`.
@@ -350,7 +350,7 @@ fn valid_documentation(
                     else {
                         return false;
                     };
-                    rift_core::SourceUnitId::parse(&unit.0)
+                    rift_core::SourceUnitId::from_address(unit)
                         .is_ok_and(|unit| unit.source_owner() == Some(&namespace))
                 };
             context.references.iter().all(|reference| {

@@ -614,7 +614,7 @@ fn assert_root_declaration(
         .iter()
         .find(|declaration| declaration.symbol.as_str() == ROOT)
         .expect("physical library root");
-    assert_eq!(declaration.unit.0, unit.to_string());
+    assert_eq!(declaration.unit.as_str(), unit.to_string());
     assert_eq!(
         declaration.range,
         TextRange {
@@ -669,7 +669,7 @@ fn library_root_publishes_stored_external_import_and_preserves_authored_rows() {
     assert_eq!(external.provider, EdgeProvider::Static);
     assert_eq!(external.derivation, EdgeDerivation::Syntax);
     let occurrence = external.occurrence.as_ref().expect("written import span");
-    assert_eq!(occurrence.unit.0, unit.to_string());
+    assert_eq!(occurrence.unit.as_str(), unit.to_string());
     assert_eq!(occurrence.range, TextRange { start: 10, end: 25 });
     let captured = semantics.edges().outgoing(&module);
     assert!(captured.iter().any(|edge| &edge.to_protocol() == external));
@@ -707,7 +707,7 @@ fn library_root_publishes_stored_external_import_and_preserves_authored_rows() {
             && edge.to.as_str() == "rift://symbol/stdlib/rust/~/rust/std/fmt#Write"
             && edge.kinds == [EdgeKind::Imports]
             && edge.occurrence.as_ref().is_some_and(|span| {
-                span.unit.0 == sibling.placement().unit().to_string()
+                span.unit.as_str() == sibling.placement().unit().to_string()
                     && span.range == TextRange { start: 4, end: 19 }
             })
     }));
@@ -864,7 +864,7 @@ fn named_macro_imports_keep_the_written_path_and_defining_module() {
         MANIFEST,
     );
     let publication = analysis.publication();
-    let path_for = |unit: &rift_protocol::read::SourceUnitId| {
+    let path_for = |unit: &rift_protocol::read::SourceAddress| {
         publication
             .units
             .iter()
@@ -977,7 +977,7 @@ path='sources/library.rs'
         .expect("selected library");
     assert!(publication.declarations.iter().any(|row| {
         row.symbol.as_str() == ROOT
-            && row.unit.0 == root.placement().unit().to_string()
+            && row.unit.as_str() == root.placement().unit().to_string()
             && row.range
                 == (TextRange {
                     start: 0,
@@ -993,7 +993,7 @@ path='sources/library.rs'
                 && edge.to.as_str() == target
                 && edge.kinds == [EdgeKind::Contains]
                 && edge.occurrence.as_ref().is_some_and(|span| {
-                    span.unit.0 == root.placement().unit().to_string()
+                    span.unit.as_str() == root.placement().unit().to_string()
                         && span.range == TextRange { start, end }
                 })
         }));
@@ -1059,7 +1059,7 @@ pub fn run() { crate::leaf(); imported(); }
                 let occurrence = edge.occurrence.as_ref()?;
                 (edge.to.as_str() == ROOT
                     && edge.kinds == [EdgeKind::Reads]
-                    && occurrence.unit.0 == unit)
+                    && occurrence.unit.as_str() == unit)
                     .then_some(occurrence.range.clone())
             })
             .collect::<Vec<_>>();
@@ -1083,7 +1083,7 @@ pub fn run() { crate::leaf(); imported(); }
             || edge
                 .occurrence
                 .as_ref()
-                .is_none_or(|span| !span.unit.0.ends_with("/src/main.rs"))
+                .is_none_or(|span| !span.unit.as_str().ends_with("src/main.rs"))
     }));
 }
 
@@ -1283,7 +1283,7 @@ pub fn call() -> u8 { child::answer() }";
             .iter()
             .find(|row| {
                 row.symbol.as_str().ends_with("/child#answer")
-                    && row.unit.as_str().ends_with("/src/child.rs")
+                    && row.unit.as_str().ends_with("src/child.rs")
             })
             .expect("checked documentation attribute keeps the module path");
         assert!(publication.edges.iter().any(|edge| {
@@ -1385,7 +1385,7 @@ impl Holder { pub fn keep(&self) -> &Self { self } }
                 let span = edge.occurrence.as_ref()?;
                 (edge.to.as_str() == module
                     && edge.kinds.as_slice() == [EdgeKind::Reads]
-                    && span.unit.0 == unit)
+                    && span.unit.as_str() == unit)
                     .then_some(span.range.clone())
             })
             .collect::<Vec<_>>();
@@ -1411,7 +1411,7 @@ impl Holder { pub fn keep(&self) -> &Self { self } }
     assert!(!publication.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Reads]
             && edge.occurrence.as_ref().is_some_and(|span| {
-                span.unit.0.ends_with("/src/lib.rs") && span.range.start == outside
+                span.unit.as_str().ends_with("src/lib.rs") && span.range.start == outside
             })
     }));
 }

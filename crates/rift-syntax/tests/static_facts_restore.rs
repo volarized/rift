@@ -21,6 +21,7 @@ fn parsed(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
             SyntaxSource {
                 path: &ProjectPath::new("source").expect("fixture path"),
                 text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
             },
             SyntaxLimits::default(),
         )
@@ -41,7 +42,7 @@ fn parts(facts: &SyntaxFacts) -> SyntaxFactsParts {
         macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
         scope: facts.scope().map(<[_]>::to_vec),
         static_facts: facts.static_facts().cloned(),
-        source_digest: *facts.source_digest().expect("source witness"),
+        source_identity: *facts.source_identity().expect("source witness"),
     }
 }
 
@@ -53,8 +54,13 @@ fn restored(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
         .unwrap_or_else(|error| panic!("{shipped:?} restores {text:?}: {error}"));
     assert_eq!(&restored, document.facts(), "{shipped:?} {text:?}");
     let bytes = document.facts().encode().expect("captured bytes");
-    let decoded = SyntaxFacts::decode(text, SyntaxLimits::default(), &bytes)
-        .unwrap_or_else(|error| panic!("{shipped:?} decodes {text:?}: {error}"));
+    let decoded = SyntaxFacts::decode(
+        text,
+        rift_core::FileDigest::of(text.as_bytes()),
+        SyntaxLimits::default(),
+        &bytes,
+    )
+    .unwrap_or_else(|error| panic!("{shipped:?} decodes {text:?}: {error}"));
     assert_eq!(&decoded, document.facts(), "{shipped:?} {text:?}");
     document
 }
@@ -682,6 +688,7 @@ fn root_error_recovery_reads_past_braces_in_comments() {
     let source = SyntaxSource {
         path: &path,
         text: &text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
     };
     let provider = rift_syntax::registry::provider_for_extension("ts").expect("provider");
     let document = provider
@@ -707,7 +714,11 @@ fn root_error_recovery_reads_past_braces_in_comments() {
     }
     // A root error holding no inner error names no body to leave out.
     for text in [")", "( A :"] {
-        let unbalanced = SyntaxSource { path: &path, text };
+        let unbalanced = SyntaxSource {
+            path: &path,
+            text,
+            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+        };
         let document = provider
             .analyze(unbalanced, SyntaxLimits::DEFAULT)
             .expect("source facts");

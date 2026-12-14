@@ -29,7 +29,7 @@ pub fn content_owner_identity(
     let Some(_cell) = &identity.cell else {
         return Ok(match &identity.source {
             DocumentationSourceIdentity::Project { path } => path.0.clone(),
-            DocumentationSourceIdentity::Package { unit } => unit.0.clone(),
+            DocumentationSourceIdentity::Package { unit } => unit.to_string(),
         });
     };
     let serialized = canonical_json(identity).map_err(|error| {
@@ -80,6 +80,12 @@ pub fn content_digest(bytes: &[u8]) -> DocumentationDigest {
     DocumentationDigest(full)
 }
 
+/// Spells one file's identity key as the digest its documentation source records.
+#[must_use]
+pub fn file_identity_digest(identity: rift_core::FileDigest) -> DocumentationDigest {
+    DocumentationDigest(data_encoding::HEXLOWER.encode(identity.as_bytes()))
+}
+
 pub(super) fn canonical_digest(value: &impl Serialize) -> Result<DocumentationDigest, RiftError> {
     let encoded = canonical_json(value).map_err(|error| {
         errors::analysis::documentation_encoding_failed()
@@ -112,7 +118,7 @@ mod tests {
         DocumentationContentIdentity, DocumentationSourceIdentity, NotebookCell,
         NotebookCellIdentity, NotebookCellKind,
     };
-    use rift_protocol::read::{ProjectPath, SourceUnitId};
+    use rift_protocol::read::{ProjectPath, SourceAddress};
 
     use super::{content_digest, content_owner_identity};
 
@@ -131,14 +137,17 @@ mod tests {
     fn regular_content_owner_keeps_existing_identity() {
         let identity = DocumentationContentIdentity {
             source: DocumentationSourceIdentity::Package {
-                unit: SourceUnitId("rift://source/cargo/beacon/~/README.md".to_owned()),
+                unit: SourceAddress::parse(
+                    "rift://source?namespace=cargo&package=beacon&path=README.md",
+                )
+                .expect("source address"),
             },
             cell: None,
         };
 
         assert_eq!(
             content_owner_identity(&identity).expect("owner identity"),
-            "rift://source/cargo/beacon/~/README.md"
+            "rift://source?namespace=cargo&package=beacon&path=README.md"
         );
     }
 

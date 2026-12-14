@@ -3,11 +3,8 @@ use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult}
 
 #[derive(Debug, PartialEq, serde::Serialize)]
 pub(super) struct SyntaxPage {
-    pub fqdn: SymbolFqdn,
-    pub declarations: Vec<rift_protocol::contributions_read::ContributionDeclaration>,
-    pub pagination: Pagination,
-    pub revision: Revision,
-    pub warnings: Vec<ReadWarning>,
+    revision: Revision,
+    sources: Vec<rift_protocol::source_bytes::SourceRead>,
 }
 
 pub(super) fn read(
@@ -26,28 +23,26 @@ pub(super) fn read(
         binding: None,
         include: BTreeSet::default(),
     };
-    let SymbolCandidatesResult::Candidates {
-        candidates,
-        pagination,
-        ..
-    } = reads.symbol_candidates(&request, &reads.local_context()?)?
+    let SymbolCandidatesResult::Candidates { candidates, .. } =
+        reads.symbol_candidates(&request, &reads.local_context()?)?
     else {
         return errors::server::read_symbol_not_found()
             .fqdn(id.as_str())
             .fail();
     };
-    let mut remaining = rift_protocol::read::SOURCE_READ_BYTES_MAX;
-    let sources = candidates
+    let mut sources = Vec::new();
+    for source in candidates
         .into_iter()
         .flat_map(|candidate| candidate.sources)
-        .map(|source| source.uri)
-        .collect::<Vec<_>>();
-    let declarations = reads.selected_source_syntax(&sources, &mut remaining)?;
+    {
+        let path = super::source_bytes::publication_path(&source.uri)?;
+        sources.push(
+            reads
+                .publication_source(&path, source.uri.range().cloned().expect("candidate range"))?,
+        );
+    }
     Ok(SyntaxPage {
-        fqdn: id.clone(),
-        declarations,
-        pagination,
         revision: reads.served_revision()?,
-        warnings: reads.revisions.warnings(),
+        sources,
     })
 }

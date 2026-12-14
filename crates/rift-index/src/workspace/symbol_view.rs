@@ -59,13 +59,10 @@ impl WorkspaceIndex {
             files: self.files.clone(),
             frameworks: self
                 .files
-                .keys()
-                .filter_map(|path| {
+                .iter()
+                .filter_map(|(path, file)| {
                     self.frameworks
-                        .for_source(
-                            path,
-                            self.text_files.get(path).and_then(|file| file.identity),
-                        )
+                        .for_source(path, file.syntax().source_identity()?)
                         .map(|context| (path.clone(), context.clone()))
                 })
                 .collect(),
@@ -218,23 +215,15 @@ impl WorkspaceSymbolView {
                     .path(&absolute)
                     .error()
             })?;
-        let mut syntax = super::analyze_source(
+        let source = rift_syntax::SyntaxSource {
             path,
-            file.source(),
-            &absolute,
-            provider,
-            self.limits.syntax(),
-        )?;
+            text: file.source(),
+            identity: Some(file.digest()),
+        };
+        let mut syntax = super::analyze_source(source, &absolute, provider, self.limits.syntax())?;
         if let Some(context) = self.frameworks.get(path) {
             let (interpreted, _, _) = context
-                .apply(
-                    rift_syntax::SyntaxSource {
-                        path,
-                        text: file.source(),
-                    },
-                    self.limits.syntax(),
-                    syntax,
-                )
+                .apply(source, self.limits.syntax(), syntax)
                 .map_err(|error| {
                     rift_error::errors::index::workspace_syntax()
                         .path(&absolute)

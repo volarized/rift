@@ -83,7 +83,7 @@ fn every_served_identity_pattern_spells_its_path_with_the_shared_class() -> Test
         }
         // A revision carries a commit, release, or tree digest in place of a path.
         if pattern.starts_with("^rift://symbol/")
-            || pattern.starts_with("^rift://source/")
+            || pattern.starts_with("^rift://source\\?")
             || pattern.starts_with("^rift://revision/")
         {
             continue;
@@ -95,16 +95,16 @@ fn every_served_identity_pattern_spells_its_path_with_the_shared_class() -> Test
     }
     let package_schema: Value =
         serde_json::from_str(&rift_protocol::schema::package_index_schema_document())?;
-    let source_schema = &package_schema["$defs"]["SourceUnitId"];
+    let source_schema = &package_schema["$defs"]["SourceAddress"];
     assert!(
         source_schema.is_object(),
-        "the publication defines source units"
+        "the publication defines source addresses"
     );
     let source_validator = jsonschema::validator_for(source_schema)?;
     for source in [
-        "rift://source/project/packages/@scope/core.ts",
-        "rift://source/npm/@scope/core/~/src/core.ts",
-        "rift://source/stdlib/python/~/sys/__init__.pyi",
+        "rift://source?namespace=local&path=packages/@scope/core.ts",
+        "rift://source?namespace=npm&package=@scope/core&path=src/core.ts",
+        "rift://source?namespace=stdlib&runtime=python&path=sys/__init__.pyi",
     ] {
         assert!(
             source_validator.is_valid(&serde_json::json!(source)),
@@ -112,9 +112,9 @@ fn every_served_identity_pattern_spells_its_path_with_the_shared_class() -> Test
         );
     }
     for source in [
-        "rift://source/cargo/core@1.0.0/src/lib.rs",
-        "rift://source/project/src/../lib.rs",
-        "rift://source/project/src%2Flib.rs",
+        "rift://source?namespace=cargo&package=core&path=/src/lib.rs",
+        "rift://source?namespace=local&path=src/../lib.rs",
+        "rift://source?namespace=local&path=src%5Clib.rs",
     ] {
         assert!(
             !source_validator.is_valid(&serde_json::json!(source)),
@@ -905,43 +905,28 @@ fn every_include_and_exclude_list_is_a_typed_enum() {
     );
 }
 
-/// `edges` package selectors advertise exactly the supported registry endpoints and admit
-/// null.
+/// Package source selectors accept canonical registry endpoints, including mirrors.
 #[test]
-fn edges_registry_is_a_known_enum() {
-    for tool in rift_mcp::schema::tool_listing()
-        .into_iter()
-        .filter(|tool| tool.name == "edges")
-    {
-        let schema = Value::Object(tool.input_schema.as_ref().clone());
-        let registry = dereference(&schema["properties"]["registry"], &schema);
-        let variants = registry["anyOf"]
-            .as_array()
-            .expect("optional registry variants");
-        assert!(variants.iter().any(|variant| variant["type"] == "null"));
-        let endpoint = variants
-            .iter()
-            .map(|variant| dereference(variant, &schema))
-            .find(|variant| variant["type"] == "string")
-            .expect("registry string");
-        assert_eq!(
-            endpoint["enum"],
-            serde_json::json!(["crates.io", "npmjs.org", "pypi.org"]),
-            "{} registry",
-            tool.name
+fn edges_source_registry_accepts_canonical_endpoints() {
+    for (namespace, registry) in [
+        ("cargo", "crates.io"),
+        ("npm", "npmjs.org"),
+        ("pypi", "pypi.org"),
+        ("npm", "registry.example/npm"),
+    ] {
+        let request = |registry: &str| {
+            serde_json::json!({
+                "fqdn": "rift://symbol/python/example#parse",
+                "source": format!("rift://source?namespace={namespace}&registry={registry}&package=example&path=main.py")
+            })
+        };
+        assert!(
+            serde_json::from_value::<rift_protocol::mcp_edges::EdgesParams>(request(registry))
+                .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<rift_protocol::mcp_edges::EdgesParams>(request("INVALID/"))
+                .is_err()
         );
     }
-}
-
-#[test]
-fn symbols_and_edges_refuse_unknown_registry_on_deserialization() {
-    let request = serde_json::json!({
-        "fqdn": "rift://symbol/npm/example/~/typescript/example#parse",
-        "registry": "registry.example/team"
-    });
-    assert!(
-        serde_json::from_value::<rift_protocol::mcp_symbol::SymbolsParams>(request.clone())
-            .is_err()
-    );
-    assert!(serde_json::from_value::<rift_protocol::mcp_edges::EdgesParams>(request).is_err());
 }

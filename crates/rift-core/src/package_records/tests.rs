@@ -3,8 +3,8 @@ use serde_json::{Value, json};
 
 use super::{decode_package_publication, encode_package_publication, record_digest};
 
-const UNIT: &str = "rift://source/pypi/demo/~/demo/__init__.py";
-const OTHER_UNIT: &str = "rift://source/pypi/demo/~/demo/other.py";
+const UNIT: &str = "rift://source?namespace=pypi&package=demo&path=demo/__init__.py";
+const OTHER_UNIT: &str = "rift://source?namespace=pypi&package=demo&path=demo/other.py";
 const MODULE: &str = "rift://symbol/pypi/demo/~/python/demo";
 const LEAF: &str = "rift://symbol/pypi/demo/~/python/demo#leaf";
 const INNER: &str = "rift://symbol/pypi/demo/~/python/demo/inner";
@@ -73,11 +73,6 @@ fn publication() -> PackagePublication {
             "derivation": "resolution",
             "occurrence": {"unit": UNIT, "range": {"start": call, "end": call + 3}}
         }],
-        "coverage": [{
-            "language": "python", "inventory_complete": true, "identity_complete": true,
-            "applicability_complete": false, "edges": [],
-            "facts": [{"kind": "edges"}, {"kind": "occurrences"}]
-        }],
         "documents": [{
             "identity": UNIT, "kind": "file", "unit": UNIT, "language": "python",
             "namespace": owner, "content_digest": "00000000", "name": "__init__.py",
@@ -86,8 +81,7 @@ fn publication() -> PackagePublication {
         "documentation": {
             "documentation_revision": "00000000", "selection_digest": "0".repeat(64),
             "sources": [], "blocks": [], "links": [], "references": [],
-            "unresolved_references": [], "warnings": [],
-            "coverage": rift_protocol::documentation::DocumentationCoverage::default()
+            "unresolved_references": [], "warnings": []
         }
     }))
     .expect("fixture publication");
@@ -281,22 +275,24 @@ fn package_records_preserve_explicit_cuts_and_unit_origin() {
 #[test]
 fn package_records_preserve_a_foreign_or_custom_unit_identity() {
     for id in [
-        "rift://source/pypi/companion/~/demo/__init__.py",
-        "rift://source/external/demo/__init__.py",
+        "rift://source?namespace=pypi&package=companion&path=demo/__init__.py",
+        "rift://source?namespace=local&path=demo/__init__.py",
     ] {
         let mut expected = publication();
-        expected.units[0].unit.0 = id.into();
+        expected.units[0].unit =
+            rift_protocol::identity::SourceAddress::parse(id).expect("source address");
         for declaration in &mut expected.declarations {
-            declaration.unit.0 = id.into();
+            declaration.unit =
+                rift_protocol::identity::SourceAddress::parse(id).expect("source address");
         }
         expected.documents[0].identity = id.into();
-        expected.documents[0].unit.0 = id.into();
+        expected.documents[0].unit =
+            rift_protocol::identity::SourceAddress::parse(id).expect("source address");
         expected.edges[0]
             .occurrence
             .as_mut()
             .expect("source occurrence")
-            .unit
-            .0 = id.into();
+            .unit = rift_protocol::identity::SourceAddress::parse(id).expect("source address");
         refresh_digests(&mut expected);
         let bytes = encode_package_publication(&expected).expect("write publication");
         assert_eq!(compact(&bytes)["records"]["units"][0]["unit"], id);

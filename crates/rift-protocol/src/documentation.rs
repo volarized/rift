@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::configuration::{ConfigurationViolation, first_out_of_range};
 use crate::read::{
-    Digest, Language, PathPattern, ProjectPath, SourceUnitId, SymbolFqdn, SymbolOrigin, TextRange,
+    Digest, Language, PathPattern, ProjectPath, SourceAddress, SymbolFqdn, SymbolOrigin, TextRange,
 };
 use crate::source::pattern_list_violation;
 
@@ -58,7 +58,7 @@ pub enum DocumentationSourceIdentity {
     /// A source unit supplied by an exact package adapter.
     Package {
         /// Canonical package source identity.
-        unit: SourceUnitId,
+        unit: SourceAddress,
     },
 }
 
@@ -156,7 +156,8 @@ pub struct DocumentationSource {
     pub identity: DocumentationContentIdentity,
     /// Source revision supplied by the caller.
     pub revision: DocumentationDigest,
-    /// Digest of the content owner's exact bytes.
+    /// Identity key of the content owner's bytes: a workspace file's Git blob or stat key,
+    /// or the digest of a notebook cell's exact bytes.
     pub content_digest: DocumentationDigest,
     /// Ownership and generation facts supplied by the caller.
     pub origin: SymbolOrigin,
@@ -450,8 +451,6 @@ pub struct DocumentationIndex {
     pub references: Vec<DocumentationReference>,
     /// Unresolved spellings used for incremental invalidation.
     pub unresolved_references: Vec<DocumentationReferenceCandidate>,
-    /// Counts describing the accepted collection.
-    pub coverage: DocumentationCoverage,
     /// Source-specific incomplete conditions.
     pub warnings: Vec<DocumentationWarning>,
 }
@@ -563,45 +562,9 @@ impl DocumentationConfiguration {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DOCUMENTATION_PATTERNS_MAX, DocumentationCoverage, DocumentationDigest,
-        DocumentationFieldsOmitted,
-    };
+    use super::{DOCUMENTATION_PATTERNS_MAX, DocumentationDigest};
     use crate::configuration::{ConfigurationViolation, WorkspaceConfiguration};
     use crate::read::PathPattern;
-
-    #[test]
-    fn coverage_always_states_left_out_fields() {
-        let coverage = DocumentationCoverage {
-            selected: 1,
-            parsed: 1,
-            ..DocumentationCoverage::default()
-        };
-        let mut written = serde_json::to_value(&coverage).expect("coverage");
-        assert_eq!(
-            written["fields_omitted"],
-            serde_json::json!({"omitted_range": 0})
-        );
-        let read: DocumentationCoverage =
-            serde_json::from_value(written.clone()).expect("stated zero counts");
-        assert_eq!(read, coverage);
-
-        let left_out = DocumentationCoverage {
-            fields_omitted: DocumentationFieldsOmitted { omitted_range: 2 },
-            ..coverage
-        };
-        let read: DocumentationCoverage =
-            serde_json::from_value(serde_json::to_value(&left_out).expect("coverage"))
-                .expect("stated counts");
-        assert_eq!(read, left_out);
-
-        written
-            .as_object_mut()
-            .expect("coverage object")
-            .remove("fields_omitted");
-        serde_json::from_value::<DocumentationCoverage>(written)
-            .expect_err("coverage without left out fields");
-    }
 
     #[test]
     fn documentation_digest_schema_requires_full_sha256() {

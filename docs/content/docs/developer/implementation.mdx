@@ -864,10 +864,10 @@ still holds the message the entry was indexed from.
 
 The history task runs on the runtime's blocking threads, outside the `[server] num_workers` pool.
 Its spans time each wait for an idle server (`history.idle_wait`), each
-batch (`history.batch`, `history.analyze`, `history.write`), each plan (`history.plan`), and the
-rename and move pairing (`history.renames`, `history.moves`). A comparison's spans time the
-changed-path listing and each side's index (`search.change_paths`, `search.change_base`,
-`search.change_head`).
+batch (`history.batch`, `history.analyze`, `history.write`), and each plan (`history.plan`).
+The shared comparison times state selection (`change.select`), selected-source reads
+(`change.read`), selected-source analysis (`change.index`), contribution extraction
+(`change.rows`), and contribution pairing (`change.compare`).
 
 ## Server logs
 
@@ -1494,7 +1494,7 @@ starts, as beside a distribution's `rustc`, `rustc --version` runs directly.
 
 One package's source reaches the global index through package analysis in `rift-analysis`, which
 holds no I/O: it takes bytes a caller already read, parses them with the shipped syntax
-providers, places each file under `rift://source/<manager>/<registry>/<name>/<path>`, assembles
+providers, places each file under `rift://source?namespace=<manager>&package=<name>&path=<path>`, assembles
 the declarations, and renders one `PackagePublication` that carries the analyzed release as its
 `revision`. That publication is the logical package
 index global ingestion consumes. The local server runs no package analysis. Its package facts
@@ -1643,7 +1643,7 @@ by package-relative path and source unit, so no machine's directory layout reach
 Edges keep one order: `from`, `to`, `kind`, occurrence, `provider` (static analysis first, then
 an embedded engine, then a language server), `derivation`, `kinds`, `confidence`, and `producer`.
 
-The stored artifact opens with a `header`: the namespace, the release, coverage, documentation, the
+The stored artifact opens with a `header`: the namespace, the release, documentation, the
 count of each record kind, and the retained source bytes, which a reader checks before it decodes
 any record. `records` follows. Each source unit holds the
 declarations, edges, occurrences, and search documents read from it, and writes once what its rows
@@ -1657,9 +1657,7 @@ The `rift-analysis` build computes `analyzer_revision` from the same inputs as t
 publication's own schema is exported to
 [`package-index.schema.json`](https://volar.sh/rift/package-index.schema.json).
 
-`documentation.coverage` always states `fields_omitted`: the headings, languages, links, and
-reference spellings left out of parsed documentation sources, as `limit_exceeded` and
-`omitted_range` counts. Either count is zero when no field was left out for that reason.
+The analyzer logs omitted documentation sources and fields through tracing.
 
 ### External producer facts
 
@@ -1676,17 +1674,9 @@ the publication carries what they write:
   package analysis itself.
 - `occurrences` lists the places a unit's source names a symbol, each with its `symbol`,
   `unit`, and byte `range`.
-- `facts` on each `coverage` entry lists the fact kinds produced for that language,
-  `edges` or `occurrences`, each with its producer. An entry states who emitted facts
-  of a kind and makes no claim that they are complete. A kind no entry names was not produced.
 
-Package analysis covers `edges` for every language it analyzes and no `occurrences`.
-Whether the edges of an edge kind are complete is stated by `coverage[].edges` alone,
-which package analysis writes and an import leaves unchanged.
-
-`PackagePublication::validate_facts` refuses a fact whose language, kind, and producer no
-coverage entry names, and an occurrence outside the units the publication carries. An
-edge keeps its `producer` in the collected edge record.
+`PackagePublication::validate_facts` refuses invalid target evidence and occurrences outside
+the retained source units or stored order. An edge keeps its `producer` in the collected record.
 
 #### Producer input and output
 
@@ -1706,7 +1696,7 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
       "kinds": ["calls"],
       "to": "rift://symbol/pypi/demo/~/python/demo/core#echo",
       "occurrence": {
-        "unit": "rift://source/pypi/demo/~/demo/core.py",
+        "unit": "rift://source?namespace=pypi&package=demo&path=demo/core.py",
         "range": { "start": 64, "end": 68 }
       },
       "provider": "static",
@@ -1719,7 +1709,7 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
   "occurrences": [
     {
       "symbol": "rift://symbol/pypi/demo/~/python/demo/core#echo",
-      "unit": "rift://source/pypi/demo/~/demo/core.py",
+      "unit": "rift://source?namespace=pypi&package=demo&path=demo/core.py",
       "range": { "start": 4, "end": 8 }
     }
   ]
@@ -1745,8 +1735,8 @@ index of the unit.
 An edge that names only its `occurrence` starts at the symbol whose declaration
 encloses that range. The importer refuses with `producer_fact_invalid`, naming the field:
 
-- a language the publication has no coverage for
-- a kind the same producer already covers
+- a language the publication has no source units for
+- a kind the same producer already recorded
 - a fact of a kind `kinds` does not name
 - an edge naming neither `from` nor `occurrence`, or only an `occurrence` outside every
   declaration
@@ -1772,7 +1762,7 @@ language, and answers `ProducerFacts` or the program's own refusal.
 Rift defines the contract and ships no extractor. Implementations live outside this
 repository. `rift_index::accept_extracted_facts` runs one extractor over a publication and
 imports its output with `accept_producer_facts`. It refuses before the extractor runs when the
-publication has no coverage for its language, and refuses an output naming another producer or
+publication has no source units for its language, and refuses an output naming another producer or
 language with `producer_fact_invalid` and the violation `mismatch`.
 
 ## Language engines

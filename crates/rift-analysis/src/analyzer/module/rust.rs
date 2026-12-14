@@ -70,6 +70,14 @@ pub(crate) fn chain_modules<'a>(
     modules
 }
 
+pub(super) fn manifest_path(directory: &str) -> String {
+    if directory.is_empty() {
+        "Cargo.toml".into()
+    } else {
+        format!("{directory}/Cargo.toml")
+    }
+}
+
 /// Establishes the selected library root from captured metadata once per inventory.
 pub(super) fn prepare(
     input: &ModulePlacementInput<'_>,
@@ -92,6 +100,7 @@ pub(super) fn prepare(
         routes: shared::Routes::default(),
         files: FileProducts::default(),
         declaring: BTreeMap::new(),
+        binding_dependents: BTreeMap::new(),
     };
     if !walk.run(
         input,
@@ -108,6 +117,7 @@ pub(super) fn prepare(
         routes,
         mut files,
         declaring,
+        mut binding_dependents,
         ..
     } = walk;
     let admitted = module_admission(&configurations, &inventory, &declaring, assigned.len());
@@ -128,7 +138,21 @@ pub(super) fn prepare(
         &shared_rust_modules,
         &mut files.anchors,
     );
+    for path in assigned.keys() {
+        if let Some(package) = walks.package(path) {
+            let manifest = if package.is_empty() {
+                "Cargo.toml".to_owned()
+            } else {
+                format!("{package}/Cargo.toml")
+            };
+            binding_dependents
+                .entry(manifest)
+                .or_default()
+                .insert(path.clone());
+        }
+    }
     let mut prepared = super::PreparedModule {
+        binding_dependents: std::sync::Arc::new(binding_dependents),
         outside_modules: walks.outside_modules(input, &inventory, &originals, &assigned),
         rust_crates: walks.charged(file_crates(&assigned, &shared_rust_modules)),
         anchors: files.anchors,
@@ -162,6 +186,7 @@ struct ModuleWalk {
     routes: shared::Routes,
     files: FileProducts,
     declaring: BTreeMap<String, Vec<(String, Declaring)>>,
+    binding_dependents: BTreeMap<String, std::collections::BTreeSet<String>>,
 }
 
 impl ModuleWalk {
@@ -172,7 +197,7 @@ impl ModuleWalk {
         &mut self,
         input: &ModulePlacementInput<'_>,
         inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-        originals: &BTreeMap<&str, &str>,
+        originals: &Originals<'_>,
         configurations: &configuration::Configurations<'_>,
         crate_preludes: &BTreeMap<String, rift_syntax::RustPreludeMacros>,
     ) -> bool {
@@ -240,6 +265,12 @@ impl ModuleWalk {
                     &mut self.files,
                 );
             });
+            for (child, ..) in &children {
+                self.binding_dependents
+                    .entry(path.clone())
+                    .or_default()
+                    .insert(child.clone());
+            }
             let queued = WalkSteps::time(&mut steps.queue, || {
                 queue_module_children(
                     input.namespace(),
@@ -336,7 +367,7 @@ fn selected_inventory<'a, 'source>(
 /// Selects only a file whose syntax still describes the captured original bytes.
 fn original_file<'a, 'source>(
     inventory: &BTreeMap<&str, &'a super::SelectedFile<'source>>,
-    originals: &BTreeMap<&str, &str>,
+    originals: &Originals<'_>,
     path: &str,
 ) -> Option<&'a super::SelectedFile<'source>> {
     inventory
@@ -781,7 +812,7 @@ impl PackageWalks {
         &mut self,
         input: &ModulePlacementInput<'_>,
         inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-        originals: &BTreeMap<&str, &str>,
+        originals: &Originals<'_>,
         assigned: &BTreeMap<String, Vec<String>>,
     ) -> std::collections::BTreeSet<String> {
         let exempt = target_paths(input, inventory, originals, assigned, self);
@@ -870,7 +901,7 @@ fn package_directories(
 fn target_paths(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-    originals: &BTreeMap<&str, &str>,
+    originals: &Originals<'_>,
     assigned: &BTreeMap<String, Vec<String>>,
     walks: &PackageWalks,
 ) -> std::collections::BTreeSet<String> {
@@ -1085,11 +1116,36 @@ fn library_root(
     Some((namespace, directory, library))
 }
 
-fn original_sources<'a>(input: &ModulePlacementInput<'a>) -> BTreeMap<&'a str, &'a str> {
+/// One input file's text and identity key.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Original<'a> {
+    pub(super) text: &'a str,
+    identity: rift_core::FileDigest,
+}
+
+impl Original<'_> {
+    /// Whether `file` is this input file: the same identity key.
+    pub(super) fn holds(&self, file: &super::SelectedFile<'_>) -> bool {
+        file.identity == self.identity
+    }
+}
+
+/// Input files by path.
+pub(super) type Originals<'a> = BTreeMap<&'a str, Original<'a>>;
+
+fn original_sources<'a>(input: &ModulePlacementInput<'a>) -> Originals<'a> {
     input
         .files()
         .iter()
-        .map(|file| (file.path().as_str(), file.text()))
+        .map(|file| {
+            (
+                file.path().as_str(),
+                Original {
+                    text: file.text(),
+                    identity: input.source_identity(*file),
+                },
+            )
+        })
         .collect()
 }
 
@@ -1110,17 +1166,17 @@ fn selected_libraries(
     }
 }
 
-/// Whether `file` is a captured source of the input with Rust facts. Selection proves the
-/// file is the captured one, and the index keys its facts by the file's identity.
-fn original_source_is_valid(
-    file: &super::SelectedFile<'_>,
-    originals: &BTreeMap<&str, &str>,
-) -> bool {
-    originals.contains_key(file.path.as_str()) && source_is_valid(file.syntax)
+fn original_source_is_valid(file: &super::SelectedFile<'_>, originals: &Originals<'_>) -> bool {
+    originals
+        .get(file.path.as_str())
+        .is_some_and(|original| original.holds(file))
+        && source_is_valid(file)
 }
 
-fn source_is_valid(syntax: &SyntaxFacts) -> bool {
-    ShippedLanguage::of(syntax.language()) == Some(ShippedLanguage::Rust)
+/// Whether `file` holds Rust facts parsed from it under its identity key.
+fn source_is_valid(file: &super::SelectedFile<'_>) -> bool {
+    ShippedLanguage::of(file.syntax.language()) == Some(ShippedLanguage::Rust)
+        && file.syntax.parsed_from(file.syntax_source())
 }
 
 fn module_has_default_path(symbol: &rift_syntax::SyntaxSymbol) -> bool {
@@ -2343,12 +2399,28 @@ pub(super) fn module_source_paths(
         .iter()
         .map(|(path, _)| path.as_str())
         .collect::<std::collections::BTreeSet<_>>();
+    let metadata_changed = input
+        .files()
+        .iter()
+        .chain(input.context_sources())
+        .any(|metadata| {
+            selected.contains(metadata.path())
+                && metadata.path().as_str().rsplit('/').next() == Some("Cargo.toml")
+        });
+    let mut affected = selected
+        .iter()
+        .map(|path| path.as_str().to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
     for (path, _) in &roots {
         let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
-        if reaches(path, directory) {
+        if reaches(path, directory) || metadata_changed {
             insert(path.clone())?;
         }
+        if metadata_changed {
+            affected.insert(path.clone());
+        }
     }
+    let mut dependents = BTreeMap::<String, Vec<String>>::new();
     for document in documents {
         if ShippedLanguage::of(document.syntax().language()) != Some(ShippedLanguage::Rust) {
             continue;
@@ -2366,6 +2438,7 @@ pub(super) fn module_source_paths(
                 path: document.path(),
                 source: document.source(),
                 syntax: document.syntax(),
+                identity: document.digest(),
             },
             directory,
             contains,
@@ -2376,9 +2449,22 @@ pub(super) fn module_source_paths(
                 .strip_suffix("/mod.rs")
                 .or_else(|| path.strip_suffix(".rs"))
                 .unwrap_or(&path);
+            dependents
+                .entry(document.path().as_str().to_owned())
+                .or_default()
+                .push(path.clone());
             if reaches(&path, directory) {
                 insert(path)?;
             }
+        }
+    }
+    let mut pending = affected.iter().cloned().collect::<Vec<_>>();
+    while let Some(parent) = pending.pop() {
+        for path in dependents.get(&parent).into_iter().flatten() {
+            if affected.insert(path.clone()) {
+                pending.push(path.clone());
+            }
+            insert(path.clone())?;
         }
     }
     Ok(paths)

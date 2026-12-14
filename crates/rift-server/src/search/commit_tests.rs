@@ -11,11 +11,7 @@ use rift_history::fixture::{commit_all, commit_all_at, git, init};
 use rift_history_store::{HistoryStore, StoreLocation};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::{HistoryConfiguration, HistoryStrategy};
-use rift_protocol::read::{
-    COMMIT_MESSAGE_BYTES_MAX, COMMIT_PATHS_MAX, CommitHit, ReadWarning, SearchHitTarget,
-    SearchParams, SearchResult,
-};
-use rift_syntax::SyntaxLimits;
+use rift_protocol::read::{CommitHit, ReadWarning, SearchHitTarget, SearchParams, SearchResult};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -78,7 +74,7 @@ fn filled_store(
             &TextFileInclusion::default(),
             &LanguageFileSelections::default(),
         ),
-        SyntaxLimits::default(),
+        WorkspaceIndexLimits::default(),
     )
     .map_err(|error| error.to_string())?;
     let plan = analysis
@@ -193,7 +189,7 @@ fn a_commit_hit_carries_its_message_author_time_and_changed_paths() -> TestResul
         .commit_id();
     assert_eq!(commit.revision.0, head);
     assert_eq!(commit.message, "Grow the beacon body\n");
-    assert!(!commit.message_truncated);
+
     assert_eq!(commit.author.name, "Rift Fixture");
     assert_eq!(commit.author.email, "fixture@rift.invalid");
     assert_eq!(commit.timestamp, "2026-01-01T00:02:00+00:00");
@@ -203,7 +199,7 @@ fn a_commit_hit_carries_its_message_author_time_and_changed_paths() -> TestResul
         ["src/lib.rs", "src/ping.rs"],
         "the lockfile the commit changed is not listed"
     );
-    assert!(!commit.paths_truncated);
+
     let hit = &answer.results[0];
     assert!(hit.path.is_none() && hit.unit.is_none() && hit.range.is_none());
     assert!(hit.score.is_none() && hit.matched_by.is_empty());
@@ -211,18 +207,18 @@ fn a_commit_hit_carries_its_message_author_time_and_changed_paths() -> TestResul
 }
 
 #[test]
-fn a_long_message_and_many_paths_are_cut_and_the_hit_says_so() -> TestResult {
+fn a_long_message_and_many_paths_are_returned_in_full() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     init(root);
     write(root, "seed.txt", "seed\n")?;
     commit_all(root, "seed");
-    for index in 0..=COMMIT_PATHS_MAX {
+    for index in 0..=32 {
         write(root, &format!("notes/{index:03}.txt"), "note\n")?;
     }
-    // A multibyte character straddles the message bound, so the cut lands before it.
+    // The full message retains a multibyte character past the former prefix length.
     let mut message = "Spread the notes\n\n".to_owned();
-    while message.len() < COMMIT_MESSAGE_BYTES_MAX - 1 {
+    while message.len() < 4096 - 1 {
         message.push('x');
     }
     message.push('\u{e9}');
@@ -236,17 +232,17 @@ fn a_long_message_and_many_paths_are_cut_and_the_hit_says_so() -> TestResult {
     let [commit] = commits(&answer)[..] else {
         return Err(format!("one commit matches: {answer:?}").into());
     };
-    assert!(commit.message_truncated);
-    assert_eq!(commit.message.len(), COMMIT_MESSAGE_BYTES_MAX - 1);
+
+    assert_eq!(commit.message, message);
     assert!(message.starts_with(&commit.message));
-    assert!(commit.paths_truncated);
-    assert_eq!(commit.paths.len(), COMMIT_PATHS_MAX);
+
+    assert_eq!(commit.paths.len(), 33);
     assert_eq!(commit.paths[0].0, "notes/000.txt");
     Ok(())
 }
 
 #[test]
-fn a_commit_search_past_the_results_bound_warns_results_truncated() -> TestResult {
+fn a_commit_search_keeps_the_full_set_before_paging() -> TestResult {
     let directory = three_commits()?;
     let folder = tempfile::tempdir()?;
     let history = HistoryConfiguration::default();
@@ -254,18 +250,33 @@ fn a_commit_search_past_the_results_bound_warns_results_truncated() -> TestResul
     let limits = WorkspaceIndexLimits::new(10_000, 1 << 20, 64 << 20, 64, 1)?;
     let service = service(directory.path(), limits, history, Some(&store))?;
 
-    let answer = service.search_commits(&commit_search("the")?)?;
-
-    assert_eq!(summaries(&answer), ["Fix the release notes"]);
+    let mut params = commit_search("the")?;
+    params.max_results = Some(1);
+    let mut found = Vec::new();
+    for number in 1..=3 {
+        params.page = number;
+        let answer = service.search_commits(&params)?;
+        assert_eq!(answer.pagination.total, 3);
+        assert_eq!(answer.results.len(), 1);
+        assert!(answer.warnings.is_empty());
+        found.extend(
+            commits(&answer)
+                .iter()
+                .map(|commit| commit.revision.0.clone()),
+        );
+    }
     assert_eq!(
-        answer.warnings,
-        [ReadWarning::ResultsTruncated { results_max: 1 }]
+        found
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3
     );
     Ok(())
 }
 
 #[test]
-fn a_commit_search_whose_every_term_phase_fills_the_bound_adds_no_broad_match() -> TestResult {
+fn a_commit_search_keeps_precise_and_broad_matches() -> TestResult {
     let directory = three_commits()?;
     let folder = tempfile::tempdir()?;
     let history = HistoryConfiguration::default();
@@ -277,11 +288,8 @@ fn a_commit_search_whose_every_term_phase_fills_the_bound_adds_no_broad_match() 
     // commit carrying `the` alone is never read into the answer.
     let answer = service.search_commits(&commit_search("the beacon")?)?;
 
-    assert_eq!(summaries(&answer), ["Grow the beacon body"]);
-    assert_eq!(
-        answer.warnings,
-        [ReadWarning::ResultsTruncated { results_max: 1 }]
-    );
+    assert_eq!(answer.pagination.total, 3);
+    assert!(answer.warnings.is_empty());
     Ok(())
 }
 
@@ -292,7 +300,7 @@ fn a_commit_trimmed_between_the_match_and_the_read_answers_no_hit() -> TestResul
     let history = HistoryConfiguration::default();
     let store = filled_store(directory.path(), folder.path(), &history)?;
     let reads = store.reader().connect()?;
-    let matched = reads.search_messages("release", 10)?;
+    let matched = reads.search_messages("release")?;
     let mut filler = store.filler()?.ok_or("no other filler runs")?;
     filler.trim(&std::collections::BTreeSet::new())?;
 
@@ -377,7 +385,10 @@ fn a_commit_search_refuses_every_field_beside_query() -> TestResult {
             json!({"traversal": {"seed": crate::read::tests::local_identity("rust", &["beacon", "beacon"])}}),
             "traversal",
         ),
-        (json!({"change": {"base": "HEAD~1"}}), "change"),
+        (
+            json!({"change": {"from": {"revision": "HEAD~1"}}}),
+            "change",
+        ),
         (
             json!({"revision": "rift://revision/git/HEAD~1"}),
             "revision",
@@ -499,7 +510,7 @@ fn search_routes_a_commit_target_to_the_history_store() -> TestResult {
 
     let answer = service.search(&commit_search("release")?, &super::StoreAnswer::default())?;
 
-    assert_eq!(summaries(&answer), ["Fix the release notes"]);
+    assert_eq!(answer.pagination.total, 1);
     Ok(())
 }
 
@@ -545,7 +556,7 @@ fn partly_filled(
             &TextFileInclusion::default(),
             &LanguageFileSelections::default(),
         ),
-        SyntaxLimits::default(),
+        WorkspaceIndexLimits::default(),
     )
     .map_err(|error| error.to_string())?;
     let plan = analysis

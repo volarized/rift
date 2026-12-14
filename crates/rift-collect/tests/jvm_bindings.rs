@@ -17,11 +17,11 @@ fn address(path: &str, range: Option<(u64, u64)>) -> SourceAddress {
 
 pub(super) fn compilation(module: &str) -> CompilationBindings {
     serde_json::from_value(serde_json::json!({
-        "unit":"rift://source/project/Client.java", "source":"rift://source?namespace=local&path=Client.java",
+        "unit":"rift://source?namespace=local&path=Client.java", "source":"rift://source?namespace=local&path=Client.java",
         "provider":"lsp", "provider_revision":3, "producer":{"name":"jvm.compiler","revision":"1"},
         "owners":[{"candidate":{"owner":"rift://symbol/local/~/java/com/acme#Client/run", "binding":{"jpms.module":"reader"},"provider":"jvm","member":"reader:Client/run"},
             "symbol":"rift://symbol/java/com/acme#Client/run", "provider":"jvm", "member":"run", "source":"rift://source?namespace=local&path=Client.java#0-40"}],
-        "claims":[], "declarations":[{"unit":"rift://source/project/Parser.kt", "range":{"start":10,"end":30}, "target":{
+        "claims":[], "declarations":[{"unit":"rift://source?namespace=local&path=Parser.kt", "range":{"start":10,"end":30}, "target":{
             "candidate":{"owner":"rift://symbol/local/~/kotlin/com/acme#load", "binding":{
                 "jpms.module":module,"jpms.graph":"reader-v1", "maven.artifact":"com.acme:parser:jar:linux:1.0", "classpath.entry":"0","classloader":"application"},
                 "provider":"jvm", "member":format!("{module}:load")}, "symbol":"rift://symbol/kotlin/com/acme#load",
@@ -33,7 +33,8 @@ pub(super) fn compilation(module: &str) -> CompilationBindings {
 pub(super) fn inventory() -> Inventory {
     let mut inventory = Inventory::default();
     for path in ["Client.java", "Parser.kt"] {
-        let unit = SourceUnitId::parse(&format!("rift://source/project/{path}")).expect("unit");
+        let unit = SourceUnitId::parse(&format!("rift://source?namespace=local&path={path}"))
+            .expect("unit");
         inventory
             .insert(
                 CollectionSource::new(
@@ -53,7 +54,7 @@ pub(super) fn inventory() -> Inventory {
 }
 
 pub(super) fn batch(inventory: &Inventory) -> Batch {
-    let unit = SourceUnitId::parse("rift://source/project/Parser.kt").expect("unit");
+    let unit = SourceUnitId::parse("rift://source?namespace=local&path=Parser.kt").expect("unit");
     Batch {
         bindings: None,
         coverage: Coverage::Complete,
@@ -144,7 +145,8 @@ fn compilation_refuses_conflicting_membership_and_source_ownership() {
     let inventory = inventory();
     let batch = batch(&inventory);
     let publication = CompilerPublication::new(original).expect("publication");
-    let other = SourceUnitId::parse("rift://source/project/Parser.kt").expect("other unit");
+    let other =
+        SourceUnitId::parse("rift://source?namespace=local&path=Parser.kt").expect("other unit");
     let mut input = CollectionInput::new(&inventory, &other).expect("input");
     assert!(
         publication

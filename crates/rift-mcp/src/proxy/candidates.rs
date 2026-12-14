@@ -752,7 +752,7 @@ fn captured_publication(pools: &[SearchCandidatePool]) -> Result<PublicationAgre
     for pool in pools.iter().filter(|pool| pool.backend == "global") {
         let evidence = pool.publication.as_ref().ok_or_else(|| {
             crate::global::publication_failure(
-                rift_protocol::context::SelectionUnavailable::EvidenceAbsent,
+                rift_protocol::context::SelectionUnavailable::NoResultsFound,
             )
         })?;
         publication

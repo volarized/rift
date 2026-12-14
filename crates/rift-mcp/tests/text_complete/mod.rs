@@ -6,6 +6,8 @@
 
 mod layout;
 
+use std::fmt::Write as _;
+
 use rmcp::model::CallToolResult;
 use unicode_width::UnicodeWidthStr as _;
 
@@ -59,9 +61,49 @@ fn text_states(tool: &str, result: &CallToolResult) -> Result<(), String> {
         SYMBOLS_TOOL => symbols_text_states(text, structured),
         EDGES_TOOL => edges_text_states(text, structured),
         FLOWS_TOOL => flows_text_states(text, structured),
+        "change" => change_text_states(text, structured),
         other => Err(format!("no text check for the tool `{other}`")),
     };
     verdict.map_err(|failure| format!("{failure}\n--- text ---\n{text}"))
+}
+
+fn change_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
+    let changes = structured["changes"].as_array().ok_or("$.changes")?;
+    let mut lines = text.lines();
+    let noun = if changes.len() == 1 {
+        "result"
+    } else {
+        "results"
+    };
+    let mut title = format!("{} {noun}", changes.len());
+    let page = structured["pagination"]["page"]
+        .as_u64()
+        .ok_or("$.pagination.page")?;
+    let pages = structured["pagination"]["pages"]
+        .as_u64()
+        .ok_or("$.pagination.pages")?;
+    if pages > 1 || page != 1 {
+        let total = structured["pagination"]["total"]
+            .as_u64()
+            .ok_or("$.pagination.total")?;
+        write!(title, " | page {page}/{pages}, total {total} results")
+            .map_err(|error| error.to_string())?;
+    }
+    if lines.next() != Some(title.as_str()) {
+        return Err("change count or page differs from structured output".to_owned());
+    }
+    for change in changes {
+        let line = lines.next().ok_or("missing contribution change")?;
+        let rendered: serde_json::Value =
+            serde_json::from_str(line).map_err(|error| error.to_string())?;
+        if &rendered != change {
+            return Err("contribution change differs from structured output".to_owned());
+        }
+    }
+    if lines.next().is_some() {
+        return Err("unexpected contribution change".to_owned());
+    }
+    Ok(())
 }
 
 /// Checks a `flows` answer: each flow opens its numbered block counting its hops, lists its first

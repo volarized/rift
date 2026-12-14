@@ -21,6 +21,13 @@
 
 use serde::{Deserialize, Serialize};
 use validator::Validate;
+static REGEX_CHANGE_IDENTITY_FQDN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+{
+    regex::Regex::new(
+            "^rift://symbol/[a-z][a-z0-9._-]*(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*)?(?:#(?:[A-Za-z0-9._!$&'()*+,;=:@~/-]|%[0-9A-F]{2})*)?$",
+        )
+        .expect("invalid regex")
+});
 static REGEX_COMMIT_HIT_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 regex::Regex::new("^[A-Za-z0-9._/-]+(?:[~^][0-9]*)*$").expect("invalid regex"));
 static REGEX_DOCUMENTATION_BLOCK_IDENTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
@@ -50,13 +57,6 @@ static REGEX_SEARCH_HIT_LAST_REVISION: std::sync::LazyLock<regex::Regex> = std::
 {
     regex::Regex::new(
             "^rift://revision/(?:git/[A-Za-z0-9._/-]+(?:~[0-9]*)*|tree/[0-9a-f]{16}\\.(?:0|[1-9][0-9]{0,19})|stdlib/[a-z][a-z0-9_-]*@[^/?#]+|[a-z][a-z0-9_-]*(?:/(?:~{2,}|~*[A-Za-z0-9._!$&'()*+,;=:@-][A-Za-z0-9._!$&'()*+,;=:@~-]*))+@[^@/?#]+)$",
-        )
-        .expect("invalid regex")
-});
-static REGEX_SEARCH_HIT_UNIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-{
-    regex::Regex::new(
-            "^rift://source/[a-z][a-z0-9_.-]{0,127}/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*$",
         )
         .expect("invalid regex")
 });
@@ -204,9 +204,9 @@ pub struct PackageIdentity {
     #[validate(length(max = 4_096u64))]
     pub version: String,
 }
-/// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-pub type SourceUnitId = String;
-/// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
+/// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+pub type SourceAddress = String;
+/// Readable Symbol assembled from normalized Contributions. Source structure lives in `SourceSyntaxElement`
 /// and is connected through Edge.
 #[serde_with::skip_serializing_none]
 #[derive(
@@ -1137,7 +1137,7 @@ pub enum DocumentationSourceIdentity {
     #[default]
     ProjectPath(DocumentationSourceIdentityProjectPath),
     /// A source unit supplied by an exact package adapter.
-    SourceUnitId(DocumentationSourceIdentitySourceUnitId),
+    SourceAddress(DocumentationSourceIdentitySourceAddress),
 }
 impl DocumentationSourceIdentity {
     /// A visible workspace file.
@@ -1148,8 +1148,8 @@ impl DocumentationSourceIdentity {
         })
     }
     /// A source unit supplied by an exact package adapter.
-    pub fn unit_id(unit: String) -> Self {
-        Self::SourceUnitId(DocumentationSourceIdentitySourceUnitId {
+    pub fn address(unit: String) -> Self {
+        Self::SourceAddress(DocumentationSourceIdentitySourceAddress {
             unit,
             ..Default::default()
         })
@@ -1785,11 +1785,8 @@ pub struct SearchHit {
         regex(path = "REGEX_DOCUMENTATION_LICENSE_FILE_PATH")
     )]
     pub path: Option<String>,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    #[validate(
-        length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_UNIT")
-    )]
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
     pub unit: Option<String>,
     /// Shortest edge path to this hit, present when a traversal reached it,
     /// including a hit also matched lexically.
@@ -1799,10 +1796,9 @@ pub struct SearchHit {
     /// present and equals its length.
     #[validate(range(min = 1, max = 2))]
     pub distance: Option<u64>,
-    /// How one declaration differs between the two compared revisions, and where it lives on
-    /// each side.
+    /// One shared contribution comparison record.
     #[validate(nested)]
-    pub change: Option<SymbolChange>,
+    pub change: Option<ContributionChange>,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
@@ -1876,12 +1872,9 @@ pub struct CommitHit {
         regex(path = "REGEX_COMMIT_HIT_REVISION")
     )]
     pub revision: String,
-    /// The commit message, cut at `COMMIT_MESSAGE_BYTES_MAX` bytes on a character boundary.
-    #[validate(length(max = 4_096u64))]
+    /// The full commit message.
+    #[validate(length(min = 1u64))]
     pub message: String,
-    /// Whether the message ran past `COMMIT_MESSAGE_BYTES_MAX` bytes, so `message` holds
-    /// its first bytes alone.
-    pub message_truncated: bool,
     /// The author one revision records, as committed: no `.mailmap` rewrites the name or the
     /// address.
     #[validate(nested)]
@@ -1891,12 +1884,9 @@ pub struct CommitHit {
     #[validate(length(max = 64u64))]
     pub timestamp: String,
     /// The paths the commit changed against the commit it was compared with, in path order,
-    /// at most `COMMIT_PATHS_MAX`. A path `[source]` leaves out of the index, or a lockfile
+    /// A path `[source]` leaves out of the index, or a lockfile
     /// `[search.text] excluded_lockfiles` names, is not listed.
-    #[validate(length(max = 32u64))]
     pub paths: Vec<String>,
-    /// Whether the commit changed more paths than `paths` lists.
-    pub paths_truncated: bool,
 }
 /// Identity of one revision in the workspace's version-control history, spelled the way the
 /// version-control system spells it: a branch, tag, or commit id, optionally followed by
@@ -2303,11 +2293,8 @@ impl<'de> serde::Deserialize<'de> for EdgeKind {
 )]
 #[serde(deny_unknown_fields)]
 pub struct SourceUnitSpan {
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    #[validate(
-        length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_UNIT")
-    )]
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
     pub unit: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -2464,8 +2451,7 @@ impl<'de> serde::Deserialize<'de> for HopDirection {
         }
     }
 }
-/// How one declaration differs between the two compared revisions, and where it lives on
-/// each side.
+/// One shared contribution comparison record.
 #[serde_with::skip_serializing_none]
 #[derive(
     Debug,
@@ -2477,97 +2463,88 @@ impl<'de> serde::Deserialize<'de> for HopDirection {
     oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields)]
-pub struct SymbolChange {
-    /// What the revision did to the symbol.
-    pub kind: SymbolVersionKind,
-    /// One path below the workspace root, using forward slashes and UTF-8 in Unicode NFC - Rift
-    /// normalizes what it emits and what it accepts, and compares byte-for-byte. The empty path
-    /// names the root itself. Absolute paths, backslashes, control characters, empty segments,
-    /// and `.` or `..` segments are refused before the filesystem is touched. The limit is 1000
-    /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
-    /// fails the read that touches them with `content_unavailable`.
-    #[validate(
-        length(max = 1_000u64),
-        regex(path = "REGEX_DOCUMENTATION_LICENSE_FILE_PATH")
-    )]
-    pub base_path: Option<String>,
-    /// One path below the workspace root, using forward slashes and UTF-8 in Unicode NFC - Rift
-    /// normalizes what it emits and what it accepts, and compares byte-for-byte. The empty path
-    /// names the root itself. Absolute paths, backslashes, control characters, empty segments,
-    /// and `.` or `..` segments are refused before the filesystem is touched. The limit is 1000
-    /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
-    /// fails the read that touches them with `content_unavailable`.
-    #[validate(
-        length(max = 1_000u64),
-        regex(path = "REGEX_DOCUMENTATION_LICENSE_FILE_PATH")
-    )]
-    pub head_path: Option<String>,
+pub struct ContributionChange {
+    /// The established effect of the comparison on one contribution.
+    pub kind: ChangeKind,
+    /// One contribution's Source address, binding and optional public symbol address.
+    #[validate(nested)]
+    pub before: Option<ChangeIdentity>,
+    /// One contribution's Source address, binding and optional public symbol address.
+    #[validate(nested)]
+    pub after: Option<ChangeIdentity>,
 }
-/// What the revision did to the symbol.
+/// The established effect of the comparison on one contribution.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
-pub enum SymbolVersionKind {
-    /// The revision brought the symbol into existence.
-    #[serde(rename = "introduced")]
+pub enum ChangeKind {
+    /// Bytes, binding or source path changed.
+    #[serde(rename = "modified")]
     #[default]
-    Introduced,
-    /// The revision changed the implementation without touching the signature.
-    #[serde(rename = "body_changed")]
-    BodyChanged,
-    /// The revision changed the declared interface.
-    #[serde(rename = "signature_changed")]
-    SignatureChanged,
-    /// The revision relocated the declaration to another path.
-    #[serde(rename = "moved")]
-    Moved,
-    /// The revision deleted the declaration.
+    Modified,
+    /// This contribution was absent before.
+    #[serde(rename = "added")]
+    Added,
+    /// This contribution is absent after.
     #[serde(rename = "removed")]
     Removed,
-    /// The revision changed the annotations on the declaration.
-    #[serde(rename = "decorators_changed")]
-    DecoratorsChanged,
 }
-impl core::fmt::Display for SymbolVersionKind {
+impl core::fmt::Display for ChangeKind {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Introduced => write!(f, "introduced"),
-            Self::BodyChanged => write!(f, "body_changed"),
-            Self::SignatureChanged => write!(f, "signature_changed"),
-            Self::Moved => write!(f, "moved"),
+            Self::Modified => write!(f, "modified"),
+            Self::Added => write!(f, "added"),
             Self::Removed => write!(f, "removed"),
-            Self::DecoratorsChanged => write!(f, "decorators_changed"),
         }
     }
 }
-impl<'de> serde::Deserialize<'de> for SymbolVersionKind {
+impl<'de> serde::Deserialize<'de> for ChangeKind {
     fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
         match s.to_ascii_lowercase().as_str() {
-            "introduced" => Ok(SymbolVersionKind::Introduced),
-            "body_changed" => Ok(SymbolVersionKind::BodyChanged),
-            "signature_changed" => Ok(SymbolVersionKind::SignatureChanged),
-            "moved" => Ok(SymbolVersionKind::Moved),
-            "removed" => Ok(SymbolVersionKind::Removed),
-            "decorators_changed" => Ok(SymbolVersionKind::DecoratorsChanged),
+            "modified" => Ok(ChangeKind::Modified),
+            "added" => Ok(ChangeKind::Added),
+            "removed" => Ok(ChangeKind::Removed),
             _ => {
                 Err(
                     serde::de::Error::unknown_variant(
                         &s,
-                        &[
-                            "introduced",
-                            "body_changed",
-                            "signature_changed",
-                            "moved",
-                            "removed",
-                            "decorators_changed",
-                        ],
+                        &["modified", "added", "removed"],
                     ),
                 )
             }
         }
     }
+}
+/// One contribution's Source address, binding and optional public symbol address.
+#[serde_with::skip_serializing_none]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    validator::Validate,
+    oas3_gen_support::Default
+)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeIdentity {
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    #[validate(length(max = 8_192u64), regex(path = "REGEX_CHANGE_IDENTITY_FQDN"))]
+    pub fqdn: Option<String>,
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
+    pub source: String,
+    pub binding: Option<std::collections::HashMap<String, String>>,
+}
+/// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+pub type SymbolAddress = String;
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
+pub struct SymbolBinding {
+    /// Additional properties not defined in the schema.
+    #[serde(flatten)]
+    pub additional_properties: std::collections::HashMap<String, String>,
 }
 /// A bounded edge walk starting at one symbol.
 ///
@@ -2720,7 +2697,7 @@ pub struct SymbolContribution {
     /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
     /// fails the read that touches them with `content_unavailable`.
     pub path: Option<String>,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: Option<String>,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -2754,7 +2731,7 @@ pub struct Pagination {
 /// symbol's history names commits and the symbols changed beside it: it follows first
 /// parents from the served revision, or the selected releases in version order, through the
 /// commits the history store holds, and follows the declaration's file across a rename that
-/// kept its bytes. It is bounded by `[providers.history] max_revisions` and by a shallow
+/// kept its bytes. It stops at a shallow
 /// clone's boundary. A package or runtime symbol's history names the collected releases of
 /// its namespace that introduced, changed, or removed its declaration, and carries only release
 /// edges.
@@ -2766,14 +2743,6 @@ pub struct SymbolHistory {
     /// The commit edges newest first, then the `co_changes` edges, most shared commits
     /// first. A package or runtime symbol's release edges come newest release first.
     pub edges: Vec<HistoryEdge>,
-    /// Whether the history reached the repository's first commit, or for a package or
-    /// runtime symbol the oldest collected release of its namespace. `false` when the
-    /// `max_revisions` bound, a shallow clone's boundary, or the oldest selected release
-    /// ended it first, or while the history store has not yet analyzed the served
-    /// revision, so commits older than the listed ones may have touched the symbol.
-    pub complete: bool,
-    /// The co-change edges a symbol history left out, counted per bound.
-    pub co_changes_truncated: Option<CoChangeTruncation>,
 }
 /// One edge from a symbol in its history. Every commit edge names the commit as a
 /// `rift://revision/git/<commit>` revision. Every release edge names the release as a
@@ -2786,14 +2755,14 @@ pub enum HistoryEdge {
     #[default]
     HistoryCommit(HistoryEdgeHistoryCommit),
     /// The commit changed the symbol's declaration in place.
-    Object(HistoryEdgeObject),
-    /// The commit deleted the symbol's declaration.
     HistoryCommit2(HistoryEdgeHistoryCommit2),
+    /// The commit deleted the symbol's declaration.
+    HistoryCommit3(HistoryEdgeHistoryCommit3),
     /// The commit moved the symbol's declaration, unchanged, from another path: the file
     /// moved with its bytes kept, or the declaration moved into another file. The
     /// declaration at `from` under the same qualified name is the symbol it was renamed
     /// from.
-    Object2(HistoryEdgeObject2),
+    Object(HistoryEdgeObject),
     /// The symbol and `symbol` changed in the same commits, counted over the commits the
     /// history lists.
     SymbolFqdn(HistoryEdgeSymbolFqdn),
@@ -2801,10 +2770,10 @@ pub enum HistoryEdge {
     /// the symbol's namespace that declares the symbol.
     Revision(HistoryEdgeRevision),
     /// The release changed the symbol's declaration from the collected release before it.
-    Object3(HistoryEdgeObject3),
+    Revision2(HistoryEdgeRevision2),
     /// The release deleted the symbol's declaration: the collected release before it
     /// declares the symbol, and this release does not.
-    Revision2(HistoryEdgeRevision2),
+    Revision3(HistoryEdgeRevision3),
 }
 impl HistoryEdge {
     /// The commit brought the symbol into existence.
@@ -2814,9 +2783,16 @@ impl HistoryEdge {
             ..Default::default()
         })
     }
-    /// The commit deleted the symbol's declaration.
+    /// The commit changed the symbol's declaration in place.
     pub fn commit2(commit: HistoryCommit) -> Self {
         Self::HistoryCommit2(HistoryEdgeHistoryCommit2 {
+            commit,
+            ..Default::default()
+        })
+    }
+    /// The commit deleted the symbol's declaration.
+    pub fn commit3(commit: HistoryCommit) -> Self {
+        Self::HistoryCommit3(HistoryEdgeHistoryCommit3 {
             commit,
             ..Default::default()
         })
@@ -2829,10 +2805,17 @@ impl HistoryEdge {
             ..Default::default()
         })
     }
-    /// The release deleted the symbol's declaration: the collected release before it
-    /// declares the symbol, and this release does not.
+    /// The release changed the symbol's declaration from the collected release before it.
     pub fn revision2(revision: String) -> Self {
         Self::Revision2(HistoryEdgeRevision2 {
+            revision,
+            ..Default::default()
+        })
+    }
+    /// The release deleted the symbol's declaration: the collected release before it
+    /// declares the symbol, and this release does not.
+    pub fn revision3(revision: String) -> Self {
+        Self::Revision3(HistoryEdgeRevision3 {
             revision,
             ..Default::default()
         })
@@ -2860,58 +2843,6 @@ pub struct HistoryCommit {
     /// address.
     pub author: CommitAuthor,
 }
-/// Which part of a declaration a `changed_in` commit or a `changed_in_release` release
-/// changed.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
-pub enum HistoryChange {
-    /// The commit changed the declared interface.
-    #[default]
-    SignatureChanged,
-    /// The commit changed the implementation without touching the signature.
-    BodyChanged,
-    /// The commit changed the annotations on the declaration.
-    DecoratorsChanged,
-}
-impl core::fmt::Display for HistoryChange {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::SignatureChanged => write!(f, "signature_changed"),
-            Self::BodyChanged => write!(f, "body_changed"),
-            Self::DecoratorsChanged => write!(f, "decorators_changed"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for HistoryChange {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "signature_changed" => Ok(HistoryChange::SignatureChanged),
-            "body_changed" => Ok(HistoryChange::BodyChanged),
-            "decorators_changed" => Ok(HistoryChange::DecoratorsChanged),
-            _ => {
-                Err(
-                    serde::de::Error::unknown_variant(
-                        &s,
-                        &["signature_changed", "body_changed", "decorators_changed"],
-                    ),
-                )
-            }
-        }
-    }
-}
-/// The co-change edges a symbol history left out, counted per bound.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct CoChangeTruncation {
-    /// Listed commits that changed too many declarations to count toward any co-change
-    /// edge.
-    pub commits_past_bound: u64,
-    /// Co-changed symbols past the most `co_changes` edges one history answers.
-    pub symbols_past_bound: u64,
-}
 /// One warning attached to a read result. The answer stands; the warning carries evidence
 /// of a condition the caller weighs before relying on it.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -2919,7 +2850,7 @@ pub struct CoChangeTruncation {
 pub struct ReadWarning {
     #[default(Some("object_unavailable".to_string()))]
     pub code: Option<String>,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: Option<String>,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -2978,8 +2909,6 @@ pub struct ReadWarning {
     /// The engines the walk took unconfirmed, by accepted process key, sorted. Inline
     /// processes use the exact language identity segment.
     pub processes: Option<Vec<String>>,
-    /// Changed paths the comparison stopped at, equal to the bound it reached.
-    pub paths_max: Option<u64>,
     /// Bounded classes a global API failure can carry in a read warning.
     pub failure_class: Option<GlobalFailureClass>,
     /// Stable conditions a global package page can report while returning valid items.
@@ -3381,8 +3310,6 @@ pub enum SourceContent {
     /// Source bytes that do not form UTF-8.
     Address2(SourceContentSourceAddress2),
 }
-/// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-pub type SourceAddress = String;
 /// One grammar element in the selected file. Offsets refer to the full file.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
@@ -3647,8 +3574,6 @@ impl DeclarationPositionResult {
         })
     }
 }
-/// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-pub type SymbolAddress = String;
 /// Reads the paths of call edges that lead from one symbol to another at a selected revision.
 #[serde_with::skip_serializing_none]
 #[derive(
@@ -3799,9 +3724,6 @@ pub struct EdgeGroup {
     /// Multiple projections of one original record consume one slot; independent records
     /// consume separate slots even when their payloads or locations are equal.
     pub occurrences: Option<Vec<EdgeOccurrence>>,
-    /// Provider exhausted this subject's adjacency and established complete coverage.
-    /// A page with `edge_coverage_missing` can carry retained witnesses with `complete: false`.
-    pub complete: bool,
 }
 /// One edge merged by source, exact kind, target and physical occurrence.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -3848,7 +3770,7 @@ pub struct QueryOccurrence {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct QuerySymbol {
-    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
+    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SourceSyntaxElement`
     /// and is connected through Edge.
     pub symbol: Symbol,
     /// The selected contributions, each addressed by source unit, byte span, and revision.
@@ -3858,7 +3780,7 @@ pub struct QuerySymbol {
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct QuerySource {
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: String,
     /// Complete lowercase SHA-256 digest of immutable source bytes.
     pub digest: String,
@@ -4191,18 +4113,15 @@ pub struct PackageSearchHit {
     /// One package as its package manager identifies it.
     #[validate(nested)]
     pub package: PackageIdentity,
-    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
+    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SourceSyntaxElement`
     /// and is connected through Edge.
     #[validate(nested)]
     pub symbol: Symbol,
     /// The provider's qualified declaration name used for identifier ranking, with its original spelling.
     #[validate(length(min = 1u64, max = 8_192u64))]
     pub qualified_name: String,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    #[validate(
-        length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_UNIT")
-    )]
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
     pub unit: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -4326,7 +4245,7 @@ pub struct PackagePatternRequest {
 /// The smallest declaration whose range holds a match. A match no declaration holds carries none.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 pub struct PackagePatternDeclaration {
-    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
+    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SourceSyntaxElement`
     /// and is connected through Edge.
     pub symbol: Symbol,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
@@ -4348,7 +4267,7 @@ pub struct PackagePatternDeclaration {
 pub struct PackagePatternHit {
     /// One package as its package manager identifies it.
     pub package: PackageIdentity,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -5449,14 +5368,11 @@ pub struct DocumentationSourceIdentityProjectPath {
     oas3_gen_support::Default
 )]
 #[serde(deny_unknown_fields, default)]
-pub struct DocumentationSourceIdentitySourceUnitId {
+pub struct DocumentationSourceIdentitySourceAddress {
     #[default("package".to_string())]
     pub kind: String,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    #[validate(
-        length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_UNIT")
-    )]
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
+    #[validate(length(max = 8_192u64))]
     pub unit: String,
 }
 /// A valid identifier stored in the notebook.
@@ -5527,7 +5443,7 @@ pub struct SearchHitTargetDocumentationHit {
 pub struct SearchHitTargetSymbol {
     #[default("symbol".to_string())]
     pub target: String,
-    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
+    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SourceSyntaxElement`
     /// and is connected through Edge.
     #[validate(nested)]
     pub symbol: Symbol,
@@ -5589,7 +5505,7 @@ pub enum ExactSymbolsParamsFqdn {
 pub struct ExactSymbolResultObject {
     #[default("found".to_string())]
     pub outcome: String,
-    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
+    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SourceSyntaxElement`
     /// and is connected through Edge.
     pub symbol: Symbol,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
@@ -5602,7 +5518,7 @@ pub struct ExactSymbolResultObject {
     /// symbol's history names commits and the symbols changed beside it: it follows first
     /// parents from the served revision, or the selected releases in version order, through the
     /// commits the history store holds, and follows the declaration's file across a rename that
-    /// kept its bytes. It is bounded by `[providers.history] max_revisions` and by a shallow
+    /// kept its bytes. It stops at a shallow
     /// clone's boundary. A package or runtime symbol's history names the collected releases of
     /// its namespace that introduced, changed, or removed its declaration, and carries only release
     /// edges.
@@ -5654,19 +5570,16 @@ pub struct HistoryEdgeHistoryCommit {
 /// The commit changed the symbol's declaration in place.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
-pub struct HistoryEdgeObject {
+pub struct HistoryEdgeHistoryCommit2 {
     #[default("changed_in".to_string())]
     pub edge: String,
     /// One commit a history edge names, with where the symbol's declaration lived in it.
     pub commit: HistoryCommit,
-    /// Which part of a declaration a `changed_in` commit or a `changed_in_release` release
-    /// changed.
-    pub change: HistoryChange,
 }
 /// The commit deleted the symbol's declaration.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
-pub struct HistoryEdgeHistoryCommit2 {
+pub struct HistoryEdgeHistoryCommit3 {
     #[default("removed_in".to_string())]
     pub edge: String,
     /// One commit a history edge names, with where the symbol's declaration lived in it.
@@ -5678,7 +5591,7 @@ pub struct HistoryEdgeHistoryCommit2 {
 /// from.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
-pub struct HistoryEdgeObject2 {
+pub struct HistoryEdgeObject {
     #[default("renamed_from".to_string())]
     pub edge: String,
     /// One commit a history edge names, with where the symbol's declaration lived in it.
@@ -5716,20 +5629,17 @@ pub struct HistoryEdgeRevision {
 /// The release changed the symbol's declaration from the collected release before it.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
-pub struct HistoryEdgeObject3 {
+pub struct HistoryEdgeRevision2 {
     #[default("changed_in_release".to_string())]
     pub edge: String,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
-    /// Which part of a declaration a `changed_in` commit or a `changed_in_release` release
-    /// changed.
-    pub change: HistoryChange,
 }
 /// The release deleted the symbol's declaration: the collected release before it
 /// declares the symbol, and this release does not.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
-pub struct HistoryEdgeRevision2 {
+pub struct HistoryEdgeRevision3 {
     #[default("removed_in_release".to_string())]
     pub edge: String,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
@@ -6053,12 +5963,12 @@ impl<'de> serde::Deserialize<'de> for PackageDocumentationHitContributingField {
 pub struct PackageSearchItemVariant0 {
     /// One package as its package manager identifies it.
     pub package: PackageIdentity,
-    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
+    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SourceSyntaxElement`
     /// and is connected through Edge.
     pub symbol: Symbol,
     /// The provider's qualified declaration name used for identifier ranking, with its original spelling.
     pub qualified_name: String,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -6131,7 +6041,7 @@ pub struct PackageSearchItemVariant2 {
     /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
     /// fails the read that touches them with `content_unavailable`.
     pub path: Option<String>,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: Option<String>,
     /// Shortest edge path to this hit, present when a traversal reached it,
     /// including a hit also matched lexically.
@@ -6139,9 +6049,8 @@ pub struct PackageSearchItemVariant2 {
     /// Number of edges in `traversal_path`. It is present exactly when `traversal_path` is
     /// present and equals its length.
     pub distance: Option<u64>,
-    /// How one declaration differs between the two compared revisions, and where it lives on
-    /// each side.
-    pub change: Option<SymbolChange>,
+    /// One shared contribution comparison record.
+    pub change: Option<ContributionChange>,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub last_revision: Option<String>,
 }

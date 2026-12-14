@@ -7,7 +7,7 @@ use rift_core::PortableSymbolFacts;
 use rift_error::RiftError;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::index::PackageSymbol;
-use rift_protocol::read::{Digest, EdgeKind, ExactKind, SourceUnitId, SymbolKind, TextRange};
+use rift_protocol::read::{Digest, EdgeKind, ExactKind, SourceAddress, SymbolKind, TextRange};
 use rift_provider::AssembledSymbol;
 use rift_syntax::{
     ByteRange, EcmaScriptNodeKind, EcmaScriptSymbolKind, StaticBindingKind, SyntaxSymbol,
@@ -27,7 +27,7 @@ struct Local<'source> {
 
 #[derive(Default)]
 struct PlacedDeclarations {
-    by_range: BTreeMap<(SourceUnitId, ByteRange), Vec<usize>>,
+    by_range: BTreeMap<(SourceAddress, ByteRange), Vec<usize>>,
     identity_counts: BTreeMap<SymbolFqdn, usize>,
 }
 

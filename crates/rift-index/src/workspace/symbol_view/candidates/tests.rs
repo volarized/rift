@@ -111,7 +111,8 @@ fn contribution(
     );
     match path {
         Some(path) => builder.source(rift_core::DeclarationBinding::new(
-            rift_core::SourceUnitId::parse(&format!("rift://source/project/{path}")).expect("unit"),
+            rift_core::SourceUnitId::for_project(&rift_core::ProjectPath::new(path).expect("path"))
+                .expect("unit"),
             rift_core::SourceRange::new(0, 1).expect("range"),
         )),
         None => builder,
@@ -786,7 +787,10 @@ fn java_method(
         SymbolFqdn::parse("rift://symbol/local/~/java/com/acme/util#Parser/parse").expect("owner"),
     )
     .source(rift_core::DeclarationBinding::new(
-        rift_core::SourceUnitId::parse("rift://source/project/Parser.java").expect("unit"),
+        rift_core::SourceUnitId::for_project(
+            &rift_core::ProjectPath::new("Parser.java").expect("path"),
+        )
+        .expect("unit"),
         rift_core::SourceRange::new(range.0, range.1).expect("range"),
     ))
     .equivalence(equivalence)

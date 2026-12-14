@@ -600,8 +600,9 @@ fn number_use(
 
 /// The coordinate of a span in a workspace unit, absent for another source.
 fn span_coordinate(span: &rift_protocol::read::SourceUnitSpan) -> Option<Coordinate> {
-    let unit = span.unit.0.parse::<SourceUnitId>().ok()?;
-    Some((unit, span.range.start, span.range.end))
+    local_coordinate(&span.unit.with_range(span.range.clone()).ok()?)
+        .ok()
+        .flatten()
 }
 
 fn coordinate(binding: &DeclarationBinding) -> Coordinate {
@@ -766,4 +767,30 @@ fn ranges(
         ..row.clone()
     };
     Ok(vec![row, token])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_claim_spans_keep_their_project_file_coordinate() {
+        let unit = SourceAddress::parse(
+            "rift://source?namespace=local&project=local&worktree=local&path=caller.py",
+        )
+        .expect("contextual source");
+        let span = rift_protocol::read::SourceUnitSpan {
+            unit,
+            range: rift_protocol::read::TextRange { start: 8, end: 14 },
+        };
+        let path = rift_core::ProjectPath::new("caller.py").expect("project path");
+        assert_eq!(
+            span_coordinate(&span),
+            Some((
+                SourceUnitId::for_project(&path).expect("source unit"),
+                8,
+                14
+            ))
+        );
+    }
 }

@@ -30,9 +30,10 @@ fn established_module(
     if syntax.language() != &ShippedLanguage::Python.language() {
         return None;
     }
-    // Selection proves the file is the captured one, and the index keys its facts by the
-    // file's identity: membership by path identifies the captured source.
-    if !captured.contains_key(file.path.as_str()) {
+    // Selection pairs each file's syntax facts with the source they were parsed from, and
+    // the provider recorded the identity key of that source: membership by path and that
+    // recorded key identify the captured source.
+    if syntax.source_identity().is_none() || !captured.contains_key(file.path.as_str()) {
         return None;
     }
     let identity = prepared.anchors.get(file.path.as_str())?.get(".")?;

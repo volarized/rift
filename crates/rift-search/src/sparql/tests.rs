@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use rift_error::{ErrorSlug, RiftError, errors};
 use rift_protocol::read::{
-    Edge, EdgeKind, Language, SourceUnitId, SourceUnitSpan, SymbolFqdn, TextRange,
+    Edge, EdgeKind, Language, SourceAddress, SourceUnitSpan, SymbolFqdn, TextRange,
     TraversalDirection,
 };
 use rift_protocol::revision::Revision;
@@ -16,7 +16,7 @@ use super::{
 const MAIN: &str = "rift://symbol/local/~/rust/app/main";
 const PARSE: &str = "rift://symbol/local/~/rust/app/parser/parse";
 const LOAD: &str = "rift://symbol/local/~/rust/app/config/load";
-const UNIT: &str = "rift://source/project/src/main.rs";
+const UNIT: &str = "rift://source?namespace=local&path=src/main.rs";
 const COMMIT: &str = "rift://revision/git/0123456789abcdef0123456789abcdef01234567";
 const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
 const TREE: &str = "rift://revision/tree/9f86d081884c7d65.1";
@@ -39,7 +39,7 @@ fn revision(iri: &str) -> RevisionIri {
 /// A dataset holding every fact kind once.
 fn model(limits: GraphLimits) -> Result<GraphDataset, RiftError> {
     let (main, parse, load) = (symbol(MAIN), symbol(PARSE), symbol(LOAD));
-    let unit = SourceUnitId(UNIT.to_owned());
+    let unit = SourceAddress::parse(UNIT).expect("source address");
     let (commit, release, tree) = (revision(COMMIT), revision(RELEASE), revision(TREE));
     let language = rust();
     let facts = [
@@ -100,7 +100,7 @@ fn model(limits: GraphLimits) -> Result<GraphDataset, RiftError> {
 fn insert_syntax_elements(
     graph: &mut GraphDatasetBuilder,
     main: &SymbolFqdn,
-    unit: &SourceUnitId,
+    unit: &SourceAddress,
     revision: &RevisionIri,
     language: &Language,
 ) -> Result<(), RiftError> {
@@ -231,7 +231,10 @@ fn reified_edge_keeps_target_and_provider_evidence_for_each_use() {
     for (provider, start) in [("static", 10), ("lsp", 64), ("static", 10)] {
         let edge = edge_use(MAIN, provider, 0);
         let contribution = SourceUnitSpan {
-            unit: SourceUnitId("rift://source/cargo/demo/~/src/lib.rs".to_owned()),
+            unit: SourceAddress::parse(
+                "rift://source?namespace=cargo&package=demo&path=src/lib.rs",
+            )
+            .expect("source address"),
             range: TextRange {
                 start,
                 end: start + 42,
@@ -396,7 +399,7 @@ fn reified_edge_preserves_the_plain_triple_bound() {
 fn a_contribution_at_the_same_bytes_in_two_revisions_has_two_graph_addresses() {
     let mut graph = GraphDataset::builder(GraphLimits::default());
     let symbol = symbol(MAIN);
-    let unit = SourceUnitId(UNIT.to_owned());
+    let unit = SourceAddress::parse(UNIT).expect("source address");
     let span = SyntaxLocation {
         unit: &unit,
         range: &TextRange { start: 4, end: 30 },
@@ -1180,7 +1183,7 @@ fn history_queries_select_their_symbols_and_revision_facts() {
 #[test]
 fn history_projection_preserves_commit_and_release_events() {
     use rift_protocol::read::{
-        CommitAuthor, HistoryChange, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory,
+        CommitAuthor, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory,
     };
     use rift_protocol::revision::Revision;
 
@@ -1203,12 +1206,9 @@ fn history_projection_preserves_commit_and_release_events() {
             },
             HistoryEdge::ChangedIn {
                 commit: commit.clone(),
-                change: HistoryChange::BodyChanged,
             },
             HistoryEdge::RemovedIn { commit },
         ],
-        complete: true,
-        co_changes_truncated: None,
     };
     let released = SymbolHistory {
         symbol: symbol("rift://symbol/cargo/demo/~/rust/demo#main"),
@@ -1218,12 +1218,9 @@ fn history_projection_preserves_commit_and_release_events() {
             },
             HistoryEdge::ChangedInRelease {
                 revision: release.clone(),
-                change: HistoryChange::BodyChanged,
             },
             HistoryEdge::RemovedInRelease { revision: release },
         ],
-        complete: true,
-        co_changes_truncated: None,
     };
     let mut dataset = GraphDataset::builder(GraphLimits::default());
     dataset.insert_history(&history).expect("history projects");
@@ -1276,4 +1273,85 @@ fn syntax_selection_keeps_optional_parent_indexes_with_the_selected_owner() {
             ),
         }
     }
+}
+
+/// A source read for `lamp` at bytes 4..8 of a file: the declaration's item element and one
+/// nested element, numbered in the file's pre-order.
+fn lamp_read(text: &str) -> rift_protocol::source_bytes::SourceRead {
+    let element = |index: u64, parent: Option<u64>, kind: &str, start: u64, end: u64| {
+        serde_json::json!({
+            "unit": "rift://source?namespace=local&path=lib.rs",
+            "contribution": "rift://source?namespace=local&path=lib.rs#4-8",
+            "index": index, "parent": parent, "kind": kind, "language": "rust",
+            "range": {"start": start, "end": end},
+        })
+    };
+    serde_json::from_value(serde_json::json!({
+        "contents": [{
+            "uri": "rift://source?namespace=local&path=lib.rs#4-8",
+            "mimeType": "text/plain",
+            "text": text,
+        }],
+        "syntax": [
+            element(12, None, "function_item", 4, 8),
+            element(15, Some(12), "identifier", 5, 7),
+        ],
+    }))
+    .expect("source read fixture")
+}
+
+#[test]
+fn contribution_syntax_renumbers_parents_from_the_item_and_slices_read_bytes()
+-> Result<(), RiftError> {
+    let lamp = symbol(MAIN);
+    let unit = SourceAddress::local_file("lib.rs");
+    let span = TextRange { start: 4, end: 8 };
+    let location = SyntaxLocation {
+        unit: &unit,
+        range: &span,
+    };
+    let mut builder = GraphDataset::builder(GraphLimits::default());
+    builder.insert_contribution_syntax(
+        &lamp,
+        &revision(TREE),
+        location,
+        &lamp_read("lamp"),
+        true,
+    )?;
+    let dataset = builder.build();
+    assert_eq!(
+        rows(
+            &dataset,
+            "SELECT ?index ?kind ?parent ?source { ?n a :SyntaxElement ; :index ?index ; :kind ?kind ; :source ?source OPTIONAL { ?n :parent/:index ?parent } } ORDER BY ?index"
+        ),
+        vec![
+            vec!["0", "function_item", "unbound", "lamp"],
+            vec!["1", "identifier", "0", "am"],
+        ]
+    );
+
+    for (text, nested) in [("灯a", 2_usize), ("lam", 2), ("lamp", 1)] {
+        let mut read = lamp_read(text);
+        if let Some(syntax) = read.syntax.as_mut() {
+            syntax.truncate(nested);
+            if nested == 1 {
+                syntax.remove(0);
+            }
+        }
+        let refused = GraphDataset::builder(GraphLimits::default())
+            .insert_contribution_syntax(&lamp, &revision(TREE), location, &read, true)
+            .expect_err("bytes or item the read does not hold");
+        assert_eq!(
+            refused.slug(),
+            errors::server::search_coverage_unavailable::SLUG
+        );
+    }
+    let mut unparsed = lamp_read("lamp");
+    unparsed.syntax = None;
+    assert!(
+        GraphDataset::builder(GraphLimits::default())
+            .insert_contribution_syntax(&lamp, &revision(TREE), location, &unparsed, false)
+            .is_err()
+    );
+    Ok(())
 }

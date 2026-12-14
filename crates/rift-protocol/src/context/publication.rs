@@ -50,7 +50,7 @@ impl PublicationEvidence {
                 && !value.chars().any(char::is_control)
         });
         if !valid {
-            return Err(SelectionUnavailable::EvidenceAbsent);
+            return Err(SelectionUnavailable::NoResultsFound);
         }
         Ok(Self {
             analyzer_revision: analyzer_revision.to_owned(),

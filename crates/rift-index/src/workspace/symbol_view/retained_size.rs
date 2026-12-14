@@ -190,11 +190,12 @@ impl WorkspaceIndex {
         if let Some(Ok(declarations)) = self.symbol_declarations.get() {
             (_, tracker) = arc(declarations, tracker);
         }
-        for path in self.files.keys() {
-            if let Some(framework) = self.frameworks.for_source(
-                path,
-                self.text_files.get(path).and_then(|file| file.identity),
-            ) {
+        for (path, file) in &self.files {
+            if let Some(framework) = file
+                .syntax()
+                .source_identity()
+                .and_then(|identity| self.frameworks.for_source(path, identity))
+            {
                 (_, tracker) = framework.get_heap_size_with_tracker(tracker);
             }
         }

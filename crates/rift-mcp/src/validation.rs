@@ -1044,8 +1044,6 @@ impl ConfigurationState {
             usize::try_from(source.workspace_size.bytes()).unwrap_or(usize::MAX);
         let declarations_max = usize::try_from(source.declarations).unwrap_or(usize::MAX);
         let edges_max = usize::try_from(source.edges).unwrap_or(usize::MAX);
-        let revision_tree_entries_max =
-            usize::try_from(self.history_configuration().tree_entries).unwrap_or(usize::MAX);
         let directory_depth_max = usize::try_from(source.directory_depth).unwrap_or(usize::MAX);
         let results_max =
             usize::try_from(self.search_configuration().results).unwrap_or(usize::MAX);
@@ -1053,7 +1051,6 @@ impl ConfigurationState {
         let large_files = self.text_inclusion().large_files();
         base.with_workspace_bounds(files_max, workspace_bytes_max, declarations_max)
             .and_then(|limits| limits.with_edges(edges_max))
-            .and_then(|limits| limits.with_revision_tree_entries(revision_tree_entries_max))
             .and_then(|limits| limits.with_read_bounds(directory_depth_max, results_max))
             .and_then(|limits| {
                 limits.with_symbol_alternatives_configuration(&self.search_configuration())
@@ -4176,13 +4173,6 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             });
             let visibility = published.configuration.source_visibility();
             let counted = Arc::clone(&files);
-            let revisions_max = usize::try_from(
-                published
-                    .configuration
-                    .history_configuration()
-                    .max_revisions,
-            )
-            .unwrap_or(usize::MAX);
             let shared = self
                 .blocking
                 .run_on_blocking_thread(
@@ -4194,7 +4184,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                             (bounds, Some(workers)),
                             refresh,
                             changed.as_ref().map(|(base, paths)| (base, paths)),
-                            (&visibility, revisions_max),
+                            &visibility,
                             (&counted, &|| token.is_cancelled()),
                         )
                     },
@@ -4933,9 +4923,8 @@ async fn prepare_initial_workspace_steps(
             operation = "index.build",
             total,
             taken = initial.preparation.files_taken_from_peer(),
-            equal = initial.preparation.files_equal_to_peer(),
             "index prepared beside another checkout of the repository; taken counts the \
-             files whose bytes were not read, equal the files read and found unchanged"
+             files whose bytes were not read"
         );
     }
     let current = Arc::clone(&read_published(&context.published).await.current);
@@ -9184,28 +9173,46 @@ pub(crate) mod tests {
     #[test]
     fn executable_only_observation_advances_workspace_state() -> TestResult {
         use std::os::unix::fs::PermissionsExt as _;
-        let directory = tempfile::tempdir()?;
-        let root = directory.path();
-        let path = ProjectPath::new("lib.rs")?;
-        let absolute = root.join(path.as_str());
-        let bytes = b"pub fn beacon() {}\n";
-        fs::write(&absolute, bytes)?;
-        fs::set_permissions(&absolute, fs::Permissions::from_mode(0o644))?;
-        let before = stable_candidate(root, 0)?;
+        for tracked in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path();
+            let path = ProjectPath::new("lib.rs")?;
+            let absolute = root.join(path.as_str());
+            let bytes = b"pub fn beacon() {}\n";
+            fs::write(&absolute, bytes)?;
+            fs::set_permissions(&absolute, fs::Permissions::from_mode(0o644))?;
+            if tracked {
+                rift_history::fixture::init(root);
+                rift_history::fixture::commit_all(root, "track non-executable source");
+            }
+            let before = stable_candidate(root, 0)?;
 
-        fs::set_permissions(&absolute, fs::Permissions::from_mode(0o755))?;
-        let (after, changes) = rebuilt_naming(root, &before, &path)?;
-        assert_eq!(changed_paths(&changes), Some(vec!["lib.rs".to_owned()]));
-        assert_ne!(before.revision, after.revision);
-        assert_eq!(
-            before.reads.file_digest(&path),
-            after.reads.file_digest(&path)
-        );
-        assert_ne!(
-            after.reads.file_state_digest(&path),
-            before.reads.file_state_digest(&path),
-            "the executable bit moves the file's state key"
-        );
+            fs::set_permissions(&absolute, fs::Permissions::from_mode(0o755))?;
+            let (after, changes) = rebuilt_naming(root, &before, &path)?;
+            assert_eq!(changed_paths(&changes), Some(vec!["lib.rs".to_owned()]));
+            assert_ne!(before.revision, after.revision);
+            assert_eq!(
+                before.reads.file_digest(&path) == after.reads.file_digest(&path),
+                tracked,
+                "tracked bytes retain their blob key; an untracked stat move rekeys"
+            );
+            for published in [&before, &after] {
+                assert_eq!(
+                    published
+                        .reads
+                        .workspace_index()
+                        .text_files()
+                        .find(|file| file.path() == &path)
+                        .map(rift_index::TextSourceFile::content),
+                    Some("pub fn beacon() {}\n")
+                );
+            }
+            assert_ne!(
+                after.reads.file_state_digest(&path),
+                before.reads.file_state_digest(&path),
+                "the executable bit moves the file's state key"
+            );
+        }
         Ok(())
     }
 

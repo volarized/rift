@@ -20,7 +20,7 @@ pub enum SelectionUnavailable {
     /// Reads disagree about their selected publication.
     Stale,
     /// Required input or publication evidence is absent.
-    EvidenceAbsent,
+    NoResultsFound,
     /// The selection exceeds its count or byte bound.
     Bound,
 }
@@ -32,7 +32,7 @@ impl SelectionUnavailable {
         match self {
             Self::Conflicting | Self::Stale => SymbolUnavailableReason::ViewContext,
             Self::Unavailable => SymbolUnavailableReason::ExactRelease,
-            Self::Ambiguous | Self::EvidenceAbsent | Self::Bound => {
+            Self::Ambiguous | Self::NoResultsFound | Self::Bound => {
                 SymbolUnavailableReason::NoResultsFound
             }
         }
@@ -370,10 +370,10 @@ impl SelectedRelease {
     pub fn accept_source(&self, source: &SourceAddress) -> Result<(), SelectionUnavailable> {
         self.owner.accept_source(source)?;
         if source.selector("submodule").is_some() {
-            return Err(SelectionUnavailable::EvidenceAbsent);
+            return Err(SelectionUnavailable::NoResultsFound);
         }
         if matches!(self.owner, ContextOwner::Package { .. }) && self.artifact.is_none() {
-            return Err(SelectionUnavailable::EvidenceAbsent);
+            return Err(SelectionUnavailable::NoResultsFound);
         }
         if source.selector("revision") != Some(self.revision.as_str()) {
             return Err(SelectionUnavailable::Conflicting);

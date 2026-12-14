@@ -68,12 +68,12 @@ pub trait FactExtractor {
 
 /// Runs `extractor` over `publication` and imports its facts with [`accept_producer_facts`].
 ///
-/// The extractor runs only when the publication covers its language, and its output must
+/// The extractor runs only when the publication retains source units of its language, and its output must
 /// name the extractor's own producer and language.
 ///
 /// # Errors
 /// Returns `producer_fact_invalid` naming `language` with `uncovered` before the extractor
-/// runs when the publication has no coverage for its language, and naming `producer` or
+/// runs when the publication has no source units for its language, and naming `producer` or
 /// `language` with `mismatch` when the output names another one; the extractor's refusal
 /// unchanged; every refusal of [`accept_producer_facts`].
 pub fn accept_extracted_facts<E: FactExtractor + ?Sized>(
@@ -83,9 +83,9 @@ pub fn accept_extracted_facts<E: FactExtractor + ?Sized>(
 ) -> Result<PackagePublication, RiftError> {
     let language = extractor.language();
     let covered = publication
-        .coverage
+        .units
         .iter()
-        .any(|coverage| &coverage.language == language);
+        .any(|unit| &unit.language == language);
     if !covered {
         return Err(invalid("language", "uncovered"));
     }

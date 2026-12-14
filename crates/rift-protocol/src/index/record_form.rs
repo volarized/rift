@@ -9,14 +9,14 @@
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{PackageAnalysisWarning, PackageArtifact, PackageCoverage, PackageDocumentKind};
+use super::{PackageAnalysisWarning, PackageArtifact, PackageDocumentKind};
 use crate::documentation::DocumentationIndex;
 use crate::identity::{Registry, SymbolNamespace};
 use crate::producer::FactProducer;
 use crate::read::{
     Digest, Documentation, EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions,
     IDENTITY_PATH_CHARACTER, LANGUAGE_IDENTITY_PATTERN, Language, ProjectPath, Signature,
-    SourceUnitId, SourceUnitSpan, SymbolFqdn, SymbolKind, SymbolOrigin, TypeBinding,
+    SourceAddress, SourceUnitSpan, SymbolFqdn, SymbolKind, SymbolOrigin, TypeBinding,
 };
 use crate::revision::Revision;
 
@@ -49,8 +49,6 @@ pub struct PackageRecordHeader {
     /// Selected immutable artifact when the caller established its identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<PackageArtifact>,
-    /// Independent coverage of each selected language.
-    pub coverage: Vec<PackageCoverage>,
     /// Documentation facts over the selected source units.
     pub documentation: DocumentationIndex,
     /// What the analyzer could not do, in the order it met each. Absent when empty.
@@ -108,7 +106,7 @@ pub struct PackageRecordLists {
 pub struct PackageUnitRecord {
     /// The unit's identity. Absent when the publication namespace and `path` spell it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<SourceUnitId>,
+    pub unit: Option<SourceAddress>,
     /// The file's path relative to the package root.
     pub path: ProjectPath,
     /// The language whose provider parsed it.

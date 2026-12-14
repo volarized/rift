@@ -36,6 +36,36 @@ pub(crate) use entry::{
 };
 pub(crate) use resolution::ResolutionModes;
 
+pub(super) fn manifest_path(directory: &str) -> String {
+    if directory.is_empty() {
+        PACKAGE_MANIFEST.into()
+    } else {
+        format!("{directory}/{PACKAGE_MANIFEST}")
+    }
+}
+
+pub(super) fn changed_metadata_paths(
+    input: &ModulePlacementInput<'_>,
+    selected: &BTreeSet<ProjectPath>,
+) -> BTreeSet<ProjectPath> {
+    if !selected
+        .iter()
+        .any(|path| path.as_str() == PACKAGE_MANIFEST)
+    {
+        return BTreeSet::new();
+    }
+    let Some(metadata) = captured_metadata(input) else {
+        return BTreeSet::new();
+    };
+    [
+        EcmaScriptLanguage::JavaScript,
+        EcmaScriptLanguage::TypeScript,
+    ]
+    .into_iter()
+    .filter_map(|language| entry_path(&metadata, language))
+    .collect()
+}
+
 /// Establishes declarations in an entry module from captured owner and metadata.
 /// Conditional targets no static consumer selects and uncaptured module roots remain unresolved.
 pub(super) fn prepare(
@@ -48,6 +78,24 @@ pub(super) fn prepare(
     });
     retain_unique_scoped_identities(&mut prepared, |_, _, _| true);
     prepared
+}
+
+/// Prepares one selected file an entry names, recording it as a dependent of the manifest.
+fn prepare_entry_file(
+    input: &ModulePlacementInput<'_>,
+    files: &PackageFiles<'_>,
+    file: &SelectedFile<'_>,
+    module: &str,
+    prepared: &mut PreparedModule,
+) {
+    if !selected_source_is_valid(files, file) {
+        return;
+    }
+    Arc::make_mut(&mut prepared.binding_dependents)
+        .entry(PACKAGE_MANIFEST.into())
+        .or_default()
+        .insert(file.path.as_str().to_owned());
+    prepare_file(input, file, module, prepared);
 }
 
 fn prepare_with(
@@ -123,10 +171,7 @@ fn prepare_with(
             else {
                 continue;
             };
-            if !selected_source_is_valid(&files, file) {
-                continue;
-            }
-            prepare_file(input, file, module, &mut prepared);
+            prepare_entry_file(input, &files, file, module, &mut prepared);
         }
         prepare_ambient_modules(input, &files, selected, &mut prepared);
         map_declared_types(&files, metadata, selected, &mut prepared);
@@ -705,6 +750,7 @@ fn declaration_targets<'facts>(
 /// the file is the captured one, and the index keys its facts by the file's identity.
 fn selected_source_is_valid(files: &PackageFiles<'_>, file: &SelectedFile<'_>) -> bool {
     ShippedLanguage::of(file.syntax.language()).is_some_and(ShippedLanguage::is_ecmascript)
+        && file.syntax.parsed_from(file.syntax_source())
         && files.contains_source(file.path)
 }
 

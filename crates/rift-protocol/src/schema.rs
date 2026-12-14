@@ -1841,20 +1841,6 @@ pub fn symbol_lookup_hit_addresses_one_location(schema: &mut Schema) {
     append(schema, one_of(vec![requires(&[path]), requires(&[unit])]));
 }
 
-/// A [`SyntaxElement`](crate::read::SyntaxElement) states `default: []` on `kinds` and `regions`, and
-/// `default: {}` on `extensions`.
-pub fn declare_syntax_element_empty_defaults(schema: &mut Schema) {
-    use crate::read::SyntaxElement;
-    declare_empty_array_defaults(
-        schema,
-        &[
-            property!(SyntaxElement, kinds),
-            property!(SyntaxElement, regions),
-        ],
-    );
-    declare_empty_object_defaults(schema, &[property!(SyntaxElement, extensions)]);
-}
-
 /// A [`Symbol`](crate::read::Symbol) states `default: []` on its collection fields,
 /// `default: {}` on `extensions`, and `default: false` on `document_local`.
 pub fn declare_symbol_empty_defaults(schema: &mut Schema) {
@@ -2920,15 +2906,6 @@ mod tests {
         let object = json!({});
         assert_default_cases(vec![
             (
-                "SyntaxElement",
-                serde_json::to_value(schema_for!(crate::read::SyntaxElement)).expect("schema"),
-                vec![
-                    ("kinds", array.clone()),
-                    ("regions", array.clone()),
-                    ("extensions", object.clone()),
-                ],
-            ),
-            (
                 "Symbol",
                 serde_json::to_value(schema_for!(crate::read::Symbol)).expect("schema"),
                 vec![
@@ -2976,7 +2953,7 @@ mod tests {
             (
                 "SymbolLookupResult",
                 serde_json::to_value(schema_for!(crate::read::SymbolLookupResult)).expect("schema"),
-                vec![("warnings", array.clone())],
+                vec![("warnings", array)],
             ),
         ]);
     }

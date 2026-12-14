@@ -99,15 +99,6 @@ fn assert_structural_implementation(parameters: &str, self_type: &str) {
         }),
         "{self_type}: Self::helper() must resolve to the structural member"
     );
-    let coverage = publication
-        .coverage
-        .iter()
-        .find(|coverage| ShippedLanguage::of(&coverage.language) == Some(ShippedLanguage::Rust))
-        .expect("Rust coverage");
-    assert!(
-        coverage.identity_complete,
-        "{self_type}: Rust identity coverage must remain complete"
-    );
 }
 
 #[test]
@@ -152,7 +143,7 @@ fn implementations_are_contributions_of_the_imported_type() {
         .map(|declaration| {
             declaration
                 .unit
-                .0
+                .as_str()
                 .rsplit('/')
                 .next()
                 .expect("file")
@@ -228,7 +219,7 @@ fn a_reexporting_module_that_implements_the_type_publishes_both_symbols() {
             .declarations
             .iter()
             .map(|declaration| {
-                let unit = declaration.unit.0.rsplit('/').next().expect("file");
+                let unit = declaration.unit.as_str().rsplit('/').next().expect("file");
                 let symbol = declaration.symbol.as_str();
                 (
                     symbol.strip_prefix(ROOT).unwrap_or(symbol).to_owned(),
@@ -452,7 +443,7 @@ fn assert_defined(modules: &[(&str, &str)], defined: &Defined<'_>) {
         .iter()
         .find(|document| document.identity == id)
         .map_or("", |document| {
-            document.unit.0.rsplit('/').next().expect("file")
+            document.unit.as_str().rsplit('/').next().expect("file")
         });
     assert_eq!(document, defined.document, "{modules:?}");
 }
@@ -556,7 +547,7 @@ fn a_foreign_type_defines_its_cross_module_implementation_identity() {
         .filter(|item| item.symbol.as_str() == type_id)
         .map(|item| {
             (
-                item.unit.0.rsplit('/').next(),
+                item.unit.as_str().rsplit('/').next(),
                 item.syntax_element_kind.as_deref(),
             )
         })
@@ -569,11 +560,9 @@ fn a_foreign_type_defines_its_cross_module_implementation_identity() {
         ]
         .into()
     );
-    assert!(
-        publication.documents.iter().any(|document| {
-            document.identity == type_id && document.unit.0.ends_with("/task.rs")
-        })
-    );
+    assert!(publication.documents.iter().any(|document| {
+        document.identity == type_id && document.unit.as_str().ends_with("task.rs")
+    }));
 }
 
 #[test]

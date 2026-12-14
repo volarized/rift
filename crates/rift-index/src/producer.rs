@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use rift_error::{RiftError, errors};
 use rift_protocol::index::{PackageOccurrence, PackagePublication, StoredEdge};
 use rift_protocol::producer::{
-    FactCoverage, FactKind, FactProducer, ProducerEdge, ProducerFacts, ProducerOccurrence,
+    FactKind, FactProducer, ProducerEdge, ProducerFacts, ProducerOccurrence,
 };
-use rift_protocol::read::{SourceUnitId, SourceUnitSpan, SymbolFqdn};
+use rift_protocol::read::{SourceAddress, SourceUnitSpan, SymbolFqdn};
 use rift_syntax::{ByteRange, SyntaxDocument, SyntaxLimits, SyntaxMatch, SyntaxSource};
 
 use crate::located_syntax_element::{LocatedSyntax, SyntaxAddress};
@@ -37,7 +37,7 @@ pub struct PublicationSyntax<'publication> {
     publication: &'publication PackagePublication,
     limits: SyntaxLimits,
     addresses: BTreeMap<(&'publication str, u64, u64), &'publication SymbolFqdn>,
-    parsed: BTreeMap<SourceUnitId, ParsedUnit<'publication>>,
+    parsed: BTreeMap<SourceAddress, ParsedUnit<'publication>>,
 }
 
 impl std::fmt::Debug for PublicationSyntax<'_> {
@@ -57,7 +57,7 @@ impl<'publication> PublicationSyntax<'publication> {
         for declaration in &publication.declarations {
             addresses.insert(
                 (
-                    declaration.unit.0.as_str(),
+                    declaration.unit.as_str(),
                     declaration.range.start,
                     declaration.range.end,
                 ),
@@ -81,7 +81,7 @@ impl<'publication> PublicationSyntax<'publication> {
     /// retained source no longer parses.
     pub fn syntax_element_at(
         &mut self,
-        unit: &SourceUnitId,
+        unit: &SourceAddress,
         range: ByteRange,
         matching: SyntaxMatch,
     ) -> Result<LocatedSyntax, RiftError> {
@@ -107,7 +107,7 @@ impl<'publication> PublicationSyntax<'publication> {
 
     fn parse(
         &self,
-        unit: &SourceUnitId,
+        unit: &SourceAddress,
         range: ByteRange,
     ) -> Result<ParsedUnit<'publication>, RiftError> {
         let record = self
@@ -124,6 +124,8 @@ impl<'publication> PublicationSyntax<'publication> {
                     SyntaxSource {
                         path: &path,
                         text: &record.source,
+                        // Located syntax is read once and never matched to a file.
+                        identity: None,
                     },
                     self.limits,
                 )
@@ -144,7 +146,7 @@ impl<'publication> PublicationSyntax<'publication> {
     /// declaration whose range is the declaration's item range.
     fn declarations_of(
         &self,
-        unit: &SourceUnitId,
+        unit: &SourceAddress,
         document: &SyntaxDocument,
     ) -> Vec<Option<SymbolFqdn>> {
         document
@@ -152,7 +154,7 @@ impl<'publication> PublicationSyntax<'publication> {
             .iter()
             .map(|symbol| {
                 let key = (
-                    unit.0.as_str(),
+                    unit.as_str(),
                     symbol.item_range.start,
                     symbol.item_range.end,
                 );
@@ -164,12 +166,9 @@ impl<'publication> PublicationSyntax<'publication> {
 
 /// Adds one producer's facts to `publication`.
 ///
-/// Every added edge and occurrence names `facts.producer`, and the coverage entry of
-/// `facts.language` gains one entry per covered kind. An edge that names only its
-/// `occurrence` starts at the symbol whose declaration encloses it; every range a fact names
-/// must resolve to a syntax element of its unit. The coverage entry's `edges` stay as package
-/// analysis wrote them: an imported kind states who emitted its facts, never that they are
-/// complete.
+/// Every added edge and occurrence names `facts.producer`. An edge naming only its
+/// `occurrence` starts at the declaration enclosing it. Every fact range must resolve to
+/// a syntax element in a retained source unit.
 ///
 /// The added edges join the built-in ones in [`StoredEdge::stored_order`], so the order the
 /// producer emitted them in does not reach the publication's bytes. Occurrences are kept in
@@ -177,7 +176,7 @@ impl<'publication> PublicationSyntax<'publication> {
 /// [`PackagePublication::validate_facts`] before it is returned.
 ///
 /// # Errors
-/// Returns `producer_fact_invalid` for a language the publication has no coverage for, a fact of a kind `facts.kinds` does not name, a kind
+/// Returns `producer_fact_invalid` for a language the publication has no source unit for, a fact of a kind `facts.kinds` does not name, a kind
 /// already covered by this producer, an edge naming neither `from` nor `occurrence`,
 /// or one naming only an `occurrence` outside every declaration; `producer_range_unresolved`
 /// for a range that resolves to no syntax element.
@@ -193,7 +192,7 @@ pub fn accept_producer_facts(
         edges,
         occurrences,
     } = facts;
-    let (coverage, kinds) = admitted_kinds(&publication, &producer, &language, kinds)?;
+    let kinds = admitted_kinds(&publication, &producer, &language, kinds)?;
     admit_counts(&kinds, edges.len(), occurrences.len())?;
     let (mut edges, occurrences) = {
         let mut syntax_elements = PublicationSyntax::new(&publication, limits);
@@ -213,38 +212,40 @@ pub fn accept_producer_facts(
     publication
         .occurrences
         .sort_by(PackageOccurrence::stored_order);
-    publication.coverage[coverage]
-        .facts
-        .extend(kinds.into_iter().map(|kind| FactCoverage {
-            kind,
-            producer: Some(producer.clone()),
-        }));
     publication.validate_facts()?;
     Ok(publication)
 }
 
-/// The position of `language`'s coverage entry and the kinds `facts` covers, refused when
-/// the publication has no coverage for `language` or the producer already covers one of the
-/// kinds there.
+/// Admits distinct fact kinds for a retained language, refusing a producer kind already recorded.
 fn admitted_kinds(
     publication: &PackagePublication,
     producer: &FactProducer,
     language: &rift_protocol::read::Language,
     kinds: Vec<FactKind>,
-) -> Result<(usize, BTreeSet<FactKind>), RiftError> {
-    let position = publication
-        .coverage
+) -> Result<BTreeSet<FactKind>, RiftError> {
+    if !publication
+        .units
         .iter()
-        .position(|coverage| &coverage.language == language)
-        .ok_or_else(|| invalid("language", "uncovered"))?;
-    let coverage = &publication.coverage[position];
+        .any(|unit| &unit.language == language)
+    {
+        return Err(invalid("language", "uncovered"));
+    }
     let mut admitted = BTreeSet::new();
     for kind in kinds {
-        if coverage.covers(kind, Some(producer)) || !admitted.insert(kind) {
+        let repeated = match kind {
+            FactKind::Edges => publication.edges.iter().any(|edge| {
+                edge.producer.as_ref() == Some(producer) && &edge.from.language() == language
+            }),
+            FactKind::Occurrences => publication.occurrences.iter().any(|occurrence| {
+                occurrence.producer.as_ref() == Some(producer)
+                    && &occurrence.symbol.language() == language
+            }),
+        };
+        if repeated || !admitted.insert(kind) {
             return Err(invalid("kinds", "duplicate"));
         }
     }
-    Ok((position, admitted))
+    Ok(admitted)
 }
 
 fn admit_counts(
@@ -361,9 +362,9 @@ fn invalid(field: &str, violation: &str) -> RiftError {
         .error()
 }
 
-fn unresolved(unit: &SourceUnitId, range: ByteRange) -> RiftError {
+fn unresolved(unit: &SourceAddress, range: ByteRange) -> RiftError {
     errors::analysis::producer_range_unresolved()
-        .unit(unit.0.as_str())
+        .unit(unit.as_str())
         .start(range.start)
         .end(range.end)
         .error()

@@ -22,7 +22,7 @@ use rift_protocol::dependencies::{
 use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
     Digest, ExactKind, Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
-    SOURCE_WARNINGS_MAX, SearchScope, SourceLocationKind, SourceUnitId, Symbol, SymbolFqdn,
+    SOURCE_WARNINGS_MAX, SearchScope, SourceAddress, SourceLocationKind, Symbol, SymbolFqdn,
     SymbolLookupHit, SymbolLookupParams, SymbolLookupResult, TextRange, TreeRevision,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
@@ -38,7 +38,6 @@ mod symbol;
 pub use canonical::{
     InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, RetainedViewLimits,
 };
-pub use source_bytes::selected_source_syntax;
 pub use symbol::SymbolPresence;
 
 /// Inputs for one cancellable current-tree read-service build.
@@ -1114,9 +1113,6 @@ impl ReadService {
         history: HistoryConfiguration,
         cache: WorkspaceContentCache,
     ) -> Result<Self, RiftError> {
-        let limits = limits.with_revision_tree_entries(
-            usize::try_from(history.tree_entries).unwrap_or(usize::MAX),
-        )?;
         let index = WorkspaceIndex::at_revision_with_owner_and_cache(
             (repository, owner),
             state,
@@ -1173,12 +1169,11 @@ impl ReadService {
     pub fn seed_repository_syntax(
         &self,
         visibility: &SourceVisibility,
-        commits_max: usize,
         cache: &WorkspaceContentCache,
         progress: (&rift_index::FileProgress, &dyn Fn() -> bool),
     ) -> Result<(), RiftError> {
         self.index
-            .seed_repository_syntax(visibility, commits_max, cache, progress)
+            .seed_repository_syntax(visibility, cache, progress)
     }
 
     /// Derives lexical rows for retained commit file versions the served generation does
@@ -1209,7 +1204,7 @@ impl ReadService {
         bounds: rift_index::repository_generation::RepositoryLexicalBounds,
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<CoreProjectPath>)>,
-        base: (&SourceVisibility, usize),
+        base: &SourceVisibility,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<bool, RiftError> {
         self.publish_repository_generation_on(
@@ -1237,7 +1232,7 @@ impl ReadService {
         ),
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<CoreProjectPath>)>,
-        base: (&SourceVisibility, usize),
+        base: &SourceVisibility,
         progress: (&Arc<rift_index::FileProgress>, &dyn Fn() -> bool),
     ) -> Result<bool, RiftError> {
         self.index.publish_repository_generation_on(
@@ -1266,7 +1261,6 @@ impl ReadService {
     pub fn seed_repository_generations(
         &self,
         visibility: &SourceVisibility,
-        commits_max: usize,
         policy: &str,
         cache: &WorkspaceContentCache,
         (files, cancelled): (&Arc<rift_index::FileProgress>, &dyn Fn() -> bool),
@@ -1274,7 +1268,7 @@ impl ReadService {
         if let Some(view) = cache.repository_view(self.index.namespace(), policy)? {
             let view = view.with_files(Arc::clone(files), rift_index::WriteStep::Generations);
             self.index
-                .seed_repository_generations(visibility, commits_max, &view, cancelled)?;
+                .seed_repository_generations(visibility, &view, cancelled)?;
         }
         files.grow(rift_index::WriteStep::Generations, 0);
         Ok(())
@@ -1593,7 +1587,7 @@ impl ReadService {
         let mut disagreements = Vec::new();
         for (matched, assembled) in window {
             let (mut hit, disagreement) =
-                Self::project_hit(&self.index, matched, assembled, timelines.as_mut())?;
+                Self::project_hit(matched, assembled, timelines.as_mut())?;
             disagreements.extend(disagreement);
             if include_documentation && let Some(symbol) = &hit.symbol.fqdn {
                 hit.documentation = Some(rift_index::documentation_context(
@@ -1676,19 +1670,15 @@ impl ReadService {
     /// One name lookup hit from the project index, with the `symbol_disagreement`
     /// warning its assembly raised.
     fn project_hit(
-        index: &WorkspaceIndex,
         matched: SymbolMatch<'_>,
         assembled: (Symbol, Option<ReadWarning>),
         timelines: Option<&mut SymbolTimelines>,
     ) -> Result<(SymbolLookupHit, Option<ReadWarning>), RiftError> {
         let (symbol, disagreement) = assembled;
         let history = match (timelines, symbol.fqdn.as_ref()) {
-            (Some(timelines), Some(identity)) => Some(timelines.timeline(
-                index,
-                language_provider(matched.file.syntax().language()),
-                matched,
-                identity.clone(),
-            )?),
+            (Some(timelines), Some(identity)) => {
+                Some(timelines.timeline(matched, identity.clone())?)
+            }
             _ => None,
         };
         let (path, unit) = hit_location(symbol.origin.location, matched.file.path());
@@ -1718,7 +1708,6 @@ impl ReadService {
             self.index.root(),
             self.revision.as_ref(),
             &self.history,
-            self.index.limits().syntax(),
             self.stored_history.get(),
         )
     }
@@ -1900,14 +1889,14 @@ fn assembled_wire_symbol(readable: &ReadableSymbol) -> Symbol {
 fn hit_location(
     location: Option<SourceLocationKind>,
     path: &CoreProjectPath,
-) -> (Option<ProjectPath>, Option<SourceUnitId>) {
+) -> (Option<ProjectPath>, Option<SourceAddress>) {
     match location {
         None | Some(SourceLocationKind::Project) => (Some(project_path(path)), None),
         Some(
             SourceLocationKind::Dependency
             | SourceLocationKind::Stdlib
             | SourceLocationKind::External,
-        ) => (None, Some(source_unit_id(path))),
+        ) => (None, Some(file_id(path))),
     }
 }
 
@@ -2024,8 +2013,8 @@ pub(crate) fn language_selects(filter: &Language, candidate: &Language) -> bool 
         && (filter.dialect.is_none() || filter.dialect == candidate.dialect)
 }
 
-pub(crate) fn file_id(path: &CoreProjectPath) -> SourceUnitId {
-    SourceUnitId::project(path.as_str())
+pub(crate) fn file_id(path: &CoreProjectPath) -> SourceAddress {
+    SourceAddress::local_file(path.as_str())
 }
 
 /// Projects one index-build warning onto its wire form.
@@ -2061,7 +2050,7 @@ pub(crate) fn source_warnings(warnings: &[WorkspaceIndexWarning]) -> Vec<ReadWar
 }
 
 /// [`source_warnings`] for the files `warnings` selects.
-fn selected_source_warnings<'warning>(
+pub(crate) fn selected_source_warnings<'warning>(
     warnings: impl Iterator<Item = &'warning WorkspaceIndexWarning> + Clone,
 ) -> Vec<ReadWarning> {
     let framework = warnings
@@ -2123,15 +2112,6 @@ fn unparsed_warning(unparsed: &[&WorkspaceIndexWarning]) -> Option<ReadWarning> 
         count = unparsed.len(),
     );
     Some(ReadWarning::LargeFileUnparsed { files, detail })
-}
-
-/// Mints the project resolver's source-unit identity: the resolver name, then the
-/// project-relative path as the resolver's own canonical unit key.
-pub(crate) fn source_unit_id(path: &CoreProjectPath) -> SourceUnitId {
-    SourceUnitId(format!(
-        "rift://source/project/{}",
-        rift_core::encode_path(path.as_str())
-    ))
 }
 
 /// Project-relative path, as the wire model carries it.
@@ -2312,8 +2292,7 @@ pub(crate) mod tests {
     use rift_protocol::configuration::{LanguageConfiguration, WorkspaceConfiguration};
     use rift_protocol::read::{
         Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
-        SOURCE_WARNINGS_MAX, SearchScope, SymbolFqdn, SymbolLookupParams, SyntaxElement,
-        SyntaxKind,
+        SOURCE_WARNINGS_MAX, SearchScope, SymbolLookupParams, SyntaxKind, TextRange,
     };
     use serde_json::json;
     use tempfile::TempDir;
@@ -2371,7 +2350,7 @@ pub(crate) mod tests {
     fn structural_changes(root: &Path, path: &str, name: &str) -> TestResult {
         let older = revision_service(root, "HEAD~1")?;
         let newer = revision_service(root, "HEAD")?;
-        let state = |service: &ReadService| -> TestResult<crate::history::SymbolState> {
+        let state = |service: &ReadService| -> TestResult<String> {
             let path = rift_core::ProjectPath::new(path)?;
             let file = service
                 .index()
@@ -2393,20 +2372,13 @@ pub(crate) mod tests {
                     .map(rift_protocol::identity::SymbolFqdn::as_str),
                 Some(identity.as_str())
             );
-            Ok(crate::history::SymbolState::Present(vec![
-                crate::history::SymbolShape::from_source(file.source(), symbol),
-            ]))
+            Ok(file.source()[usize::try_from(symbol.item_range.start)?
+                ..usize::try_from(symbol.item_range.end)?]
+                .to_owned())
         };
         let older = state(&older)?;
         let newer = state(&newer)?;
-        assert_eq!(
-            crate::history::classify(&older, &newer),
-            Some(rift_protocol::read::SymbolVersionKind::BodyChanged)
-        );
-        assert_eq!(
-            crate::history::classify(&crate::history::SymbolState::Absent, &older),
-            Some(rift_protocol::read::SymbolVersionKind::Introduced)
-        );
+        assert_ne!(older, newer, "captured declaration contribution changed");
         Ok(())
     }
 
@@ -2796,19 +2768,47 @@ pub(crate) mod tests {
             .to_owned())
     }
 
-    /// The item syntax element `service` lists for the symbol a name lookup hit names.
+    /// The outermost declaration syntax element a name lookup hit spans, with its source text.
+    struct ItemSyntax {
+        contribution: Option<rift_protocol::identity::SourceAddress>,
+        unit: rift_protocol::identity::SourceAddress,
+        range: TextRange,
+        source: String,
+    }
+
+    /// The item syntax element `service`'s publication holds over the bytes a name lookup hit
+    /// spans.
     fn item_syntax_element(
         service: &ReadService,
         hit: &serde_json::Value,
-    ) -> TestResult<SyntaxElement> {
-        let id = SymbolFqdn::parse(hit["symbol"]["fqdn"].as_str().ok_or("hit identity")?)
-            .expect("canonical symbol FQDN");
-        super::syntax_test::read(service, &id, 1, 10, None)?
-            .declarations
-            .into_iter()
-            .flat_map(|declaration| declaration.syntax)
-            .find(|syntax_element| syntax_element.index == 0)
-            .ok_or_else(|| "the symbol's item syntax element".into())
+    ) -> TestResult<ItemSyntax> {
+        use rift_protocol::identity::SourceAddress;
+        use rift_protocol::source_bytes::SourceContent;
+        let path = rift_core::ProjectPath::new(hit["path"].as_str().ok_or("hit path")?)?;
+        let range = TextRange {
+            start: hit["range"]["start"].as_u64().ok_or("range start")?,
+            end: hit["range"]["end"].as_u64().ok_or("range end")?,
+        };
+        let read = service.publication_source(&path, range.clone())?;
+        let [SourceContent::Text { text, .. }] = read.contents.as_slice() else {
+            return Err("source text".into());
+        };
+        let item = read
+            .syntax
+            .iter()
+            .flatten()
+            .find(|element| {
+                element.contribution.as_ref().and_then(SourceAddress::range) == Some(&element.range)
+            })
+            .ok_or("the symbol's item syntax element")?;
+        let start = usize::try_from(item.range.start - range.start)?;
+        let end = usize::try_from(item.range.end - range.start)?;
+        Ok(ItemSyntax {
+            contribution: item.contribution.clone(),
+            unit: item.unit.clone(),
+            range: item.range.clone(),
+            source: text.get(start..end).ok_or("item bytes")?.to_owned(),
+        })
     }
 
     fn fixture() -> TestResult<(TempDir, ReadService)> {
@@ -2916,32 +2916,6 @@ pub(crate) mod tests {
 
     /// Exercises every Rust declaration kind, a private and a restricted
     /// visibility, and a comment plus an expression statement.
-
-    #[test]
-    fn contributions_keep_stale_index_warning_without_unrelated_source_warnings() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        fs::write(
-            directory.path().join("Cargo.toml"),
-            "[package]\nname='beacon'\nversion='1.0.0'\n[lib]\npath='kept.rs'\n",
-        )?;
-        fs::write(directory.path().join("kept.rs"), "pub fn kept() {}\n")?;
-        fs::write(directory.path().join("invalid.rs"), [0xff])?;
-        let mut service = contributions_service(directory.path(), &SourceVisibility::default())?;
-        service.revisions = super::CapturedRevisions {
-            tree_revision: "bbbbbbbbbbbbbbbb.2".to_owned(),
-            index_tree_revision: "bbbbbbbbbbbbbbbb.1".to_owned(),
-        };
-
-        let matched = service.index().symbols("kept", 10)?[0];
-        let id = super::symbol_fqdn(service.index(), matched)?.ok_or("kept identity")?;
-        let result = super::syntax_test::read(&service, &id, 1, 10, None)?;
-        assert_eq!(result.warnings, service.revisions.warnings());
-        assert!(matches!(
-            result.warnings.as_slice(),
-            [ReadWarning::StaleIndex { .. }]
-        ));
-        Ok(())
-    }
 
     #[test]
     fn hit_location_answers_exactly_one_address_for_every_location_kind() -> TestResult {
@@ -3131,16 +3105,12 @@ pub(crate) mod tests {
         );
 
         let item = item_syntax_element(&service, &value["hits"][0])?;
-        assert_eq!(
-            item.index, 0,
-            "the contribution's item syntax element comes first"
-        );
         let contribution = item
             .contribution
             .as_ref()
             .ok_or("the item belongs to a contribution")?;
-        assert_eq!(contribution.unit, item.unit);
-        assert_eq!(contribution.range, item.range);
+        assert_eq!(contribution.without_range(), item.unit);
+        assert_eq!(contribution.range(), Some(&item.range));
 
         let top_level: SymbolLookupParams = serde_json::from_value(json!({"name": "Beacon"}))?;
         let top_value = serde_json::to_value(service.lookup_symbol(&top_level)?)?;
@@ -3196,7 +3166,7 @@ pub(crate) mod tests {
 
     /// One symbol changed four ways across four commits: introduced, body
     /// grown, signature widened, decorated. The timeline lists them newest
-    /// first with the classifier's kinds.
+    /// first with contribution change kinds.
     fn timeline_fixture() -> TestResult<TempDir> {
         let directory = tempfile::tempdir()?;
         rift_history::fixture::init(directory.path());
@@ -3225,16 +3195,26 @@ pub(crate) mod tests {
         Ok(directory)
     }
 
-    /// Each wire history edge as its `edge` tag, followed by its `change` when it has one.
+    /// Each wire history edge's effect tag.
     fn edge_labels(edges: &[serde_json::Value]) -> Vec<String> {
         edges
             .iter()
+            .map(|edge| edge["edge"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    fn co_change_facts(edges: &[serde_json::Value]) -> Vec<(String, u64)> {
+        edges
+            .iter()
+            .filter(|edge| edge["edge"] == "co_changes")
             .map(|edge| {
-                let tag = edge["edge"].as_str().unwrap_or_default();
-                match edge["change"].as_str() {
-                    Some(change) => format!("{tag} {change}"),
-                    None => tag.to_owned(),
-                }
+                (
+                    edge["symbol"]
+                        .as_str()
+                        .expect("co-change identity")
+                        .to_owned(),
+                    edge["commits"].as_u64().expect("co-change count"),
+                )
             })
             .collect()
     }
@@ -3249,6 +3229,7 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "beacon", "include": {"history": true}}))?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -3264,10 +3245,13 @@ pub(crate) mod tests {
         assert_eq!(
             kinds,
             [
-                "changed_in decorators_changed",
-                "changed_in signature_changed",
-                "changed_in body_changed",
-                "introduced_in"
+                "changed_in",
+                "changed_in",
+                "changed_in",
+                "introduced_in",
+                "co_changes",
+                "co_changes",
+                "co_changes"
             ]
         );
         let summaries: Vec<&str> = edges
@@ -3283,7 +3267,7 @@ pub(crate) mod tests {
                 "introduce beacon"
             ]
         );
-        for edge in edges {
+        for edge in edges.iter().filter(|edge| edge.get("commit").is_some()) {
             let commit = &edge["commit"];
             assert_eq!(commit["path"], json!("src/lib.rs"));
             assert_eq!(commit["timestamp"], json!("2026-01-01T00:00:00+00:00"));
@@ -3296,6 +3280,17 @@ pub(crate) mod tests {
                 "a commit edge names the full hex commit id as a git revision"
             );
         }
+        assert_eq!(
+            co_change_facts(edges),
+            [
+                (local_identity("toml", &["Cargo.toml", "package"]), 1),
+                (local_identity("toml", &["Cargo.toml", "package > name"]), 1),
+                (
+                    local_identity("toml", &["Cargo.toml", "package > version"]),
+                    1
+                )
+            ]
+        );
         Ok(())
     }
 
@@ -3304,6 +3299,7 @@ pub(crate) mod tests {
         let directory = timeline_fixture()?;
         rift_history::fixture::git(directory.path(), &["tag", "grown", "main~2"]);
         let service = revision_service(directory.path(), "grown")?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "beacon", "include": {"history": true}}))?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -3312,8 +3308,25 @@ pub(crate) mod tests {
             .ok_or("history must carry edges")?;
         assert_eq!(
             edge_labels(edges),
-            ["changed_in body_changed", "introduced_in"],
-            "the walk starts at the addressed commit, not the branch head"
+            [
+                "changed_in",
+                "introduced_in",
+                "co_changes",
+                "co_changes",
+                "co_changes"
+            ],
+            "the timeline starts at the addressed commit"
+        );
+        assert_eq!(
+            co_change_facts(edges),
+            [
+                (local_identity("toml", &["Cargo.toml", "package"]), 1),
+                (local_identity("toml", &["Cargo.toml", "package > name"]), 1),
+                (
+                    local_identity("toml", &["Cargo.toml", "package > version"]),
+                    1
+                )
+            ]
         );
         Ok(())
     }
@@ -3348,6 +3361,7 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "beacon", "include": {"history": true}}))?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -3448,7 +3462,7 @@ pub(crate) mod tests {
             .filter_map(|warning| match warning {
                 ReadWarning::SourceUnavailable {
                     unit: Some(unit), ..
-                } => Some(unit.0.as_str()),
+                } => Some(unit.as_str()),
                 _ => None,
             })
             .collect();
@@ -4188,60 +4202,58 @@ pub(crate) mod tests {
         Ok((directory, service))
     }
 
-    /// An edit that moves a contribution's bytes preserves its syntax preorder positions.
+    /// An edit that moves a contribution's bytes preserves its syntax preorder below its item.
     #[test]
     fn an_edit_in_one_declaration_leaves_another_declarations_indexes() -> TestResult {
         let (_before_directory, before) = service_over(NESTED_SOURCE)?;
         let edited = NESTED_SOURCE.replace("        1\n", "        let one = 1;\n        one\n");
         let (_after_directory, after) = service_over(&edited)?;
-        let address = |syntax_element: &rift_protocol::read::SyntaxElement| {
-            (
-                syntax_element.kind.0.clone(),
-                syntax_element.index,
-                syntax_element.parent,
-            )
+        let read = |service: &ReadService, source: &str| -> TestResult<_> {
+            let start = u64::try_from(source.find("pub fn dim").ok_or("dim")?)?;
+            let range = TextRange {
+                start,
+                end: u64::try_from(source.len())?,
+            };
+            let read =
+                service.publication_source(&rift_core::ProjectPath::new("src/lib.rs")?, range)?;
+            let elements = read.syntax.ok_or("syntax")?;
+            let root = elements.first().ok_or("dim item")?.clone();
+            let contribution = root.contribution.clone().ok_or("dim contribution")?;
+            assert_eq!(contribution.range(), Some(&root.range));
+            let item = usize::try_from(root.range.start)?..usize::try_from(root.range.end)?;
+            assert_eq!(&source[item], "pub fn dim() {}");
+            assert!(
+                elements
+                    .iter()
+                    .all(|element| element.contribution.as_ref() == Some(&contribution))
+            );
+            let preorder = elements
+                .iter()
+                .map(|element| {
+                    (
+                        element.kind.0.clone(),
+                        element.index - root.index,
+                        element.parent.map(|parent| parent - root.index),
+                    )
+                })
+                .collect::<Vec<_>>();
+            Ok((contribution, root.index, preorder))
         };
-        let dim_before = super::syntax_test::read(
-            &before,
-            &SymbolFqdn::parse(&(local_identity("rust", &["beacon", "dim"])))
-                .expect("canonical symbol FQDN"),
-            1,
-            10,
-            None,
-        )?;
-        let dim_after = super::syntax_test::read(&after, &dim_before.fqdn, 1, 10, None)?;
-        assert_eq!(dim_before.fqdn, dim_after.fqdn);
-        assert_ne!(dim_before.revision, dim_after.revision);
+        let (dim_before, index_before, preorder_before) = read(&before, NESTED_SOURCE)?;
+        let (dim_after, index_after, preorder_after) = read(&after, &edited)?;
+        assert_ne!(before.served_revision()?, after.served_revision()?);
         assert_eq!(
-            dim_before.declarations[0]
-                .syntax
-                .iter()
-                .map(address)
-                .collect::<Vec<_>>(),
-            dim_after.declarations[0]
-                .syntax
-                .iter()
-                .map(address)
-                .collect::<Vec<_>>(),
+            preorder_before, preorder_after,
             "the edit inside `light` preserves `dim`'s syntax preorder"
         );
         assert_ne!(
-            dim_before.declarations[0].span, dim_after.declarations[0].span,
+            dim_before, dim_after,
             "the edit moved the contribution's bytes"
         );
-        for (page, source) in [(&dim_before, NESTED_SOURCE), (&dim_after, edited.as_str())] {
-            let contribution = &page.declarations[0];
-            let span = &contribution.span;
-            assert_eq!(span.unit.as_str(), "rift://source/project/src/lib.rs");
-            let range = usize::try_from(span.range.start)?..usize::try_from(span.range.end)?;
-            assert_eq!(&source[range], "pub fn dim() {}");
-            assert!(
-                contribution
-                    .syntax
-                    .iter()
-                    .all(|element| element.contribution.as_ref() == Some(span))
-            );
-        }
+        assert_ne!(
+            index_before, index_after,
+            "the edit moved `dim` in the file"
+        );
         Ok(())
     }
 
@@ -4254,13 +4266,12 @@ pub(crate) mod tests {
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
         let hit = &value["hits"][0];
         let item = item_syntax_element(&service, hit)?;
-        assert_eq!(item.index, 0);
         let contribution = item
             .contribution
             .as_ref()
             .ok_or("the item belongs to a contribution")?;
-        assert_eq!(contribution.unit, item.unit);
-        assert_eq!(contribution.range, item.range);
+        assert_eq!(contribution.without_range(), item.unit);
+        assert_eq!(contribution.range(), Some(&item.range));
         assert_eq!(item.source, "pub struct Beacon;");
         assert_eq!(
             declared_text(directory.path(), hit)?,
@@ -4407,6 +4418,7 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let params: SymbolLookupParams =
             serde_json::from_value(json!({"name": "lookup", "include": {"history": true}}))?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -4419,12 +4431,29 @@ pub(crate) mod tests {
             .as_array()
             .ok_or("history must carry edges")?;
         let kinds = edge_labels(edges);
-        assert_eq!(kinds, ["changed_in body_changed", "introduced_in"]);
+        assert_eq!(
+            kinds,
+            [
+                "changed_in",
+                "introduced_in",
+                "co_changes",
+                "co_changes",
+                "co_changes"
+            ]
+        );
         let summaries: Vec<&str> = edges
             .iter()
             .filter_map(|edge| edge["commit"]["summary"].as_str())
             .collect();
         assert_eq!(summaries, ["grow lookup body", "introduce lookup"]);
+        assert_eq!(
+            co_change_facts(edges),
+            [
+                (local_identity("json", &["package.json", "name"]), 1),
+                (local_identity("json", &["package.json", "types"]), 1),
+                (local_identity("json", &["package.json", "version"]), 1)
+            ]
+        );
         Ok(())
     }
 
@@ -4476,6 +4505,7 @@ pub(crate) mod tests {
         let history = HistoryConfiguration::default();
         let service =
             ReadService::build(directory.path(), limits, &visibility, &inclusion, history)?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let request = json!({"name": "Install", "include": {"history": true}});
         let params: SymbolLookupParams = serde_json::from_value(request)?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -4486,19 +4516,25 @@ pub(crate) mod tests {
         let edges = hit["history"]["edges"]
             .as_array()
             .ok_or("history edges required")?;
-        assert_eq!(
-            edge_labels(edges),
-            ["changed_in body_changed", "introduced_in"]
-        );
+        assert_eq!(edge_labels(edges), ["changed_in", "introduced_in"]);
         assert_eq!(hit["path"], json!("docs.md"));
         structural_changes(directory.path(), "docs.md", "Install")?;
         let repository = rift_history::Repository::open(directory.path())?;
         let start = repository.resolve("HEAD")?;
-        let revisions = repository.path_revisions(&start, "docs.md", 2)?;
-        let summaries = revisions
-            .revisions()
+        let summaries = repository
+            .first_parent_window(&start)?
             .iter()
-            .filter_map(|revision| revision.summary())
+            .map(|commit| repository.commit_facts(commit.revision()))
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .map(|facts| {
+                facts
+                    .message()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
             .collect::<Vec<_>>();
         assert_eq!(summaries, ["grow install guide", "introduce install guide"]);
         Ok(())
@@ -4620,6 +4656,7 @@ pub(crate) mod tests {
         let history = HistoryConfiguration::default();
         let service =
             ReadService::build(directory.path(), limits, &visibility, &inclusion, history)?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let request = json!({"name": "server", "include": {"history": true}});
         let params: SymbolLookupParams = serde_json::from_value(request)?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -4632,17 +4669,31 @@ pub(crate) mod tests {
             .ok_or("history edges required")?;
         assert_eq!(
             edge_labels(edges),
-            ["changed_in body_changed", "introduced_in"]
+            ["changed_in", "introduced_in", "co_changes"]
         );
+        assert_eq!(
+            edges[2]["symbol"],
+            json!(local_identity("json", &["settings.json", "server > port"]))
+        );
+        assert_eq!(edges[2]["commits"], json!(2));
         assert_eq!(hit["path"], json!("settings.json"));
         structural_changes(directory.path(), "settings.json", "server")?;
         let repository = rift_history::Repository::open(directory.path())?;
         let start = repository.resolve("HEAD")?;
-        let revisions = repository.path_revisions(&start, "settings.json", 2)?;
-        let summaries = revisions
-            .revisions()
+        let summaries = repository
+            .first_parent_window(&start)?
             .iter()
-            .filter_map(|revision| revision.summary())
+            .map(|commit| repository.commit_facts(commit.revision()))
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .map(|facts| {
+                facts
+                    .message()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
             .collect::<Vec<_>>();
         assert_eq!(summaries, ["grow settings", "introduce settings"]);
         Ok(())
@@ -4665,6 +4716,7 @@ pub(crate) mod tests {
         let history = HistoryConfiguration::default();
         let service =
             ReadService::build(directory.path(), limits, &visibility, &inclusion, history)?;
+        let _store = crate::history::tests::attach_store(&service)?;
         let request = json!({"name": "retries", "include": {"history": true}});
         let params: SymbolLookupParams = serde_json::from_value(request)?;
         let value = serde_json::to_value(service.lookup_symbol(&params)?)?;
@@ -4675,19 +4727,25 @@ pub(crate) mod tests {
         let edges = hit["history"]["edges"]
             .as_array()
             .ok_or("history edges required")?;
-        assert_eq!(
-            edge_labels(edges),
-            ["changed_in body_changed", "introduced_in"]
-        );
+        assert_eq!(edge_labels(edges), ["changed_in", "introduced_in"]);
         assert_eq!(hit["path"], json!("deploy.yml"));
         structural_changes(directory.path(), "deploy.yml", "retries")?;
         let repository = rift_history::Repository::open(directory.path())?;
         let start = repository.resolve("HEAD")?;
-        let revisions = repository.path_revisions(&start, "deploy.yml", 2)?;
-        let summaries = revisions
-            .revisions()
+        let summaries = repository
+            .first_parent_window(&start)?
             .iter()
-            .filter_map(|revision| revision.summary())
+            .map(|commit| repository.commit_facts(commit.revision()))
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .map(|facts| {
+                facts
+                    .message()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
             .collect::<Vec<_>>();
         assert_eq!(summaries, ["grow deploy", "introduce deploy"]);
         Ok(())
@@ -5267,7 +5325,7 @@ pub(crate) mod tests {
         if let Some(identity) = identity {
             builder = builder
                 .source(rift_core::DeclarationBinding::new(
-                    rift_core::SourceUnitId::parse("rift://source/rift.sources.project/src/lib.rs")
+                    rift_core::SourceUnitId::parse("rift://source?namespace=local&path=src/lib.rs")
                         .expect("source unit"),
                     rift_core::SourceRange::new(0, 8).expect("range"),
                 ))
@@ -5622,9 +5680,13 @@ pub(crate) mod tests {
             "racy control baseline",
         )?;
         assert!(
-            baseline_capture.is_current(),
-            "racy setup preserves file contents"
+            !baseline_capture.is_current(),
+            "staging replaces the modified stat identity with its blob identity"
         );
+        assert!(matches!(
+            previous.captured_file_identity(&rift_core::ProjectPath::new("source.rs")?),
+            Some(rift_core::FileIdentity::Blob { .. })
+        ));
         *last = next;
         Ok(racy_time)
     }
@@ -5702,9 +5764,13 @@ pub(crate) mod tests {
         let (baseline_capture, next) =
             paired_capture(root, (last, previous), &old_baseline, "old-mtime baseline")?;
         assert!(
-            baseline_capture.is_current(),
-            "old-mtime setup preserves file contents"
+            !baseline_capture.is_current(),
+            "staging replaces the modified stat identity with its blob identity"
         );
+        assert!(matches!(
+            previous.captured_file_identity(&rift_core::ProjectPath::new("source.rs")?),
+            Some(rift_core::FileIdentity::Blob { .. })
+        ));
         *last = next;
         Ok(())
     }
@@ -5800,9 +5866,13 @@ pub(crate) mod tests {
         let (baseline_capture, next) =
             paired_capture(root, (last, previous), "", "case-rename baseline")?;
         assert!(
-            baseline_capture.is_current(),
-            "commit preserves capture contents"
+            !baseline_capture.is_current(),
+            "staging replaces the modified stat identity with its blob identity"
         );
+        assert!(matches!(
+            previous.captured_file_identity(&rift_core::ProjectPath::new("source.rs")?),
+            Some(rift_core::FileIdentity::Blob { .. })
+        ));
         *last = next;
         let temporary_name = root.join("temporary.rs");
         let case_name = root.join("Source.rs");
@@ -5953,6 +6023,3 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod syntax_test;
-
-#[cfg(test)]
-mod source_syntax_tests;

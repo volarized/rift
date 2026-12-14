@@ -248,7 +248,7 @@ fn after_file_bom(source: &str, range: ByteRange) -> ByteRange {
     range
 }
 
-// The source digest and original syntax element rows establish the capture. Restoration checks
+// The source identity and original syntax element rows establish the capture. Restoration checks
 // the literal bytes and rejects ranges inside strings, comments, or nested groups.
 pub(crate) struct Context<'source> {
     source: &'source str,

@@ -6,7 +6,7 @@ use std::path::Path;
 use rift_core::ProjectPath;
 use rift_error::{RiftError, errors};
 use rift_protocol::configuration::SyntaxFrameworkConfiguration;
-use rift_protocol::read::{ReadWarning, SourceUnitId, SyntaxFramework};
+use rift_protocol::read::{ReadWarning, SourceAddress, SyntaxFramework};
 use rift_syntax::{AngularTemplate, ByteRange, SyntaxDocument, SyntaxLimits, SyntaxSource};
 
 use crate::analyzer::module::typescript::PACKAGE_MANIFEST;
@@ -30,7 +30,7 @@ pub struct ResolvedFramework {
 #[derive(Debug, Default)]
 pub struct FrameworkContext {
     files: BTreeMap<ProjectPath, ResolvedFramework>,
-    identities: BTreeMap<ProjectPath, Option<rift_core::FileIdentity>>,
+    digests: BTreeMap<ProjectPath, rift_core::FileDigest>,
     warnings: Vec<ReadWarning>,
     provider_calls: u64,
 }
@@ -38,7 +38,7 @@ pub struct FrameworkContext {
 impl ResolvedFramework {
     /// Applies the retained interpretation to a captured source under its syntax bounds.
     ///
-    /// The caller retains the source whose file identity admitted this context. Ordinary syntax
+    /// The caller retains the source whose identity key admitted this context. Ordinary syntax
     /// and every original range remain unchanged when interpretation is unavailable. An
     /// interpretation whose syntax facts fail their checks returns the ordinary syntax
     /// with one warning. [`FrameworkContext::apply_for_publication`] records the refusal.
@@ -168,7 +168,6 @@ impl FrameworkContext {
         explicit: &[SyntaxFrameworkConfiguration],
         limits: SyntaxLimits,
         cancelled: &(dyn Fn() -> bool + Sync),
-        identity: &dyn Fn(&ProjectPath) -> Option<rift_core::FileIdentity>,
     ) -> Result<Self, RiftError> {
         let configuration = rift_protocol::configuration::SyntaxConfiguration {
             frameworks: explicit.to_vec(),
@@ -177,11 +176,16 @@ impl FrameworkContext {
         if let Some(violation) = configuration.violation() {
             return Err(rift_core::configuration_violation_error(&violation));
         }
+        let identities = sources
+            .iter()
+            .filter_map(|source| Some((source.path(), source.identity()?)))
+            .collect();
         let sources: BTreeMap<_, _> = sources
             .iter()
             .map(|source| (source.path(), source.text()))
             .collect();
         let inputs = FrameworkInputs {
+            identities,
             manifests: sources
                 .keys()
                 .filter(|path| file_name(path) == PACKAGE_MANIFEST)
@@ -246,10 +250,10 @@ impl FrameworkContext {
             }
         }
         answer.files.retain(|path, _| !blocked.contains(path));
-        answer.identities = answer
+        answer.digests = answer
             .files
             .keys()
-            .map(|path| (path.clone(), identity(path)))
+            .filter_map(|path| Some((path.clone(), *inputs.identities.get(path)?)))
             .collect();
         Ok(answer)
     }
@@ -268,7 +272,11 @@ impl FrameworkContext {
         let Some(provider) = rift_syntax::registry::provider_for_extension(extension(path)) else {
             return Ok(());
         };
-        let source = SyntaxSource { path, text };
+        let source = SyntaxSource {
+            path,
+            text,
+            identity: inputs.identities.get(path).copied(),
+        };
         self.provider_calls += 1;
         let document = match provider.analyze(source, limits) {
             Ok(document) => document,
@@ -324,14 +332,14 @@ impl FrameworkContext {
             && !component_source(path, after)
     }
 
-    /// Context admitted for this captured file identity.
+    /// Context admitted for the captured source under this identity key.
     #[must_use]
     pub fn for_source(
         &self,
         path: &ProjectPath,
-        identity: Option<rift_core::FileIdentity>,
+        digest: &rift_core::FileDigest,
     ) -> Option<&ResolvedFramework> {
-        (self.identities.get(path) == Some(&identity))
+        (self.digests.get(path) == Some(digest))
             .then(|| self.for_path(path))
             .flatten()
     }
@@ -356,11 +364,10 @@ impl FrameworkContext {
     pub fn apply(
         &self,
         source: SyntaxSource<'_>,
-        identity: Option<rift_core::FileIdentity>,
         limits: SyntaxLimits,
         document: SyntaxDocument,
     ) -> Result<(SyntaxDocument, Vec<ReadWarning>, u64), RiftError> {
-        self.apply_with_refusal(source, identity, limits, document, |_| {})
+        self.apply_with_refusal(source, limits, document, |_| {})
     }
 
     /// Applies framework interpretation and records any syntax facts refused at publication.
@@ -373,11 +380,10 @@ impl FrameworkContext {
     pub fn apply_for_publication(
         &self,
         source: SyntaxSource<'_>,
-        identity: Option<rift_core::FileIdentity>,
         limits: SyntaxLimits,
         document: SyntaxDocument,
     ) -> Result<(SyntaxDocument, Vec<ReadWarning>, u64), RiftError> {
-        self.apply_with_refusal(source, identity, limits, document, |error| {
+        self.apply_with_refusal(source, limits, document, |error| {
             rift_tracing::warn!(
                 component = "index",
                 operation = "index.parse",
@@ -391,7 +397,6 @@ impl FrameworkContext {
     fn apply_with_refusal(
         &self,
         source: SyntaxSource<'_>,
-        identity: Option<rift_core::FileIdentity>,
         limits: SyntaxLimits,
         document: SyntaxDocument,
         report: impl FnOnce(&RiftError),
@@ -399,7 +404,7 @@ impl FrameworkContext {
         let Some(context) = self.for_path(source.path) else {
             return Ok((document, Vec::new(), 0));
         };
-        if self.identities.get(source.path) != Some(&identity) {
+        if source.identity.is_none() || self.digests.get(source.path) != source.identity.as_ref() {
             return Ok((
                 document,
                 vec![warning(
@@ -422,12 +427,13 @@ impl FrameworkContext {
 
 struct FrameworkInputs<'source> {
     sources: BTreeMap<&'source ProjectPath, &'source str>,
+    identities: BTreeMap<&'source ProjectPath, rift_core::FileDigest>,
     manifests: BTreeSet<&'source str>,
 }
 
 fn warning(path: &ProjectPath, framework: SyntaxFramework, detail: &str) -> ReadWarning {
     ReadWarning::FrameworkContextUnresolved {
-        unit: SourceUnitId::project(path.as_str()),
+        unit: SourceAddress::local_file(path.as_str()),
         framework,
         detail: detail.to_owned(),
     }

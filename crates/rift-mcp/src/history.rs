@@ -94,14 +94,6 @@ pub(crate) fn store_revision(
     hasher.update(derivation_revision(analyzer_revision, configuration).as_bytes());
     hasher.update([0]);
     hasher.update(format!("{:?}", history.strategy).as_bytes());
-    for bound in [
-        history.tree_entries,
-        history.release_tags,
-        history.move_deletions,
-    ] {
-        hasher.update([0]);
-        hasher.update(bound.to_le_bytes());
-    }
     for release in &history.releases {
         hasher.update([0]);
         hasher.update(release.as_bytes());
@@ -156,19 +148,19 @@ pub(crate) fn owner_store_revision(
 #[derive(Clone, Debug)]
 pub(crate) struct HistoryLane {
     stored: StoredHistory,
-    /// What a bounded pass of this lane runs with.
+    /// What a history pass of this lane runs with.
     pass: PassWork,
     /// Wakes the lane's task, which plans again after a pass wrote for it.
     wake: Arc<Notify>,
     writer: Arc<StoreWriter>,
 }
 
-/// What every bounded pass of one lane runs with: the store it reads when another
-/// process fills it, the lane's selection at another bound, and the lane's stop.
+/// What every history pass of one lane runs with: the store it reads when another
+/// process fills it, the lane's selected history, and the lane's stop.
 #[derive(Clone)]
 struct PassWork {
     store: Arc<HistoryStore>,
-    open: BoundedAnalysis,
+    open: AnalysisFactory,
     stop: CancellationToken,
 }
 
@@ -185,7 +177,7 @@ impl std::fmt::Debug for PassWork {
 ///
 /// Every worktree of a repository opens the same store, and each has a lane of its own:
 /// its `HEAD` selects other commits. The store has one fill lock, so one task per store
-/// owns the filler that holds it. That task runs each bounded pass itself and lends the
+/// owns the filler that holds it. That task runs each history pass itself and lends the
 /// filler to one lane at a time for a fill. A pass goes ahead of every waiting fill.
 #[derive(Debug)]
 struct StoreWriter {
@@ -201,10 +193,10 @@ struct StoreWriter {
 /// waits: a lane has at most one fill request out, and a pass waits for its answer anyway.
 const WRITER_QUEUE_LENGTH: usize = 8;
 
-/// One bounded pass for the writer task to run with its filler.
+/// One history pass for the writer task to run with its filler.
 struct PassRequest {
     work: PassWork,
-    pass: BoundedPass,
+    pass: HistoryPass,
 }
 
 /// One lane asking for the filler, for one fill.
@@ -256,13 +248,13 @@ impl StoreWriter {
         (writer, pass_requests, fill_requests)
     }
 
-    /// Whether a bounded pass waits behind the fill that has the filler.
+    /// Whether a history pass waits behind the fill that has the filler.
     fn pass_waits(&self) -> bool {
         self.pass_waits.load(Ordering::Acquire)
     }
 }
 
-/// The writer task of one store: owns the filler between turns, runs each bounded pass,
+/// The writer task of one store: owns the filler between turns, runs each history pass,
 /// and lends the filler to one lane at a time for a fill. Ends when every lane is gone.
 ///
 /// A pass that arrives while a fill has the filler sets `pass_waits` and runs as soon as
@@ -338,19 +330,15 @@ async fn take_fill_lock(store: &Arc<HistoryStore>) -> Option<StoreFiller> {
     }
 }
 
-/// Runs one bounded pass with `held`, or with the fill lock when it is free, and answers
+/// Runs one history pass with `held`, or with the fill lock when it is free, and answers
 /// it; hands the filler back. While another process fills the store, the pass answers
-/// what the store holds of the bounded selection, read through a read connection.
+/// what the store holds of the selected history, read through a read connection.
 async fn run_pass(
     held: Option<StoreFiller>,
     work: &PassWork,
-    pass: BoundedPass,
+    pass: HistoryPass,
 ) -> Option<StoreFiller> {
-    let BoundedPass {
-        revisions,
-        full,
-        answer,
-    } = pass;
+    let HistoryPass { full, answer } = pass;
     let filler = match held {
         Some(filler) => Some(filler),
         None => take_fill_lock(&work.store).await,
@@ -358,7 +346,7 @@ async fn run_pass(
     let open = Arc::clone(&work.open);
     let Some(filler) = filler else {
         let store = Arc::clone(&work.store);
-        let observed = blocking(move || observed_bounded(&store, &*open, revisions))
+        let observed = blocking(move || observed_selection(&store, &*open))
             .await
             .unwrap_or_else(|| Err("the history read panicked".to_owned()));
         let _ = answer.send(observed);
@@ -367,9 +355,7 @@ async fn run_pass(
     let stop = work.stop.clone();
     let done = blocking(move || {
         let mut filler = filler;
-        let outcome = bounded_write(&mut filler, &*open, revisions, full, &|| {
-            stop.is_cancelled()
-        });
+        let outcome = write_pass(&mut filler, &*open, full, &|| stop.is_cancelled());
         (filler, outcome)
     })
     .await;
@@ -381,19 +367,15 @@ async fn run_pass(
     Some(filler)
 }
 
-/// One served sync's history pass: at most `revisions` commits in total, analyzed by the
-/// store's writer task under its fill lock and written without trimming, so the configured
-/// window stays the store's retention policy. `full` rewrites the selected commits the
-/// store holds.
-struct BoundedPass {
-    revisions: u64,
+/// One served sync's history pass under the store's fill lock.
+/// `full` rewrites every selected commit the store holds.
+struct HistoryPass {
     full: bool,
     answer: oneshot::Sender<Result<usize, String>>,
 }
 
-/// Opens the analysis a bounded pass selects with: the lane's policy at another
-/// revision bound.
-type BoundedAnalysis = Arc<dyn Fn(u64) -> Result<HistoryAnalysis, RiftError> + Send + Sync>;
+/// Opens the lane's selected history for a pass.
+type AnalysisFactory = Arc<dyn Fn() -> Result<HistoryAnalysis, RiftError> + Send + Sync>;
 
 impl HistoryLane {
     /// The store handle a snapshot attaches.
@@ -401,20 +383,14 @@ impl HistoryLane {
         &self.stored
     }
 
-    /// Runs one history pass bounded to `revisions` commits in total, in the store's writer
-    /// task ahead of every waiting fill, and answers how many of the selected commits the
-    /// store holds after it: never more than `revisions`. The lane plans its configured
-    /// fill again after.
+    /// Runs one history pass ahead of waiting fills and answers how many selected
+    /// commits the store holds. The lane plans its configured fill again afterwards.
     ///
     /// # Errors
     ///
     /// Reports a lane that stopped, another server holding the fill lock, or a failed
     /// plan, analysis, or write.
-    pub(crate) async fn sync_bounded(
-        &self,
-        revisions: u64,
-        full: bool,
-    ) -> Result<usize, RiftError> {
+    pub(crate) async fn sync(&self, full: bool) -> Result<usize, RiftError> {
         let (answer, answered) = oneshot::channel();
         let failed =
             |detail: String| crate::index_management::unavailable("sync index history", detail);
@@ -425,11 +401,7 @@ impl HistoryLane {
             .passes
             .send(PassRequest {
                 work: self.pass.clone(),
-                pass: BoundedPass {
-                    revisions,
-                    full,
-                    answer,
-                },
+                pass: HistoryPass { full, answer },
             })
             .await
             .map_err(|_| failed("the history lane stopped".to_owned()))?;
@@ -445,8 +417,8 @@ impl HistoryLane {
     /// `gate` run before each commit's analysis when a test holds the task.
     ///
     /// `None` when `[providers.history]` is off, the workspace has no
-    /// repository, or the store cannot open; timelines then walk git per
-    /// request, and each case other than an unversioned workspace is logged.
+    /// repository, or the store cannot open. History reads require the store;
+    /// each case other than an unversioned workspace is logged.
     #[cfg(test)]
     pub(crate) async fn start(
         root: &Path,
@@ -492,7 +464,7 @@ impl HistoryLane {
         let store = Arc::new(opened.store);
         let pass = PassWork {
             store: Arc::clone(&store),
-            open: Arc::clone(&opened.bounded),
+            open: Arc::clone(&opened.open),
             stop: cancellation.clone(),
         };
         let task = HistoryTask {
@@ -504,7 +476,7 @@ impl HistoryLane {
             bounds: FillBounds::from_configuration(&history),
             activity,
             warned_tags: HashSet::new(),
-            warned_past_bound: 0,
+
             gate,
         };
         tokio::spawn(task.run(Arc::clone(&wake), cancellation));
@@ -522,7 +494,7 @@ impl HistoryLane {
 struct OpenedStore {
     store: HistoryStore,
     analysis: HistoryAnalysis,
-    bounded: BoundedAnalysis,
+    open: AnalysisFactory,
     plan: Option<FillPlan>,
 }
 
@@ -544,30 +516,20 @@ impl OpenedStore {
             configuration.text_inclusion(),
             configuration.language_file_selections(),
         );
-        let syntax = configuration
-            .index_limits(rift_index::WorkspaceIndexLimits::default())
-            .map(rift_index::WorkspaceIndexLimits::syntax);
+        let limits = configuration.index_limits(rift_index::WorkspaceIndexLimits::default());
         move || {
             let revision = revision
                 .map_err(|error| open_failed("history.open", &error))
                 .ok()?;
-            let syntax = syntax
+            let limits = limits
                 .map_err(|error| open_failed("history.open", &error))
                 .ok()?;
             let analysis =
-                HistoryAnalysis::open(&root, &history, (&policy.0, &policy.1, &policy.2), syntax)
+                HistoryAnalysis::open(&root, &history, (&policy.0, &policy.1, &policy.2), limits)
                     .map_err(|error| open_failed("history.open", &error))
                     .ok()?;
-            let bounded: BoundedAnalysis = Arc::new(move |revisions| {
-                let mut history = history.clone();
-                history.max_revisions = revisions;
-                Ok(HistoryAnalysis::open(
-                    &root,
-                    &history,
-                    (&policy.0, &policy.1, &policy.2),
-                    syntax,
-                )?
-                .with_selection_bound(usize::try_from(revisions).unwrap_or(usize::MAX)))
+            let open: AnalysisFactory = Arc::new(move || {
+                HistoryAnalysis::open(&root, &history, (&policy.0, &policy.1, &policy.2), limits)
             });
             let location = StoreLocation::repository(&analysis.common_directory(), &revision);
             let store = HistoryStore::open(&location)
@@ -576,7 +538,7 @@ impl OpenedStore {
                         component = "history",
                         operation = "history.open",
                         error = %error,
-                        "the history store could not open; symbol history walks git per request"
+                        "the history store could not open; symbol history is unavailable"
                     );
                 })
                 .ok()?;
@@ -587,7 +549,7 @@ impl OpenedStore {
             Some(Self {
                 store,
                 analysis,
-                bounded,
+                open,
                 plan,
             })
         }
@@ -622,7 +584,7 @@ fn open_failed(operation: &'static str, error: &RiftError) {
             component = "history",
             operation,
             error = %error,
-            "the history store could not open; symbol history walks git per request"
+            "the history store could not open; symbol history is unavailable"
         );
     }
 }
@@ -664,7 +626,7 @@ struct HistoryTask {
     bounds: FillBounds,
     activity: Arc<IdleTracker>,
     warned_tags: HashSet<String>,
-    warned_past_bound: usize,
+
     gate: Option<AnalysisGate>,
 }
 
@@ -805,7 +767,7 @@ impl HistoryTask {
         let mut pending = plan.pending().iter();
         let mut carried: Option<AnalyzedCommit> = None;
         loop {
-            // A served sync's bounded pass waits for this boundary; the next fill replans.
+            // A served sync's history pass waits for this boundary; the next fill replans.
             if cancellation.is_cancelled() {
                 return Some(filler);
             }
@@ -1021,17 +983,6 @@ impl HistoryTask {
                  so the history store leaves it out"
             );
         }
-        let past_bound = plan.releases_past_bound();
-        if past_bound > 0 && past_bound != self.warned_past_bound {
-            self.warned_past_bound = past_bound;
-            rift_tracing::warn!(
-                component = "history",
-                operation = "history.plan",
-                releases = past_bound,
-                "the release patterns select more releases than max_revisions, so the history \
-                 store keeps the newest"
-            );
-        }
     }
 }
 
@@ -1064,16 +1015,15 @@ fn fill_failed(error: &str) {
     );
 }
 
-/// Plans the bounded selection against what `filler` holds, writes each owed commit in a
+/// Plans the selected history against what `filler` holds, writes each owed commit in a
 /// transaction of its own, and answers how many selected commits the store then holds.
-fn bounded_write(
+fn write_pass(
     filler: &mut StoreFiller,
-    open: &(dyn Fn(u64) -> Result<HistoryAnalysis, RiftError> + Send + Sync),
-    revisions: u64,
+    open: &(dyn Fn() -> Result<HistoryAnalysis, RiftError> + Send + Sync),
     full: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<usize, String> {
-    let analysis = open(revisions).map_err(|error| error.to_string())?;
+    let analysis = open().map_err(|error| error.to_string())?;
     let held = if full {
         std::collections::HashMap::new()
     } else {
@@ -1099,14 +1049,13 @@ fn bounded_write(
     Ok(selected_held(&plan, &held))
 }
 
-/// How many commits of the bounded selection the store holds, read through a read
+/// How many selected commits the store holds, read through a read
 /// connection while another server's task holds the fill lock.
-fn observed_bounded(
+fn observed_selection(
     store: &HistoryStore,
-    open: &(dyn Fn(u64) -> Result<HistoryAnalysis, RiftError> + Send + Sync),
-    revisions: u64,
+    open: &(dyn Fn() -> Result<HistoryAnalysis, RiftError> + Send + Sync),
 ) -> Result<usize, String> {
-    let analysis = open(revisions).map_err(|error| error.to_string())?;
+    let analysis = open().map_err(|error| error.to_string())?;
     let held = store
         .reader()
         .connect()
@@ -1143,8 +1092,6 @@ mod tests;
 mod collection_tests {
     use super::store_revision;
     use crate::validation::ConfigurationState;
-    use rift_core::acceptance::{ConfigurationEnvironment, accept_configuration};
-    use rift_protocol::configuration::WorkspaceConfiguration;
 
     #[test]
     fn git_history_scopes_follow_the_project_prefix_across_worktrees()
@@ -1225,47 +1172,6 @@ mod collection_tests {
             !first.path().join(".rift").exists(),
             "key selection allocates no history store"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn changed_history_collection_bounds_key_distinct_store_files()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let directory = tempfile::tempdir()?;
-        let base = ConfigurationState::accept(directory.path());
-        let revision = store_revision("analyzer", &base);
-        for (key, variable) in [
-            ("tree_entries", "RIFT_PROVIDERS_HISTORY_TREE_ENTRIES"),
-            ("release_tags", "RIFT_PROVIDERS_HISTORY_RELEASE_TAGS"),
-            ("move_deletions", "RIFT_PROVIDERS_HISTORY_MOVE_DELETIONS"),
-        ] {
-            let document = format!("[providers.history]\n{key} = 2\n");
-            let accepted = accept_configuration::<WorkspaceConfiguration>(
-                Some(&document),
-                &ConfigurationEnvironment::default(),
-            )?;
-            accepted
-                .configuration()
-                .validate()
-                .expect("accepted collection bounds");
-            let mut changed = base.clone();
-            changed.accepted = Ok(accepted.configuration().clone());
-            assert_ne!(revision, store_revision("analyzer", &changed), "{key}");
-            let environment = ConfigurationEnvironment::from_variables([(variable, "3")]);
-            let accepted =
-                accept_configuration::<WorkspaceConfiguration>(Some(&document), &environment)?;
-            accepted
-                .configuration()
-                .validate()
-                .expect("accepted environment bounds");
-            let mut overridden = base.clone();
-            overridden.accepted = Ok(accepted.configuration().clone());
-            assert_ne!(
-                store_revision("analyzer", &changed),
-                store_revision("analyzer", &overridden),
-                "{variable}"
-            );
-        }
         Ok(())
     }
 }

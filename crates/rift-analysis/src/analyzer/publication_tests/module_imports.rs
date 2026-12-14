@@ -616,7 +616,7 @@ fn package_retains_distinct_top_level_argument_properties_in_non_entry_files() {
     assert_ne!(second, named);
     assert!(declaration_ends_with(named.as_str(), "options/action"));
     assert!(publication.declarations.iter().all(|declaration| {
-        !declaration.unit.0.ends_with("/bin/nested.mjs")
+        !declaration.unit.as_str().ends_with("bin/nested.mjs")
             || !declaration.source.starts_with("action:")
     }));
 }
@@ -1318,7 +1318,7 @@ fn assert_javascript_module_imports(
     module: &str,
     target: &str,
     source: &str,
-    unit: &SourceUnitId,
+    unit: &SourceAddress,
     import: bool,
 ) {
     let written_imports = found
@@ -1559,7 +1559,7 @@ fn module_runtime_range(at: usize, spelling: &str) -> TextRange {
 
 fn assert_direct_module_runtime_roles(
     publication: &PackagePublication,
-    unit: &SourceUnitId,
+    unit: &SourceAddress,
     source: &str,
     module: &str,
     target_base: &str,
@@ -2595,7 +2595,7 @@ fn assert_prior_literal_edges(bounded: &PackagePublication, input: &str) {
                     && source
                     && declaration_ends_with(edge.to.as_str(), to)
                     && edge.occurrence.as_ref().is_some_and(|occurrence| {
-                        occurrence.unit.0.ends_with("/lib/choose.mjs")
+                        occurrence.unit.as_str().ends_with("lib/choose.mjs")
                             && offset_in(occurrence.range.start) == start
                             && input.get(start..offset_in(occurrence.range.end)) == Some(text)
                     })
@@ -2788,7 +2788,7 @@ fn object_elements_of_a_written_call_array_keep_distinct_property_declarations()
             && declaration_ends_with(edge.to.as_str(), "keep")
             && edge.occurrence.as_ref().is_some_and(|site| {
                 site.range == module_runtime_range(start, call)
-                    && site.unit.0.ends_with("/reader.mjs")
+                    && site.unit.as_str().ends_with("reader.mjs")
             })
     }));
     let capped = non_entry_lexical_binding_analysis(SOURCE, 2);
@@ -3006,7 +3006,7 @@ fn npm_typescript_overloads_retain_their_physical_parameters() {
             .declarations
             .iter()
             .find(|row| {
-                row.unit.as_str().ends_with("/index.ts")
+                row.unit.as_str().ends_with("index.ts")
                     && offset_in(row.range.start) == start
                     && SOURCE
                         .get(start..offset_in(row.range.end))
@@ -5871,7 +5871,7 @@ fn assert_returned_local_member_call(
         .filter(|edge| {
             edge.kinds == [EdgeKind::Calls]
                 && edge.occurrence.as_ref().is_some_and(|site| {
-                    site.unit.as_str().ends_with("/index.js") && site.range == location
+                    site.unit.as_str().ends_with("index.js") && site.range == location
                 })
         })
         .collect::<Vec<_>>();
@@ -5887,7 +5887,7 @@ fn assert_returned_local_member_call(
             .find(|row| row.symbol == call.to)
             .expect("authored member");
         assert_eq!(row.source, text);
-        assert!(row.source_complete && row.unit.as_str().ends_with("/factory.js"));
+        assert!(row.source_complete && row.unit.as_str().ends_with("factory.js"));
         let start = if text == "pulse" {
             factory.find("{ pulse,").expect("written shorthand") + "{ ".len()
         } else {
@@ -6618,7 +6618,7 @@ fn typescript_follows_declarations_from_an_exact_runtime_export_root() {
             }));
         }
         assert!(publication.declarations.iter().any(|row| {
-            row.unit == unit("index.js").unit && row.symbol.as_str().ends_with("/beacon#runtime")
+            row.unit == unit("index.js").unit && row.symbol.as_str().ends_with("beacon#runtime")
         }));
         assert!(
             publication
@@ -6823,7 +6823,7 @@ fn typescript_relative_reexports_keep_checked_declarations_beside_runtime_wildca
         );
         assert!(
             publication.declarations.iter().any(|row| {
-                row.unit == unit("index.js").unit && row.symbol.as_str().ends_with("/beacon#kept")
+                row.unit == unit("index.js").unit && row.symbol.as_str().ends_with("beacon#kept")
             }),
             "runtime entry retains its own declaration"
         );
@@ -6963,7 +6963,7 @@ fn typescript_relative_imports_keep_checked_declarations_beside_runtime_wildcard
         );
     }
     assert!(publication.declarations.iter().any(|row| {
-        row.unit == unit("index.js").unit && row.symbol.as_str().ends_with("/beacon#kept")
+        row.unit == unit("index.js").unit && row.symbol.as_str().ends_with("beacon#kept")
     }));
 }
 
@@ -8031,13 +8031,13 @@ fn checked_commonjs_default_function_keeps_the_physical_entry_module() {
                     && row.source == written
             })
         };
-        assert_eq!(source("/index.js", entry), complete, "{entry}");
-        assert_eq!(source("/client.js", CLIENT), complete, "{entry}");
+        assert_eq!(source("index.js", entry), complete, "{entry}");
+        assert_eq!(source("client.js", CLIENT), complete, "{entry}");
         assert_eq!(
             publication.edges.iter().any(|edge| {
                 edge.kinds == [EdgeKind::Imports]
                     && edge.occurrence.as_ref().is_some_and(|site| {
-                        site.unit.as_str().ends_with("/client.js")
+                        site.unit.as_str().ends_with("client.js")
                             && CLIENT.get(offset_in(site.range.start)..offset_in(site.range.end))
                                 == Some("'../'")
                     })
@@ -8488,8 +8488,8 @@ fn checked_commonjs_default_arrow_keeps_the_selected_entry_and_relative_importer
                     && row.source == source
             })
         };
-        let root = placed("/lib/index.js", entry);
-        let client = placed("/test/client.js", CLIENT);
+        let root = placed("lib/index.js", entry);
+        let client = placed("test/client.js", CLIENT);
         assert_eq!(root.is_some(), complete, "{entry}");
         assert_eq!(client.is_some(), complete, "{entry}");
         if let Some((root, client)) = root.zip(client) {

@@ -1210,6 +1210,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn python_flows_join_calls_across_source_files() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
+        std::fs::write(
+            directory.path().join("pyproject.toml"),
+            "[build-system]\nrequires=['setuptools==80.9.0']\nbuild-backend='setuptools.build_meta'\n[tool.setuptools]\npy-modules=['callee','caller']\n",
+        )?;
+        std::fs::write(
+            directory.path().join("callee.py"),
+            "def callee() -> int:\n    return 1\n",
+        )?;
+        std::fs::write(
+            directory.path().join("caller.py"),
+            "from callee import callee\n\ndef caller() -> int:\n    return callee()\n",
+        )?;
+        rift_history::fixture::init(directory.path());
+        rift_history::fixture::commit_all(directory.path(), "call across modules");
+        let server =
+            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
+        let mut request = json!({
+            "from": "rift://symbol/python/caller#caller",
+            "to": "rift://symbol/python/callee#callee"
+        });
+        for revision in [None, Some("rift://revision/git/main")] {
+            if let Some(revision) = revision {
+                request["revision"] = json!(revision);
+            }
+            let Json(answer) = server
+                .read_flows(serde_json::from_value(request.clone())?)
+                .await?;
+            let (steps, _) = flow_steps(&answer)?;
+            assert_eq!(
+                steps,
+                [vec![
+                    "rift://symbol/python/caller#caller".to_owned(),
+                    "rift://symbol/python/callee#callee".to_owned(),
+                ]],
+                "{revision:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn flows_lead_from_the_first_caller_to_the_last_callee() -> TestResult {
         let (_directory, server) = edge_server(
             "export function parse() { return 1; }\nexport function load() { return parse(); }\nexport function main() { return load(); }\n",

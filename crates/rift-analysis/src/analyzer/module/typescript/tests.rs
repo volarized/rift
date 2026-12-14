@@ -167,6 +167,7 @@ fn prepared_observed(
             let source = SyntaxSource {
                 path: source.path(),
                 text: source.text(),
+                identity: Some(rift_core::FileDigest::of(source.text().as_bytes())),
             };
             let provider_language =
                 languages.map_or_else(|| language.clone(), |languages| languages[index].language());
@@ -187,6 +188,7 @@ fn prepared_observed(
             path: source.path(),
             source: source.text(),
             syntax,
+            identity: rift_core::FileDigest::of(source.text().as_bytes()),
         })
         .collect::<Vec<_>>();
     let before = paths
@@ -817,6 +819,7 @@ fn prepared_project(
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(rift_core::FileDigest::of(source.as_bytes())),
             },
             input.syntax(),
         )
@@ -826,6 +829,7 @@ fn prepared_project(
         path: &path,
         source,
         syntax: &facts,
+        identity: rift_core::FileDigest::of(source.as_bytes()),
     }];
     let unit = rift_syntax::source_unit_for_path(&path).expect("physical project unit");
     let result = super::prepare(&input, &selected);
@@ -1088,6 +1092,7 @@ fn ambient_prepared(
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(rift_core::FileDigest::of(source.as_bytes())),
             },
             input.syntax(),
         )
@@ -1097,6 +1102,7 @@ fn ambient_prepared(
         path: &path,
         source,
         syntax: &facts,
+        identity: rift_core::FileDigest::of(source.as_bytes()),
     }];
     (super::prepare(&input, &selected), facts)
 }
@@ -1138,7 +1144,7 @@ fn package_ambient_original_buffer_keeps_owner_ranges_and_unknown_entry() {
     assert_eq!(parsed.path().module(), ["node:buffer"]);
     assert_eq!(parsed.path().declarations(), ["isUtf8"]);
     assert_eq!(
-        facts.source_digest(),
+        facts.source_identity(),
         Some(&rift_core::FileDigest::of(source.as_bytes()))
     );
     assert!(
@@ -1357,6 +1363,7 @@ fn commonjs_observed(
                     SyntaxSource {
                         path: source.path(),
                         text: source.text(),
+                        identity: Some(rift_core::FileDigest::of(source.text().as_bytes())),
                     },
                     input.limits().syntax(),
                 )
@@ -1371,6 +1378,7 @@ fn commonjs_observed(
             path: source.path(),
             source: source.text(),
             syntax,
+            identity: rift_core::FileDigest::of(source.text().as_bytes()),
         })
         .collect::<Vec<_>>();
     (
@@ -2110,6 +2118,7 @@ fn observed_declarations(
             let text = SyntaxSource {
                 path: source.path(),
                 text: source.text(),
+                identity: Some(rift_core::FileDigest::of(source.text().as_bytes())),
             };
             if source.path().as_str().ends_with(".d.ts") {
                 TypeScriptSyntaxProvider::new(TypeScriptDialect::TypeScript)
@@ -2128,6 +2137,7 @@ fn observed_declarations(
             path: source.path(),
             source: source.text(),
             syntax,
+            identity: rift_core::FileDigest::of(source.text().as_bytes()),
         })
         .collect::<Vec<_>>();
     super::prepare(&input.module_placement_input(), &selected)

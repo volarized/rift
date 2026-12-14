@@ -38,7 +38,7 @@ where
     let mut held: Option<Box<SearchResult>> = None;
     let mut publication = PublicationAgreement::default();
     loop {
-        let (result, observed) = read(request.clone()).await?;
+        let (result, observed) = Box::pin(read(request.clone())).await?;
         if let Err(reason) = publication.join(&observed) {
             return Ok(Err(SearchUnavailable::Unavailable {
                 reason: reason.reason(),

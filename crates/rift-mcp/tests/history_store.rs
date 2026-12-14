@@ -87,8 +87,7 @@ async fn travelled_identity(
 /// The revisions each history predicate of `id` names.
 type Timeline = Vec<(&'static str, BTreeSet<String>)>;
 
-/// The bindings of a history query once the store answers it: a history query over an
-/// incomplete store answers unavailable, as a caller sees while the background fill lags.
+/// The bindings of a history query once the store answers it.
 async fn settled_bindings(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     text: &str,
@@ -107,8 +106,8 @@ async fn settled_bindings(
     }
 }
 
-/// Reads the timeline of `id` once the store answers it complete.
-async fn complete_history(
+/// Reads every history predicate of `id`.
+async fn read_history(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     id: &str,
 ) -> TestResult<Timeline> {
@@ -167,7 +166,7 @@ async fn a_symbol_history_answers_from_the_store_across_a_move() -> TestResult {
     let (client, _server_task) = served_root(directory.path()).await?;
 
     let id = travelled_identity(&client).await?;
-    assert_travelled_timeline(&complete_history(&client, &id).await?);
+    assert_travelled_timeline(&read_history(&client, &id).await?);
     assert_eq!(store_files(&directory.path().join(".git/.rift")).len(), 1);
     client.cancel().await?;
     Ok(())
@@ -180,7 +179,7 @@ async fn a_second_worktree_reads_the_store_the_first_filled() -> TestResult {
     moved_workspace(root)?;
     let (first, _first_task) = served_root(root).await?;
     let id = travelled_identity(&first).await?;
-    complete_history(&first, &id).await?;
+    read_history(&first, &id).await?;
     let others = tempfile::tempdir()?;
     let linked = others.path().join("linked");
     git(
@@ -198,7 +197,7 @@ async fn a_second_worktree_reads_the_store_the_first_filled() -> TestResult {
 
     let (second, _second_task) = served_root(&linked).await?;
     let id = travelled_identity(&second).await?;
-    assert_travelled_timeline(&complete_history(&second, &id).await?);
+    assert_travelled_timeline(&read_history(&second, &id).await?);
     assert_eq!(
         store_files(&root.join(".git/.rift")).len(),
         1,

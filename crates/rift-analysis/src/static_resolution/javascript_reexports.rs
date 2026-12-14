@@ -181,9 +181,9 @@ fn sources<'source>(
                 captured: None,
                 replay_facts: document.map(|doc| doc.syntax_facts()),
                 replay_content: document.map(|doc| doc.source_content()),
-                replay_key: document.map(|doc| doc.digest()),
                 replay_placement: None,
                 placement: *placements.get(index)?,
+                identity: file.identity,
             })
         })
         .collect()
@@ -250,6 +250,7 @@ impl CommonJsModules<'_> {
             path: imported.document.path,
             source: imported.document.source,
             syntax: imported.document.facts,
+            identity: imported.document.identity,
         };
         let already_placed = prepared.anchors.get(path.as_str()).is_some_and(|anchors| {
             anchors.get(".") == Some(&module_identity)
@@ -985,6 +986,20 @@ mod preparation_tests {
         }
     }
 
+    /// TypeScript facts parsed from `text` under the identity key of its bytes.
+    fn typescript(path: &ProjectPath, text: &str) -> std::sync::Arc<rift_syntax::SyntaxFacts> {
+        let source = SyntaxSource {
+            path,
+            text,
+            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+        };
+        registry::provider_for_extension("ts")
+            .expect("TypeScript")
+            .analyze(source, SyntaxLimits::default())
+            .expect("source syntax")
+            .into_facts()
+    }
+
     #[test]
     fn captured_reexport_tables_keep_sequential_work_and_cutoff_for_each_budget() {
         let texts = [
@@ -998,19 +1013,7 @@ mod preparation_tests {
         let placements = paths
             .each_ref()
             .map(|path| DocumentPlacement::project_path(path).expect("placement"));
-        let parsed: [_; 4] = std::array::from_fn(|index| {
-            registry::provider_for_extension("ts")
-                .expect("TypeScript")
-                .analyze(
-                    SyntaxSource {
-                        path: &paths[index],
-                        text: texts[index],
-                    },
-                    SyntaxLimits::default(),
-                )
-                .expect("source syntax")
-                .into_facts()
-        });
+        let parsed: [_; 4] = std::array::from_fn(|index| typescript(&paths[index], texts[index]));
         let docs: [_; 4] = std::array::from_fn(|index| StaticSource {
             path: &paths[index],
             source: texts[index],
@@ -1018,9 +1021,9 @@ mod preparation_tests {
             captured: None,
             replay_facts: Some(&parsed[index]),
             replay_content: None,
-            replay_key: None,
             replay_placement: None,
             placement: &placements[index],
+            identity: rift_core::FileDigest::of(texts[index].as_bytes()),
         });
         let receipts = paths.each_ref().map(|_| std::sync::OnceLock::new());
         let receipt_for = |doc: &StaticSource<'_>| {

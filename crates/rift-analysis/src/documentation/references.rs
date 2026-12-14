@@ -553,7 +553,7 @@ mod tests {
             let address = unit.to_string();
             let source = DocumentationContentIdentity {
                 source: DocumentationSourceIdentity::Package {
-                    unit: rift_protocol::read::SourceUnitId::parse(&address)
+                    unit: rift_protocol::read::SourceAddress::parse(&address)
                         .expect("canonical source"),
                 },
                 cell: None,

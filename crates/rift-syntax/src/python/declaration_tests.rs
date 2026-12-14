@@ -10,7 +10,14 @@ use super::*;
 fn analyze(text: &str) -> SyntaxDocument {
     let path = ProjectPath::new("pkg/models.py").expect("valid fixture path");
     let document = PythonSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("Python fixture must parse");
     assert!(!document.has_errors());
     document

@@ -140,11 +140,6 @@ impl DocumentationCollection {
                 &right.identity,
             ))
         });
-        let selected = u32::try_from(sources.len()).map_err(|_| {
-            errors::analysis::documentation_limit_exceeded()
-                .field("sources")
-                .error()
-        })?;
         let selection_digest = source_selection_digest(sources.iter())?;
         let index = DocumentationIndex {
             documentation_revision,
@@ -154,12 +149,6 @@ impl DocumentationCollection {
             links: Vec::new(),
             references: Vec::new(),
             unresolved_references: Vec::new(),
-            coverage: rift_protocol::documentation::DocumentationCoverage {
-                selected,
-                parsed: selected,
-                omitted: 0,
-                fields_omitted: rift_protocol::documentation::DocumentationFieldsOmitted::default(),
-            },
             warnings: Vec::new(),
         };
         validate_counts(&index)?;
@@ -301,11 +290,6 @@ impl DocumentationCollection {
         self,
         omissions: Vec<(DocumentationContentIdentity, DocumentationWarningKind)>,
     ) -> Result<Self, RiftError> {
-        let omitted_count = u32::try_from(omissions.len()).map_err(|_| {
-            errors::analysis::documentation_limit_exceeded()
-                .field("sources")
-                .error()
-        })?;
         let DocumentationCollection {
             mut index,
             #[cfg(feature = "collector")]
@@ -314,24 +298,6 @@ impl DocumentationCollection {
             resolution_cache,
             ..
         } = self;
-        index.coverage.selected = index
-            .coverage
-            .selected
-            .checked_add(omitted_count)
-            .ok_or_else(|| {
-                errors::analysis::documentation_limit_exceeded()
-                    .field("sources")
-                    .error()
-            })?;
-        index.coverage.omitted = index
-            .coverage
-            .omitted
-            .checked_add(omitted_count)
-            .ok_or_else(|| {
-                errors::analysis::documentation_limit_exceeded()
-                    .field("sources")
-                    .error()
-            })?;
         for (source, kind) in omissions {
             index.warnings.push(DocumentationWarning {
                 source,
@@ -599,17 +565,6 @@ fn validate_counts(index: &DocumentationIndex) -> Result<(), RiftError> {
     if !is_digest(&index.selection_digest) {
         return errors::analysis::documentation_digest_mismatch()
             .field("selection_digest")
-            .fail();
-    }
-    let accounted = index.coverage.parsed.checked_add(index.coverage.omitted);
-    let counts_match = accounted == Some(index.coverage.selected);
-    // Acquisition can omit a source before a complete source record exists. Those
-    // sources still count as selected and omitted and carry a source warning.
-    let retained = u32::try_from(index.sources.len()).unwrap_or(u32::MAX);
-    let selected_matches = retained >= index.coverage.parsed && retained <= index.coverage.selected;
-    if !counts_match || !selected_matches {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("coverage")
             .fail();
     }
     Ok(())
@@ -921,8 +876,8 @@ fn validate_references(
 mod tests {
     use rift_protocol::documentation::{
         DocumentationBlock, DocumentationBlockKind, DocumentationContentIdentity,
-        DocumentationCoverage, DocumentationIndex, DocumentationLink, DocumentationLinkResolution,
-        DocumentationReference, DocumentationReferenceCandidate, DocumentationReferenceEvidence,
+        DocumentationIndex, DocumentationLink, DocumentationLinkResolution, DocumentationReference,
+        DocumentationReferenceCandidate, DocumentationReferenceEvidence,
         DocumentationSelectionReason, DocumentationSource, DocumentationSourceFormat,
         DocumentationSourceIdentity, DocumentationTarget, DocumentationUnresolvedReason,
     };
@@ -1125,7 +1080,6 @@ mod tests {
     }
 
     fn index(sources: Vec<DocumentationSource>) -> DocumentationIndex {
-        let selected = u32::try_from(sources.len()).expect("fixture source count");
         let selection_digest =
             super::super::input::source_selection_digest(sources.iter()).expect("selection digest");
         let blocks = sources.iter().map(block).collect();
@@ -1137,11 +1091,6 @@ mod tests {
             links: Vec::new(),
             references: Vec::new(),
             unresolved_references: Vec::new(),
-            coverage: DocumentationCoverage {
-                selected,
-                parsed: selected,
-                ..DocumentationCoverage::default()
-            },
             warnings: Vec::new(),
         }
     }
@@ -1475,14 +1424,7 @@ mod tests {
     }
 
     #[test]
-    fn candidate_count_coverage_and_source_order_refusals_are_explicit() {
-        let source_record = source("README.md", "hello world");
-        let base = index(vec![source_record.clone()]);
-
-        let mut bad_coverage = base;
-        bad_coverage.coverage.selected += 1;
-        refused_field(bad_coverage, "coverage");
-
+    fn candidate_source_order_refusals_are_explicit() {
         let mut out_of_order = index(vec![
             source("a.md", "hello world"),
             source("b.md", "hello world"),
@@ -1513,8 +1455,7 @@ mod tests {
 
     #[test]
     fn block_link_and_reference_edges_refuse_invalid_ranges() {
-        let source_record = source("README.md", "hello world");
-        let base = index(vec![source_record.clone()]);
+        let base = index(vec![source("README.md", "hello world")]);
 
         let mut bad_block = base.clone();
         bad_block.blocks[0].range.end = 0;
@@ -1552,7 +1493,7 @@ mod tests {
         });
         refused_field(bad_reference, "reference.range");
 
-        let mut bad_candidate = index(vec![source_record]);
+        let mut bad_candidate = index(vec![source("README.md", "hello world")]);
         bad_candidate
             .unresolved_references
             .push(DocumentationReferenceCandidate {

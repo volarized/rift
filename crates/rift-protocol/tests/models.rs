@@ -69,7 +69,7 @@ fn response_model_examples_carry_no_null_or_empty_collection() {
     assert_examples_carry_no_null_or_empty(&search_result, "SearchResult");
 }
 
-/// A `SymbolLookupResult` and `SearchResult` each deserialize from a minimal
+/// A `SymbolLookupResult` and a `SearchResult` each deserialize from a minimal
 /// JSON that omits `warnings` entirely, filling the field with its empty default -
 /// proving the serde side of the schema's `default: []` for a reader who never sends it.
 #[test]

@@ -63,7 +63,7 @@ impl TryFrom<&PackagePatternHit> for PackagePatternMatch {
             range: Some(text_range(&value.range)),
             line: Some(line),
             path: None,
-            unit: Some(protocol_unit(&value.unit)),
+            unit: Some(protocol_unit(&value.unit)?),
             traversal_path: None,
             distance: None,
             change: None,
@@ -115,7 +115,7 @@ fn declaration_hit(
         range: Some(text_range(&declaration.range)),
         line: Some(line),
         path: None,
-        unit: Some(protocol_unit(unit)),
+        unit: Some(protocol_unit(unit)?),
         traversal_path: None,
         distance: None,
         change: None,
@@ -176,7 +176,7 @@ impl TryFrom<&PackageSearchHit> for PackageSearchCandidate {
             range: Some(text_range(&value.range)),
             line: Some(line),
             path: None,
-            unit: Some(protocol_unit(&value.unit)),
+            unit: Some(protocol_unit(&value.unit)?),
             traversal_path: None,
             distance: None,
             change: None,
@@ -322,9 +322,9 @@ fn canonical_candidate(
 
 fn package_source_unit_prefix(
     package: &rift_protocol::read::PackageIdentity,
-    unit: &rift_protocol::read::SourceUnitId,
+    unit: &rift_protocol::read::SourceAddress,
 ) -> Result<String, RiftError> {
-    let parsed = rift_core::SourceUnitId::parse(&unit.0)
+    let parsed = rift_core::SourceUnitId::from_address(unit)
         .map_err(|source| invalid_source("source_identity", source))?;
     let owner = package
         .namespace()
@@ -332,7 +332,7 @@ fn package_source_unit_prefix(
     if parsed.source_owner() != Some(&owner.address_namespace()) {
         return Err(invalid("source_identity"));
     }
-    Ok(unit.0.clone())
+    Ok(unit.to_string())
 }
 
 fn protocol_documentation_hit(
@@ -472,11 +472,11 @@ fn protocol_content_identity(
                 path: protocol_project_path(project.path, "documentation.source.path")?,
             }
         }
-        crate::DocumentationSourceIdentity::SourceUnitId(unit) => {
+        crate::DocumentationSourceIdentity::SourceAddress(unit) => {
             rift_core::SourceUnitId::parse(&unit.unit)
                 .map_err(|source| invalid_source("documentation.source.unit", source))?;
             protocol::DocumentationSourceIdentity::Package {
-                unit: protocol_unit(&unit.unit),
+                unit: protocol_unit(&unit.unit)?,
             }
         }
     };
@@ -541,8 +541,9 @@ pub(crate) fn package_identity(value: &PackageIdentity) -> rift_protocol::read::
     }
 }
 
-fn protocol_unit(value: &str) -> rift_protocol::read::SourceUnitId {
-    rift_protocol::read::SourceUnitId(value.to_owned())
+fn protocol_unit(value: &str) -> Result<rift_protocol::read::SourceAddress, RiftError> {
+    rift_protocol::read::SourceAddress::parse(value)
+        .map_err(|source| invalid_source("unit", source))
 }
 
 fn text_range(value: &TextRange) -> rift_protocol::read::TextRange {
@@ -963,7 +964,7 @@ mod tests {
     }
 
     fn unit() -> String {
-        "rift://source/cargo/helper/~/src/lib.rs".to_owned()
+        "rift://source?namespace=cargo&package=helper&path=src/lib.rs".to_owned()
     }
 
     fn documentation() -> rift_protocol::documentation::DocumentationHit {
@@ -971,11 +972,11 @@ mod tests {
             "documentation_revision":"0123abcd",
             "block": {
                 "identity":"1".repeat(64), "content_digest":"2".repeat(64),
-                "source":{"source":{"kind":"package","unit":"rift://source/cargo/helper/~/README.md"}},
+                "source":{"source":{"kind":"package","unit":"rift://source?namespace=cargo&package=helper&path=README.md"}},
                 "range":{"start":0,"end":40}, "line":1, "kind":"prose"
             },
             "source": {
-                "identity":{"source":{"kind":"package","unit":"rift://source/cargo/helper/~/README.md"}},
+                "identity":{"source":{"kind":"package","unit":"rift://source?namespace=cargo&package=helper&path=README.md"}},
                 "revision":"3".repeat(64), "content_digest":"4".repeat(64),
                 "origin":{"location":"dependency","source_kind":"authored","package":{"manager":"cargo","registry":"crates.io","name":"helper","version":"1.0.0"}},
                 "format":"markdown", "media_type":"text/markdown", "selection":"package_archive", "byte_length":40
@@ -1056,9 +1057,10 @@ mod tests {
             {
                 let mut hit = original.clone();
                 hit.block.source.source = DocumentationSourceIdentity::Package {
-                    unit: rift_protocol::read::SourceUnitId(
-                        "rift://source/cargo/other/~/README.md".to_owned(),
-                    ),
+                    unit: rift_protocol::read::SourceAddress::parse(
+                        "rift://source?namespace=cargo&package=other&path=README.md",
+                    )
+                    .expect("source address"),
                 };
                 hit
             },
@@ -1114,9 +1116,10 @@ mod tests {
             rift_protocol::documentation::DocumentationDigest("1".repeat(64));
         let mut omitted = documentation().source.identity;
         omitted.source = docs::DocumentationSourceIdentity::Package {
-            unit: rift_protocol::read::SourceUnitId(
-                "rift://source/cargo/other/~/README.md".to_owned(),
-            ),
+            unit: rift_protocol::read::SourceAddress::parse(
+                "rift://source?namespace=cargo&package=other&path=README.md",
+            )
+            .expect("source address"),
         };
         context.warnings.push(docs::DocumentationWarning {
             source: omitted,
@@ -1300,7 +1303,7 @@ mod tests {
                     "origin": origin
                 }},
                 "matched_by": ["name"], "range": {"start": 0, "end": 4}, "line": 1,
-                "unit": "rift://source/cargo/demo/~/src/lib.rs"
+                "unit": "rift://source?namespace=cargo&package=demo&path=src/lib.rs"
             }))
             .expect("canonical hit fixture")
         };
@@ -1368,7 +1371,7 @@ mod tests {
             contributing_fields: vec![PackageSearchHitContributingField::QualifiedName],
             additional_properties: HashMap::new(),
         };
-        hit.unit = "rift://source/cargo/other/~/src/lib.rs".to_owned();
+        hit.unit = "rift://source?namespace=cargo&package=other&path=src/lib.rs".to_owned();
         assert_response_field(
             &(PackageSearchCandidate::try_from(hit)).expect_err("registered refusal"),
             "source_identity",

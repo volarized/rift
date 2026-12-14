@@ -23,8 +23,7 @@ fn sources<'a>(
         .iter()
         .zip(files)
         .map(|(path, (_, text))| {
-            PackageSource::new(path, text)
-                .with_file_digest(super::test_capture::static_digest(text))
+            PackageSource::new(path, text).with_identity(FileDigest::of(text.as_bytes()))
         })
         .collect()
 }
@@ -68,9 +67,8 @@ fn angular_component_ownership_keeps_plain_html_and_package_boundaries() {
     ];
     let paths = paths(&files);
     let sources = sources(&paths, &files);
-    let context =
-        FrameworkContext::resolve(&sources, &[], SyntaxLimits::default(), &|| false, &|_| None)
-            .expect("component context");
+    let context = FrameworkContext::resolve(&sources, &[], SyntaxLimits::default(), &|| false)
+        .expect("component context");
     assert!(context.for_path(&paths[2]).expect("owned template").angular);
     assert_eq!(
         context
@@ -99,6 +97,7 @@ fn angular_component_ownership_keeps_plain_html_and_package_boundaries() {
         let source = SyntaxSource {
             path: &paths[index],
             text: files[index].1,
+            identity: Some(rift_core::FileDigest::of(files[index].1.as_bytes())),
         };
         let provider =
             rift_syntax::registry::provider_for_extension(if index == 1 { "ts" } else { "html" })
@@ -107,10 +106,10 @@ fn angular_component_ownership_keeps_plain_html_and_package_boundaries() {
             .analyze(source, SyntaxLimits::default())
             .expect("raw syntax");
         let (document, _, _) = context
-            .apply(source, None, SyntaxLimits::default(), raw)
+            .apply(source, SyntaxLimits::default(), raw)
             .expect("component syntax");
         assert_eq!(
-            document.source_digest(),
+            document.source_identity(),
             Some(&FileDigest::of(source.text.as_bytes()))
         );
         assert_eq!(
@@ -143,31 +142,18 @@ fn explicit_angular_context_detects_conflicting_selections() {
         include: vec![PathPattern("view.html".to_owned())],
         angular: true,
     }];
-    let explicit = FrameworkContext::resolve(
-        &sources,
-        &selections,
-        SyntaxLimits::default(),
-        &|| false,
-        &|_| None,
-    )
-    .expect("explicit context");
+    let explicit =
+        FrameworkContext::resolve(&sources, &selections, SyntaxLimits::default(), &|| false)
+            .expect("explicit context");
     let context = explicit.for_path(&paths[0]).expect("selected source");
     assert!(context.angular);
     let conflict = [selections[0].clone(), selections[0].clone()];
-    let conflicted = FrameworkContext::resolve(
-        &sources,
-        &conflict,
-        SyntaxLimits::default(),
-        &|| false,
-        &|_| None,
-    )
-    .expect("conflicting context warning");
+    let conflicted =
+        FrameworkContext::resolve(&sources, &conflict, SyntaxLimits::default(), &|| false)
+            .expect("conflicting context warning");
     assert!(conflicted.for_path(&paths[0]).is_none());
     assert!(has_warning(conflicted.warnings(), SyntaxFramework::Angular));
-    assert!(
-        FrameworkContext::resolve(&sources, &[], SyntaxLimits::default(), &|| true, &|_| None)
-            .is_err()
-    );
+    assert!(FrameworkContext::resolve(&sources, &[], SyntaxLimits::default(), &|| true).is_err());
 }
 
 fn analyze_package(
@@ -245,8 +231,7 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
             let text = files
                 .iter()
                 .find(|(_, text)| {
-                    Some(super::test_capture::static_digest(text))
-                        == syntax.identity().source_digest
+                    FileDigest::of(text.as_bytes()) == syntax.identity().source_identity
                 })
                 .expect("source witness")
                 .1;
@@ -261,7 +246,7 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
                         .expect("syntax element kind")
                 });
             }
-            let mut facts = SyntaxFacts::from_parts(
+            let facts = SyntaxFacts::from_parts(
                 text,
                 syntax.identity().limits,
                 SyntaxFactsParts {
@@ -277,11 +262,10 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
                     macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
                     scope: facts.scope().map(<[_]>::to_vec),
                     static_facts: facts.static_facts().cloned(),
-                    source_digest: *facts.source_digest().expect("provider witness"),
+                    source_identity: syntax.identity().source_identity,
                 },
             )
             .expect("restored raw facts");
-            facts.set_file_digest(syntax.identity().source_digest.expect("captured source"));
             PackageSyntax::new(syntax.identity().clone(), Arc::new(facts))
         })
         .collect::<Vec<_>>();
@@ -319,12 +303,13 @@ fn framework_application_checks_source_witness_and_aggregate_bounds() {
         angular: true,
     }];
     let limits = SyntaxLimits::default();
-    let context = FrameworkContext::resolve(&sources, &explicit, limits, &|| false, &|_| None)
+    let context = FrameworkContext::resolve(&sources, &explicit, limits, &|| false)
         .expect("explicit context");
     let provider = rift_syntax::registry::provider_for_extension("html").expect("HTML provider");
     let source = SyntaxSource {
         path: &paths[0],
         text: files[0].1,
+        identity: Some(rift_core::FileDigest::of(files[0].1.as_bytes())),
     };
     let raw = provider.analyze(source, limits).expect("raw syntax");
     let limited = SyntaxLimits::new(
@@ -333,25 +318,18 @@ fn framework_application_checks_source_witness_and_aggregate_bounds() {
         limits.syntax_depth_max(),
     )
     .expect("source bound");
-    assert!(context.apply(source, None, limited, raw).is_err());
+    assert!(context.apply(source, limited, raw).is_err());
     let changed = SyntaxSource {
         path: &paths[0],
         text: "<p>{{other}}</p>",
+        identity: Some(rift_core::FileDigest::from_bytes([1; 32])),
     };
     let changed_raw = provider
         .analyze(changed, limits)
         .expect("changed raw syntax");
     let changed_facts = changed_raw.facts().clone();
     let (unchanged, warnings, _) = context
-        .apply(
-            changed,
-            Some(rift_core::FileIdentity::Blob {
-                id: rift_core::GitBlobId::from_bytes([1; 20]),
-                length: 15,
-            }),
-            limits,
-            changed_raw,
-        )
+        .apply(changed, limits, changed_raw)
         .expect("stale context retains source");
     assert_eq!(unchanged.facts(), &changed_facts);
     assert!(has_warning(&warnings, SyntaxFramework::Angular));
@@ -429,15 +407,19 @@ fn framework_selection_uses_captured_git_and_stat_identities() {
         },
         FileIdentity::Stat(stat),
     ] {
+        let digest = FileDigest::of_identity(identity);
         let context = FrameworkContext::resolve(
-            &[source],
+            &[source.with_identity(digest)],
             &explicit,
             SyntaxLimits::default(),
             &|| false,
-            &|_| Some(identity),
         )
         .expect("context");
-        assert!(context.for_source(&path, Some(identity)).is_some());
-        assert!(context.for_source(&path, Some(changed)).is_none());
+        assert!(context.for_source(&path, &digest).is_some());
+        assert!(
+            context
+                .for_source(&path, &FileDigest::of_identity(changed))
+                .is_none()
+        );
     }
 }

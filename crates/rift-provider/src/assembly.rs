@@ -820,7 +820,7 @@ mod tests {
         if let Some(identity) = identity {
             builder = builder
                 .source(rift_core::DeclarationBinding::new(
-                    SourceUnitId::parse("rift://source/rift.sources.project/src/lib.rs")
+                    SourceUnitId::parse("rift://source?namespace=local&path=src/lib.rs")
                         .expect("source unit"),
                     SourceRange::new(0, 8).expect("range"),
                 ))
@@ -968,7 +968,7 @@ mod tests {
                     let start = u64::try_from(position).expect("position") * 10 + 20;
                     SemanticReference::new(
                         DeclarationBinding::new(
-                            SourceUnitId::parse("rift://source/rift.sources.project/src/lib.rs")
+                            SourceUnitId::parse("rift://source?namespace=local&path=src/lib.rs")
                                 .expect("source unit"),
                             SourceRange::new(start, start + 4).expect("range"),
                         ),
@@ -1182,7 +1182,7 @@ mod tests {
             .expect("origin"),
         )
         .source(DeclarationBinding::new(
-            SourceUnitId::parse(&format!("rift://source/rift.sources.project/src/{file}.rs"))
+            SourceUnitId::parse(&format!("rift://source?namespace=local&path=src/{file}.rs"))
                 .expect("unit"),
             SourceRange::new(start, start + 1).expect("range"),
         ))

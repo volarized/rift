@@ -78,6 +78,7 @@ impl ReadService {
         let catalog = match self.index.symbol_candidates(request) {
             Ok(catalog) => catalog,
             Err(error) if error.slug() == errors::server::read_unavailable::SLUG => {
+                rift_tracing::warn!(component = "read", operation = "read.symbol", error = %error, "selected source evidence cannot establish the requested candidates");
                 return Ok(SymbolCandidatesResult::unavailable(
                     request,
                     SymbolUnavailableReason::NoResultsFound,

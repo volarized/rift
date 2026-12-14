@@ -12,7 +12,14 @@ fn analyze(filename: &str, text: &str) -> SyntaxDocument {
     let extension = filename.rsplit_once('.').expect("fixture extension").1;
     let provider = registry::provider_for_extension(extension).expect("shipped grammar");
     let document = provider
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("syntax parses within its limits");
     assert!(
         !document.has_errors(),
@@ -160,7 +167,11 @@ fn occurrences(
     let path = ProjectPath::new("source").expect("fixture path");
     let found = language
         .occurrences(
-            SyntaxSource { path: &path, text },
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
             SyntaxLimits::default(),
             category,
         )

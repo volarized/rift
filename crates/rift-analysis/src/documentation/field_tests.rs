@@ -146,7 +146,6 @@ fn rst_links_after_a_literal_block_publish_in_every_nested_and_byte_shape() {
             .find(|link| exact(text, &link.range) == spelled)
             .unwrap_or_else(|| panic!("{spelled} missing from {links:#?} of {text:?}"));
         assert_eq!(exact(text, &link.range), spelled);
-        assert_eq!(collection.index().coverage.omitted, 0);
     }
 }
 
@@ -194,8 +193,6 @@ fn long_destinations_and_reference_spellings_are_collected() {
         ("target.rst", target.as_str()),
     ]);
     let index = collection.index();
-    assert_eq!(index.coverage.selected, 4);
-    assert_eq!(index.coverage.omitted, 0);
     let authored: Vec<_> = index
         .links
         .iter()

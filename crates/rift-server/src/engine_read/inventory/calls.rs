@@ -14,10 +14,14 @@ pub(super) fn merge_calls(
 ) -> Vec<(SymbolFqdn, GraphCalls)> {
     let mut authored = BTreeMap::<_, BTreeMap<_, _>>::new();
     for (caller, source, at) in locations {
-        authored
-            .entry(caller)
-            .or_default()
-            .insert((source.unit.0, source.range.start, source.range.end), at);
+        authored.entry(caller).or_default().insert(
+            (
+                source.unit.to_string(),
+                source.range.start,
+                source.range.end,
+            ),
+            at,
+        );
     }
     let sites: BTreeMap<_, _> = definitions
         .iter()
@@ -61,12 +65,16 @@ impl DefinitionSites {
             .chain(calls.packages.iter().map(|(_, ranges)| ranges))
         {
             for source in ranges {
-                let key = (source.unit.0.clone(), source.range.start, source.range.end);
+                let key = (
+                    source.unit.to_string(),
+                    source.range.start,
+                    source.range.end,
+                );
                 let Some(at) = authored.and_then(|authored| authored.get(&key)) else {
                     continue;
                 };
                 units
-                    .entry(source.unit.0.clone())
+                    .entry(source.unit.to_string())
                     .or_default()
                     .entry(*at)
                     .or_default()
@@ -106,11 +114,12 @@ impl DefinitionSites {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rift_protocol::read::{SourceUnitId, TextRange};
+    use rift_protocol::read::{SourceAddress, TextRange};
 
     fn span(start: u64, end: u64) -> SourceUnitSpan {
         SourceUnitSpan {
-            unit: SourceUnitId("rift://source/project/lib.rs".to_owned()),
+            unit: SourceAddress::parse("rift://source?namespace=local&path=lib.rs")
+                .expect("source address"),
             range: TextRange { start, end },
         }
     }

@@ -19,7 +19,7 @@ impl GlobalContext {
     ) -> Result<&'catalog SelectedRelease, SelectionUnavailable> {
         let owner = match source.namespace() {
             SourceNamespace::Local => return Err(SelectionUnavailable::Conflicting),
-            SourceNamespace::Url => return Err(SelectionUnavailable::EvidenceAbsent),
+            SourceNamespace::Url => return Err(SelectionUnavailable::NoResultsFound),
             SourceNamespace::Git => ContextOwner::Repository {
                 host: source
                     .selector("host")
@@ -52,7 +52,7 @@ impl GlobalContext {
         };
         let revision = source
             .selector("revision")
-            .ok_or(SelectionUnavailable::EvidenceAbsent)?;
+            .ok_or(SelectionUnavailable::NoResultsFound)?;
         let selected = self.select(&owner, Some(revision), None, catalog, compatibility)?;
         let mut exact = None;
         let mut failure = SelectionUnavailable::Unavailable;
@@ -63,14 +63,14 @@ impl GlobalContext {
                         .artifact()
                         .is_some_and(|artifact| !artifact.applicable(compatibility)) =>
                 {
-                    failure = SelectionUnavailable::EvidenceAbsent;
+                    failure = SelectionUnavailable::NoResultsFound;
                 }
                 Ok(()) if exact.is_some_and(|held| held != entry) => {
                     return Err(SelectionUnavailable::Ambiguous);
                 }
                 Ok(()) => exact = Some(entry),
-                Err(SelectionUnavailable::EvidenceAbsent) => {
-                    failure = SelectionUnavailable::EvidenceAbsent;
+                Err(SelectionUnavailable::NoResultsFound) => {
+                    failure = SelectionUnavailable::NoResultsFound;
                 }
                 Err(_) => {}
             }

@@ -298,7 +298,14 @@ fn incremental_attached_comments_invalidate_when_syntax_facts_appear_or_disappea
     let text = "/// Compass documentation.\npub struct Compass;\n";
     let path = rift_core::ProjectPath::new("lib.rs").expect("source path");
     let syntax = RustSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("Rust syntax");
     let syntax_symbol = syntax
         .symbols()
@@ -353,7 +360,14 @@ fn incremental_attached_comments_reuse_facts_when_an_unattached_identity_changes
     let text = "/// Compass documentation.\npub struct Compass;\npub struct Needle;\n";
     let path = rift_core::ProjectPath::new("lib.rs").expect("source path");
     let syntax = RustSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("Rust syntax");
     let source = input("lib.rs", text)
         .with_syntax(&syntax)
@@ -420,6 +434,7 @@ fn reopening_source_inputs_keeps_exact_bytes_syntax_and_partition() {
                 SyntaxSource {
                     path: &path,
                     text: &text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -508,7 +523,10 @@ fn package_input_at<'a>(
 ) -> DocumentationInput<'a> {
     let mut record = source(path, text);
     record.identity.source = DocumentationSourceIdentity::Package {
-        unit: rift_protocol::read::SourceUnitId(format!("rift://source/cargo/beacon/~/{path}")),
+        unit: rift_protocol::read::SourceAddress::parse(&format!(
+            "rift://source?namespace=cargo&package=beacon&path={path}"
+        ))
+        .expect("source address"),
     };
     record.origin = SymbolOrigin {
         location: Some(SourceLocationKind::Dependency),
@@ -621,7 +639,7 @@ fn package_sibling_link_resolves_with_exact_source_unit() {
         } if matches!(
             &source.source,
             DocumentationSourceIdentity::Package { unit }
-                if unit.0 == "rift://source/cargo/beacon/~/src/lib.md"
+                if unit.as_str() == "rift://source?namespace=cargo&package=beacon&path=src/lib.md"
         )
     ));
 }
@@ -638,7 +656,6 @@ fn aggregate_collection_keeps_every_source_block() {
     let collection = collect_documentation(&sources, &[]).expect("collection");
     let index = collection.index();
     assert_eq!(index.blocks.len(), 7);
-    assert_eq!(index.coverage.parsed, 3);
     let paths: std::collections::BTreeSet<_> = index
         .blocks
         .iter()
@@ -727,9 +744,6 @@ fn attached_comment_without_matching_syntax_is_omitted_with_warning() {
     let text = "pub fn serve() {}\n";
     let collection = collect("src/lib.rs", text);
 
-    assert_eq!(collection.index().coverage.selected, 1);
-    assert_eq!(collection.index().coverage.parsed, 0);
-    assert_eq!(collection.index().coverage.omitted, 1);
     assert!(collection.index().blocks.is_empty());
     assert!(collection.index().warnings.iter().any(|warning| {
         warning.kind == DocumentationWarningKind::UnsupportedFormat
@@ -781,7 +795,6 @@ fn markdown_metadata_maps_exact_bytes_without_retaining_text() {
         );
         let collection = collect("README.md", &text);
         let index = collection.index();
-        assert_eq!(index.coverage.parsed, 1);
         assert!(
             index
                 .blocks
@@ -807,7 +820,14 @@ fn supplied_markdown_syntax_produces_same_metadata_as_owned_parse() {
     let text = "# Notes\n\nOne paragraph.\n\n## Notes\nTwo.\n";
     let path = rift_core::ProjectPath::new("README.md").expect("path");
     let syntax = MarkdownSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("syntax");
     let sources = DocumentationSourceSet::new(vec![
         input("README.md", text)
@@ -828,7 +848,14 @@ fn supplied_markdown_syntax_keeps_every_parser_fact() {
     let text = "# Notes\n\nOne paragraph.\n\n## Notes\nTwo.\n";
     let path = rift_core::ProjectPath::new("README.md").expect("path");
     let syntax = MarkdownSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("syntax");
     let shared = input("README.md", text)
         .with_syntax(&syntax)
@@ -1016,7 +1043,6 @@ fn rst_collection_keeps_every_source() {
     let markdown = input("z-guide.md", "# Guide\n\nKept.\n");
     let sources = DocumentationSourceSet::new(vec![rst, markdown]).expect("sources");
     let collection = collect_documentation(&sources, &[]).expect("collection");
-    assert_eq!(collection.index().coverage.parsed, 2);
     assert_eq!(collection.index().blocks.len(), 130);
 }
 
@@ -1033,9 +1059,6 @@ fn markdown_syntax_bound_omits_source_and_keeps_following_source() {
 
     let collection = collect_documentation(&sources, &[]).expect("partial collection");
 
-    assert_eq!(collection.index().coverage.selected, 2);
-    assert_eq!(collection.index().coverage.parsed, 1);
-    assert_eq!(collection.index().coverage.omitted, 1);
     assert_eq!(collection.index().blocks.len(), 2);
     assert!(collection.index().warnings.iter().any(|warning| {
         warning.source.source
@@ -1057,6 +1080,7 @@ fn supplied_syntax_with_same_path_and_different_bytes_is_refused() {
             SyntaxSource {
                 path: &path,
                 text: other_text,
+                identity: Some(rift_core::FileDigest::of(other_text.as_bytes())),
             },
             SyntaxLimits::default(),
         )
@@ -1075,7 +1099,14 @@ fn attached_comment_blocks_keep_original_bytes_and_exact_symbol() {
     let text = "/// Answers one request.\npub fn serve() {}\n";
     let path = rift_core::ProjectPath::new("src/lib.rs").expect("path");
     let syntax = RustSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("Rust syntax");
     let symbol = &syntax.symbols()[0];
     let symbol_fqdn = canonical_symbol(
@@ -1130,6 +1161,7 @@ fn attached_comment_blocks_keep_each_source_declaration() {
             SyntaxSource {
                 path: &first_path,
                 text: first_text,
+                identity: Some(rift_core::FileDigest::of(first_text.as_bytes())),
             },
             SyntaxLimits::default(),
         )
@@ -1139,6 +1171,7 @@ fn attached_comment_blocks_keep_each_source_declaration() {
             SyntaxSource {
                 path: &second_path,
                 text: second_text,
+                identity: Some(rift_core::FileDigest::of(second_text.as_bytes())),
             },
             SyntaxLimits::default(),
         )
@@ -1217,7 +1250,14 @@ fn python_docstring_blocks_keep_exact_content_range_and_symbol() {
     let text = "def serve():\n    \"\"\"Answers one request.\"\"\"\n    return True\n";
     let path = rift_core::ProjectPath::new("src/app.py").expect("path");
     let syntax = PythonSyntaxProvider::default()
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("Python syntax");
     let symbol = syntax
         .symbols()
@@ -1421,7 +1461,6 @@ fn removal_publishes_without_stale_blocks() {
         empty.changes_from(Some(&before)).blocks.removed.len(),
         before.index().blocks.len()
     );
-    assert_eq!(empty.index().coverage, DocumentationCoverage::default());
     assert!(collect("empty.txt", "").index().blocks.is_empty());
 }
 

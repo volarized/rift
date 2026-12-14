@@ -4232,7 +4232,7 @@ mod tests {
         );
         assert_eq!(
             answer.content[0].as_text().ok_or("text answer")?.text,
-            "unavailable | NoResultsFound\n",
+            "unavailable | no_results_found\n",
         );
         assert!(drain.queued_records().iter().any(|record| {
             record.message() == "read warning" && record.fields().contains("global_access_disabled")

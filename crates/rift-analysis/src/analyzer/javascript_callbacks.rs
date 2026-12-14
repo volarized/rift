@@ -13,7 +13,7 @@ use rift_protocol::read::{
 use rift_provider::{AssembledSymbol, NormalizedTarget};
 use rift_syntax::{
     ByteRange, StaticBindingKind, StaticCallee, StaticFunctionContext, SyntaxProvider,
-    SyntaxSource, TypeScriptDialect,
+    TypeScriptDialect,
 };
 
 use crate::{EnclosingDefinitions, ExactPackageLimits, WorkspaceSemantics, edge::Edge};
@@ -36,7 +36,7 @@ struct Callback {
 struct CallbackFile<'file> {
     file: &'file AnalyzedFile,
     module: &'file SymbolFqdn,
-    unit: rift_protocol::read::SourceUnitId,
+    unit: rift_protocol::read::SourceAddress,
     lines: Vec<usize>,
     scopes: EnclosingDefinitions<Option<Callback>>,
     member_receivers: BTreeMap<ByteRange, ByteRange>,
@@ -740,13 +740,10 @@ fn has_checked_value_import(file: &AnalyzedFile, names: &BTreeSet<u64>) -> bool 
         TypeScriptDialect::TypeScript
     };
     let source = file.file.source();
-    let Ok(document) = dialect.provider().analyze(
-        SyntaxSource {
-            path: file.file.path(),
-            text: source,
-        },
-        limits,
-    ) else {
+    let Ok(document) = dialect
+        .provider()
+        .analyze(file.file.syntax_source(), limits)
+    else {
         return false;
     };
     if document.facts().has_errors() {

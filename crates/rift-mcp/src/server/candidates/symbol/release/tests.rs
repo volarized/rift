@@ -118,7 +118,12 @@ fn remote_found(page: u64) -> serde_json::Value {
         .as_object_mut()
         .expect("declaration")
         .remove("path");
-    answer["declarations"][0]["unit"] = json!("rift://source/cargo/demo/~/src/lib.rs");
+    let unit = rift_protocol::identity::SourceAddress::released_file(
+        &SymbolFqdn::parse(ID).expect("symbol").namespace(),
+        "src/lib.rs",
+    )
+    .expect("released unit");
+    answer["declarations"][0]["unit"] = json!(unit.to_string());
     answer["declarations"][0]["range"] = json!({"start":page, "end":page+1});
     answer["pagination"] = json!({"page":page,"pages":2,"max_results":1,"total":2});
     answer

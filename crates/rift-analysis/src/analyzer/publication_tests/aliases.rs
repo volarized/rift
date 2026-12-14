@@ -320,7 +320,7 @@ fn javascript_star_reexport_does_not_forward_a_quoted_default() {
             .all(|edge| {
                 edge.occurrence
                     .as_ref()
-                    .is_some_and(|site| !site.unit.as_str().ends_with("/index.mjs"))
+                    .is_some_and(|site| !site.unit.as_str().ends_with("index.mjs"))
             })
     );
 }
@@ -438,12 +438,12 @@ fn explicit_alias_keeps_defining_object_and_original_export_span() {
     assert!(
         bindings
             .iter()
-            .any(|binding| binding.unit.0.ends_with("/index.mjs"))
+            .any(|binding| binding.unit.as_str().ends_with("index.mjs"))
     );
     assert!(
         bindings
             .iter()
-            .any(|binding| binding.unit.0.ends_with("/index.d.ts")
+            .any(|binding| binding.unit.as_str().ends_with("index.d.ts")
                 && binding.source == "function format(value: string): string;"
                 && TYPESCRIPT[usize::try_from(binding.range.start).expect("binding start")
                     ..usize::try_from(binding.range.end).expect("binding end")]
@@ -512,12 +512,7 @@ fn missing_entry_contract_keeps_both_physical_languages_unresolved() {
     );
     assert!(publication.declarations.is_empty());
     assert!(publication.edges.is_empty());
-    assert!(
-        publication
-            .coverage
-            .iter()
-            .all(|coverage| !coverage.identity_complete)
-    );
+
     assert_eq!(publication.units.len(), 2);
 }
 
@@ -547,12 +542,6 @@ fn alias_collision_retains_definitions_without_arbitrary_target() {
             .edges
             .iter()
             .any(|edge| edge.from == lexical && edge.to == other)
-    );
-    assert!(
-        publication
-            .coverage
-            .iter()
-            .all(|coverage| !coverage.identity_complete)
     );
 }
 

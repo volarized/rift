@@ -29,14 +29,15 @@ and lockfiles, then publish a source catalog of the project's source units and t
 project depends on. A resolver reads no package source, downloads no package, and does not change
 the environment.
 
-`SourceUnitId` names one unit in that catalog,
+A source address names one file in that catalog,
 and a package file the global index answers from takes the same form:
-`rift://source/cargo/demo/~/src/lib.rs`. The `/~/` separates the package namespace from
-its root-relative path. A released read carries the `revision` and selects the origin of its
-bytes separately. A package can have different bytes at the same revision in two registries.
+`rift://source?namespace=cargo&package=demo&path=src/lib.rs`. The `package` selector names the
+package and `path` its root-relative file. A released read carries the `revision` and selects the
+origin of its bytes separately. A package can have different bytes at the same revision in two registries.
 Exact source positions carry a package `origin` with `unit` and `revision`. The origin
 can name a registry endpoint, a Git repository and exact commit, or a local directory.
-A project source address uses `rift://source/project/` followed by its project-relative path.
+A project source address uses `rift://source?namespace=local&path=` followed by its
+project-relative path.
 
 A symbol's **FQDN** is its fully qualified name, such as `rift://symbol/local/~/rust/app#parse`.
 The server reads the first `/~/` as the end of the namespace. The language and module follow
@@ -133,7 +134,7 @@ from an absent member fragment.
 `PackageAnalyzer::symbol_address` keeps Python name normalization and ECMAScript file-module
 naming in the producer. `SourceUnitSpan::saved_worktree_address` projects a project unit and
 range after the caller selects the saved worktree. Captures and routing retain namespace-scoped
-`SymbolFqdn` and `SourceUnitId` lookup identities. Distinct owners can share one public symbol
+`SymbolFqdn` identities and source addresses. Distinct owners can share one public symbol
 address; the address does not select an owner or candidate.
 
 ## Edge provider
@@ -169,14 +170,9 @@ API as release edges: `introduced_in_release`, `changed_in_release`, or `removed
 naming a release of the symbol's namespace as a `rift://revision/cargo/demo@1.0.0`
 revision. A release history carries no commit or `co_changes` edge.
 
-The history store keys each declaration change by the path and qualified name the commit held. A
-`SymbolFqdn` depends on the module layout of the tree
-that holds the declaration, so the server binds those keys to symbols through the served tree: a
-`renamed_from` edge names the path the declaration came from, and a co-changed declaration the
-served tree no longer holds answers no `co_changes` edge.
+The history store keeps each contribution's before and after symbol and Source identities,
+captured from the compared commits. A `renamed_from` edge names the declaration's previous
+path. Co-change counts captured owners without resolving them through the served tree.
 
-The walk is bounded by the configured history depth. A commit that changed more than 256
-declarations counts toward no `co_changes` edge, and one history answers at most 32 of them.
-`CoChangeTruncation` counts what either
-bound left out. The history rides a [`symbols`](/docs/mcp#tool-symbols) result when the
-request asks for it.
+Co-change counts every captured partner across the selected commits. The server records
+history boundaries and missing source evidence in its operator logs.

@@ -24,7 +24,7 @@ use rift_error::{RiftError, errors};
 use rift_lsp::capabilities::PositionEncoding;
 use rift_lsp::uri::{EngineAddress, EngineRoots, PackageRoot, TreeRoot};
 use rift_protocol::read::{
-    ExactKind, SourceKind, SourceLocationKind, SourceUnitId, Symbol, SymbolFqdn, SymbolOrigin,
+    ExactKind, SourceAddress, SourceKind, SourceLocationKind, Symbol, SymbolFqdn, SymbolOrigin,
 };
 
 use crate::engine::EnginePool;
@@ -683,10 +683,10 @@ impl PackageCallee {
     }
 
     /// The source unit of the callee's file in its defining origin.
-    pub(crate) fn unit(&self, origin: &rift_core::SourceLocation) -> Option<SourceUnitId> {
+    pub(crate) fn unit(&self, origin: &rift_core::SourceLocation) -> Option<SourceAddress> {
         rift_core::SourceUnitId::for_origin(origin, &self.path)
             .ok()
-            .map(|unit| SourceUnitId(unit.to_string()))
+            .map(|unit| unit.address())
     }
 }
 
@@ -1407,8 +1407,8 @@ mod tests {
             held.unit(&rift_core::SourceLocation::Dependency {
                 package: greeting.clone()
             })
-            .map(|unit| unit.0),
-            Some("rift://source/pypi/greeting/~/greeting/core.py".to_owned())
+            .map(|unit| unit.to_string()),
+            Some("rift://source?namespace=pypi&package=greeting&path=greeting/core.py".to_owned())
         );
 
         let python = rift_core::SourceLocation::Stdlib {
@@ -1484,8 +1484,8 @@ mod tests {
             })
         );
         assert_eq!(
-            held.unit(&physical).map(|unit| unit.0),
-            Some("rift://source/pypi/runtime-stubs/~/sys.pyi".to_owned())
+            held.unit(&physical).map(|unit| unit.to_string()),
+            Some("rift://source?namespace=pypi&package=runtime-stubs&path=sys.pyi".to_owned())
         );
 
         let runtime = rift_core::SourceLocation::Stdlib {
@@ -1516,8 +1516,8 @@ mod tests {
         assert_eq!(inverse.origin.package, Some(package.clone()));
         assert_eq!(inverse.origin.runtime, None);
         assert_eq!(
-            held.unit(&runtime).map(|unit| unit.0),
-            Some("rift://source/stdlib/python/~/sys.pyi".to_owned())
+            held.unit(&runtime).map(|unit| unit.to_string()),
+            Some("rift://source?namespace=stdlib&runtime=python&path=sys.pyi".to_owned())
         );
         assert!(
             held.symbol(&CalleeDeclaration {
@@ -1586,8 +1586,8 @@ mod tests {
         );
         assert_eq!(wire["language"], "rust");
         assert_eq!(
-            held.unit(&rust).map(|unit| unit.0),
-            Some("rift://source/stdlib/rustc/~/std/src/fs.rs".to_owned())
+            held.unit(&rust).map(|unit| unit.to_string()),
+            Some("rift://source?namespace=stdlib&runtime=rustc&path=std/src/fs.rs".to_owned())
         );
         Ok(())
     }

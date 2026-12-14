@@ -382,18 +382,16 @@ fn validate_page(
         }
         validate_group(group, &request.edges, request.include)?;
     }
-    let incomplete = page.groups.iter().any(|group| !group.complete);
-    let coverage_warning = page
-        .warnings
-        .iter()
-        .any(|warning| matches!(warning, ReadWarning::EdgeCoverageMissing { .. }));
-    if i64::try_from(count).map_or(true, |count| count > limit)
-        || incomplete != coverage_warning
-        || (incomplete && count == 0)
-    {
-        return Err(invalid(
-            "edge page did not establish bounded adjacency or retained witnesses",
-        ));
+    if i64::try_from(count).map_or(true, |count| count > limit) {
+        return Err(invalid("edge page exceeds the record bound"));
+    }
+    for warning in &page.warnings {
+        rift_tracing::warn!(
+            component = "global",
+            operation = "edges.read",
+            ?warning,
+            "edge read condition"
+        );
     }
     if request
         .view

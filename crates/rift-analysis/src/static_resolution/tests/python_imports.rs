@@ -5,7 +5,7 @@ fn imports<'source>(
     path: &str,
     source: &'source str,
 ) -> Vec<(&'source str, &'source str)> {
-    let unit = format!("rift://source/project/{path}");
+    let unit = format!("rift://source?namespace=local&path={path}");
     result
         .occurrences
         .iter()

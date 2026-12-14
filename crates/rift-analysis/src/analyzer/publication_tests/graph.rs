@@ -1760,7 +1760,7 @@ pub fn caller() -> u8 { child::leaf() }
     .0;
     assert!(publication.declarations.iter().any(|declaration| {
         declaration.symbol.as_str().ends_with("/beacon/child#leaf")
-            && declaration.unit.as_str().ends_with("/src/child.rs")
+            && declaration.unit.as_str().ends_with("src/child.rs")
     }));
     assert!(publication.edges.iter().any(|edge| {
         edge.from.as_str().ends_with("/beacon#caller")
@@ -1807,7 +1807,7 @@ fn package_rust_module_source_contribution_keeps_written_declaration_and_existin
         .iter()
         .find(|row| {
             row.symbol.as_str().ends_with("/beacon/child")
-                && row.unit.as_str().ends_with("/src/child.rs")
+                && row.unit.as_str().ends_with("src/child.rs")
         })
         .expect("whole-file contribution of the accepted module");
     assert_eq!(
@@ -1823,7 +1823,7 @@ fn package_rust_module_source_contribution_keeps_written_declaration_and_existin
     assert!(contribution.source_complete);
     assert!(admitted.declarations.iter().any(|row| {
         row.symbol == contribution.symbol
-            && row.unit.as_str().ends_with("/src/lib.rs")
+            && row.unit.as_str().ends_with("src/lib.rs")
             && row.source == "pub mod child;"
     }));
     assert_eq!(baseline.declarations.len() + 1, admitted.declarations.len());
@@ -3119,12 +3119,7 @@ fn artifact_name_bytes_and_public_name_characters_keep_distinct_bounds() {
                 if field == "name" && *bound == 4096)),
             !public
         );
-        assert!(
-            publication
-                .coverage
-                .iter()
-                .all(|coverage| coverage.identity_complete == public)
-        );
+
         let schema: serde_json::Value =
             serde_json::from_str(&rift_protocol::schema::package_index_schema_document())
                 .expect("artifact schema");
@@ -3190,12 +3185,7 @@ fn source_less_wide_objects_roundtrip_all_facts_and_edge_occurrences() {
         );
         assert_eq!(publication.units[0].source, SOURCE);
         assert!(publication.units[0].source_complete);
-        assert!(
-            publication
-                .coverage
-                .iter()
-                .all(|coverage| !coverage.identity_complete)
-        );
+
         assert!(publication.warnings.iter().any(|warning| matches!(warning,
             PackageAnalysisWarning::ObjectUnavailable { unit: None, range: None, qualified_name, field, bound }
                 if qualified_name == "beacon::wide" && field == "name" && *bound == 4096)));
@@ -3271,12 +3261,7 @@ fn public_name_omission_retains_original_source_binding_and_artifact_object() {
             .iter()
             .any(|document| document.kind == PackageDocumentKind::Symbol)
     );
-    assert!(
-        publication
-            .coverage
-            .iter()
-            .all(|coverage| !coverage.identity_complete)
-    );
+
     assert!(publication.warnings.iter().any(|warning| matches!(warning,
         PackageAnalysisWarning::ObjectUnavailable { unit: Some(unit), range: Some(range), qualified_name, field, bound }
             if unit == &binding.unit && range == &binding.range && qualified_name == &name
@@ -3420,12 +3405,7 @@ fn assert_foreign_facts_retained(publication: &PackagePublication) {
         BTreeSet::from(["start", "finish"])
     );
     assert!(publication.declarations.is_empty());
-    assert!(
-        publication
-            .coverage
-            .iter()
-            .all(|coverage| !coverage.identity_complete)
-    );
+
     assert_eq!(
         publication
             .warnings
@@ -3493,12 +3473,6 @@ fn portable_edges_keep_two_original_call_sites_without_syntax_elements() {
         .collect::<BTreeSet<_>>();
     assert_eq!(starts, BTreeSet::from([first, second]));
     assert_eq!(semantics.graph().edges().len(), 2);
-    assert!(
-        publication
-            .coverage
-            .iter()
-            .all(|coverage| coverage.edges.is_empty())
-    );
 }
 
 #[test]
@@ -3513,12 +3487,6 @@ fn absent_derivation_keeps_graph_fact_without_portable_edge() {
         .expect("unresolved edge projection");
     assert_eq!(semantics.graph().edges().len(), 1);
     assert!(publication.edges.is_empty());
-    assert!(
-        publication
-            .coverage
-            .iter()
-            .all(|coverage| coverage.edges.is_empty())
-    );
 }
 
 #[test]
@@ -3542,12 +3510,7 @@ fn invalid_occurrence_refuses_original_byte_range_and_unknown_unit() {
         .publication(&mut semantics, ExactPackageLimits::new(1, 1024))
         .expect("unavailable occurrence projection");
     assert!(publication.edges.is_empty());
-    assert!(
-        publication
-            .coverage
-            .iter()
-            .all(|coverage| !coverage.identity_complete)
-    );
+
     assert_eq!(publication.units[0].source, SOURCE);
     assert_eq!(semantics.graph().edges().len(), 1);
 }
@@ -3622,12 +3585,7 @@ fn four_byte_names_keep_full_artifact_facts_and_neighbor_publication() {
         );
         assert_eq!(publication.units[0].source, source);
         assert!(publication.units[0].source_complete);
-        assert!(
-            publication
-                .coverage
-                .iter()
-                .all(|coverage| !coverage.identity_complete)
-        );
+
         assert!(publication.warnings.iter().any(|warning| matches!(warning,
             PackageAnalysisWarning::IdentityUnresolved { unit: Some(unit), range: Some(range), qualified_name }
             if unit == &publication.units[0].unit && qualified_name == &name

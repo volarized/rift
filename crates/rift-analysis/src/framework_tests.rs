@@ -1,6 +1,6 @@
 //! Publication logging for suppressed framework interpretation.
 
-use rift_core::ProjectPath;
+use rift_core::{FileDigest, ProjectPath};
 use rift_error::errors;
 use rift_syntax::{ByteRange, SyntaxLimits, SyntaxSource};
 
@@ -10,6 +10,7 @@ use super::{FrameworkContext, ResolvedFramework};
 fn each_publication_logs_one_framework_refusal_per_affected_source() {
     let paths = ["first.ts", "second.ts"].map(|name| ProjectPath::new(name).expect("source path"));
     let text = "export const ordinary = 1;";
+    let digest = FileDigest::of(text.as_bytes());
     let limits = SyntaxLimits::default();
     let parse = |source: SyntaxSource<'_>| {
         rift_syntax::ShippedLanguage::TypeScript
@@ -38,22 +39,26 @@ fn each_publication_logs_one_framework_refusal_per_affected_source() {
                 .cloned()
                 .map(|path| (path, framework.clone()))
                 .collect(),
-            identities: paths.iter().cloned().map(|path| (path, None)).collect(),
+            digests: paths.iter().cloned().map(|path| (path, digest)).collect(),
             ..FrameworkContext::default()
         };
         for path in &paths {
-            let source = SyntaxSource { path, text };
+            let source = SyntaxSource {
+                path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            };
             let ordinary = parse(source);
             let (published, warnings, calls) = context
-                .apply_for_publication(source, None, limits, parse(source))
+                .apply_for_publication(source, limits, parse(source))
                 .expect("publication keeps ordinary syntax");
             assert_eq!(published.facts(), ordinary.facts());
             assert_eq!(calls, 0);
             assert_eq!(warnings.len(), 1);
-            let retained = context.for_source(path, None).expect("retained context");
+            let retained = context.for_source(path, &digest).expect("retained context");
             for _ in 0..2 {
                 let reads = [
-                    context.apply(source, None, limits, parse(source)),
+                    context.apply(source, limits, parse(source)),
                     retained.apply(source, limits, parse(source)),
                 ];
                 for read in reads {

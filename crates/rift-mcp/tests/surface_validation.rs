@@ -237,9 +237,9 @@ fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity(
     );
 }
 
-/// Walks `value`, proving every `rift://source/` identity uses a resolver the request can
-/// reach: the project resolver always, and the Cargo resolver when the exact owner or
-/// search scope reaches the packages the global API serves.
+/// Walks `value`, proving every source address names a file the request can reach: a
+/// project file always, and a Cargo package file when the exact owner or search scope reaches
+/// the packages the global API serves.
 fn assert_source_unit_ids_use_served_resolvers(
     value: &Value,
     context: &str,
@@ -247,28 +247,20 @@ fn assert_source_unit_ids_use_served_resolvers(
 ) {
     match value {
         Value::String(text) => {
-            if text.starts_with("rift://source?") {
-                let uri = rift_protocol::identity::SourceAddress::parse(text)
-                    .expect("a canonical source address");
-                if uri.namespace() == rift_protocol::identity::SourceNamespace::Local {
-                    assert_eq!(uri.selector("project"), Some("local"), "{context}: {text}");
-                    assert_eq!(uri.selector("worktree"), Some("local"), "{context}: {text}");
-                }
-            }
-            if let Some(rest) = text.strip_prefix("rift://source/") {
-                let qualified_project = rest
-                    .strip_prefix("rift.sources.project/")
-                    .and_then(|path| path.split_once('/'))
-                    .is_some_and(|(selection, source)| {
-                        rift_protocol::identity::SourceDigest::parse(selection).is_ok()
-                            && rift_protocol::identity::SourceDigest::parse(source).is_ok()
-                    });
-                let served = rest.starts_with("project/")
-                    || qualified_project
-                    || (reaches_dependencies && rest.starts_with("cargo/"));
+            if text.starts_with(rift_protocol::identity::SOURCE_ADDRESS_PREFIX) {
+                let namespace = rift_protocol::identity::SourceAddress::parse(text)
+                    .map(|address| address.namespace());
+                let served = matches!(
+                    namespace,
+                    Ok(rift_protocol::identity::SourceNamespace::Local)
+                ) || (reaches_dependencies
+                    && matches!(
+                        namespace,
+                        Ok(rift_protocol::identity::SourceNamespace::Cargo)
+                    ));
                 assert!(
                     served,
-                    "{context} source-unit id must use a served resolver: {text}"
+                    "{context} source address must name a served file: {text}"
                 );
             }
         }
@@ -771,8 +763,7 @@ fn source_units(structured: &Value) -> Vec<String> {
                     };
                     if matches!(key.as_str(), "unit" | "uri")
                         && let Some(identity) = identity
-                        && (identity.starts_with("rift://source/project/")
-                            || identity.starts_with("rift://source?namespace=local&"))
+                        && identity.starts_with("rift://source?namespace=local&")
                     {
                         found.push(identity.to_owned());
                     } else {
@@ -961,7 +952,8 @@ async fn assert_complete_remote_binding(
     );
     for row in rows {
         let unit = workspace_client::query::iri(row, "unit")?;
-        let (owner, _) = rift_protocol::identity::parse_source_unit_identity(unit)?;
+        let address = rift_protocol::identity::SourceAddress::parse(unit)?;
+        let owner = address.released_path().map(|(owner, _)| owner);
         assert!(
             matches!(owner, Some(rift_protocol::identity::SymbolNamespace::Package { name, .. })
             if name == "demo"),
@@ -1041,7 +1033,7 @@ fn traversal_refusal_corpus(target: &str, seed: &str) -> Vec<(Value, InputSchema
             ErrorCode::InvalidRequest,
         ),
         (
-            json!({"query":"ASK {}", "change":{"base":"baseline","head":"HEAD"}}),
+            json!({"query":"ASK {}", "change":{"from": {"revision": "baseline"},"to": {"revision": "HEAD"}}}),
             InputSchema::Refuses,
             ErrorCode::InvalidRequest,
         ),
@@ -1376,7 +1368,7 @@ async fn a_commit_search_hit_validates_against_the_served_output_schema() -> Tes
     let validators = tool_validators(&client.list_all_tools().await?)?;
     let (input_validator, output_validator) =
         validators.get("search").ok_or("search is advertised")?;
-    let request = json!({"query": "SELECT ?message ?message_truncated ?author_name ?email ?path ?paths_truncated { SERVICE :search { ?hit :query 'witness'; :target 'commit'; :hit ?entry . ?entry :commit ?commit . ?commit :message ?message; :message_truncated ?message_truncated; :author ?author; :paths ?paths; :paths_truncated ?paths_truncated . ?author :name ?author_name; :email ?email . ?paths :index 0; :value ?path } }"});
+    let request = json!({"query": "SELECT ?message ?author_name ?email ?path { SERVICE :search { ?hit :query 'witness'; :target 'commit'; :hit ?entry . ?entry :commit ?commit . ?commit :message ?message; :author ?author; :paths ?paths . ?author :name ?author_name; :email ?email . ?paths :index 0; :value ?path } }"});
     assert_validates(input_validator, &request, "commit search request");
 
     let deadline = tokio::time::Instant::now() + COMMIT_FILL_WAIT_MAX;
@@ -1408,11 +1400,9 @@ async fn a_commit_search_hit_validates_against_the_served_output_schema() -> Tes
     let row = &rows[0];
     for (field, expected) in [
         ("message", "introduce the change witness\n"),
-        ("message_truncated", "false"),
         ("author_name", "Rift Fixture"),
         ("email", "fixture@rift.invalid"),
         ("path", "change_witness.rs"),
-        ("paths_truncated", "false"),
     ] {
         assert_eq!(workspace_client::query::literal(row, field)?, expected);
     }
@@ -1553,8 +1543,8 @@ async fn a_revision_spelling_past_the_advertised_form_refuses_naming_the_field()
         ),
         (
             "search",
-            json!({ "change": { "base": "HEAD~1/lib.rs" } }),
-            "field change.base",
+            json!({ "change": { "from": {"revision": "HEAD", "cached": true} } }),
+            "field change.from",
         ),
     ];
     for (name, producer, field) in refused {
@@ -1597,7 +1587,10 @@ async fn search_commit_refusals_name_the_field() -> TestResult {
     let packages = json!([{ "manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0" }]);
     let refused = [
         (json!({ "pattern": "witness" }), "pattern"),
-        (json!({ "change": { "base": "baseline" } }), "change"),
+        (
+            json!({ "change": { "from": {"revision": "baseline"} } }),
+            "change",
+        ),
         (
             json!({ "revision": "rift://revision/git/main" }),
             "revision",

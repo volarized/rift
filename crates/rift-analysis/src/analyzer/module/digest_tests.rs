@@ -1,39 +1,30 @@
 use super::*;
 use crate::{PackageImportRootOrigin, PackageSource};
-use rift_core::{ProjectPath, SourceUnitId};
+use rift_core::{ContributionOrigin, ProjectPath, SourcePath, SourceResolverId, SourceUnitId};
+use rift_protocol::read::{SourceKind, SourceLocation};
 use rift_syntax::{PythonSyntaxProvider, SyntaxProvider, SyntaxSource};
 
 fn anchors(text: &str, parsed: &str, captured: bool) -> BTreeMap<String, SymbolFqdn> {
     let path = ProjectPath::new("main.py").expect("selected source");
-    let file = tempfile::NamedTempFile::new().expect("captured file");
-    std::fs::write(file.path(), text).expect("source bytes");
-    let source_digest =
-        rift_core::FileDigest::of_identity(rift_protocol::file_identity::FileIdentity::Stat(
-            rift_protocol::file_identity::FileStat::of(
-                &file.as_file().metadata().expect("source stat"),
-            ),
-        ));
-    let package = crate::analyzer::fixture::identity();
-    let unit = SourceUnitId::for_owner(package.namespace().expect("physical owner"), path.as_str())
-        .expect("captured unit");
-    let origin = crate::analyzer::fixture::origin(&package);
-    let source = PackageSource::new(&path, text).with_file_digest(source_digest);
+    let original =
+        SourcePath::new("typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/main.pyi")
+            .expect("original member");
+    let unit = SourceUnitId::new(
+        SourceResolverId::new("external").expect("resolver"),
+        original.clone(),
+    )
+    .expect("captured unit");
+    let origin = ContributionOrigin::new(Some(SourceLocation::External {}), SourceKind::Authored)
+        .expect("captured origin");
+    let source =
+        PackageSource::new(&path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()));
     let source = if captured {
         source
-            .with_source_unit(&unit, &origin)
+            .with_captured_source_unit(&unit, &origin, &original)
             .expect("captured source")
     } else {
         source
     };
-    if !std::ptr::eq(text, parsed) {
-        std::fs::write(file.path(), parsed).expect("changed syntax bytes");
-    }
-    let syntax_digest =
-        rift_core::FileDigest::of_identity(rift_protocol::file_identity::FileIdentity::Stat(
-            rift_protocol::file_identity::FileStat::of(
-                &file.as_file().metadata().expect("syntax stat"),
-            ),
-        ));
     let files = [source];
     let roots = [PackageImportRoot::new(
         None,
@@ -48,11 +39,11 @@ fn anchors(text: &str, parsed: &str, captured: bool) -> BTreeMap<String, SymbolF
             SyntaxSource {
                 path: &path,
                 text: parsed,
+                identity: Some(rift_core::FileDigest::of(parsed.as_bytes())),
             },
             limits,
         )
         .expect("syntax facts")
-        .with_file_digest(syntax_digest)
         .into_facts();
     let owner = SymbolNamespace::Local;
     let input = ModulePlacementInput::workspace(

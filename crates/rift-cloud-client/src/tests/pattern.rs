@@ -5,7 +5,7 @@ use crate::pattern::{
 use rift_protocol::read::SEARCH_PATTERN_CHARS_MAX;
 use serde_json::{Value, json};
 
-const UNIT: &str = "rift://source/cargo/demo/~/src/first.rs";
+const UNIT: &str = "rift://source?namespace=cargo&package=demo&path=src/first.rs";
 
 /// One edit to a pattern page fixture, beside the field the client names when it refuses it.
 type PageEdit = (&'static str, fn(&mut Value));
@@ -384,10 +384,12 @@ fn test_pattern_pages_refuse_matches_breaking_the_contract() {
             page["items"][0]["source"] = json!("fn demo");
         }),
         ("source_identity", |page| {
-            page["items"][0]["unit"] = json!("rift://source/cargo/other/~/src/first.rs");
+            page["items"][0]["unit"] =
+                json!("rift://source?namespace=cargo&package=other&path=src/first.rs");
         }),
         ("source_identity", |page| {
-            page["items"][0]["unit"] = json!("rift://source/npm/demo@1.0.0/src/first.rs");
+            page["items"][0]["unit"] =
+                json!("rift://source?namespace=local&path=demo@1.0.0/src/first.rs");
         }),
         ("declaration", |page| {
             page["items"][0]["declaration"]["range"] = json!({"start": 0, "end": 12});
@@ -422,7 +424,10 @@ fn test_pattern_declarations_validate_canonical_owner_and_language() {
     let converted = PackagePatternMatch::try_from(&hit).expect("canonical declaration converts");
     let declaration = converted.declaration.expect("declaration retained");
     assert_eq!(
-        declaration.unit.as_ref().map(|unit| unit.0.as_str()),
+        declaration
+            .unit
+            .as_ref()
+            .map(rift_protocol::identity::SourceAddress::as_str),
         Some(UNIT)
     );
     let rift_protocol::read::SearchHitTarget::Symbol { symbol } = declaration.hit else {
@@ -532,7 +537,9 @@ fn test_pattern_pages_refuse_past_their_bounds() {
             (0..count)
                 .map(|file| {
                     pattern_hit_json(
-                        &format!("rift://source/cargo/demo/~/src/first{file}.rs"),
+                        &format!(
+                            "rift://source?namespace=cargo&package=demo&path=src/first{file}.rs"
+                        ),
                         10,
                     )
                 })
@@ -602,7 +609,12 @@ fn test_a_pattern_match_converts_into_a_file_hit_and_its_declaration() {
             languages: Vec::new(),
         }
     );
-    assert_eq!(file.unit.as_ref().map(|unit| unit.0.as_str()), Some(UNIT));
+    assert_eq!(
+        file.unit
+            .as_ref()
+            .map(rift_protocol::identity::SourceAddress::as_str),
+        Some(UNIT)
+    );
     assert_eq!(file.path, None);
     assert_eq!(file.source.as_deref(), Some("fn demo"));
     assert_eq!(
@@ -626,7 +638,10 @@ fn test_a_pattern_match_converts_into_a_file_hit_and_its_declaration() {
         Some(rift_protocol::read::TextRange { start: 0, end: 40 })
     );
     assert_eq!(
-        declaration.unit.as_ref().map(|unit| unit.0.as_str()),
+        declaration
+            .unit
+            .as_ref()
+            .map(rift_protocol::identity::SourceAddress::as_str),
         Some(UNIT)
     );
 
@@ -645,7 +660,7 @@ fn test_a_pattern_match_converts_into_a_file_hit_and_its_declaration() {
         "location",
     );
     let mut foreign = hit;
-    foreign.unit = "rift://source/cargo/other/~/src/first.rs".to_owned();
+    foreign.unit = "rift://source?namespace=cargo&package=other&path=src/first.rs".to_owned();
     assert_registered_field(
         &PackagePatternMatch::try_from(&foreign).expect_err("registered refusal"),
         "rift.client.response_invalid",

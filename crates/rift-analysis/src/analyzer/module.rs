@@ -31,6 +31,19 @@ pub(crate) struct SelectedFile<'source> {
     pub(crate) path: &'source rift_core::ProjectPath,
     pub(crate) source: &'source str,
     pub(crate) syntax: &'source SyntaxFacts,
+    /// Identity key of the file `source` is.
+    pub(crate) identity: rift_core::FileDigest,
+}
+
+impl<'source> SelectedFile<'source> {
+    /// The file's source under its identity key.
+    pub(crate) const fn syntax_source(&self) -> rift_syntax::SyntaxSource<'source> {
+        rift_syntax::SyntaxSource {
+            path: self.path,
+            text: self.source,
+            identity: Some(self.identity),
+        }
+    }
 }
 
 /// Original file paths and exact provider declaration names mapped to established IDs.
@@ -141,6 +154,7 @@ pub(crate) struct PreparedModule {
     /// The crate of each Rust file one library namespace reaches. A file several crates
     /// share, or one no library walk reaches, has no entry.
     pub(crate) rust_crates: BTreeMap<String, String>,
+    pub(crate) binding_dependents: Arc<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl PreparedModule {
@@ -337,6 +351,16 @@ fn finish_context(
     prepared.unresolved_exports |= rust.unresolved_exports;
     prepared.outside_modules.extend(rust.outside_modules);
     prepared.rust_crates = rust.rust_crates;
+    if prepared.binding_dependents.is_empty() {
+        prepared.binding_dependents = rust.binding_dependents;
+    } else {
+        for (path, dependents) in rust.binding_dependents.iter() {
+            Arc::make_mut(&mut prepared.binding_dependents)
+                .entry(path.clone())
+                .or_default()
+                .extend(dependents.iter().cloned());
+        }
+    }
     let mut roots = input.import_roots().to_vec();
     for root in python::import_roots(input) {
         if !roots.iter().any(|accepted| {
@@ -384,7 +408,9 @@ fn finish_context(
                 file.path.as_str().to_owned(),
                 captured
                     .get(file.path.as_str())
-                    .filter(|source| roots_accepted && source.text() == file.source)
+                    .filter(|source| {
+                        roots_accepted && input.source_identity(**source) == file.identity
+                    })
                     .map_or_else(BTreeMap::new, |source| {
                         identity_anchors_with_roots(
                             input,
@@ -424,10 +450,10 @@ fn prepare_documents(
             continue;
         }
         // Selection pairs each file's syntax facts with the bytes they were parsed from, and
-        // the provider recorded the digest of those bytes. Membership by path, the byte
-        // length, and that recorded digest identify the captured source; comparing or
-        // hashing the content again ran over every document on every index pass.
-        if file.syntax.source_digest().is_none()
+        // the provider recorded the identity key of those bytes. Membership by path, the byte
+        // length, and that recorded key identify the captured source; comparing or hashing
+        // the content again ran over every document on every index pass.
+        if file.syntax.source_identity().is_none()
             || captured
                 .get(file.path.as_str())
                 .is_none_or(|source| source.text().len() != file.source.len())
@@ -477,10 +503,7 @@ fn identity_anchors_with_roots(
     {
         return BTreeMap::new();
     }
-    if source
-        .file_digest()
-        .is_some_and(|digest| syntax.file_digest() != Some(&digest))
-    {
+    if syntax.source_identity() != Some(&input.source_identity(source)) {
         return BTreeMap::new();
     }
     let local_fallback = input.namespace().is_local() && input.import_roots().is_empty();
@@ -557,6 +580,7 @@ fn identity_anchors_with_roots(
         path: source.path(),
         source: source.text(),
         syntax,
+        identity: input.source_identity(source),
     };
     retain_valid_declarations(input, &file, anchors)
 }
@@ -921,6 +945,22 @@ mod tests {
 #[cfg(test)]
 mod runtime_tests;
 
+/// Ancestor metadata read by module placement for one source path.
+#[must_use]
+pub fn module_context_paths(path: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
+    loop {
+        paths.push(rust::manifest_path(directory));
+        paths.push(typescript::manifest_path(directory));
+        if directory.is_empty() {
+            break;
+        }
+        directory = directory.rsplit_once('/').map_or("", |(parent, _)| parent);
+    }
+    paths
+}
+
 pub(crate) fn module_source_paths(
     input: &ModulePlacementInput<'_>,
     documents: &[&crate::IndexedFile],
@@ -928,7 +968,32 @@ pub(crate) fn module_source_paths(
     selected: &BTreeSet<rift_core::ProjectPath>,
     files_max: usize,
 ) -> Result<BTreeSet<rift_core::ProjectPath>, rift_error::RiftError> {
-    rust::module_source_paths(input, documents, contains, selected, files_max)
+    let mut requested = rust::module_source_paths(input, documents, contains, selected, files_max)?;
+    requested.extend(
+        typescript::changed_metadata_paths(input, selected)
+            .into_iter()
+            .filter(|path| contains(path.as_str())),
+    );
+    for metadata in input.files().iter().chain(input.context_sources()) {
+        if !selected.contains(metadata.path()) {
+            continue;
+        }
+        if let Some(paths) = build_paths(*metadata, input.files(), input.syntax()) {
+            for path in paths {
+                if contains(&path.0) {
+                    requested.insert(rift_core::ProjectPath::new(path.0)?);
+                }
+            }
+        }
+    }
+    if requested.len() > files_max {
+        return rift_error::errors::analysis::package_input_too_many_files()
+            .field("package_files_max")
+            .bound(files_max)
+            .observed(requested.len())
+            .fail();
+    }
+    Ok(requested)
 }
 
 pub(crate) use rust::configuration::{

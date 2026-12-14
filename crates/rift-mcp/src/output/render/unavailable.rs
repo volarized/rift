@@ -4,5 +4,8 @@ use rift_protocol::symbol_read::SymbolUnavailableReason;
 
 /// The opening line of an unavailable answer.
 pub(super) fn line(reason: SymbolUnavailableReason) -> String {
-    format!("unavailable | {reason:?}")
+    match reason {
+        SymbolUnavailableReason::NoResultsFound => "unavailable | no_results_found".to_owned(),
+        _ => format!("unavailable | {reason:?}"),
+    }
 }

@@ -4,11 +4,12 @@ use serde_json::{Value, json};
 
 const ID: &str = "rift://symbol/stdlib/cpython/~/python/json/dumps";
 const RELEASE: &str = "rift://revision/stdlib/cpython@3.13.0";
-const IMPLEMENTATION: &str = "rift://source/stdlib/cpython/~/json/__init__.py";
-const STUB: &str = "rift://source/external/typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/json/__init__.pyi";
-const OTHER_RESOLVER: &str = "rift://source/project/typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/json/__init__.pyi";
-const UNPINNED: &str = "rift://source/external/typeshed-main/stdlib/json/__init__.pyi";
-const OTHER_PATH: &str = "rift://source/external/typeshed-0123456789abcdef0123456789abcdef01234567/stubs/json/__init__.pyi";
+const IMPLEMENTATION: &str = "rift://source?namespace=stdlib&runtime=cpython&path=json/__init__.py";
+const STUB: &str = "rift://source?namespace=stdlib&runtime=cpython&path=typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/json/__init__.pyi";
+const OTHER_RESOLVER: &str = "rift://source?namespace=local&path=typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/json/__init__.pyi";
+const UNPINNED: &str =
+    "rift://source?namespace=stdlib&runtime=cpython&path=typeshed-main/stdlib/json/__init__.pyi";
+const OTHER_PATH: &str = "rift://source?namespace=stdlib&runtime=cpython&path=typeshed-0123456789abcdef0123456789abcdef01234567/stubs/json/__init__.pyi";
 
 fn declaration(origin: &Value, unit: &str) -> Value {
     json!({
@@ -26,8 +27,17 @@ fn symbol_response() -> Value {
     json!({
         "outcome":"found", "revision":RELEASE, "pagination":{"page":1,"pages":1,"max_results":10,"total":2},
         "symbol":{"fqdn":ID,"name":"dumps","kind":"function","language":"python","origin":runtime},
-        "declarations":[declaration(&external, STUB), declaration(&runtime, IMPLEMENTATION)],
+        "declarations":[declaration(&runtime, IMPLEMENTATION), declaration(&external, STUB)],
     })
+}
+
+/// Puts the declarations in the source address order a valid answer keeps, so a refusal names
+/// the mutated field rather than the order.
+fn sort_declarations(answer: &mut Value) {
+    answer["declarations"]
+        .as_array_mut()
+        .expect("fixture declarations")
+        .sort_by(|left, right| left["unit"].as_str().cmp(&right["unit"].as_str()));
 }
 
 #[tokio::test]
@@ -57,11 +67,11 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
     assert_registered_field(&error, "rift.client.response_invalid", "body");
 
     for (field, value) in [
-        ("/declarations/0/unit", json!(OTHER_RESOLVER)),
-        ("/declarations/0/unit", json!(UNPINNED)),
-        ("/declarations/0/unit", json!(OTHER_PATH)),
+        ("/declarations/1/unit", json!(OTHER_RESOLVER)),
+        ("/declarations/1/unit", json!(UNPINNED)),
+        ("/declarations/1/unit", json!(OTHER_PATH)),
         (
-            "/declarations/0/origin",
+            "/declarations/1/origin",
             expected["symbol"]["origin"].clone(),
         ),
         ("/revision", json!("rift://revision/stdlib/cpython@3.12.0")),
@@ -72,6 +82,7 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
     ] {
         let mut invalid = expected.clone();
         *invalid.pointer_mut(field).expect("fixture field") = value;
+        sort_declarations(&mut invalid);
         let (_server, client) = operation_client(OperationFixture::ExactSymbol(invalid)).await;
         let error = client
             .symbol_with_evidence(&request)
@@ -90,8 +101,10 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
     other["revision"] = json!(other_release);
     other["symbol"]["fqdn"] = json!(other_id);
     other["symbol"]["origin"]["runtime"]["runtime"] = json!("pypy");
-    other["declarations"][1]["origin"] = other["symbol"]["origin"].clone();
-    other["declarations"][1]["unit"] = json!("rift://source/stdlib/pypy/~/json/__init__.py");
+    other["declarations"][0]["origin"] = other["symbol"]["origin"].clone();
+    other["declarations"][0]["unit"] =
+        json!("rift://source?namespace=stdlib&runtime=pypy&path=json/__init__.py");
+    sort_declarations(&mut other);
     let (_server, client) = operation_client(OperationFixture::ExactSymbol(other)).await;
     let error = client
         .symbol_with_evidence(&other_request)

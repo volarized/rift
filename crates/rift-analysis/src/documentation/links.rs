@@ -10,7 +10,7 @@ use rift_protocol::documentation::{
     DocumentationLinkResolution, DocumentationSource, DocumentationSourceIdentity,
     DocumentationTarget, DocumentationUnresolvedReason,
 };
-use rift_protocol::read::{ProjectPath, SourceUnitId, TextRange};
+use rift_protocol::read::{ProjectPath, TextRange};
 use url::Url;
 
 use super::input::source_file_path;
@@ -69,6 +69,16 @@ pub fn resolve_links(
         .map(|block| (&block.identity, block))
         .collect();
     let fragments = fragment_index(fragments)?;
+    resolve_indexed_links(&sources, &blocks, links, &fragments)
+}
+
+/// Resolves links using the current input's bounded source, block, and fragment indexes.
+pub(super) fn resolve_indexed_links(
+    sources: &BTreeMap<&DocumentationContentIdentity, &DocumentationSource>,
+    blocks: &BTreeMap<&DocumentationDigest, &DocumentationBlock>,
+    links: &mut [DocumentationLink],
+    fragments: &Fragments<'_>,
+) -> Result<(), RiftError> {
     for link in links {
         let block = blocks.get(&link.block).ok_or_else(|| {
             errors::analysis::documentation_target_missing()
@@ -80,7 +90,7 @@ pub fn resolve_links(
                 .field("block.source")
                 .error()
         })?;
-        link.resolution = resolve_destination(source, &link.authored, &sources, &fragments)?;
+        link.resolution = resolve_destination(source, &link.authored, sources, fragments)?;
     }
     Ok(())
 }
@@ -405,7 +415,7 @@ fn target_identity(
                     .error()
             })?;
             DocumentationSourceIdentity::Package {
-                unit: SourceUnitId(unit.to_string()),
+                unit: unit.address(),
             }
         }
     };

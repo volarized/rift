@@ -58,8 +58,7 @@ fn analyze_with_library(
         .iter()
         .zip(files)
         .map(|(path, (_, text))| {
-            PackageSource::new(path, text)
-                .with_file_digest(super::test_capture::static_digest(text))
+            PackageSource::new(path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
         })
         .collect();
     let (metadata_name, mut metadata_text) = match shipped {
@@ -87,7 +86,7 @@ fn analyze_with_library(
     }
     let metadata_path = ProjectPath::new(metadata_name).expect("metadata path");
     let metadata = [PackageSource::new(&metadata_path, &metadata_text)
-        .with_file_digest(super::test_capture::digest(&metadata_text))];
+        .with_identity(super::test_capture::digest(&metadata_text))];
     let context = if metadata_text.is_empty() {
         &[][..]
     } else {
@@ -232,8 +231,9 @@ fn checked_restored(syntax: &PackageSyntax, text: &str) -> PackageSyntax {
                 .expect("restored grammar kind")
         });
     }
-    let digest = *facts.source_digest().expect("provider witness");
-    let mut restored = SyntaxFacts::from_parts(
+    let digest = rift_core::FileDigest::of(text.as_bytes());
+    assert_eq!(syntax.identity().source_identity, digest);
+    let restored = SyntaxFacts::from_parts(
         text,
         syntax.identity().limits,
         SyntaxFactsParts {
@@ -249,11 +249,10 @@ fn checked_restored(syntax: &PackageSyntax, text: &str) -> PackageSyntax {
             macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
             scope: facts.scope().map(<[_]>::to_vec),
             static_facts: facts.static_facts().cloned(),
-            source_digest: digest,
+            source_identity: digest,
         },
     )
     .expect("checked restored facts");
-    restored.set_file_digest(syntax.identity().source_digest.expect("captured identity"));
     assert_eq!(&restored, facts.as_ref());
     PackageSyntax::new(syntax.identity().clone(), Arc::new(restored))
 }
@@ -404,7 +403,6 @@ fn every_package_provider_keeps_canonical_facts_and_reports_actual_calls() {
 
 #[test]
 fn captured_static_occurrences_survive_package_fact_restoration() {
-    use rift_protocol::producer::FactKind;
     use rift_protocol::read::EdgeKind;
 
     let source = "pub fn target() {}\npub fn caller() { target(); target(); }\n";
@@ -452,12 +450,7 @@ fn captured_static_occurrences_survive_package_fact_restoration() {
     assert_eq!(calls.len(), 2);
     assert_ne!(calls[0].occurrence, calls[1].occurrence);
     assert_eq!(publication.occurrences.len(), 2);
-    assert!(
-        publication
-            .coverage
-            .iter()
-            .any(|coverage| coverage.covers(FactKind::Occurrences, None))
-    );
+
     assert_eq!(canonical(&first), canonical(&reused));
 }
 
@@ -489,13 +482,7 @@ export class Box<in out T> { item!: T }
     )
     .expect("restored package");
     assert_eq!(reused.syntax_work().provider_calls, 0);
-    assert!(
-        reused
-            .publication()
-            .coverage
-            .iter()
-            .all(|coverage| coverage.inventory_complete && coverage.identity_complete)
-    );
+
     assert_eq!(canonical(&first), canonical(&reused));
 }
 
@@ -668,7 +655,7 @@ fn incompatible_recorded_inputs_fall_back_to_current_provider() {
     let valid = &retained[0];
     let mut identities = Vec::new();
     let mut identity = valid.identity().clone();
-    identity.source_digest = Some(super::test_capture::static_digest("different bytes"));
+    identity.source_identity = rift_core::FileDigest::of(b"different bytes");
     identities.push(identity);
     let mut identity = valid.identity().clone();
     identity.language = ShippedLanguage::Python.language();
@@ -1043,13 +1030,7 @@ fn a_member_name_no_record_retains_is_left_out_of_the_package() {
                 .any(|object| object.name == "kept"),
             "{control:?}"
         );
-        assert!(
-            publication
-                .coverage
-                .iter()
-                .any(|coverage| !coverage.inventory_complete),
-            "{control:?}"
-        );
+
         for syntax in &retained {
             checked_restored(syntax, text);
         }

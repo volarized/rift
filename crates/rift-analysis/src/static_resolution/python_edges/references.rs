@@ -208,7 +208,7 @@ impl<'source> Index<'source> {
             let range = known.callee_range;
             if known.binding.range().start() != range.start
                 || known.binding.range().end() != range.end
-                || file.document.facts.source_digest() != Some(&known.source_digest)
+                || file.document.facts.source_identity() != Some(&known.source_identity)
             {
                 continue;
             }

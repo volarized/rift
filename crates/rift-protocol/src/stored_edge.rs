@@ -1,7 +1,8 @@
 //! Stored producer rows, before read projection.
 
 use crate::read::{
-    EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceUnitSpan, SymbolFqdn,
+    EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceAddress, SourceUnitSpan,
+    SymbolFqdn,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -88,10 +89,10 @@ impl StoredEdge {
     /// `extensions` alone.
     #[must_use]
     pub fn stored_order(&self, other: &Self) -> std::cmp::Ordering {
-        fn span(edge: &StoredEdge) -> Option<(&str, u64, u64)> {
+        fn span(edge: &StoredEdge) -> Option<(&SourceAddress, u64, u64)> {
             edge.occurrence
                 .as_ref()
-                .map(|span| (span.unit.0.as_str(), span.range.start, span.range.end))
+                .map(|span| (&span.unit, span.range.start, span.range.end))
         }
         (&self.from, &self.to, &self.kind)
             .cmp(&(&other.from, &other.to, &other.kind))
@@ -121,7 +122,7 @@ mod tests {
             "from": "rift://symbol/local/~/rust/app/caller",
             "kind": "calls", "kinds": ["calls"],
             "to": "rift://symbol/local/~/rust/app/callee",
-            "occurrence": {"unit": "rift://source/project/src/lib.rs", "range": {"start": 10, "end": 16}},
+            "occurrence": {"unit": "rift://source?namespace=local&path=src/lib.rs", "range": {"start": 10, "end": 16}},
             "provider": "lsp", "derivation": "resolution"
         }))
         .expect("stored producer row");

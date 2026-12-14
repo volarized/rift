@@ -319,7 +319,7 @@ fn a_captured_ordinary_python_root_prevents_stub_directory_projection() {
             result
                 .declarations
                 .iter()
-                .all(|row| !row.unit.0.ends_with("/p-stubs/__init__.pyi"))
+                .all(|row| !row.unit.as_str().ends_with("p-stubs/__init__.pyi"))
         );
     }
 }

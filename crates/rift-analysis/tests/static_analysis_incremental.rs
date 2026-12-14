@@ -27,6 +27,7 @@ fn document(path: &str, source: &str) -> IndexedFile {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(rift_core::FileDigest::of(source.as_bytes())),
             },
             SyntaxLimits::default(),
         )
@@ -191,7 +192,7 @@ fn dependency_reselection_rebuilds_export_evidence_over_retained_syntax() {
     let owner = app.namespace().expect("app owner");
     let app_origin = origin(app);
     let app_sources = [
-        PackageSource::new(&root, "pub use selected::start as launch;").with_file_digest(
+        PackageSource::new(&root, "pub use selected::start as launch;").with_identity(
             super::test_capture::static_digest("pub use selected::start as launch;"),
         ),
     ];

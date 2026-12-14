@@ -225,7 +225,7 @@ fn insert(
             caller,
             name: name.to_owned(),
             source: SourceUnitSpan {
-                unit: crate::read::source_unit_id(file.path()),
+                unit: crate::read::file_id(file.path()),
                 range: TextRange {
                     start: range.start,
                     end: range.end,
@@ -399,7 +399,7 @@ impl Mapping<'_> {
                         if edge
                             .source
                             .as_ref()
-                            .is_none_or(|source| source.unit.0 != *unit)
+                            .is_none_or(|source| source.unit.as_str() != unit.as_str())
                             || edge
                                 .target
                                 .package()

@@ -30,18 +30,24 @@ fn supplied_angular_template_facts_are_refused_when_current_context_is_unresolve
     .expect("package origin");
     let path = ProjectPath::new("view.ts").expect("fixture path");
     let text = "import {Component} from '@angular/core'; @Component({template:'<script>const lamp = 1;</script>'}) class Beacon {}";
-    let sources = [PackageSource::new(&path, text)];
+    let sources = [
+        PackageSource::new(&path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
+    ];
     let limits = SyntaxLimits::default();
-    let context = FrameworkContext::resolve(&sources, &[], limits, &|| false, &|_| None)
+    let context = FrameworkContext::resolve(&sources, &[], limits, &|| false)
         .expect("owned component context");
-    let source = SyntaxSource { path: &path, text };
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+    };
     let raw = ShippedLanguage::TypeScript
         .definition()
         .syntax_provider()
         .analyze(source, limits)
         .expect("raw TypeScript");
     let (enriched, _, _) = context
-        .apply(source, None, limits, raw)
+        .apply(source, limits, raw)
         .expect("Angular template syntax elements");
     assert!(
         enriched
@@ -88,7 +94,7 @@ fn supplied_angular_template_facts_are_refused_when_current_context_is_unresolve
 }
 
 fn checked_facts(text: &str, limits: SyntaxLimits, facts: &SyntaxFacts) -> SyntaxFacts {
-    let mut restored = SyntaxFacts::from_parts(
+    SyntaxFacts::from_parts(
         text,
         limits,
         SyntaxFactsParts {
@@ -104,14 +110,10 @@ fn checked_facts(text: &str, limits: SyntaxLimits, facts: &SyntaxFacts) -> Synta
             macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
             scope: facts.scope().map(<[_]>::to_vec),
             static_facts: facts.static_facts().cloned(),
-            source_digest: *facts.source_digest().expect("source witness"),
+            source_identity: *facts.source_identity().expect("source witness"),
         },
     )
-    .expect("checked facts retain origin");
-    if let Some(digest) = facts.file_digest() {
-        restored.set_file_digest(*digest);
-    }
-    restored
+    .expect("checked facts retain origin")
 }
 
 #[test]
@@ -142,9 +144,15 @@ fn raw_embedded_provider_facts_remain_reusable_after_checked_restoration() {
         let raw = shipped
             .definition()
             .syntax_provider()
-            .analyze(SyntaxSource { path: &path, text }, limits)
-            .expect("raw embedded source")
-            .with_file_digest(digest);
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(digest),
+                },
+                limits,
+            )
+            .expect("raw embedded source");
         let restored = checked_facts(text, limits, raw.facts());
         assert_eq!(restored.origin(), SyntaxOrigin::Provider);
         assert!(
@@ -153,7 +161,7 @@ fn raw_embedded_provider_facts_remain_reusable_after_checked_restoration() {
                 .iter()
                 .any(|symbol| symbol.name == "lamp")
         );
-        let sources = [PackageSource::new(&path, text).with_file_digest(digest)];
+        let sources = [PackageSource::new(&path, text).with_identity(digest)];
         let language = ShippedLanguage::TypeScript.language();
         let input = ExactPackageInput::new(
             &owner,

@@ -3,22 +3,17 @@
 //! Hits an edge walk reached are written as a tree by the `walk` module.
 
 use rift_protocol::documentation::DocumentationHit;
-use rift_protocol::read::{ProjectPath, SourceUnitId, Symbol, SymbolFqdn, TextRange};
+use rift_protocol::read::{ProjectPath, SourceAddress, Symbol, SymbolFqdn, TextRange};
 use rift_protocol::revision::Revision;
-use rift_protocol::search::{
-    CommitHit, GraphHop, MatchedField, SearchHit, SearchHitTarget, SymbolChange,
-};
+use rift_protocol::search::{CommitHit, GraphHop, MatchedField, SearchHit, SearchHitTarget};
 
 use super::facts::{
-    Facts, author_of, block_of, cut_hash, describe, location, moment_of, quoted_value, spaced_name,
-    wire_names,
+    Facts, author_of, block_of, cut_hash, describe, location, moment_of, spaced_name, wire_names,
 };
 use super::layout::{self, Lines, Page};
 use super::walk;
 use crate::output::text::{TextError, TextWriter};
 
-/// Text shown after the message of a commit that was cut.
-const MESSAGE_TRUNCATED: &str = "message truncated";
 /// Heading of a documentation hit whose block has none.
 const DOCUMENTATION_HEADING: &str = "documentation";
 /// Label of the newest retained revision that held a hit the served tree no longer holds.
@@ -34,9 +29,9 @@ struct HitView<'a> {
     range: Option<&'a TextRange>,
     line: Option<u64>,
     path: Option<&'a ProjectPath>,
-    unit: Option<&'a SourceUnitId>,
+    unit: Option<&'a SourceAddress>,
     traversal_path: Option<&'a [GraphHop]>,
-    change: Option<&'a SymbolChange>,
+    change: Option<&'a rift_protocol::change::ContributionChange>,
     last_revision: Option<&'a Revision>,
 }
 
@@ -236,25 +231,14 @@ fn change_line(lines: &mut Lines<'_>, view: &HitView<'_>) -> Result<(), TextErro
     let Some(change) = view.change else {
         return Ok(());
     };
-    let SymbolChange {
-        kind,
-        base_path,
-        head_path,
-    } = change;
-    let moved = match (base_path, head_path) {
-        (Some(base), Some(head)) if base != head => Some(format!(
-            "{} → {}",
-            quoted_value(&base.0),
-            quoted_value(&head.0)
-        )),
-        (Some(_), Some(_)) | (None, None) => None,
-        (Some(only), None) | (None, Some(only)) => {
-            (Some(only) != view.path).then(|| quoted_value(&only.0).into_owned())
-        }
-    };
     let mut facts = Facts::default();
-    facts.push(&spaced_name(kind)?);
-    facts.push(&moved.unwrap_or_default());
+    facts.push(&spaced_name(&change.kind)?);
+    if let Some(before) = &change.before {
+        facts.push(&before.source.to_string());
+    }
+    if let Some(after) = &change.after {
+        facts.push(&after.source.to_string());
+    }
     lines.line(0, facts.as_str())
 }
 
@@ -309,11 +293,9 @@ fn commit_hit(
     let CommitHit {
         revision,
         message,
-        message_truncated,
         author,
         timestamp,
         paths,
-        paths_truncated,
     } = commit;
     let mut facts = Facts::default();
     facts.push_value(cut_hash(&revision.0));
@@ -327,10 +309,7 @@ fn commit_hit(
         lines.blank()?;
         lines.verbatim(0, body)?;
     }
-    if *message_truncated {
-        lines.line(0, MESSAGE_TRUNCATED)?;
-    }
-    path_lines(lines, paths, *paths_truncated)
+    path_lines(lines, paths)
 }
 
 /// The first line of a commit message, and the lines after the blank line that follows it.
@@ -344,27 +323,20 @@ fn split_message(message: &str) -> (&str, &str) {
 /// Writes the changed paths under a counted label. No paths write nothing.
 ///
 /// A truncated list says so in its label and ends with a line of dots.
-fn path_lines(
-    lines: &mut Lines<'_>,
-    paths: &[ProjectPath],
-    truncated: bool,
-) -> Result<(), TextError> {
+fn path_lines(lines: &mut Lines<'_>, paths: &[ProjectPath]) -> Result<(), TextError> {
     let count = paths.len();
     if count == 0 {
         return Ok(());
     }
     lines.blank()?;
-    let label = match (truncated, count) {
-        (true, _) => format!("{count}+ paths | truncated"),
-        (false, 1) => "1 path:".to_owned(),
-        (false, _) => format!("{count} paths:"),
+    let label = if count == 1 {
+        "1 path:".to_owned()
+    } else {
+        format!("{count} paths:")
     };
     lines.line(0, &label)?;
     for path in paths {
         lines.line(PATH_INDENT, &path.0)?;
-    }
-    if truncated {
-        lines.line(PATH_INDENT, "...")?;
     }
     Ok(())
 }

@@ -811,7 +811,7 @@ fn owner_identities(block: &DocumentationBlock) -> Result<Vec<DocumentIdentity>,
             })?,
         ];
     if let DocumentationSourceIdentity::Package { unit } = &block.source.source {
-        let unit = rift_core::SourceUnitId::parse(&unit.0).map_err(|error| {
+        let unit = rift_core::SourceUnitId::parse(unit.as_str()).map_err(|error| {
             errors::analysis::documentation_identity_invalid()
                 .field("block.source")
                 .source(error)
@@ -852,7 +852,7 @@ fn heading_identity(
                 })
         }
         DocumentationSourceIdentity::Package { unit } => {
-            let unit = rift_core::SourceUnitId::parse(&unit.0).map_err(|error| {
+            let unit = rift_core::SourceUnitId::parse(unit.as_str()).map_err(|error| {
                 errors::analysis::documentation_identity_invalid()
                     .field("heading.identity")
                     .source(error)
@@ -977,8 +977,8 @@ fn push_or_union(
 mod tests {
     use rift_error::RiftError;
     use rift_protocol::documentation::{
-        DocumentationBlockKind, DocumentationContentIdentity, DocumentationCoverage,
-        DocumentationDigest, DocumentationIndex, DocumentationSelectionReason, DocumentationSource,
+        DocumentationBlockKind, DocumentationContentIdentity, DocumentationDigest,
+        DocumentationIndex, DocumentationSelectionReason, DocumentationSource,
         DocumentationSourceFormat, DocumentationSourceIdentity,
     };
     use rift_protocol::read::{
@@ -1083,11 +1083,6 @@ mod tests {
         DocumentationCollection::new(DocumentationIndex {
             documentation_revision: documentation_revision(),
             selection_digest,
-            coverage: DocumentationCoverage {
-                selected: u32::try_from(sources.len()).expect("fixture source count"),
-                parsed: u32::try_from(sources.len()).expect("fixture source count"),
-                ..DocumentationCoverage::default()
-            },
             sources,
             blocks,
             links: Vec::new(),
@@ -1637,7 +1632,7 @@ mod tests {
 
     #[test]
     fn attached_package_block_uses_the_symbol_address_and_source_unit() {
-        let unit = "rift://source/cargo/beacon/~/src/lib.rs";
+        let unit = "rift://source?namespace=cargo&package=beacon&path=src/lib.rs";
         let symbol = "rift://symbol/cargo/beacon/~/rust/beacon#Beacon/new";
         let mut source = source(
             "src/lib.rs",
@@ -1645,7 +1640,7 @@ mod tests {
             DocumentationSourceFormat::AttachedComment,
         );
         source.identity.source = DocumentationSourceIdentity::Package {
-            unit: rift_protocol::read::SourceUnitId(unit.to_owned()),
+            unit: rift_protocol::read::SourceAddress::parse(unit).expect("source address"),
         };
         let block = block(
             &source,

@@ -1195,7 +1195,7 @@ mod documented_type_tests {
             "from": "rift://symbol/local/~/javascript/@file/main.js",
             "to": "rift://symbol/npm/x/~/javascript/x#Foo",
             "kind": "has_type", "kinds": ["has_type"],
-            "occurrence": {"unit": "rift://source/project/main.js", "range": {"start": 10, "end": 13}},
+            "occurrence": {"unit": "rift://source?namespace=local&path=main.js", "range": {"start": 10, "end": 13}},
             "provider": "static", "derivation": "resolution"
         })).expect("type edge");
         let mut second = first.clone();

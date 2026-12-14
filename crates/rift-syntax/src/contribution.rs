@@ -630,7 +630,7 @@ pub type ScopedIdentityAnchors = BTreeMap<String, BTreeMap<usize, SymbolFqdn>>;
 /// `unit` is the [`SourceUnitId`] every declaration's binding names, and
 /// `identity_path` is the path segment each [`SymbolFqdn`] embeds after the
 /// language. The project placement files a document under
-/// `rift://source/project/<path>` with the path itself as the identity path;
+/// `rift://source?namespace=local&path=<path>` with the path itself as the identity path;
 /// a dependency placement names the package's own unit and embeds
 /// `<manager>/<name>@<version>/<path>` instead.
 #[derive(Debug, Clone, PartialEq)]
@@ -731,7 +731,7 @@ impl DocumentPlacement {
         }
     }
 
-    /// The project placement: `rift://source/project/<path>` with the path itself.
+    /// The project placement: `rift://source?namespace=local&path=<path>` with the path itself.
     ///
     /// # Errors
     ///
@@ -1460,7 +1460,7 @@ fn enclosing_ordinal(latest: Option<&crate::SyntaxSymbol>, symbol: &crate::Synta
 
 /// Mints one syntax document's project source-unit identity.
 ///
-/// The spelling is `rift://source/project/<escaped path>`, the identity every
+/// The spelling is `rift://source?namespace=local&path=<escaped path>`, the identity every
 /// project-tree Contribution carries, so a consumer joining another provider's
 /// facts to this document addresses the same unit.
 ///
@@ -1628,6 +1628,9 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "pub struct Beacon; impl Beacon { pub fn run() {} }",
+                    identity: Some(rift_core::FileDigest::of(
+                        "pub struct Beacon; impl Beacon { pub fn run() {} }".as_bytes(),
+                    )),
                 },
                 SyntaxLimits::default(),
             )
@@ -1688,6 +1691,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "#[cfg(unix)]\nmod sys { pub fn open() {} }\n#[cfg(windows)]\nmod sys { pub fn open() {} }\n",
+                    identity: Some(rift_core::FileDigest::of("#[cfg(unix)]\nmod sys { pub fn open() {} }\n#[cfg(windows)]\nmod sys { pub fn open() {} }\n".as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -1734,7 +1738,14 @@ mod tests {
         let path = ProjectPath::new("src/facade.rs").expect("path");
         let text = "impl Task { pub fn start() {} }\npub use crate::task::{Job, Task};\nimpl Clone for Task { fn clone(&self) -> Self { Task } }\n";
         let document = provider
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("syntax document");
         let alias = |name: &str, module: &str| PlacedAlias {
             target_source: None,
@@ -1806,6 +1817,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "pub struct Beacon;",
+                    identity: Some(rift_core::FileDigest::of("pub struct Beacon;".as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -1831,6 +1843,9 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "/// Beacon docs.\npub fn beacon(value: u8) -> u8 { value }\n",
+                    identity: Some(rift_core::FileDigest::of(
+                        "/// Beacon docs.\npub fn beacon(value: u8) -> u8 { value }\n".as_bytes(),
+                    )),
                 },
                 SyntaxLimits::default(),
             )
@@ -1877,6 +1892,7 @@ mod tests {
         let source = SyntaxSource {
             path: &path,
             text: "",
+            identity: Some(rift_core::FileDigest::of("".as_bytes())),
         };
         let document = provider
             .analyze(source, SyntaxLimits::default())
@@ -1917,6 +1933,10 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "pub fn spawn() {}\npub struct Runtime; impl Runtime { pub fn new() {} }",
+                    identity: Some(rift_core::FileDigest::of(
+                        "pub fn spawn() {}\npub struct Runtime; impl Runtime { pub fn new() {} }"
+                            .as_bytes(),
+                    )),
                 },
                 SyntaxLimits::default(),
             )
@@ -1966,7 +1986,7 @@ mod tests {
         );
         assert_eq!(
             spawn.source().map(|binding| binding.unit().to_string()),
-            Some("rift://source/cargo/tokio/~/src/lib.rs".to_owned())
+            Some("rift://source?namespace=cargo&package=tokio&path=src/lib.rs".to_owned())
         );
         assert_eq!(
             spawn.origin().location(),

@@ -203,7 +203,7 @@ fn declaration_projection_references_one_object() {
     let binding: SymbolContribution = serde_json::from_value(neither).expect("valid fixture");
     assert!(!binding.is_valid_for(&symbol));
     let mut both = declaration("src/parse.rs", 0, 0);
-    both["unit"] = json!("rift://source/project/src/parse.rs");
+    both["unit"] = json!("rift://source?namespace=local&path=src/parse.rs");
     let binding: SymbolContribution = serde_json::from_value(both).expect("valid fixture");
     assert!(!binding.is_valid_for(&symbol));
 }
@@ -322,13 +322,10 @@ fn released_symbol() -> Value {
                 {"edge": "removed_in_release", "revision": "rift://revision/cargo/demo@2.0.0"},
                 {
                     "edge": "changed_in_release",
-                    "revision": "rift://revision/cargo/demo@1.1.0",
-                    "change": "signature_changed"
+                    "revision": "rift://revision/cargo/demo@1.1.0"
                 },
                 {"edge": "introduced_in_release", "revision": "rift://revision/cargo/demo@1.0.0"}
-            ],
-            "complete": true
-        }
+            ]}
     })
 }
 
@@ -386,14 +383,6 @@ fn release_history_answers_only_for_its_package_owner() {
         !altered("symbol", json!("rift://symbol/cargo/demo/~/rust/demo#stop"))
             .expect("valid fixture"),
         "a history of another symbol"
-    );
-    assert!(
-        !altered(
-            "co_changes_truncated",
-            json!({"commits_past_bound": 1, "symbols_past_bound": 0})
-        )
-        .expect("valid fixture"),
-        "a package history counts no co-changes"
     );
     let commit_form = json!([{"edge": "introduced_in_release", "revision": COMMIT_REVISION}]);
     assert!(

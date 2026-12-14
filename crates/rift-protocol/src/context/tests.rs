@@ -129,7 +129,7 @@ fn pins_conflict_before_catalog_selection_and_top_level_revision_requires_one_ow
             SymbolUnavailableReason::ViewContext,
         ),
         (
-            SelectionUnavailable::EvidenceAbsent,
+            SelectionUnavailable::NoResultsFound,
             SymbolUnavailableReason::NoResultsFound,
         ),
         (
@@ -202,7 +202,7 @@ fn discovery_keeps_compatible_artifacts_and_exact_addresses_select_the_artifact(
     assert_eq!(catalog[0].accept_source(&address), Ok(()));
     assert_eq!(
         GlobalContext::default().select_exact(&address, &catalog, &[]),
-        Err(SelectionUnavailable::EvidenceAbsent)
+        Err(SelectionUnavailable::NoResultsFound)
     );
     assert_eq!(
         GlobalContext::default().select_exact(&address, &catalog, &native),

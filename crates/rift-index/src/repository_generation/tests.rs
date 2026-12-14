@@ -6,7 +6,9 @@ use rift_history::fixture::{commit_all, git, init};
 use rift_protocol::identity::SymbolNamespace;
 use rusqlite::{Connection, params};
 
-use super::{GenerationChange, GenerationFile, GenerationHead, PublishResult, RepositoryView};
+use super::{
+    GenerationChange, GenerationFile, GenerationHead, PublishResult, RepositoryView, StoredFile,
+};
 use crate::WorkspaceContentCache;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -88,7 +90,7 @@ fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_change
         },
         false,
         None,
-        (&visibility, 1),
+        &visibility,
         &|| false,
     )?;
     let before = store.head()?.expect("first checkout");
@@ -104,7 +106,7 @@ fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_change
         },
         false,
         None,
-        (&visibility, 1),
+        &visibility,
         &|| false,
     )?;
     let after = store.head()?.expect("cold checkout after component change");
@@ -167,7 +169,7 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
                 bounds,
                 false,
                 changed,
-                (&visibility, 1),
+                &visibility,
                 &|| false,
             )
         };
@@ -212,17 +214,25 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     assert!(publish(&build(&root)?, "cold", None)?);
     let cold = view(&root, "cold")?;
     let cold_head = cold.head()?.expect("cold checkout");
-    // Both independent publications capture the same physical files and compare every stored fact.
+    // The two roots are unversioned, so each keys a file by its own stat record: they
+    // agree on the paths and on everything each stores for them except the keys, which
+    // the stored semantic replay records.
     let cold_inventory = cold.inventory(cold_head.id, 32)?;
     assert!(current.keys().eq(cold_inventory.keys()));
+    let keyless = |stored: StoredFile| (stored.source, stored.executable, stored.lexical);
     for (path, entry) in &current {
         assert_eq!(
             entry.lexical_context, cold_inventory[path].lexical_context,
             "{path}"
         );
-        let stored = store.file(after.id, path)?;
-        assert!(stored.is_some(), "{path}");
-        assert_eq!(stored, cold.file(cold_head.id, path)?, "{path}");
+        let stored = store.file(after.id, path)?.expect("stored warm file");
+        let cold_stored = cold.file(cold_head.id, path)?.expect("stored cold file");
+        assert_eq!(
+            stored.semantic.is_some(),
+            cold_stored.semantic.is_some(),
+            "{path}"
+        );
+        assert_eq!(keyless(stored), keyless(cold_stored), "{path}");
     }
     Ok(())
 }
@@ -253,7 +263,7 @@ fn a_checkout_past_the_lexical_unit_bound_publishes_no_generation() -> TestResul
             },
             false,
             None,
-            (&visibility, 1),
+            &visibility,
             &|| false,
         )
         .expect_err("two files pass one unit");
@@ -284,7 +294,7 @@ fn a_path_the_build_projected_again_keeps_the_rows_its_parent_holds() -> TestRes
         &visibility,
         &TextFileInclusion::default(),
     )?;
-    first.publish_repository_generation("p", bounds, false, None, (&visibility, 1), &|| false)?;
+    first.publish_repository_generation("p", bounds, false, None, &visibility, &|| false)?;
     let store = view(root, "p")?;
     let before = store.head()?.expect("first checkout");
 
@@ -298,7 +308,7 @@ fn a_path_the_build_projected_again_keeps_the_rows_its_parent_holds() -> TestRes
     let db = Connection::open(&store.store.path)?;
     let stored = [rows(&db, "repo_generations")?, rows(&db, "repo_paths")?];
     let inventory = store.inventory(before.id, 32)?;
-    again.publish_repository_generation("p", bounds, false, None, (&visibility, 1), &|| false)?;
+    again.publish_repository_generation("p", bounds, false, None, &visibility, &|| false)?;
     // The publication changes nothing over this checkout's own head, so the head takes
     // the new revision and the store gains no generation and no path row.
     let after = store.head()?.expect("second checkout");
@@ -322,7 +332,7 @@ fn a_path_the_build_projected_again_keeps_the_rows_its_parent_holds() -> TestRes
         bounds,
         false,
         Some((again.revision(), &changed)),
-        (&visibility, 1),
+        &visibility,
         &|| false,
     )?;
     let next = store.head()?.expect("edited checkout");
@@ -357,7 +367,7 @@ fn a_seeded_commit_names_each_file_by_its_blob_id() -> TestResult {
         },
         false,
         None,
-        (&visibility, 1),
+        &visibility,
         &|| false,
     )?;
     let store = view(root, "p")?;
@@ -967,6 +977,7 @@ fn the_first_syntax_flush_retires_earlier_revisions() -> TestResult {
             SyntaxSource {
                 path: &path,
                 text: source,
+                identity: Some(rift_core::FileDigest::of(source.as_bytes())),
             },
             limits,
         )?
@@ -1029,7 +1040,7 @@ fn a_workspace_publication_under_a_new_revision_replaces_the_earlier_seed() -> T
             },
             false,
             None,
-            (&visibility, 1),
+            &visibility,
             &|| false,
         )?)
     };
@@ -1419,7 +1430,7 @@ fn a_workspace_publication_finishes_its_artifact_and_row_steps() -> TestResult {
         ),
         false,
         None,
-        (&visibility, 1),
+        &visibility,
         (&files, &|| false),
     )?;
     // Two of the four steps ran over every file: half of each file is written.

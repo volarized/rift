@@ -475,9 +475,9 @@ fn test_notebook_document_bound_keeps_cells_and_counts_only_published_source() {
     let language = language(ShippedLanguage::Python);
     let origin = origin(&package);
     let path = ProjectPath::new("notebooks/guide.ipynb").expect("notebook path");
-    let files =
-        [PackageSource::new(&path, notebook)
-            .with_file_digest(crate::test_capture::digest(notebook))];
+    let files = [
+        PackageSource::new(&path, notebook).with_identity(crate::test_capture::digest(notebook))
+    ];
     let analyze_notebook = |limits| {
         let input = ExactPackageInput::new(&owner, &language, &origin, &files, limits)?;
         PackageAnalyzer::analyze(input, 1)
@@ -513,7 +513,6 @@ fn test_notebook_document_bound_keeps_cells_and_counts_only_published_source() {
         Some("First.")
     );
     assert_eq!(publication.documentation.sources.len(), 2);
-    assert_eq!(publication.documentation.coverage.omitted, 0);
     assert!(matches!(
         publication.warnings.as_slice(),
         [rift_protocol::index::PackageAnalysisWarning::PublicationTruncated {

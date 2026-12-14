@@ -549,7 +549,6 @@ fn an_entry_keeps_the_name_another_file_would_take() {
         "{:?}",
         declared(&analysis)
     );
-    assert!(!analysis.publication().coverage[0].identity_complete);
 }
 
 #[test]
@@ -637,12 +636,6 @@ fn the_ambient_modules_of_an_internal_file_keep_their_identity_and_visibility() 
                 declared(&analysis)
             );
         }
-        if manifest == MAIN {
-            // The exports map names no declaration file, which leaves TypeScript's entry open.
-            for coverage in &analysis.publication().coverage {
-                assert!(coverage.identity_complete, "{coverage:?}");
-            }
-        }
     }
 }
 
@@ -713,35 +706,6 @@ fn a_typescript_script_names_no_module_by_its_path() {
 }
 
 #[test]
-fn typescript_exports_null_branches_leave_fallthrough_unresolved() {
-    for target in [
-        r#"[null,{"types":"./dist/*.d.ts"}]"#,
-        r#"[[],{"types":"./dist/*.d.ts"}]"#,
-        r#"{"types":null,"default":"./dist/*.js"}"#,
-        r#"{"node":null,"default":"./dist/*.js"}"#,
-        r#"{"import":null,"require":null,"default":"./dist/*.js"}"#,
-    ] {
-        let manifest =
-            format!(r#"{{"name":"beacon","version":"1.0.0","exports":{{"./*":{target}}}}}"#);
-        let analysis = fixture::package_result_with_metadata(
-            ShippedLanguage::TypeScript,
-            vec![("dist/a.d.ts", "export declare function a(): void;\n")],
-            None,
-            Some(("package.json", &manifest)),
-        )
-        .expect("TypeScript null fallthrough");
-        assert!(
-            analysis
-                .publication()
-                .coverage
-                .iter()
-                .any(|coverage| !coverage.identity_complete),
-            "{manifest}"
-        );
-    }
-}
-
-#[test]
 fn javascript_exports_null_branches_without_runtime_fallthrough_are_excluded() {
     for target in [
         r#"[null,{"types":"./dist/*.d.ts"}]"#,
@@ -752,10 +716,7 @@ fn javascript_exports_null_branches_without_runtime_fallthrough_are_excluded() {
         let manifest =
             format!(r#"{{"name":"beacon","version":"1.0.0","exports":{{"./*":{target}}}}}"#);
         let analysis = analyze(&manifest, &[("dist/a.js", "export function a() {}\n")]);
-        assert!(
-            analysis.publication().coverage[0].identity_complete,
-            "{manifest}"
-        );
+
         assert_eq!(public(&analysis, &["beacon/a", "a"], "dist/a.js"), None);
         assert_eq!(
             public(&analysis, &["beacon/dist/a.js", "a"], "dist/a.js"),
@@ -778,7 +739,6 @@ fn an_excluded_expansion_cannot_keep_a_name_claimed_by_a_more_specific_pattern()
         ),
         None
     );
-    assert!(!analysis.publication().coverage[0].identity_complete);
 }
 
 #[test]
@@ -807,11 +767,7 @@ fn javascript_exports_null_subpaths_are_resolved_exclusions() {
                     ("src/internal/b.js", "export function b() {}\n"),
                 ],
             );
-            assert_eq!(
-                analysis.publication().coverage[0].identity_complete,
-                complete,
-                "{manifest}"
-            );
+
             assert_eq!(
                 public(&analysis, &["beacon/a", "a"], "src/a.js"),
                 Some(true)
@@ -877,13 +833,7 @@ fn typescript_exports_patterns_map_runtime_targets_to_declarations() {
             declared(&analysis)
         );
         assert_eq!(public(&analysis, &["beacon/a", "a"], runtime), Some(true));
-        assert!(
-            analysis
-                .publication()
-                .coverage
-                .iter()
-                .all(|coverage| coverage.identity_complete)
-        );
+
         analysis
             .publication()
             .validate_facts()
@@ -914,82 +864,63 @@ fn javascript_exports_patterns_name_their_matching_files() {
 
 #[test]
 fn javascript_exports_patterns_follow_subpath_and_target_precedence() {
-    for (exports, module, identity_complete) in [
-        (r#"{"./*":"./src/*.js","./feature":null}"#, None, false),
-        (r#"{"./feature":null,"./*":"./src/*.js"}"#, None, false),
-        (
-            r#"{"./*":"./src/*.js","./feature":"./other.js"}"#,
-            None,
-            false,
-        ),
+    for (exports, module) in [
+        (r#"{"./*":"./src/*.js","./feature":null}"#, None),
+        (r#"{"./feature":null,"./*":"./src/*.js"}"#, None),
+        (r#"{"./*":"./src/*.js","./feature":"./other.js"}"#, None),
         (
             r#"{"./*":"./src/*.js","./feature":"./src/feature.js"}"#,
             Some("beacon/feature"),
-            false,
         ),
         (
             r#"{"./*":"./other/*.js","./f*":"./src/f*.js"}"#,
             Some("beacon/feature"),
-            false,
         ),
-        (r#"{"./*":"./src/*.js","./f*":null}"#, None, false),
-        (r#"{"./f*":"./src/f*.js","./f*ure":null}"#, None, true),
+        (r#"{"./*":"./src/*.js","./f*":null}"#, None),
+        (r#"{"./f*":"./src/f*.js","./f*ure":null}"#, None),
         (
             r#"{"./*":{"browser":"./other/*.js","types":"./types/*.d.ts","import":"./src/*.js","require":"./other/*.js"}}"#,
             Some("beacon/feature"),
-            false,
         ),
         (
             r#"{"./*":{"default":"./other/*.js","import":"./src/*.js"}}"#,
             None,
-            false,
         ),
-        (r#"{"./*":{"browser":"./src/*.js"}}"#, None, false),
+        (r#"{"./*":{"browser":"./src/*.js"}}"#, None),
         (
             r#"{"./*":{"import":null,"require":"./src/*.js"}}"#,
             Some("beacon/feature"),
-            false,
         ),
-        (
-            r#"{"./a/*":"./src/*.js","./b/*":"./src/*.js"}"#,
-            None,
-            false,
-        ),
+        (r#"{"./a/*":"./src/*.js","./b/*":"./src/*.js"}"#, None),
         (
             r#"{".":"./src/feature.js","./*":"./src/*.js"}"#,
             Some("beacon"),
-            false,
         ),
         (
             r#"{"./a/*":{"import":"./src/*.js"},"./b/*":{"import":"./src/*.js"}}"#,
             Some("beacon/a/feature"),
-            true,
         ),
         (
             r#"{"./*":{"import":"./src/*.js"},"./named":"./src/feature.js"}"#,
             Some("beacon/named"),
-            false,
         ),
         (
             r#"{"./*":["./src/*.js","./other/*.js"]}"#,
             Some("beacon/feature"),
-            false,
         ),
         (
             r#"{"./*":[{"browser":"./other/*.js"},"./src/*.js"]}"#,
             Some("beacon/feature"),
-            false,
         ),
-        (r#"{"./*":[null,"./src/*.js"]}"#, None, false),
-        (r#"{"./*":[[],"./src/*.js"]}"#, None, false),
+        (r#"{"./*":[null,"./src/*.js"]}"#, None),
+        (r#"{"./*":[[],"./src/*.js"]}"#, None),
         (
             r#"{"./*":[{"import":null},"./src/*.js"]}"#,
             Some("beacon/feature"),
-            false,
         ),
-        (r#"{"./*":["./missing/*.js","./src/*.js"]}"#, None, false),
-        (r#"{"./*":["../bad/*.js","./src/*.js"]}"#, None, false),
-        (r#"{"./*":[]}"#, None, true),
+        (r#"{"./*":["./missing/*.js","./src/*.js"]}"#, None),
+        (r#"{"./*":["../bad/*.js","./src/*.js"]}"#, None),
+        (r#"{"./*":[]}"#, None),
     ] {
         let manifest =
             format!(r#"{{"name":"beacon","version":"1.0.0","type":"module","exports":{exports}}}"#);
@@ -1000,11 +931,7 @@ fn javascript_exports_patterns_follow_subpath_and_target_precedence() {
                 ("other.js", "export function other() {}\n"),
             ],
         );
-        assert_eq!(
-            analysis.publication().coverage[0].identity_complete,
-            identity_complete,
-            "{exports}"
-        );
+
         let declared = declared(&analysis);
         if module.is_none() {
             assert!(
@@ -1047,18 +974,14 @@ fn javascript_exports_patterns_follow_subpath_and_target_precedence() {
 
 #[test]
 fn javascript_exports_patterns_leave_nonmatching_and_empty_captures_unnamed() {
-    for (exports, file, identity_complete) in [
-        (r#"{"./*":"./src/*.js"}"#, "other.js", false),
-        (r#"{"./f*":"./src/f*.js"}"#, "src/f.js", true),
+    for (exports, file) in [
+        (r#"{"./*":"./src/*.js"}"#, "other.js"),
+        (r#"{"./f*":"./src/f*.js"}"#, "src/f.js"),
     ] {
         let manifest =
             format!(r#"{{"name":"beacon","version":"1.0.0","type":"module","exports":{exports}}}"#);
         let analysis = analyze(&manifest, &[(file, "export function feature() {}\n")]);
-        assert_eq!(
-            analysis.publication().coverage[0].identity_complete,
-            identity_complete,
-            "{exports} {file}"
-        );
+
         let declared = declared(&analysis);
         assert!(
             declared.keys().all(|(path, declared_file)| {
@@ -1158,9 +1081,6 @@ fn an_exports_subpath_keeps_the_name_of_another_file() {
             visibility,
             "{exports}"
         );
-        if visibility.is_none() {
-            assert!(!analysis.publication().coverage[0].identity_complete);
-        }
     }
 }
 

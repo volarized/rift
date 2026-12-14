@@ -141,7 +141,7 @@ async fn project_profiles_serve_distinct_scopes_through_one_connection() -> Test
     assert_eq!(query::literal(count, "count")?, "3");
 
     assert_exact_profile_reads(&client, profile_id).await?;
-    assert_list_reads_across_projects(&client, &primary_hits["local"].0, profile_id).await?;
+    assert_reads_across_projects(&client, &primary_hits["local"].0, profile_id).await?;
     for scope in ["local@other:api", "local:docs"] {
         require_unregistered_scope(&client, scope).await?;
     }
@@ -149,42 +149,30 @@ async fn project_profiles_serve_distinct_scopes_through_one_connection() -> Test
     Ok(())
 }
 
-/// A list naming symbols of two projects goes to each project once and answers the entries
-/// in request order, each with its own owner.
-async fn assert_list_reads_across_projects(
+/// Each project's source selector routes public symbol and edge addresses to that project.
+async fn assert_reads_across_projects(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
     primary_id: &str,
     profile_id: &str,
 ) -> TestResult {
-    for tool in ["edges"] {
-        let result = crate::harness::proxied_result(
-            client,
-            tool,
-            &json!({ "fqdn": [profile_id, primary_id] }),
-        )
-        .await?;
-        let answer = result
-            .structured_content
-            .ok_or_else(|| format!("{tool}: a structured answer"))?;
-        let entries = answer["symbols"]
-            .as_array()
-            .ok_or_else(|| format!("{tool}: {answer}"))?;
-        let ids = entries
-            .iter()
-            .map(|entry| {
-                entry["symbol"]["fqdn"]
-                    .as_str()
-                    .or_else(|| entry["fqdn"].as_str())
-                    .unwrap_or_default()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(ids, [profile_id, primary_id], "{tool}: {answer}");
-    }
     let mut projects = Vec::new();
     for id in [profile_id, primary_id] {
         let request = crate::workspace_client::symbol_source_request(id, "lib.rs")?;
+        let edges = proxied_call(client, "edges", &request).await?;
+        let edge_entry = &edges["symbols"][0];
+        assert_eq!(edge_entry["fqdn"], request["fqdn"]);
+        assert!(
+            !edge_entry["candidates"]
+                .as_array()
+                .ok_or("edge candidates")?
+                .is_empty()
+        );
         let answer = proxied_call(client, "symbols", &request).await?;
         assert_eq!(answer["fqdn"], request["fqdn"]);
+        assert_eq!(
+            edge_entry["candidates"][0]["sources"][0], answer["candidates"][0]["sources"][0]["uri"],
+            "edges and symbols select the same project contribution"
+        );
         let uri = rift_protocol::identity::SourceAddress::parse(
             answer["candidates"][0]["sources"][0]["uri"]
                 .as_str()

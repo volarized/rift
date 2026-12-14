@@ -535,7 +535,7 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
         }
         "#/components/schemas/EdgeSearchPage" => {
             let page: rift_protocol::edge_read::EdgeSearchPage = serde_json::from_value(value)?;
-            assert!(page.groups.iter().all(|group| group.complete));
+            assert!(!page.groups.is_empty());
         }
         "#/components/schemas/FlowsResult" => {
             let result = serde_json::from_value::<rift_protocol::mcp_flows::FlowsResult>(value)?;
@@ -752,7 +752,7 @@ fn edges_validate_with_optional_provider_sets() -> TestResult {
         }
         assert!(validator.is_valid(&edge), "{edge}");
         let page: rift_cloud_client::EdgeSearchPage = serde_json::from_value(json!({
-            "groups": [{"seed":edge["from"], "complete":true, "edges":[{"id":"a".repeat(8), "edge":edge}]}],
+            "groups": [{"seed":edge["from"], "edges":[{"id":"a".repeat(8), "edge":edge}]}],
             "analyzer_revision":"fixture", "corpus_revision":"fixture",
             "view":{"id":"fixture.view", "expires_at":"2099-01-01T00:00:00Z"}
         }))?;
@@ -864,7 +864,6 @@ fn source_contract_uses_source_and_logical_addresses_throughout() -> TestResult 
     assert!(visited.contains("SourceAddress"));
     assert!(visited.contains("SymbolAddress"));
     for internal in [
-        "SourceUnitId",
         "SourceUnitSpan",
         "SymbolFqdn",
         "Revision",

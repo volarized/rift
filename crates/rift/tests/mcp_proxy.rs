@@ -83,7 +83,7 @@ use surface_corpus::SurfaceFixture;
 use tokio::sync::Notify;
 
 /// The tools the workspace server advertises, in served order.
-const SERVED_TOOL_NAMES: [&str; 5] = ["edges", "feedback", "flows", "search", "symbols"];
+const SERVED_TOOL_NAMES: [&str; 6] = ["change", "edges", "feedback", "flows", "search", "symbols"];
 
 #[test]
 fn proxied_engine_bound_covers_two_retry_sequences_and_election() {
@@ -1979,7 +1979,7 @@ async fn proxy_query_refuses_a_revision_after_index_removal() -> TestResult {
     let symbol = query::iri(syntax_element, "symbol")?;
     assert_eq!(
         query::iri(syntax_element, "unit")?,
-        "rift://source/project/lib.rs"
+        "rift://source?namespace=local&path=lib.rs"
     );
     let start = query::literal(syntax_element, "start")?.parse::<usize>()?;
     let end = query::literal(syntax_element, "end")?.parse::<usize>()?;

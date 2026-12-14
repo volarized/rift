@@ -2538,12 +2538,13 @@ mod tests {
 
     #[test]
     fn test_a_package_document_is_refused_by_the_project_store() {
-        let unit = SourceUnitId::parse("rift://source/cargo/helper/~/src/lib.rs")
-            .expect("fixture unit must parse");
+        let unit =
+            SourceUnitId::parse("rift://source?namespace=cargo&package=helper&path=src/lib.rs")
+                .expect("fixture unit must parse");
         let fields = DocumentFields::empty().with(SearchableField::Name, "helper");
         let digest = fields.digest();
         let document = IndexDocument::new(
-            identity("rift://source/cargo/helper/~/src/lib.rs"),
+            identity("rift://source?namespace=cargo&package=helper&path=src/lib.rs"),
             DocumentLocation::Unit(unit),
             DocumentKind::Symbol,
             digest,

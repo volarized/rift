@@ -91,7 +91,6 @@ pub struct WorkspaceIndexLimits {
     workspace_bytes_max: usize,
     declarations_max: usize,
     edges_max: usize,
-    revision_tree_entries_max: usize,
     directory_depth_max: usize,
     results_max: usize,
     symbol_alternatives_work_max: usize,
@@ -124,10 +123,6 @@ impl WorkspaceIndexLimits {
             declarations_max: WORKSPACE_DECLARATIONS_MAX_DEFAULT,
             edges_max: usize::try_from(rift_protocol::source::SOURCE_EDGES_DEFAULT)
                 .unwrap_or(usize::MAX),
-            revision_tree_entries_max: usize::try_from(
-                rift_protocol::configuration::HISTORY_TREE_ENTRIES_DEFAULT,
-            )
-            .unwrap_or(usize::MAX),
             directory_depth_max,
             results_max,
             symbol_alternatives_work_max: usize::try_from(
@@ -144,36 +139,6 @@ impl WorkspaceIndexLimits {
         .validated()
     }
 
-    /// Replaces the entry bound a committed revision tree is collected under.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when the bound is outside the accepted history range.
-    pub fn with_revision_tree_entries(
-        mut self,
-        revision_tree_entries_max: usize,
-    ) -> Result<Self, RiftError> {
-        let value = u64::try_from(revision_tree_entries_max).unwrap_or(u64::MAX);
-        if !(1..=rift_protocol::configuration::HISTORY_TREE_ENTRIES_MAX).contains(&value) {
-            return Err(rift_core::configuration_violation_error(
-                &rift_protocol::configuration::ConfigurationViolation::LimitOutOfRange {
-                    field: "providers.history.tree_entries",
-                    value,
-                    min: 1,
-                    max: rift_protocol::configuration::HISTORY_TREE_ENTRIES_MAX,
-                },
-            ));
-        }
-        self.revision_tree_entries_max = revision_tree_entries_max;
-        Ok(self)
-    }
-
-    /// Most entries one committed revision tree visits before its listing is refused.
-    #[must_use]
-    pub const fn revision_tree_entries_max(self) -> usize {
-        self.revision_tree_entries_max
-    }
-
     /// Refuses any bound that is zero, so no build runs under a bound it cannot meet.
     ///
     /// # Errors
@@ -186,14 +151,13 @@ impl WorkspaceIndexLimits {
         Ok(self)
     }
 
-    const fn bounds(self) -> [usize; 10] {
+    const fn bounds(self) -> [usize; 9] {
         [
             self.files_max,
             self.file_bytes_max,
             self.workspace_bytes_max,
             self.declarations_max,
             self.edges_max,
-            self.revision_tree_entries_max,
             self.directory_depth_max,
             self.results_max,
             self.symbol_alternatives_work_max,
@@ -421,10 +385,6 @@ impl Default for WorkspaceIndexLimits {
             declarations_max: WORKSPACE_DECLARATIONS_MAX_DEFAULT,
             edges_max: usize::try_from(rift_protocol::source::SOURCE_EDGES_DEFAULT)
                 .unwrap_or(usize::MAX),
-            revision_tree_entries_max: usize::try_from(
-                rift_protocol::configuration::HISTORY_TREE_ENTRIES_DEFAULT,
-            )
-            .unwrap_or(usize::MAX),
             directory_depth_max: usize::try_from(
                 rift_protocol::source::SOURCE_DIRECTORY_DEPTH_DEFAULT,
             )
@@ -473,10 +433,16 @@ pub struct TextSourceFile {
     path: ProjectPath,
     content: Arc<String>,
     digest: FileDigest,
-    identity: Option<FileIdentity>,
     state_digest: FileDigest,
     executable: bool,
-    read: Option<ReadRecord>,
+    read: CapturedFileIdentity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapturedFileIdentity {
+    Object(FileIdentity),
+    Working(ReadRecord),
+    Unknown,
 }
 
 /// What one build read of a working-tree file observed: the file's identity, the stat
@@ -485,8 +451,10 @@ pub struct TextSourceFile {
 pub(crate) struct ReadRecord {
     pub(crate) identity: FileIdentity,
     pub(crate) stat: FileStat,
-    /// Whether the stat names the bytes read: a blob identity Git's racy rule proved, or
-    /// a stat the build's boundary proved older than the read.
+    /// Whether the stat names the bytes read: a stat its Git index entry proves under
+    /// Git's racy rule, or one the build's boundary proved older than the read. A blob
+    /// identity the bytes themselves proved leaves the stat unproven unless the boundary
+    /// proves it.
     pub(crate) proven: bool,
 }
 
@@ -496,12 +464,11 @@ impl TextSourceFile {
     #[cfg(test)]
     pub(crate) fn from_content(path: ProjectPath, content: String) -> Self {
         let digest = FileDigest::of(content.as_bytes());
-        Self::keyed(path, content, digest, false, None, None)
+        Self::keyed(path, content, digest, false, CapturedFileIdentity::Unknown)
     }
 
     /// One catalog file keyed by `identity`, which names its content without a read:
     /// a committed blob, or the stat a build read under.
-    ///
     pub(crate) fn from_identity(
         path: ProjectPath,
         content: String,
@@ -510,7 +477,16 @@ impl TextSourceFile {
         read: Option<ReadRecord>,
     ) -> Self {
         let digest = FileDigest::of_identity(identity);
-        Self::keyed(path, content, digest, executable, Some(identity), read)
+        Self::keyed(
+            path,
+            content,
+            digest,
+            executable,
+            read.map_or(
+                CapturedFileIdentity::Object(identity),
+                CapturedFileIdentity::Working,
+            ),
+        )
     }
 
     fn keyed(
@@ -518,14 +494,12 @@ impl TextSourceFile {
         content: String,
         digest: FileDigest,
         executable: bool,
-        identity: Option<FileIdentity>,
-        read: Option<ReadRecord>,
+        read: CapturedFileIdentity,
     ) -> Self {
         Self {
             path,
             content: Arc::new(content),
             digest,
-            identity,
             state_digest: digest.file_state(executable),
             executable,
             read,
@@ -545,10 +519,9 @@ impl TextSourceFile {
             path,
             content,
             digest,
-            identity: Some(read.identity),
             state_digest: digest.file_state(executable),
             executable,
-            read: Some(read),
+            read: CapturedFileIdentity::Working(read),
         }
     }
 
@@ -559,22 +532,26 @@ impl TextSourceFile {
         Self {
             state_digest: self.digest.file_state(executable),
             executable,
-            identity: read.map(|read| read.identity).or(self.identity),
-            read,
+            read: read.map_or(self.read, CapturedFileIdentity::Working),
             ..self.clone()
         }
     }
 
     /// What the build read observed, `None` for a file read from Git objects.
     pub(crate) const fn read_record(&self) -> Option<ReadRecord> {
-        self.read
+        match self.read {
+            CapturedFileIdentity::Working(read) => Some(read),
+            CapturedFileIdentity::Object(_) | CapturedFileIdentity::Unknown => None,
+        }
     }
 
     /// The record a capture compares this file against.
     pub(crate) fn held(&self) -> HeldRecord<'_> {
         HeldRecord {
-            stat: self.read.map(|read| read.stat),
-            proven: self.read.is_some_and(|read| read.proven),
+            read: match &self.read {
+                CapturedFileIdentity::Working(read) => Some(read),
+                _ => None,
+            },
             state: self.state_digest,
             content: self.content.as_bytes(),
             executable: self.executable,
@@ -597,10 +574,20 @@ impl TextSourceFile {
         &self.content
     }
 
-    /// Returns the digest of the bytes this file was indexed from.
+    /// Returns the identity key of the bytes this file was indexed from.
     #[must_use]
     pub const fn digest(&self) -> FileDigest {
         self.digest
+    }
+
+    /// Returns the file's source under its identity key.
+    #[must_use]
+    pub fn syntax_source(&self) -> SyntaxSource<'_> {
+        SyntaxSource {
+            path: &self.path,
+            text: &self.content,
+            identity: Some(self.digest),
+        }
     }
 
     /// Whether this file was executable when the catalog captured it.
@@ -1470,7 +1457,7 @@ impl LeftOutFileState {
             state: file.state_digest,
             source: Arc::clone(&file.content),
             executable: file.executable,
-            read: file.read,
+            read: file.read_record(),
         }
     }
 
@@ -1492,8 +1479,7 @@ impl LeftOutFileState {
     /// The record a capture compares this file against.
     fn held(&self) -> HeldRecord<'_> {
         HeldRecord {
-            stat: self.read.map(|read| read.stat),
-            proven: self.read.is_some_and(|read| read.proven),
+            read: self.read.as_ref(),
             state: self.state,
             content: self.source.as_bytes(),
             executable: self.executable,
@@ -1535,7 +1521,10 @@ impl IndexContents {
         let files = self
             .files
             .values()
-            .map(|file| rift_analysis::PackageSource::new(file.path(), file.source()))
+            .map(|file| {
+                rift_analysis::PackageSource::new(file.path(), file.source())
+                    .with_identity(file.digest())
+            })
             .collect::<Vec<_>>();
         let metadata = self
             .text_files
@@ -1551,11 +1540,10 @@ impl IndexContents {
             count_workspace_bytes(&mut bytes, file.content().len(), root, limits)?;
         }
         let mut paths = BTreeSet::new();
-        let manifests = files.iter().copied().chain(
-            metadata
-                .values()
-                .map(|file| rift_analysis::PackageSource::new(file.path(), file.content())),
-        );
+        let manifests = files.iter().copied().chain(metadata.values().map(|file| {
+            rift_analysis::PackageSource::new(file.path(), file.content())
+                .with_identity(file.digest())
+        }));
         // The entry paths of a package manifest come last: they fit the remaining bounds or
         // stay unobserved, which leaves the entry unresolved and never refuses the build.
         let npm_manifest =
@@ -1654,19 +1642,16 @@ impl IndexContents {
             .text_files
             .values()
             .chain(self.framework_sources.values())
-            .map(|file| rift_analysis::PackageSource::new(file.path(), file.content()))
+            .map(|file| {
+                rift_analysis::PackageSource::new(file.path(), file.content())
+                    .with_identity(file.digest())
+            })
             .collect::<Vec<_>>();
         let context = rift_analysis::FrameworkContext::resolve(
             &sources,
             language.frameworks(),
             limits,
             cancelled,
-            &|path| {
-                self.text_files
-                    .get(path)
-                    .or_else(|| self.framework_sources.get(path))
-                    .and_then(|file| file.identity)
-            },
         )?;
         for source in &sources {
             self.warnings
@@ -1725,8 +1710,8 @@ impl IndexContents {
                 .and_then(|index| index.raw_syntax.get(&path))
                 .map(|held| &held.syntax)
                 .filter(|facts| {
-                    facts.source_digest().is_some()
-                        && facts.source_digest() == file.syntax().source_digest()
+                    facts.source_identity().is_some()
+                        && facts.source_identity() == file.syntax().source_identity()
                         && facts.syntax_limits() == Some(limits)
                         && facts.language() == provider.language()
                 });
@@ -1746,8 +1731,7 @@ impl IndexContents {
                 continue;
             }
 
-            let captured = self.text_files.get(&path).map(AsRef::as_ref);
-            match framework_syntax(&context, &file, captured, &absolute, provider, limits) {
+            match framework_syntax(&context, file.syntax_source(), &absolute, provider, limits) {
                 Ok((document, warnings)) => {
                     let warnings = framework_warnings(&path, &warnings);
                     self.warnings.extend(warnings.iter().cloned());
@@ -1822,17 +1806,14 @@ impl IndexContents {
 
 fn framework_syntax(
     context: &rift_analysis::FrameworkContext,
-    file: &IndexedFile,
-    captured: Option<&TextSourceFile>,
+    source: SyntaxSource<'_>,
     absolute: &Path,
     provider: &dyn SyntaxProvider,
     limits: SyntaxLimits,
 ) -> Result<(SyntaxDocument, Vec<rift_protocol::read::ReadWarning>), RiftError> {
-    let (path, text) = (file.path(), file.source());
-    let identity = captured.and_then(|file| file.identity);
-    let document = analyze_source(path, text, absolute, provider, limits)?;
+    let document = analyze_source(source, absolute, provider, limits)?;
     context
-        .apply_for_publication(SyntaxSource { path, text }, identity, limits, document)
+        .apply_for_publication(source, limits, document)
         .map(|(document, warnings, _)| (document, warnings))
         .map_err(|error| {
             errors::index::workspace_syntax()
@@ -1846,7 +1827,7 @@ fn framework_warnings(
     path: &ProjectPath,
     warnings: &[rift_protocol::read::ReadWarning],
 ) -> Vec<WorkspaceIndexWarning> {
-    let unit = rift_protocol::read::SourceUnitId::project(path.as_str());
+    let unit = rift_protocol::read::SourceAddress::local_file(path.as_str());
     warnings
         .iter()
         .filter_map(|warning| match warning {
@@ -2065,8 +2046,9 @@ impl WorkspaceIndexPreparation {
     /// An accepted peer changes what the preparation reads and derives, never what it
     /// publishes. A selected file whose stat equals its Git index entry, and whose blob the
     /// peer holds at the same path, is taken from the peer: its bytes are not read and it
-    /// is not parsed. Every other file is read. One whose bytes equal what the peer holds at
-    /// the same path keeps the peer's content key and is not parsed either. The semantic
+    /// is not parsed. Every other file is read and keyed as a build without a peer keys it.
+    /// One whose bytes are the blob its Git index entry stages, and which the peer holds
+    /// at the same path, shares the peer's file and is not parsed either. The semantic
     /// facts, declarations, and documentation are built as a rebuild of the peer's. The
     /// preparation publishes once, with every file.
     ///
@@ -2093,13 +2075,6 @@ impl WorkspaceIndexPreparation {
     #[must_use]
     pub fn files_taken_from_peer(&self) -> usize {
         self.read.taken_from_peer()
-    }
-
-    /// How many selected files this preparation read and found equal, byte for byte, to
-    /// its peer's: files Git could not prove by stat. None of them was parsed again.
-    #[must_use]
-    pub fn files_equal_to_peer(&self) -> usize {
-        self.read.equal_to_peer()
     }
 
     /// The live counts: files found while discovery runs, then files prepared, and the
@@ -2868,6 +2843,10 @@ impl IndexContents {
         self.text_files.len()
     }
 
+    pub(crate) fn set_partial(&mut self, partial: bool) {
+        self.partial = partial;
+    }
+
     pub(crate) fn module_source_paths(
         &self,
         owner: &SymbolNamespace,
@@ -2881,14 +2860,20 @@ impl IndexContents {
         };
         let files = documents
             .iter()
-            .map(|file| rift_analysis::PackageSource::new(file.path(), file.source()))
+            .map(|file| {
+                rift_analysis::PackageSource::new(file.path(), file.source())
+                    .with_identity(file.digest())
+            })
             .collect::<Vec<_>>();
         let metadata = self
             .text_files
             .iter()
             .chain(&self.framework_sources)
             .filter(|(path, _)| !self.files.contains_key(*path))
-            .map(|(_, file)| rift_analysis::PackageSource::new(file.path(), file.content()))
+            .map(|(_, file)| {
+                rift_analysis::PackageSource::new(file.path(), file.content())
+                    .with_identity(file.digest())
+            })
             .collect::<Vec<_>>();
         rift_analysis::ModulePlacementInput::workspace(
             owner,
@@ -3835,36 +3820,37 @@ impl WorkspaceIndex {
         digest: FileDigest,
         executable: bool,
     ) -> Option<Arc<String>> {
-        self.keyed_content(path, executable)
-            .filter(|(_, held)| *held == digest)
-            .map(|(content, _)| content)
-    }
-
-    /// The content this index holds at `path` with the same executable bit, and the
-    /// content key it holds it under.
-    fn keyed_content(
-        &self,
-        path: &ProjectPath,
-        executable: bool,
-    ) -> Option<(Arc<String>, FileDigest)> {
         if let Some(file) = self.files.get(path) {
-            return (file.executable() == executable)
-                .then(|| (Arc::clone(file.source_content()), file.digest()));
+            return (file.digest() == digest && file.executable() == executable)
+                .then(|| Arc::clone(file.source_content()));
         }
         let text = self
             .text_files
             .get(path)
             .or_else(|| self.framework_sources.get(path))?;
-        (text.executable() == executable).then(|| (Arc::clone(&text.content), text.digest()))
+        (text.digest() == digest && text.executable() == executable)
+            .then(|| Arc::clone(&text.content))
     }
 
     /// The file this index parsed from the same bytes, with the same executable bit, at
     /// the same path, when there is one.
     fn parsed_as(&self, text_file: &TextSourceFile) -> Option<Arc<IndexedFile>> {
         let held = self.files.get(text_file.path())?;
-        let same_bytes = held.digest() == text_file.digest();
-        let same_mode = held.executable() == text_file.executable();
-        (same_bytes && same_mode).then(|| Arc::clone(held))
+        if held.executable() != text_file.executable() {
+            return None;
+        }
+        if held.digest() == text_file.digest() {
+            return Some(Arc::clone(held));
+        }
+        (held.source() == text_file.content()).then(|| {
+            Arc::new(IndexedFile::new_with_shared_syntax(
+                text_file.path().clone(),
+                Arc::clone(held.source_content()),
+                text_file.digest(),
+                text_file.executable(),
+                Arc::new(held.syntax().rekeyed(text_file.digest())),
+            ))
+        })
     }
 
     /// Builds the next index by reading only the paths `changes` names, sharing every
@@ -4178,9 +4164,7 @@ impl WorkspaceIndex {
         Ok(Some(file))
     }
 
-    /// Reads one changed path into the catalog. Bytes equal to the ones this index holds
-    /// there keep that file's identity key, so every fact keyed by it is shared, and the
-    /// stat the read observed is recorded.
+    /// Reads one changed path into the catalog, sharing content under an unchanged key.
     fn catalog_reread(
         &self,
         absolute: &Path,
@@ -4189,24 +4173,16 @@ impl WorkspaceIndex {
         Ok(catalog_file(&self.root, absolute, self.limits, read)?.map(|file| self.reread(file)))
     }
 
-    /// `file`, just read, under the identity key this index holds its path under when the
-    /// bytes are equal: every fact keyed by it is shared, and the stat the read observed
-    /// is recorded. A file with other bytes stays as it was read.
-    ///
-    /// A file read under the key this index holds, or holding the very content this index
-    /// holds, is the held file, and no byte is compared: a file taken from a peer arrives
-    /// so. The bytes are compared only when the keys differ.
+    /// `file`, just read, as the file this index holds at its path when the read keyed it
+    /// under the same identity: every fact keyed by it is shared, and the stat and
+    /// executable bit the read observed are recorded. A file read under another key stays
+    /// as it was read, so one tree state keys each file one way whichever build read it.
     fn reread(&self, file: TextSourceFile) -> TextSourceFile {
-        let Some(held) = self.held_text(file.path()) else {
-            return file;
-        };
-        if held.digest() == file.digest()
-            || Arc::ptr_eq(&held.content, &file.content)
-            || held.content() == file.content()
-        {
-            held.reread(file.read_record(), file.executable())
-        } else {
-            file
+        match self.held_text(file.path()) {
+            Some(held) if held.digest() == file.digest() => {
+                held.reread(file.read_record(), file.executable())
+            }
+            _ => file,
         }
     }
 
@@ -4222,10 +4198,11 @@ impl WorkspaceIndex {
                     path: path.clone(),
                     content: Arc::clone(&state.source),
                     digest: state.content,
-                    identity: state.read.map(|read| read.identity),
                     state_digest: state.state,
                     executable: state.executable,
-                    read: state.read,
+                    read: state
+                        .read
+                        .map_or(CapturedFileIdentity::Unknown, CapturedFileIdentity::Working),
                 })
             })
     }
@@ -4353,6 +4330,27 @@ impl WorkspaceIndex {
             notebooks,
             warnings,
         })
+    }
+
+    /// Projects one established lookup identity into its public symbol address.
+    ///
+    /// # Errors
+    /// Refuses an identity whose module cannot be established.
+    pub fn public_symbol_address(
+        &self,
+        identity: &SymbolFqdn,
+    ) -> Result<rift_protocol::identity::SymbolAddress, RiftError> {
+        rift_analysis::PackageAnalyzer::symbol_address(
+            &identity.namespace().with_registry(None)?,
+            &identity.language(),
+            &identity.path(),
+        )
+    }
+
+    /// Shares the captured source and syntax cache with bounded selected reads.
+    #[must_use]
+    pub const fn content_cache(&self) -> &WorkspaceContentCache {
+        &self.content_cache
     }
 
     /// Returns canonical real workspace root.
@@ -4695,7 +4693,7 @@ impl WorkspaceIndex {
         bounds: crate::repository_generation::RepositoryLexicalBounds,
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<ProjectPath>)>,
-        (visibility, commits_max): (&SourceVisibility, usize),
+        visibility: &SourceVisibility,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<bool, RiftError> {
         self.publish_repository_generation_on(
@@ -4703,7 +4701,7 @@ impl WorkspaceIndex {
             (bounds, None),
             refresh,
             changed,
-            (visibility, commits_max),
+            visibility,
             (&Arc::default(), cancelled),
         )
     }
@@ -4724,7 +4722,7 @@ impl WorkspaceIndex {
         ),
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<ProjectPath>)>,
-        (visibility, commits_max): (&SourceVisibility, usize),
+        visibility: &SourceVisibility,
         (files, cancelled): (&Arc<crate::FileProgress>, &dyn Fn() -> bool),
     ) -> Result<bool, RiftError> {
         use crate::repository_generation::PublishResult;
@@ -4754,9 +4752,7 @@ impl WorkspaceIndex {
         let default = if let Some(default) = default {
             match view.commit(&default.commit_id())? {
                 Some(cached) => Some(cached),
-                None => {
-                    self.seed_repository_generations(visibility, commits_max, &view, cancelled)?
-                }
+                None => self.seed_repository_generations(visibility, &view, cancelled)?,
             }
         } else {
             None
@@ -5143,8 +5139,7 @@ impl WorkspaceIndex {
             file.source.to_owned(),
             file.digest,
             file.executable,
-            None,
-            None,
+            CapturedFileIdentity::Unknown,
         );
         let read = self
             .language
@@ -5267,6 +5262,33 @@ impl WorkspaceIndex {
             .map(|file| file.digest())
             .or_else(|| self.text_files.get(path).map(|file| file.digest()))
             .or_else(|| self.left_out.get(path).map(|state| state.content))
+    }
+
+    /// Returns the captured stat or Git identity without reading source bytes.
+    #[must_use]
+    pub fn captured_file_identity(&self, path: &ProjectPath) -> Option<FileIdentity> {
+        self.text_files.get(path).and_then(|file| match file.read {
+            CapturedFileIdentity::Object(identity) => Some(identity),
+            CapturedFileIdentity::Working(read) => Some(read.identity),
+            CapturedFileIdentity::Unknown => None,
+        })
+    }
+
+    /// Whether this publication read `path` from the bytes `identity` names, without reading
+    /// them: the same Git blob, or a working-tree read that observed the same stat record.
+    #[must_use]
+    pub fn holds_source(&self, path: &ProjectPath, identity: &FileIdentity) -> bool {
+        let Some(file) = self.text_files.get(path) else {
+            return false;
+        };
+        let read = file.read_record();
+        match identity {
+            FileIdentity::Blob { .. } => read.map_or_else(
+                || file.digest() == FileDigest::of_identity(*identity),
+                |read| read.identity == *identity,
+            ),
+            FileIdentity::Stat(stat) => read.is_some_and(|read| read.stat == *stat),
+        }
     }
 
     /// Returns the captured bytes and executable state identity of a path.
@@ -5786,6 +5808,47 @@ impl WorkspaceIndex {
         Some(SymbolMatch { file, symbol, rank })
     }
 
+    /// Module sources requested by placement of the selected captured declarations.
+    ///
+    /// # Errors
+    /// Returns an error when the resolver input or requested paths exceed analysis bounds.
+    pub fn selected_module_sources(
+        &self,
+        selected: &BTreeSet<ProjectPath>,
+        contains: &dyn Fn(&str) -> bool,
+    ) -> Result<BTreeSet<ProjectPath>, RiftError> {
+        let contents = IndexContents {
+            files: self.files.clone(),
+            text_files: self.text_files.clone(),
+            ..IndexContents::default()
+        };
+        contents.module_source_paths(&self.owner, self.limits, contains, selected)
+    }
+
+    /// Normalized records reached by declarations in one captured source file.
+    #[must_use]
+    pub fn file_contribution_records(&self, path: &ProjectPath) -> Vec<usize> {
+        let Some(file) = self.file(path) else {
+            return Vec::new();
+        };
+        let language = file.syntax().language().identity_segment();
+        file.syntax()
+            .symbols()
+            .iter()
+            .filter_map(|symbol| {
+                self.semantics
+                    .record_position(&symbol.provider_address(&language, path.as_str()))
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// Physical sources reached through stored module-placement dependencies.
+    pub fn binding_dependents(&self, path: &str) -> impl Iterator<Item = &str> {
+        self.semantics.binding_dependents(path)
+    }
+
     /// Resolves one established object from this immutable normalized graph.
     ///
     /// Objects without source bindings remain readable. This lookup retains full facts;
@@ -6131,42 +6194,35 @@ impl WorkspaceIndex {
                 IndexRead::Included(file) => file,
                 IndexRead::Skipped(warning) => return Ok(Some(IndexRead::Skipped(warning))),
             };
-        let (syntax, warnings) = match analyze_source(
+        let source = SyntaxSource {
             path,
-            text_file.content(),
-            &absolute,
-            provider,
-            self.limits.syntax(),
-        )
-        .and_then(|document| {
-            self.frameworks
-                .apply(
-                    SyntaxSource {
-                        path,
-                        text: text_file.content(),
-                    },
-                    text_file.identity,
-                    self.limits.syntax(),
-                    document,
-                )
-                .map(|(document, warnings, _)| (document, warnings))
-                .map_err(|error| {
-                    errors::index::workspace_syntax()
-                        .path(&absolute)
-                        .cause(error)
-                        .error()
-                })
-        }) {
-            Ok(syntax) => syntax,
-            Err(error) => match left_out_file(error, path.clone()) {
-                Ok(Some(warning)) if warning.holds_text() => {
-                    return Ok(Some(IndexRead::held_unparsed(warning)));
-                }
-                Ok(Some(warning)) => return Ok(Some(IndexRead::left_out(warning))),
-                Ok(None) => unreachable!("recognized file refusal always names a warning"),
-                Err(error) => return error.fail(),
-            },
+            text: text_file.content(),
+            identity: Some(text_file.digest()),
         };
+        let (syntax, warnings) =
+            match analyze_source(source, &absolute, provider, self.limits.syntax()).and_then(
+                |document| {
+                    self.frameworks
+                        .apply(source, self.limits.syntax(), document)
+                        .map(|(document, warnings, _)| (document, warnings))
+                        .map_err(|error| {
+                            errors::index::workspace_syntax()
+                                .path(&absolute)
+                                .cause(error)
+                                .error()
+                        })
+                },
+            ) {
+                Ok(syntax) => syntax,
+                Err(error) => match left_out_file(error, path.clone()) {
+                    Ok(Some(warning)) if warning.holds_text() => {
+                        return Ok(Some(IndexRead::held_unparsed(warning)));
+                    }
+                    Ok(Some(warning)) => return Ok(Some(IndexRead::left_out(warning))),
+                    Ok(None) => unreachable!("recognized file refusal always names a warning"),
+                    Err(error) => return error.fail(),
+                },
+            };
         let document = syntax.clone();
         let file = IndexedFile::new(
             text_file.path().clone(),
@@ -6267,24 +6323,15 @@ impl WorkspaceIndex {
         let Some(ClassifiedPath::Source(provider)) = self.language.classifies(&absolute)? else {
             return errors::index::workspace_syntax().path(&absolute).fail();
         };
-        let syntax = analyze_source(
+        let source = SyntaxSource {
             path,
-            file.source(),
-            &absolute,
-            provider,
-            self.limits.syntax(),
-        )?;
+            text: file.source(),
+            identity: Some(file.digest()),
+        };
+        let syntax = analyze_source(source, &absolute, provider, self.limits.syntax())?;
         let (syntax, _, _) = self
             .frameworks
-            .apply(
-                SyntaxSource {
-                    path,
-                    text: file.source(),
-                },
-                self.text_files.get(path).and_then(|file| file.identity),
-                self.limits.syntax(),
-                syntax,
-            )
+            .apply(source, self.limits.syntax(), syntax)
             .map_err(|error| {
                 errors::index::workspace_syntax()
                     .path(&absolute)
@@ -6740,7 +6787,10 @@ fn captured_project_semantics(
     };
     let files = documents
         .iter()
-        .map(|file| rift_analysis::PackageSource::new(file.path(), file.source()))
+        .map(|file| {
+            rift_analysis::PackageSource::new(file.path(), file.source())
+                .with_identity(file.digest())
+        })
         .collect::<Vec<_>>();
     let metadata = contents
         .text_files
@@ -6752,7 +6802,7 @@ fn captured_project_semantics(
         .values()
         .map(|file| {
             rift_analysis::PackageSource::new(file.path(), file.content())
-                .with_file_digest(file.digest())
+                .with_identity(file.digest())
         })
         .collect::<Vec<_>>();
     let input = rift_analysis::ModulePlacementInput::workspace(
@@ -7731,9 +7781,9 @@ impl WorkspaceIndex {
     /// The record one observation of `path` compares against this publication, read
     /// under `policy`.
     ///
-    /// A path this index holds keeps its own identity key while the stat its build proved
-    /// still matches, or while the bytes on disk equal the bytes it holds; a read is made
-    /// only when the stat cannot prove the file unchanged. A file whose bytes differ, and a
+    /// A path keeps its identity key while its proven stat matches, or its tracked blob's
+    /// bytes and executable bit remain equal. A moved stat identity changes the key even
+    /// when the bytes agree. A file whose bytes differ, and a
     /// path this index holds no record for, is keyed by its stat where the status
     /// change time is verified and by its bytes otherwise. A file past the per-file
     /// bound reads as that warning. A hidden or removed path reads as nothing.
@@ -7766,7 +7816,10 @@ impl WorkspaceIndex {
                 .unheld_key(&absolute, stat, true, status_change_time)?
                 .map(FileRecord::Identity));
         };
-        if held.proven && held.stat == Some(stat) {
+        if held
+            .read
+            .is_some_and(|read| read.proven && read.stat == stat)
+        {
             return Ok(Some(FileRecord::Identity(held.state)));
         }
         let handle = match fs::File::open(&absolute) {
@@ -8887,7 +8940,7 @@ pub(crate) fn indexed_file_from_catalog(
     provider: &dyn SyntaxProvider,
     limits: SyntaxLimits,
 ) -> Result<IndexedFile, RiftError> {
-    let syntax = analyze_source(file.path(), file.content(), context_path, provider, limits)?;
+    let syntax = analyze_source(file.syntax_source(), context_path, provider, limits)?;
     Ok(IndexedFile::new(
         file.path().clone(),
         Arc::clone(&file.content),
@@ -8898,14 +8951,13 @@ pub(crate) fn indexed_file_from_catalog(
 }
 
 fn analyze_source(
-    path: &ProjectPath,
-    source: &str,
+    source: SyntaxSource<'_>,
     context_path: &Path,
     provider: &dyn SyntaxProvider,
     limits: SyntaxLimits,
 ) -> Result<rift_syntax::SyntaxDocument, RiftError> {
     provider
-        .analyze(SyntaxSource { path, text: source }, limits)
+        .analyze(source, limits)
         .map(SyntaxDocument::without_package_bindings)
         .map_err(|error| {
             errors::index::workspace_syntax()
@@ -8953,9 +9005,13 @@ pub(crate) fn included_file(
             .fail();
     }
     let source = source_utf8(bytes, context_path)?;
+    let digest = FileDigest::of(source.as_bytes());
     let syntax = analyze_source(
-        &project_path,
-        &source,
+        SyntaxSource {
+            path: &project_path,
+            text: &source,
+            identity: Some(digest),
+        },
         context_path,
         provider,
         limits.syntax(),
@@ -9077,11 +9133,10 @@ impl ParsedSource {
     /// Reads one source file and parses it with the provider that claimed it, or takes the
     /// file `previous` parsed from the same bytes at the same path.
     ///
-    /// A read whose bytes equal what `previous` holds at the path keeps that file's
-    /// identity key, whatever identity the read itself observed. A file a preparation
-    /// took from its peer is held under the peer's key, and a touched file under the key
-    /// of its earlier stat: without this, a whole scan would key each one anew and parse it
-    /// again.
+    /// A read under the identity key `previous` holds the path under shares that file. A
+    /// tracked file keeps its blob key while its bytes hold the blob, whichever checkout
+    /// or stat it was read under, so a whole scan parses neither a file taken from a peer
+    /// nor a touched file again.
     fn read(
         root: &Path,
         path: &Path,
@@ -9207,8 +9262,8 @@ fn read_catalog_file(
     Ok(read)
 }
 
-/// Reads one catalog candidate as [`catalog_file`] does. A read whose bytes equal what
-/// `previous` holds at the path keeps the identity key `previous` holds it under.
+/// Reads one catalog candidate as [`catalog_file`] does. A read under the identity key
+/// `previous` holds the path under shares the file `previous` holds.
 fn catalog_file_beside(
     root: &Path,
     path: &Path,
@@ -9225,8 +9280,9 @@ fn catalog_file_beside(
 
 /// Reads one baseline catalog candidate with bounded binary detection, counting no bytes.
 ///
-/// The file is keyed by its identity, never by a hash of its bytes: the blob the Git
-/// index names when the read proves the file clean, otherwise the stat the read observed.
+/// The file is keyed by its identity: the blob the Git index names when the read proves
+/// the file clean, by its stat or by Git's racy-clean comparison of its bytes, otherwise
+/// the stat the read observed.
 fn catalog_file(
     root: &Path,
     path: &Path,
@@ -9279,19 +9335,15 @@ fn catalog_file(
     let content = source_utf8(bytes, path)?;
     let record = read.record(
         &project_path,
-        &handle,
+        (&handle, content.as_bytes()),
         FileStat::of(&metadata),
         FileStat::of(&after),
     );
-    let executable = metadata_is_executable(&metadata);
-    if let Some(file) = read.equal_in_peer(&project_path, &content, executable, record) {
-        return Ok(IndexRead::Included(file));
-    }
     Ok(IndexRead::Included(TextSourceFile::from_identity(
         project_path,
         content,
         record.identity,
-        executable,
+        metadata_is_executable(&metadata),
         Some(record),
     )))
 }
@@ -11310,6 +11362,91 @@ mod tests {
     }
 
     #[test]
+    fn test_rebuilt_after_one_edit_matches_a_cold_build_under_identity_keys() {
+        let directory = fixture();
+        let root = directory.path();
+        fs::write(root.join("src/other.rs"), "pub fn other() {}\n").expect("second source");
+        let index = indexed(root, &TextFileInclusion::default());
+        fs::write(root.join("src/lib.rs"), "pub struct Rift;\n").expect("edited source");
+        let changes = resolved(&index, root, &["src/lib.rs", "src/other.rs"]);
+        let incremental = index.rebuilt(&changes).expect("the rebuild must land");
+        let cold = indexed(root, &TextFileInclusion::default());
+        let facts = |index: &WorkspaceIndex| {
+            index
+                .files()
+                .map(|file| {
+                    assert_eq!(
+                        file.syntax().source_identity(),
+                        Some(&file.digest()),
+                        "facts stand under the file's identity key"
+                    );
+                    (
+                        file.path().clone(),
+                        file.syntax().language().clone(),
+                        file.syntax().symbols().to_vec(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(facts(&incremental), facts(&cold));
+    }
+
+    #[test]
+    fn test_touched_untracked_file_rekeys_without_reparsing_and_matches_cold() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        if !crate::capture::supports_stat_reuse(root) {
+            eprintln!("skipped: filesystem does not verify stat identities");
+            return;
+        }
+        let path = project("lib.rs");
+        let absolute = root.join(path.as_str());
+        fs::write(&absolute, "/// A beacon.\npub fn beacon() {}\n").expect("source");
+        advance_capture_clock(root, std::slice::from_ref(&absolute));
+        let previous = indexed(root, &TextFileInclusion::default());
+        let before = previous.file(&path).expect("indexed source");
+        let modified = fs::metadata(&absolute)
+            .expect("stat")
+            .modified()
+            .expect("mtime");
+        fs::File::options()
+            .write(true)
+            .open(&absolute)
+            .expect("source handle")
+            .set_modified(modified - std::time::Duration::from_secs(60))
+            .expect("touch");
+        advance_capture_clock(root, std::slice::from_ref(&absolute));
+
+        let changes = resolved(&previous, root, &[path.as_str()]);
+        assert_eq!(
+            changes.len(),
+            1,
+            "the observation reports the moved stat key"
+        );
+        let (captured, _) = captured_against(root, &previous, &LastCapture::default());
+        assert_eq!(captured.changes(), &changes);
+        let next = previous.rebuilt(&changes).expect("publication");
+        let after = next.file(&path).expect("rekeyed source");
+        assert_ne!(before.digest(), after.digest());
+        assert_eq!(after.syntax().source_identity(), Some(&after.digest()));
+        let before_symbol = &before.syntax().symbols()[0];
+        let after_symbol = &after.syntax().symbols()[0];
+        assert!(!before_symbol.signatures.is_empty());
+        assert!(
+            Arc::ptr_eq(&before_symbol.signatures, &after_symbol.signatures),
+            "the original parsed signature survives the rekey"
+        );
+        let cold = indexed(root, &TextFileInclusion::default());
+        assert_eq!(next.digests(), cold.digests());
+        assert_publishes_as_cold(&next, root, "untracked touch");
+        assert_eq!(
+            before.syntax().source_identity(),
+            Some(&before.digest()),
+            "the old publication retains its syntax identity"
+        );
+    }
+
+    #[test]
     fn test_rebuilt_shares_every_file_the_change_set_does_not_name() {
         let directory = fixture();
         let root = directory.path();
@@ -11733,6 +11870,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: file.source(),
+                    identity: Some(rift_core::FileDigest::of(file.source().as_bytes())),
                 },
                 index.limits().syntax(),
             )
@@ -14994,7 +15132,7 @@ mod tests {
         use rift_protocol::documentation::{
             DocumentationContentIdentity, DocumentationLinkResolution, DocumentationSourceIdentity,
         };
-        use rift_protocol::read::SourceUnitId;
+        use rift_protocol::read::SourceAddress;
 
         let directory = tempfile::tempdir().expect("temporary workspace");
         let root = directory.path();
@@ -15037,7 +15175,10 @@ mod tests {
         }));
         let package_owner = DocumentationContentIdentity {
             source: DocumentationSourceIdentity::Package {
-                unit: SourceUnitId("rift://source/cargo/example@1.0.0/src/lib.rs".into()),
+                unit: SourceAddress::parse(
+                    "rift://source?namespace=local&path=example@1.0.0/src/lib.rs",
+                )
+                .expect("source address"),
             },
             cell: None,
         };
@@ -17817,7 +17958,7 @@ mod tests {
             .recapture_selected_cancellable(&root, limits, &index, &cancelled)
             .expect("restored capture")
             .expect("restore keeps selection");
-        assert!(restored.is_current(), "{restored:?}");
+        assert_eq!(restored.get(&source_path), Some(PathChange::Modified));
         assert_eq!(
             index
                 .held_bytes()
@@ -17858,8 +17999,14 @@ mod tests {
         );
         fs::remove_file(&delayed).expect("remove late candidate");
         fs::write(&ignore, "").expect("restore ignore input");
+        let (restored, _) = captured_against(&root, &index, &LastCapture::default());
+        assert_eq!(restored.get(&source_path), Some(PathChange::Modified));
+        let next = index
+            .rebuilt(restored.changes())
+            .expect("restored publication");
+        assert_eq!(next.held_bytes(), index.held_bytes());
         assert!(
-            captured_against(&root, &index, &LastCapture::default())
+            captured_against(&root, &next, &LastCapture::default())
                 .0
                 .is_current()
         );
@@ -19038,9 +19185,14 @@ mod tests {
             2,
             "a replacement root cannot reuse the displaced root's file records"
         );
-        assert!(
-            second.is_current(),
-            "the replacement root holds the same bytes: {second:?}"
+        assert_eq!(
+            second.changes().len(),
+            index
+                .text_files
+                .values()
+                .filter(|file| file.read_record().is_some_and(|read| read.proven))
+                .count(),
+            "replacement files with proven stat identities have new keys"
         );
     }
 
@@ -19174,6 +19326,7 @@ mod tests {
                 cold.held_bytes(),
                 "the publication holds what a cold build holds after {case}"
             );
+            assert_eq!(next_publication.digests(), cold.digests());
             *published.borrow_mut() = next_publication;
             (captured, next)
         };
@@ -19195,15 +19348,23 @@ mod tests {
                 b"fn gamma() {}\n",
             ),
         ] {
+            let stat_keyed = published
+                .borrow()
+                .text_file(&project("source.rs"))
+                .expect("source")
+                .read_record()
+                .expect("read")
+                .proven;
             fs::OpenOptions::new()
                 .write(true)
                 .open(&source)
                 .and_then(|file| file.set_modified(restored))
                 .expect("set baseline modification time");
             let (baseline, next) = paired(&last, "baseline");
-            assert!(
+            assert_eq!(
                 baseline.is_current(),
-                "a time change keeps file contents: {baseline:?}"
+                !stat_keyed,
+                "a time change moves a stat key"
             );
             rewrite(&source, bytes, restored);
             let (captured, next) = paired(&next, case);
@@ -19518,7 +19679,7 @@ mod tests {
             .collect()
     }
 
-    /// What one publication answers with, revisions and identity keys excluded: held
+    /// What one publication answers with, revisions excluded: held
     /// bytes, declarations, edges, lexical rows, warnings, the published documentation
     /// with the blocks declarations attach and their references, sampled identities with
     /// their contributions, and the files left out.
@@ -19763,44 +19924,71 @@ mod tests {
     }
 
     /// A checkout whose files Git cannot prove by stat, as right after `git worktree add`,
-    /// is read and compared with the peer: only the file whose bytes differ is parsed.
+    /// is read: a file whose bytes are its staged blob is keyed by that blob, as a cold
+    /// build keys it, and shares the peer's file. Only the file whose bytes differ is
+    /// parsed.
     #[test]
     fn test_a_seeded_preparation_parses_only_the_files_whose_bytes_differ_from_its_peer() {
+        use rift_history::fixture::{commit_all, git, init};
+
         let first = tempfile::tempdir().expect("first checkout");
-        let second = tempfile::tempdir().expect("second checkout");
-        for root in [first.path(), second.path()] {
-            fs::write(root.join("lib.rs"), "pub mod kept;\npub fn entry() {}\n").expect("source");
-            fs::write(root.join("kept.rs"), "pub fn kept() {}\n").expect("source");
-            fs::write(root.join("README.md"), "# Kept\n").expect("page");
+        let parent = tempfile::tempdir().expect("linked checkout parent");
+        let second = parent.path().join("linked");
+        init(first.path());
+        let files = [
+            ("lib.rs", "pub mod kept;\npub fn entry() {}\n"),
+            ("kept.rs", "pub fn kept() {}\n"),
+            ("README.md", "# Kept\n"),
+        ];
+        for (path, text) in files {
+            fs::write(first.path().join(path), text).expect("fixture file");
         }
+        commit_all(first.path(), "add sources");
+        git(
+            first.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                second.to_str().expect("temporary path is UTF-8"),
+                "HEAD",
+            ],
+        );
         fs::write(
-            second.path().join("lib.rs"),
+            second.join("lib.rs"),
             "pub mod kept;\npub fn entry() {\n    kept::kept();\n}\n",
         )
         .expect("edited source");
+        // Newer than the index Git wrote, no file's stat proves its blob.
+        for (path, _) in files {
+            fs::File::options()
+                .write(true)
+                .open(second.join(path))
+                .expect("fixture handle")
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+                .expect("a modification time after the index file's");
+        }
         let peer = Arc::new(indexed(first.path(), &TextFileInclusion::default()));
-        let mut preparation = WorkspaceIndexPreparation::new(
-            second.path(),
-            WorkspaceIndexLimits::default(),
-            &TextFileInclusion::default(),
-            &LanguageFileSelections::default(),
-        )
-        .expect("preparation configuration");
-        assert!(preparation.seed_from_peer(Arc::clone(&peer)));
-        let total = preparation
-            .discover(&SourceVisibility::default(), &|| false)
-            .expect("selected paths");
-        let seeded = preparation
-            .advance_to(total, &|| false)
-            .expect("seeded publication");
+        let seeded = seeded_publication(&second, &peer);
 
-        assert_publishes_as_cold(&seeded, second.path(), "seeded by equal bytes");
+        assert_publishes_as_cold(&seeded, &second, "seeded by equal bytes");
+        let kept = project("kept.rs");
         assert_eq!(
-            preparation.files_taken_from_peer(),
-            0,
-            "no Git index proves a file"
+            seeded.digest(&kept),
+            peer.digest(&kept),
+            "the staged bytes key the file by its blob in both checkouts"
         );
-        assert_eq!(preparation.files_equal_to_peer(), 2);
+        assert!(matches!(
+            seeded
+                .text_file(&kept)
+                .and_then(TextSourceFile::read_record),
+            Some(ReadRecord {
+                identity: FileIdentity::Blob { .. },
+                proven: false,
+                ..
+            })
+        ));
         let parsed = parsed_apart_from(&seeded, &peer);
         assert_eq!(parsed, ["lib.rs"]);
     }
@@ -19992,7 +20180,7 @@ mod tests {
     }
 
     /// A scripted edit sequence publishes, after each step, what a cold build of the same
-    /// tree publishes; a rewrite of identical bytes changes nothing.
+    /// tree publishes, including a stat move with identical bytes.
     #[test]
     fn scripted_edits_publish_what_a_cold_build_publishes() {
         let directory = tempfile::tempdir().expect("workspace");
@@ -20055,15 +20243,11 @@ mod tests {
 
         let bytes = fs::read(root.join("src/util.rs")).expect("current bytes");
         fs::write(root.join("src/util.rs"), &bytes).expect("rewrite identical bytes");
-        let (captured, _) = captured_against(root, &published, &LastCapture::default());
-        assert!(
-            captured.is_current(),
-            "a rewrite of identical bytes changes nothing: {captured:?}"
-        );
-        let same = published
-            .rebuilt(&resolved(&published, root, &["src/util.rs"]))
-            .expect("an observed rewrite publishes");
-        assert_eq!(same.revision(), published.revision());
+        let changes = resolved(&published, root, &["src/util.rs"]);
+        let cold = indexed(root, &TextFileInclusion::default());
+        assert_eq!(changes.is_empty(), published.digests() == cold.digests());
+        published = published.rebuilt(&changes).expect("identical-byte rewrite");
+        assert_publishes_as_cold(&published, root, "identical-byte rewrite");
 
         let modified = fs::metadata(root.join("src/util.rs"))
             .and_then(|metadata| metadata.modified())

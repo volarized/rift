@@ -19,10 +19,10 @@ mod search;
 mod traversal;
 
 pub use callee::{CalleeDeclaration, CalleePackage, CalleeRoots, PackageCallee};
-pub use change::search_change;
+pub use change::{local_change, search_change};
 pub use configuration::{
     CONFIGURATION_FILE_BYTES_MAX, ProjectOrigin, accept_root_document, configuration_file,
-    home_relative, load_configuration, load_configuration_within, profile_roots,
+    home_relative, load_configuration, load_configuration_within, local_source_root, profile_roots,
 };
 pub use engine::{EnginePool, EngineSlot, EngineWalkDeadline, LspProcessKey};
 pub use engine_read::{
@@ -34,13 +34,12 @@ pub use engine_read::{
 };
 pub use history::{FillCounts, FillProgress, StoredHistory};
 pub use history_fill::{
-    AnalyzedCommit, FillPlan, HistoryAnalysis, PendingCommit, RELEASE_TAGS_MAX, UnversionedTag,
-    release_version,
+    AnalyzedCommit, FillPlan, HistoryAnalysis, PendingCommit, UnversionedTag, release_version,
 };
 pub use read::{
     DependencyContextState, InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, ReadService,
     ReadServiceBuild, RetainedViewLimits, SourceStateSelection, SymbolPresence, accept_page,
-    accepted_limit, accepted_max_results, selected_source_syntax, wire_digest,
+    accepted_limit, accepted_max_results, wire_digest,
 };
 pub use recommendations::{LspRecommendation, LspRecommendationInputs, LspRecommendationStatus};
 pub use rift_core::CapturedStream;

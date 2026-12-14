@@ -190,10 +190,9 @@ reports the rest as a degradation. For a read whose `scope` reaches packages, th
 `package_context_degraded`. The next.js repository holds 876 `package.json` files, so the log
 records `620 of 876 package.json manifests were not read: at most 256 are read per workspace`.
 
-Each readable project file becomes a source unit in the source catalog, named by a
-`SourceUnitId` such as
-`rift://source/project/src/lib.rs`. A package file the global index answers from takes the same
-form. Its
+Each readable project file becomes a source unit in the source catalog, named by a source
+address such as `rift://source?namespace=local&path=src/lib.rs`. A package file the global index
+answers from takes the same form. Its
 `location` says whether it belongs to the project, a dependency, the standard library, or an
 external source. Its `source_kind` separately says whether a human authored it or a tool
 generated it.
@@ -389,7 +388,7 @@ store could not open and walks git on each history read.
 A history task fills the store. The server spawns it at start, and it analyzes newest first, so
 recent history answers soon, writing bounded batches at the share of one core `cpu_share` sets.
 When a worktree or the default branch moves, the task analyzes the commits the store lacks.
-It keeps the default branch's newest `max_revisions` first-parent commits and worktree changes.
+It keeps the default branch's first-parent commits and worktree changes.
 
 The repository index keeps source and lexical facts in generations. The oldest retained
 first-parent commit on the default branch supplies the base. Later commits and worktree

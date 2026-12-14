@@ -23,7 +23,10 @@ def answer(page: int, index: int, start: int, end: int, source: str) -> dict:
             "bindings": [
                 {
                     "index": literal(index),
-                    "unit": {"type": "iri", "value": "rift://source/project/probe.py"},
+                    "unit": {
+                        "type": "iri",
+                        "value": "rift://source?namespace=local&path=probe.py",
+                    },
                     "start": literal(start),
                     "end": literal(end),
                     "source": literal(source),

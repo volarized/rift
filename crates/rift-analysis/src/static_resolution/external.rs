@@ -79,8 +79,8 @@ pub(crate) struct ExternalOccurrence {
     pub(crate) target_binding: Option<DeclarationBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) target_revision: Option<rift_protocol::revision::Revision>,
-    #[serde(with = "super::replay::codec::source_digest")]
-    pub(crate) source_digest: rift_core::FileDigest,
+    #[serde(with = "super::replay::codec::source_identity")]
+    pub(crate) source_identity: rift_core::FileDigest,
     pub(crate) callee_range: ByteRange,
     pub(crate) role: ReferenceRole,
     #[serde(with = "super::replay::codec::optional_symbol")]

@@ -1,25 +1,24 @@
 //! Revision-pinned facts for an explicitly selected package or runtime symbol.
 
-use rift_error::RiftError;
+use rift_error::{RiftError, errors};
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
-use rift_protocol::read::{ReadWarning, Symbol, SyntaxElement};
+use rift_protocol::read::{ReadWarning, Symbol};
 use rift_protocol::revision::Revision;
 use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult, SymbolUnavailableReason};
 use rift_search::sparql::{
     GraphDatasetBuilder, GraphFact, GraphQuery, RevisionIri, SymbolAddress, SymbolSelection,
+    SyntaxLocation,
 };
 
 use super::super::super::ResolvedWorkspace;
 use super::{RiftMcp, edges::coverage_failure, unavailable};
 
-const SOURCE_SYNTAX_PAGE_MAX: u64 = 100;
-
 pub(super) struct ExactFacts {
     revision: RevisionIri,
     symbol: Option<Box<Symbol>>,
     history: Option<rift_protocol::read::SymbolHistory>,
-    kinds: Vec<SyntaxElement>,
+    sources: Vec<crate::global::SelectedSource>,
     source: bool,
     warnings: Vec<ReadWarning>,
     pub(super) publication: rift_protocol::context::PublicationAgreement,
@@ -39,7 +38,7 @@ impl ExactFacts {
             revision: RevisionIri::parse(&revision.to_string())?,
             symbol: None,
             history: None,
-            kinds: Vec::new(),
+            sources: Vec::new(),
             source,
             warnings: Vec::new(),
             publication,
@@ -65,13 +64,19 @@ impl ExactFacts {
         if let Some(history) = &self.history {
             dataset.insert_history(history)?;
         }
-        for syntax_element in &self.kinds {
-            dataset.insert_declared_syntax_element(
-                id,
-                &self.revision,
-                syntax_element,
-                self.source,
-            )?;
+        for selected in &self.sources {
+            for span in &selected.spans {
+                dataset.insert_contribution_syntax(
+                    id,
+                    &self.revision,
+                    SyntaxLocation {
+                        unit: &span.unit,
+                        range: &span.range,
+                    },
+                    &selected.read,
+                    self.source,
+                )?;
+            }
         }
         Ok(())
     }
@@ -130,7 +135,7 @@ impl RiftMcp {
         let mut request = exact_request(&id, &revision, registry.clone());
         request.include.history = query.history_selection().is_some();
         if contributions.is_some() {
-            request.max_results = SOURCE_SYNTAX_PAGE_MAX;
+            request.max_results = rift_protocol::symbol_read::SYMBOL_MAX_RESULTS;
         }
         let answer = self.global.exact_symbol(&configuration, &request).await?;
         if answer
@@ -197,26 +202,35 @@ impl RiftMcp {
     ) -> Result<Option<SearchUnavailable>, RiftError> {
         let id = request.fqdn.clone();
         let revision = request.revision.clone().ok_or_else(coverage_failure)?;
-        request.max_results = SOURCE_SYNTAX_PAGE_MAX;
+        request.max_results = rift_protocol::symbol_read::SYMBOL_MAX_RESULTS;
         let client = self.global.client(configuration).await?;
         loop {
-            let page =
-                crate::global::source_syntax_page(&client, &selected, &mut result.publication)
-                    .await?;
-            if page.revision != revision || page.fqdn != id {
+            let ExactSymbolResult::Found {
+                symbol,
+                revision: answered,
+                pagination,
+                warnings,
+                ..
+            } = &selected
+            else {
+                return errors::server::read_unavailable()
+                    .operation("sources")
+                    .detail("symbol sources are unavailable")
+                    .fail();
+            };
+            if answered != &revision || symbol.fqdn.as_ref() != Some(&id) {
                 return Ok(Some(unavailable(SymbolUnavailableReason::ViewContext)));
             }
-            result.kinds.extend(
-                page.declarations
-                    .into_iter()
-                    .flat_map(|declaration| declaration.syntax),
-            );
-            for warning in page.warnings {
-                if !result.warnings.contains(&warning) {
-                    result.warnings.push(warning);
+            let sources =
+                crate::global::selected_sources(&client, &selected, &mut result.publication)
+                    .await?;
+            result.sources.extend(sources);
+            for warning in warnings {
+                if !result.warnings.contains(warning) {
+                    result.warnings.push(warning.clone());
                 }
             }
-            if request.page >= page.pagination.pages {
+            if request.page >= pagination.pages {
                 return Ok(None);
             }
             request.page += 1;

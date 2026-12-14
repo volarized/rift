@@ -336,7 +336,7 @@ async fn search_traversal_beside_a_change_refuses_capability_unavailable() -> Te
     let code = refusal_code(
         &client,
         &json!({
-            "change": {"base": "baseline"},
+            "change": {"from": {"revision": "baseline"}},
             "traversal": {"seed": captured_seed(&client, "beacon", "lib.rs").await?}
         }),
     )
@@ -1428,7 +1428,7 @@ async fn search_traversal_outgoing_from_a_seed_without_a_call_hierarchy_item_ref
     let code = refusal_code(
         &client,
         &json!({
-            "change": {"base": "baseline"},
+            "change": {"from": {"revision": "baseline"}},
             "traversal": {"seed": captured_seed(&client, "caller", "lib.rs").await?, "direction": "out"}
         }),
     )

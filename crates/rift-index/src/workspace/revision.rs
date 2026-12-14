@@ -365,7 +365,6 @@ pub(crate) struct BuildRead {
 struct PeerRead {
     index: Arc<WorkspaceIndex>,
     taken: Arc<AtomicUsize>,
-    equal: Arc<AtomicUsize>,
 }
 
 impl BuildRead {
@@ -388,7 +387,6 @@ impl BuildRead {
         self.peer = peer.map(|index| PeerRead {
             index,
             taken: Arc::default(),
-            equal: Arc::default(),
         });
         self
     }
@@ -398,43 +396,6 @@ impl BuildRead {
         self.peer
             .as_ref()
             .map_or(0, |peer| peer.taken.load(Ordering::Relaxed))
-    }
-
-    /// How many files these reads read and found equal, byte for byte, to the peer's.
-    pub(crate) fn equal_to_peer(&self) -> usize {
-        self.peer
-            .as_ref()
-            .map_or(0, |peer| peer.equal.load(Ordering::Relaxed))
-    }
-
-    /// The file at `path` under the peer's content key, when the `content` just read
-    /// equals, byte for byte, what the peer holds there with the same executable bit.
-    ///
-    /// This is the path of a file Git cannot prove by stat: an entry written in the same
-    /// second as the index, a file outside the index, or a repository whose checkouts key
-    /// by stat. The bytes are read and compared, and the file is parsed and analyzed only
-    /// when they differ. `record` is what this read saw, so a later capture compares the
-    /// file's own stat.
-    pub(crate) fn equal_in_peer(
-        &self,
-        path: &ProjectPath,
-        content: &str,
-        executable: bool,
-        record: ReadRecord,
-    ) -> Option<TextSourceFile> {
-        let peer = self.peer.as_ref()?;
-        let (held, digest) = peer.index.keyed_content(path, executable)?;
-        if held.as_str() != content {
-            return None;
-        }
-        peer.equal.fetch_add(1, Ordering::Relaxed);
-        Some(TextSourceFile::holding(
-            path.clone(),
-            held,
-            digest,
-            executable,
-            record,
-        ))
     }
 
     /// The file at `path`, with the content the peer holds there, when the open `file`
@@ -474,15 +435,18 @@ impl BuildRead {
         self.proof.clone()
     }
 
-    /// What reading `path` through `file` observed: `before` is the stat the open handle
-    /// reported before the read and `after` the one it reported after.
+    /// What reading `bytes` at `path` through `file` observed: `before` is the stat the
+    /// open handle reported before the read and `after` the one it reported after.
     ///
     /// A file whose stat moved during the read has no identity its bytes are known to
     /// match, so it keeps an unproven stat identity and the next capture reads it again.
+    /// A tracked file holds the blob its Git index entry stages when its stat proves it,
+    /// or else when its bytes are that blob's, so one tree state keys each tracked file
+    /// by its blob whichever build reads it. Every other file is keyed by its stat.
     pub(crate) fn record(
         &self,
         path: &ProjectPath,
-        file: &fs::File,
+        (file, bytes): (&fs::File, &[u8]),
         before: FileStat,
         after: FileStat,
     ) -> ReadRecord {
@@ -493,11 +457,18 @@ impl BuildRead {
                 proven: false,
             };
         }
-        if let Some(identity) = self
-            .git
-            .as_ref()
-            .and_then(|git| git.blob(path.as_str(), file))
-        {
+        let stat_proven = self
+            .proof
+            .boundary
+            .is_some_and(|boundary| boundary.proves_old_file(before));
+        let Some(git) = self.git.as_ref() else {
+            return ReadRecord {
+                identity: FileIdentity::Stat(before),
+                stat: before,
+                proven: stat_proven,
+            };
+        };
+        if let Some(identity) = git.blob(path.as_str(), file) {
             return ReadRecord {
                 identity,
                 stat: before,
@@ -505,12 +476,11 @@ impl BuildRead {
             };
         }
         ReadRecord {
-            identity: FileIdentity::Stat(before),
+            identity: git
+                .blob_of_content(path.as_str(), bytes)
+                .unwrap_or(FileIdentity::Stat(before)),
             stat: before,
-            proven: self
-                .proof
-                .boundary
-                .is_some_and(|boundary| boundary.proves_old_file(before)),
+            proven: stat_proven,
         }
     }
 }

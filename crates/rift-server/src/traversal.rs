@@ -12,7 +12,7 @@ use rift_protocol::identity::{SourceAddress, SourceTarget, SymbolFqdn};
 use rift_protocol::read::{
     Edge, EdgeKind, Extensions, GraphHop, HopDirection, MatchedField, SEARCH_TRAVERSAL_DEPTH_MAX,
     SEARCH_TRAVERSAL_DEPTH_MIN, SEARCH_TRAVERSAL_KINDS_MAX, SearchHit, SearchHitTarget,
-    SearchTraversal, SourceUnitId, SourceUnitSpan, TraversalDirection,
+    SearchTraversal, SourceUnitSpan, TraversalDirection,
 };
 use rift_protocol::symbol_read::SymbolUnavailableReason;
 use rift_provider::traversal::{self, FlowFilter, FlowReachLimits, ReachedStep};
@@ -262,7 +262,7 @@ fn unit_span(source: &SourceAddress) -> Option<SourceUnitSpan> {
         return None;
     };
     Some(SourceUnitSpan {
-        unit: SourceUnitId::project(path),
+        unit: SourceAddress::local_file(path.as_str()),
         range: range.clone(),
     })
 }

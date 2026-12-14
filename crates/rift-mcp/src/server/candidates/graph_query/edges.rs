@@ -522,7 +522,6 @@ impl AcquiredAdjacency {
         step: AdjacencyStep,
         frontier: &mut BTreeSet<SymbolFqdn>,
     ) -> Result<(), RiftError> {
-        self.partial |= page.groups.iter().any(|group| !group.complete);
         for group in &page.groups {
             let endpoints = group
                 .edges
@@ -1352,7 +1351,7 @@ fn captured_occurrence(edge: &rift_index::Edge) -> QueryOccurrence {
         target: SymbolFqdn::parse(edge.to().as_str()).expect("canonical symbol FQDN"),
         enclosing: Some(SymbolFqdn::parse(edge.from().as_str()).expect("canonical symbol FQDN")),
         source: rift_protocol::read::SourceUnitSpan {
-            unit: rift_protocol::read::SourceUnitId(binding.unit().to_string()),
+            unit: binding.unit().address(),
             range: rift_protocol::read::TextRange {
                 start: binding.range().start(),
                 end: binding.range().end(),

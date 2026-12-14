@@ -114,7 +114,7 @@ impl Routes {
         input: &ModulePlacementInput<'_>,
         context: (
             &Inventory<'_>,
-            &BTreeMap<&str, &str>,
+            &super::Originals<'_>,
             &BTreeMap<String, Vec<String>>,
         ),
         (configurations, crate_preludes): (
@@ -145,7 +145,11 @@ impl Routes {
                 return None;
             }
             let file = inventory.get(path.as_str())?;
-            if !originals.contains_key(path.as_str()) || !leaf(file, &configurations.file(&path)) {
+            if !originals
+                .get(path.as_str())
+                .is_some_and(|original| original.holds(file))
+                || !leaf(file, &configurations.file(&path))
+            {
                 return None;
             }
             let mut placed = Vec::new();
@@ -213,7 +217,7 @@ impl Routes {
 }
 
 fn leaf(file: &SelectedFile<'_>, configuration: &super::configuration::Configuration<'_>) -> bool {
-    if !source_is_valid(file.syntax)
+    if !source_is_valid(file)
         || file.syntax.has_errors()
         || file.syntax.left_out_declaration_count() != 0
         || file.syntax.static_facts().is_none()

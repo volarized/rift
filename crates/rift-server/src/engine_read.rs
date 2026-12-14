@@ -21,7 +21,7 @@ use rift_lsp::uri::TreeRoot;
 use rift_protocol::edge_read::QueryOccurrence;
 use rift_protocol::read::{
     EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, GraphHop, HopDirection,
-    Language, ReadWarning, SearchParams, SearchParamsTarget, SearchTraversal, SourceUnitId,
+    Language, ReadWarning, SearchParams, SearchParamsTarget, SearchTraversal, SourceAddress,
     SourceUnitSpan, Symbol, SymbolFqdn, TextRange, TraversalDirection,
 };
 use rift_syntax::SyntaxSymbol;
@@ -239,7 +239,7 @@ impl EngineReferences {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PackageDeclaration {
     pub(crate) symbol: Symbol,
-    pub(crate) unit: SourceUnitId,
+    pub(crate) unit: SourceAddress,
 }
 
 /// Whether this search can request references from a configured language engine.
@@ -929,7 +929,7 @@ fn map_callees(
 struct WalkCallSites<'source> {
     text: &'source str,
     index: Option<LineIndex<'source>>,
-    unit: SourceUnitId,
+    unit: SourceAddress,
     encoding: PositionEncoding,
     invalid: bool,
     targets: BTreeMap<(u64, u64), Option<SymbolFqdn>>,
@@ -940,7 +940,7 @@ impl<'source> WalkCallSites<'source> {
         Self {
             text: file.source(),
             index: None,
-            unit: crate::read::source_unit_id(file.path()),
+            unit: crate::read::file_id(file.path()),
             encoding,
             invalid: false,
             targets: BTreeMap::new(),
@@ -994,7 +994,7 @@ impl<'source> WalkCallSites<'source> {
                 .get(&(start, end))
                 .and_then(Option::as_ref)
                 .is_some_and(|target| target.as_str() == edge.to().as_str())
-                && span.unit().to_string() == self.unit.0
+                && span.unit().to_string() == self.unit.as_str()
             {
                 corroborated.insert(
                     SymbolFqdn::parse(edge.to().as_str()).expect("canonical symbol FQDN"),
@@ -1310,7 +1310,7 @@ async fn graph_calls_for_declaration(
             provider: slot.edge_provider(),
             trees: [slot.workspace_root(), reads.index().root()],
             source: file.source(),
-            unit: crate::read::source_unit_id(file.path()),
+            unit: crate::read::file_id(file.path()),
             direction,
             seed_contribution: Some(symbol_contribution(file, declaration.symbol)),
         },
@@ -1344,7 +1344,7 @@ pub fn captured_graph_calls(
 struct CallGraphSource<'source> {
     trees: [&'source std::path::Path; 2],
     source: &'source str,
-    unit: SourceUnitId,
+    unit: SourceAddress,
     direction: TraversalDirection,
     provider: EdgeProvider,
     seed_contribution: Option<SourceUnitSpan>,
@@ -1365,7 +1365,7 @@ fn map_graph_calls(
     let seed = SymbolFqdn::parse(identity.as_str()).expect("canonical symbol FQDN");
     let captured = held
         .unit
-        .project_path()
+        .local_path()
         .map(ProjectPath::new)
         .transpose()?
         .and_then(|path| reads.index().file(&path));
@@ -1391,11 +1391,7 @@ fn map_graph_calls(
                     result.complete = false;
                     continue;
                 };
-                (
-                    file.source(),
-                    crate::read::source_unit_id(file.path()),
-                    Some(file),
-                )
+                (file.source(), crate::read::file_id(file.path()), Some(file))
             }
             _ => {
                 result.complete = false;
@@ -1486,7 +1482,7 @@ fn push_reported_graph_call(
 /// Converts every provider location once.
 fn graph_call_site_spans(
     reads: &ReadService,
-    (source, unit, index): (&str, &SourceUnitId, &LineIndex),
+    (source, unit, index): (&str, &SourceAddress, &LineIndex),
     (encoding, ranges): (PositionEncoding, Vec<Range>),
     outgoing: Option<(&IndexedFile, &SymbolFqdn)>,
 ) -> Result<Vec<SourceUnitSpan>, RiftError> {
@@ -1614,7 +1610,7 @@ pub async fn installed_graph_calls(
     engines: &EnginePool,
     roots: &CalleeRoots,
     seed: &SymbolFqdn,
-    target: (&PackageCallee, &Language, &SourceUnitId, &str),
+    target: (&PackageCallee, &Language, &SourceAddress, &str),
     deadline: Instant,
 ) -> Result<GraphCalls, RiftError> {
     let (callee, language, unit, text) = target;
@@ -2107,7 +2103,7 @@ pub fn captured_graph_references(
         let Some(file) = reads
             .index()
             .file(&path)
-            .filter(|file| file.syntax().source_digest() == Some(&usage.digest))
+            .filter(|file| file.syntax().source_identity() == Some(&usage.digest))
         else {
             complete = false;
             continue;
@@ -2130,7 +2126,7 @@ pub fn captured_graph_references(
             target: target.clone(),
             enclosing,
             source: SourceUnitSpan {
-                unit: crate::read::source_unit_id(&path),
+                unit: crate::read::file_id(&path),
                 range: TextRange {
                     start: range.start,
                     end: range.end,
@@ -2238,7 +2234,7 @@ async fn engine_graph_references(
         edge_warnings.extend(mapped.edge_warnings);
         for occurrence in mapped.occurrences {
             let key = (
-                occurrence.source.unit.0.clone(),
+                occurrence.source.unit.to_string(),
                 occurrence.source.range.start,
                 occurrence.source.range.end,
             );
@@ -2331,7 +2327,7 @@ fn map_inventory_references_with_mapping(
                 target: target.clone(),
                 enclosing,
                 source: SourceUnitSpan {
-                    unit: crate::read::source_unit_id(file.path()),
+                    unit: crate::read::file_id(file.path()),
                     range: TextRange {
                         start: key.1,
                         end: key.2,
@@ -2622,7 +2618,7 @@ fn reference_caller(
     Ok(
         project_declaration_at(reads, &path, (at.range, at.encoding), "engine references")?.map(
             |(caller, range)| {
-                let unit = crate::read::source_unit_id(&path);
+                let unit = crate::read::file_id(&path);
                 (caller, SourceUnitSpan { unit, range })
             },
         ),
@@ -2736,7 +2732,7 @@ fn project_definition_at(
 
 fn symbol_contribution(file: &IndexedFile, symbol: &SyntaxSymbol) -> SourceUnitSpan {
     SourceUnitSpan {
-        unit: crate::read::source_unit_id(file.path()),
+        unit: crate::read::file_id(file.path()),
         range: TextRange {
             start: symbol.item_range.start,
             end: symbol.item_range.end,
@@ -3024,7 +3020,7 @@ mod tests {
             provider: EdgeProvider::Lsp,
             trees: [directory.path(), directory.path()],
             source,
-            unit: crate::read::source_unit_id(&ProjectPath::new("lib.rs")?),
+            unit: crate::read::file_id(&ProjectPath::new("lib.rs")?),
             direction: rift_protocol::read::TraversalDirection::Out,
         };
         let graph = super::map_graph_calls(&reads, &roots, &caller, report, &held)?;
@@ -3063,7 +3059,7 @@ mod tests {
             provider: rift_protocol::read::EdgeProvider::Engine,
             trees: [directory.path(), directory.path()],
             source,
-            unit: crate::read::source_unit_id(&ProjectPath::new("lib.rs")?),
+            unit: crate::read::file_id(&ProjectPath::new("lib.rs")?),
             direction: rift_protocol::read::TraversalDirection::Out,
         };
         let expected = u64::try_from(source.rfind("leaf()").ok_or("direct call")?)?;
@@ -3149,7 +3145,7 @@ pub fn unlocated() {}
         let reads = reads(root)?;
         let target = symbol(&reads, "leaf");
         let seed = rift_protocol::identity::SymbolFqdn::parse(target.as_str())?;
-        let unit = crate::read::source_unit_id(&ProjectPath::new("lib.rs")?);
+        let unit = crate::read::file_id(&ProjectPath::new("lib.rs")?);
         // Rust-analyzer groups a named closure into its enclosing function's call item.
         let nested_site = Range::new(Position::new(3, 22), Position::new(3, 26));
         let inner_site = Range::new(Position::new(8, 21), Position::new(8, 25));
@@ -3431,8 +3427,8 @@ pub fn unlocated() {}
             .package_declaration(&len)
             .ok_or("the edge's end is a package declaration")?;
         assert_eq!(
-            declaration.unit.0,
-            "rift://source/stdlib/cpython/~/builtins.pyi"
+            declaration.unit.to_string(),
+            "rift://source?namespace=stdlib&runtime=cpython&path=builtins.pyi"
         );
         assert_eq!(declaration.symbol.name, "len");
         assert_eq!(declaration.symbol.kind.0, "function", "the stored kind");
@@ -3534,7 +3530,7 @@ pub fn unlocated() {}
                 "traversal at a revision",
             ),
             (
-                json!({"change": {"base": "baseline"}}),
+                json!({"change": {"from": {"revision": "baseline"}}}),
                 errors::server::read_unsupported::SLUG,
                 "capability",
                 crate::search::CHANGE_TRAVERSAL_CAPABILITY,

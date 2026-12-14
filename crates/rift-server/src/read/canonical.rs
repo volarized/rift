@@ -160,12 +160,7 @@ impl LocalSymbolViewInput {
                 0,
                 reads.index.results_max(),
             )?;
-            let history = timelines.symbol_timeline(&reads.index, &bindings, id)?;
-            if !history.complete {
-                return errors::server::search_coverage_unavailable()
-                    .operation("graph history acquisition")
-                    .fail();
-            }
+            let history = timelines.symbol_timeline(&bindings, id)?;
             dataset.insert_history(&history)?;
         }
         check_graph_projection(cancellation, deadline)
@@ -240,7 +235,7 @@ impl LocalSymbolViewInput {
     /// Reads the exact bytes of a physical occurrence in this publication.
     #[must_use]
     pub fn occurrence_source(&self, source: &rift_protocol::read::SourceUnitSpan) -> Option<&str> {
-        let path = rift_core::ProjectPath::new(source.unit.project_path()?).ok()?;
+        let path = rift_core::ProjectPath::new(source.unit.local_path()?).ok()?;
         let start = usize::try_from(source.range.start).ok()?;
         let end = usize::try_from(source.range.end).ok()?;
         self.material.index.file(&path)?.source().get(start..end)
@@ -376,11 +371,12 @@ impl LocalSymbolViewInput {
         Ok(coverage)
     }
 
-    /// Projects the revision-pinned syntax read of each selected canonical declaration,
-    /// with the coverage [`Self::project_symbols`] reports for the selected symbols.
+    /// Projects the source syntax of each contribution of the selected canonical symbols, read
+    /// once per file from the bytes the served publication holds, with the coverage [`Self::project_symbols`]
+    /// reports for the selected symbols.
     ///
     /// # Errors
-    /// Returns a syntax read or graph admission refusal before completing the projection.
+    /// Returns a source read or graph admission refusal before completing the projection.
     pub fn project_syntax_elements(
         &self,
         reads: &ReadService,
@@ -389,10 +385,13 @@ impl LocalSymbolViewInput {
         cancellation: &rift_search::sparql::QueryCancellation,
         deadline: std::time::Instant,
     ) -> Result<InventoryCoverage, RiftError> {
-        use rift_search::sparql::{RevisionIri, SymbolAddress};
+        use rift_protocol::read::TextRange;
+        use rift_search::sparql::{RevisionIri, SymbolAddress, SyntaxLocation};
 
         let coverage = self.project_symbols(selection.symbols, dataset, cancellation, deadline)?;
-        for (id, symbol) in self.material.index.objects() {
+        let index = &self.material.index;
+        let revision = RevisionIri::parse(&reads.served_revision()?.to_string())?;
+        for (id, symbol) in index.objects() {
             check_graph_projection(cancellation, deadline)?;
             if !matches_symbol(
                 selection.symbols,
@@ -401,24 +400,39 @@ impl LocalSymbolViewInput {
             ) {
                 continue;
             }
-            let revision = RevisionIri::parse(&reads.served_revision()?.to_string())?;
             let batches = if rift_analysis::PackageAnalyzer::has_public_address(id) {
                 candidate_sources(reads, id, cancellation, deadline)?
             } else {
-                vec![file_scoped_sources(&self.material.index, id)?]
+                vec![file_scoped_sources(index, id)?]
             };
-            for sources in batches {
-                let mut remaining = rift_protocol::read::SOURCE_READ_BYTES_MAX;
-                for declaration in reads.selected_source_syntax(&sources, &mut remaining)? {
-                    check_graph_projection(cancellation, deadline)?;
-                    for syntax_element in declaration.syntax {
-                        dataset.insert_declared_syntax_element(
-                            id,
-                            &revision,
-                            &syntax_element,
-                            selection.source,
-                        )?;
-                    }
+            let mut files = BTreeMap::<rift_core::ProjectPath, Vec<TextRange>>::new();
+            for source in batches.into_iter().flatten() {
+                let range = source.range().cloned().ok_or_else(|| {
+                    material_error("source syntax", &"candidate source has no range")
+                })?;
+                files
+                    .entry(super::source_bytes::publication_path(&source)?)
+                    .or_default()
+                    .push(range);
+            }
+            for (path, ranges) in files {
+                check_graph_projection(cancellation, deadline)?;
+                let Some(covering) = ranges.iter().cloned().reduce(|covering, range| TextRange {
+                    start: covering.start.min(range.start),
+                    end: covering.end.max(range.end),
+                }) else {
+                    continue;
+                };
+                let read = reads.publication_source(&path, covering)?;
+                let unit = super::file_id(&path);
+                for range in &ranges {
+                    dataset.insert_contribution_syntax(
+                        id,
+                        &revision,
+                        SyntaxLocation { unit: &unit, range },
+                        &read,
+                        selection.source,
+                    )?;
                 }
             }
         }

@@ -72,7 +72,7 @@ fn open_candidates(revision: Option<Revision>) -> TestResult<SymbolCandidatesPar
 }
 
 #[test]
-fn singleton_contributions_match_the_full_declaration_directory() -> TestResult {
+fn file_declarations_match_the_full_declaration_directory() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("index.ts");
     let source = r#"
@@ -1505,8 +1505,7 @@ fn engine_call(
     key: &str,
 ) -> TestResult<rift_protocol::index::StoredEdge> {
     use rift_protocol::read::{
-        EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceUnitId,
-        SourceUnitSpan, TextRange,
+        EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceUnitSpan, TextRange,
     };
     let (start, end) = key.split_once('-').ok_or("range key")?;
     let unit = rift_core::SourceUnitId::for_project(&rift_core::ProjectPath::new("index.ts")?)?;
@@ -1516,7 +1515,7 @@ fn engine_call(
         kinds: vec![EdgeKind::Calls],
         to,
         occurrence: Some(SourceUnitSpan {
-            unit: SourceUnitId(unit.to_string()),
+            unit: unit.address(),
             range: TextRange {
                 start: start.parse()?,
                 end: end.parse()?,

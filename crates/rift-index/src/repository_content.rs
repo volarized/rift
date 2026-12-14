@@ -172,7 +172,7 @@ impl RepositoryContent {
                     .optional()
             })
             .ok()?;
-        let facts = SyntaxFacts::decode(source, context.0, &bytes?).ok()?;
+        let facts = SyntaxFacts::decode(source, digest, context.0, &bytes?).ok()?;
         (facts.language() == provider.language()
             && facts.origin() == rift_syntax::SyntaxOrigin::Provider)
             .then(|| Arc::new(facts))
@@ -520,6 +520,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
+                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )?

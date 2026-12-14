@@ -19,14 +19,8 @@ const SEPARATOR: &str = " | ";
 const HASH_CUT: usize = 8;
 /// Relative difference under which a score token states a score.
 const SCORE_TOLERANCE: f64 = 1e-6;
-/// Label of the history section of a complete history.
+/// Label of the history section.
 const HISTORY_LABEL: &str = "history:";
-/// Label of the history section of an incomplete history.
-const HISTORY_INCOMPLETE_LABEL: &str = "history (incomplete):";
-/// Line after the message of a cut commit.
-const MESSAGE_TRUNCATED_LINE: &str = "message truncated";
-/// Tail of the label of a cut path list.
-const PATHS_TRUNCATED_TAIL: &str = "+ paths | truncated";
 
 /// The tool whose answer the text states.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -584,7 +578,7 @@ fn commit_states(item: &Item<'_>, facts: &[&str], hit: &Value, at: &str) -> Resu
     commit_paths_states(item, commit, &at)
 }
 
-/// Checks the subject line, and the truncation line exactly when the message was cut.
+/// Checks the full subject line.
 fn commit_message_states(item: &Item<'_>, commit: &Value, at: &str) -> Result<(), String> {
     let message = text_at(commit, "/message").unwrap_or_default();
     let subject = visible(message.split('\n').next().unwrap_or_default());
@@ -594,18 +588,10 @@ fn commit_message_states(item: &Item<'_>, commit: &Value, at: &str) -> Result<()
             format!("no line equals the subject `{subject}`")
         })?;
     }
-    let cut = commit
-        .get("message_truncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    require(
-        item.has_line(MESSAGE_TRUNCATED_LINE) == cut,
-        &format!("{at}.message_truncated"),
-        || format!("`{MESSAGE_TRUNCATED_LINE}` must appear exactly when the flag is {cut}"),
-    )
+    Ok(())
 }
 
-/// Checks every path, and the cut label exactly when the paths were cut.
+/// Checks every changed path.
 fn commit_paths_states(item: &Item<'_>, commit: &Value, at: &str) -> Result<(), String> {
     let paths: Vec<&str> = commit
         .get("paths")
@@ -622,22 +608,7 @@ fn commit_paths_states(item: &Item<'_>, commit: &Value, at: &str) -> Result<(), 
             || format!("no line equals `{wanted}`"),
         )?;
     }
-    let cut = commit
-        .get("paths_truncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let label_written = item
-        .plain_lines()
-        .iter()
-        .any(|line| line.ends_with(PATHS_TRUNCATED_TAIL));
-    let label = format!("{}{PATHS_TRUNCATED_TAIL}", paths.len());
-    // The layout writes no paths block for an empty list, so a cut flag there states nothing.
-    let expected = cut && !paths.is_empty();
-    require(
-        label_written == expected && (!expected || item.has_line(&label)),
-        &format!("{at}.paths_truncated"),
-        || format!("`{label}` must appear exactly when the flag is {cut}"),
-    )
+    Ok(())
 }
 
 /// Checks one `symbols` hit against its lines.
@@ -663,22 +634,12 @@ fn symbol_hit(item: &Item<'_>, hit: &Value, at: &str) -> Result<(), String> {
     source_states(item, hit.get("source"), at)
 }
 
-/// Checks the history label, which says whether it is complete, and every edge.
+/// Checks the history label and every edge.
 fn history_states(item: &Item<'_>, history: &Value, at: &str) -> Result<(), String> {
-    let complete = history
-        .get("complete")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| format!("{at}.complete: must be a bool"))?;
-    let (label, other) = if complete {
-        (HISTORY_LABEL, HISTORY_INCOMPLETE_LABEL)
-    } else {
-        (HISTORY_INCOMPLETE_LABEL, HISTORY_LABEL)
-    };
-    require(
-        item.has_line(label) && !item.has_line(other),
-        &format!("{at}.complete"),
-        || format!("the section label must be `{label}` and not `{other}`"),
-    )?;
+    let label = HISTORY_LABEL;
+    require(item.has_line(label), at, || {
+        "history section is missing".to_owned()
+    })?;
     let lines = item.plain_lines();
     let entries: Vec<&str> = lines
         .iter()
@@ -699,7 +660,7 @@ fn history_states(item: &Item<'_>, history: &Value, at: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// Checks that an entry states the edge, and the cut commit and change of a commit edge or
+/// Checks that an entry states the edge, and the cut commit of a commit edge or
 /// the other symbol of a co-change.
 fn edge_states(entry: Option<&str>, edge: &Value, at: &str) -> Result<(), String> {
     let entry = entry.ok_or_else(|| format!("{at}: no entry line under the history label"))?;
@@ -710,7 +671,6 @@ fn edge_states(entry: Option<&str>, edge: &Value, at: &str) -> Result<(), String
         let commit = revision.rsplit('/').next().unwrap_or_default();
         wanted.push(("commit.revision", cut_hash(commit).to_owned()));
     }
-    wanted.extend(spaced("/change").map(|change| ("change", change)));
     wanted.extend(text_at(edge, "/symbol").map(|symbol| ("symbol", symbol.to_owned())));
     for (name, wanted) in wanted {
         require(
@@ -772,11 +732,11 @@ mod tests {
                         "commit": {
                             "revision": "9c1d4e7a1b2c3d4e5f60",
                             "message": "Bound comparisons\n\nA body line",
-                            "message_truncated": true,
+
                             "author": { "name": "Alice", "email": "alice@example.com" },
                             "timestamp": "2026-09-22T14:03:00+02:00",
                             "paths": ["a.rs", "b.rs"],
-                            "paths_truncated": true
+
                         }
                     }
                 },
@@ -831,12 +791,10 @@ mod tests {
 \t\tBound comparisons
 
 \t\tA body line
-\t\tmessage truncated
 
-\t\t2+ paths | truncated
+\t\t2 paths:
 \t\t\ta.rs
 \t\t\tb.rs
-\t\t\t...
 
 \tat rift://symbol/local/~/rust/@file/src/m.rs#main
 
@@ -853,7 +811,7 @@ mod tests {
 \t\t\t\t}
 ";
 
-    /// A `symbols` answer with an incomplete history and a source.
+    /// A `symbols` answer with history and a source.
     fn symbol_answer() -> Value {
         json!({
             "hits": [{
@@ -864,11 +822,10 @@ mod tests {
                 "source": "pub fn a() {}",
                 "history": {
                     "symbol": "rift://symbol/local/~/rust/@file/src/a.rs#a",
-                    "complete": false,
+
                     "edges": [
                         {
                             "edge": "changed_in",
-                            "change": "signature_changed",
                             "commit": {
                                 "revision": "rift://revision/git/1f2080e5aa00000000000000000000000000000a",
                                 "path": "src/a.rs",
@@ -905,8 +862,8 @@ mod tests {
 \tsrc/a.rs:3
 \trift://symbol/local/~/rust/@file/src/a.rs#a
 
-\thistory (incomplete):
-\t\t2026-08-21 | 1f2080e5 | changed in | signature changed | Alice <alice@example.com>
+\thistory:
+\t\t2026-08-21 | 1f2080e5 | changed in | Alice <alice@example.com>
 \t\t\tReturn an error
 \t\t2026-08-17 | 2b000000 | introduced in | Alice <alice@example.com>
 \t\tco changes | rift://symbol/local/~/rust/@file/src/b.rs#b | 2 commits
@@ -1701,13 +1658,13 @@ mod tests {
             &format!("{path}[0]"),
         )?;
         search_refusal(
-            "\t\t\t...\n\n\tat rift",
-            "\t\t\t...\n\t[3] x\n\n\tat rift",
+            "\t\t\tb.rs\n\n\tat rift",
+            "\t\t\tb.rs\n\t[3] x\n\n\tat rift",
             "[3]",
         )?;
         search_refusal(
-            "\t\t\t...\n\n\tat rift",
-            "\t\t\t...\n\tat rift",
+            "\t\t\tb.rs\n\n\tat rift",
+            "\t\t\tb.rs\n\tat rift",
             &format!("{path}[0]"),
         )
     }
@@ -1823,35 +1780,7 @@ mod tests {
     }
 
     #[test]
-    fn truncation_flags_state_their_lines_exactly() -> Result<(), String> {
-        let message = "$.results[1].hit.commit.message_truncated";
-        let paths = "$.results[1].hit.commit.paths_truncated";
-        search_refusal("\t\tmessage truncated\n", "", message)?;
-        search_refusal("2+ paths | truncated", "2 paths:", paths)?;
-        let clear = |pointer: &str| with(search_answer(), pointer, json!(false));
-        let failure = refused(
-            Tool::Search,
-            SEARCH_TEXT,
-            &clear("/results/1/hit/commit/message_truncated")?,
-        )?;
-        assert!(failure.contains(message), "{failure}");
-        let failure = refused(
-            Tool::Search,
-            SEARCH_TEXT,
-            &clear("/results/1/hit/commit/paths_truncated")?,
-        )?;
-        assert!(failure.contains(paths), "{failure}");
-        Ok(())
-    }
-
-    #[test]
     fn a_history_edge_without_its_entry_is_refused() -> Result<(), String> {
-        let text = edited(SYMBOL_TEXT, " | signature changed", " | signature_changed")?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(
-            failure.contains("$.hits[0].history.edges[0].change"),
-            "{failure}"
-        );
         let text = edited(SYMBOL_TEXT, "1f2080e5", "1f2080e")?;
         let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
         assert!(failure.contains("edges[0].commit.revision"), "{failure}");
@@ -1873,18 +1802,6 @@ mod tests {
     }
 
     #[test]
-    fn the_history_label_follows_the_complete_flag() -> Result<(), String> {
-        let text = edited(SYMBOL_TEXT, "history (incomplete):", "history:")?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("$.hits[0].history.complete"), "{failure}");
-        let complete = with(symbol_answer(), "/hits/0/history/complete", json!(true))?;
-        let failure = refused(Tool::SymbolLookup, SYMBOL_TEXT, &complete)?;
-        assert!(failure.contains("$.hits[0].history.complete"), "{failure}");
-        assert_eq!(text_states(Tool::SymbolLookup, &text, &complete), Ok(()));
-        Ok(())
-    }
-
-    #[test]
     fn a_documentation_and_file_hit_state_their_place() -> Result<(), String> {
         let answer = json!({
             "results": [
@@ -1902,7 +1819,7 @@ mod tests {
                     "matched_by": ["documentation"],
                     "source": "# Guide"
                 },
-                { "hit": { "target": "file", "size": 3 }, "unit": "rift://source/p/a.rs" }
+                { "hit": { "target": "file", "size": 3 }, "unit": "rift://source?namespace=local&path=a.rs" }
             ],
             "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 10}
         });
@@ -1912,7 +1829,7 @@ mod tests {
 \t\tdocs/g.md:7 | documentation
 \t\trift://symbol/local/~/rust/@file/a.rs#a
 \t\t# Guide
-\t[2] rift://source/p/a.rs
+\t[2] rift://source?namespace=local&path=a.rs
 ";
         assert_eq!(text_states(Tool::Search, text, &answer), Ok(()));
         let moved = edited(text, "docs/g.md:7", "docs/g.md:8")?;

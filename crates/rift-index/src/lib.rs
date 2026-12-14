@@ -54,7 +54,9 @@ pub use rift_analysis::documentation::{DocumentationCollection, documentation_co
 pub use rift_analysis::documentation::{
     DocumentationLayer, DocumentationProjection, DocumentationProjectionTarget,
 };
-pub use rift_analysis::{ArchiveMemberKind, ForceIncludeReach, PathMatcher, PathVerdict};
+pub use rift_analysis::{
+    ArchiveMemberKind, ForceIncludeReach, PathMatcher, PathVerdict, module_context_paths,
+};
 pub use rift_error::RiftError;
 pub use trigram_store::{PatternCandidate, PatternCandidates, TrigramBatch, UnindexedRows};
 pub use workspace::{

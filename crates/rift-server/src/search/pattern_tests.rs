@@ -470,7 +470,7 @@ fn refusals_name_the_field_and_the_bound() -> TestResult {
             rift_error::errors::server::read_invalid::SLUG,
         ),
         (
-            json!({"pattern": "TODO", "change": {"base": "main"}}),
+            json!({"pattern": "TODO", "change": {"from": {"revision": "main"}}}),
             "committed revisions",
             rift_error::errors::server::read_invalid::SLUG,
         ),
@@ -694,9 +694,12 @@ fn a_file_past_the_matches_bound_is_cut_and_warned_apart_from_the_result_bound()
         result.warnings,
         [ReadWarning::PatternMatchesTruncated {
             matches_per_file: 20,
-            files: vec![rift_protocol::read::SourceUnitId(
-                "rift://source/project/many.txt".to_owned()
-            )],
+            files: vec![
+                rift_protocol::read::SourceAddress::parse(
+                    "rift://source?namespace=local&path=many.txt"
+                )
+                .expect("source address")
+            ],
         }],
         "the cut is its own warning, never results_truncated"
     );
@@ -892,9 +895,10 @@ fn split_verifies_unparsed_text_and_names_it_only_where_selected() -> TestResult
     };
     assert_eq!(
         files,
-        &[rift_protocol::read::SourceUnitId(
-            "rift://source/project/huge.rs".to_owned()
-        )]
+        &[
+            rift_protocol::read::SourceAddress::parse("rift://source?namespace=local&path=huge.rs")
+                .expect("source address")
+        ]
     );
     assert!(detail.contains("max_file"), "{detail}");
     Ok(())

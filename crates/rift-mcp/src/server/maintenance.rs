@@ -14,8 +14,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{AssembleOptions, BlockingExecutor, RiftMcp, absolute_root};
 use crate::index_management::{
-    IndexCounts, IndexProgress, SyncMode, SyncResult, SyncWarning, SyncWarningKind,
-    accept_revisions, sync_warnings, unavailable,
+    IndexCounts, IndexProgress, SyncMode, SyncResult, SyncWarning, SyncWarningKind, sync_warnings,
+    unavailable,
 };
 use crate::validation::{
     IndexState, LexicalCommitState, LexicalLane, LexicalWrite, PublishedWorkspace,
@@ -180,7 +180,7 @@ pub(crate) async fn sync_workspace(
     storage: WorkspaceStorage,
     checkout: BuildCheckout,
     mode: SyncMode,
-    max_revisions: u64,
+
     progress: &(impl Fn(IndexProgress) + Sync),
 ) -> Result<(IndexCounts, u64, Vec<SyncWarning>), RiftError> {
     let mut assembled = RiftMcp::assemble_with_executor(
@@ -235,7 +235,7 @@ pub(crate) async fn sync_workspace(
                 assembled.context.validation.cancellation.clone(),
             ),
             (&lane, &index, &files),
-            (mode, max_revisions),
+            mode,
             None,
             (&pages, &report),
         )
@@ -269,8 +269,7 @@ fn start_writing(
 impl RiftMcp {
     /// Runs a sync in this serving process over the publication it serves: waits for its
     /// preparation, commits the publication's rows in `mode`, and catches the source text
-    /// index up. The history lane runs one pass bounded to `max_revisions` commits in total
-    /// alongside, and the answer names the selected revisions its store holds after it.
+    /// index up. The history lane fills every selected revision alongside.
     ///
     /// # Errors
     ///
@@ -284,10 +283,9 @@ impl RiftMcp {
     pub(crate) async fn sync_served(
         &self,
         mode: SyncMode,
-        max_revisions: u64,
+
         progress: &(impl Fn(IndexProgress) + Sync),
     ) -> Result<SyncResult, RiftError> {
-        accept_revisions(max_revisions)?;
         let root = self.root.clone();
         let _sync_lock =
             tokio::task::spawn_blocking(move || crate::index_management::claim_sync(&root))
@@ -304,11 +302,7 @@ impl RiftMcp {
             let index = self.search_index_handle();
             let history = async {
                 match &self.history {
-                    Some(history) => {
-                        history
-                            .sync_bounded(max_revisions, mode == SyncMode::Full)
-                            .await
-                    }
+                    Some(history) => history.sync(mode == SyncMode::Full).await,
                     None => Ok(0),
                 }
             };
@@ -317,7 +311,7 @@ impl RiftMcp {
                     &published,
                     (&self.blocking, cancellation),
                     (lane, &index, &files),
-                    (mode, max_revisions),
+                    mode,
                     Some(&*self.published),
                     (&pages, progress),
                 ),
@@ -422,12 +416,11 @@ async fn write_publication(
         &Arc<rift_search::SearchIndex>,
         &Arc<FileProgress>,
     ),
-    (mode, max_revisions): (SyncMode, u64),
+    mode: SyncMode,
     current: Option<&RwLock<IndexState>>,
     (pages, progress): (&PagesReport, &(impl Fn(IndexProgress) + Sync)),
 ) -> Result<(Arc<PublishedWorkspace>, Vec<SyncWarning>), RiftError> {
     let content_cache = blocking.content_cache();
-    let commits_max = usize::try_from(max_revisions).unwrap_or(usize::MAX);
     let visibility = published.configuration.source_visibility();
     let derivation = crate::validation::derivation_revision(
         &rift_analysis::analyzer_digest(),
@@ -445,7 +438,6 @@ async fn write_publication(
             move |token| {
                 seed_reads.seed_repository_generations(
                     &seed_visibility,
-                    commits_max,
                     &derivation,
                     &seed_cache,
                     (&seed_files, &|| token.is_cancelled()),
@@ -486,7 +478,6 @@ async fn write_publication(
                 content_cache.flush_repository()?;
                 reads.seed_repository_syntax(
                     &visibility,
-                    commits_max,
                     &content_cache,
                     (&syntax_files, &|| token.is_cancelled()),
                 )
@@ -535,7 +526,6 @@ async fn fill_history(
             rift_tracing::debug!(
                 component = "index",
                 operation = "index.history_fill",
-                commits = fill.commits,
                 paths = fill.paths,
                 unfilled = fill.unfilled.len(),
                 "retained commits took history rows"

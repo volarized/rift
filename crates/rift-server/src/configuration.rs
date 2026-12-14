@@ -383,6 +383,75 @@ fn accept_workspace(
     Ok(configuration)
 }
 
+/// Resolves local Source project, worktree and profile selectors under an accepted root.
+/// A linked worktree retains the selected project's repository-relative root.
+///
+/// # Errors
+/// Refuses unknown projects or profiles, unregistered Git worktrees and invalid configuration.
+pub fn local_source_root(
+    root: &Path,
+    selector: &rift_protocol::change::LocalState,
+) -> Result<
+    (
+        PathBuf,
+        rift_protocol::configuration::WorkspaceConfiguration,
+    ),
+    RiftError,
+> {
+    let unavailable = |path: &str| errors::server::read_source_unavailable().path(path).error();
+    let mut selected = root.to_path_buf();
+    let primary = crate::load_configuration(root)?;
+    if let Some(project) = selector
+        .project
+        .as_deref()
+        .filter(|project| *project != "local")
+    {
+        let path = primary
+            .projects
+            .get(project)
+            .ok_or_else(|| unavailable(project))?;
+        selected = root.join(path);
+    }
+    if let Some(worktree) = selector
+        .worktree
+        .as_deref()
+        .filter(|worktree| *worktree != "local")
+    {
+        selected = selected
+            .canonicalize()
+            .map_err(|_| unavailable(&selected.to_string_lossy()))?;
+        let worktree = Path::new(worktree)
+            .canonicalize()
+            .map_err(|_| unavailable(worktree))?;
+        selected = if worktree == selected {
+            worktree
+        } else {
+            let repository = rift_history::Repository::open(&selected)?;
+            if !repository.worktree_roots()?.contains(&worktree) {
+                return Err(unavailable(&worktree.to_string_lossy()));
+            }
+            let relative = repository
+                .root()
+                .strip_prefix(repository.worktree_root())
+                .map_err(|_| unavailable(&worktree.to_string_lossy()))?;
+            worktree.join(relative)
+        };
+    }
+    let mut configuration = crate::load_configuration(&selected)?;
+    if let Some(profile) = &selector.profile {
+        selected = crate::profile_roots(&selected, &configuration)?
+            .remove(profile)
+            .ok_or_else(|| unavailable(profile))?;
+        configuration = configuration
+            .for_profile(profile)
+            .ok_or_else(|| unavailable(profile))?;
+    }
+    let selected = selected
+        .canonicalize()
+        .map_err(|_| unavailable(&selected.to_string_lossy()))?;
+    Ok((selected, configuration))
+}
+
 #[cfg(test)]
 mod tests {
     /// Accepts one document with no variable overriding it.
@@ -546,7 +615,6 @@ max_concurrent = 2
 
 [providers.history]
 enabled = true
-max_revisions = 500
 
 [search.ranking]
 identifier_weight = 0.3

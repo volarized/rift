@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use rift_core::line::{line_of, line_starts, lines_inclusive};
 use rift_protocol::documentation::{
-    DocumentationBlock, DocumentationBlockKind, DocumentationCoverage, DocumentationDigest,
-    DocumentationFieldsOmitted, DocumentationHeading, DocumentationIndex, DocumentationLink,
-    DocumentationLinkResolution, DocumentationReference, DocumentationReferenceCandidate,
-    DocumentationSourceFormat, DocumentationStage, DocumentationUnresolvedReason,
-    DocumentationWarning, DocumentationWarningKind, NotebookCellKind,
+    DocumentationBlock, DocumentationBlockKind, DocumentationDigest, DocumentationFieldsOmitted,
+    DocumentationHeading, DocumentationIndex, DocumentationLink, DocumentationLinkResolution,
+    DocumentationReference, DocumentationReferenceCandidate, DocumentationSourceFormat,
+    DocumentationStage, DocumentationUnresolvedReason, DocumentationWarning,
+    DocumentationWarningKind, NotebookCellKind,
 };
 use rift_protocol::read::TextRange;
 use rift_syntax::{
@@ -60,28 +60,7 @@ pub fn collect_documentation_incremental(
         .collect::<Vec<_>>();
     let resolution_cache = resolve_collected(previous, declarations, &records, &mut output)?;
     let collection = build_collection(sources, records, output, cache, resolution_cache)?;
-    record_fields_omitted(previous, &collection);
     Ok(collection)
-}
-
-/// Records how many fields the collection left out, when that differs from the prior build.
-fn record_fields_omitted(
-    previous: Option<&DocumentationCollection>,
-    collection: &DocumentationCollection,
-) {
-    let omitted = collection.index().coverage.fields_omitted;
-    let before = previous
-        .map(|previous| previous.index().coverage.fields_omitted)
-        .unwrap_or_default();
-    if omitted == before {
-        return;
-    }
-    rift_tracing::warn!(
-        component = "documentation",
-        operation = "documentation.fields_omitted",
-        omitted_range = omitted.omitted_range,
-        "documentation fields left out of their sources"
-    );
 }
 
 // Limit the heap used by validated partitions independently of collected facts.
@@ -203,11 +182,15 @@ fn build_collection(
     cache: ExtractionCache,
     resolution_cache: Option<super::resolution::ResolutionCache>,
 ) -> Result<DocumentationCollection, RiftError> {
-    let selected = u32::try_from(sources.sources().len()).map_err(|_| {
-        errors::analysis::documentation_limit_exceeded()
-            .field("sources")
-            .error()
-    })?;
+    if output.omitted > 0 || output.fields_omitted.omitted_range > 0 {
+        rift_tracing::warn!(
+            component = "documentation",
+            operation = "documentation.fields_omitted",
+            omitted = output.omitted,
+            omitted_range = output.fields_omitted.omitted_range,
+            "documentation fields left out of their sources"
+        );
+    }
     DocumentationCollection::new(DocumentationIndex {
         documentation_revision: super::documentation_revision(),
         selection_digest: sources.selection_digest().clone(),
@@ -216,12 +199,6 @@ fn build_collection(
         links: output.links,
         references: output.references,
         unresolved_references: output.unresolved_references,
-        coverage: DocumentationCoverage {
-            selected,
-            parsed: selected - output.omitted,
-            omitted: output.omitted,
-            fields_omitted: output.fields_omitted,
-        },
         warnings: output.warnings,
     })
     .map(|collection| {
@@ -388,7 +365,14 @@ mod attachment_tests {
         let path = rift_core::ProjectPath::new("lib.rs").expect("source path");
         let text = "/// Compass documentation.\npub struct Compass;\npub struct Needle;\n";
         let syntax = RustSyntaxProvider::default()
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("Rust syntax");
         let sources = DocumentationSourceSet::new(vec![
             input("lib.rs", text)
@@ -467,7 +451,11 @@ mod attachment_tests {
         let document = rift_syntax::registry::provider_for_language(&language)
             .expect("Rust provider")
             .analyze(
-                rift_syntax::SyntaxSource { path: &path, text },
+                rift_syntax::SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                },
                 rift_syntax::SyntaxLimits::default(),
             )
             .expect("original syntax facts");
@@ -503,7 +491,7 @@ mod attachment_tests {
         );
         assert!(attached_identity(&attached, symbol).is_none());
         assert_eq!(
-            document.source_digest(),
+            document.source_identity(),
             Some(&rift_core::FileDigest::of(text.as_bytes()))
         );
     }
@@ -850,6 +838,7 @@ fn markdown_facts(input: &DocumentationInput<'_>) -> Result<Arc<SyntaxFacts>, Ri
             SyntaxSource {
                 path: &path,
                 text: input.text(),
+                identity: super::input::source_identity(input.source()),
             },
             rift_syntax::SyntaxLimits::default(),
         )

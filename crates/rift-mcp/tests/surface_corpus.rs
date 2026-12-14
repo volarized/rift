@@ -16,6 +16,7 @@ retry = { attempts = 2, delay = \"1ms\", delay_limit = \"1ms\" }\n";
 /// advertised tool behavior worth proving.
 pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
     let mut requests = vec![
+        ("change", json!({"from":{"revision":"HEAD"},"to":{}})),
         ("symbols", json!({ "name": "beacon_one" })),
         ("search", json!({ "query": "beacon", "max_results": 1 })),
         ("search", json!({ "query": "beacon", "include": {} })),
@@ -451,20 +452,20 @@ fn change_search_corpus() -> Vec<(&'static str, Value)> {
         (
             "search",
             json!({
-                "change": { "base": "baseline", "head": "HEAD" },
+                "change": { "from": {"revision": "baseline"}, "to": {"revision": "HEAD"} },
                 "include": {"source": true}
             }),
         ),
         (
             "search",
             json!({
-                "change": { "base": "baseline", "head": { "kind": "working_tree" } },
+                "change": { "from": {"revision": "baseline"}, "to": {} },
                 "include": {"source": true}
             }),
         ),
         (
             "search",
-            json!({ "change": { "base": "HEAD~1", "head": "HEAD" } }),
+            json!({ "change": { "from": {"revision": "HEAD~1"}, "to": {"revision": "HEAD"} } }),
         ),
     ]
 }

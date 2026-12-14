@@ -2,6 +2,19 @@
 
 Generated from the served tool surface.
 
+## change
+
+Compares two independently selected local repository states. Each side carries Source
+selectors. Results retain before and after identities and stored contribution bindings.
+The server records missing source evidence in its operator logs.
+
+Parameters:
+
+- `from` - State before the change; omitted selectors use Source defaults.
+- `to` - State after the change; omitted selectors use Source defaults.
+- `max_results` - Results per page, at most 10,000.
+- `page` - The 1-based page to show from the full comparison.
+
 ## edges
 
 Reads each candidate's edges at each public `fqdn`, in request order. `source` and
@@ -61,8 +74,9 @@ In `SERVICE :search`, `:paths "src/**"` selects one include glob, equivalent to
 `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
 `exclude` lists for several globs.
 A query answers from the facts the selected analyses established, and `page` and
-`max_results` page every row of the answer. A query that outlasts its deadline fails
-and returns no rows. The server records coverage gaps in its logs.
+`max_results` page every row of the answer. A read that finds no answer reports
+`no_results_found`. A query that outlasts its deadline fails and returns no rows. The
+server records missing source evidence in its operator logs.
 
 Parameters:
 

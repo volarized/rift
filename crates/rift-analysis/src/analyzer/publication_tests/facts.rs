@@ -1,8 +1,8 @@
-//! A publication states which fact kinds it covers, and its facts agree with that coverage.
+//! Published producer facts retain their coordinates, order and producer.
 
 use rift_protocol::index::PackageOccurrence;
 use rift_protocol::index::StoredEdge;
-use rift_protocol::producer::{FactCoverage, FactKind, FactProducer};
+use rift_protocol::producer::FactProducer;
 use serde_json::json;
 
 use super::publication;
@@ -49,13 +49,6 @@ fn edge(from: &str, producer: Option<FactProducer>) -> StoredEdge {
     edge
 }
 
-fn cover(publication: &mut PackagePublication, kind: FactKind) {
-    publication.coverage[0].facts.push(FactCoverage {
-        kind,
-        producer: Some(producer()),
-    });
-}
-
 /// Inserts a producer occurrence among the already recorded static evidence.
 fn add_producer_occurrence(publication: &mut PackagePublication) {
     let added = occurrence(publication, 64, 68);
@@ -95,15 +88,10 @@ fn built_in_publication_covers_its_edges_and_no_occurrences() {
         &["click"],
     );
     publication.validate_facts().expect("built-in facts agree");
-    for coverage in &publication.coverage {
-        assert!(coverage.covers(FactKind::Edges, None));
-        assert!(!coverage.covers(FactKind::Occurrences, None));
-        assert!(!coverage.covers(FactKind::Edges, Some(&producer())));
-    }
+
     assert!(publication.occurrences.is_empty());
     let wire = serde_json::to_value(&publication).expect("serialize");
     assert!(wire.get("occurrences").is_none(), "no occurrences, no key");
-    assert_eq!(wire["coverage"][0]["facts"], json!([{"kind": "edges"}]));
 }
 
 #[test]
@@ -122,17 +110,13 @@ fn built_in_publication_covers_the_exact_parameter_read() {
     let start = u64::try_from(source.rfind("value").expect("authored read")).expect("offset");
     assert_eq!(read.range.start, start);
     assert_eq!(read.range.end, start + 5);
-    assert!(publication.coverage[0].covers(FactKind::Occurrences, None));
-    assert!(!publication.coverage[0].covers(FactKind::Occurrences, Some(&producer())));
 }
 
 #[test]
-fn producer_facts_survive_a_round_trip_once_their_coverage_names_them() {
+fn producer_facts_survive_a_round_trip() {
     let mut publication = click();
     add_producer_occurrence(&mut publication);
     publication.edges.push(edge(ECHO, Some(producer())));
-    cover(&mut publication, FactKind::Occurrences);
-    cover(&mut publication, FactKind::Edges);
     publication.validate_facts().expect("covered facts agree");
     let wire = serde_json::to_string(&publication).expect("serialize");
     let read: PackagePublication = serde_json::from_str(&wire).expect("deserialize");
@@ -144,30 +128,18 @@ fn producer_facts_survive_a_round_trip_once_their_coverage_names_them() {
 }
 
 #[test]
-fn uncovered_producer_facts_are_refused() {
-    let mut occurrences = click();
-    add_producer_occurrence(&mut occurrences);
-    assert!(
-        refusal(&occurrences).contains("field occurrences, violation uncovered"),
-        "{}",
-        refusal(&occurrences)
-    );
-    let mut edges = click();
-    edges.edges.push(edge(ECHO, Some(producer())));
-    assert!(refusal(&edges).contains("field edges, violation uncovered"));
-    let mut malformed = serde_json::to_value(edge(ECHO, None)).expect("stored edge wire");
-    malformed["from"] = serde_json::json!("rift://symbol/");
-    assert!(serde_json::from_value::<rift_protocol::index::StoredEdge>(malformed).is_err());
-}
-
-#[test]
 fn occurrences_outside_their_units_or_order_are_refused() {
-    let mut publication = click();
-    cover(&mut publication, FactKind::Occurrences);
+    let publication = click();
     let length = u64::try_from(publication.units[0].source.len()).expect("length");
     let cases: [(OccurrenceChange, &str); 2] = [
         (
-            |occurrence, _| occurrence.unit.0.push_str(".missing"),
+            |occurrence, _| {
+                occurrence.unit = rift_protocol::read::SourceAddress::parse(&format!(
+                    "{}.missing",
+                    occurrence.unit
+                ))
+                .expect("source address");
+            },
             "field occurrences.unit, violation unit",
         ),
         (
@@ -192,12 +164,4 @@ fn occurrences_outside_their_units_or_order_are_refused() {
     let mut repeated = publication;
     repeated.occurrences = vec![occurrence(&repeated, 0, 3), occurrence(&repeated, 0, 3)];
     assert!(refusal(&repeated).contains("violation order"));
-}
-
-#[test]
-fn a_repeated_coverage_entry_is_refused() {
-    let mut publication = click();
-    cover(&mut publication, FactKind::Occurrences);
-    cover(&mut publication, FactKind::Occurrences);
-    assert!(refusal(&publication).contains("field coverage.facts, violation duplicate"));
 }
