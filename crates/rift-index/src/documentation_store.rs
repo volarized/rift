@@ -647,16 +647,9 @@ mod tests {
     }
 
     #[test]
-    fn metadata_cleanup_accepts_configured_sources_past_default_and_refuses_past_ceiling() {
-        let mut configuration = rift_protocol::configuration::WorkspaceConfiguration::default();
-        let past_default = rift_protocol::documentation::DOCUMENTATION_SOURCES_MAX + 1;
-        configuration.documentation.max_sources = past_default;
-        assert_eq!(configuration.validate(), Ok(()));
-        for count in [
-            0,
-            past_default as usize,
-            DOCUMENTATION_SOURCES_CEILING as usize,
-        ] {
+    fn metadata_cleanup_validates_stored_source_count() {
+        let past_default = 100_001_usize;
+        for count in [0, past_default, DOCUMENTATION_SOURCES_CEILING as usize] {
             assert!(
                 validate_stored_source_count(count).is_ok(),
                 "{count} stored sources"
@@ -1270,7 +1263,7 @@ mod tests {
     ) -> Result<Vec<ReferenceRow>, Box<dyn std::error::Error>> {
         let mut connection = database.connection().await?;
         let mut rows: Vec<_> = DocumentationReferenceRecord::all()
-            .limit(rift_protocol::documentation::DOCUMENTATION_REFERENCES_MAX as usize + 1)
+            .limit(250_001)
             .exec(&mut connection)
             .await?
             .into_iter()

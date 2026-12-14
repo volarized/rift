@@ -6,18 +6,14 @@ use std::sync::Arc;
 use std::sync::Weak;
 
 use rift_core::{ProjectPath, SourceUnitId};
+use rift_protocol::documentation::NOTEBOOK_CELL_ID_BYTES_MAX;
 use rift_protocol::documentation::{
-    DOCUMENTATION_LICENSE_FILES_MAX, NOTEBOOK_CELL_ID_BYTES_MAX, NOTEBOOK_SOURCE_RANGES_MAX,
-};
-use rift_protocol::documentation::{
-    DOCUMENTATION_SOURCE_BYTES_CEILING, DOCUMENTATION_SOURCES_MAX, DOCUMENTATION_TEXT_BYTES_MAX,
     DocumentationContentIdentity, DocumentationDigest, DocumentationSelectionReason,
     DocumentationSource, DocumentationSourceFormat, DocumentationSourceIdentity,
     NotebookCellIdentity,
 };
 use rift_protocol::read::{Language, SourceKind, SourceLocationKind};
 
-use super::DocumentationLimits;
 use super::identity::{canonical_digest, content_digest, is_digest};
 use rift_error::{RiftError, errors};
 
@@ -50,7 +46,6 @@ pub struct DocumentationInput<'source> {
     #[cfg(feature = "collector")]
     syntax: Option<Arc<rift_syntax::SyntaxFacts>>,
     chunks: Arc<[rift_protocol::documentation::DocumentationChunk]>,
-    limits: DocumentationLimits,
     #[cfg(feature = "collector")]
     receipt: Option<SourceReceipt>,
 }
@@ -65,24 +60,6 @@ impl<'source> DocumentationInput<'source> {
     ///
     /// Returns a typed refusal for invalid identities, origins, formats, digests, or bounds.
     pub fn new(source: DocumentationSource, text: &'source str) -> Result<Self, RiftError> {
-        Self::with_limits(source, text, &DocumentationLimits::default())
-    }
-
-    /// Validates source facts against exact bytes under accepted collection bounds.
-    ///
-    /// # Errors
-    ///
-    /// Returns a registered error for invalid source facts or a source past its bound.
-    pub fn with_limits(
-        source: DocumentationSource,
-        text: &'source str,
-        limits: &DocumentationLimits,
-    ) -> Result<Self, RiftError> {
-        if text.len() as u64 > limits.source_bytes_max() {
-            return errors::analysis::documentation_limit_exceeded()
-                .field("source_bytes")
-                .fail();
-        }
         validate_source(&source, text)?;
         Ok(Self {
             source,
@@ -90,15 +67,9 @@ impl<'source> DocumentationInput<'source> {
             #[cfg(feature = "collector")]
             syntax: None,
             chunks: Arc::from([]),
-            limits: *limits,
             #[cfg(feature = "collector")]
             receipt: None,
         })
-    }
-
-    #[cfg(feature = "collector")]
-    pub(super) const fn limits(&self) -> DocumentationLimits {
-        self.limits
     }
 
     /// Returns the accepted source facts.
@@ -161,11 +132,6 @@ impl<'source> DocumentationInput<'source> {
         mut self,
         chunks: Vec<rift_protocol::documentation::DocumentationChunk>,
     ) -> Result<Self, RiftError> {
-        if chunks.len() > self.limits.blocks_max as usize {
-            return errors::analysis::documentation_limit_exceeded()
-                .field("chunks")
-                .fail();
-        }
         let mut end = 0;
         let mut identities = BTreeSet::new();
         for chunk in &chunks {
@@ -242,7 +208,6 @@ impl<'source> DocumentationInput<'source> {
                 chunks: Arc::clone(&self.chunks),
                 syntax: self.syntax.as_ref().map(Arc::downgrade),
                 receipt,
-                limits: self.limits,
             },
             bytes,
         ))
@@ -262,7 +227,6 @@ pub(super) struct PreparedInput {
     chunks: Arc<[rift_protocol::documentation::DocumentationChunk]>,
     syntax: Option<Weak<rift_syntax::SyntaxFacts>>,
     receipt: SourceReceipt,
-    limits: DocumentationLimits,
 }
 
 #[cfg(feature = "collector")]
@@ -274,11 +238,9 @@ impl PreparedInput {
         syntax: Option<&Arc<rift_syntax::SyntaxFacts>>,
         format: DocumentationSourceFormat,
         chunk_bytes: usize,
-        limits: DocumentationLimits,
     ) -> Option<DocumentationInput<'source>> {
         if source.format != format
             || self.receipt.chunk_bytes != chunk_bytes
-            || self.limits != limits
             || !std::ptr::eq(self.receipt.text.as_ptr(), Arc::as_ptr(text))
         {
             return None;
@@ -293,7 +255,6 @@ impl PreparedInput {
             chunks: Arc::clone(&self.chunks),
             text: text.as_str(),
             syntax: syntax.cloned(),
-            limits,
             receipt: Some(self.receipt.clone()),
         })
     }
@@ -337,73 +298,21 @@ fn syntax_matches_source(
 pub struct DocumentationSourceSet<'source> {
     sources: Vec<DocumentationInput<'source>>,
     selection_digest: DocumentationDigest,
-    #[cfg(feature = "collector")]
-    limits: DocumentationLimits,
-}
-
-/// Validates one aggregate count of selected documentation sources.
-///
-/// # Errors
-///
-/// Returns [`RiftError`] when the count exceeds [`DOCUMENTATION_SOURCES_MAX`].
-pub fn check_documentation_source_count(count: usize) -> Result<(), RiftError> {
-    if count > DOCUMENTATION_SOURCES_MAX as usize {
-        errors::analysis::documentation_limit_exceeded()
-            .field("sources")
-            .fail()
-    } else {
-        Ok(())
-    }
 }
 
 impl<'source> DocumentationSourceSet<'source> {
     /// Validates aggregate bounds and rejects duplicate source identities.
     ///
-    /// Work is O(n log n) for at most `DOCUMENTATION_SOURCES_MAX` sources.
+    /// Work is O(n log n) in the number of selected sources.
     /// Empty source sets are accepted.
     ///
     /// # Errors
     ///
     /// Returns a typed refusal for duplicate identities or aggregate bounds.
-    pub fn new(sources: Vec<DocumentationInput<'source>>) -> Result<Self, RiftError> {
-        Self::with_limits(sources, &DocumentationLimits::default())
-    }
-
-    /// Validates selected sources under one accepted collection policy.
-    ///
-    /// # Errors
-    ///
-    /// Returns a registered error for duplicate sources or accepted bounds exceeded.
-    pub fn with_limits(
-        mut sources: Vec<DocumentationInput<'source>>,
-        limits: &DocumentationLimits,
-    ) -> Result<Self, RiftError> {
-        limits.check_source_count(sources.len())?;
-        for source in &mut sources {
-            if source.chunks.len() > limits.blocks_max as usize {
-                return errors::analysis::documentation_limit_exceeded()
-                    .field("chunks")
-                    .fail();
-            }
-            if source.text.len() as u64 > limits.source_bytes_max() {
-                return errors::analysis::documentation_limit_exceeded()
-                    .field("source_bytes")
-                    .fail();
-            }
-            source.limits = *limits;
-        }
+    pub fn new(mut sources: Vec<DocumentationInput<'source>>) -> Result<Self, RiftError> {
         sources.sort_by(|left, right| left.source.identity.cmp(&right.source.identity));
-        let mut bytes = 0_u64;
         let mut previous = None;
         for source in &sources {
-            bytes = bytes
-                .checked_add(source.source.byte_length)
-                .filter(|total| *total <= limits.total_bytes_max())
-                .ok_or_else(|| {
-                    errors::analysis::documentation_limit_exceeded()
-                        .field("source_bytes")
-                        .error()
-                })?;
             if previous == Some(&source.source.identity) {
                 return errors::analysis::documentation_duplicate_source()
                     .field("identity")
@@ -416,14 +325,7 @@ impl<'source> DocumentationSourceSet<'source> {
         Ok(Self {
             sources,
             selection_digest,
-            #[cfg(feature = "collector")]
-            limits: *limits,
         })
-    }
-
-    #[cfg(feature = "collector")]
-    pub(super) const fn limits(&self) -> DocumentationLimits {
-        self.limits
     }
 
     /// Returns selected sources in canonical identity order.
@@ -441,13 +343,9 @@ impl<'source> DocumentationSourceSet<'source> {
 
 fn validate_source(source: &DocumentationSource, text: &str) -> Result<(), RiftError> {
     validate_source_metadata(source)?;
-    let size_accepted = text.len() <= DOCUMENTATION_SOURCE_BYTES_CEILING as usize;
     let length_matches = source.byte_length == text.len() as u64;
     let digest_matches = source.content_digest == content_digest(text.as_bytes());
     match () {
-        () if !size_accepted => errors::analysis::documentation_limit_exceeded()
-            .field("source_bytes")
-            .fail(),
         () if !length_matches => errors::analysis::documentation_range_invalid()
             .field("byte_length")
             .fail(),
@@ -464,11 +362,6 @@ pub(super) fn validate_source_metadata(source: &DocumentationSource) -> Result<(
     validate_format(source)?;
     validate_selection(source)?;
     validate_license(source)?;
-    if source.byte_length > u64::from(DOCUMENTATION_SOURCE_BYTES_CEILING) {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("source_bytes")
-            .fail();
-    }
     if !is_digest(&source.revision) || !is_digest(&source.content_digest) {
         return errors::analysis::documentation_digest_mismatch()
             .field("source.digest")
@@ -705,11 +598,6 @@ pub(super) fn source_file_path(source: &DocumentationSource) -> Result<ProjectPa
 }
 
 fn validate_physical_ranges(source: &DocumentationSource) -> Result<(), RiftError> {
-    if source.physical_ranges.len() > NOTEBOOK_SOURCE_RANGES_MAX as usize {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("physical_ranges")
-            .fail();
-    }
     if source.identity.cell.is_none() && !source.physical_ranges.is_empty() {
         return errors::analysis::documentation_notebook_invalid()
             .field("physical_ranges")
@@ -719,8 +607,7 @@ fn validate_physical_ranges(source: &DocumentationSource) -> Result<(), RiftErro
     for range in &source.physical_ranges {
         let ordered = range.start >= previous_end;
         let nonempty = range.end > range.start;
-        let bounded = range.end <= u64::from(DOCUMENTATION_SOURCE_BYTES_CEILING);
-        if !ordered || !nonempty || !bounded {
+        if !ordered || !nonempty {
             return errors::analysis::documentation_range_invalid()
                 .field("physical_ranges")
                 .fail();
@@ -738,13 +625,6 @@ fn validate_license(source: &DocumentationSource) -> Result<(), RiftError> {
     if expression.is_some_and(|text| text.trim().is_empty()) {
         return errors::analysis::documentation_format_invalid()
             .field("license.expression")
-            .fail();
-    }
-    let within_bytes =
-        expression.is_none_or(|text| text.len() <= DOCUMENTATION_TEXT_BYTES_MAX as usize);
-    if !within_bytes || license.files.len() > DOCUMENTATION_LICENSE_FILES_MAX as usize {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("license")
             .fail();
     }
     let mut paths = BTreeSet::new();
@@ -882,28 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn test_source_byte_bound_accepts_exact_and_refuses_one_over() {
-        let bound = rift_protocol::documentation::DOCUMENTATION_SOURCE_BYTES_MAX as usize;
-        let exact = "a".repeat(bound);
-        assert!(DocumentationInput::new(source("README.md", &exact), &exact).is_ok());
-        let over = "a".repeat(bound + 1);
-        assert_eq!(
-            violation(source("README.md", &over), &over),
-            DocumentationViolation::LimitExceeded
-        );
-    }
-
-    #[test]
-    fn test_actual_text_bound_and_source_origin_must_match_identity() {
-        let bound = rift_protocol::documentation::DOCUMENTATION_SOURCE_BYTES_MAX as usize;
-        let over = "a".repeat(bound + 1);
-        let mut record = source("README.md", &over);
-        record.byte_length = u64::try_from(bound).expect("source bound fits u64");
-        assert_eq!(
-            violation(record, &over),
-            DocumentationViolation::LimitExceeded
-        );
-
+    fn test_source_origin_must_match_identity() {
         let mut project = source("README.md", "text");
         project.origin.location = Some(SourceLocationKind::Dependency);
         project.origin.package = Some(PackageIdentity {
@@ -1170,172 +1029,26 @@ mod tests {
     }
 
     #[test]
-    fn test_source_metadata_bounds_and_selection_are_enforced() {
+    fn source_selection_and_metadata_are_validated() {
         let mut record = source("README.md", "a");
         record.language = Some(rift_protocol::read::Language {
             name: "not a language".to_owned(),
             dialect: None,
         });
         assert_eq!(violation(record, "a"), DocumentationViolation::Format);
-
         let mut record = source("README.md", "a");
         record.selection = DocumentationSelectionReason::PackageArchive;
         assert_eq!(violation(record, "a"), DocumentationViolation::Origin);
-
         let mut record = source("README.md", "a");
         record.physical_ranges.push(TextRange { start: 1, end: 2 });
         assert_eq!(violation(record, "a"), DocumentationViolation::Notebook);
-
-        let mut record = source("README.md", "a");
-        record.license = Some(DocumentationLicense {
-            expression: Some(
-                "x".repeat(rift_protocol::documentation::DOCUMENTATION_TEXT_BYTES_MAX as usize + 1),
-            ),
-            files: Vec::new(),
-        });
-        assert_eq!(
-            violation(record, "a"),
-            DocumentationViolation::LimitExceeded
-        );
-
-        let mut record = source("README.md", "a");
-        record.license = Some(DocumentationLicense {
-            expression: None,
-            files: vec![
-                DocumentationLicenseFile {
-                    path: ProjectPath("LICENSE".to_owned()),
-                    digest: content_digest(b"license"),
-                };
-                rift_protocol::documentation::DOCUMENTATION_LICENSE_FILES_MAX as usize + 1
-            ],
-        });
-        assert_eq!(
-            violation(record, "a"),
-            DocumentationViolation::LimitExceeded
-        );
     }
 
     #[test]
-    fn test_baseline_chunk_count_bound_is_enforced_before_partition_check() {
-        let text = "a";
-        let chunks = vec![
-            rift_protocol::documentation::DocumentationChunk {
-                identity: "README.md#0".to_owned(),
-                range: TextRange { start: 0, end: 1 },
-            };
-            rift_protocol::documentation::DOCUMENTATION_BLOCKS_MAX as usize + 1
-        ];
-        let error = DocumentationInput::new(source("README.md", text), text)
-            .expect("source")
-            .with_chunks(chunks)
-            .expect_err("chunk count bound");
-        assert_eq!(
-            crate::documentation::failure::context_value(&error, "field").as_deref(),
-            Some("chunks")
-        );
-    }
-
-    #[test]
-    fn test_source_set_revalidates_chunks_and_bytes_under_narrower_limits() {
-        use crate::documentation::DocumentationLimits;
-        use rift_protocol::configuration::ByteSize;
-        use rift_protocol::documentation::{DocumentationChunk, DocumentationConfiguration};
-
-        let text = "body";
-        let configuration = DocumentationConfiguration {
-            max_blocks: 2,
-            max_file: ByteSize::from_bytes(4),
-            ..DocumentationConfiguration::default()
-        };
-        let limits = DocumentationLimits::from_configuration(&configuration).expect("input bounds");
-        let input = DocumentationInput::with_limits(source("guide.md", text), text, &limits)
-            .expect("accepted source")
-            .with_chunks(vec![
-                DocumentationChunk {
-                    identity: "guide.md#0".to_owned(),
-                    range: TextRange { start: 0, end: 2 },
-                },
-                DocumentationChunk {
-                    identity: "guide.md#1".to_owned(),
-                    range: TextRange { start: 2, end: 4 },
-                },
-            ])
-            .expect("exact chunk bound");
-        assert!(DocumentationSourceSet::with_limits(vec![input.clone()], &limits).is_ok());
-
-        for (configuration, field) in [
-            (
-                DocumentationConfiguration {
-                    max_blocks: 1,
-                    ..configuration.clone()
-                },
-                "chunks",
-            ),
-            (
-                DocumentationConfiguration {
-                    max_file: ByteSize::from_bytes(3),
-                    ..configuration
-                },
-                "source_bytes",
-            ),
-        ] {
-            let limits = DocumentationLimits::from_configuration(&configuration)
-                .expect("narrower collection bounds");
-            let error = DocumentationSourceSet::with_limits(vec![input.clone()], &limits)
-                .expect_err("input exceeds selected collection bound");
-            assert_eq!(
-                error.slug().as_str(),
-                "rift.analysis.documentation_limit_exceeded"
-            );
-            assert_eq!(
-                crate::documentation::failure::context_value(&error, "field").as_deref(),
-                Some(field),
-            );
-        }
-        let defaults = DocumentationSourceSet::new(vec![input]).expect("default collection bounds");
-        assert_eq!(defaults.sources().len(), 1);
-        assert_eq!(defaults.sources()[0].chunks.len(), 2);
-    }
-
-    #[test]
-    fn test_source_set_total_bytes_and_notebook_range_bounds_are_enforced() {
-        let text =
-            "a".repeat(rift_protocol::documentation::DOCUMENTATION_SOURCE_BYTES_MAX as usize);
-        let source_count = usize::try_from(
-            rift_protocol::documentation::DOCUMENTATION_TOTAL_BYTES_MAX
-                / u64::from(rift_protocol::documentation::DOCUMENTATION_SOURCE_BYTES_MAX),
-        )
-        .expect("source count")
-            + 1;
-        let sources = (0..source_count)
-            .map(|index| {
-                let mut source = source(&format!("docs/{index:03}.md"), &text);
-                source.byte_length = text.len() as u64;
-                DocumentationInput::new(source, &text)
-                    .expect("source bytes within per-source bound")
-            })
-            .collect();
-        let error = DocumentationSourceSet::new(sources).expect_err("total byte bound");
-        assert_eq!(
-            crate::documentation::failure::context_value(&error, "field").as_deref(),
-            Some("source_bytes")
-        );
-
-        let mut notebook = source("guide.ipynb", "a");
-        notebook.format = DocumentationSourceFormat::Notebook;
-        notebook.media_type = "application/x-ipynb+json".to_owned();
-        notebook.identity.cell = Some(NotebookCell {
-            identity: NotebookCellIdentity::Indexed { index: 0 },
-            kind: NotebookCellKind::Markdown,
-        });
-        notebook.physical_ranges =
-            vec![
-                TextRange { start: 0, end: 1 };
-                rift_protocol::documentation::NOTEBOOK_SOURCE_RANGES_MAX as usize + 1
-            ];
-        assert_eq!(
-            violation(notebook, "a"),
-            DocumentationViolation::LimitExceeded
-        );
+    fn large_source_keeps_exact_bytes() {
+        let text = "a".repeat((4 << 20) + 1);
+        let input = DocumentationInput::new(source("guide.md", &text), &text).expect("source");
+        let set = DocumentationSourceSet::new(vec![input]).expect("source set");
+        assert_eq!(set.sources()[0].text(), text);
     }
 }

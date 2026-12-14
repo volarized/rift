@@ -63,7 +63,6 @@ pub struct ExactPackageLimits {
     retained_source: Option<RetainedSourceLimits>,
     publication: Option<rift_protocol::configuration::PackageConfiguration>,
     edges_max: Option<usize>,
-    documentation: Option<crate::documentation::DocumentationLimits>,
     #[cfg(feature = "collector")]
     declarations_max: Option<u32>,
     #[cfg(feature = "collector")]
@@ -80,7 +79,6 @@ impl ExactPackageLimits {
             retained_source: None,
             publication: None,
             edges_max: None,
-            documentation: None,
             #[cfg(feature = "collector")]
             declarations_max: None,
             #[cfg(feature = "collector")]
@@ -189,12 +187,8 @@ impl ExactPackageLimits {
             .map_err(|violation| rift_core::configuration_violation_error(&violation))?;
         let source = &configuration.source;
         let syntax = SyntaxLimits::from_configuration(&configuration.providers.syntax)?;
-        let documentation = crate::documentation::DocumentationLimits::from_configuration(
-            &configuration.documentation,
-        )?;
         Self::new(source.files as u32, source.workspace_size.bytes())
             .with_syntax(syntax)
-            .with_documentation(documentation)
             .with_declarations(source.declarations as u32)?
             .with_edges(source.edges as usize)?
             .with_publication(configuration.package)
@@ -260,20 +254,6 @@ impl ExactPackageLimits {
             usize::try_from(rift_protocol::source::SOURCE_EDGES_DEFAULT)
                 .expect("default edge count fits usize")
         })
-    }
-
-    /// Applies accepted documentation collection bounds.
-    #[must_use]
-    pub fn with_documentation(self, limits: crate::documentation::DocumentationLimits) -> Self {
-        Self {
-            documentation: Some(limits),
-            ..self
-        }
-    }
-
-    #[cfg(feature = "collector")]
-    pub(crate) fn documentation(self) -> crate::documentation::DocumentationLimits {
-        self.documentation.unwrap_or_default()
     }
 
     /// Syntax bounds every source parses under: the caller's, or the default bounds.

@@ -2,41 +2,25 @@
 //! addresses its own source bytes.
 
 use rift_protocol::documentation::{
-    DocumentationBlock, DocumentationConfiguration, DocumentationFieldsOmitted, DocumentationLink,
-    DocumentationLinkResolution, DocumentationWarningKind,
+    DocumentationBlock, DocumentationLink, DocumentationLinkResolution, DocumentationWarningKind,
 };
 use rift_protocol::read::TextRange;
 
 use super::collect_tests::input;
-use super::{
-    DocumentationCollection, DocumentationLimits, DocumentationSourceSet, collect_documentation,
-    collect_documentation_incremental,
-};
+use super::{DocumentationCollection, DocumentationSourceSet, collect_documentation};
 
-fn collect(
-    sources: &[(&str, &str)],
-    configuration: &DocumentationConfiguration,
-) -> DocumentationCollection {
-    let limits = DocumentationLimits::from_configuration(configuration).expect("accepted bounds");
+fn collect(sources: &[(&str, &str)]) -> DocumentationCollection {
     let inputs = sources
         .iter()
         .map(|(path, text)| input(path, text))
         .collect();
-    let set = DocumentationSourceSet::with_limits(inputs, &limits).expect("source set");
+    let set = DocumentationSourceSet::new(inputs).expect("source set");
     collect_documentation(&set, &[])
         .unwrap_or_else(|error| panic!("one field refused the publication of {sources:?}: {error}"))
 }
 
 fn collect_one(path: &str, text: &str) -> DocumentationCollection {
-    collect(&[(path, text)], &DocumentationConfiguration::default())
-}
-
-fn lowered_bounds() -> DocumentationConfiguration {
-    DocumentationConfiguration {
-        max_text: rift_protocol::configuration::ByteSize::from_bytes(6),
-        max_heading_depth: 2,
-        ..DocumentationConfiguration::default()
-    }
+    collect(&[(path, text)])
 }
 
 fn exact<'text>(text: &'text str, range: &TextRange) -> &'text str {
@@ -198,20 +182,17 @@ fn rst_links_and_targets_at_a_crlf_line_end_resolve_as_at_a_lf_line_end() {
 }
 
 #[test]
-fn a_destination_past_the_text_bound_leaves_out_one_counted_link() {
+fn long_destinations_and_reference_spellings_are_collected() {
     let image = format!("data:image/png;base64,{}", "A".repeat(4_096));
     let badge = format!("# Guide\n\n![badge]({image}) and [kept](other.md).\n");
     let target = format!("See long_ and kept_.\n\n.. _long: {image}\n.. _kept: other.rst\n");
     let code = format!("`{}` and `kept`\n", "x".repeat(4_097));
-    let collection = collect(
-        &[
-            ("badge.md", badge.as_str()),
-            ("code.md", code.as_str()),
-            ("other.md", "Other.\n"),
-            ("target.rst", target.as_str()),
-        ],
-        &DocumentationConfiguration::default(),
-    );
+    let collection = collect(&[
+        ("badge.md", badge.as_str()),
+        ("code.md", code.as_str()),
+        ("other.md", "Other.\n"),
+        ("target.rst", target.as_str()),
+    ]);
     let index = collection.index();
     assert_eq!(index.coverage.selected, 4);
     assert_eq!(index.coverage.omitted, 0);
@@ -222,19 +203,21 @@ fn a_destination_past_the_text_bound_leaves_out_one_counted_link() {
         .collect();
     assert!(authored.contains(&"other.md"), "{authored:?}");
     assert!(authored.contains(&"other.rst"), "{authored:?}");
-    assert!(!authored.contains(&image.as_str()));
+    assert_eq!(authored.iter().filter(|value| **value == image).count(), 2);
     let candidates: Vec<_> = index
         .unresolved_references
         .iter()
         .map(|candidate| candidate.authored.as_str())
         .collect();
-    assert_eq!(candidates, ["kept"]);
-    let warnings: Vec<_> = index
-        .warnings
-        .iter()
-        .map(|warning| (warning.kind, warning.count))
-        .collect();
-    assert_eq!(warnings, [(DocumentationWarningKind::LimitExceeded, 1); 3]);
+    assert_eq!(
+        candidates
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        ["kept".to_owned(), "x".repeat(4_097)]
+            .iter()
+            .map(String::as_str)
+            .collect()
+    );
 }
 
 #[test]
@@ -256,9 +239,9 @@ fn a_blank_rst_title_is_left_out_of_the_heading_path() {
 }
 
 #[test]
-fn a_heading_past_the_depth_bound_is_left_out_once_per_source() {
+fn every_heading_depth_is_collected() {
     let text = "# A\n\n## B\n\n### C\n\nOne.\n\nTwo.\n";
-    let collection = collect(&[("guide.md", text)], &lowered_bounds());
+    let collection = collect(&[("guide.md", text)]);
     let deepest = collection
         .index()
         .blocks
@@ -266,12 +249,8 @@ fn a_heading_past_the_depth_bound_is_left_out_once_per_source() {
         .flat_map(|block| &block.heading_path)
         .map(|heading| heading.level)
         .max();
-    assert_eq!(deepest, Some(2));
+    assert_eq!(deepest, Some(3));
     assert!(block_texts(&collection, text).contains(&"Two.\n"));
-    assert_eq!(
-        warning_count(&collection, DocumentationWarningKind::LimitExceeded),
-        1
-    );
 }
 
 #[test]
@@ -322,92 +301,6 @@ fn every_link_after_many_literal_blocks_names_its_own_prose() {
     }
     let named: std::collections::BTreeSet<_> = index.links.iter().map(|link| &link.block).collect();
     assert_eq!(named.len(), LITERALS + 1);
-}
-
-#[test]
-fn every_source_keeps_its_warning_and_the_count_of_left_out_fields() {
-    const SOURCES: u64 = 300;
-    let long = "x".repeat(4_097);
-    let text = format!("[kept](other.md) ![badge]({long}) `{long}`\n");
-    let paths: Vec<_> = (0..SOURCES)
-        .map(|ordinal| format!("{ordinal:03}.md"))
-        .collect();
-    let sources: Vec<_> = paths
-        .iter()
-        .map(|path| (path.as_str(), text.as_str()))
-        .collect();
-    let configuration = DocumentationConfiguration::default();
-    let collection = collect(&sources, &configuration);
-    let index = collection.index();
-    assert_eq!(index.warnings.len() as u64, SOURCES);
-    assert_eq!(
-        index.coverage.fields_omitted,
-        DocumentationFieldsOmitted {
-            limit_exceeded: 2 * SOURCES,
-            omitted_range: 0,
-        }
-    );
-    assert_eq!(index.coverage.omitted, 0);
-    assert_eq!(index.links.len() as u64, SOURCES);
-
-    let limits = DocumentationLimits::from_configuration(&configuration).expect("accepted bounds");
-    let inputs = sources
-        .iter()
-        .map(|(path, text)| input(path, text))
-        .collect();
-    let set = DocumentationSourceSet::with_limits(inputs, &limits).expect("source set");
-    let next = collect_documentation_incremental(Some(&collection), &set, &[])
-        .expect("incremental collection");
-    assert_eq!(next.index(), index);
-}
-
-#[test]
-fn left_out_fields_are_counted_apart_by_reason() {
-    let long = "x".repeat(4_097);
-    let markdown = format!("# {long}\n\n[a]({long})\n");
-    let collection = collect(
-        &[
-            ("guide.md", markdown.as_str()),
-            ("guide.rst", "\u{2028}\n-\n\nBody.\n"),
-            ("plain.md", "Plain.\n"),
-        ],
-        &DocumentationConfiguration::default(),
-    );
-    assert_eq!(
-        collection.index().coverage.fields_omitted,
-        DocumentationFieldsOmitted {
-            limit_exceeded: 2,
-            omitted_range: 1,
-        }
-    );
-}
-
-#[test]
-fn a_collection_records_its_left_out_fields_once_while_their_count_stays() {
-    let long = format!("[a]({})\n", "x".repeat(4_097));
-    let set = || DocumentationSourceSet::new(vec![input("guide.md", &long)]).expect("source set");
-    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
-        .capture("warn")
-        .install()
-        .expect("recorder");
-    // Another thread reaches the record first, as a parallel collection can.
-    std::thread::scope(|scope| {
-        scope
-            .spawn(|| collect_documentation(&set(), &[]).map(drop))
-            .join()
-            .expect("the other thread ends")
-            .expect("the other thread's collection");
-    });
-    let first = collect_documentation(&set(), &[]).expect("first collection");
-    collect_documentation_incremental(Some(&first), &set(), &[]).expect("unchanged collection");
-    let records = drain.queued_records();
-    assert_eq!(records.len(), 1, "{records:#?}");
-    assert_eq!(records[0].component(), "documentation");
-    assert_eq!(records[0].operation(), "documentation.fields_omitted");
-    let fields: serde_json::Value =
-        serde_json::from_str(records[0].fields()).expect("record fields");
-    assert_eq!(fields["limit_exceeded"], "1");
-    assert_eq!(fields["omitted_range"], "0");
 }
 
 /// Pieces that open, close, continue, and interrupt reStructuredText and Markdown blocks.
@@ -519,20 +412,11 @@ impl Sequence {
 
 #[test]
 fn generated_sources_publish_fields_that_address_their_bytes() {
-    let default = DocumentationConfiguration::default();
-    let lowered = lowered_bounds();
     let mut sequence = Sequence(88_172_645_463_325_252);
     for ordinal in 0..GENERATED_SOURCES {
         let path = ["guide.rst", "guide.md", "guide.mdx"][ordinal % 3];
         let text = sequence.text();
-        let collection = collect(&[(path, &text)], &default);
+        let collection = collect(&[(path, &text)]);
         assert_fields_address_source(&collection, path, &text);
-        let bounded = collect(&[(path, &text)], &lowered);
-        assert_fields_address_source(&bounded, path, &text);
-        assert_eq!(
-            block_texts(&bounded, &text),
-            block_texts(&collection, &text),
-            "a lowered field bound lost a block of {text:?}"
-        );
     }
 }

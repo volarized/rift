@@ -21,11 +21,6 @@ const STRING_KIND: &str = "string";
 const KEY_FIELD: &str = "key";
 const VALUE_FIELD: &str = "value";
 
-#[cfg(test)]
-const SOURCE_ELEMENTS_MAX: usize = 250_000;
-#[cfg(test)]
-const SOURCE_DEPTH_MAX: usize = 512;
-
 #[derive(Debug)]
 struct JsonKinds {
     document: u16,
@@ -151,49 +146,22 @@ struct SelectedCell<'tree> {
 ///
 /// Tree-sitter owns notebook structure and original token spans. Each selected
 /// JSON string is decoded independently; source arrays concatenate without
-/// inserted separators. Input bytes, syntax elements, depth, and retained source
-/// ranges stay within declared bounds.
+/// inserted separators.
 ///
 /// # Errors
 ///
 /// Returns a typed refusal for malformed JSON, unsupported notebook shape, or
-/// a source, syntax, depth, or range bound.
+/// an invalid source range.
 pub fn decode_notebook(
     source: &str,
     notebook_identity: &DocumentationContentIdentity,
 ) -> Result<NotebookContent, RiftError> {
-    decode_notebook_with_limits(
-        source,
-        notebook_identity,
-        &super::DocumentationLimits::default(),
-    )
-}
-
-/// Decodes selected notebook cell sources within accepted documentation bounds.
-///
-/// # Errors
-///
-/// Returns a typed refusal for malformed JSON, unsupported notebook shape, or a bound.
-pub fn decode_notebook_with_limits(
-    source: &str,
-    notebook_identity: &DocumentationContentIdentity,
-    limits: &super::DocumentationLimits,
-) -> Result<NotebookContent, RiftError> {
-    validate_input(source, notebook_identity, limits)?;
-    let tree = parse_tree(source, limits)?;
+    validate_input(notebook_identity)?;
+    let tree = parse_tree(source)?;
     decode_tree(tree.root_node(), source)
 }
 
-fn validate_input(
-    source: &str,
-    notebook_identity: &DocumentationContentIdentity,
-    limits: &super::DocumentationLimits,
-) -> Result<(), RiftError> {
-    if source.len() as u64 > limits.source_bytes_max {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("notebook.source_bytes")
-            .fail();
-    }
+fn validate_input(notebook_identity: &DocumentationContentIdentity) -> Result<(), RiftError> {
     if notebook_identity.cell.is_some() {
         return errors::analysis::documentation_notebook_invalid()
             .field("notebook.identity")
@@ -202,7 +170,7 @@ fn validate_input(
     Ok(())
 }
 
-fn parse_tree(source: &str, limits: &super::DocumentationLimits) -> Result<Tree, RiftError> {
+fn parse_tree(source: &str) -> Result<Tree, RiftError> {
     let kinds = json_kinds();
     let mut parser = Parser::new();
     let grammar: Grammar = tree_sitter_json::LANGUAGE.into();
@@ -217,7 +185,6 @@ fn parse_tree(source: &str, limits: &super::DocumentationLimits) -> Result<Tree,
             .error()
     })?;
     let root = tree.root_node();
-    validate_tree(root, limits)?;
     if root.has_error() || root.kind_id() != kinds.document {
         return errors::analysis::documentation_notebook_invalid()
             .field("notebook.json")
@@ -306,35 +273,6 @@ fn decode_cell(
             .then(|| language.cloned())
             .flatten(),
     })
-}
-
-fn validate_tree(root: Node<'_>, limits: &super::DocumentationLimits) -> Result<(), RiftError> {
-    let mut pending = vec![(root, 0_usize)];
-    let mut syntax_elements_seen = 0_usize;
-    let mut cursor = root.walk();
-    while let Some((syntax_element, depth)) = pending.pop() {
-        syntax_elements_seen = syntax_elements_seen.checked_add(1).ok_or_else(|| {
-            errors::analysis::documentation_limit_exceeded()
-                .field("notebook.syntax_elements")
-                .error()
-        })?;
-        if syntax_elements_seen > limits.syntax_elements_max as usize {
-            return errors::analysis::documentation_limit_exceeded()
-                .field("notebook.syntax_elements")
-                .fail();
-        }
-        if depth > limits.depth_max as usize {
-            return errors::analysis::documentation_limit_exceeded()
-                .field("notebook.depth")
-                .fail();
-        }
-        pending.extend(
-            syntax_element
-                .children(&mut cursor)
-                .map(|child| (child, depth + 1)),
-        );
-    }
-    Ok(())
 }
 
 fn selected_cells<'tree>(
@@ -580,8 +518,7 @@ mod tests {
     };
     use rift_protocol::read::ProjectPath;
 
-    use super::{NotebookCellContent, SOURCE_DEPTH_MAX, SOURCE_ELEMENTS_MAX, decode_notebook};
-    use rift_protocol::documentation::DOCUMENTATION_SOURCE_BYTES_MAX;
+    use super::{NotebookCellContent, decode_notebook};
 
     fn notebook_identity() -> DocumentationContentIdentity {
         DocumentationContentIdentity {
@@ -744,11 +681,7 @@ mod tests {
             r#"{"cells":[{"cell_type":"markdown","source":"kept"},{"cell_type":"code","source":"text","id":"\uD800"}]}"#,
             r#"{"cells":[{"cell_type":"markdown","source":"kept"}],"metadata":{"language_info":{"name":"\uD800"}}}"#,
         ] {
-            super::parse_tree(
-                source,
-                &crate::documentation::DocumentationLimits::default(),
-            )
-            .expect("lexical JSON parser accepts the escape");
+            super::parse_tree(source).expect("lexical JSON parser accepts the escape");
             assert_notebook_refusal(source, "notebook.string");
         }
         let paired = decode_notebook(
@@ -787,7 +720,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_top_level_field_and_excessive_depth_are_refused() {
+    fn duplicate_top_level_field_is_refused() {
         let duplicate = r#"{"cells":[],"cells":[],"metadata":{}}"#;
         let duplicate_error =
             decode_notebook(duplicate, &notebook_identity()).expect_err("duplicate cells field");
@@ -795,47 +728,10 @@ mod tests {
             crate::documentation::failure::context_value(&duplicate_error, "field").as_deref(),
             Some("notebook.duplicate_field")
         );
-
-        let nested = format!(
-            "{{\"cells\":[],\"metadata\":{{}},\"extra\":{}0{}}}",
-            "[".repeat(SOURCE_DEPTH_MAX + 1),
-            "]".repeat(SOURCE_DEPTH_MAX + 1),
-        );
-        let depth_error = decode_notebook(&nested, &notebook_identity()).expect_err("depth bound");
-        assert_eq!(
-            crate::documentation::failure::context_value(&depth_error, "field").as_deref(),
-            Some("notebook.depth")
-        );
     }
 
     #[test]
-    fn excessive_json_syntax_element_count_is_refused_before_cell_selection() {
-        let cell_count = SOURCE_ELEMENTS_MAX / 4 + 1;
-        let raw_cell = r#"{"cell_type":"raw"}"#;
-        let cells = std::iter::repeat_n(raw_cell, cell_count)
-            .collect::<Vec<_>>()
-            .join(",");
-        let source = format!("{{\"cells\":[{cells}],\"metadata\":{{}}}}");
-        assert!(source.len() < DOCUMENTATION_SOURCE_BYTES_MAX as usize);
-
-        let error =
-            decode_notebook(&source, &notebook_identity()).expect_err("syntax element bound");
-        assert_eq!(
-            crate::documentation::failure::context_value(&error, "field").as_deref(),
-            Some("notebook.syntax_elements")
-        );
-    }
-
-    #[test]
-    fn input_bounds_and_invalid_cell_ids_use_safe_fallbacks() {
-        let too_large = " ".repeat(DOCUMENTATION_SOURCE_BYTES_MAX as usize + 1);
-        let error = decode_notebook(&too_large, &notebook_identity())
-            .expect_err("source byte bound is enforced before parsing");
-        assert_eq!(
-            crate::documentation::failure::context_value(&error, "field").as_deref(),
-            Some("notebook.source_bytes")
-        );
-
+    fn input_identity_and_invalid_cell_ids_use_safe_fallbacks() {
         let mut with_cell_identity = notebook_identity();
         with_cell_identity.cell = Some(rift_protocol::documentation::NotebookCell {
             identity: NotebookCellIdentity::Indexed { index: 0 },

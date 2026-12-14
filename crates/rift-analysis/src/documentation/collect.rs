@@ -26,12 +26,12 @@ use rift_error::{RiftError, errors};
 /// Collects metadata without acquiring bytes or retaining another text copy.
 ///
 /// Existing Markdown syntax is reused when supplied. A caller without syntax facts lets
-/// this pass own the one Markdown parse. Sources, blocks, links, and references have
-/// protocol bounds; ordered range lookups avoid comparing every block with every chunk.
+/// this pass own the one Markdown parse. Ordered range lookups avoid comparing every
+/// block with every chunk.
 ///
 /// # Errors
 ///
-/// Refuses malformed source facts, invalid parser ranges, or output exceeding a bound.
+/// Refuses malformed source facts or invalid parser ranges.
 pub fn collect_documentation(
     sources: &DocumentationSourceSet<'_>,
     declarations: &[DocumentationDeclaration<'_>],
@@ -42,11 +42,10 @@ pub fn collect_documentation(
 /// Collects metadata while reusing parser facts from one prior process-local build.
 ///
 /// Resolution updates blocks whose input or recorded dependency changed.
-/// Cached parser facts remain bounded by the source and collection limits.
 ///
 /// # Errors
 ///
-/// Refuses malformed source facts, invalid parser ranges, or output exceeding a bound.
+/// Refuses malformed source facts or invalid parser ranges.
 pub fn collect_documentation_incremental(
     previous: Option<&DocumentationCollection>,
     sources: &DocumentationSourceSet<'_>,
@@ -81,7 +80,6 @@ fn record_fields_omitted(
     rift_tracing::warn!(
         component = "documentation",
         operation = "documentation.fields_omitted",
-        limit_exceeded = omitted.limit_exceeded,
         omitted_range = omitted.omitted_range,
         "documentation fields left out of their sources"
     );
@@ -100,8 +98,7 @@ type AttachedSymbols = BTreeMap<(u64, u64), BTreeSet<rift_protocol::read::Symbol
 /// Extracts every source's facts, in source order.
 ///
 /// Each source's facts depend on its own bytes and the declarations alone, so with the
-/// `parallel` feature they are extracted across the rayon pool; the merge that applies
-/// the collection's bounds stays in source order.
+/// `parallel` feature they are extracted across the rayon pool and merged in source order.
 fn extract_sources(
     previous: Option<&DocumentationCollection>,
     sources: &[DocumentationInput<'_>],
@@ -135,30 +132,26 @@ fn collect_source_facts(
     sources: &DocumentationSourceSet<'_>,
     attached: &AttachedDeclarations<'_>,
 ) -> Result<(Collected<DocumentationBlock>, ExtractionCache), RiftError> {
-    let mut output = Collected::<DocumentationBlock> {
-        limits: sources.limits(),
-        ..Collected::default()
-    };
+    let mut output = Collected::<DocumentationBlock>::default();
     let mut cache = ExtractionCache::default();
     let extracted = extract_sources(previous, sources.sources(), attached);
     for (input, extracted) in sources.sources().iter().zip(extracted) {
         let (key, facts) = extracted?;
-        if merge_source(input, &mut output, &facts) {
-            let prepared = input
-                .prepared(PREPARED_PARTITIONS_BYTES_MAX.saturating_sub(cache.prepared_bytes))
-                .map(|(prepared, bytes)| {
-                    cache.prepared_bytes += bytes;
-                    prepared
-                });
-            cache.sources.insert(
-                input.source().identity.clone(),
-                CachedSource {
-                    key,
-                    facts,
-                    prepared,
-                },
-            );
-        }
+        merge_source(input, &mut output, &facts);
+        let prepared = input
+            .prepared(PREPARED_PARTITIONS_BYTES_MAX.saturating_sub(cache.prepared_bytes))
+            .map(|(prepared, bytes)| {
+                cache.prepared_bytes += bytes;
+                prepared
+            });
+        cache.sources.insert(
+            input.source().identity.clone(),
+            CachedSource {
+                key,
+                facts,
+                prepared,
+            },
+        );
     }
     Ok((output, cache))
 }
@@ -216,26 +209,22 @@ fn build_collection(
             .field("sources")
             .error()
     })?;
-    DocumentationCollection::new_with_limits(
-        DocumentationIndex {
-            documentation_revision: super::documentation_revision(),
-            selection_digest: sources.selection_digest().clone(),
-            sources: records,
-            blocks: output.blocks,
-            links: output.links,
-            references: output.references,
-            unresolved_references: output.unresolved_references,
-            coverage: DocumentationCoverage {
-                selected,
-                parsed: selected - output.omitted,
-                omitted: output.omitted,
-                truncated: 0,
-                fields_omitted: output.fields_omitted,
-            },
-            warnings: output.warnings,
+    DocumentationCollection::new(DocumentationIndex {
+        documentation_revision: super::documentation_revision(),
+        selection_digest: sources.selection_digest().clone(),
+        sources: records,
+        blocks: output.blocks,
+        links: output.links,
+        references: output.references,
+        unresolved_references: output.unresolved_references,
+        coverage: DocumentationCoverage {
+            selected,
+            parsed: selected - output.omitted,
+            omitted: output.omitted,
+            fields_omitted: output.fields_omitted,
         },
-        Some(sources.limits()),
-    )
+        warnings: output.warnings,
+    })
     .map(|collection| {
         collection
             .with_extraction_cache(cache)
@@ -245,7 +234,6 @@ fn build_collection(
 
 #[derive(Clone, Debug)]
 pub(super) struct Collected<B = CollectedBlock> {
-    limits: super::DocumentationLimits,
     blocks: Vec<B>,
     links: Vec<DocumentationLink>,
     unresolved_links: Vec<DocumentationLink>,
@@ -261,7 +249,6 @@ pub(super) struct Collected<B = CollectedBlock> {
 impl<B> Default for Collected<B> {
     fn default() -> Self {
         Self {
-            limits: super::DocumentationLimits::default(),
             blocks: Vec::new(),
             links: Vec::new(),
             unresolved_links: Vec::new(),
@@ -340,7 +327,6 @@ fn extraction_key(
     canonical_digest(&(
         input.source(),
         input.chunks(),
-        input.limits(),
         super::documentation_revision(),
         syntax_facts,
     ))
@@ -569,18 +555,12 @@ fn extract_source_facts(
     input: &DocumentationInput<'_>,
     symbols: &AttachedSymbols,
 ) -> Result<Arc<Collected>, RiftError> {
-    let mut facts = Collected {
-        limits: input.limits(),
-        ..Collected::default()
-    };
+    let mut facts = Collected::default();
     if let Err(error) = extract_source(input, symbols, &mut facts) {
         let Some(kind) = recoverable_source_error(input, &error) else {
             return error.fail();
         };
-        facts = Collected {
-            limits: input.limits(),
-            ..Collected::default()
-        };
+        facts = Collected::default();
         facts.omitted = 1;
         warn(input, &mut facts, kind, 1);
     }
@@ -592,28 +572,7 @@ fn merge_source(
     input: &DocumentationInput<'_>,
     output: &mut Collected<DocumentationBlock>,
     facts: &Collected,
-) -> bool {
-    let fits = output.blocks.len().saturating_add(facts.blocks.len())
-        <= output.limits.blocks_max as usize
-        && output
-            .links
-            .len()
-            .saturating_add(output.unresolved_links.len())
-            .saturating_add(facts.links.len())
-            .saturating_add(facts.unresolved_links.len())
-            <= output.limits.references_max as usize
-        && output.fragments.len().saturating_add(facts.fragments.len())
-            <= output.limits.references_max as usize
-        && output
-            .candidates
-            .len()
-            .saturating_add(facts.candidates.len())
-            <= output.limits.references_max as usize;
-    if !fits {
-        output.omitted = output.omitted.saturating_add(1);
-        warn(input, output, DocumentationWarningKind::LimitExceeded, 1);
-        return false;
-    }
+) {
     output.blocks.extend(
         facts
             .blocks
@@ -630,15 +589,10 @@ fn merge_source(
         warn(input, output, warning.kind, warning.count);
     }
     output.omitted = output.omitted.saturating_add(facts.omitted);
-    output.fields_omitted.limit_exceeded = output
-        .fields_omitted
-        .limit_exceeded
-        .saturating_add(facts.fields_omitted.limit_exceeded);
     output.fields_omitted.omitted_range = output
         .fields_omitted
         .omitted_range
         .saturating_add(facts.fields_omitted.omitted_range);
-    true
 }
 
 fn recoverable_source_error(
@@ -646,9 +600,6 @@ fn recoverable_source_error(
     error: &RiftError,
 ) -> Option<DocumentationWarningKind> {
     match error.slug().as_str() {
-        "rift.analysis.documentation_limit_exceeded" => {
-            Some(DocumentationWarningKind::LimitExceeded)
-        }
         "rift.analysis.documentation_format_invalid"
             if error
                 .context()
@@ -725,7 +676,7 @@ fn extract_attached_comments(
 
 fn extract_rst(input: &DocumentationInput<'_>, output: &mut Collected) -> Result<(), RiftError> {
     let path = source_file_path(input.source())?;
-    let facts = super::rst::extract_rst_facts_with_limits(input.text(), &path, input.limits())?;
+    let facts = super::rst::extract_rst_facts(input.text(), &path)?;
     let mut ordinals = BTreeMap::new();
     let mut blocks = BTreeMap::new();
     for fact in facts.blocks {
@@ -753,7 +704,7 @@ fn extract_rst(input: &DocumentationInput<'_>, output: &mut Collected) -> Result
         };
         blocks.insert(key, append_block(input, output, draft, &mut ordinals)?);
     }
-    append_rst_targets_and_links(input, output, &blocks, &facts.targets, facts.links)?;
+    append_rst_targets_and_links(input, output, &blocks, &facts.targets, facts.links);
     warn(
         input,
         output,
@@ -775,7 +726,7 @@ fn append_rst_targets_and_links(
     blocks: &BTreeMap<(u64, u64), DocumentationDigest>,
     target_facts: &[super::rst::RstTargetFact],
     links: Vec<super::rst::RstLinkFact>,
-) -> Result<(), RiftError> {
+) {
     let mut targets = BTreeMap::<String, RstReferenceTarget>::new();
     for target in target_facts {
         if target.name.is_empty() {
@@ -791,11 +742,6 @@ fn append_rst_targets_and_links(
             .and_modify(|value| *value = RstReferenceTarget::Ambiguous)
             .or_insert(value);
         if target.destination.is_none() {
-            if output.fragments.len() >= output.limits.references_max as usize {
-                return errors::analysis::documentation_limit_exceeded()
-                    .field("fragments")
-                    .fail();
-            }
             output.fragments.push(super::DocumentationFragment {
                 source: input.source().identity.clone(),
                 name: target.name.clone(),
@@ -807,13 +753,6 @@ fn append_rst_targets_and_links(
         let Some(block) = blocks.get(&(link.block_range.start, link.block_range.end)) else {
             continue;
         };
-        if output.links.len() + output.unresolved_links.len()
-            >= output.limits.references_max as usize
-        {
-            return errors::analysis::documentation_limit_exceeded()
-                .field("links")
-                .fail();
-        }
         let (authored, resolution) = match link.kind {
             super::rst::RstLinkKind::Destination => (link.authored, None),
             super::rst::RstLinkKind::Reference => match targets
@@ -850,7 +789,6 @@ fn append_rst_targets_and_links(
             output.links.push(record);
         }
     }
-    Ok(())
 }
 
 enum RstReferenceTarget {
@@ -905,14 +843,7 @@ fn markdown_facts(input: &DocumentationInput<'_>) -> Result<Arc<SyntaxFacts>, Ri
                 .field("syntax")
                 .fail();
         }
-        let accepted = input.limits();
-        let bounds_accepted = syntax.syntax_limits().is_some_and(|bounds| {
-            bounds.syntax_elements_max() <= accepted.syntax_elements_max as usize
-                && bounds.syntax_depth_max() <= accepted.depth_max as usize
-        });
-        if bounds_accepted {
-            return Ok(Arc::clone(syntax));
-        }
+        return Ok(Arc::clone(syntax));
     }
     let path = source_file_path(input.source())?;
     let document = MarkdownSyntaxProvider::default()
@@ -921,7 +852,7 @@ fn markdown_facts(input: &DocumentationInput<'_>) -> Result<Arc<SyntaxFacts>, Ri
                 path: &path,
                 text: input.text(),
             },
-            input.limits().syntax()?,
+            rift_syntax::SyntaxLimits::default(),
         )
         .map_err(|error| {
             errors::analysis::documentation_format_invalid()
@@ -1030,11 +961,6 @@ fn append_markdown_references(
         else {
             continue;
         };
-        if output.candidates.len() >= output.limits.references_max as usize {
-            return errors::analysis::documentation_limit_exceeded()
-                .field("references")
-                .fail();
-        }
         output.candidates.push(DocumentationReferenceCandidate {
             block: block.clone(),
             range: wire_range(candidate.range),
@@ -1064,11 +990,6 @@ fn append_markdown_link(
     let Some(authored) = authored else {
         return Ok(());
     };
-    if output.links.len() + output.unresolved_links.len() >= output.limits.references_max as usize {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("links")
-            .fail();
-    }
     let links = if resolvable {
         &mut output.links
     } else {
@@ -1153,11 +1074,6 @@ fn append_block(
     ordinals: &mut BTreeMap<String, u32>,
 ) -> Result<DocumentationDigest, RiftError> {
     let exact = slice(input.text(), &draft.range)?;
-    if output.blocks.len() >= output.limits.blocks_max as usize {
-        return errors::analysis::documentation_limit_exceeded()
-            .field("blocks")
-            .fail();
-    }
     let key = canonical_digest(&(&draft.headings, draft.structure, draft.kind))?.0;
     let ordinal = ordinals.entry(key).or_default();
     *ordinal += 1;
