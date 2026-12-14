@@ -14,6 +14,7 @@ use super::limits::GraphLimits;
 use super::vocabulary::{VocabularyClass, VocabularyProperty as Property};
 
 mod flows;
+mod occurrences;
 mod reified_edges;
 mod retrieval;
 
@@ -383,6 +384,35 @@ impl GraphDatasetBuilder {
         written
     }
 
+    /// Moves the facts written under candidates that are each alone at their symbol into the
+    /// default graph: no choice changes them.
+    fn settle_sole_candidates(&mut self) {
+        let mut held = BTreeMap::<&SymbolFqdn, BTreeSet<&OccurrenceCandidate>>::new();
+        for candidate in self.choices.keys().flatten() {
+            held.entry(&candidate.owner).or_default().insert(candidate);
+        }
+        let sole = |set: &BTreeSet<OccurrenceCandidate>| {
+            set.iter()
+                .all(|candidate| held[&candidate.owner].len() == 1)
+        };
+        let settled = self.choices.keys().filter(|set| sole(set)).cloned();
+        for set in settled.collect::<Vec<_>>() {
+            let Some(graph) = self.choices.remove(&set) else {
+                continue;
+            };
+            for quad in self
+                .dataset
+                .quads_for_graph_name(&graph)
+                .collect::<Vec<_>>()
+            {
+                self.dataset.remove(&quad);
+                let triple = oxrdf::TripleRef::from(quad.as_ref());
+                self.dataset
+                    .insert(triple.in_graph(GraphNameRef::DefaultGraph));
+            }
+        }
+    }
+
     fn insert_triples(&mut self, triples: Vec<Triple>, graph: GraphNameRef<'_>) {
         let graph = match (&self.under, graph) {
             (Some(under), GraphNameRef::DefaultGraph) => under.as_ref().into(),
@@ -468,7 +498,8 @@ impl GraphDatasetBuilder {
 
     /// Accepts the dataset.
     #[must_use]
-    pub fn build(self) -> GraphDataset {
+    pub fn build(mut self) -> GraphDataset {
+        self.settle_sole_candidates();
         GraphDataset {
             dataset: self.dataset,
             limits: self.limits,
