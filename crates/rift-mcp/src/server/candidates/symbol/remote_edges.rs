@@ -51,23 +51,7 @@ pub(super) async fn read(
         max_results: params.max_results,
     };
     let selected =
-        match within_deadline(deadline, "edges", client.symbols_with_evidence(&request)).await {
-            Ok(selected) => selected,
-            Err(error) => {
-                return match params
-                    .revision
-                    .as_ref()
-                    .filter(|_| params.fqdn.as_slice().len() > 1)
-                {
-                    Some(revision) => Ok(unavailable_selection(
-                        &params,
-                        revision.clone(),
-                        SymbolUnavailableReason::ReadFailed,
-                    )),
-                    None => Err(error),
-                };
-            }
-        };
+        within_deadline(deadline, "edges", client.symbols_with_evidence(&request)).await?;
     let mut agreement = PublicationAgreement::default();
     agreement
         .observe(&selected.evidence)
@@ -83,26 +67,10 @@ pub(super) async fn read(
             &mut agreement,
             deadline,
         )
-        .await;
+        .await?;
         selection.apply(&group, pages, &params);
     }
     selection.finish(&params).map_err(read_failure)
-}
-
-fn unavailable_selection(
-    params: &EdgesParams,
-    revision: Revision,
-    reason: SymbolUnavailableReason,
-) -> EdgesResult {
-    EdgesResult {
-        revision,
-        symbols: params
-            .fqdn
-            .iter()
-            .map(|fqdn| SymbolEdgesResult::unavailable(&params.candidate(fqdn), reason))
-            .collect(),
-        warnings: Vec::new(),
-    }
 }
 
 struct SelectedEdges {
@@ -116,41 +84,35 @@ impl SelectedEdges {
         let mut groups = BTreeMap::<(String, String), ReleaseGroup>::new();
         let mut symbols = Vec::with_capacity(value.symbols.len());
         for (index, entry) in value.symbols.into_iter().enumerate() {
-            match entry {
-                SymbolCandidatesResult::Unavailable { fqdn, reason } => {
-                    symbols.push(SymbolEdgesResult::Unavailable { fqdn, reason });
-                }
-                SymbolCandidatesResult::Candidates {
-                    fqdn,
-                    candidates,
-                    pagination,
-                } => {
-                    let mut projected = Vec::with_capacity(candidates.len());
-                    for (candidate_index, candidate) in candidates.iter().enumerate() {
-                        let (key, mut group, id) = release_group(candidate)?;
-                        group.members.push((index, candidate_index, id.clone()));
-                        groups
-                            .entry(key)
-                            .and_modify(|held| held.members.push((index, candidate_index, id)))
-                            .or_insert(group);
-                        projected.push(CandidateEdges {
-                            binding: candidate.binding.clone(),
-                            sources: candidate
-                                .sources
-                                .iter()
-                                .map(|source| source.uri.clone())
-                                .collect(),
-                            edges: Vec::new(),
-                        });
-                    }
-                    symbols.push(SymbolEdgesResult::Candidates {
-                        fqdn,
-                        candidates: projected,
-                        pagination,
-                        next_cursor: None,
-                    });
-                }
+            let SymbolCandidatesResult {
+                fqdn,
+                candidates,
+                pagination,
+            } = entry;
+            let mut projected = Vec::with_capacity(candidates.len());
+            for (candidate_index, candidate) in candidates.iter().enumerate() {
+                let (key, mut group, id) = release_group(candidate)?;
+                group.members.push((index, candidate_index, id.clone()));
+                groups
+                    .entry(key)
+                    .and_modify(|held| held.members.push((index, candidate_index, id)))
+                    .or_insert(group);
+                projected.push(CandidateEdges {
+                    binding: candidate.binding.clone(),
+                    sources: candidate
+                        .sources
+                        .iter()
+                        .map(|source| source.uri.clone())
+                        .collect(),
+                    edges: Vec::new(),
+                });
             }
+            symbols.push(SymbolEdgesResult {
+                fqdn,
+                candidates: projected,
+                pagination,
+                next_cursor: None,
+            });
         }
         Ok(Self {
             revision: value.revision,
@@ -162,33 +124,16 @@ impl SelectedEdges {
     fn apply(
         &mut self,
         group: &ReleaseGroup,
-        result: Result<Vec<SymbolEdgesResult>, SymbolUnavailableReason>,
+        answers: Vec<SymbolEdgesResult>,
         params: &EdgesParams,
     ) {
-        match result {
-            Ok(answers) => {
-                for answer in answers {
-                    if let Some((index, _, _)) = group
-                        .members
-                        .iter()
-                        .find(|(index, _, _)| params.fqdn.as_slice()[*index] == *answer.fqdn())
-                    {
-                        self.symbols[*index] = answer;
-                    }
-                }
-            }
-            Err(reason) => {
-                rift_tracing::warn!(
-                    component = "global",
-                    operation = "edges",
-                    "the released edge read has no established answer"
-                );
-                for (index, _, _) in &group.members {
-                    self.symbols[*index] = SymbolEdgesResult::unavailable(
-                        &params.candidate(&params.fqdn.as_slice()[*index]),
-                        reason,
-                    );
-                }
+        for answer in answers {
+            if let Some((index, _, _)) = group
+                .members
+                .iter()
+                .find(|(index, _, _)| params.fqdn.as_slice()[*index] == *answer.fqdn())
+            {
+                self.symbols[*index] = answer;
             }
         }
     }
@@ -299,43 +244,47 @@ async fn acquire(
     capabilities: &rift_cloud_client::Capabilities,
     agreement: &mut PublicationAgreement,
     deadline: RequestDeadline,
-) -> Result<Vec<SymbolEdgesResult>, SymbolUnavailableReason> {
-    let features = GlobalClient::edge_features(capabilities)
-        .map_err(|_| SymbolUnavailableReason::NoResultsFound)?;
+) -> Result<Vec<SymbolEdgesResult>, ToolFailure> {
+    let features = GlobalClient::edge_features(capabilities).map_err(read_failure)?;
     let mut ids_max = rift_protocol::symbol_read::SYMBOL_FQDNS_MAX;
     for direction in params.directions() {
         let feature = features
             .iter()
             .find(|feature| feature.direction == direction)
-            .ok_or(SymbolUnavailableReason::NoResultsFound)?;
+            .ok_or_else(|| {
+                read_failure(
+                    errors::server::read_unsupported()
+                        .capability("global edge operation with advertised count bounds")
+                        .error(),
+                )
+            })?;
         let bounds = client
             .edge_bounds(capabilities, direction, &feature.kinds)
-            .map_err(|_| SymbolUnavailableReason::NoResultsFound)?;
-        ids_max = ids_max.min(
-            usize::try_from(bounds.max_ids).map_err(|_| SymbolUnavailableReason::ResultBound)?,
-        );
+            .map_err(read_failure)?;
+        ids_max =
+            ids_max.min(usize::try_from(bounds.max_ids).map_err(|_| {
+                read_failure(SymbolUnavailableReason::ResultBound.read_error("edges"))
+            })?);
     }
     let ids = group
         .members
         .iter()
         .map(|(_, _, id)| rift_analysis::PackageAnalyzer::owner_address(id))
         .collect::<Result<BTreeSet<_>, _>>()
-        .map_err(|_| SymbolUnavailableReason::Selection)?
+        .map_err(read_failure)?
         .into_iter()
         .collect::<Vec<_>>();
     let mut answers = Vec::new();
     for ids in ids.chunks(ids_max) {
         let mut request = params.clone();
         request.fqdn = rift_protocol::symbol_read::SymbolAddresses::new(ids.to_vec())
-            .map_err(|_| SymbolUnavailableReason::ResultBound)?;
+            .map_err(|_| read_failure(SymbolUnavailableReason::ResultBound.read_error("edges")))?;
         request.revision = Some(group.revision.clone());
-        let answer = tokio::time::timeout_at(deadline.at(), client.edges_with_evidence(&request))
-            .await
-            .map_err(|_| SymbolUnavailableReason::ReadFailed)?
-            .map_err(|_| SymbolUnavailableReason::ReadFailed)?;
+        let answer =
+            within_deadline(deadline, "edges", client.edges_with_evidence(&request)).await?;
         agreement
             .observe(&answer.evidence)
-            .map_err(|_| SymbolUnavailableReason::ViewContext)?;
+            .map_err(|_| read_failure(SymbolUnavailableReason::ViewContext.read_error("edges")))?;
         answers.extend(answer.value.symbols);
     }
     Ok(answers)

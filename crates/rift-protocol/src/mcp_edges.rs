@@ -15,7 +15,6 @@ use crate::revision::Revision;
 use crate::symbol_read::SymbolAddresses;
 use crate::symbol_read::{
     SYMBOL_FQDNS_MAX, SYMBOL_MAX_RESULTS, SymbolBinding, SymbolCandidatesParams,
-    SymbolUnavailableReason,
 };
 
 /// Optional projections of an edge read. An omitted member is `false`.
@@ -183,49 +182,27 @@ pub struct CandidateEdges {
     pub edges: Vec<CandidateEdge>,
 }
 
-/// Candidate edges of one requested address, or a typed cause of unavailability.
+/// Candidate edges of one requested symbol address.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
-pub enum SymbolEdgesResult {
-    /// The selection could not be established.
-    Unavailable {
-        /// Requested public symbol address.
-        fqdn: SymbolAddress,
-        /// Typed selection or publication failure.
-        reason: SymbolUnavailableReason,
-    },
-    /// The candidate selection is established.
-    #[serde(untagged)]
-    Candidates {
-        /// Requested public symbol address.
-        fqdn: SymbolAddress,
-        /// Independent candidates in deterministic order.
-        #[schemars(length(max = SYMBOL_MAX_RESULTS))]
-        candidates: Vec<CandidateEdges>,
-        /// Candidate page and total after source and binding selection.
-        pagination: Pagination,
-        /// Opaque continuation of edge entries within this candidate page.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        next_cursor: Option<String>,
-    },
+#[serde(deny_unknown_fields)]
+pub struct SymbolEdgesResult {
+    /// Requested public symbol address.
+    pub fqdn: SymbolAddress,
+    /// Independent candidates in deterministic order.
+    #[schemars(length(max = SYMBOL_MAX_RESULTS))]
+    pub candidates: Vec<CandidateEdges>,
+    /// Candidate page and total after source and binding selection.
+    pub pagination: Pagination,
+    /// Opaque continuation of edge entries within this candidate page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 impl SymbolEdgesResult {
-    /// The answer for `request` when its read failed with `reason`.
-    #[must_use]
-    pub fn unavailable(request: &SymbolCandidatesParams, reason: SymbolUnavailableReason) -> Self {
-        Self::Unavailable {
-            fqdn: request.fqdn.clone(),
-            reason,
-        }
-    }
-
     /// The requested public symbol address.
     #[must_use]
     pub const fn fqdn(&self) -> &SymbolAddress {
-        match self {
-            Self::Unavailable { fqdn, .. } | Self::Candidates { fqdn, .. } => fqdn,
-        }
+        &self.fqdn
     }
 
     /// Checks the selected address, binding, sources and exact candidate page, and that every
@@ -236,39 +213,35 @@ impl SymbolEdgesResult {
         request: &SymbolCandidatesParams,
         directions: &[TraversalDirection],
     ) -> bool {
-        match self {
-            Self::Unavailable { fqdn, .. } => fqdn == &request.fqdn,
-            Self::Candidates {
-                fqdn,
-                candidates,
-                pagination,
-                next_cursor,
-            } => {
-                next_cursor.as_ref().is_none_or(|cursor| !cursor.is_empty())
-                    && fqdn == &request.fqdn
-                    && request.accepts_page(pagination, candidates.len())
-                    && candidates.iter().all(|candidate| {
-                        request.binding.as_ref().is_none_or(|binding| {
-                            candidate
-                                .binding
-                                .as_ref()
-                                .unwrap_or(&SymbolBinding::default())
-                                == binding
-                        }) && !candidate.sources.is_empty()
-                            && candidate
-                                .sources
+        let Self {
+            fqdn,
+            candidates,
+            pagination,
+            next_cursor,
+        } = self;
+        next_cursor.as_ref().is_none_or(|cursor| !cursor.is_empty())
+            && fqdn == &request.fqdn
+            && request.accepts_page(pagination, candidates.len())
+            && candidates.iter().all(|candidate| {
+                request.binding.as_ref().is_none_or(|binding| {
+                    candidate
+                        .binding
+                        .as_ref()
+                        .unwrap_or(&SymbolBinding::default())
+                        == binding
+                }) && !candidate.sources.is_empty()
+                    && candidate
+                        .sources
+                        .iter()
+                        .all(|source| request.accepts_retained_source(source))
+                    && candidate.edges.iter().all(|edge| {
+                        edge.kind.is_valid()
+                            && !edge.entries.is_empty()
+                            && directions
                                 .iter()
-                                .all(|source| request.accepts_retained_source(source))
-                            && candidate.edges.iter().all(|edge| {
-                                edge.kind.is_valid()
-                                    && !edge.entries.is_empty()
-                                    && directions.iter().any(|direction| {
-                                        candidate.holds(edge, *direction, &request.fqdn)
-                                    })
-                            })
+                                .any(|direction| candidate.holds(edge, *direction, &request.fqdn))
                     })
-            }
-        }
+            })
     }
 }
 
@@ -337,12 +310,11 @@ impl CandidateEdges {
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [
     {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","candidates":[{"sources":["rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-48"],"edges":[{"from":"rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-48","to":"rift://symbol/typescript/app/lexer#next","kind":"calls","kinds":["calls"],"entries":[{"range":{"start":30,"end":36},"derivation":"resolution","target_source":"rift://source?namespace=local&project=local&worktree=local&path=lexer.ts#0-31"}]}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]},
-    {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","outcome":"unavailable","reason":"no_results_found"}]}
 ]))]
 pub struct EdgesResult {
     /// Publication shared by every candidate in this result.
     pub revision: Revision,
-    /// Candidate edges or a typed unavailable result for each requested address.
+    /// Candidate edges for each requested address.
     #[schemars(length(min = 1, max = SYMBOL_FQDNS_MAX))]
     pub symbols: Vec<SymbolEdgesResult>,
     /// Read conditions recorded in the server log.
@@ -373,7 +345,7 @@ mod tests {
     const ID: &str = "rift://symbol/typescript/app/parser#parse";
 
     #[test]
-    fn candidates_carry_occurrence_entries_and_unavailable_reasons()
+    fn candidates_carry_occurrence_entries_and_empty_selections()
     -> Result<(), Box<dyn std::error::Error>> {
         let request: EdgesParams = serde_json::from_value(json!({
             "fqdn": [ID, "rift://symbol/typescript/app#main"],
@@ -394,14 +366,12 @@ mod tests {
                         "entries": [{"range": {"start": 30, "end": 36}, "derivation": "resolution"}]
                     }]
                 }], "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}},
-                {"fqdn": "rift://symbol/typescript/app#main", "outcome": "unavailable", "reason": "no_results_found"}
+                {"fqdn": "rift://symbol/typescript/app#main", "candidates": [], "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}}
             ]
         }))?;
         assert!(answer.is_valid_for_request(&request));
         let mut invalid_cursor = answer.clone();
-        if let SymbolEdgesResult::Candidates { next_cursor, .. } = &mut invalid_cursor.symbols[0] {
-            *next_cursor = Some(String::new());
-        }
+        invalid_cursor.symbols[0].next_cursor = Some(String::new());
         assert!(!invalid_cursor.is_valid_for_request(&request));
         let schema = serde_json::to_value(schemars::schema_for!(EdgesParams))?;
         let validator = jsonschema::validator_for(&schema)?;

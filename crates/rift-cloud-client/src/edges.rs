@@ -172,13 +172,7 @@ impl GlobalClient {
                 _ => revision == &parsed.value.revision,
             })
             && valid_occurrences(&parsed.value, request.include.unwrap_or_default().providers)
-            && parsed.value.is_valid_for_request(request)
-            && parsed.value.symbols.iter().all(|entry| match entry {
-                rift_protocol::mcp_edges::SymbolEdgesResult::Unavailable { reason, .. } => {
-                    crate::symbol::PUBLIC_SYMBOL_REASONS.contains(reason)
-                }
-                rift_protocol::mcp_edges::SymbolEdgesResult::Candidates { .. } => true,
-            });
+            && parsed.value.is_valid_for_request(request);
         if !valid {
             return self
                 .observed(Err(failure::response_invalid(
@@ -188,21 +182,6 @@ impl GlobalClient {
                     Some(parsed.meta.status),
                 )))
                 .await;
-        }
-        if parsed.value.symbols.iter().any(|entry| {
-            matches!(
-                entry,
-                rift_protocol::mcp_edges::SymbolEdgesResult::Unavailable {
-                    reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
-                    ..
-                }
-            )
-        }) {
-            rift_tracing::warn!(
-                component = "global",
-                operation = "edges",
-                "the edge read has no established answer"
-            );
         }
         Ok(rift_protocol::context::PublicationRead {
             value: parsed.value,
@@ -216,9 +195,9 @@ fn invalid(detail: &str) -> RiftError {
 }
 
 fn valid_occurrences(result: &rift_protocol::mcp_edges::EdgesResult, providers: bool) -> bool {
-    result.symbols.iter().all(|result| match result {
-        rift_protocol::mcp_edges::SymbolEdgesResult::Unavailable { .. } => true,
-        rift_protocol::mcp_edges::SymbolEdgesResult::Candidates { candidates, .. } => candidates
+    result.symbols.iter().all(|result| {
+        let rift_protocol::mcp_edges::SymbolEdgesResult { candidates, .. } = result;
+        candidates
             .iter()
             .flat_map(|candidate| &candidate.edges)
             .all(|edge| {
@@ -235,6 +214,6 @@ fn valid_occurrences(result: &rift_protocol::mcp_edges::EdgesResult, providers: 
                                     && (0.0..=1.0).contains(&confidence)
                             })
                     })
-            }),
+            })
     })
 }

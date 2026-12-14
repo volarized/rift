@@ -335,14 +335,7 @@ async fn within_deadline<T>(
 ) -> Result<T, super::ToolFailure> {
     tokio::time::timeout_at(deadline.at(), read)
         .await
-        .map_err(|_| {
-            read_failure(
-                errors::server::read_unavailable()
-                    .operation(operation)
-                    .detail("a request spent its whole readiness budget")
-                    .error(),
-            )
-        })?
+        .map_err(|_| crate::server::deadline_failure(operation))?
         .map_err(read_failure)
 }
 
@@ -473,7 +466,6 @@ fn candidate_read(
     reads: &rift_server::ReadService,
     params: &SymbolsParams,
 ) -> Result<SymbolsResult, RiftError> {
-    use rift_protocol::symbol_read::SymbolCandidatesResult;
     let (served, context) = (reads.served_revision()?, reads.local_context()?);
     let symbols = params
         .fqdn
@@ -482,7 +474,7 @@ fn candidate_read(
             let request = params.candidate(fqdn);
             match select_source(reads, &served, params.revision.as_ref(), request.clone())? {
                 Ok(request) => reads.symbol_candidates(&request, &context),
-                Err(reason) => Ok(SymbolCandidatesResult::unavailable(&request, reason)),
+                Err(reason) => Err(reason.read_error("symbols")),
             }
         })
         .collect::<Result<Vec<_>, RiftError>>()?;
@@ -498,7 +490,6 @@ fn edge_read(
     params: &EdgesParams,
     claims: &rift_index::ProviderClaims,
 ) -> Result<EdgesResult, RiftError> {
-    use rift_protocol::mcp_edges::SymbolEdgesResult;
     let (served, context) = (reads.served_revision()?, reads.local_context()?);
     let directions = params.directions();
     let mut symbols = Vec::with_capacity(params.fqdn.as_slice().len());
@@ -514,7 +505,7 @@ fn edge_read(
                 &context,
                 claims,
             )?,
-            Err(reason) => SymbolEdgesResult::unavailable(&request, reason),
+            Err(reason) => return Err(reason.read_error("edges")),
         };
         symbols.push(answer);
     }
@@ -561,6 +552,7 @@ mod tests {
     use super::*;
     use crate::server::{BlockingExecutor, ResolvedWorkspace, StaleIndexReason, ToolFailure};
     use rift_index::{PathChanges, WorkspaceIndexLimits};
+    use rift_protocol::mcp_edges::SymbolEdgesResult;
     use rift_protocol::symbol_read::SymbolCandidatesResult;
     use serde_json::json;
     use std::future::{Future as _, poll_fn};
@@ -631,6 +623,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_failed_selection_fails_the_whole_symbol_and_edge_list() -> TestResult {
+        let (_directory, server) = fixture().await?;
+        let request = json!({
+            "fqdn": ["rift://symbol/typescript/index#known", "rift://symbol/typescript/index#missing"],
+            "source": "rift://source?namespace=local&path=index.ts"
+        });
+        let symbols: SymbolsParams = serde_json::from_value(request.clone())?;
+        let edges: EdgesParams = serde_json::from_value(request)?;
+        let Err(ToolFailure::Registered(symbols, _)) = server.read_symbols(symbols).await else {
+            return Err("a failed selection must fail the symbol list".into());
+        };
+        let Err(ToolFailure::Registered(edges, _)) = server.read_edges(edges).await else {
+            return Err("a failed selection must fail the edge list".into());
+        };
+        for failure in [symbols, edges] {
+            assert_eq!(
+                failure.registered().slug(),
+                errors::server::read_unavailable::SLUG
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn exact_source_uses_the_accepted_publication_after_a_file_edit() -> TestResult {
         let (directory, server) = fixture().await?;
         let phase = crate::server::wire::ErrorPhase::Read;
@@ -649,7 +665,7 @@ mod tests {
             .await?
             .0;
         let [
-            SymbolCandidatesResult::Candidates {
+            SymbolCandidatesResult {
                 fqdn, candidates, ..
             },
         ] = accepted.symbols.as_slice()
@@ -724,11 +740,8 @@ mod tests {
         answer: &'a EdgesResult,
         name: &str,
     ) -> TestResult<&'a rift_protocol::mcp_edges::CandidateEdges> {
-        use rift_protocol::mcp_edges::SymbolEdgesResult;
         match answer.symbols.as_slice() {
-            [SymbolEdgesResult::Candidates { candidates, .. }] if candidates.len() == 1 => {
-                Ok(&candidates[0])
-            }
+            [SymbolEdgesResult { candidates, .. }] if candidates.len() == 1 => Ok(&candidates[0]),
             other => Err(format!("one candidate of {name}: {other:#?}").into()),
         }
     }
@@ -890,7 +903,7 @@ mod tests {
         assert!(
             matches!(
                 absent.symbols.as_slice(),
-                [rift_protocol::mcp_edges::SymbolEdgesResult::Candidates { candidates, .. }]
+                [rift_protocol::mcp_edges::SymbolEdgesResult { candidates, .. }]
                     if candidates.is_empty()
             ),
             "{absent:#?}"
@@ -1042,9 +1055,9 @@ mod tests {
         let counts = answer
             .symbols
             .iter()
-            .map(|entry| match entry {
-                SymbolCandidatesResult::Candidates { candidates, .. } => candidates.len(),
-                SymbolCandidatesResult::Unavailable { .. } => usize::MAX,
+            .map(|entry| {
+                let SymbolCandidatesResult { candidates, .. } = entry;
+                candidates.len()
             })
             .collect::<Vec<_>>();
         assert_eq!(counts, [1, 0, 1]);
@@ -1316,11 +1329,7 @@ mod tests {
         let params = serde_json::from_value(json!({
             "fqdn": request()?.fqdn, "revision": "rift://revision/git/HEAD"
         }))?;
-        let SymbolCandidatesResult::Candidates { candidates, .. } =
-            read_one(&server, params).await?
-        else {
-            return Err("the committed function is found".into());
-        };
+        let SymbolCandidatesResult { candidates, .. } = read_one(&server, params).await?;
         let source = &candidates[0].sources[0].uri;
         let commit = source.selector("revision").ok_or("commit pin")?;
         assert_eq!(commit.len(), 40);

@@ -384,7 +384,7 @@ fn every_contract_example_validates_against_its_schema() -> TestResult {
     let mut checked = 0_usize;
     validate_examples(&document, components, &mut checked)?;
     assert_eq!(
-        checked, 21,
+        checked, 20,
         "each request and success response carries an example"
     );
     Ok(())
@@ -396,7 +396,7 @@ fn every_contract_response_example_decodes_through_generated_types() -> TestResu
     let mut checked = 0_usize;
     decode_examples(&document, &mut checked)?;
     assert_eq!(
-        checked, 12,
+        checked, 11,
         "each success response carries a generated response type"
     );
     Ok(())
@@ -715,7 +715,7 @@ fn exact_symbol_contract_rejects_name_selectors_and_hit_pages() -> TestResult {
 }
 
 #[test]
-fn exact_symbol_contract_answers_each_outcome_in_the_list() -> TestResult {
+fn exact_symbol_contract_preserves_candidate_pages_and_error_statuses() -> TestResult {
     let mut document = contract();
     document["paths"]["/v1/symbols"]["post"]["responses"]["404"] =
         document["paths"]["/v1/symbols"]["post"]["responses"]["503"].clone();
@@ -726,10 +726,8 @@ fn exact_symbol_contract_answers_each_outcome_in_the_list() -> TestResult {
     assert_invalid(&document, "shared schema `SymbolsParams` differs")?;
 
     let mut document = contract();
-    document["components"]["schemas"]["SymbolCandidatesResult"]["anyOf"]
-        .as_array_mut()
-        .ok_or("symbol outcomes must be an array")?
-        .truncate(1);
+    document["components"]["schemas"]["SymbolCandidatesResult"]["properties"]["candidates"]["type"] =
+        json!("object");
     assert_invalid(&document, "shared schema `SymbolCandidatesResult` differs")?;
     Ok(())
 }

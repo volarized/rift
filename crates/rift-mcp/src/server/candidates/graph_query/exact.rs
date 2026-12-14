@@ -133,28 +133,24 @@ impl RiftMcp {
         let Some(entry) = answer.symbols.into_iter().next() else {
             return Err(coverage_failure());
         };
-        match entry {
-            SymbolCandidatesResult::Unavailable { reason, .. } => {
-                return Ok(Err(unavailable(reason)));
-            }
-            SymbolCandidatesResult::Candidates {
+        {
+            let SymbolCandidatesResult {
                 candidates,
                 pagination,
                 ..
-            } => {
-                if candidates.is_empty() && pagination.total == 0 {
-                    return Ok(Ok(Some(facts)));
-                }
-                if candidates.len() != 1 {
-                    return Ok(Err(unavailable(SymbolUnavailableReason::Selection)));
-                }
-                let candidate = &candidates[0];
-                facts.symbol = Some(candidate_symbol(candidate, registry)?);
-                if query.syntax_element_selection().is_some() {
-                    facts.sources =
-                        crate::global::selected_sources(&client, candidate, &mut facts.publication)
-                            .await?;
-                }
+            } = entry;
+            if candidates.is_empty() && pagination.total == 0 {
+                return Ok(Ok(Some(facts)));
+            }
+            if candidates.len() != 1 {
+                return Ok(Err(unavailable(SymbolUnavailableReason::Selection)));
+            }
+            let candidate = &candidates[0];
+            facts.symbol = Some(candidate_symbol(candidate, registry)?);
+            if query.syntax_element_selection().is_some() {
+                facts.sources =
+                    crate::global::selected_sources(&client, candidate, &mut facts.publication)
+                        .await?;
             }
         }
         Ok(Ok(Some(facts)))
@@ -194,7 +190,7 @@ pub(super) async fn candidate_pages(
         .observe(&answer.evidence)
         .map_err(crate::global::publication_failure)?;
     let pages = match answer.value.symbols.first() {
-        Some(SymbolCandidatesResult::Candidates { pagination, .. }) => pagination.pages,
+        Some(SymbolCandidatesResult { pagination, .. }) => pagination.pages,
         _ => 1,
     };
     for page in 2..=pages {
@@ -208,8 +204,8 @@ pub(super) async fn candidate_pages(
             .observe(&more.evidence)
             .map_err(crate::global::publication_failure)?;
         let (
-            Some(SymbolCandidatesResult::Candidates { candidates, .. }),
-            Some(SymbolCandidatesResult::Candidates {
+            Some(SymbolCandidatesResult { candidates, .. }),
+            Some(SymbolCandidatesResult {
                 candidates: next, ..
             }),
         ) = (

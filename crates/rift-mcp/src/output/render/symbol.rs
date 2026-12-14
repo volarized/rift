@@ -11,44 +11,37 @@ pub(super) fn canonical(
     out: &mut crate::output::text::TextWriter,
     result: &SymbolCandidatesResult,
 ) -> Result<(), TextError> {
-    match result {
-        SymbolCandidatesResult::Unavailable { fqdn, reason } => {
-            out.raw_line(0, fqdn.as_str())?;
-            out.raw_line(0, &super::unavailable::line(*reason))
+    let SymbolCandidatesResult {
+        fqdn,
+        candidates,
+        pagination,
+    } = result;
+    out.raw_line(0, fqdn.as_str())?;
+    if pagination.pages > 0 || pagination.page > 1 {
+        out.raw_line(
+            0,
+            &format!("sources {}/{}:", pagination.page, pagination.pages),
+        )?;
+    }
+    for candidate in candidates {
+        out.raw_line(0, "candidate:")?;
+        if let Some(binding) = &candidate.binding {
+            for (key, value) in binding.facts() {
+                Lines::new(out, 0, 1).line(0, &format!("{key}: {value}"))?;
+            }
         }
-        SymbolCandidatesResult::Candidates {
-            fqdn,
-            candidates,
-            pagination,
-        } => {
-            out.raw_line(0, fqdn.as_str())?;
-            if pagination.pages > 0 || pagination.page > 1 {
-                out.raw_line(
-                    0,
-                    &format!("sources {}/{}:", pagination.page, pagination.pages),
-                )?;
+        for source in &candidate.sources {
+            out.raw_line(1, &source.uri.to_string())?;
+            Lines::new(out, 0, 1).line(1, &source.language.identity_segment())?;
+            for signature in &source.signatures {
+                Lines::new(out, 0, 1).verbatim(1, &signature.display)?;
             }
-            for candidate in candidates {
-                out.raw_line(0, "candidate:")?;
-                if let Some(binding) = &candidate.binding {
-                    for (key, value) in binding.facts() {
-                        Lines::new(out, 0, 1).line(0, &format!("{key}: {value}"))?;
-                    }
-                }
-                for source in &candidate.sources {
-                    out.raw_line(1, &source.uri.to_string())?;
-                    Lines::new(out, 0, 1).line(1, &source.language.identity_segment())?;
-                    for signature in &source.signatures {
-                        Lines::new(out, 0, 1).verbatim(1, &signature.display)?;
-                    }
-                    for block in &source.documentation {
-                        Lines::new(out, 0, 1).verbatim(1, &block.text)?;
-                    }
-                }
+            for block in &source.documentation {
+                Lines::new(out, 0, 1).verbatim(1, &block.text)?;
             }
-            Ok(())
         }
     }
+    Ok(())
 }
 
 /// Appends the resolver facts of `binding`, one `key: value` fact each.
@@ -92,74 +85,67 @@ pub(super) fn edges(
 ) -> Result<(), TextError> {
     use rift_protocol::mcp_edges::SymbolEdgesResult;
 
-    match result {
-        SymbolEdgesResult::Unavailable { fqdn, reason } => {
-            out.raw_line(0, fqdn.as_str())?;
-            out.raw_line(0, &super::unavailable::line(*reason))
+    let SymbolEdgesResult {
+        fqdn,
+        candidates,
+        pagination,
+        next_cursor,
+    } = result;
+    out.raw_line(0, fqdn.as_str())?;
+    if pagination.pages > 1 || pagination.page > 1 {
+        out.raw_line(
+            0,
+            &format!("candidates {}/{}:", pagination.page, pagination.pages),
+        )?;
+    }
+    if let Some(cursor) = next_cursor {
+        out.raw_line(0, &format!("next_cursor: {cursor}"))?;
+    }
+    for candidate in candidates {
+        out.raw_line(0, "candidate:")?;
+        if let Some(binding) = &candidate.binding {
+            for (key, value) in binding.facts() {
+                Lines::new(out, 0, 1).line(0, &format!("{key}: {value}"))?;
+            }
         }
-        SymbolEdgesResult::Candidates {
-            fqdn,
-            candidates,
-            pagination,
-            next_cursor,
-        } => {
-            out.raw_line(0, fqdn.as_str())?;
-            if pagination.pages > 1 || pagination.page > 1 {
-                out.raw_line(
-                    0,
-                    &format!("candidates {}/{}:", pagination.page, pagination.pages),
-                )?;
+        for source in &candidate.sources {
+            out.raw_line(1, &source.to_string())?;
+        }
+        for edge in &candidate.edges {
+            let mut facts = Facts::default();
+            facts.push_value(&edge.kind.0);
+            // An incoming edge names its caller; an outgoing one, its own source.
+            match &edge.from_symbol {
+                Some(caller) => facts.push_value(caller.as_str()),
+                None => facts.push_value(&edge.from.to_string()),
             }
-            if let Some(cursor) = next_cursor {
-                out.raw_line(0, &format!("next_cursor: {cursor}"))?;
+            if let Some(binding) = &edge.from_binding {
+                push_binding(&mut facts, binding);
             }
-            for candidate in candidates {
-                out.raw_line(0, "candidate:")?;
-                if let Some(binding) = &candidate.binding {
-                    for (key, value) in binding.facts() {
-                        Lines::new(out, 0, 1).line(0, &format!("{key}: {value}"))?;
-                    }
-                }
-                for source in &candidate.sources {
-                    out.raw_line(1, &source.to_string())?;
-                }
-                for edge in &candidate.edges {
-                    let mut facts = Facts::default();
-                    facts.push_value(&edge.kind.0);
-                    // An incoming edge names its caller; an outgoing one, its own source.
-                    match &edge.from_symbol {
-                        Some(caller) => facts.push_value(caller.as_str()),
-                        None => facts.push_value(&edge.from.to_string()),
-                    }
-                    if let Some(binding) = &edge.from_binding {
-                        push_binding(&mut facts, binding);
-                    }
-                    facts.push_value(edge.to.as_str());
-                    for provider in &edge.providers {
-                        facts.push_value(match provider {
-                            EdgeProvider::Static => "static",
-                            EdgeProvider::Engine => "engine",
-                            EdgeProvider::Lsp => "lsp",
-                        });
-                    }
-                    Lines::new(out, 0, 1).line(0, facts.as_str())?;
-                    for entry in &edge.entries {
-                        let place = match (&entry.range, &entry.source) {
-                            (Some(range), _) => format!("{}-{}", range.start, range.end),
-                            (None, Some(source)) => source.to_string(),
-                            (None, None) => String::new(),
-                        };
-                        let mut facts = Facts::default();
-                        facts.push_value(&place);
-                        if let Some(target) = &entry.target_source {
-                            facts.push_value(&target.to_string());
-                        }
-                        push_evidence(&mut facts, entry)?;
-                        Lines::new(out, 0, 1).line(1, facts.as_str())?;
-                    }
-                }
+            facts.push_value(edge.to.as_str());
+            for provider in &edge.providers {
+                facts.push_value(match provider {
+                    EdgeProvider::Static => "static",
+                    EdgeProvider::Engine => "engine",
+                    EdgeProvider::Lsp => "lsp",
+                });
             }
-            Ok(())
+            Lines::new(out, 0, 1).line(0, facts.as_str())?;
+            for entry in &edge.entries {
+                let place = match (&entry.range, &entry.source) {
+                    (Some(range), _) => format!("{}-{}", range.start, range.end),
+                    (None, Some(source)) => source.to_string(),
+                    (None, None) => String::new(),
+                };
+                let mut facts = Facts::default();
+                facts.push_value(&place);
+                if let Some(target) = &entry.target_source {
+                    facts.push_value(&target.to_string());
+                }
+                push_evidence(&mut facts, entry)?;
+                Lines::new(out, 0, 1).line(1, facts.as_str())?;
+            }
         }
     }
+    Ok(())
 }

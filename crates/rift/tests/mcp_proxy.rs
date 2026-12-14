@@ -1005,6 +1005,17 @@ async fn both_proxies_write_the_same_text_and_continue_retained_pages() -> TestR
 
     'cases: for (name, initial_request) in surface_corpus::prepared_corpus(&all).await? {
         let mut request = initial_request;
+        if name == "edges" {
+            let params = CallToolRequestParams::new(name).with_arguments(arguments(&request)?);
+            let (all_result, text_result) =
+                tokio::join!(all.call_tool(params.clone()), text.call_tool(params),);
+            let (all_failure, text_failure) =
+                (tool_failure(&all_result?)?, tool_failure(&text_result?)?);
+            assert_eq!(all_failure.code, ErrorCode::TemporarilyUnavailable);
+            assert_eq!(all_failure.text, text_failure.text);
+            assert!(all_failure.text.contains("no_results_found"));
+            continue;
+        }
         loop {
             if name == "search"
                 && let Err(error) = proxied_call(&all, "search", &request).await

@@ -3329,7 +3329,7 @@ mod tests {
                             rift_protocol::search_read::SearchUnavailable::Unavailable {
                                 reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
                                 view: None,
-                                warnings: vec![rift_protocol::read::ReadWarning::GlobalAccessDisabled],
+                                warnings: Vec::new(),
                             },
                         );
                         return std::future::ready(Ok(CallToolResult::structured(
@@ -4213,8 +4213,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_project_profile_query_logs_unavailable_diagnostics() -> TestResult {
-        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    async fn a_project_profile_query_preserves_its_unavailable_outcome() -> TestResult {
         let primary = tempfile::tempdir()?;
         let proxy = profile_proxy(primary.path())?;
         let upstream = connect_selected_upstream(&proxy, ":docs").await?;
@@ -4234,9 +4233,7 @@ mod tests {
             answer.content[0].as_text().ok_or("text answer")?.text,
             "unavailable | no_results_found\n",
         );
-        assert!(drain.queued_records().iter().any(|record| {
-            record.message() == "read warning" && record.fields().contains("global_access_disabled")
-        }));
+
         upstream.cancel().await?;
         Ok(())
     }

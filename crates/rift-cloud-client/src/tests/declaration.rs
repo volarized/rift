@@ -353,7 +353,7 @@ async fn mixed_position_outcomes_keep_binding_and_publication_evidence() {
         .as_array_mut()
         .expect("results")
         .push(json!({
-            "outcome":"unavailable", "position":position_json(1), "reason":"no_results_found"
+            "outcome":"missing", "position":position_json(1)
         }));
     let (_server, client) =
         operation_client(OperationFixture::SourceDeclarations(value, StatusCode::OK)).await;
@@ -375,9 +375,6 @@ async fn mixed_position_outcomes_keep_binding_and_publication_evidence() {
     );
     assert!(matches!(
         answer.value.results[2],
-        DeclarationPositionResult::Unavailable {
-            reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
-            ..
-        }
+        DeclarationPositionResult::Missing { .. }
     ));
 }

@@ -702,10 +702,15 @@ fn symbols_response(
 ) -> Response {
     use rift_protocol::identity::{SymbolAddress, SymbolFqdn};
     let mut revision = body["revision"].as_str().map(str::to_owned);
+    if refused.is_some_and(|named| {
+        requested_ids(&body["fqdn"])
+            .iter()
+            .any(|logical| named_address(named) == *logical)
+    }) {
+        return (StatusCode::SERVICE_UNAVAILABLE, [("content-type", "application/problem+json")],
+            json!({"type":"about:blank","title":"Service unavailable","detail":"read failed","status":503,"code":"rift.server.read_unavailable"}).to_string()).into_response();
+    }
     let entries=requested_ids(&body["fqdn"]).into_iter().map(|logical| {
-        if refused.is_some_and(|named| named_address(named) == logical) {
-            return json!({"fqdn":logical,"outcome":"unavailable","reason":"read_failed"});
-        }
         let internal=fixture_declarations(fixture).iter().map(|name|collected_identity(fixture,name)).chain(NAMED_POSITIONS.iter().map(named_identity)).find(|id| {
             SymbolFqdn::parse(id).ok().and_then(|id|SymbolAddress::new(&id.language(),&id.path()).ok()).is_some_and(|id|json!(id)==logical)
         });

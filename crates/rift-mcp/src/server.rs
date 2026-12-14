@@ -71,6 +71,14 @@ use crate::validation::{
     run_index_supervisor, workspace_watcher,
 };
 
+fn deadline_failure(operation: &str) -> ToolFailure {
+    errors::server::read_unavailable()
+        .operation(operation)
+        .detail("the request readiness deadline elapsed")
+        .mcp()
+        .tool_failure(wire::ErrorPhase::Read)
+}
+
 /// The lock a blocking operation's worker permit is recorded under, waits and holds alike.
 pub(crate) const WORKER_PERMIT_LOCK: &str = "worker.permit";
 
@@ -2623,7 +2631,7 @@ impl RiftMcp {
                     captured_package_search(&client, requested, parsed, &packages).await
                 },
             )
-            .await;
+            .await?;
         let publication = if route.client.is_some() && route.has_remote_owners {
             remote
                 .publication
@@ -2678,7 +2686,7 @@ impl RiftMcp {
             .global_read(deadline, &configuration, &read_context, |client, packages| async move {
                 package_patterns(&client, requested, &packages).await
             })
-            .await;
+            .await?;
         let publication = if route.client.is_some() && route.has_remote_owners {
             remote
                 .publication
@@ -2692,19 +2700,14 @@ impl RiftMcp {
         Ok((Json(answer), publication))
     }
 
-    /// Resolves the package context and runs `read` over the packages the global API
-    /// serves, both inside one MCP request deadline.
-    ///
-    /// A route the global API did not answer, a route serving no package, a failed read,
-    /// and a spent deadline all answer `T::default()`: the read answers project hits alone,
-    /// and the route carries the typed warning naming why.
+    /// Resolves the package context and reads every selected package within one deadline.
     async fn global_read<T, Read, Answer>(
         &self,
         deadline: RequestDeadline,
         configuration: &rift_protocol::configuration::GlobalConfiguration,
         read_context: &ReadContext,
         read: Read,
-    ) -> (GlobalRoute, T)
+    ) -> Result<(GlobalRoute, T), ToolFailure>
     where
         T: Default,
         Read: FnOnce(
@@ -2713,17 +2716,21 @@ impl RiftMcp {
         ) -> Answer,
         Answer: std::future::Future<Output = Result<T, RiftError>>,
     {
-        let mut route = match tokio::time::timeout_at(
+        let mut route = tokio::time::timeout_at(
             deadline.at(),
             Box::pin(self.global.route(configuration, read_context)),
         )
         .await
-        {
-            Ok(route) => route,
-            Err(source) => self.global.deadline_exceeded(read_context, source),
-        };
-        let (Some(client), false) = (route.client.clone(), !route.has_remote_owners) else {
-            return (route, T::default());
+        .map_err(|_| deadline_failure("global read"))?;
+        if matches!(route.state, crate::global::RouteState::Unavailable { .. }) {
+            return Err(errors::server::read_unavailable()
+                .operation("global read")
+                .detail("the global API did not answer the selected package read")
+                .mcp()
+                .tool_failure(wire::ErrorPhase::Read));
+        }
+        let (Some(client), true) = (route.client.clone(), route.has_remote_owners) else {
+            return Ok((route, T::default()));
         };
         let packages = route.remote_packages.clone();
         let answer =
@@ -2731,20 +2738,11 @@ impl RiftMcp {
                 Ok(Ok(answer)) => answer,
                 Ok(Err(error)) => {
                     route.discard_remote(&error);
-                    T::default()
+                    return Err(error.mcp().tool_failure(wire::ErrorPhase::Read));
                 }
-                Err(source) => {
-                    route.discard_remote(
-                        &errors::client::request_failed()
-                            .operation("global read")
-                            .reason("global request deadline elapsed")
-                            .source(source)
-                            .error(),
-                    );
-                    T::default()
-                }
+                Err(_) => return Err(deadline_failure("global read")),
             };
-        (route, answer)
+        Ok((route, answer))
     }
 
     /// Executes one search against the published snapshot `resolved` captured.
@@ -7998,12 +7996,8 @@ done
             .await?;
         client.cancel().await?;
         server_task.await?.map_err(std::io::Error::other)?;
-        assert_eq!(result.is_error, Some(false));
-        let result = result
-            .structured_content
-            .ok_or("typed result-bound refusal")?;
-        assert_eq!(result["symbols"][0]["outcome"], "unavailable");
-        assert_eq!(result["symbols"][0]["reason"], "result_bound");
+        let text = assert_error_result(&result, "temporarily_unavailable")?;
+        assert!(text.contains("result_bound"), "{text}");
         Ok(())
     }
 
@@ -8820,7 +8814,7 @@ done
         .map_err(|_| "a history read waits on no fill")??
         .0;
         let [
-            rift_protocol::symbol_read::SymbolCandidatesResult::Candidates {
+            rift_protocol::symbol_read::SymbolCandidatesResult {
                 fqdn, candidates, ..
             },
         ] = answer.symbols.as_slice()
@@ -8991,7 +8985,7 @@ done
             .results
             .iter()
             .map(|hit| match &hit.hit {
-                rift_protocol::read::SearchHitTarget::Symbol { symbol } => symbol.name.as_str(),
+                rift_protocol::search::SearchHitTarget::Symbol { symbol } => symbol.name.as_str(),
                 _ => "",
             })
             .collect::<Vec<_>>();
@@ -9069,7 +9063,7 @@ done
                 .results
                 .iter()
                 .map(|hit| match &hit.hit {
-                    rift_protocol::read::SearchHitTarget::Symbol { symbol } => {
+                    rift_protocol::search::SearchHitTarget::Symbol { symbol } => {
                         (symbol.name.clone(), hit.last_revision.is_some())
                     }
                     _ => (String::new(), hit.last_revision.is_some()),
@@ -9657,7 +9651,7 @@ done
         let read = || server.symbols(Parameters(params.clone()), rmcp::model::Extensions::new());
         let first = read().await?.0;
         let [
-            rift_protocol::symbol_read::SymbolCandidatesResult::Candidates {
+            rift_protocol::symbol_read::SymbolCandidatesResult {
                 fqdn, candidates, ..
             },
         ] = first.symbols.as_slice()
@@ -11785,11 +11779,8 @@ done
             .symbols(Parameters(request), rmcp::model::Extensions::default())
             .await
             .map_err(rmcp::ErrorData::from)?;
-        let rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { candidates, .. } =
-            symbols.symbols.remove(0)
-        else {
-            return Err("the parsed BLOB declaration remains retrievable".into());
-        };
+        let rift_protocol::symbol_read::SymbolCandidatesResult { candidates, .. } =
+            symbols.symbols.remove(0);
         assert_eq!(candidates.len(), 1);
         let found = &candidates[0];
         assert_eq!(found.symbol.name, "BLOB");

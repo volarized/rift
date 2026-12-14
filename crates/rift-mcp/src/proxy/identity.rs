@@ -247,7 +247,8 @@ pub(super) fn qualify_symbol_result(
     backend: &str,
 ) -> Result<(), RiftError> {
     let owner = backend_source_owner(backend);
-    if let SymbolCandidatesResult::Candidates { candidates, .. } = result {
+    let SymbolCandidatesResult { candidates, .. } = result;
+    {
         for candidate in candidates {
             for source in &mut candidate.sources {
                 qualify_source(&mut source.uri, "symbols", &owner)?;
@@ -268,7 +269,8 @@ pub(super) fn qualify_edges_result(
     backend: &str,
 ) -> Result<(), RiftError> {
     let owner = backend_source_owner(backend);
-    if let rift_protocol::mcp_edges::SymbolEdgesResult::Candidates { candidates, .. } = result {
+    let rift_protocol::mcp_edges::SymbolEdgesResult { candidates, .. } = result;
+    {
         for candidate in candidates {
             for source in &mut candidate.sources {
                 qualify_source(source, "edges", &owner)?;
@@ -452,18 +454,15 @@ mod tests {
         let original = result.clone();
         qualify_symbol_result(&mut result, "example:docs")?;
         let (
-            SymbolCandidatesResult::Candidates {
+            SymbolCandidatesResult {
                 fqdn, candidates, ..
             },
-            SymbolCandidatesResult::Candidates {
+            SymbolCandidatesResult {
                 fqdn: old_fqdn,
                 candidates: old,
                 ..
             },
-        ) = (result, original)
-        else {
-            return Err("candidate result required".into());
-        };
+        ) = (result, original);
         assert_eq!(fqdn, old_fqdn);
         let source = &candidates[0].sources[0];
         assert_eq!(source.uri.selector("project"), Some("example"));

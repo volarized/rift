@@ -223,12 +223,9 @@ async fn assert_exact_profile_reads(
     let request = crate::workspace_client::symbol_source_request(profile_id, "lib.rs")?;
     let found = proxied_call(client, "symbols", &request).await?;
     let found: SymbolCandidatesResult = serde_json::from_value(found)?;
-    let SymbolCandidatesResult::Candidates {
+    let SymbolCandidatesResult {
         fqdn, candidates, ..
-    } = found
-    else {
-        return Err("project profile symbol unavailable".into());
-    };
+    } = found;
     assert_eq!(
         fqdn.as_str(),
         request["fqdn"].as_str().ok_or("public address")?

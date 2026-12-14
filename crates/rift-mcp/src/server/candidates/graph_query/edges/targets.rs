@@ -150,9 +150,8 @@ impl AdjacencyWalk<'_> {
                 )
                 .await?;
                 let revision = answer.revision;
-                let Some(rift_protocol::symbol_read::SymbolCandidatesResult::Candidates {
-                    mut candidates,
-                    ..
+                let Some(rift_protocol::symbol_read::SymbolCandidatesResult {
+                    mut candidates, ..
                 }) = answer.symbols.into_iter().next()
                 else {
                     named.push(None);

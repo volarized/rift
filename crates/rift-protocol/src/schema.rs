@@ -2909,20 +2909,12 @@ mod tests {
     }
 
     #[test]
-    fn search_model_empty_defaults_are_declared() {
-        let array = json!([]);
-        assert_default_cases(vec![
-            (
-                "SearchHit",
-                serde_json::to_value(schema_for!(SearchHit)).expect("schema"),
-                vec![("matched_by", array.clone())],
-            ),
-            (
-                "SearchResult",
-                serde_json::to_value(schema_for!(crate::search::SearchResult)).expect("schema"),
-                vec![("warnings", array)],
-            ),
-        ]);
+    fn search_hit_empty_defaults_are_declared() {
+        assert_default_cases(vec![(
+            "SearchHit",
+            serde_json::to_value(schema_for!(SearchHit)).expect("schema"),
+            vec![("matched_by", json!([]))],
+        )]);
     }
 
     /// `SearchHitTarget`'s `file` arm states `default: []` on `languages` and leaves it out

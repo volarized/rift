@@ -20,7 +20,7 @@ async fn test_fixture_paged_reads_ask_for_the_advertised_page_limit() {
             .map(|read| read.value)
             .expect("exact read");
         assert!(
-            matches!(&result.symbols[0], rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { candidates, .. } if candidates.len() == 1)
+            matches!(&result.symbols[0], rift_protocol::symbol_read::SymbolCandidatesResult { candidates, .. } if candidates.len() == 1)
         );
         assert_eq!(server.state.last_query.lock().await.as_deref(), None);
         let requests = server.state.request_log.lock().await;

@@ -23,13 +23,8 @@ pub(super) fn read(
         binding: None,
         include: BTreeSet::default(),
     };
-    let SymbolCandidatesResult::Candidates { candidates, .. } =
-        reads.symbol_candidates(&request, &reads.local_context()?)?
-    else {
-        return errors::server::read_symbol_not_found()
-            .fqdn(id.as_str())
-            .fail();
-    };
+    let SymbolCandidatesResult { candidates, .. } =
+        reads.symbol_candidates(&request, &reads.local_context()?)?;
     let mut sources = Vec::new();
     for source in candidates
         .into_iter()

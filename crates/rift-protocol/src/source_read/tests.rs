@@ -272,9 +272,8 @@ fn mixed_position_outcomes_retain_target_binding_and_request_order() {
             DeclarationPositionResult::Missing {
                 position: request.positions[1].clone(),
             },
-            DeclarationPositionResult::Unavailable {
+            DeclarationPositionResult::Missing {
                 position: request.positions[2].clone(),
-                reason: SymbolUnavailableReason::NoResultsFound,
             },
         ],
     };

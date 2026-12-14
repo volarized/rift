@@ -2,6 +2,7 @@ use super::*;
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::HistoryConfiguration;
+use rift_protocol::mcp_edges::SymbolEdgesResult;
 use rift_protocol::read::SymbolFqdn;
 use rift_protocol::revision::Revision;
 use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult};
@@ -124,7 +125,7 @@ fn candidate_pages_after_edit_match_cold_pages_without_building_lexical_units() 
         params.page = page;
         cold_params.page = page;
         let answer = edited.symbol_candidates(&params, &edited.local_context()?)?;
-        assert!(matches!(answer, SymbolCandidatesResult::Candidates { .. }));
+        assert!(matches!(answer, SymbolCandidatesResult { .. }));
         assert_eq!(
             answer,
             cold.symbol_candidates(&cold_params, &cold.local_context()?)?
@@ -157,7 +158,7 @@ fn a_tree_revision_the_service_no_longer_serves_refuses() -> TestResult {
             &open_candidates(Some(served.clone()))?,
             &service.local_context()?
         )?,
-        SymbolCandidatesResult::Candidates { .. }
+        SymbolCandidatesResult { .. }
     ));
     let id = open_identity(&service)?;
     assert_eq!(
@@ -594,14 +595,11 @@ fn candidates_group_typescript_overloads_and_keep_source_metadata() -> TestResul
     let mut request: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
         "fqdn":"rift://symbol/typescript/index#open", "include":["signatures","documentation"]
     }))?;
-    let SymbolCandidatesResult::Candidates {
+    let SymbolCandidatesResult {
         candidates,
         pagination,
         ..
-    } = service.symbol_candidates(&request, &service.local_context()?)?
-    else {
-        return Err("established overload candidate".into());
-    };
+    } = service.symbol_candidates(&request, &service.local_context()?)?;
     assert_eq!(pagination.total, 3, "the page counts sources");
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].sources.len(), 3);
@@ -620,13 +618,10 @@ fn candidates_group_typescript_overloads_and_keep_source_metadata() -> TestResul
         2
     );
     request.source = Some(candidates[0].sources[0].uri.clone());
-    let SymbolCandidatesResult::Candidates {
+    let SymbolCandidatesResult {
         candidates: selected,
         ..
-    } = service.symbol_candidates(&request, &service.local_context()?)?
-    else {
-        return Err("source-selected overload candidate".into());
-    };
+    } = service.symbol_candidates(&request, &service.local_context()?)?;
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].sources, vec![candidates[0].sources[0].clone()]);
     Ok(())
@@ -646,11 +641,8 @@ fn candidates_keep_extensionless_addresses_independent_and_distinguish_absence()
     let service = build(directory.path())?;
     let mut request: SymbolCandidatesParams =
         serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/typescript/index#open"}))?;
-    let SymbolCandidatesResult::Candidates { candidates, .. } =
-        service.symbol_candidates(&request, &service.local_context()?)?
-    else {
-        return Err("independent candidates".into());
-    };
+    let SymbolCandidatesResult { candidates, .. } =
+        service.symbol_candidates(&request, &service.local_context()?)?;
     assert_eq!(candidates.len(), 2);
     assert_ne!(candidates[0].sources[0].uri, candidates[1].sources[0].uri);
     assert_eq!(
@@ -663,7 +655,7 @@ fn candidates_keep_extensionless_addresses_independent_and_distinguish_absence()
     request.fqdn =
         rift_protocol::identity::SymbolAddress::parse("rift://symbol/typescript/index#absent")?;
     assert!(
-        matches!(service.symbol_candidates(&request, &service.local_context()?)?,SymbolCandidatesResult::Candidates {candidates,..} if candidates.is_empty())
+        matches!(service.symbol_candidates(&request, &service.local_context()?)?,SymbolCandidatesResult {candidates,..} if candidates.is_empty())
     );
     Ok(())
 }
@@ -680,11 +672,8 @@ fn candidates_merge_interfaces_with_functions_but_keep_aliases_independent() -> 
         let request: SymbolCandidatesParams = serde_json::from_value(
             serde_json::json!({"fqdn":format!("rift://symbol/typescript/index#{name}")}),
         )?;
-        let SymbolCandidatesResult::Candidates { candidates, .. } =
-            service.symbol_candidates(&request, &service.local_context()?)?
-        else {
-            return Err("established TypeScript candidates".into());
-        };
+        let SymbolCandidatesResult { candidates, .. } =
+            service.symbol_candidates(&request, &service.local_context()?)?;
         assert_eq!(candidates.len(), expected, "{name}");
     }
     Ok(())
@@ -702,11 +691,8 @@ fn candidates_merge_typescript_namespaces_and_keep_independent_values() -> TestR
         let request: SymbolCandidatesParams = serde_json::from_value(
             serde_json::json!({"fqdn":format!("rift://symbol/typescript/index#{name}")}),
         )?;
-        let SymbolCandidatesResult::Candidates { candidates, .. } =
-            service.symbol_candidates(&request, &service.local_context()?)?
-        else {
-            return Err("TypeScript candidates".into());
-        };
+        let SymbolCandidatesResult { candidates, .. } =
+            service.symbol_candidates(&request, &service.local_context()?)?;
         assert_eq!(candidates.len(), expected, "{name}");
     }
     Ok(())
@@ -1021,10 +1007,7 @@ fn edges_follow_candidate_and_direction_selection_over_every_use() -> TestResult
         Ok(answer)
     };
     for direction in [TraversalDirection::In, TraversalDirection::Out] {
-        let SymbolEdgesResult::Candidates { candidates, .. } = read("lonely", direction, 10, None)?
-        else {
-            return Err(format!("lonely {direction:?} answers its candidate").into());
-        };
+        let SymbolEdgesResult { candidates, .. } = read("lonely", direction, 10, None)?;
         assert!(
             candidates
                 .iter()
@@ -1032,9 +1015,7 @@ fn edges_follow_candidate_and_direction_selection_over_every_use() -> TestResult
         );
     }
     let outgoing = TraversalDirection::Out;
-    let SymbolEdgesResult::Candidates { candidates, .. } = read("busy", outgoing, 10, None)? else {
-        return Err("busy answers its candidate".into());
-    };
+    let SymbolEdgesResult { candidates, .. } = read("busy", outgoing, 10, None)?;
     let first_cursor = assert_ordered_edge_pages(&candidates, |limit, cursor| {
         read("busy", outgoing, limit, cursor)
     })?;
@@ -1048,7 +1029,6 @@ fn assert_ordered_edge_pages(
     candidates: &[rift_protocol::mcp_edges::CandidateEdges],
     read: impl Fn(u64, Option<&str>) -> TestResult<rift_protocol::mcp_edges::SymbolEdgesResult>,
 ) -> TestResult<String> {
-    use rift_protocol::mcp_edges::SymbolEdgesResult;
     let flatten = |candidates: &[rift_protocol::mcp_edges::CandidateEdges]| {
         candidates[0]
             .edges
@@ -1070,14 +1050,11 @@ fn assert_ordered_edge_pages(
     let mut first_cursor = None;
     let mut entries = Vec::new();
     for (index, range) in ranges.iter().enumerate() {
-        let SymbolEdgesResult::Candidates {
+        let SymbolEdgesResult {
             candidates,
             next_cursor,
             ..
-        } = read(1, cursor.as_deref())?
-        else {
-            return Err("busy edge page".into());
-        };
+        } = read(1, cursor.as_deref())?;
         let page = flatten(&candidates);
         let expected = full
             .iter()
@@ -1118,7 +1095,6 @@ fn reject_edge_cursors(
     first_cursor: &str,
     read: impl Fn(u64, Option<&str>) -> TestResult<rift_protocol::mcp_edges::SymbolEdgesResult>,
 ) -> TestResult {
-    use rift_protocol::mcp_edges::SymbolEdgesResult;
     let mut invalid = vec![
         String::new(),
         "not-a-cursor".to_owned(),
@@ -1134,15 +1110,21 @@ fn reject_edge_cursors(
     publication[2]["analyzer_revision"] = serde_json::json!("another-analysis");
     invalid.push(data_encoding::BASE64URL_NOPAD.encode(&serde_json::to_vec(&publication)?));
     for cursor in invalid {
-        assert!(matches!(
-            read(1, Some(&cursor))?,
-            SymbolEdgesResult::Unavailable { .. }
-        ));
+        let error = read(1, Some(&cursor))
+            .expect_err("invalid cursor")
+            .downcast::<rift_error::RiftError>()?;
+        assert_eq!(
+            error.slug(),
+            rift_error::errors::server::read_unavailable::SLUG
+        );
     }
-    assert!(matches!(
-        read(2, Some(first_cursor))?,
-        SymbolEdgesResult::Unavailable { .. }
-    ));
+    let error = read(2, Some(first_cursor))
+        .expect_err("invalid cursor")
+        .downcast::<rift_error::RiftError>()?;
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::server::read_unavailable::SLUG
+    );
     Ok(())
 }
 
@@ -1269,9 +1251,7 @@ fn assert_engine_claim_projections(
         context,
         claims,
     )?;
-    let rift_protocol::mcp_edges::SymbolEdgesResult::Candidates { candidates, .. } = edges else {
-        return Err("candidate edges".into());
-    };
+    let rift_protocol::mcp_edges::SymbolEdgesResult { candidates, .. } = edges;
     assert!(
         candidates[0]
             .edges
@@ -1456,15 +1436,11 @@ fn incoming_edges_keep_competing_claims_at_a_selected_use() -> TestResult {
 fn assert_dispute_pages(
     read: impl Fn(Option<&str>) -> TestResult<rift_protocol::mcp_edges::SymbolEdgesResult>,
 ) -> TestResult {
-    use rift_protocol::mcp_edges::SymbolEdgesResult;
-    let SymbolEdgesResult::Candidates {
+    let SymbolEdgesResult {
         candidates,
         next_cursor,
         ..
-    } = read(None)?
-    else {
-        return Err("incoming candidates".into());
-    };
+    } = read(None)?;
     let targets = candidates[0]
         .edges
         .iter()
@@ -1481,14 +1457,11 @@ fn assert_dispute_pages(
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].range, entries[1].range);
     assert!(next_cursor.is_some());
-    let SymbolEdgesResult::Candidates {
+    let SymbolEdgesResult {
         candidates,
         next_cursor,
         ..
-    } = read(next_cursor.as_deref())?
-    else {
-        return Err("incoming next page".into());
-    };
+    } = read(next_cursor.as_deref())?;
     assert!(next_cursor.is_none());
     assert!(
         candidates[0]
@@ -1559,20 +1532,14 @@ fn state_sources(service: &ReadService, address: &str) -> TestResult<Vec<String>
     let context = service.local_context()?;
     let request: SymbolCandidatesParams =
         serde_json::from_value(serde_json::json!({ "fqdn": address }))?;
-    let SymbolCandidatesResult::Candidates { candidates, .. } =
-        service.symbol_candidates(&request, &context)?
-    else {
-        return Ok(Vec::new());
-    };
+    let SymbolCandidatesResult { candidates, .. } =
+        service.symbol_candidates(&request, &context)?;
     let mut sources = Vec::new();
     for source in candidates.iter().flat_map(|candidate| &candidate.sources) {
         let mut selected = request.clone();
         selected.source = Some(source.uri.clone());
-        let SymbolCandidatesResult::Candidates { candidates, .. } =
-            service.symbol_candidates(&selected, &context)?
-        else {
-            return Err(format!("{} does not select its own candidate", source.uri).into());
-        };
+        let SymbolCandidatesResult { candidates, .. } =
+            service.symbol_candidates(&selected, &context)?;
         assert_eq!(candidates.len(), 1, "{}", source.uri);
         sources.push(source.uri.without_range().to_string());
     }

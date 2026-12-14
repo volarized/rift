@@ -356,11 +356,8 @@ fn source_metadata_matches_local_placement_for_nested_and_equal_range_nodes() ->
                 page: 1,
                 max_results: rift_protocol::read::MAX_RESULTS_DEFAULT,
             };
-            let SymbolCandidatesResult::Candidates { candidates, .. } =
-                reads.symbol_candidates(&request, &reads.local_context()?)?
-            else {
-                panic!("established declaration")
-            };
+            let SymbolCandidatesResult { candidates, .. } =
+                reads.symbol_candidates(&request, &reads.local_context()?)?;
             let revision = reads.served_revision()?;
             for source in candidates
                 .into_iter()

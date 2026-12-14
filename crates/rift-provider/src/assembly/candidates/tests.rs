@@ -159,10 +159,10 @@ fn identities<'catalog>(
 ) -> Result<Vec<&'catalog SymbolCandidateIdentity>, SymbolUnavailableReason> {
     Ok(catalog.selected(request)?.into_keys().collect())
 }
-fn candidates(answer: SymbolCandidatesResult) -> Vec<SymbolCandidate> {
-    let SymbolCandidatesResult::Candidates { candidates, .. } = answer else {
-        panic!("candidate answer: {answer:?}")
-    };
+fn candidates(
+    answer: Result<SymbolCandidatesResult, SymbolUnavailableReason>,
+) -> Vec<SymbolCandidate> {
+    let SymbolCandidatesResult { candidates, .. } = answer.expect("candidate page");
     candidates
 }
 #[test]
@@ -229,7 +229,7 @@ fn identical_addresses_and_bytes_keep_full_bindings_and_internal_owners() {
     );
     assert_eq!(
         catalog.read(&request),
-        SymbolCandidatesResult::unavailable(&request, SymbolUnavailableReason::Selection)
+        Err(SymbolUnavailableReason::Selection)
     );
 }
 #[test]
@@ -251,14 +251,11 @@ fn full_source_inventory_pages_without_a_count_bound() {
     request.max_results = 1;
     for (page, path) in [(1, "f00000.ts"), (SOURCES, "f10000.ts")] {
         request.page = page;
-        let SymbolCandidatesResult::Candidates {
+        let SymbolCandidatesResult {
             candidates,
             pagination,
             ..
-        } = catalog.read(&request)
-        else {
-            panic!("page {page}")
-        };
+        } = catalog.read(&request).expect("candidate page");
         assert_eq!(pagination.total, SOURCES);
         assert_eq!(candidates.len(), 1);
         assert!(candidates[0].sources[0].uri.to_string().contains(path));
@@ -267,9 +264,7 @@ fn full_source_inventory_pages_without_a_count_bound() {
     request.source = Some(
         SourceAddress::parse("rift://source?namespace=local&path=f10000.ts#0-12").expect("source"),
     );
-    let SymbolCandidatesResult::Candidates { pagination, .. } = catalog.read(&request) else {
-        panic!("selected source")
-    };
+    let SymbolCandidatesResult { pagination, .. } = catalog.read(&request).expect("candidate page");
     assert_eq!(pagination.total, 1);
 }
 #[test]
@@ -295,7 +290,7 @@ fn source_and_binding_conflicts_cannot_establish_absence() {
     );
     assert_eq!(
         catalog.read(&request),
-        SymbolCandidatesResult::unavailable(&request, SymbolUnavailableReason::Selection)
+        Err(SymbolUnavailableReason::Selection)
     );
 }
 #[test]
@@ -304,11 +299,11 @@ fn empty_inventory_distinguishes_coverage_failure_from_proven_absence() {
     assert!(candidates(SymbolCandidateCatalog::new(vec![], true).read(&request)).is_empty());
     assert_eq!(
         SymbolCandidateCatalog::new(vec![], false).read(&request),
-        SymbolCandidatesResult::unavailable(&request, SymbolUnavailableReason::NoResultsFound)
+        Err(SymbolUnavailableReason::NoResultsFound)
     );
 }
 #[test]
-fn found_candidates_answer_under_incomplete_coverage() {
+fn incomplete_publications_refuse_found_candidates() {
     let catalog = SymbolCandidateCatalog::new(
         vec![source(
             identity(OWNER, "open", &[]),
@@ -320,9 +315,7 @@ fn found_candidates_answer_under_incomplete_coverage() {
     );
     let request = request();
     let answer = catalog.read(&request);
-    assert!(answer.is_valid_for_request(&request), "{answer:?}");
-    assert!(!catalog.is_complete());
-    assert_eq!(candidates(answer).len(), 1);
+    assert_eq!(answer, Err(SymbolUnavailableReason::NoResultsFound));
 }
 #[test]
 fn fileless_metadata_keeps_original_origin_without_requiring_bytes() {
@@ -398,7 +391,7 @@ fn invalid_pages_and_source_selectors_are_typed_refusals() {
         request.max_results = max_results;
         assert_eq!(
             catalog.read(&request),
-            SymbolCandidatesResult::unavailable(&request, SymbolUnavailableReason::ResultBound)
+            Err(SymbolUnavailableReason::ResultBound)
         );
     }
     request.page = 1;
@@ -409,7 +402,7 @@ fn invalid_pages_and_source_selectors_are_typed_refusals() {
     );
     assert_eq!(
         catalog.read(&request),
-        SymbolCandidatesResult::unavailable(&request, SymbolUnavailableReason::Selection)
+        Err(SymbolUnavailableReason::Selection)
     );
 }
 
@@ -448,14 +441,11 @@ fn projection_builds_only_requested_page_candidates_and_sources() {
             })
             .expect("selected page");
         assert_eq!(projected, (expected_candidates, expected_sources));
-        let SymbolCandidatesResult::Candidates {
+        let SymbolCandidatesResult {
             candidates,
             pagination,
             ..
-        } = answer
-        else {
-            panic!("candidate page")
-        };
+        } = answer;
         assert_eq!(pagination.total, 15);
         assert_eq!(candidates.len(), expected_candidates);
         assert_eq!(
@@ -491,14 +481,11 @@ fn paged_duplicate_sources_merge_all_metadata() {
         SymbolSourceInclude::Documentation,
     ]);
     let answer = catalog.read(&request);
-    let SymbolCandidatesResult::Candidates {
+    let SymbolCandidatesResult {
         candidates,
         pagination,
         ..
-    } = answer
-    else {
-        panic!("candidate page")
-    };
+    } = answer.expect("candidate page");
     assert_eq!(pagination.total, 1);
     assert_eq!(candidates[0].sources.len(), 1);
     assert_eq!(candidates[0].sources[0].signatures.len(), 2);

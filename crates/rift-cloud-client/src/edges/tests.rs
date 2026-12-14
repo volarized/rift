@@ -51,15 +51,21 @@ async fn cached_edge_capability_does_not_retry_an_unsupported_operation() {
     );
 }
 #[tokio::test]
-async fn unanswered_edges_keep_their_typed_reason() {
-    let mut value = page();
-    value["symbols"][0] = json!({"fqdn":SEED,"outcome":"unavailable","reason":"no_results_found"});
-    let answer = read(value).await.expect("typed unavailable");
+async fn failed_edge_reads_return_one_typed_error() {
+    let (_server, client) = operation_client(OperationFixture::EdgeRefusal {
+        value: json!({"type":"about:blank", "title":"Service unavailable", "detail":"read deadline elapsed", "status":503, "code":"rift.server.read_unavailable"}),
+        problem: true,
+    }).await;
+    let error = client
+        .edges_with_evidence(&request())
+        .await
+        .expect_err("failed read");
     assert_eq!(
-        serde_json::to_value(answer).expect("result")["symbols"][0]["reason"],
-        "no_results_found"
+        error.slug(),
+        rift_error::errors::server::read_unavailable::SLUG
     );
 }
+
 #[tokio::test]
 async fn occurrence_pages_preserve_parallel_records_and_original_selection() {
     let (server, client) = operation_client(OperationFixture::Edges {
@@ -156,11 +162,7 @@ async fn merged_edge_providers_are_requested_and_default_edges_omit_them() {
         json!(["engine", "static"])
     );
     let default = read(page()).await.expect("default occurrences");
-    let rift_protocol::mcp_edges::SymbolEdgesResult::Candidates { candidates, .. } =
-        &default.symbols[0]
-    else {
-        panic!("candidate");
-    };
+    let rift_protocol::mcp_edges::SymbolEdgesResult { candidates, .. } = &default.symbols[0];
     assert!(candidates[0].edges[0].providers.is_empty());
 }
 #[tokio::test]
@@ -270,10 +272,6 @@ async fn raw_edge_pages_retain_every_original_record() {
             .collect(),
     );
     let answer = read(answer).await.expect("all original records");
-    let rift_protocol::mcp_edges::SymbolEdgesResult::Candidates { candidates, .. } =
-        &answer.symbols[0]
-    else {
-        panic!("candidate edges")
-    };
+    let rift_protocol::mcp_edges::SymbolEdgesResult { candidates, .. } = &answer.symbols[0];
     assert_eq!(candidates[0].edges[0].entries.len(), 101);
 }

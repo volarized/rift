@@ -37,11 +37,6 @@ async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {
         ("settings.yaml", "yaml_beacon: 1\n", "yaml_beacon"),
         ("settings.toml", "toml_beacon = 1\n", "toml_beacon"),
         ("src/lib.rs", "pub fn rust_beacon() {}", "rust_beacon"),
-        (
-            "pkg/bad.py",
-            "def valid_beacon():\n    pass\ndef broken(: pass\n",
-            "valid_beacon",
-        ),
     ];
     let mut files = cases
         .iter()
@@ -54,11 +49,15 @@ async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {
     ));
     let (_directory, client, task) = served_workspace(&files, None).await?;
     for (path, source, name) in cases {
-        let id = captured_seed(&client, name, path).await?;
+        let id = captured_seed(&client, name, path)
+            .await
+            .map_err(|error| format!("{path}: {error}"))?;
         let request = workspace_client::symbol_source_request(&id, path)
             .map_err(|error| format!("{path} ({id}): {error}"))?;
         let logical = request["fqdn"].clone();
-        let symbol = call_retrying_acceptance(&client, tool_request("symbols", &request)).await?;
+        let symbol = call_retrying_acceptance(&client, tool_request("symbols", &request))
+            .await
+            .map_err(|error| format!("{path} ({id}): {error}"))?;
         let candidate = &symbol["symbols"][0]["candidates"][0];
         assert_eq!(candidate["symbol"]["name"], name, "{symbol}");
         assert_eq!(candidate["symbol"]["fqdn"], logical, "{symbol}");
@@ -67,13 +66,56 @@ async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {
             Some(1),
             "{symbol}"
         );
-        let elements =
-            workspace_client::syntax_rows(&client, &id, symbol["revision"].as_str()).await?;
+        let elements = workspace_client::syntax_rows(&client, &id, symbol["revision"].as_str())
+            .await
+            .map_err(|error| format!("{path} syntax: {error}"))?;
         assert!(
             elements.iter().any(|element| element["source"]["value"]
                 .as_str()
                 .is_some_and(|text| source.contains(text) && text.contains(name))),
             "{elements:?}"
+        );
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_python_source_fails_the_whole_declaration_read() -> TestResult {
+    let (_directory, client, task) = served_workspace(
+        &[
+            ("src/pkg/main.py", "def python_beacon():\n    return 1\n"),
+            (
+                "pkg/bad.py",
+                "def valid_beacon():\n    pass\ndef broken(: pass\n",
+            ),
+            (
+                "pyproject.toml",
+                "[build-system]\nrequires=['hatchling']\nbuild-backend='hatchling.build'\n",
+            ),
+        ],
+        None,
+    )
+    .await?;
+    for (name, path) in [
+        ("python_beacon", "src/pkg/main.py"),
+        ("valid_beacon", "pkg/bad.py"),
+    ] {
+        let request = workspace_client::query::declaration(name, path);
+        let failure = workspace_client::failed_call(
+            client
+                .call_tool(tool_request("search", &serde_json::to_value(request)?))
+                .await,
+        )?;
+        assert_eq!(
+            failure.code,
+            rift_protocol::error::ErrorCode::TemporarilyUnavailable
+        );
+        assert!(
+            failure.text.contains("no_results_found"),
+            "{}",
+            failure.text
         );
     }
     client.cancel().await?;

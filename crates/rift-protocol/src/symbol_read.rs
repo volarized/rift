@@ -357,8 +357,11 @@ fn indices_fit(indices: &[u64], length: usize) -> bool {
 }
 
 /// Why an exact selection cannot establish presence or definite absence.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(
+    Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize, strum::AsRefStr,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum SymbolUnavailableReason {
     /// The selected release has no accepted publication.
     ExactRelease,
@@ -376,6 +379,17 @@ pub enum SymbolUnavailableReason {
     ResultBound,
     /// Source and complete binding selectors do not establish one applicable selection.
     Selection,
+}
+
+impl SymbolUnavailableReason {
+    /// Converts a failed selection into one typed error for the requested operation.
+    #[must_use]
+    pub fn read_error(self, operation: &str) -> rift_error::RiftError {
+        rift_error::errors::server::read_unavailable()
+            .operation(operation)
+            .detail(self.as_ref())
+            .error()
+    }
 }
 
 #[cfg(test)]

@@ -145,8 +145,8 @@ fn flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), S
     Ok(())
 }
 
-/// Checks an `edges` answer: each entry opens with its address, an unavailable one names its
-/// reason, and each candidate lists its sources, then each edge as `kind | from | to` with
+/// Checks an `edges` answer: each entry opens with its address, and each candidate lists
+/// its sources, then each edge as `kind | from | to` with
 /// every occurrence of that edge below it.
 fn edges_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
     let entries = structured["symbols"].as_array().ok_or("$.symbols")?;
@@ -155,9 +155,6 @@ fn edges_text_states(text: &str, structured: &serde_json::Value) -> Result<(), S
         let id = entry["fqdn"].as_str().ok_or("$.symbols[].fqdn")?;
         if !lines.any(|line| line == id) {
             return Err(format!("missing the block of {id}"));
-        }
-        if entry["outcome"] == "unavailable" {
-            continue;
         }
         let candidates = entry["candidates"]
             .as_array()

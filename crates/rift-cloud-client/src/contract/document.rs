@@ -394,11 +394,8 @@ fn edges() -> Value {
             "examples":{"edges":{"value":{"fqdn":"rift://symbol/rust/demo#entry","direction":"out","context":{"packages":[{"manager":"cargo","registry":"crates.io","name":"demo","version":"1.0.0"}]}}}}
         }}},
         "responses":{
-            "200":{"description":"Candidate occurrences or typed unavailable entries.","content":{"application/json":{
-                "schema":{"$ref":"#/components/schemas/EdgesResult"},"examples":{"edges":edges_200(),"unavailable":{"value":{
-                    "revision":"rift://revision/cargo/demo@1.0.0","analyzer_revision":"analyzer-v1","corpus_revision":"corpus-v1",
-                    "symbols":[{"fqdn":"rift://symbol/rust/demo#entry","outcome":"unavailable","reason":"no_results_found"}]
-                }}}
+            "200":{"description":"Candidate occurrences.","content":{"application/json":{
+                "schema":{"$ref":"#/components/schemas/EdgesResult"},"examples":{"edges":edges_200()}
             }}},
             "503":{"description":"The service is temporarily unavailable.","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/ProblemDetails"}}}}
         }
@@ -458,7 +455,7 @@ fn flows() -> Value {
 fn symbols() -> Value {
     json!({
         "summary": "Read independent symbol candidates.",
-        "description": "Returns candidates in requested address order after source and full binding selection. Each candidate retains its source addresses, language, origin and requested signatures or documentation. Candidate paging follows selection. Syntax and bytes are read through sources. An unavailable selection returns its typed reason; an unanswered read uses no_results_found.",
+        "description": "Returns candidates in requested address order after source and full binding selection. Each candidate retains its source addresses, language, origin and requested signatures or documentation. Candidate paging follows selection. Syntax and bytes are read through sources. A failed selection fails the whole request with one typed error.",
         "requestBody": {
             "description": "Selects language-qualified addresses, source and full binding before candidate paging.",
             "required": true,
@@ -513,7 +510,7 @@ fn sources() -> Value {
     let position = json!({"unit":unit,"line":0,"character":7});
     let mut operation = json!({
         "summary": "Read selected source bytes and syntax, or find declarations at source positions.",
-        "description": "The server reads the exact source address in `uri`. With `include: [\"syntax\"]`, metadata identifies the established declaration holding each element. Offsets refer to the full file. Each position names a whole collected file in `unit`; origin and state are part of that address. Found results carry a logical symbol and exact target source. Positions count UTF-8 bytes or UTF-16 code units within decoded lines ending at LF, CRLF or EOF. A position must end at a character boundary. Malformed batches are rejected before lookup; invalid positions in a valid batch yield unavailable. Proven absence yields missing; competing innermost declarations yield unavailable. Results retain request order. Found results carry target_binding when addresses leave several candidates.",
+        "description": "The server reads the exact source address in `uri`. With `include: [\"syntax\"]`, metadata identifies the established declaration holding each element. Offsets refer to the full file. Each position names a whole collected file in `unit`; origin and state are part of that address. Found results carry a logical symbol and exact target source. Positions count UTF-8 bytes or UTF-16 code units within decoded lines ending at LF, CRLF or EOF. A position must end at a character boundary. Malformed batches are rejected before lookup. Invalid positions or competing innermost declarations fail the whole request with one typed error. Proven absence yields missing. Results retain request order. Found results carry target_binding when addresses leave several candidates.",
         "requestBody": {
             "required": true,
             "content": {"application/json": {

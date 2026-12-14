@@ -187,18 +187,12 @@ fn declaration_projection_references_one_object() {
 }
 
 #[test]
-fn candidate_answers_keep_empty_selection_distinct_from_unavailable() {
+fn candidate_answers_keep_empty_selection_and_validate_page_bounds() {
     let request: SymbolCandidatesParams =
         serde_json::from_value(json!({"fqdn": "rift://symbol/rust/app/parser#parse"}))
             .expect("request");
     let empty = SymbolCandidatesResult::source_page(&request, Vec::new());
     assert!(empty.is_valid_for_request(&request));
-    let unavailable = SymbolCandidatesResult::unavailable(
-        &request,
-        super::SymbolUnavailableReason::NoResultsFound,
-    );
-    assert!(unavailable.is_valid_for_request(&request));
-    assert_ne!(empty, unavailable);
     let schema =
         serde_json::to_value(schemars::schema_for!(SymbolCandidatesParams)).expect("schema");
     let validator = jsonschema::validator_for(&schema).expect("validator");

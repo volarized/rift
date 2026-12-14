@@ -104,7 +104,7 @@ const REFUSAL_CONNECT_TIMEOUT: &str = "10s";
 const REFUSAL_REQUEST_TIMEOUT: &str = "20s";
 
 #[tokio::test]
-async fn refused_global_api_returns_typed_warning_and_no_package_facts() -> TestResult {
+async fn refused_global_api_fails_the_whole_search() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     drop(listener);
@@ -129,25 +129,20 @@ async fn refused_global_api_returns_typed_warning_and_no_package_facts() -> Test
         Some(configuration),
     )
     .await?;
-    let (answer, logged_warnings) = ReadDiagnostics::observe(search_symbols(
-        &client,
-        json!({"target":"symbol", "query":"local_beacon","scope":"global"}),
-    ))
-    .await?;
-    let warnings = logged_warnings;
-    let warning = warnings
-        .iter()
-        .find(|warning| warning["code"] == "global_api_unavailable")
-        .ok_or_else(|| format!("missing global API warning: {answer:#}"))?;
+    let failure = failed_call(
+        client
+            .call_tool(tool_request(
+                "search_retrieval",
+                &json!({"query":"local_beacon", "scope":"global"}),
+            ))
+            .await,
+    )?;
     assert_eq!(
-        warning,
-        &json!({"code": "global_api_unavailable", "failure_class": "connection"}),
-        "the warning carries no package counts"
+        failure.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        failure.text
     );
-    let rendered = serde_json::to_string(warning)?;
-    assert!(!rendered.contains("RIFT_TEST_GLOBAL_TOKEN"));
-    assert!(!rendered.contains("local_beacon"));
-    assert_eq!(answer["results"], json!([]));
     client.cancel().await?;
     server_task.await?;
     Ok(())
@@ -184,22 +179,25 @@ async fn request_deadline_bounds_global_capability_discovery() -> TestResult {
     )
     .await?;
     let started = tokio::time::Instant::now();
-    let (answer, logged_warnings) = ReadDiagnostics::observe(search_symbols(
-        &client,
-        json!({"target":"symbol", "query":"local_beacon","scope":"global"}),
-    ))
-    .await?;
-    let elapsed = started.elapsed();
+    let failure = failed_call(
+        client
+            .call_tool(tool_request(
+                "search_retrieval",
+                &json!({"query":"local_beacon", "scope":"global"}),
+            ))
+            .await,
+    )?;
     assert!(
-        elapsed < RESOLUTION_DELAY,
-        "the request deadline must end the capability wait: elapsed={elapsed:?}"
+        started.elapsed() < RESOLUTION_DELAY,
+        "one deadline bounds capability discovery"
     );
-    let warning = logged_warnings
-        .iter()
-        .find(|warning| warning["code"] == "global_api_unavailable")
-        .ok_or_else(|| format!("missing deadline warning: {answer:#}"))?;
-    assert_eq!(warning["failure_class"], "timeout");
-    // The cold read waits for capability discovery.
+    assert_eq!(
+        failure.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        failure.text
+    );
+    assert!(failure.text.contains("deadline"), "{}", failure.text);
     assert_eq!(fixture.requests().await.len(), 1);
     client.cancel().await?;
     server_task.await?;
@@ -210,7 +208,7 @@ async fn request_deadline_bounds_global_capability_discovery() -> TestResult {
 /// deadline, however slow the machine running the test.
 const READ_DELAY: Duration = Duration::from_secs(10);
 
-/// A held package search answers project hits with the timeout warning within its deadline.
+/// A held package read fails the whole request within its deadline.
 #[tokio::test]
 async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
     let hold = Some(Hold::Read(READ_DELAY));
@@ -223,40 +221,27 @@ async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
     let (directory, client, server_task) = workspace.served;
-    let reads = [
-        (
-            "search",
-            "results",
-            json!({"query": "beacon", "target": "symbol", "scope": "all"}),
-        ),
-        (
-            "search",
-            "results",
-            json!({"query": "beacon", "scope": "all"}),
-        ),
-    ];
-    for (tool, member, args) in reads {
+    for args in [
+        json!({"query": "beacon", "target": "symbol", "scope": "all"}),
+        json!({"query": "beacon", "scope": "all"}),
+    ] {
         let started = tokio::time::Instant::now();
-        let (answer, logged_warnings) =
-            ReadDiagnostics::observe(call_tool(&client, tool, args)).await?;
-        let elapsed = started.elapsed();
+        let failure = failed_call(
+            client
+                .call_tool(tool_request("search_retrieval", &args))
+                .await,
+        )?;
         assert!(
-            elapsed < READ_DELAY,
-            "{tool}: the request deadline must end the read wait: elapsed={elapsed:?}"
+            started.elapsed() < READ_DELAY,
+            "one deadline bounds the search"
         );
-        let warning = logged_warnings
-            .iter()
-            .find(|warning| warning["code"] == "global_api_unavailable")
-            .ok_or_else(|| format!("{tool}: missing deadline warning: {answer:#}"))?;
-        assert_eq!(warning["failure_class"], "timeout", "{tool}");
-        let hits = answer[member]
-            .as_array()
-            .ok_or("the answer lists its hits")?;
-        assert!(!hits.is_empty(), "{tool}: {answer:#}");
-        assert!(
-            hits.iter().all(|hit| hit["path"] == "src/lib.rs"),
-            "{tool}: every hit is a project hit: {answer:#}"
+        assert_eq!(
+            failure.code,
+            ErrorCode::TemporarilyUnavailable,
+            "{}",
+            failure.text
         );
+        assert!(failure.text.contains("deadline"), "{}", failure.text);
     }
     let started = tokio::time::Instant::now();
     let symbol = global_api::collected_identity(SymbolFixture::Valid, "beacon");
@@ -274,42 +259,28 @@ async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
         "{}",
         refused.text
     );
-    // In a list of several, each failed read is its symbol's entry, under one deadline.
+    assert!(refused.text.contains("deadline"), "{}", refused.text);
     let other = global_api::collected_identity(SymbolFixture::Valid, "helper_beacon");
     let started = tokio::time::Instant::now();
-    let listed = workspace_client::call_retrying_acceptance(
-        &client,
-        tool_request(
-            "edges",
-            &package_edges_request(&[symbol.clone(), other.clone()])?,
-        ),
-    )
-    .await?;
+    let listed = failed_call(
+        client
+            .call_tool(tool_request(
+                "edges",
+                &package_edges_request(&[symbol, other])?,
+            ))
+            .await,
+    )?;
     assert!(
         started.elapsed() < READ_DELAY,
         "one deadline bounds the list"
     );
-    let entries = listed["symbols"]
-        .as_array()
-        .ok_or("the answer lists entries")?
-        .iter()
-        .map(|entry| {
-            (
-                entry["fqdn"].clone(),
-                entry["outcome"].clone(),
-                entry["reason"].clone(),
-            )
-        })
-        .collect::<Vec<_>>();
     assert_eq!(
-        entries,
-        [symbol, other].map(|id| (
-            workspace_client::symbol_request(&id).expect("public address")["fqdn"].clone(),
-            json!("unavailable"),
-            json!("read_failed")
-        )),
-        "{listed:#}"
+        listed.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        listed.text
     );
+    assert!(listed.text.contains("deadline"), "{}", listed.text);
     drop(directory);
     client.cancel().await?;
     server_task.await?;
@@ -1150,12 +1121,9 @@ async fn local_file_and_map_reads_make_no_global_request() -> TestResult {
     Ok(())
 }
 
-/// A remote page that fails validation discards the remote lane: `beacon` is declared in
-/// the project and in the collected package, and symbol and full-text `search` answers
-/// carry the project hits alone, with the typed warning naming the failure and no package
-/// counts.
+/// A remote page that fails validation fails the whole search.
 #[tokio::test]
-async fn invalid_remote_page_discards_the_lane_and_answers_project_hits() -> TestResult {
+async fn invalid_remote_page_fails_the_whole_search() -> TestResult {
     let fixture = GlobalFixture::start(SymbolFixture::InvalidIdentity).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
@@ -1164,70 +1132,36 @@ async fn invalid_remote_page_discards_the_lane_and_answers_project_hits() -> Tes
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
     let (directory, client, server_task) = workspace.served;
-    let (answer, logged_warnings) = ReadDiagnostics::observe(search_symbols(
-        &client,
-        json!({"target":"symbol", "query":"beacon","scope":"all"}),
-    ))
-    .await?;
-    let warning = logged_warnings
-        .iter()
-        .find(|warning| warning["code"] == "global_response_invalid")
-        .ok_or_else(|| format!("missing invalid-response warning: {answer:#}"))?;
-    assert_eq!(
-        warning,
-        &json!({"code": "global_response_invalid", "failure_class": "invalid_response"})
-    );
-    let hits = answer["results"].as_array().ok_or("hits are an array")?;
-    let names: Vec<&Value> = hits
-        .iter()
-        .map(|hit| &hit["hit"]["symbol"]["name"])
-        .collect();
-    assert_eq!(
-        names,
-        [&json!("beacon"), &json!("local_beacon")],
-        "{answer:#}"
-    );
-    assert!(
-        hits.iter().all(|hit| hit["path"] == "src/lib.rs"),
-        "every hit is a project hit: {answer:#}"
-    );
-    drop(directory);
-    client.cancel().await?;
-    server_task.await?;
-
-    // Inside `failure_ttl` the client hands back the failure it recorded and asks the
-    // global API nothing, so the search runs against a server of its own to meet the
-    // invalid page.
-    let workspace = served_dependent_workspace(Some(&configuration)).await?;
-    let (directory, client, server_task) = workspace.served;
-    let (answer, logged_warnings) = ReadDiagnostics::observe(call_tool(
-        &client,
-        "search",
-        json!({"query":"beacon","scope":"all"}),
-    ))
-    .await?;
-    let warning = logged_warnings
-        .iter()
-        .find(|warning| warning["code"] == "global_response_invalid")
-        .ok_or_else(|| format!("missing invalid-response warning: {answer:#}"))?;
-    assert_eq!(warning["failure_class"], "invalid_response");
-    let results = answer["results"].as_array().ok_or("results are an array")?;
-    assert!(!results.is_empty(), "{answer:#}");
-    assert!(
-        results.iter().all(|hit| hit["path"] == "src/lib.rs"),
-        "every search hit is a project hit: {answer:#}"
-    );
+    for target in [Some("symbol"), None] {
+        let mut args = json!({"query":"beacon","scope":"all"});
+        if let Some(target) = target {
+            args["target"] = json!(target);
+        }
+        let failure = failed_call(
+            client
+                .call_tool(tool_request("search_retrieval", &args))
+                .await,
+        )?;
+        assert_eq!(
+            failure.code,
+            if target.is_some() {
+                ErrorCode::InternalError
+            } else {
+                ErrorCode::TemporarilyUnavailable
+            },
+            "{}",
+            failure.text
+        );
+    }
     drop(directory);
     client.cancel().await?;
     server_task.await?;
     Ok(())
 }
 
-/// A failed global read marks the global API unavailable for `failure_ttl`, and a later
-/// read inside it answers from that failure: it carries the same typed warning and class
-/// the first read met, and sends the global API nothing.
+/// A cached global failure fails later reads without another request.
 #[tokio::test]
-async fn a_read_after_an_invalid_page_repeats_its_failure_class() -> TestResult {
+async fn a_cached_invalid_page_fails_without_another_request() -> TestResult {
     let fixture = GlobalFixture::start(SymbolFixture::InvalidIdentity).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
@@ -1237,41 +1171,29 @@ async fn a_read_after_an_invalid_page_repeats_its_failure_class() -> TestResult 
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
     let (directory, client, server_task) = workspace.served;
-    let expected = json!({"code": "global_response_invalid", "failure_class": "invalid_response"});
-    let global_warnings = |warnings: Vec<Value>| -> Vec<Value> {
-        warnings
-            .into_iter()
-            .filter(|warning| {
-                warning["code"]
-                    .as_str()
-                    .is_some_and(|code| code.starts_with("global_"))
-            })
-            .collect()
-    };
-
-    let (first, first_warnings) = ReadDiagnostics::observe(search_symbols(
-        &client,
-        json!({"target":"symbol", "query":"beacon","scope":"all"}),
-    ))
-    .await?;
-    assert_eq!(
-        global_warnings(first_warnings),
-        std::slice::from_ref(&expected),
-        "{first:#}"
-    );
+    let request = json!({"target":"symbol", "query":"beacon", "scope":"all"});
+    let first = failed_call(
+        client
+            .call_tool(tool_request("search_retrieval", &request))
+            .await,
+    )?;
+    assert_eq!(first.code, ErrorCode::InternalError, "{}", first.text);
     let sent = fixture.requests().await.len();
-
-    let (later, later_warnings) = ReadDiagnostics::observe(call_tool(
-        &client,
-        "search",
-        json!({"query": "beacon", "scope": "all", "target": "symbol"}),
-    ))
-    .await?;
-    assert_eq!(global_warnings(later_warnings), [expected], "{later:#}");
+    let later = failed_call(
+        client
+            .call_tool(tool_request("search_retrieval", &request))
+            .await,
+    )?;
+    assert_eq!(
+        later.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        later.text
+    );
     assert_eq!(
         fixture.requests().await.len(),
         sent,
-        "a read inside failure_ttl sends the global API nothing"
+        "a cached failure sends no request"
     );
     drop(directory);
     client.cancel().await?;
@@ -1279,9 +1201,9 @@ async fn a_read_after_an_invalid_page_repeats_its_failure_class() -> TestResult 
     Ok(())
 }
 
-/// A refused capability response preserves project hits and reports its failure class.
+/// A refused capability response fails the whole search.
 #[tokio::test]
-async fn refused_capabilities_answer_project_hits_with_their_failure_class() -> TestResult {
+async fn refused_capabilities_fail_the_whole_search() -> TestResult {
     let fixture = GlobalFixture::start_with(FixtureOptions {
         capabilities_problem: Some(StatusCode::INTERNAL_SERVER_ERROR),
         ..FixtureOptions::default()
@@ -1307,28 +1229,17 @@ async fn refused_capabilities_answer_project_hits_with_their_failure_class() -> 
         Some(configuration),
     )
     .await?;
-    let (answer, logged_warnings) = ReadDiagnostics::observe(search_symbols(
-        &client,
-        json!({"target":"symbol", "query": "local_beacon", "scope": "all"}),
-    ))
-    .await?;
-    let warning = logged_warnings
-        .iter()
-        .find(|warning| warning["code"] == "global_api_unavailable")
-        .ok_or_else(|| format!("missing global API warning: {answer:#}"))?;
+    let request = json!({"target":"symbol", "query":"local_beacon", "scope":"all"});
+    let failure = failed_call(
+        client
+            .call_tool(tool_request("search_retrieval", &request))
+            .await,
+    )?;
     assert_eq!(
-        warning,
-        &json!({"code": "global_api_unavailable", "failure_class": "non_success_response"})
-    );
-    let hits = answer["results"].as_array().ok_or("hits are an array")?;
-    let located: Vec<(&Value, &Value)> = hits
-        .iter()
-        .map(|hit| (&hit["hit"]["symbol"]["name"], &hit["path"]))
-        .collect();
-    assert_eq!(
-        located,
-        [(&json!("local_beacon"), &json!("src/lib.rs"))],
-        "{answer:#}"
+        failure.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        failure.text
     );
     let requested: Vec<String> = fixture
         .requests()
@@ -1772,14 +1683,16 @@ async fn an_advertised_entry_bound_below_the_client_bound_refuses_the_read() -> 
         "scope": "global",
         "packages": [{"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"}]
     });
-    let (answer, logged_warnings) =
-        ReadDiagnostics::observe(call_tool(&client, "search", request)).await?;
-    assert_eq!(answer["results"], json!([]), "{answer:#}");
-    assert!(
-        logged_warnings
-            .iter()
-            .any(|warning| warning["code"] == "global_response_invalid"),
-        "{logged_warnings:#?}"
+    let failure = failed_call(
+        client
+            .call_tool(tool_request("search_retrieval", &request))
+            .await,
+    )?;
+    assert_eq!(
+        failure.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        failure.text
     );
     let requests = fixture.requests().await;
     assert_eq!(requests.len(), 1, "{requests:#?}");
@@ -1830,14 +1743,16 @@ async fn an_advertised_entry_bound_below_the_requested_count_refuses_the_read() 
             {"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"}
         ]
     });
-    let (answer, logged_warnings) =
-        ReadDiagnostics::observe(call_tool(&client, "search", request)).await?;
-    assert_eq!(answer["results"], json!([]), "{answer:#}");
-    assert!(
-        logged_warnings
-            .iter()
-            .any(|warning| warning["code"] == "global_response_invalid"),
-        "{logged_warnings:#?}"
+    let failure = failed_call(
+        client
+            .call_tool(tool_request("search_retrieval", &request))
+            .await,
+    )?;
+    assert_eq!(
+        failure.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        failure.text
     );
     let requests = fixture.requests().await;
     assert_eq!(requests.len(), 1, "{requests:#?}");
@@ -1916,14 +1831,16 @@ async fn a_requested_package_past_the_entry_bound_refuses_the_read() -> TestResu
         "scope": "global",
         "packages": [{"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"}]
     });
-    let (answer, logged_warnings) =
-        ReadDiagnostics::observe(call_tool(&client, "search", request)).await?;
-    assert_eq!(answer["results"], json!([]), "{answer:#}");
-    assert!(
-        logged_warnings
-            .iter()
-            .any(|warning| warning["code"] == "global_response_invalid"),
-        "{logged_warnings:#?}"
+    let failure = failed_call(
+        client
+            .call_tool(tool_request("search_retrieval", &request))
+            .await,
+    )?;
+    assert_eq!(
+        failure.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        failure.text
     );
     drop(directory);
     client.cancel().await?;
@@ -1931,12 +1848,9 @@ async fn a_requested_package_past_the_entry_bound_refuses_the_read() -> TestResu
     Ok(())
 }
 
-/// A global API whose capabilities advertise none of `patterns`, `documentation_search`,
-/// and `symbol_documentation` still answers the reads that need them: each carries the
-/// project hits and one `feature_unavailable` warning naming the feature, and the
-/// client asks the service for no read it does not serve.
+/// A read requiring an unadvertised feature fails before any package read.
 #[tokio::test]
-async fn an_unadvertised_feature_answers_project_hits_with_feature_unavailable() -> TestResult {
+async fn an_unadvertised_feature_fails_the_whole_search() -> TestResult {
     let fixture = GlobalFixture::start_with(FixtureOptions {
         withheld_features: &[
             "patterns",
@@ -1955,51 +1869,20 @@ async fn an_unadvertised_feature_answers_project_hits_with_feature_unavailable()
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
     let (directory, client, server_task) = workspace.served;
 
-    let reads = [
-        (
-            "search",
-            json!({"pattern": "beacon", "scope": "all"}),
-            "results",
-            "patterns",
-        ),
-        (
-            "search",
-            json!({"query": "beacon", "scope": "all"}),
-            "results",
-            "documentation_search",
-        ),
-    ];
-    for (tool, request, hits, feature) in reads {
-        let (answer, logged_warnings) =
-            ReadDiagnostics::observe(call_tool(&client, tool, request.clone())).await?;
-        let project_hits = answer[hits].as_array().ok_or("hits are an array")?;
-        assert!(!project_hits.is_empty(), "{request}: {answer:#}");
-        assert!(
-            project_hits.iter().all(|hit| hit.get("unit").is_none()),
-            "no package answers: {answer:#}"
-        );
-        let warnings = logged_warnings;
-        let capability: Vec<&Value> = warnings
-            .iter()
-            .filter(|warning| warning["code"] == "global_page_warning")
-            .collect();
+    for request in [
+        json!({"pattern":"beacon","scope":"all"}),
+        json!({"query":"beacon","scope":"all"}),
+    ] {
+        let failure = failed_call(
+            client
+                .call_tool(tool_request("search_retrieval", &request))
+                .await,
+        )?;
         assert_eq!(
-            capability,
-            [&json!({
-                "code": "global_page_warning",
-                "warning_code": "feature_unavailable",
-                "detail": format!(
-                    "the global API does not advertise the `{feature}` feature, so no \
-                     package answers this read"
-                )
-            })],
-            "{request}: {answer:#}; warnings: {warnings:#?}"
-        );
-        assert!(
-            warnings
-                .iter()
-                .all(|warning| warning["code"] != "global_response_invalid"),
-            "{request}: {answer:#}; warnings: {warnings:#?}"
+            failure.code,
+            ErrorCode::ConfigurationInvalid,
+            "{}",
+            failure.text
         );
     }
     drop(directory);
@@ -2529,18 +2412,13 @@ async fn package_symbol_edges_name_their_outcome() -> TestResult {
     let ids = ["beacon", "absent_beacon"]
         .map(|name| global_api::collected_identity(SymbolFixture::Valid, name));
     let request = package_edges_request(&ids)?;
-    let answer = call_tool(&client, "edges", request.clone()).await?;
-    let _: rift_protocol::mcp_edges::EdgesResult = serde_json::from_value(answer.clone())?;
-    assert_eq!(answer["revision"], "rift://revision/cargo/demo@1.0.0");
+    let failure = failed_call(client.call_tool(tool_request("edges", &request)).await)?;
     assert_eq!(
-        answer["symbols"][0],
-        json!({"fqdn":request["fqdn"][0],
-        "outcome":"unavailable", "reason":"no_results_found"}),
-        "{answer:#}"
+        failure.code,
+        ErrorCode::CapabilityUnavailable,
+        "{}",
+        failure.text
     );
-    assert_eq!(answer["symbols"][1]["fqdn"], request["fqdn"][1]);
-    assert_eq!(answer["symbols"][1]["candidates"], json!([]));
-    assert_eq!(answer["symbols"][1]["pagination"]["total"], 0);
     client.cancel().await?;
     server_task.await?;
     Ok(())
@@ -2603,7 +2481,7 @@ async fn package_symbol_edges_read_only_the_answered_release() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_refused_release_keeps_other_edges_in_list_order() -> TestResult {
+async fn a_refused_release_fails_the_whole_edge_list() -> TestResult {
     let refused = &global_api::NAMED_POSITIONS[0];
     let fixture = GlobalFixture::start_with(FixtureOptions {
         refused_symbol: Some(refused),
@@ -2620,23 +2498,18 @@ async fn a_refused_release_keeps_other_edges_in_list_order() -> TestResult {
         global_api::named_identity(refused),
         global_api::collected_identity(SymbolFixture::Valid, "beacon"),
     ];
-    let helper = global_api::collected_identity(SymbolFixture::Valid, "helper_beacon");
     let mut args = package_edges_request(&ids)?;
     args.as_object_mut()
         .ok_or("request object")?
         .remove("source");
     args["revision"] = json!("rift://revision/cargo/demo@1.0.0");
-    let edges = call_retrying_acceptance(&client, tool_request("edges", &args)).await?;
+    let failure = failed_call(client.call_tool(tool_request("edges", &args)).await)?;
     assert_eq!(
-        edges["symbols"][0],
-        json!({"fqdn":args["fqdn"][0], "outcome":"unavailable", "reason":"read_failed"}),
-        "{edges:#}"
+        failure.code,
+        ErrorCode::TemporarilyUnavailable,
+        "{}",
+        failure.text
     );
-    assert_eq!(edges["symbols"][1]["fqdn"], args["fqdn"][1]);
-    assert_occurrence(
-        &edges["symbols"][1],
-        &workspace_client::symbol_request(&helper)?["fqdn"],
-    )?;
     let mut single = args.clone();
     single["fqdn"] = args["fqdn"][0].clone();
     let failure = failed_call(client.call_tool(tool_request("edges", &single)).await)?;
@@ -2938,17 +2811,12 @@ async fn source_selected_runtime_edges_name_an_unanswered_read() -> TestResult {
     let mut request = workspace_client::symbol_request(&id)?;
     request["source"] = json!(global_api::named_source(runtime));
     request["direction"] = json!("out");
-    let answer = call_retrying_acceptance(&client, tool_request("edges", &request)).await?;
+    let failure = failed_call(client.call_tool(tool_request("edges", &request)).await)?;
     assert_eq!(
-        answer["revision"],
-        global_api::named_release(runtime),
-        "{answer}"
-    );
-    assert_eq!(answer["symbols"][0]["fqdn"], request["fqdn"], "{answer}");
-    assert_eq!(answer["symbols"][0]["outcome"], "unavailable", "{answer}");
-    assert_eq!(
-        answer["symbols"][0]["reason"], "no_results_found",
-        "{answer}"
+        failure.code,
+        ErrorCode::CapabilityUnavailable,
+        "{}",
+        failure.text
     );
     let requests = fixture.requests().await;
     let symbols = requests

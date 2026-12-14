@@ -101,18 +101,6 @@ impl GlobalClient {
                         )))
                         .await;
                 }
-                if parsed.value.results.iter().any(|result| {
-                    matches!(
-                        result,
-                        rift_protocol::source_read::DeclarationPositionResult::Unavailable {
-                            reason:
-                                rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
-                            ..
-                        }
-                    )
-                }) {
-                    warn_source_no_results();
-                }
                 Ok(rift_protocol::context::PublicationRead {
                     value: parsed.value,
                     evidence: parsed.evidence,

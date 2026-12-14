@@ -472,17 +472,11 @@ fn candidate_sources(
     let mut batches = Vec::new();
     loop {
         check_graph_projection(cancellation, deadline)?;
-        let SymbolCandidatesResult::Candidates {
+        let SymbolCandidatesResult {
             candidates,
             pagination,
             ..
-        } = reads.symbol_candidates(&request, &context)?
-        else {
-            return errors::server::read_unavailable()
-                .operation("source syntax")
-                .detail("selected symbol sources are unavailable")
-                .fail();
-        };
+        } = reads.symbol_candidates(&request, &context)?;
         batches.push(
             candidates
                 .into_iter()

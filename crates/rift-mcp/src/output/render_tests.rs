@@ -2701,7 +2701,7 @@ fn source_symbols(page: &SyntaxFixture) -> rift_protocol::mcp_symbol::SymbolsRes
         .collect();
     rift_protocol::mcp_symbol::SymbolsResult {
         revision: rift_protocol::revision::Revision::tree("aaaaaaaaaaaaaaaa.1").expect("tree"),
-        symbols: vec![SymbolCandidatesResult::Candidates {
+        symbols: vec![SymbolCandidatesResult {
             fqdn: fqdn.clone(),
             candidates: vec![SymbolCandidate {
                 symbol: CandidateSymbol {
@@ -3186,11 +3186,7 @@ fn local_symbols_render_plural_sources_with_one_based_pages() {
     let uri = "rift://source?namespace=local&project=local&worktree=local&path=a.rs#0-9";
     for page in [1, 2] {
         let mut candidate = candidate_example(uri);
-        let rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { pagination, .. } =
-            &mut candidate
-        else {
-            unreachable!()
-        };
+        let rift_protocol::symbol_read::SymbolCandidatesResult { pagination, .. } = &mut candidate;
         pagination.page = page;
         let answer = rift_protocol::mcp_symbol::SymbolsResult {
             revision: tree_revision(),
@@ -3223,11 +3219,7 @@ fn local_symbols_render_plural_sources_with_one_based_pages() {
 #[test]
 fn symbols_render_each_source_with_requested_metadata() {
     let mut answer = candidate_example("rift://source?namespace=local&path=a.rs#0-9");
-    let rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { candidates, .. } =
-        &mut answer
-    else {
-        unreachable!()
-    };
+    let rift_protocol::symbol_read::SymbolCandidatesResult { candidates, .. } = &mut answer;
     let mut source = candidates[0].sources[0].clone();
     source.uri = rift_protocol::identity::SourceAddress::parse(
         "rift://source?namespace=local&path=b.rs#0-9",
@@ -3254,11 +3246,9 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
         identity::{SourceAddress, SymbolAddress},
         mcp_edges::{CandidateEdge, CandidateEdges, EdgeEntry, EdgesResult, SymbolEdgesResult},
         read::{EdgeDerivation, EdgeKind, EdgeProvider, TextRange},
-        symbol_read::SymbolUnavailableReason,
     };
     let id = "rift://symbol/rust/app/a#A";
     let lonely = "rift://symbol/rust/app/d#D";
-    let unread = "rift://symbol/rust/app/f#F";
     let from = "rift://source?namespace=local&path=src/a.rs#0-40";
     let target = "rift://source?namespace=local&path=src/b.rs#0-20";
     let address = |value: &str| SymbolAddress::parse(value).expect("public address");
@@ -3266,7 +3256,7 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
     let answer = EdgesResult {
         revision: tree_revision(),
         symbols: vec![
-            SymbolEdgesResult::Candidates {
+            SymbolEdgesResult {
                 fqdn: address(id),
                 candidates: vec![CandidateEdges {
                     binding: None,
@@ -3313,7 +3303,7 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
                 "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
             }))
             .expect("incoming edges"),
-            SymbolEdgesResult::Candidates {
+            SymbolEdgesResult {
                 fqdn: address(lonely),
                 candidates: vec![CandidateEdges {
                     binding: None,
@@ -3322,10 +3312,6 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
                 }],
                 pagination: Pagination::new(1, 10, 1),
                 next_cursor: None,
-            },
-            SymbolEdgesResult::Unavailable {
-                fqdn: address(unread),
-                reason: SymbolUnavailableReason::NoResultsFound,
             },
         ],
         warnings: Vec::new(),
@@ -3345,31 +3331,21 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
     assert_eq!(
         text,
         format!(
-            "{id}\nnext_cursor: second-page\ncandidate:\n{from}\ncalls | {from} | rift://symbol/rust/app/b#B | static\n20-23 | {target} | resolution\n\nrift://symbol/rust/app/c#C\ncandidate:\n{target}\ncalls | {id} | cfg: unix | rift://symbol/rust/app/c#C\n20-23 | {target} | resolution | scope 4-9\n20-23 | {target} | heuristic | confidence 0.5 | scope 11-19 | cfg: unix | demo-indexer 0.6.1\n\n{lonely}\ncandidate:\n{from}\n\n{unread}\nunavailable | no_results_found\n"
+            "{id}\nnext_cursor: second-page\ncandidate:\n{from}\ncalls | {from} | rift://symbol/rust/app/b#B | static\n20-23 | {target} | resolution\n\nrift://symbol/rust/app/c#C\ncandidate:\n{target}\ncalls | {id} | cfg: unix | rift://symbol/rust/app/c#C\n20-23 | {target} | resolution | scope 4-9\n20-23 | {target} | heuristic | confidence 0.5 | scope 11-19 | cfg: unix | demo-indexer 0.6.1\n\n{lonely}\ncandidate:\n{from}\n"
         )
     );
 }
 
 #[test]
-fn canonical_read_render_keeps_missing_and_unavailable_distinct() {
-    use rift_protocol::{
-        identity::SymbolAddress,
-        symbol_read::{SymbolCandidatesResult, SymbolUnavailableReason},
-    };
+fn canonical_read_render_keeps_an_empty_selection() {
+    use rift_protocol::{identity::SymbolAddress, symbol_read::SymbolCandidatesResult};
     let fqdn = SymbolAddress::parse("rift://symbol/rust/app/a#A").expect("public address");
-    let missing = SymbolCandidatesResult::Candidates {
+    let missing = SymbolCandidatesResult {
         fqdn: fqdn.clone(),
         candidates: Vec::new(),
         pagination: Pagination::new(1, 10, 0),
     };
-    let unavailable = SymbolCandidatesResult::Unavailable {
-        fqdn,
-        reason: SymbolUnavailableReason::NoResultsFound,
-    };
     assert_eq!(rendered(&missing), "rift://symbol/rust/app/a#A\n");
-    let text = rendered(&unavailable);
-    assert!(text.contains("unavailable | no_results_found"));
-    assert!(!text.contains("revision "));
 }
 
 fn unavailable_search(
@@ -3384,21 +3360,16 @@ fn unavailable_search(
 }
 
 #[test]
-fn a_symbol_read_renders_no_results_found_with_operator_diagnostics() {
-    let mut unavailable = rift_protocol::mcp_symbol::SymbolsResult {
-        revision: rift_protocol::revision::Revision::tree("aaaaaaaaaaaaaaaa.1").expect("tree"),
-        symbols: vec![
-            rift_protocol::symbol_read::SymbolCandidatesResult::Unavailable {
-                fqdn: rift_protocol::identity::SymbolAddress::parse("rift://symbol/rust/app/a#A")
-                    .expect("public address"),
-                reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
-            },
-        ],
+fn a_symbol_read_renders_candidates_with_operator_diagnostics() {
+    let mut answer = rift_protocol::mcp_symbol::SymbolsResult {
+        revision: tree_revision(),
+        symbols: vec![candidate_example(
+            "rift://source?namespace=local&path=a.rs#0-9",
+        )],
         warnings: vec![ReadWarning::GlobalAccessDisabled],
     };
-    unavailable.log_warnings();
-    let text = rendered(&unavailable);
-    assert!(text.contains("unavailable | no_results_found"));
+    answer.log_warnings();
+    assert!(rendered(&answer).contains("struct A;"));
 }
 
 #[test]

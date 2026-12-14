@@ -191,10 +191,14 @@ impl SymbolCandidateCatalog {
         Ok(self.selected(request)?.into_values().flatten().collect())
     }
     /// Reads selected candidates without dropping retained locator metadata.
-    #[must_use]
-    pub fn read(&self, request: &SymbolCandidatesParams) -> SymbolCandidatesResult {
+    ///
+    /// # Errors
+    /// Refuses invalid selections, incomplete publications and invalid page bounds.
+    pub fn read(
+        &self,
+        request: &SymbolCandidatesParams,
+    ) -> Result<SymbolCandidatesResult, SymbolUnavailableReason> {
         self.read_selected(request, project)
-            .unwrap_or_else(|reason| SymbolCandidatesResult::unavailable(request, reason))
     }
     fn read_selected(
         &self,
@@ -241,7 +245,7 @@ impl SymbolCandidateCatalog {
             skipped = 0;
             remaining -= taken;
         }
-        Ok(SymbolCandidatesResult::Candidates {
+        Ok(SymbolCandidatesResult {
             fqdn: request.fqdn.clone(),
             candidates: page,
             pagination,
@@ -278,8 +282,8 @@ impl SymbolCandidateCatalog {
         if selected.is_empty() && explicit {
             return Err(SymbolUnavailableReason::Selection);
         }
-        // Found candidates are positive evidence; incomplete coverage refuses only absence.
-        if selected.is_empty() && !self.complete {
+        // Every candidate must be established before the selection can answer.
+        if !self.complete {
             return Err(SymbolUnavailableReason::NoResultsFound);
         }
         if selected.values().any(|rows| {

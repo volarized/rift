@@ -807,6 +807,15 @@ async fn every_tool_result_validates_against_served_output_schema() -> TestResul
     let mut arms = CorpusArms::default();
     for (name, request) in surface_corpus::prepared_corpus(&client).await? {
         let (input, output) = validators.get(name).ok_or("advertised corpus tool")?;
+        if name == "edges" {
+            assert_validates(input, &request, "edges request");
+            let failure = workspace_client::failed_call(
+                client.call_tool(tools_call_request(name, &request)?).await,
+            )?;
+            assert_eq!(failure.code, ErrorCode::TemporarilyUnavailable);
+            assert!(failure.text.contains("no_results_found"));
+            continue;
+        }
         let mut request = request;
         let mut followed = 0usize;
         let mut expected_page = request["page"].as_u64().unwrap_or(1);
@@ -1398,12 +1407,17 @@ async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
             "rift://source?namespace=local&project=local&worktree=local&revision={revision}&path=lib.rs"
         );
         let request = json!({"fqdn":address,"revision":"rift://revision/git/main","source":source,"binding":{}});
-        let answer = structured_answer(&client, "symbols", &request).await?;
         if expected {
+            let answer = structured_answer(&client, "symbols", &request).await?;
             assert_eq!(answer, committed, "references to the same commit agree");
         } else {
-            assert_eq!(answer["symbols"][0]["outcome"], "unavailable");
-            assert_eq!(answer["symbols"][0]["reason"], "selection");
+            let failure = workspace_client::failed_call(
+                client
+                    .call_tool(tools_call_request("symbols", &request)?)
+                    .await,
+            )?;
+            assert_eq!(failure.code, ErrorCode::TemporarilyUnavailable);
+            assert!(failure.text.contains("selection"), "{}", failure.text);
         }
     }
     let source_only =
@@ -1808,21 +1822,15 @@ async fn assert_page_refusal(
     name: &'static str,
     request: &Value,
 ) -> TestResult {
-    if name == "symbols" {
-        let result = client.call_tool(tools_call_request(name, request)?).await?;
-        assert_eq!(result.is_error, Some(false));
-        let answer = result
-            .structured_content
-            .ok_or("typed result-bound refusal")?;
-        assert_eq!(answer["symbols"][0]["outcome"], "unavailable");
-        assert_eq!(answer["symbols"][0]["reason"], "result_bound");
-        return Ok(());
-    }
     let failure =
         workspace_client::failed_call(client.call_tool(tools_call_request(name, request)?).await)?;
     assert_eq!(
         failure.code,
-        ErrorCode::InvalidRequest,
+        if name == "symbols" {
+            ErrorCode::TemporarilyUnavailable
+        } else {
+            ErrorCode::InvalidRequest
+        },
         "{name}: {failure:?}"
     );
     Ok(())
@@ -1925,11 +1933,9 @@ async fn symbols_candidates_select_sources_and_bindings_through_the_served_tool(
         let result = client
             .call_tool(tools_call_request("symbols", &conflicting)?)
             .await?;
-        assert_eq!(result.is_error, Some(false));
-        let refused = result.structured_content.ok_or("typed selection refusal")?;
-        assert_validates(output, &refused, "selection refusal");
-        assert_eq!(refused["symbols"][0]["outcome"], "unavailable");
-        assert_eq!(refused["symbols"][0]["reason"], "selection");
+        let failure = workspace_client::failed_call(Ok(result))?;
+        assert_eq!(failure.code, ErrorCode::TemporarilyUnavailable);
+        assert!(failure.text.contains("selection"), "{}", failure.text);
     }
     for (name, count) in [("Merge", 1), ("Pair", 2), ("absent", 0)] {
         let request = json!({"fqdn":format!("rift://symbol/typescript/index#{name}")});

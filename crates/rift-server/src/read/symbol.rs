@@ -73,55 +73,29 @@ impl ReadService {
         request: &rift_protocol::symbol_read::SymbolCandidatesParams,
         context: &rift_protocol::context::LocalContext,
     ) -> Result<rift_protocol::symbol_read::SymbolCandidatesResult, RiftError> {
-        use rift_protocol::symbol_read::{SymbolCandidatesResult, SymbolUnavailableReason};
         self.accept_revision(request.revision.as_ref())?;
-        let catalog = match self.index.symbol_candidates(request) {
-            Ok(catalog) => catalog,
-            Err(error) if error.slug() == errors::server::read_unavailable::SLUG => {
-                rift_tracing::warn!(component = "read", operation = "read.symbol", error = %error, "selected source evidence cannot establish the requested candidates");
-                return Ok(SymbolCandidatesResult::unavailable(
-                    request,
-                    SymbolUnavailableReason::NoResultsFound,
-                ));
-            }
-            Err(error) => return Err(error),
-        };
+        let catalog = self.index.symbol_candidates(request)?;
         if request.source.as_ref().is_some_and(|source| {
             source.namespace() == rift_protocol::identity::SourceNamespace::Local
                 && context.accept_source(source).is_err()
         }) {
-            return Ok(SymbolCandidatesResult::unavailable(
-                request,
-                SymbolUnavailableReason::Selection,
-            ));
+            return Err(SymbolUnavailableReason::Selection.read_error("symbols"));
         }
-        let Ok(catalog) = catalog.in_local_context(context) else {
-            return Ok(SymbolCandidatesResult::unavailable(
-                request,
-                SymbolUnavailableReason::Selection,
-            ));
-        };
-        let answer = catalog.read(request);
-        if catalog.is_complete() {
-            return Ok(answer);
+        let catalog = catalog
+            .in_local_context(context)
+            .map_err(|reason| reason.reason().read_error("symbols"))?;
+        if !catalog.is_complete() {
+            rift_tracing::warn!(
+                component = "server",
+                operation = "symbols",
+                fqdn = request.fqdn.as_str(),
+                "declarations of this language lack identity, so other candidates may exist"
+            );
+            return Err(SymbolUnavailableReason::NoResultsFound.read_error("symbols"));
         }
-        // The coverage gap is an operator condition: found candidates answer, and an empty
-        // selection is no answer rather than a definite miss.
-        rift_tracing::warn!(
-            component = "server",
-            operation = "symbols",
-            fqdn = request.fqdn.as_str(),
-            "declarations of this language lack identity, so other candidates may exist"
-        );
-        Ok(match answer {
-            SymbolCandidatesResult::Candidates { pagination, .. } if pagination.total == 0 => {
-                SymbolCandidatesResult::unavailable(
-                    request,
-                    SymbolUnavailableReason::NoResultsFound,
-                )
-            }
-            answer => answer,
-        })
+        catalog
+            .read(request)
+            .map_err(|reason| reason.read_error("symbols"))
     }
 
     /// Establishes whether the served project tree holds `id`, at `revision` when named.

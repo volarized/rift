@@ -1915,92 +1915,23 @@ pub struct SymbolsParams {
 pub struct SymbolsResult {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
-    /// Candidates or a typed unavailable result for each requested address.
+    /// Candidates for each requested address.
     pub symbols: Vec<SymbolCandidatesResult>,
     /// Analyzer revision supplied by the operation that read the publication.
     pub analyzer_revision: String,
     /// Corpus revision covering the selected releases, artifacts and resolver inputs.
     pub corpus_revision: String,
 }
-/// Candidates, proven absence, or explicit selection unavailability.
+/// Candidates of one requested symbol address.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(untagged)]
-pub enum SymbolCandidatesResult {
-    /// Presence or absence could not be established for the requested selection.
-    #[default]
-    Object(SymbolCandidatesResultObject),
-    /// The selection is established. Empty candidates prove absence only on the first page.
-    Object2(SymbolCandidatesResultObject2),
-}
-/// Why an exact selection cannot establish presence or definite absence.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
-pub enum SymbolUnavailableReason {
-    /// The selected release has no accepted publication.
-    #[default]
-    ExactRelease,
-    /// The serving read failed.
-    ReadFailed,
-    /// The publication failed validation.
-    CorruptPublication,
-    /// The read found nothing it can answer for this exact selection.
-    NoResultsFound,
-    /// The requested captured view expired or was explicitly removed.
-    ViewExpired,
-    /// The captured view belongs to another workspace or scope mapping.
-    ViewContext,
-    /// The selected candidate set or projected response exceeds its advertised bound.
-    ResultBound,
-    /// Source and complete binding selectors do not establish one applicable selection.
-    Selection,
-}
-impl core::fmt::Display for SymbolUnavailableReason {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::ExactRelease => write!(f, "exact_release"),
-            Self::ReadFailed => write!(f, "read_failed"),
-            Self::CorruptPublication => write!(f, "corrupt_publication"),
-            Self::NoResultsFound => write!(f, "no_results_found"),
-            Self::ViewExpired => write!(f, "view_expired"),
-            Self::ViewContext => write!(f, "view_context"),
-            Self::ResultBound => write!(f, "result_bound"),
-            Self::Selection => write!(f, "selection"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "exact_release" => Ok(SymbolUnavailableReason::ExactRelease),
-            "read_failed" => Ok(SymbolUnavailableReason::ReadFailed),
-            "corrupt_publication" => Ok(SymbolUnavailableReason::CorruptPublication),
-            "no_results_found" => Ok(SymbolUnavailableReason::NoResultsFound),
-            "view_expired" => Ok(SymbolUnavailableReason::ViewExpired),
-            "view_context" => Ok(SymbolUnavailableReason::ViewContext),
-            "result_bound" => Ok(SymbolUnavailableReason::ResultBound),
-            "selection" => Ok(SymbolUnavailableReason::Selection),
-            _ => {
-                Err(
-                    serde::de::Error::unknown_variant(
-                        &s,
-                        &[
-                            "exact_release",
-                            "read_failed",
-                            "corrupt_publication",
-                            "no_results_found",
-                            "view_expired",
-                            "view_context",
-                            "result_bound",
-                            "selection",
-                        ],
-                    ),
-                )
-            }
-        }
-    }
+#[serde(deny_unknown_fields)]
+pub struct SymbolCandidatesResult {
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    pub fqdn: String,
+    /// Independent candidates in deterministic order.
+    pub candidates: Vec<SymbolCandidate>,
+    /// The requested page and the size of its complete result set.
+    pub pagination: Pagination,
 }
 /// Language-established contributions belonging to one independent candidate.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -2243,6 +2174,76 @@ pub enum SourceUnavailable {
     #[default]
     SymbolUnavailableReason(SourceUnavailableSymbolUnavailableReason),
 }
+/// Why an exact selection cannot establish presence or definite absence.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
+pub enum SymbolUnavailableReason {
+    /// The selected release has no accepted publication.
+    #[default]
+    ExactRelease,
+    /// The serving read failed.
+    ReadFailed,
+    /// The publication failed validation.
+    CorruptPublication,
+    /// The read found nothing it can answer for this exact selection.
+    NoResultsFound,
+    /// The requested captured view expired or was explicitly removed.
+    ViewExpired,
+    /// The captured view belongs to another workspace or scope mapping.
+    ViewContext,
+    /// The selected candidate set or projected response exceeds its advertised bound.
+    ResultBound,
+    /// Source and complete binding selectors do not establish one applicable selection.
+    Selection,
+}
+impl core::fmt::Display for SymbolUnavailableReason {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::ExactRelease => write!(f, "exact_release"),
+            Self::ReadFailed => write!(f, "read_failed"),
+            Self::CorruptPublication => write!(f, "corrupt_publication"),
+            Self::NoResultsFound => write!(f, "no_results_found"),
+            Self::ViewExpired => write!(f, "view_expired"),
+            Self::ViewContext => write!(f, "view_context"),
+            Self::ResultBound => write!(f, "result_bound"),
+            Self::Selection => write!(f, "selection"),
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.to_ascii_lowercase().as_str() {
+            "exact_release" => Ok(SymbolUnavailableReason::ExactRelease),
+            "read_failed" => Ok(SymbolUnavailableReason::ReadFailed),
+            "corrupt_publication" => Ok(SymbolUnavailableReason::CorruptPublication),
+            "no_results_found" => Ok(SymbolUnavailableReason::NoResultsFound),
+            "view_expired" => Ok(SymbolUnavailableReason::ViewExpired),
+            "view_context" => Ok(SymbolUnavailableReason::ViewContext),
+            "result_bound" => Ok(SymbolUnavailableReason::ResultBound),
+            "selection" => Ok(SymbolUnavailableReason::Selection),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &[
+                            "exact_release",
+                            "read_failed",
+                            "corrupt_publication",
+                            "no_results_found",
+                            "view_expired",
+                            "view_context",
+                            "result_bound",
+                            "selection",
+                        ],
+                    ),
+                )
+            }
+        }
+    }
+}
 /// Finds the declarations holding positions in their selected source states.
 #[serde_with::skip_serializing_none]
 #[derive(
@@ -2339,8 +2340,6 @@ pub enum DeclarationPositionResult {
     Object(DeclarationPositionResultObject),
     /// The selected publication establishes no declaration at this position.
     SourcePosition(DeclarationPositionResultSourcePosition),
-    /// Presence or absence cannot be established at this exact position.
-    Object2(DeclarationPositionResultObject2),
 }
 impl DeclarationPositionResult {
     /// The selected publication establishes no declaration at this position.
@@ -2573,22 +2572,25 @@ pub struct EdgesInclude {
 pub struct EdgesResult {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     pub revision: String,
-    /// Candidate edges or a typed unavailable result for each requested address.
+    /// Candidate edges for each requested address.
     pub symbols: Vec<SymbolEdgesResult>,
     /// Analyzer revision supplied by the operation that read the publication.
     pub analyzer_revision: String,
     /// Corpus revision covering the selected releases, artifacts and resolver inputs.
     pub corpus_revision: String,
 }
-/// Candidate edges of one requested address, or a typed cause of unavailability.
+/// Candidate edges of one requested symbol address.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(untagged)]
-pub enum SymbolEdgesResult {
-    /// The selection could not be established.
-    #[default]
-    Object(SymbolEdgesResultObject),
-    /// The candidate selection is established.
-    Object2(SymbolEdgesResultObject2),
+#[serde(deny_unknown_fields)]
+pub struct SymbolEdgesResult {
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+    pub fqdn: String,
+    /// Independent candidates in deterministic order.
+    pub candidates: Vec<CandidateEdges>,
+    /// The requested page and the size of its complete result set.
+    pub pagination: Pagination,
+    /// Opaque continuation of edge entries within this candidate page.
+    pub next_cursor: Option<String>,
 }
 /// One selected candidate and its edges.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -2652,422 +2654,6 @@ pub struct CapturedView {
 }
 /// A service-issued key for one immutable view in one serving context.
 pub type CapturedViewId = String;
-/// One warning attached to a read result. The answer stands; the warning carries evidence
-/// of a condition the caller weighs before relying on it.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(default)]
-pub struct ReadWarning {
-    #[default(Some("object_unavailable".to_string()))]
-    pub code: Option<String>,
-    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    pub unit: Option<String>,
-    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
-    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
-    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
-    /// another, so that `end` is never below `start` is asserted by the surface
-    /// validation tests instead.
-    pub range: Option<TextRange>,
-    /// Full original qualified name of the retained object.
-    pub qualified_name: Option<String>,
-    /// Public field whose bound the object crossed.
-    pub field: Option<String>,
-    /// Enforced public field bound.
-    pub bound: Option<u64>,
-    /// Frameworks whose syntax depends on package or component context.
-    pub framework: Option<SyntaxFramework>,
-    /// The missing package version, configuration, or template source.
-    pub detail: Option<String>,
-    /// One bounded warning with repeated conditions counted per source.
-    pub warning: Option<DocumentationWarning>,
-    /// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
-    /// lowercase hex characters, and the serial moves on each publication that changes a file.
-    pub index_tree_revision: Option<String>,
-    /// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
-    /// lowercase hex characters, and the serial moves on each publication that changes a file.
-    pub captured_tree_revision: Option<String>,
-    /// The files past `max_chunk` the request's `paths` reach.
-    pub skipped: Option<u64>,
-    /// The files held as text alone.
-    pub files: Option<Vec<String>>,
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    pub symbol: Option<String>,
-    /// Providers whose Contribution carries a differing value for at least one
-    /// presentation field, sorted and deduplicated.
-    pub providers: Option<Vec<String>>,
-    /// The requested kinds no lane populates, in the request's own order,
-    /// deduplicated. Absent when every requested kind has a lane.
-    pub kinds: Option<Vec<EdgeKind>>,
-    /// A language name and its optional dialect, joined by `:`. `sql` and `sql:postgresql` are two languages with two symbol spaces.
-    pub language: Option<String>,
-    /// Edges the walk dropped over every depth, one per call the engine named.
-    pub callees: Option<u64>,
-    /// The engines the walk took unconfirmed, by accepted process key, sorted. Inline
-    /// processes use the exact language identity segment.
-    pub processes: Option<Vec<String>>,
-    /// Bounded classes a global API failure can carry in a read warning.
-    pub failure_class: Option<GlobalFailureClass>,
-    /// Stable conditions a global package page can report while returning valid items.
-    pub warning_code: Option<GlobalPageWarningCode>,
-    /// One package as its package manager identifies it.
-    pub package: Option<PackageIdentity>,
-    /// One package the workspace depends on, as its manifests and lockfiles state it.
-    ///
-    /// Entries order by manager, then name, then the selector they state: a declared
-    /// requirement before an exact version.
-    pub entry: Option<PackageContextEntry>,
-    /// Why no global package index answers for the entry, for a reader.
-    pub reason: Option<String>,
-    /// What degraded: a resolver by its manager name, `cargo`, `uv`, `npm`, or `bun`, a
-    /// standard library entry, `stdlib/rust`, `stdlib/node`, or `stdlib/python`, or the
-    /// package manager whose held or requested entries left past the entry bound, such
-    /// as `pypi`, or `context` when the whole dependency context read failed and the
-    /// context holds no entry.
-    pub resolver: Option<String>,
-}
-/// Frameworks whose syntax depends on package or component context.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
-pub enum SyntaxFramework {
-    /// Angular templates owned by an imported `Component` decorator.
-    #[serde(rename = "angular")]
-    #[default]
-    Angular,
-}
-impl core::fmt::Display for SyntaxFramework {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Angular => write!(f, "angular"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for SyntaxFramework {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "angular" => Ok(SyntaxFramework::Angular),
-            _ => Err(serde::de::Error::unknown_variant(&s, &["angular"])),
-        }
-    }
-}
-/// One bounded warning with repeated conditions counted per source.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct DocumentationWarning {
-    /// One content owner: a regular source or decoded notebook cell.
-    pub source: DocumentationContentIdentity,
-    /// The collection step reporting incomplete documentation.
-    pub stage: DocumentationStage,
-    /// Why one documentation source is incomplete.
-    pub kind: DocumentationWarningKind,
-    /// Number of items omitted or truncated for this condition.
-    pub count: u64,
-}
-/// The collection step reporting incomplete documentation.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
-pub enum DocumentationStage {
-    /// Source selection and byte validation.
-    #[default]
-    Source,
-    /// Format parsing and block extraction.
-    Extract,
-    /// Authored link and declaration reference resolution.
-    Resolve,
-    /// Mapping metadata to existing ranked documents.
-    Index,
-}
-impl core::fmt::Display for DocumentationStage {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Source => write!(f, "source"),
-            Self::Extract => write!(f, "extract"),
-            Self::Resolve => write!(f, "resolve"),
-            Self::Index => write!(f, "index"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for DocumentationStage {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "source" => Ok(DocumentationStage::Source),
-            "extract" => Ok(DocumentationStage::Extract),
-            "resolve" => Ok(DocumentationStage::Resolve),
-            "index" => Ok(DocumentationStage::Index),
-            _ => {
-                Err(
-                    serde::de::Error::unknown_variant(
-                        &s,
-                        &["source", "extract", "resolve", "index"],
-                    ),
-                )
-            }
-        }
-    }
-}
-/// Why one documentation source is incomplete.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
-pub enum DocumentationWarningKind {
-    /// Source bytes or their format are unavailable.
-    #[default]
-    SourceUnavailable,
-    /// Format and extension do not select a supported parser.
-    UnsupportedFormat,
-    /// Parser refused malformed source.
-    MalformedSource,
-    /// Recognized syntax was excluded from documentation metadata.
-    OmittedRange,
-    /// A configured or format bound stopped output.
-    LimitExceeded,
-}
-impl core::fmt::Display for DocumentationWarningKind {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::SourceUnavailable => write!(f, "source_unavailable"),
-            Self::UnsupportedFormat => write!(f, "unsupported_format"),
-            Self::MalformedSource => write!(f, "malformed_source"),
-            Self::OmittedRange => write!(f, "omitted_range"),
-            Self::LimitExceeded => write!(f, "limit_exceeded"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for DocumentationWarningKind {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "source_unavailable" => Ok(DocumentationWarningKind::SourceUnavailable),
-            "unsupported_format" => Ok(DocumentationWarningKind::UnsupportedFormat),
-            "malformed_source" => Ok(DocumentationWarningKind::MalformedSource),
-            "omitted_range" => Ok(DocumentationWarningKind::OmittedRange),
-            "limit_exceeded" => Ok(DocumentationWarningKind::LimitExceeded),
-            _ => {
-                Err(
-                    serde::de::Error::unknown_variant(
-                        &s,
-                        &[
-                            "source_unavailable",
-                            "unsupported_format",
-                            "malformed_source",
-                            "omitted_range",
-                            "limit_exceeded",
-                        ],
-                    ),
-                )
-            }
-        }
-    }
-}
-/// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
-/// lowercase hex characters, and the serial moves on each publication that changes a file.
-pub type TreeRevision = String;
-/// Bounded classes a global API failure can carry in a read warning.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
-pub enum GlobalFailureClass {
-    /// The endpoint could not accept a connection.
-    #[default]
-    Connection,
-    /// The operation exceeded its time bound.
-    Timeout,
-    /// Bounded retry attempts ended without a valid response.
-    RetryExhausted,
-    /// The endpoint rejected credentials or access.
-    Authentication,
-    /// Credential configuration prevented a request.
-    CredentialConfiguration,
-    /// The endpoint returned a non-success status.
-    NonSuccessResponse,
-    /// The response did not satisfy its wire fields.
-    InvalidResponse,
-    /// The response exceeded its byte or item bound.
-    ResponseTruncated,
-    /// The response named an unsupported corpus revision.
-    CorpusRevision,
-    /// The response omitted a required field set.
-    RequiredFieldSet,
-}
-impl core::fmt::Display for GlobalFailureClass {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Connection => write!(f, "connection"),
-            Self::Timeout => write!(f, "timeout"),
-            Self::RetryExhausted => write!(f, "retry_exhausted"),
-            Self::Authentication => write!(f, "authentication"),
-            Self::CredentialConfiguration => write!(f, "credential_configuration"),
-            Self::NonSuccessResponse => write!(f, "non_success_response"),
-            Self::InvalidResponse => write!(f, "invalid_response"),
-            Self::ResponseTruncated => write!(f, "response_truncated"),
-            Self::CorpusRevision => write!(f, "corpus_revision"),
-            Self::RequiredFieldSet => write!(f, "required_field_set"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for GlobalFailureClass {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "connection" => Ok(GlobalFailureClass::Connection),
-            "timeout" => Ok(GlobalFailureClass::Timeout),
-            "retry_exhausted" => Ok(GlobalFailureClass::RetryExhausted),
-            "authentication" => Ok(GlobalFailureClass::Authentication),
-            "credential_configuration" => Ok(GlobalFailureClass::CredentialConfiguration),
-            "non_success_response" => Ok(GlobalFailureClass::NonSuccessResponse),
-            "invalid_response" => Ok(GlobalFailureClass::InvalidResponse),
-            "response_truncated" => Ok(GlobalFailureClass::ResponseTruncated),
-            "corpus_revision" => Ok(GlobalFailureClass::CorpusRevision),
-            "required_field_set" => Ok(GlobalFailureClass::RequiredFieldSet),
-            _ => {
-                Err(
-                    serde::de::Error::unknown_variant(
-                        &s,
-                        &[
-                            "connection",
-                            "timeout",
-                            "retry_exhausted",
-                            "authentication",
-                            "credential_configuration",
-                            "non_success_response",
-                            "invalid_response",
-                            "response_truncated",
-                            "corpus_revision",
-                            "required_field_set",
-                        ],
-                    ),
-                )
-            }
-        }
-    }
-}
-/// Stable conditions a global package page can report while returning valid items.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
-pub enum GlobalPageWarningCode {
-    /// The publication changed while pages were assembled.
-    #[default]
-    PublicationChanged,
-    /// A requested feature was unavailable.
-    FeatureUnavailable,
-    /// The service returned a code this client does not know.
-    Unknown,
-}
-impl core::fmt::Display for GlobalPageWarningCode {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::PublicationChanged => write!(f, "publication_changed"),
-            Self::FeatureUnavailable => write!(f, "feature_unavailable"),
-            Self::Unknown => write!(f, "unknown"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for GlobalPageWarningCode {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "publication_changed" => Ok(GlobalPageWarningCode::PublicationChanged),
-            "feature_unavailable" => Ok(GlobalPageWarningCode::FeatureUnavailable),
-            "unknown" => Ok(GlobalPageWarningCode::Unknown),
-            _ => Ok(GlobalPageWarningCode::Unknown),
-        }
-    }
-}
-/// One package the workspace depends on, as its manifests and lockfiles state it.
-///
-/// Entries order by manager, then name, then the selector they state: a declared
-/// requirement before an exact version.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct PackageContextEntry {
-    /// Package manager or ecosystem name.
-    pub manager: String,
-    /// Package name in that ecosystem.
-    pub name: String,
-    /// Accepted registry endpoint. Absent for a path, Git repository or direct URL source.
-    pub registry: Option<String>,
-    /// The exact version a lockfile pins. Absent when only a manifest names the package.
-    pub version: Option<String>,
-    /// The version requirement a manifest declares. Absent when a lockfile pins the
-    /// version.
-    pub requirement: Option<String>,
-    /// Whether a global package index can answer for one package, and where the entry's
-    /// source comes from when none can.
-    pub availability: PackageAvailability,
-}
-/// Whether a global package index can answer for one package, and where the entry's
-/// source comes from when none can.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
-pub enum PackageAvailability {
-    /// The entry names a package a public registry serves, crates.io, npm, or the
-    /// Python Package Index, or a standard library: `stdlib/rust`, `stdlib/node`, or
-    /// `stdlib/python`.
-    #[default]
-    Canonical,
-    /// The entry names a path outside the workspace, or an archive at a path, that only
-    /// this machine can read.
-    Path,
-    /// The entry names a git repository.
-    Git,
-    /// The entry names a registry other than the public one its package manager reads.
-    PrivateRegistry,
-    /// The entry names a package fetched from a URL no registry serves, such as a uv
-    /// wheel URL or an npm tarball URL.
-    Url,
-    /// Accepted source evidence does not name the registry serving this entry.
-    RegistryUnresolved,
-}
-impl core::fmt::Display for PackageAvailability {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Canonical => write!(f, "canonical"),
-            Self::Path => write!(f, "path"),
-            Self::Git => write!(f, "git"),
-            Self::PrivateRegistry => write!(f, "private_registry"),
-            Self::Url => write!(f, "url"),
-            Self::RegistryUnresolved => write!(f, "registry_unresolved"),
-        }
-    }
-}
-impl<'de> serde::Deserialize<'de> for PackageAvailability {
-    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.to_ascii_lowercase().as_str() {
-            "canonical" => Ok(PackageAvailability::Canonical),
-            "path" => Ok(PackageAvailability::Path),
-            "git" => Ok(PackageAvailability::Git),
-            "private_registry" => Ok(PackageAvailability::PrivateRegistry),
-            "url" => Ok(PackageAvailability::Url),
-            "registry_unresolved" => Ok(PackageAvailability::RegistryUnresolved),
-            _ => {
-                Err(
-                    serde::de::Error::unknown_variant(
-                        &s,
-                        &[
-                            "canonical",
-                            "path",
-                            "git",
-                            "private_registry",
-                            "url",
-                            "registry_unresolved",
-                        ],
-                    ),
-                )
-            }
-        }
-    }
-}
 /// Reads one file or byte range in its selected state.
 #[serde_with::skip_serializing_none]
 #[derive(
@@ -3652,7 +3238,7 @@ pub enum SearchPackagesResponse {
     ///default: Unknown response
     Unknown,
 }
-/// Returns candidates in requested address order after source and full binding selection. Each candidate retains its source addresses, language, origin and requested signatures or documentation. Candidate paging follows selection. Syntax and bytes are read through sources. An unavailable selection returns its typed reason; an unanswered read uses no_results_found.
+/// Returns candidates in requested address order after source and full binding selection. Each candidate retains its source addresses, language, origin and requested signatures or documentation. Candidate paging follows selection. Syntax and bytes are read through sources. A failed selection fails the whole request with one typed error.
 #[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
 pub struct SymbolsRequest {
     /// Selects language-qualified addresses, source and full binding before candidate paging.
@@ -3886,7 +3472,7 @@ impl EdgesRequest {
 /// Response types for edges
 #[derive(Debug, Clone)]
 pub enum EdgesResponse {
-    ///200: Candidate occurrences or typed unavailable entries.
+    ///200: Candidate occurrences.
     Ok(EdgesResult),
     ///400: Request JSON, query parameters, or field edges are invalid.
     BadRequest(ProblemDetails),
@@ -4062,7 +3648,7 @@ impl SourceRequestBody {
         })
     }
 }
-/// The server reads the exact source address in `uri`. With `include: ["syntax"]`, metadata identifies the established declaration holding each element. Offsets refer to the full file. Each position names a whole collected file in `unit`; origin and state are part of that address. Found results carry a logical symbol and exact target source. Positions count UTF-8 bytes or UTF-16 code units within decoded lines ending at LF, CRLF or EOF. A position must end at a character boundary. Malformed batches are rejected before lookup; invalid positions in a valid batch yield unavailable. Proven absence yields missing; competing innermost declarations yield unavailable. Results retain request order. Found results carry target_binding when addresses leave several candidates.
+/// The server reads the exact source address in `uri`. With `include: ["syntax"]`, metadata identifies the established declaration holding each element. Offsets refer to the full file. Each position names a whole collected file in `unit`; origin and state are part of that address. Found results carry a logical symbol and exact target source. Positions count UTF-8 bytes or UTF-16 code units within decoded lines ending at LF, CRLF or EOF. A position must end at a character boundary. Malformed batches are rejected before lookup. Invalid positions or competing innermost declarations fail the whole request with one typed error. Proven absence yields missing. Results retain request order. Found results carry target_binding when addresses leave several candidates.
 #[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
 pub struct SourcesRequest {
     pub body: SourceRequestBody,
@@ -4321,28 +3907,6 @@ impl<'de> serde::Deserialize<'de> for SymbolsParamsInclude {
         }
     }
 }
-/// Presence or absence could not be established for the requested selection.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields, default)]
-pub struct SymbolCandidatesResultObject {
-    #[default("unavailable".to_string())]
-    pub outcome: String,
-    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-    pub fqdn: String,
-    /// Why an exact selection cannot establish presence or definite absence.
-    pub reason: SymbolUnavailableReason,
-}
-/// The selection is established. Empty candidates prove absence only on the first page.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct SymbolCandidatesResultObject2 {
-    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-    pub fqdn: String,
-    /// Independent candidates in deterministic order.
-    pub candidates: Vec<SymbolCandidate>,
-    /// The requested page and the size of its complete result set.
-    pub pagination: Pagination,
-}
 /// UTF-8 source bytes.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
@@ -4405,17 +3969,6 @@ pub struct DeclarationPositionResultSourcePosition {
     /// One exact position in a whole collected source. Lines end at LF, CRLF or EOF.
     pub position: SourcePosition,
 }
-/// Presence or absence cannot be established at this exact position.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields, default)]
-pub struct DeclarationPositionResultObject2 {
-    #[default("unavailable".to_string())]
-    pub outcome: String,
-    /// One exact position in a whole collected source. Lines end at LF, CRLF or EOF.
-    pub position: SourcePosition,
-    /// Why an exact selection cannot establish presence or definite absence.
-    pub reason: SymbolUnavailableReason,
-}
 /// An endpoint selection failed, or the read found no flow.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
@@ -4449,30 +4002,6 @@ pub struct FlowsToolResultObject2 {
     pub next_cursor: Option<String>,
     /// Competing claims where a branch stopped, one edge per claim.
     pub unresolved: Option<Vec<CandidateEdge>>,
-}
-/// The selection could not be established.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields, default)]
-pub struct SymbolEdgesResultObject {
-    #[default("unavailable".to_string())]
-    pub outcome: String,
-    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-    pub fqdn: String,
-    /// Why an exact selection cannot establish presence or definite absence.
-    pub reason: SymbolUnavailableReason,
-}
-/// The candidate selection is established.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields)]
-pub struct SymbolEdgesResultObject2 {
-    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-    pub fqdn: String,
-    /// Independent candidates in deterministic order.
-    pub candidates: Vec<CandidateEdges>,
-    /// The requested page and the size of its complete result set.
-    pub pagination: Pagination,
-    /// Opaque continuation of edge entries within this candidate page.
-    pub next_cursor: Option<String>,
 }
 
 /// Stable warning code.

@@ -1273,10 +1273,16 @@ fn test_generated_values_allow_response_additions_and_reject_request_additions()
         "version": null,
         "future_field": true
     });
-    assert!(serde_json::from_value::<PackageContextEntry>(request.clone()).is_err());
+    assert!(
+        serde_json::from_value::<rift_protocol::dependencies::PackageContextEntry>(request.clone())
+            .is_err()
+    );
     request["future_field"] = serde_json::Value::Null;
     request["availability"] = serde_json::json!("future-availability");
-    assert!(serde_json::from_value::<PackageContextEntry>(request).is_err());
+    assert!(
+        serde_json::from_value::<rift_protocol::dependencies::PackageContextEntry>(request)
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -2342,7 +2348,7 @@ async fn source_declaration_batch_preserves_runtime_and_stub_owners_in_request_o
     .expect("position request");
     let value = serde_json::json!({"results":[
         {"outcome":"found","position":positions[0],"fqdn":"rift://symbol/python/pathlib#Path","kind":"class","target_source":"rift://source?namespace=stdlib&runtime=cpython&revision=3.12.9&path=Lib/pathlib.py#0-20"},
-        {"outcome":"unavailable","position":positions[1],"reason":"no_results_found"}
+        {"outcome":"missing","position":positions[1]}
     ]});
     let (server, client) = operation_client(OperationFixture::SourceDeclarations(
         value.clone(),
@@ -2501,7 +2507,7 @@ async fn test_fixture_page_assembly_handles_page_and_revisions() {
         .map(|read| read.value)
         .expect("canonical result");
     assert!(
-        matches!(&result.symbols[0], rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { candidates, .. } if candidates.len() == 1)
+        matches!(&result.symbols[0], rift_protocol::symbol_read::SymbolCandidatesResult { candidates, .. } if candidates.len() == 1)
     );
     assert_eq!(
         server.state.requests.load(Ordering::SeqCst),
@@ -2634,11 +2640,8 @@ async fn test_symbol_lookup_keeps_original_names() {
         let result = canonical_symbol_response(value, &symbol_request(), SOURCE_BYTES_MAX)
             .await
             .expect("candidate");
-        let rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { candidates, .. } =
-            &result.symbols[0]
-        else {
-            panic!("candidate")
-        };
+        let rift_protocol::symbol_read::SymbolCandidatesResult { candidates, .. } =
+            &result.symbols[0];
         assert_eq!(candidates[0].symbol.name, name);
         assert_eq!(candidates[0].sources.len(), 1);
     }
@@ -2760,27 +2763,6 @@ fn test_capabilities_still_searching_declaration_source_are_refused() {
         "rift.client.response_invalid",
         "required_search_fields",
     );
-}
-
-#[test]
-fn generated_read_warning_preserves_bound_and_source_evidence() {
-    let unit = "rift://source?namespace=stdlib&runtime=node&path=lib/fs.js";
-    let value = serde_json::json!({
-        "code": "object_unavailable", "unit": unit,
-        "range": {"start": 4, "end": 12}, "qualified_name": "fs::wide",
-        "field": "name", "bound": 4096
-    });
-    let shared: rift_protocol::read::ReadWarning =
-        serde_json::from_value(value.clone()).expect("strict shared warning");
-    assert_eq!(serde_json::to_value(shared).expect("warning wire"), value);
-    let warning: crate::generated::ReadWarning =
-        serde_json::from_value(value).expect("generated warning");
-    assert_eq!(warning.code.as_deref(), Some("object_unavailable"));
-    assert_eq!(warning.unit.as_deref(), Some(unit));
-    assert_eq!(warning.range.expect("physical range").start, 4);
-    assert_eq!(warning.qualified_name.as_deref(), Some("fs::wide"));
-    assert_eq!(warning.field.as_deref(), Some("name"));
-    assert_eq!(warning.bound, Some(4096));
 }
 
 #[test]
@@ -2977,7 +2959,7 @@ async fn candidate_transport_keeps_order_binding_context_and_publication() {
     value["symbols"][0]["candidates"][0]["binding"] = json!({"java.module":"reader"});
     value["symbols"].as_array_mut().expect("batch").extend([
         json!({"fqdn":"rift://symbol/rust/demo#Missing","candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}),
-        json!({"fqdn":"rift://symbol/rust/demo#Unanswered","outcome":"unavailable","reason":"no_results_found"})
+        json!({"fqdn":"rift://symbol/rust/demo#Unanswered","candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}})
     ]);
     let request:SymbolsParams=serde_json::from_value(json!({"fqdn":["rift://symbol/rust/demo","rift://symbol/rust/demo#Missing","rift://symbol/rust/demo#Unanswered"]})).expect("batch request");
     let (server, client) = operation_client(OperationFixture::ExactSymbol(value)).await;
@@ -2994,11 +2976,8 @@ async fn candidate_transport_keeps_order_binding_context_and_publication() {
         rift_protocol::context::PublicationEvidence::new("analyzer-v1", "corpus-v1")
             .expect("publication")
     );
-    let rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { candidates, .. } =
-        &answer.value.symbols[0]
-    else {
-        panic!("candidate")
-    };
+    let rift_protocol::symbol_read::SymbolCandidatesResult { candidates, .. } =
+        &answer.value.symbols[0];
     assert!(candidates[0].binding.is_some());
     let requests = server.state.request_log.lock().await;
     let sent = requests
@@ -3014,20 +2993,18 @@ async fn candidate_transport_keeps_order_binding_context_and_publication() {
 }
 
 #[tokio::test]
-async fn candidate_transport_preserves_public_unavailability_causes() {
-    for reason in crate::symbol::PUBLIC_SYMBOL_REASONS {
-        let value = json!({
-            "revision":"rift://revision/cargo/demo@1.0.0",
-            "symbols":[{"fqdn":"rift://symbol/rust/demo", "outcome":"unavailable", "reason":reason}]
-        });
-        let (_server, client) = operation_client(OperationFixture::ExactSymbol(value)).await;
-        let answer = client
-            .symbols_with_evidence(&symbol_request())
-            .await
-            .expect("typed unavailable answer");
-        assert!(matches!(answer.value.symbols.as_slice(),
-            [rift_protocol::symbol_read::SymbolCandidatesResult::Unavailable { reason: actual, .. }] if *actual == reason));
-    }
+async fn candidate_transport_preserves_empty_selections() {
+    let request = symbol_request();
+    let value = json!({
+        "revision":"rift://revision/cargo/demo@1.0.0",
+        "symbols":[{"fqdn": request.fqdn, "candidates":[], "pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]
+    });
+    let (_server, client) = operation_client(OperationFixture::ExactSymbol(value)).await;
+    let answer = client
+        .symbols_with_evidence(&request)
+        .await
+        .expect("empty selection");
+    assert!(answer.value.symbols[0].candidates.is_empty());
 }
 
 #[path = "tests/stats.rs"]

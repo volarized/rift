@@ -59,15 +59,12 @@ pub(super) async fn acquire(
         .observe(&answer.evidence)
         .map_err(|_| coverage_failure())?;
     for result in &mut answer.value.symbols {
-        let SymbolEdgesResult::Candidates {
+        let SymbolEdgesResult {
             fqdn,
             candidates,
             pagination,
             next_cursor,
-        } = result
-        else {
-            return Err(coverage_failure());
-        };
+        } = result;
         let mut selected = request.clone();
         selected.fqdn = SymbolAddresses::new(vec![fqdn.clone()]).map_err(|_| coverage_failure())?;
         loop {
@@ -83,7 +80,7 @@ pub(super) async fn acquire(
             agreement
                 .observe(&more.evidence)
                 .map_err(|_| coverage_failure())?;
-            let Some(SymbolEdgesResult::Candidates {
+            let Some(SymbolEdgesResult {
                 candidates: found,
                 next_cursor: cursor,
                 ..
@@ -95,7 +92,7 @@ pub(super) async fn acquire(
             *next_cursor = cursor;
         }
     }
-    let wanted = wanted_addresses(&answer.value, addresses.into_iter().collect())?;
+    let wanted = wanted_addresses(&answer.value, addresses.into_iter().collect());
     let candidates = metadata(client, wanted, agreement).await?;
     let mut page = RemotePage {
         groups: Vec::new(),
@@ -104,13 +101,10 @@ pub(super) async fn acquire(
         warnings: Vec::new(),
     };
     for (seed, result) in seeds.iter().zip(answer.value.symbols) {
-        let SymbolEdgesResult::Candidates {
+        let SymbolEdgesResult {
             candidates: selected,
             ..
-        } = result
-        else {
-            return Err(coverage_failure());
-        };
+        } = result;
         let mut group = RemoteGroup {
             seed: seed.clone(),
             edges: Vec::new(),
@@ -139,17 +133,15 @@ pub(super) async fn acquire(
 fn wanted_addresses(
     result: &rift_protocol::mcp_edges::EdgesResult,
     mut wanted: BTreeSet<rift_protocol::identity::SymbolAddress>,
-) -> Result<BTreeSet<rift_protocol::identity::SymbolAddress>, RiftError> {
+) -> BTreeSet<rift_protocol::identity::SymbolAddress> {
     for result in &result.symbols {
-        let SymbolEdgesResult::Candidates { candidates, .. } = result else {
-            return Err(coverage_failure());
-        };
+        let SymbolEdgesResult { candidates, .. } = result;
         for edge in candidates.iter().flat_map(|candidate| &candidate.edges) {
             wanted.insert(edge.to.clone());
             wanted.extend(edge.from_symbol.clone());
         }
     }
-    Ok(wanted)
+    wanted
 }
 
 async fn metadata(
@@ -171,14 +163,11 @@ async fn metadata(
         };
         let metadata = super::candidate_pages(client, &params, agreement).await?;
         for result in metadata.symbols {
-            let SymbolCandidatesResult::Candidates {
+            let SymbolCandidatesResult {
                 fqdn,
                 candidates: found,
                 ..
-            } = result
-            else {
-                return Err(coverage_failure());
-            };
+            } = result;
             candidates.insert(fqdn, found);
         }
     }

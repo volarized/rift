@@ -8,21 +8,6 @@ use rift_protocol::{
     symbol_read::SymbolSourceInclude,
 };
 
-/// Unavailability causes admitted by the public symbol transport.
-pub(crate) const PUBLIC_SYMBOL_REASONS: [rift_protocol::symbol_read::SymbolUnavailableReason; 8] = {
-    use rift_protocol::symbol_read::SymbolUnavailableReason as Reason;
-    [
-        Reason::ExactRelease,
-        Reason::ReadFailed,
-        Reason::CorruptPublication,
-        Reason::NoResultsFound,
-        Reason::ViewExpired,
-        Reason::ViewContext,
-        Reason::ResultBound,
-        Reason::Selection,
-    ]
-};
-
 impl GlobalClient {
     /// Reads independent symbol candidates with selected source metadata and publication evidence.
     ///
@@ -71,12 +56,7 @@ impl GlobalClient {
             Ok(parsed) => parsed,
             Err(error) => return self.observed(Err(error)).await,
         };
-        if !value.symbols.iter().all(|entry| match entry {
-            rift_protocol::symbol_read::SymbolCandidatesResult::Unavailable { reason, .. } => {
-                PUBLIC_SYMBOL_REASONS.contains(reason)
-            }
-            rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { .. } => true,
-        }) || !value.is_valid_for_request(request)
+        if !value.is_valid_for_request(request)
             || !metadata_fits(
                 &value,
                 crate::smaller_bound(
@@ -94,21 +74,6 @@ impl GlobalClient {
                 )))
                 .await;
         }
-        if value.symbols.iter().any(|entry| {
-            matches!(
-                entry,
-                rift_protocol::symbol_read::SymbolCandidatesResult::Unavailable {
-                    reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
-                    ..
-                }
-            )
-        }) {
-            rift_tracing::warn!(
-                component = "global",
-                operation = "symbols",
-                "the symbol read has no established answer"
-            );
-        }
         Ok(rift_protocol::context::PublicationRead { value, evidence })
     }
 }
@@ -117,13 +82,7 @@ fn metadata_fits(result: &SymbolsResult, maximum: usize) -> bool {
     result
         .symbols
         .iter()
-        .filter_map(|entry| match entry {
-            rift_protocol::symbol_read::SymbolCandidatesResult::Candidates {
-                candidates, ..
-            } => Some(candidates),
-            rift_protocol::symbol_read::SymbolCandidatesResult::Unavailable { .. } => None,
-        })
-        .flatten()
+        .flat_map(|entry| &entry.candidates)
         .flat_map(|candidate| &candidate.sources)
         .flat_map(|source| {
             source

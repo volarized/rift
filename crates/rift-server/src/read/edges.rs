@@ -107,7 +107,7 @@ impl ReadService {
         context: &LocalContext,
         claims: &rift_index::ProviderClaims,
     ) -> Result<SymbolEdgesResult, RiftError> {
-        let unavailable = |reason| Ok(SymbolEdgesResult::unavailable(request, reason));
+        let unavailable = |reason: SymbolUnavailableReason| Err(reason.read_error("edges"));
         let publication = match self
             .index
             .occurrence_publication(context, request, directions, claims)
@@ -136,6 +136,7 @@ impl ReadService {
                     direction = ?direction,
                     "analysis did not cover every edge kind of the read"
                 );
+                return unavailable(SymbolUnavailableReason::NoResultsFound);
             }
             pagination.get_or_insert(read.pagination);
             for candidate in read.candidates {
@@ -170,7 +171,7 @@ impl ReadService {
             Ok(cursor) => cursor,
             Err(reason) => return unavailable(reason),
         };
-        Ok(SymbolEdgesResult::Candidates {
+        Ok(SymbolEdgesResult {
             fqdn: request.fqdn.clone(),
             candidates,
             pagination,

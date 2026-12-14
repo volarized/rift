@@ -79,12 +79,11 @@ impl SymbolsParams {
 #[schemars(extend("examples" = [
     {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","candidates":[{"symbol":{"fqdn":"rift://symbol/typescript/app/parser#parse","name":"parse","kind":"function"},"sources":[{"uri":"rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-24","language":"typescript","origin":{"location":"project","source_kind":"authored"}}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]},
     {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#absent","candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]},
-    {"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","outcome":"unavailable","reason":"no_results_found"}]}
 ]))]
 pub struct SymbolsResult {
     /// Publication shared by every candidate and absence in this result.
     pub revision: Revision,
-    /// Candidates or a typed unavailable result for each requested address.
+    /// Candidates for each requested address.
     #[schemars(length(min = 1, max = symbol_read::SYMBOL_FQDNS_MAX))]
     pub symbols: Vec<symbol_read::SymbolCandidatesResult>,
     /// Read conditions recorded in the server log.
@@ -217,12 +216,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_candidates_and_unavailable_have_distinct_results() {
+    fn empty_candidates_keep_the_requested_address() {
         let request = request();
-        for value in [
-            json!({"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":request.fqdn,"candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]}),
-            json!({"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":request.fqdn,"outcome":"unavailable","reason":"no_results_found"}]}),
-        ] {
+        {
+            let value = json!({"revision":"rift://revision/tree/aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":request.fqdn,"candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]});
             let result: SymbolsResult =
                 serde_json::from_value(value.clone()).expect("typed result");
             assert!(result.is_valid_for_request(&request));

@@ -133,12 +133,9 @@ async fn symbol_read(
     let request = crate::workspace_client::symbol_source_request(hit.id.as_str(), "lib.rs")?;
     let answer = proxied_call(client, "symbols", &request).await?;
     let result: SymbolCandidatesResult = serde_json::from_value(answer.clone())?;
-    let SymbolCandidatesResult::Candidates {
+    let SymbolCandidatesResult {
         fqdn, candidates, ..
-    } = result
-    else {
-        return Err(format!("symbol not found: {request}; {answer}").into());
-    };
+    } = result;
     assert_eq!(
         fqdn.as_str(),
         request["fqdn"].as_str().ok_or("public address")?,
@@ -180,23 +177,12 @@ async fn named_missing_read(
             ),
         )
         .await??;
-        assert_eq!(response.is_error, Some(false), "{response:?}");
+        assert_eq!(response.is_error, Some(true), "{response:?}");
         let text = &response.content[0]
             .as_text()
-            .ok_or("compact candidate response")?
+            .ok_or("typed read failure")?
             .text;
-        assert!(text.contains("unavailable"), "{response:?}");
-        let value = response
-            .structured_content
-            .ok_or("typed missing answer absent")?;
-        let result: SymbolCandidatesResult = serde_json::from_value(value["symbols"][0].clone())?;
-        assert!(matches!(
-            result,
-            SymbolCandidatesResult::Unavailable {
-                reason: rift_protocol::symbol_read::SymbolUnavailableReason::Selection,
-                ..
-            }
-        ));
+        assert!(text.contains("selection"), "{response:?}");
     }
     Ok(())
 }

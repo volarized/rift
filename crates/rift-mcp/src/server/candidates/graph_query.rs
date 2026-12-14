@@ -2226,7 +2226,7 @@ mod tests {
         ]})
     }
 
-    fn remote_syntax_symbols(request: &Value, unavailable: bool) -> Value {
+    fn remote_syntax_symbols(request: &Value) -> Value {
         const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
         assert_eq!(request["fqdn"], graph_address(ROOT));
         assert_eq!(request["revision"], RELEASE);
@@ -2238,11 +2238,7 @@ mod tests {
                 "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs#{range}"
             ));
         }
-        let entry = if unavailable {
-            json!({"fqdn":graph_address(ROOT),"outcome":"unavailable","reason":"no_results_found"})
-        } else {
-            json!({"fqdn":graph_address(ROOT),"candidates":[candidate],"pagination":{"page":1,"pages":1,"max_results":request["max_results"],"total":2}})
-        };
+        let entry = json!({"fqdn":graph_address(ROOT),"candidates":[candidate],"pagination":{"page":1,"pages":1,"max_results":request["max_results"],"total":2}});
         json!({"revision":RELEASE,"symbols":[entry]})
     }
 
@@ -2262,24 +2258,17 @@ mod tests {
                 "SELECT ?index ?parent {{ ?element a :SyntaxElement; :of <{ROOT}>; :index ?index OPTIONAL {{ ?element :parent ?parent_element . ?parent_element :index ?parent }} }}"
             ),
         ] {
-            let answer = server
+            let failure = server
                 .graph_query(QueryParams {
                     query: text.clone(),
                     ..Default::default()
                 })
                 .await
-                .map_err(|failure| format!("{failure:?}"))?
-                .0
-                .result;
+                .err()
+                .ok_or("failed remote selection must return one error")?;
             assert!(
-                matches!(
-                    answer,
-                    QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                        reason: SymbolUnavailableReason::NoResultsFound,
-                        ..
-                    })
-                ),
-                "unavailable selection cannot answer {text}: {answer:?}"
+                format!("{failure:?}").contains("read_unavailable"),
+                "{text}: {failure:?}"
             );
         }
         Ok(())
@@ -2287,6 +2276,7 @@ mod tests {
 
     #[tokio::test]
     async fn graph_query_reads_remote_syntax_element_pages_at_the_selected_release() -> TestResult {
+        use axum::response::IntoResponse as _;
         const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
         const UNIT: &str = "rift://source?namespace=cargo&package=demo&path=src/lib.rs";
         let pages = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2298,7 +2288,10 @@ mod tests {
             let selection = Arc::clone(&selection);
             async move {
             let request: Value = serde_json::from_slice(&bytes).expect("exact symbol request");
-            json_response(&remote_syntax_symbols(&request, selection.load(std::sync::atomic::Ordering::Relaxed)))
+            if selection.load(std::sync::atomic::Ordering::Relaxed) {
+                return (axum::http::StatusCode::SERVICE_UNAVAILABLE, [("content-type", "application/problem+json")], json!({"type":"about:blank","title":"Service unavailable","detail":"read failed","status":503,"code":"rift.server.read_unavailable"}).to_string()).into_response();
+            }
+            json_response(&remote_syntax_symbols(&request)).into_response()
         }}))
         .route("/rift/v1/sources", axum::routing::post(move |bytes: axum::body::Bytes| {
             let observed = Arc::clone(&observed);

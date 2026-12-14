@@ -9603,15 +9603,11 @@ mod tests {
                     "fqdn": format!("rift://symbol/rust/beacon#{name}")
                 }))
                 .expect("candidate request");
-            let rift_protocol::symbol_read::SymbolCandidatesResult::Candidates {
-                candidates, ..
-            } = index
+            let rift_protocol::symbol_read::SymbolCandidatesResult { candidates, .. } = index
                 .symbol_candidates(&request)
                 .expect("candidate catalog")
                 .read(&request)
-            else {
-                panic!("selected candidates")
-            };
+                .expect("candidate page");
             candidates
                 .into_iter()
                 .flat_map(|candidate| candidate.sources)

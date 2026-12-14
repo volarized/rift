@@ -10,7 +10,7 @@ use crate::{
     read::{Documentation, ExactKind, Language, Pagination, Signature, SymbolKind, SymbolOrigin},
 };
 
-use super::{SYMBOL_MAX_RESULTS, SymbolUnavailableReason};
+use super::SYMBOL_MAX_RESULTS;
 
 /// Complete resolver facts distinguishing candidates that can share source bytes.
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -247,71 +247,56 @@ pub struct SymbolCandidate {
     pub sources: Vec<SymbolSource>,
 }
 
-/// Candidates, proven absence, or explicit selection unavailability.
+/// Candidates of one requested symbol address.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
-pub enum SymbolCandidatesResult {
-    /// Presence or absence could not be established for the requested selection.
-    Unavailable {
-        /// Requested public symbol address.
-        fqdn: SymbolAddress,
-        /// Typed selection, coverage or page failure.
-        reason: SymbolUnavailableReason,
-    },
-    /// The selection is established. Empty candidates prove absence only on the first page.
-    #[serde(untagged)]
-    Candidates {
-        /// Requested public symbol address.
-        fqdn: SymbolAddress,
-        /// Independent candidates in deterministic order.
-        #[schemars(length(max = SYMBOL_MAX_RESULTS))]
-        candidates: Vec<SymbolCandidate>,
-        /// Source page and source total after source and full binding selection.
-        pagination: Pagination,
-    },
+#[serde(deny_unknown_fields)]
+pub struct SymbolCandidatesResult {
+    /// Requested public symbol address.
+    pub fqdn: SymbolAddress,
+    /// Independent candidates in deterministic order.
+    #[schemars(length(max = SYMBOL_MAX_RESULTS))]
+    pub candidates: Vec<SymbolCandidate>,
+    /// Source page and source total after source and full binding selection.
+    pub pagination: Pagination,
 }
 
 impl SymbolCandidatesResult {
     /// Checks the selected address, complete binding, source metadata and source page.
     #[must_use]
     pub fn is_valid_for_request(&self, request: &SymbolCandidatesParams) -> bool {
-        match self {
-            Self::Unavailable { fqdn, .. } => fqdn == &request.fqdn,
-            Self::Candidates {
-                fqdn,
-                candidates,
+        let Self {
+            fqdn,
+            candidates,
+            pagination,
+        } = self;
+        fqdn == &request.fqdn
+            && request.accepts_page(
                 pagination,
-            } => {
-                fqdn == &request.fqdn
-                    && request.accepts_page(
-                        pagination,
-                        candidates
-                            .iter()
-                            .map(|candidate| candidate.sources.len())
-                            .sum(),
-                    )
-                    && candidates.iter().all(|candidate| {
-                        candidate.symbol.fqdn == request.fqdn
-                            && request.binding.as_ref().is_none_or(|binding| {
-                                candidate
-                                    .binding
-                                    .as_ref()
-                                    .unwrap_or(&SymbolBinding::default())
-                                    == binding
-                            })
-                            && !candidate.sources.is_empty()
-                            && candidate.sources.iter().all(|source| {
-                                request.accepts_retained_source(&source.uri)
-                                    && (request.include.contains(&SymbolSourceInclude::Signatures)
-                                        || source.signatures.is_empty())
-                                    && (request
-                                        .include
-                                        .contains(&SymbolSourceInclude::Documentation)
-                                        || source.documentation.is_empty())
-                            })
+                candidates
+                    .iter()
+                    .map(|candidate| candidate.sources.len())
+                    .sum(),
+            )
+            && candidates.iter().all(|candidate| {
+                candidate.symbol.fqdn == request.fqdn
+                    && request.binding.as_ref().is_none_or(|binding| {
+                        candidate
+                            .binding
+                            .as_ref()
+                            .unwrap_or(&SymbolBinding::default())
+                            == binding
                     })
-            }
-        }
+                    && !candidate.sources.is_empty()
+                    && candidate.sources.iter().all(|source| {
+                        request.accepts_retained_source(&source.uri)
+                            && (request.include.contains(&SymbolSourceInclude::Signatures)
+                                || source.signatures.is_empty())
+                            && (request
+                                .include
+                                .contains(&SymbolSourceInclude::Documentation)
+                                || source.documentation.is_empty())
+                    })
+            })
     }
 
     /// Pages the sources of `candidates`, in order, by the request's page and
@@ -347,19 +332,10 @@ impl SymbolCandidatesResult {
             remaining -= taken;
             page.push(candidate);
         }
-        Self::Candidates {
+        Self {
             fqdn: request.fqdn.clone(),
             candidates: page,
             pagination,
-        }
-    }
-
-    /// Builds an unavailable answer without presenting a failed selection as absence.
-    #[must_use]
-    pub fn unavailable(request: &SymbolCandidatesParams, reason: SymbolUnavailableReason) -> Self {
-        Self::Unavailable {
-            fqdn: request.fqdn.clone(),
-            reason,
         }
     }
 }
@@ -379,23 +355,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn candidates_and_unavailable_have_distinct_strict_wire_shapes() {
+    fn candidate_pages_round_trip_with_their_schema() {
         let schema = serde_json::to_value(schemars::schema_for!(SymbolCandidatesResult))
             .expect("candidate schema");
         let validator = jsonschema::validator_for(&schema).expect("candidate validator");
         let address = "rift://symbol/typescript/app#parse";
-        for value in [
-            serde_json::json!({"fqdn":address,"candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}),
-            serde_json::json!({"fqdn":address,"outcome":"unavailable","reason":"selection"}),
-        ] {
+        {
+            let value = serde_json::json!({"fqdn":address,"candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}});
             assert!(validator.is_valid(&value), "{value}");
             let decoded: SymbolCandidatesResult =
                 serde_json::from_value(value.clone()).expect("strict candidate result");
             assert_eq!(serde_json::to_value(decoded).expect("wire result"), value);
         }
-        let mixed = serde_json::json!({"fqdn":address,"candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0},"outcome":"unavailable","reason":"selection"});
-        assert!(!validator.is_valid(&mixed));
-        assert!(serde_json::from_value::<SymbolCandidatesResult>(mixed).is_err());
     }
 
     /// A candidate of `count` sources, each one byte of `path`.
@@ -426,14 +397,11 @@ mod tests {
             request.page = page;
             let answer = SymbolCandidatesResult::source_page(&request, candidates.clone());
             assert!(answer.is_valid_for_request(&request), "{answer:?}");
-            let SymbolCandidatesResult::Candidates {
+            let SymbolCandidatesResult {
                 candidates: paged,
                 pagination,
                 ..
-            } = answer
-            else {
-                panic!("source page");
-            };
+            } = answer;
             assert_eq!(pagination, Pagination::new(page, 4, 6));
             read.push(
                 paged

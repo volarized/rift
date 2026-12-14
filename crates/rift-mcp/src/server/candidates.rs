@@ -474,7 +474,7 @@ impl RiftMcp {
                     crate::global::captured_package_search(&client, params, &query, &packages).await
                 },
             )
-            .await;
+            .await?;
         captured.candidates.warnings.extend(route.warnings());
         let warnings = std::mem::take(&mut captured.candidates.warnings);
         let pool = crate::global::candidates::package_candidate_pool(

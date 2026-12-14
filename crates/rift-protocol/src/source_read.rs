@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::{SourceAddress, SourceTarget, SymbolAddress};
 use crate::read::ExactKind;
-use crate::symbol_read::{SymbolBinding, SymbolUnavailableReason};
+use crate::symbol_read::SymbolBinding;
 
 /// Most positions submitted to one declaration-position read.
 pub const SOURCE_POSITIONS_MAX: usize = 1000;
@@ -63,7 +63,7 @@ pub enum DeclarationPositionResult {
         /// Declaration kind in the provider's vocabulary.
         kind: ExactKind,
         /// Exact declaration source in its selected publication. Unresolved ownership
-        /// at the position produces an unavailable result.
+        /// at the position fails the read.
         target_source: SourceAddress,
         /// Complete resolver facts distinguishing candidates at the target address.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,13 +73,6 @@ pub enum DeclarationPositionResult {
     Missing {
         /// Submitted position, unchanged.
         position: SourcePosition,
-    },
-    /// Presence or absence cannot be established at this exact position.
-    Unavailable {
-        /// Submitted position, unchanged.
-        position: SourcePosition,
-        /// Typed cause of unavailability.
-        reason: SymbolUnavailableReason,
     },
 }
 
@@ -126,9 +119,7 @@ impl DeclarationPositionResult {
     #[must_use]
     pub const fn position(&self) -> &SourcePosition {
         match self {
-            Self::Found { position, .. }
-            | Self::Missing { position, .. }
-            | Self::Unavailable { position, .. } => position,
+            Self::Found { position, .. } | Self::Missing { position, .. } => position,
         }
     }
 }
@@ -162,8 +153,7 @@ impl FindDeclarationsResult {
                                 && selected_states_agree(&position.unit, target_source)
                                 && kind.is_valid()
                         }
-                        DeclarationPositionResult::Missing { .. }
-                        | DeclarationPositionResult::Unavailable { .. } => true,
+                        DeclarationPositionResult::Missing { .. } => true,
                     }
             })
     }

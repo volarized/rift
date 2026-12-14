@@ -56,9 +56,9 @@ fn candidates_refuse_unrequested_metadata_and_wrong_addresses() {
     assert!(valid(answer, &selected));
 }
 #[test]
-fn absence_and_unavailable_are_independent_ordered_results() {
+fn empty_selections_keep_request_order() {
     let request:SymbolsParams=serde_json::from_value(json!({"fqdn":["rift://symbol/rust/demo#Missing","rift://symbol/rust/demo#Unanswered"],"max_results":2})).expect("request");
-    let mut answer = json!({"revision":"rift://revision/cargo/demo@1.0.0","symbols":[{"fqdn":"rift://symbol/rust/demo#Missing","candidates":[],"pagination":{"page":1,"pages":0,"max_results":2,"total":0}},{"fqdn":"rift://symbol/rust/demo#Unanswered","outcome":"unavailable","reason":"no_results_found"}]});
+    let mut answer = json!({"revision":"rift://revision/cargo/demo@1.0.0","symbols":[{"fqdn":"rift://symbol/rust/demo#Missing","candidates":[],"pagination":{"page":1,"pages":0,"max_results":2,"total":0}},{"fqdn":"rift://symbol/rust/demo#Unanswered","candidates":[],"pagination":{"page":1,"pages":0,"max_results":2,"total":0}}]});
     assert!(valid(answer.clone(), &request));
     answer["symbols"].as_array_mut().expect("batch").reverse();
     assert!(!valid(answer, &request));

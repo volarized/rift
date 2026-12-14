@@ -155,9 +155,7 @@ fn typescript_enum_groups_require_full_bindings_and_keep_unrelated_kinds_separat
         serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/typescript/index#Mode"}))
             .expect("request");
     let catalog = complete_catalog(&graph, &request).expect("catalog");
-    let SymbolCandidatesResult::Candidates { candidates, .. } = catalog.read(&request) else {
-        panic!("candidates")
-    };
+    let SymbolCandidatesResult { candidates, .. } = catalog.read(&request).expect("candidate page");
     assert_eq!(candidates.len(), 5);
     let rows = complete_rows(&graph, &request.fqdn);
     assert_eq!(rows.len(), 9);
@@ -171,9 +169,8 @@ fn typescript_enum_groups_require_full_bindings_and_keep_unrelated_kinds_separat
             .expect("binding"),
         );
         selected.source = Some(local("second"));
-        let SymbolCandidatesResult::Candidates { candidates, .. } = catalog.read(&selected) else {
-            panic!("selected candidate")
-        };
+        let SymbolCandidatesResult { candidates, .. } =
+            catalog.read(&selected).expect("candidate page");
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].binding, selected.binding);
         assert_eq!(candidates[0].sources.len(), 1);
@@ -195,10 +192,7 @@ fn typescript_enum_groups_require_full_bindings_and_keep_unrelated_kinds_separat
     );
     assert!(matches!(
         catalog.read(&partial),
-        SymbolCandidatesResult::Unavailable {
-            reason: rift_protocol::symbol_read::SymbolUnavailableReason::Selection,
-            ..
-        }
+        Err(rift_protocol::symbol_read::SymbolUnavailableReason::Selection)
     ));
 }
 #[test]
@@ -228,9 +222,7 @@ fn admitted_java_overloads_and_jpms_bindings_keep_candidates_and_graph_identity(
     assert_eq!(graph.record_count(), 3);
     let request:SymbolCandidatesParams=serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/java/com/acme/util#Parser/parse","include":["signatures"]})).expect("request");
     let catalog = complete_catalog(&graph, &request).expect("catalog");
-    let SymbolCandidatesResult::Candidates { candidates, .. } = catalog.read(&request) else {
-        panic!("candidates")
-    };
+    let SymbolCandidatesResult { candidates, .. } = catalog.read(&request).expect("candidate page");
     assert_eq!(candidates.len(), 3);
     assert!(
         candidates
@@ -276,10 +268,7 @@ fn established_identity_without_presentation_cannot_prove_absence() {
     let catalog = complete_catalog(&graph, &request).expect("catalog");
     assert!(matches!(
         catalog.read(&request),
-        SymbolCandidatesResult::Unavailable {
-            reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
-            ..
-        }
+        Err(rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound)
     ));
 }
 
@@ -321,9 +310,7 @@ fn resolved_typescript_declarations_group_with_javascript_implementation() {
     )
     .expect("request");
     let catalog = index.symbol_candidates(&request).expect("catalog");
-    let SymbolCandidatesResult::Candidates { candidates, .. } = catalog.read(&request) else {
-        panic!("resolved declaration alias");
-    };
+    let SymbolCandidatesResult { candidates, .. } = catalog.read(&request).expect("candidate page");
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].sources.len(), 3);
     assert_eq!(
@@ -363,14 +350,11 @@ fn typescript_enum_sources_and_namespace_keep_one_candidate_after_source_selecti
         }))
         .expect("request");
         let catalog = index.symbol_candidates(&request).expect("catalog");
-        let SymbolCandidatesResult::Candidates {
+        let SymbolCandidatesResult {
             candidates,
             pagination,
             ..
-        } = catalog.read(&request)
-        else {
-            panic!("enum candidate");
-        };
+        } = catalog.read(&request).expect("candidate page");
         assert_eq!(candidates.len(), 1, "namespace={namespace}");
         assert_eq!(candidates[0].sources.len(), if namespace { 3 } else { 2 });
         assert_eq!(
@@ -388,16 +372,14 @@ fn typescript_enum_sources_and_namespace_keep_one_candidate_after_source_selecti
             let answer = index
                 .symbol_candidates(&selected)
                 .expect("selected catalog")
-                .read(&selected);
-            assert_eq!(answer, catalog.read(&selected));
-            let SymbolCandidatesResult::Candidates {
+                .read(&selected)
+                .expect("candidate page");
+            assert_eq!(answer, catalog.read(&selected).expect("selected page"));
+            let SymbolCandidatesResult {
                 candidates,
                 pagination,
                 ..
-            } = &answer
-            else {
-                panic!("source-selected enum candidate");
-            };
+            } = &answer;
             assert_eq!(candidates.len(), 1);
             assert_eq!(pagination.total, 1);
             assert_eq!(
@@ -437,10 +419,8 @@ fn candidate_reads_match_cold_metadata() {
     let index = build();
     let request: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/typescript/index#open","include":["signatures","documentation"]})).expect("request");
     let held = index.symbol_candidates(&request).expect("catalog");
-    let answer = held.read(&request);
-    let SymbolCandidatesResult::Candidates { candidates, .. } = &answer else {
-        panic!("candidate metadata");
-    };
+    let answer = held.read(&request).expect("candidate page");
+    let SymbolCandidatesResult { candidates, .. } = &answer;
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].sources[0].documentation[0].text, "Captured.");
     let cold = build();
@@ -449,6 +429,7 @@ fn candidate_reads_match_cold_metadata() {
         cold.symbol_candidates(&request)
             .expect("cold catalog")
             .read(&request)
+            .expect("candidate page")
     );
     std::fs::remove_file(path).expect("remove live source");
     assert_eq!(
@@ -457,8 +438,9 @@ fn candidate_reads_match_cold_metadata() {
             .symbol_candidates(&request)
             .expect("captured catalog")
             .read(&request)
+            .expect("candidate page")
     );
-    assert_eq!(answer, held.read(&request));
+    assert_eq!(answer, held.read(&request).expect("candidate page"));
 }
 
 #[test]
@@ -492,8 +474,9 @@ fn successive_edits_project_only_the_records_each_edit_added() {
             .symbol_candidates(&request)
             .expect("catalog")
             .read(&request)
+            .expect("candidate page")
     };
-    let found = |answer: SymbolCandidatesResult| matches!(answer, SymbolCandidatesResult::Candidates { candidates, .. } if candidates.len() == 1);
+    let found = |answer: SymbolCandidatesResult| matches!(answer, SymbolCandidatesResult { candidates, .. } if candidates.len() == 1);
     let projected = || super::directory::PROJECTED.with(std::cell::Cell::get);
     let mut index = build();
     assert!(found(read(&index, "rift://symbol/typescript/b#close")));
@@ -552,7 +535,7 @@ fn successive_edits_project_only_the_records_each_edit_added() {
     }
     assert!(matches!(
         read(&index, "rift://symbol/typescript/c#close"),
-        SymbolCandidatesResult::Candidates { candidates, .. } if candidates.is_empty()
+        SymbolCandidatesResult { candidates, .. } if candidates.is_empty()
     ));
 }
 
@@ -591,10 +574,7 @@ fn incomplete_tsx_identity_coverage_refuses_semantic_typescript_absence() {
         .read(&request);
     assert!(matches!(
         result,
-        SymbolCandidatesResult::Unavailable {
-            reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
-            ..
-        }
+        Err(rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound)
     ));
 }
 
@@ -620,12 +600,10 @@ fn a_selected_binding_reads_beside_an_unselected_contribution_without_a_source()
     let mut selected = request.clone();
     selected.binding =
         Some(SymbolBinding::new(BTreeMap::from([("module".into(), "a".into())])).expect("binding"));
-    let SymbolCandidatesResult::Candidates { candidates, .. } = complete_catalog(&graph, &selected)
+    let SymbolCandidatesResult { candidates, .. } = complete_catalog(&graph, &selected)
         .expect("selected catalog")
         .read(&selected)
-    else {
-        panic!("the selected candidate answers");
-    };
+        .expect("candidate page");
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].sources[0].uri, local("a"));
 }
@@ -654,9 +632,7 @@ fn document_keys_leave_addressable_records_of_their_language_readable() {
         serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/python/app#parse"}))
             .expect("request");
     let catalog = complete_catalog(&graph, &request).expect("catalog");
-    let SymbolCandidatesResult::Candidates { candidates, .. } = catalog.read(&request) else {
-        panic!("the addressable record answers");
-    };
+    let SymbolCandidatesResult { candidates, .. } = catalog.read(&request).expect("candidate page");
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].sources[0].uri, local("app"));
 }
@@ -825,16 +801,14 @@ fn java_groups_one_declaration_across_providers_and_separates_overloads() {
     let request = unselected(
         &SymbolAddress::parse("rift://symbol/java/com/acme/util#Parser/parse").expect("address"),
     );
-    let SymbolCandidatesResult::Candidates {
+    let SymbolCandidatesResult {
         candidates,
         pagination,
         ..
     } = complete_catalog(&graph, &request)
         .expect("catalog")
         .read(&request)
-    else {
-        panic!("candidates");
-    };
+        .expect("candidate page");
     let ranges = candidates
         .iter()
         .map(|candidate| {
@@ -878,13 +852,11 @@ fn indexed_files(files: &[(&str, &str)]) -> (tempfile::TempDir, WorkspaceIndex) 
 /// The source ranges of each candidate `index` answers for `address`, in candidate order.
 fn candidate_sources(index: &WorkspaceIndex, address: &str) -> Vec<Vec<String>> {
     let request = unselected(&SymbolAddress::parse(address).expect("address"));
-    let SymbolCandidatesResult::Candidates { candidates, .. } = index
+    let SymbolCandidatesResult { candidates, .. } = index
         .symbol_candidates(&request)
         .expect("catalog")
         .read(&request)
-    else {
-        panic!("{address} answers candidates");
-    };
+        .expect("candidate page");
     candidates
         .iter()
         .map(|candidate| {
@@ -943,14 +915,11 @@ fn kotlin_expect_and_actual_declarations_stay_one_candidate() {
     let request =
         unselected(&SymbolAddress::parse("rift://symbol/kotlin/com/acme#load").expect("address"));
     let catalog = complete_catalog(&graph, &request).expect("catalog");
-    let SymbolCandidatesResult::Candidates {
+    let SymbolCandidatesResult {
         candidates,
         pagination,
         ..
-    } = catalog.read(&request)
-    else {
-        panic!("expect and actual candidates");
-    };
+    } = catalog.read(&request).expect("candidate page");
     assert_eq!(candidates.len(), 1);
     assert_eq!(
         candidates[0]
