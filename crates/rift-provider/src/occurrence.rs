@@ -11,14 +11,8 @@ use rift_protocol::{
     symbol_read::{SYMBOL_MAX_RESULTS, SymbolCandidatesParams, SymbolUnavailableReason},
 };
 
-use crate::{
-    CandidateContribution, PublicationLimits, SymbolCandidateCatalog, SymbolCandidateIdentity,
-};
+use crate::{CandidateContribution, SymbolCandidateCatalog, SymbolCandidateIdentity};
 
-/// Most encoded bytes of the original provider records one publication or read retains.
-pub const OCCURRENCE_PUBLICATION_BYTES_MAX: usize = 64 * 1024 * 1024;
-/// Most competing exact target coordinates retained for one portable occurrence.
-pub const OCCURRENCE_TARGETS_MAX: usize = 256;
 type OriginalRows = BTreeMap<Vec<u8>, (StoredOccurrence, bool)>;
 type CandidateRows = BTreeMap<OccurrenceCandidate, OriginalRows>;
 
@@ -122,29 +116,21 @@ pub struct OccurrencePublication {
 }
 
 impl OccurrencePublication {
-    /// Admits bounded original records and the completeness established by each provider.
+    /// Admits every original record and the completeness established by each provider.
     ///
     /// # Errors
-    /// Refuses invalid evidence, unrecorded providers or publication count and byte bounds.
+    /// Refuses invalid evidence or unrecorded providers.
     pub fn new(
         records: Vec<StoredOccurrence>,
         coverage: BTreeMap<EdgeProvider, bool>,
         context: LocalContext,
         evidence: PublicationEvidence,
-        limits: PublicationLimits,
     ) -> Result<Self, SymbolUnavailableReason> {
-        if records.len() > limits.contributions_per_provider_max() {
-            return Err(SymbolUnavailableReason::ResultBound);
-        }
-        let mut remaining = OCCURRENCE_PUBLICATION_BYTES_MAX;
         for row in &records {
             validate(row)?;
             if !coverage.contains_key(&row.provider) {
                 return Err(SymbolUnavailableReason::CorruptPublication);
             }
-            let encoded = rift_protocol::message::encode_bounded(row, remaining)
-                .map_err(|_| SymbolUnavailableReason::ResultBound)?;
-            remaining -= encoded.len();
         }
         Ok(Self {
             records,
@@ -177,12 +163,13 @@ impl OccurrencePublication {
             .map_err(|_| SymbolUnavailableReason::CorruptPublication)
     }
 
-    /// Selects exact candidate members before grouping, bounds and candidate paging.
+    /// Selects exact candidate members before grouping and candidate paging.
     ///
     /// Providers outside the publication's coverage leave the read incomplete.
     ///
     /// # Errors
-    /// Refuses unavailable candidate or source selection, another publication, and result bounds.
+    /// Refuses unavailable candidate or source selection, another publication, and an invalid
+    /// page.
     pub fn read(
         &self,
         catalog: &SymbolCandidateCatalog,
@@ -262,7 +249,6 @@ impl OccurrencePublication {
             .iter()
             .map(|(identity, members)| (OccurrenceCandidate::from(*identity), (*identity, members)))
             .collect::<BTreeMap<_, _>>();
-        let mut remaining = OCCURRENCE_PUBLICATION_BYTES_MAX;
         let applicable = || {
             self.records
                 .iter()
@@ -282,11 +268,11 @@ impl OccurrencePublication {
                         .or_default(),
                     row,
                     true,
-                    &mut remaining,
                 )?;
             }
         }
-        // Competing claims at a selected physical occurrence follow its selected records.
+        // Competing claims at a selected physical occurrence follow its selected records. Claims
+        // compare on their complete target evidence: candidate, source and callable scope.
         let mut physical = BTreeMap::<(String, String), BTreeMap<_, BTreeSet<_>>>::new();
         for (candidate, records) in &rows {
             for (record, _) in records.values() {
@@ -295,17 +281,24 @@ impl OccurrencePublication {
                     .or_default()
                     .entry(candidate.clone())
                     .or_default()
-                    .insert(record.target.candidate.clone());
+                    .insert((
+                        record.target.candidate.clone(),
+                        target_key(&record.target, context)?,
+                    ));
             }
         }
         for row in applicable() {
             let Some(selected) = physical.get(&physical_key(row, context)?) else {
                 continue;
             };
+            let target = (
+                row.target.candidate.clone(),
+                target_key(&row.target, context)?,
+            );
             for (candidate, targets) in selected {
-                if !targets.contains(&row.target.candidate) {
+                if !targets.contains(&target) {
                     let records = rows.entry(candidate.clone()).or_default();
-                    retain_record(records, row, false, &mut remaining)?;
+                    retain_record(records, row, false)?;
                 }
             }
         }
@@ -352,23 +345,17 @@ fn physical_key(
     ))
 }
 
-/// Retains `row` once under its encoded claim, charging the encoding before it is kept.
+/// Retains `row` once under its encoded claim.
 fn retain_record(
     records: &mut OriginalRows,
     row: &StoredOccurrence,
     selected: bool,
-    remaining: &mut usize,
 ) -> Result<(), SymbolUnavailableReason> {
-    let key = rift_protocol::message::encode_bounded(row, OCCURRENCE_PUBLICATION_BYTES_MAX)
-        .map_err(|_| SymbolUnavailableReason::ResultBound)?;
-    if let Some((_, retained)) = records.get_mut(&key) {
-        *retained |= selected;
-        return Ok(());
-    }
-    *remaining = remaining
-        .checked_sub(key.len())
-        .ok_or(SymbolUnavailableReason::ResultBound)?;
-    records.insert(key, (row.clone(), selected));
+    let key = serde_json::to_vec(row).map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
+    let (_, retained) = records
+        .entry(key)
+        .or_insert_with(|| (row.clone(), selected));
+    *retained |= selected;
     Ok(())
 }
 
@@ -478,16 +465,15 @@ fn group(
 ) -> Result<Vec<PortableOccurrence>, SymbolUnavailableReason> {
     let mut groups = BTreeMap::<GroupKey, Vec<usize>>::new();
     for (index, row) in records.iter().enumerate() {
-        let owner = rift_protocol::message::encode_bounded(
+        let owner = serde_json::to_vec(
             &row.owner
                 .as_ref()
                 .map(|owner| {
                     qualified(&owner.source, context).map(|source| (&owner.candidate, source))
                 })
                 .transpose()?,
-            OCCURRENCE_PUBLICATION_BYTES_MAX,
         )
-        .map_err(|_| SymbolUnavailableReason::ResultBound)?;
+        .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
         for kind in row
             .kinds
             .iter()
@@ -525,9 +511,6 @@ fn group_targets(
             target_key(&records[*index].target, context).map(|key| (key, &records[*index].target))
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
-    if targets.len() > OCCURRENCE_TARGETS_MAX {
-        return Err(SymbolUnavailableReason::ResultBound);
-    }
     let maximal = targets
         .keys()
         .filter(|target| {

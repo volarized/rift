@@ -1281,8 +1281,17 @@ mod tests {
         .map_err(|reason| format!("{reason:?}"))?;
         let request: SymbolCandidatesParams =
             serde_json::from_value(serde_json::json!({"fqdn":address}))?;
+        let mut rows = answer.edges.clone();
+        for edge in &answer.edges {
+            for kind in [EdgeKind::References, EdgeKind::Reads] {
+                let mut claim = edge.clone();
+                claim.kind = rift_protocol::read::ExactKind(kind.as_ref().to_owned());
+                claim.kinds = vec![kind];
+                rows.push(claim);
+            }
+        }
         let claims = rift_index::ProviderClaims {
-            rows: answer.edges.clone(),
+            rows,
             coverage: BTreeMap::from([(EdgeProvider::Lsp, true)]),
         };
         let publication = reads

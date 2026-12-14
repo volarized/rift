@@ -315,6 +315,7 @@ fn edge_read(
                 &request,
                 &directions,
                 params.include.unwrap_or_default(),
+                params.edge_cursor.as_deref(),
                 &context,
                 claims,
             )?,
@@ -604,6 +605,34 @@ mod tests {
                 .iter()
                 .any(|(kind, to)| kind == "reads" && to.ends_with("#limit")),
             "{known:#?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_targets_bind_their_owner_with_each_scope() -> TestResult {
+        let body = "export function run() { const first = () => 1; const second = () => 2; return first() + second(); }\n";
+        let (_directory, server) = edge_server(body).await?;
+        let answer = read_edges_of(&server, "run").await?;
+        let candidate = only_candidate(&answer, "run")?;
+        let scopes = calls(candidate)
+            .into_iter()
+            .filter(|edge| edge.to.as_str().ends_with("#run"))
+            .flat_map(|edge| &edge.entries)
+            .filter_map(|entry| entry.target_binding.as_ref()?.range.clone())
+            .map(|range| {
+                let (start, end) = (usize::try_from(range.start)?, usize::try_from(range.end)?);
+                Ok(body[start..end].to_owned())
+            })
+            .collect::<Result<std::collections::BTreeSet<_>, std::num::TryFromIntError>>()?;
+        assert_eq!(scopes.len(), 2, "{candidate:#?}");
+        assert!(
+            scopes.iter().any(|scope| scope.contains("first")),
+            "{scopes:?}"
+        );
+        assert!(
+            scopes.iter().any(|scope| scope.contains("second")),
+            "{scopes:?}"
         );
         Ok(())
     }

@@ -3804,6 +3804,7 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
                     }],
                 }],
                 pagination: Pagination::new(1, 10, 1),
+                next_cursor: Some("second-page".to_owned()),
             },
             serde_json::from_value(serde_json::json!({
                 "fqdn": "rift://symbol/rust/app/c#C",
@@ -3833,6 +3834,7 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
                     edges: Vec::new(),
                 }],
                 pagination: Pagination::new(1, 10, 1),
+                next_cursor: None,
             },
             SymbolEdgesResult::Unavailable {
                 fqdn: address(unread),
@@ -3856,7 +3858,7 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
     assert_eq!(
         text,
         format!(
-            "{id}\ncandidate:\n{from}\ncalls | {from} | rift://symbol/rust/app/b#B | static\n20-23 | {target} | resolution\n\nrift://symbol/rust/app/c#C\ncandidate:\n{target}\ncalls | {id} | cfg: unix | rift://symbol/rust/app/c#C\n20-23 | {target} | resolution | scope 4-9\n20-23 | {target} | heuristic | confidence 0.5 | scope 11-19 | cfg: unix | demo-indexer 0.6.1\n\n{lonely}\ncandidate:\n{from}\n\n{unread}\nunavailable | NoResultsFound\n"
+            "{id}\nnext_cursor: second-page\ncandidate:\n{from}\ncalls | {from} | rift://symbol/rust/app/b#B | static\n20-23 | {target} | resolution\n\nrift://symbol/rust/app/c#C\ncandidate:\n{target}\ncalls | {id} | cfg: unix | rift://symbol/rust/app/c#C\n20-23 | {target} | resolution | scope 4-9\n20-23 | {target} | heuristic | confidence 0.5 | scope 11-19 | cfg: unix | demo-indexer 0.6.1\n\n{lonely}\ncandidate:\n{from}\n\n{unread}\nunavailable | NoResultsFound\n"
         )
     );
 }

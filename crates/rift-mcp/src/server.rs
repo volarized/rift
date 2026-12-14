@@ -2293,11 +2293,11 @@ impl RiftMcp {
         result
     }
 
-    /// Reads the edges of each candidate at each public `fqdn`, in request order. `source` and
-    /// `binding` select candidates before grouping and paging, as in `symbols`. Each edge groups
-    /// the occurrences of one source contribution reaching one target candidate under one exact
-    /// `kind`; each entry is one physical occurrence. `direction` reads `in` or `out` alone.
-    /// Use `search` for walks over several edges.
+    /// Reads each candidate's edges at each public `fqdn`, in request order. `source` and
+    /// `binding` select candidates, and `page` selects their page. `max_results` bounds
+    /// candidates and edge entries; claims at one physical occurrence stay together.
+    /// Continue with `edge_cursor` from `next_cursor`, keeping the selection, direction and
+    /// `max_results`. `direction` reads `in` or `out` alone. Use `search` for walks over edges.
     #[tool]
     async fn edges(
         &self,
@@ -8082,7 +8082,7 @@ done
             let accepted = if tool == "symbols" {
                 "accepted binding, fqdn, include, max_results, page, revision, source"
             } else {
-                "accepted binding, direction, fqdn, include, max_results, page, revision, source"
+                "accepted binding, direction, edge_cursor, fqdn, include, max_results, page, revision, source"
             };
             assert!(text.contains(accepted), "{text}");
             assert!(text.contains(&format!("tool {tool}")), "{text}");
