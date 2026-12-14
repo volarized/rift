@@ -1910,7 +1910,7 @@ fn failure_state(error: &RiftError) -> RouteState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::borrow::Cow;
     use std::error::Error as _;
     use std::sync::{Arc, Mutex};
@@ -1927,7 +1927,7 @@ mod tests {
     use rift_tracing::{ScopedRecorder, SeriesValue};
 
     /// A `/v1/context` answer: `resolution` with the capabilities every read respects.
-    fn context_answer(mut resolution: serde_json::Value) -> serde_json::Value {
+    pub(crate) fn context_answer(mut resolution: serde_json::Value) -> serde_json::Value {
         resolution["bounds"] = serde_json::json!({
             "supported_package_managers": ["cargo", "npm"],
             "edge_features": [],

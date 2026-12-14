@@ -412,3 +412,95 @@ fn invalid_pages_and_source_selectors_are_typed_refusals() {
         SymbolCandidatesResult::unavailable(&request, SymbolUnavailableReason::Selection)
     );
 }
+
+#[test]
+fn projection_builds_only_requested_page_candidates_and_sources() {
+    let rows = (0..5)
+        .flat_map(|candidate| {
+            (0..3).map(move |part| {
+                source(
+                    identity(OWNER, &format!("open{candidate}"), &[]),
+                    &format!(
+                        "rift://source?namespace=local&path=f{candidate}.ts#{}-{}",
+                        part * 12,
+                        (part + 1) * 12
+                    ),
+                    "typescript",
+                    "open()",
+                )
+            })
+        })
+        .collect();
+    let catalog = SymbolCandidateCatalog::new(rows, true);
+    let mut request = request();
+    request.max_results = 4;
+    request.include.insert(SymbolSourceInclude::Documentation);
+    for (page, expected_candidates, expected_sources) in
+        [(1, 2, 4), (2, 2, 4), (4, 1, 3), (5, 0, 0)]
+    {
+        request.page = page;
+        let mut projected = (0, 0);
+        let answer = catalog
+            .read_selected(&request, |identity, sources, request| {
+                projected.0 += 1;
+                projected.1 += sources.len();
+                project(identity, sources, request)
+            })
+            .expect("selected page");
+        assert_eq!(projected, (expected_candidates, expected_sources));
+        let SymbolCandidatesResult::Candidates {
+            candidates,
+            pagination,
+            ..
+        } = answer
+        else {
+            panic!("candidate page")
+        };
+        assert_eq!(pagination.total, 15);
+        assert_eq!(candidates.len(), expected_candidates);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.sources.len())
+                .sum::<usize>(),
+            expected_sources
+        );
+        assert!(
+            candidates
+                .iter()
+                .flat_map(|candidate| &candidate.sources)
+                .all(|source| source.documentation[0].text == "open()")
+        );
+    }
+}
+
+#[test]
+fn paged_duplicate_sources_merge_all_metadata() {
+    let group = identity(OWNER, "open", &[]);
+    let catalog = SymbolCandidateCatalog::new(
+        vec![
+            source(group.clone(), URI, "typescript", "open(string)"),
+            source(group, URI, "typescript", "open(number)"),
+        ],
+        true,
+    );
+    let mut request = request();
+    request.max_results = 1;
+    request.include.extend([
+        SymbolSourceInclude::Signatures,
+        SymbolSourceInclude::Documentation,
+    ]);
+    let answer = catalog.read(&request);
+    let SymbolCandidatesResult::Candidates {
+        candidates,
+        pagination,
+        ..
+    } = answer
+    else {
+        panic!("candidate page")
+    };
+    assert_eq!(pagination.total, 1);
+    assert_eq!(candidates[0].sources.len(), 1);
+    assert_eq!(candidates[0].sources[0].signatures.len(), 2);
+    assert_eq!(candidates[0].sources[0].documentation.len(), 2);
+}

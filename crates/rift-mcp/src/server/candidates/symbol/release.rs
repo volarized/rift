@@ -137,6 +137,37 @@ pub(super) fn exact_page(
     }
 }
 
+pub(super) fn accept_page(
+    answer: &ExactSymbolResult,
+    identity: &SymbolFqdn,
+    revision: &Revision,
+    expected: &rift_protocol::read::Pagination,
+) -> Result<u64, RiftError> {
+    match answer {
+        ExactSymbolResult::Found {
+            symbol,
+            revision: actual,
+            pagination,
+            declarations,
+            ..
+        } if symbol.fqdn.as_ref() == Some(identity)
+            && actual == revision
+            && pagination == expected =>
+        {
+            Ok(declarations.len() as u64)
+        }
+        _ => Err(invalid_page()),
+    }
+}
+
+pub(super) fn invalid_page() -> RiftError {
+    errors::client::response_invalid()
+        .operation("symbols")
+        .field("pagination")
+        .violation("expected all declaration pages for the same symbol and pinned revision")
+        .error()
+}
+
 /// The owner-qualified identity `address` names in `owner`. A module whose file is its
 /// module path takes the file `source` names; the identity must project back to `address`.
 fn release_identity(
@@ -269,3 +300,6 @@ fn source_invalid(violation: &str) -> RiftError {
         .violation(violation)
         .error()
 }
+
+#[cfg(test)]
+mod tests;

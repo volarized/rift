@@ -193,12 +193,17 @@ impl SymbolCandidateCatalog {
     /// Reads selected candidates without dropping retained locator metadata.
     #[must_use]
     pub fn read(&self, request: &SymbolCandidatesParams) -> SymbolCandidatesResult {
-        self.read_selected(request)
+        self.read_selected(request, project)
             .unwrap_or_else(|reason| SymbolCandidatesResult::unavailable(request, reason))
     }
     fn read_selected(
         &self,
         request: &SymbolCandidatesParams,
+        mut project: impl FnMut(
+            &SymbolCandidateIdentity,
+            &[Vec<&CandidateContribution>],
+            &SymbolCandidatesParams,
+        ) -> Result<SymbolCandidate, SymbolUnavailableReason>,
     ) -> Result<SymbolCandidatesResult, SymbolUnavailableReason> {
         let valid_page =
             request.page > 0 && (1..=SYMBOL_MAX_RESULTS).contains(&request.max_results);
@@ -208,9 +213,39 @@ impl SymbolCandidateCatalog {
         let candidates = self
             .selected(request)?
             .into_iter()
-            .map(|(identity, contributions)| project(identity, &contributions, request))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(SymbolCandidatesResult::source_page(request, candidates))
+            .map(|(identity, contributions)| (identity, source_groups(contributions)))
+            .collect::<Vec<_>>();
+        let total = candidates
+            .iter()
+            .map(|(_, sources)| sources.len())
+            .sum::<usize>();
+        let pagination =
+            rift_protocol::read::Pagination::new(request.page, request.max_results, total as u64);
+        let mut skipped = pagination.offset();
+        let mut remaining = usize::try_from(request.max_results).unwrap_or(usize::MAX);
+        let mut page = Vec::new();
+        for (identity, sources) in candidates {
+            if skipped >= sources.len() {
+                skipped -= sources.len();
+                continue;
+            }
+            if remaining == 0 {
+                break;
+            }
+            let taken = (sources.len() - skipped).min(remaining);
+            page.push(project(
+                identity,
+                &sources[skipped..skipped + taken],
+                request,
+            )?);
+            skipped = 0;
+            remaining -= taken;
+        }
+        Ok(SymbolCandidatesResult::Candidates {
+            fqdn: request.fqdn.clone(),
+            candidates: page,
+            pagination,
+        })
     }
     fn selected<'catalog>(
         &'catalog self,
@@ -257,46 +292,59 @@ impl SymbolCandidateCatalog {
     }
 }
 
+fn source_groups(contributions: Vec<&CandidateContribution>) -> Vec<Vec<&CandidateContribution>> {
+    let mut sources = BTreeMap::<_, Vec<_>>::new();
+    for contribution in contributions {
+        let source = &contribution.source;
+        sources
+            .entry((
+                source.uri.without_range().to_string(),
+                source.uri.range().map(|range| (range.start, range.end)),
+                source.language.identity_segment(),
+            ))
+            .or_default()
+            .push(contribution);
+    }
+    sources.into_values().collect()
+}
+
 fn project(
     identity: &SymbolCandidateIdentity,
-    contributions: &[&CandidateContribution],
+    sources: &[Vec<&CandidateContribution>],
     request: &SymbolCandidatesParams,
 ) -> Result<SymbolCandidate, SymbolUnavailableReason> {
     let signatures = request.include.contains(&SymbolSourceInclude::Signatures);
     let documentation = request
         .include
         .contains(&SymbolSourceInclude::Documentation);
-    // Sources order by file, then by numeric range, so source pages follow the file.
-    let mut sources = BTreeMap::<(String, Option<(u64, u64)>, String), SymbolSource>::new();
-    for contribution in contributions {
-        let source = &contribution.source;
-        let selected = sources
-            .entry((
-                source.uri.without_range().to_string(),
-                source.uri.range().map(|range| (range.start, range.end)),
-                source.language.identity_segment(),
-            ))
-            .or_insert_with(|| SymbolSource {
-                uri: source.uri.clone(),
-                language: source.language.clone(),
-                origin: source.origin.clone(),
-                signatures: Vec::new(),
-                documentation: Vec::new(),
-            });
-        if selected.origin != source.origin {
-            return Err(SymbolUnavailableReason::NoResultsFound);
+    let mut projected = Vec::with_capacity(sources.len());
+    for contributions in sources {
+        let source = &contributions[0].source;
+        let mut selected = SymbolSource {
+            uri: source.uri.clone(),
+            language: source.language.clone(),
+            origin: source.origin.clone(),
+            signatures: Vec::new(),
+            documentation: Vec::new(),
+        };
+        for contribution in contributions {
+            let source = &contribution.source;
+            if selected.origin != source.origin {
+                return Err(SymbolUnavailableReason::NoResultsFound);
+            }
+            if signatures {
+                append_unique(&mut selected.signatures, &source.signatures);
+            }
+            if documentation {
+                append_unique(&mut selected.documentation, &source.documentation);
+            }
         }
-        if signatures {
-            append_unique(&mut selected.signatures, &source.signatures);
-        }
-        if documentation {
-            append_unique(&mut selected.documentation, &source.documentation);
-        }
+        projected.push(selected);
     }
     Ok(SymbolCandidate {
-        symbol: contributions[0].symbol.clone(),
+        symbol: sources[0][0].symbol.clone(),
         binding: (!identity.binding.is_empty()).then(|| identity.binding.clone()),
-        sources: sources.into_values().collect(),
+        sources: projected,
     })
 }
 fn append_unique<T: Clone + PartialEq>(selected: &mut Vec<T>, values: &[T]) {

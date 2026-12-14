@@ -113,25 +113,7 @@ impl RiftMcp {
             .zip(exact.fqdn.iter())
             .zip(answer.value.symbols)
         {
-            let mut pages = Vec::new();
-            if let ExactSymbolResult::Found {
-                revision,
-                pagination,
-                ..
-            } = &first
-            {
-                for page in 2..=pagination.pages {
-                    let request = release::exact_page(&exact, identity, revision, page);
-                    let more = within_deadline(
-                        deadline,
-                        "symbols",
-                        client.symbols_with_evidence(&request),
-                    )
-                    .await?;
-                    pages.extend(more.value.symbols);
-                }
-            }
-            pages.insert(0, first);
+            let pages = release_symbol_pages(&client, deadline, &exact, identity, first).await?;
             symbols.push(
                 release::candidates(&params.candidate(address), pages).map_err(read_failure)?,
             );
@@ -347,6 +329,50 @@ impl RiftMcp {
         flows.warnings.extend(resolved.context_pending.clone());
         Ok(Json(flows))
     }
+}
+
+async fn release_symbol_pages(
+    client: &rift_cloud_client::GlobalClient,
+    deadline: crate::server::RequestDeadline,
+    exact: &ExactSymbolsParams,
+    identity: &SymbolFqdn,
+    first: ExactSymbolResult,
+) -> Result<Vec<ExactSymbolResult>, super::ToolFailure> {
+    let ExactSymbolResult::Found {
+        revision,
+        pagination,
+        ..
+    } = &first
+    else {
+        return Ok(vec![first]);
+    };
+    let expected = rift_protocol::read::Pagination::new(1, exact.max_results, pagination.total);
+    let mut collected =
+        release::accept_page(&first, identity, revision, &expected).map_err(read_failure)?;
+    let mut pages = Vec::new();
+    for page in 2..=expected.pages {
+        let request = release::exact_page(exact, identity, revision, page);
+        let more =
+            within_deadline(deadline, "symbols", client.symbols_with_evidence(&request)).await?;
+        let [answer] = more.value.symbols.as_slice() else {
+            return Err(read_failure(release::invalid_page()));
+        };
+        let pagination = rift_protocol::read::Pagination {
+            page,
+            ..expected.clone()
+        };
+        let count =
+            release::accept_page(answer, identity, revision, &pagination).map_err(read_failure)?;
+        collected = collected
+            .checked_add(count)
+            .ok_or_else(|| read_failure(release::invalid_page()))?;
+        pages.extend(more.value.symbols);
+    }
+    if collected != expected.total {
+        return Err(read_failure(release::invalid_page()));
+    }
+    pages.insert(0, first);
+    Ok(pages)
 }
 
 /// The global client of one list read and its package and runtime symbols grouped by
