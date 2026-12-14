@@ -98,6 +98,7 @@ mod tests {
         let source = SyntaxSource {
             path: &path,
             text: TEXT,
+            identity: Some(rift_core::FileDigest::of(TEXT.as_bytes())),
         };
         let range = |written: &str| {
             let start = TEXT.find(written).expect("written source");

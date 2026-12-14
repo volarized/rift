@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::file_identity::FileIdentity;
 use crate::identity::{SourceAddress, SourceNamespace};
 
-use super::{CONTEXT_SELECTIONS_MAX, SelectionUnavailable};
+use super::SelectionUnavailable;
 
 /// One resolver observation, including a lookup that found no readable input.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -14,54 +14,35 @@ pub struct ResolverInput {
     pub identity: Option<FileIdentity>,
 }
 
-/// Bounded resolver observations used to invalidate resolved and failed occurrences.
+/// Resolver observations used to invalidate resolved and failed occurrences.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ResolverInputs {
     inputs: BTreeMap<String, ResolverInput>,
-    bytes: usize,
 }
 
 impl ResolverInputs {
     /// Retains each input once and refuses inconsistent observations of the same address.
     ///
     /// # Errors
-    /// Refuses excessive input counts, bytes or conflicting observations.
+    /// Refuses conflicting observations.
     pub fn new(inputs: Vec<ResolverInput>) -> Result<Self, SelectionUnavailable> {
-        if inputs.len() > CONTEXT_SELECTIONS_MAX {
-            return Err(SelectionUnavailable::Bound);
-        }
         let mut result = BTreeMap::new();
-        let (mut scanned, mut bytes) = (0_usize, 0_usize);
         for input in inputs {
             let key = input.source.to_string();
-            scanned = scanned.saturating_add(key.len());
-            if scanned > super::publication::CONTEXT_BYTES_MAX {
-                return Err(SelectionUnavailable::Bound);
-            }
             if let Some(held) = result.get(&key) {
                 if held != &input {
                     return Err(SelectionUnavailable::Stale);
                 }
             } else {
-                bytes += key.len();
                 result.insert(key, input);
             }
         }
-        Ok(Self {
-            inputs: result,
-            bytes,
-        })
+        Ok(Self { inputs: result })
     }
 
     /// Observations in canonical address order.
     pub fn inputs(&self) -> impl Iterator<Item = &ResolverInput> {
         self.inputs.values()
-    }
-
-    /// Address bytes the observations retain.
-    #[must_use]
-    pub const fn bytes(&self) -> usize {
-        self.bytes
     }
 
     /// Input addresses whose observations changed, appeared or disappeared.

@@ -857,12 +857,7 @@ async fn live_seed(
     let identity = hit["hit"]["symbol"]["fqdn"]
         .as_str()
         .ok_or("captured seed has an established identity")?;
-    let parsed = rift_protocol::identity::SymbolFqdn::parse(identity)?;
-    assert_eq!(
-        parsed.namespace(),
-        rift_protocol::identity::SymbolNamespace::Local,
-        "fixture owner: {answer}"
-    );
+    let parsed = rift_protocol::identity::SymbolAddress::parse(identity)?;
     assert_eq!(parsed.as_str(), identity);
     Ok(identity.to_owned())
 }
@@ -2481,15 +2476,15 @@ async fn search_calls_keep_local_and_captured_runtime_targets_without_a_global_c
         .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
     assert_eq!(
         targets,
-        std::collections::BTreeSet::from([
-            leaf.as_str(),
-            "rift://symbol/stdlib/cpython/~/python/builtins#len"
-        ]),
+        std::collections::BTreeSet::from([leaf.as_str(), "rift://symbol/python/builtins#len"]),
         "{answer}"
     );
     let absent = call_retrying_acceptance(
         &client,
-        tool_request("search", &json!({"query":format!("ASK {{ <{caller}> :calls <rift://symbol/local/~/python/absent> }}")})),
+        tool_request(
+            "search",
+            &json!({"query":format!("ASK {{ <{caller}> :calls <rift://symbol/python/absent> }}")}),
+        ),
     )
     .await?;
     assert_eq!(

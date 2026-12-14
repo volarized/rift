@@ -21,7 +21,7 @@ cat > sources.json <<JSON
   "context": "$context",
   "category": "calls",
   "sources": [{
-    "unit": "rift://source/project/example.py",
+    "unit": "rift://source?namespace=local&path=example.py",
     "path": "example.py",
     "filename": "example.py"
   }]

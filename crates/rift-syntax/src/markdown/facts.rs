@@ -1381,6 +1381,7 @@ mod tests {
         let source = SyntaxSource {
             path: &path,
             text: &text,
+            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
         };
         let mut parser = Parser::new();
         parser
@@ -1437,7 +1438,14 @@ mod tests {
         let text = "About\n=====\n\nOne.\n\nPolicy\n======\n\nTwo.\n\nDetails\n-------\n\nThree.\n";
         let path = ProjectPath::new("AUTHORS.md").expect("valid fixture path");
         let document = crate::markdown::MarkdownSyntaxProvider::default()
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("setext Markdown parses");
         let facts = document.markdown_facts().expect("Markdown facts");
         let levels = (0..facts.headings().len())
@@ -1458,7 +1466,14 @@ mod tests {
         let text = "# [";
         let path = ProjectPath::new("docs/malformed.md").expect("valid fixture path");
         let document = crate::markdown::MarkdownSyntaxProvider::default()
-            .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                },
+                SyntaxLimits::default(),
+            )
             .expect("malformed Markdown still yields facts");
         let facts = document.markdown_facts().expect("Markdown facts");
 
@@ -1585,7 +1600,11 @@ mod tests {
         .expect("the block tree fits")
         .len();
         let syntax_elements_max = block_syntax_elements + 1;
-        let source = SyntaxSource { path: &path, text };
+        let source = SyntaxSource {
+            path: &path,
+            text,
+            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+        };
         let error = parse_markdown_trees(
             source,
             SyntaxLimits::declared(1024, syntax_elements_max, 16),
@@ -1611,7 +1630,11 @@ mod tests {
     fn inline_range_limit_is_checked_before_inline_parse() {
         let text = "[one](target) and `Name`\n";
         let path = ProjectPath::new("docs/facts.md").expect("valid path");
-        let source = SyntaxSource { path: &path, text };
+        let source = SyntaxSource {
+            path: &path,
+            text,
+            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+        };
         let error = parse_markdown_trees(
             source,
             SyntaxLimits::declared(1024, 128, 16),
@@ -1639,6 +1662,7 @@ mod tests {
         let source = SyntaxSource {
             path: &path,
             text: &text,
+            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
         };
         let error = parse_markdown_trees(
             source,

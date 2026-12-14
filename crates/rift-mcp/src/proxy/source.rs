@@ -138,7 +138,7 @@ pub(in crate::proxy) fn source_key(address: &SourceAddress) -> Option<String> {
     }
 }
 
-fn source_address(
+pub(in crate::proxy) fn source_address(
     address: &SourceAddress,
     selection: Option<&SourceAddress>,
 ) -> Result<SourceAddress, ErrorData> {

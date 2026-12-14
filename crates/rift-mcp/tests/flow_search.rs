@@ -73,6 +73,7 @@ const QUERY_CONFIGURATION: &str = "[search.query]\n";
 
 fn sparql(query: String) -> QueryParams {
     QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         max_results: 10,
         query,
@@ -385,7 +386,7 @@ async fn assert_javascript_evidence(
 }
 
 fn call_site(row: &Value) -> TestResult<(u64, &str, usize)> {
-    let unit = format!("rift://source/project/{JAVASCRIPT_PATH}");
+    let unit = format!("rift://source?namespace=local&path={JAVASCRIPT_PATH}");
     assert_eq!(iri(row, "unit")?, unit);
     let name = literal(row, "name")?;
     let start = literal(row, "start")?.parse()?;
@@ -424,6 +425,7 @@ async fn static_rust_reads_steps_across_pages() -> TestResult {
     let middle = captured_seed(&client, "middle", RUST_PATH).await?;
     let finish = captured_seed(&client, "finish", RUST_PATH).await?;
     let parameters = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         max_results: 2,
         ..flows("")

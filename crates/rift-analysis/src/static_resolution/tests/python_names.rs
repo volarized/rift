@@ -7,7 +7,7 @@ use rift_protocol::read::EdgeKind;
 fn accesses(sources: &[(&str, &str)]) -> (Vec<String>, StaticResolution) {
     let result = resolution("python", sources, &[], WORK_MAX);
     assert!(!result.exhausted);
-    let prefix = "rift://symbol/local/~/python/";
+    let prefix = "rift://symbol/python/";
     let short = |identity: &str| identity.trim_start_matches(prefix).to_owned();
     let source = sources[0].1;
     let mut found = result
@@ -16,7 +16,7 @@ fn accesses(sources: &[(&str, &str)]) -> (Vec<String>, StaticResolution) {
         .filter(|access| {
             access.edge_kind.is_none()
                 && matches!(access.role, ReferenceRole::Read | ReferenceRole::Write)
-                && access.binding.unit().to_string() == "rift://source/project/main.py"
+                && access.binding.unit().to_string() == "rift://source?namespace=local&path=main.py"
                 && !source_of(access, source).contains('.')
         })
         .map(|access| {

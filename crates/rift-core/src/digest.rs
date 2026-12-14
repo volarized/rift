@@ -1,11 +1,11 @@
 use sha2::{Digest as _, Sha256};
 
-/// One file's content identity: the SHA-256 of its bytes.
+/// One file's identity key: a Git blob or stat key, or the SHA-256 of bytes no such key names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileDigest([u8; 32]);
 
 impl FileDigest {
-    /// Digests one file's bytes.
+    /// Digests bytes no Git blob or stat record names.
     #[must_use]
     pub fn of(bytes: &[u8]) -> Self {
         Self(Sha256::digest(bytes).into())

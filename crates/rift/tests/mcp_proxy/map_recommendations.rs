@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::workspace_client::query;
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::map::{MapRecommendation, WorkspaceMap};
 use serde_json::json;
 
@@ -176,13 +176,7 @@ async fn map_profile_advice_requires_reconnect_before_named_project_reads() -> T
     let rows = query::rows(&answer)?;
     assert_eq!(rows.len(), 1, "{answer}");
     let id = query::iri(&rows[0], "symbol")?;
-    assert_eq!(
-        SymbolFqdn::parse(id)?.namespace(),
-        SymbolNamespace::ProfileLocal {
-            name: "docs".to_owned()
-        },
-        "{answer}"
-    );
+    assert_eq!(SymbolAddress::parse(id)?.language().name, "typescript");
     assert!(!marker.exists(), "lexical project reads start no engine");
     reconnected.cancel().await?;
     Ok(())

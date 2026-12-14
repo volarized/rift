@@ -1,7 +1,7 @@
 //! Named Python annotations used for static receiver lookup.
 
 use rift_core::ReferenceRole;
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
     ByteRange, PythonBuiltin, PythonKeyword, PythonModule, PythonNodeKind, SyntaxSymbol,
@@ -193,9 +193,8 @@ impl<'source> Index<'source> {
             )
         ) {
             return self.external_type(file, range, work)
-                .and_then(|target| SymbolFqdn::parse(target.as_str()).ok())
                 .is_some_and(|identity| {
-                    matches!(identity.namespace(), SymbolNamespace::Runtime { runtime } if runtime == "cpython")
+                    matches!(&identity.owner, SymbolNamespace::Runtime { runtime } if runtime == "cpython")
                         && identity.qualified_path().iter().map(String::as_str).eq([PythonModule::Builtins.as_str(), name])
                 });
         }

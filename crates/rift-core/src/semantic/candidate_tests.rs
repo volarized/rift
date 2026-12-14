@@ -25,7 +25,7 @@ fn builder() -> ContributionBuilder {
         .expect("origin"),
     )
     .source(DeclarationBinding::new(
-        SourceUnitId::parse("rift://source/project/lib.rs").expect("unit"),
+        SourceUnitId::parse("rift://source?namespace=local&path=lib.rs").expect("unit"),
         SourceRange::new(0, 12).expect("range"),
     ))
 }

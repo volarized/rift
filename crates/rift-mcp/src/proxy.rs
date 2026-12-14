@@ -461,23 +461,10 @@ impl RiftProxy {
         };
         let traversal = arguments.get("traversal");
         let identity_owner = arguments
-            .get("fqdn")
-            .or_else(|| arguments.get("symbol"))
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| {
-                traversal
-                    .and_then(|value| value.get("seed"))
-                    .and_then(serde_json::Value::as_str)
-            })
-            .map(rift_protocol::identity::SymbolFqdn::parse)
-            .transpose()?
-            .and_then(|identity| {
-                identity
-                    .namespace()
-                    .is_local()
-                    .then(|| identity.namespace().with_registry(None).ok())
-                    .flatten()
-            });
+            .get("context")
+            .map(|value| serde_json::from_value::<SymbolNamespace>(value.clone()))
+            .transpose()
+            .map_err(|_| Self::scope_refusal(request, "context"))?;
         let scope = arguments
             .get("scope")
             .map(|value| serde_json::from_value::<rift_protocol::read::SearchScope>(value.clone()))
@@ -3347,7 +3334,7 @@ mod tests {
                     assert!(matches!(pattern, "beacon" | "partial"));
                     let answer: rift_protocol::search_read::SearchReadResult = serde_json::from_value(json!({
                         "results": [{"hit":{"target":"symbol", "symbol":{
-                            "fqdn":"rift://symbol/local/~/rust/app#beacon", "language":"rust", "name":"beacon", "kind":"function"
+                            "fqdn":"rift://symbol/rust/app#beacon", "language":"rust", "name":"beacon", "kind":"function"
                         }}, "path":"lib.rs", "source":"fn beacon() {}", "range":{"start":0,"end":14}, "line":1}],
                         "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 10}
                     })).expect("typed latest search result");
@@ -3693,10 +3680,18 @@ mod tests {
             .capture("rift_mcp=debug")
             .install()?;
         let proxied = proxied_client(OutputPolicy::All).await?;
+        let identity = rift_protocol::identity::SymbolAddress::new(
+            &rift_protocol::read::Language::from_identity_segment("rust")
+                .expect("a canonical fixture language"),
+            &rift_protocol::identity::SymbolPath::from_module(vec!["beacon".into()]),
+        )
+        .expect("a canonical named fixture identity")
+        .as_str()
+        .to_owned();
         for (tool, arguments) in [
             (
                 "symbols",
-                json!({"fqdn":"rift://symbol/rust/beacon","source":"rift://source?namespace=local&project=sample&worktree=local&path=lib.rs"}),
+                json!({"fqdn": identity, "context": {"kind": "named_local", "name": "sample"}}),
             ),
             (
                 "search",
@@ -3849,9 +3844,9 @@ mod tests {
         let request =
             CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(json!({
                 "fqdn": "rift://symbol/typescript/index#known",
-                "source":"rift://source?namespace=local&project=sample&worktree=local&path=index.ts"
+                "context": {"kind":"named_local","name":"sample"}
             }))?);
-        let known = "rift://symbol/local@sample/~/typescript/@file/index.ts#known";
+        let known = "rift://symbol/typescript/index#known";
         let mut previous = None;
         for again in [false, true] {
             if again {
@@ -3974,7 +3969,8 @@ mod tests {
         });
         let request =
             CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(json!({
-                "fqdn": "rift://symbol/typescript/index#known", "source":"rift://source?namespace=local&project=app&worktree=local&path=index.ts"
+                "fqdn": "rift://symbol/typescript/index#known",
+                "context": {"kind":"named_local","name":"app"}
             }))?);
         // The file as connected, then edited to refuse another key after the client connected.
         for (document, location) in [
@@ -4011,7 +4007,10 @@ mod tests {
     /// Asserts the registered project's edges and search answer for `known` through `proxy`.
     async fn assert_project_reads(proxy: &RiftProxy, known: &str) -> TestResult {
         for (tool, arguments) in [
-            ("edges", json!({"fqdn": known})),
+            (
+                "edges",
+                json!({"fqdn": known,"context":{"kind":"named_local","name":"sample"}}),
+            ),
             (
                 "search",
                 json!({"query": "SELECT ?symbol { SERVICE :search { ?hit :query 'known'; :scope 'local@sample'; :symbol ?symbol } }"}),
@@ -4174,7 +4173,7 @@ mod tests {
         else {
             return Err("complete selected search".into());
         };
-        assert_selected_pattern(answer, "rift://symbol/local@sample/~/rust/app#beacon")?;
+        assert_selected_pattern(answer, "rift://symbol/rust/app#beacon")?;
         assert_eq!(proxy.upstream.lock().await.generation_next, 0);
         upstream.cancel().await?;
         Ok(())
@@ -4294,9 +4293,15 @@ mod tests {
             "rift://symbol/rust/demo#beacon",
             "rift://symbol/python/builtins#len",
         ] {
-            let request = CallToolRequestParams::new("symbols").with_arguments(
-                serde_json::from_value(json!({"fqdn": id, "page": 1, "max_results": 10}))?,
-            );
+            let context = if id.contains("/python/") {
+                serde_json::json!({"kind":"runtime","runtime":"cpython"})
+            } else {
+                serde_json::json!({"kind":"package","manager":"cargo","registry":"crates.io","name":"demo"})
+            };
+            let request =
+                CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(
+                    json!({"fqdn": id, "context":context, "page": 1, "max_results": 10}),
+                )?);
             assert!(std::ptr::eq(
                 proxy.call_backend(&request)?,
                 &raw const proxy
@@ -4308,14 +4313,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_syntax_elements_symbol_selects_its_owner_backend_and_dispatches_a_local_identity()
-    -> TestResult {
+    async fn a_symbol_context_selects_its_backend_and_preserves_its_address() -> TestResult {
         let primary = tempfile::tempdir()?;
         let registered = tempfile::tempdir()?;
         let proxy = project_profile_proxy(primary.path(), registered.path())?;
         let id = "rift://symbol/rust/app#beacon";
         let request = CallToolRequestParams::new("symbols").with_arguments(serde_json::from_value(
-            json!({"fqdn": id, "source":"rift://source?namespace=local&project=sample&worktree=local&profile=docs&path=lib.rs", "page": 2, "max_results": 10}),
+            json!({"fqdn": id, "context":{"kind":"named_profile_local","project":"sample","name":"docs"}, "page": 2, "max_results": 10}),
         )?);
 
         let backend = proxy.call_backend(&request)?;
@@ -4379,12 +4383,12 @@ mod tests {
             proxy.call_backend(&primary_scope)?.root.as_ref(),
             registered.path().canonicalize()?.as_path()
         );
-        let owner = rift_protocol::identity::SymbolNamespace::NamedProfileLocal {
-            project: "sample".to_owned(),
-            name: "docs".to_owned(),
-        };
-        let id = rift_protocol::identity::SymbolFqdn::new(
-            owner.clone(),
+        let owner: rift_protocol::identity::SymbolNamespace =
+            rift_protocol::identity::SymbolNamespace::NamedProfileLocal {
+                project: "sample".to_owned(),
+                name: "docs".to_owned(),
+            };
+        let id = rift_protocol::identity::SymbolAddress::new(
             &rift_protocol::read::Language::from_identity_segment("rust")
                 .expect("fixture language"),
             &rift_protocol::identity::SymbolPath::declaration(
@@ -4394,43 +4398,14 @@ mod tests {
         )?
         .as_str()
         .to_owned();
-        let internal = rift_protocol::identity::SymbolFqdn::parse(&id)?;
-        let public = rift_analysis::PackageAnalyzer::symbol_address(
-            &internal.namespace().with_registry(None)?,
-            &internal.language(),
-            &internal.path(),
-        )?;
-        let mut arguments = json!({"fqdn":public});
-        arguments["source"] = json!(
-            "rift://source?namespace=local&project=sample&worktree=local&profile=docs&path=lib.rs"
+        let by_identity = CallToolRequestParams::new("symbols").with_arguments(
+            serde_json::from_value(json!({"fqdn": id, "context": owner}))?,
         );
-        let by_identity = CallToolRequestParams::new("symbols")
-            .with_arguments(serde_json::from_value(arguments)?);
         assert!(std::ptr::eq(proxy.call_backend(&by_identity)?, backend));
-        let dispatched = super::identity::dispatch_id(
-            &rift_protocol::read::SymbolFqdn::parse(&(id.clone())).expect("canonical symbol FQDN"),
-            "sample:docs",
-        )?;
-        assert_eq!(dispatched.as_str(), "rift://symbol/local/~/rust/app#beacon");
-        assert!(
-            super::identity::dispatch_id(
-                &rift_protocol::read::SymbolFqdn::parse(&(id.clone()))
-                    .expect("canonical symbol FQDN"),
-                "sample"
-            )
-            .is_err()
-        );
-        assert_eq!(
-            super::identity::public_owner(
-                &rift_protocol::identity::SymbolNamespace::Local,
-                "sample:docs"
-            )?,
-            owner
-        );
         for arguments in [
             json!({"scope":"local@sample:api"}),
-            json!({"scope":"local@sample", "fqdn":id}),
-            json!({"scope":"global", "fqdn":id}),
+            json!({"scope":"local@sample", "fqdn":id, "context":owner}),
+            json!({"scope":"global", "fqdn":id, "context":owner}),
         ] {
             let request = CallToolRequestParams::new("search")
                 .with_arguments(serde_json::from_value(arguments)?);
@@ -4469,7 +4444,7 @@ mod tests {
         else {
             return Err("complete selected search".into());
         };
-        assert_selected_pattern(answer, "rift://symbol/local@sample:docs/~/rust/app#beacon")?;
+        assert_selected_pattern(answer, "rift://symbol/rust/app#beacon")?;
         assert_eq!(proxy.upstream.lock().await.generation_next, 0);
         assert_eq!(
             proxy.backends["sample"]
@@ -4581,9 +4556,7 @@ mod tests {
         let uri = rift_protocol::identity::SourceAddress::parse(
             source["uri"].as_str().expect("source address"),
         )
-        .expect("qualified address");
-        assert_eq!(uri.selector("project"), Some("sample"));
-        assert_eq!(uri.selector("worktree"), Some("local"));
+        .expect("source address");
         assert_eq!(
             uri.target(),
             &rift_protocol::identity::SourceTarget::Path("lib.rs".into())
@@ -4603,7 +4576,7 @@ mod tests {
         for (row, name) in rows.iter().zip(["zulu", "alpha"]) {
             assert_eq!(
                 row["symbol"]["value"],
-                format!("rift://symbol/local@sample/~/rust/app#{name}")
+                format!("rift://symbol/rust/app#{name}")
             );
         }
     }
@@ -4635,14 +4608,10 @@ mod tests {
                 "rift://symbol/rust/app#load"
             );
             assert_eq!(request["params"]["arguments"]["revision"], HEAD);
-            assert_eq!(
-                request["params"]["arguments"]["source"],
-                "rift://source?namespace=local&project=local&worktree=local&path=lib.rs"
-            );
             let answer = json!({"content":[],"structuredContent":{"revision":COMMIT_REVISION,"symbols":[{
                 "fqdn":"rift://symbol/rust/app#load",
                 "pagination":{"page":1,"pages":1,"max_results":10,"total":1},
-                "candidates":[{"symbol":{"fqdn":"rift://symbol/rust/app#load","name":"load","kind":"function"},"sources":[{"uri":format!("rift://source?namespace=local&project=local&worktree=local&revision={}&path=lib.rs#0-12", COMMIT_REVISION.trim_start_matches("rift://revision/git/")),"language":"rust","origin":{"location":"project","source_kind":"authored"}}]}]
+                "candidates":[{"symbol":{"fqdn":"rift://symbol/rust/app#load","name":"load","kind":"function"},"sources":[{"uri":format!("rift://source?namespace=local&revision={}&path=lib.rs#0-12", COMMIT_REVISION.trim_start_matches("rift://revision/git/")),"language":"rust","origin":{"location":"project","source_kind":"authored"}}]}]
             }]}});
             let response = json!({"jsonrpc":"2.0","id":request["id"],"result":answer});
             writing
@@ -4675,7 +4644,7 @@ mod tests {
             slot.generation_next = 1;
         }
         let answering = tokio::spawn(answer_named_symbol_requests(upstream));
-        let arguments = json!({"fqdn":"rift://symbol/rust/app#load","revision":HEAD,"source":"rift://source?namespace=local&project=sample&worktree=local&path=lib.rs"});
+        let arguments = json!({"fqdn":"rift://symbol/rust/app#load","context":{"kind":"named_local","name":"sample"},"revision":HEAD});
         let request = CallToolRequestParams::new("symbols")
             .with_arguments(serde_json::from_value(arguments.clone())?);
         let first_response = proxy
@@ -4763,13 +4732,10 @@ mod tests {
                 let query = request["params"]["arguments"]["query"]
                     .as_str()
                     .expect("forwarded SPARQL");
-                assert!(
-                    query.contains("<rift://symbol/local/~/rust/app#load>"),
-                    "{query}"
-                );
+                assert!(query.contains("<rift://symbol/rust/app#load>"), "{query}");
                 assert!(!query.contains("local@sample"), "{query}");
                 let rows: Vec<_> = ["zulu", "alpha"].into_iter().map(|name| json!({
-                    "symbol":{"type":"iri", "value":format!("rift://symbol/local/~/rust/app#{name}")}
+                    "symbol":{"type":"iri", "value":format!("rift://symbol/rust/app#{name}")}
                 })).collect();
                 let answer = json!({"content":[], "structuredContent":{
                     "answer":{"result":"bindings", "variables":["symbol"], "bindings":rows},
@@ -4784,7 +4750,7 @@ mod tests {
             Ok::<_, std::io::Error>(2)
         });
         let initial = CallToolRequestParams::new("search").with_arguments(serde_json::from_value(json!({
-            "query":"SELECT ?symbol { ?symbol :references <rift://symbol/local@sample/~/rust/app#load> } ORDER BY DESC(?symbol)"
+            "context":{"kind":"named_local","name":"sample"},"query":"SELECT ?symbol { ?symbol :references <rift://symbol/rust/app#load> } ORDER BY DESC(?symbol)"
         }))?);
         let CallToolResponse::Complete(initial) = proxy
             .routed_read(&initial)
@@ -4800,7 +4766,7 @@ mod tests {
         symlink(second.path(), &registration_path)?;
         let held =
             CallToolRequestParams::new("search").with_arguments(serde_json::from_value(json!({
-                "query":"SELECT ?symbol { ?symbol :references <rift://symbol/local@sample/~/rust/app#load> } ORDER BY DESC(?symbol)","page":1
+                "context":{"kind":"named_local","name":"sample"},"query":"SELECT ?symbol { ?symbol :references <rift://symbol/rust/app#load> } ORDER BY DESC(?symbol)","page":1
             }))?);
         let CallToolResponse::Complete(continued) =
             proxy.routed_read(&held).await?.ok_or("held walk")??
@@ -4823,17 +4789,20 @@ mod tests {
         let primary = tempfile::tempdir()?;
         let registered = tempfile::tempdir()?;
         let proxy = named_proxy(primary.path(), registered.path())?;
-        let id = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolNamespace::Local,
+        let id = rift_protocol::identity::SymbolAddress::new(
             &rift_protocol::read::Language::from_identity_segment("rust")
                 .expect("fixture language"),
             &rift_protocol::identity::SymbolPath::from_module(vec!["beacon".into()]),
         )?
         .as_str()
         .to_owned();
+        let owner: rift_protocol::identity::SymbolNamespace =
+            rift_protocol::identity::SymbolNamespace::NamedLocal {
+                name: "unknown".to_owned(),
+            };
         for arguments in [
             json!({"scope":"local@unknown"}),
-            json!({"scope":"local@sample", "fqdn":id}),
+            json!({"scope":"local@sample", "fqdn":id, "context":owner}),
         ] {
             let request = CallToolRequestParams::new("search")
                 .with_arguments(serde_json::from_value(arguments)?);
@@ -4861,9 +4830,10 @@ mod tests {
     async fn named_adoption_refuses_wrong_root_or_owner_before_connection() -> TestResult {
         let root = tempfile::tempdir()?;
         let other = tempfile::tempdir()?;
-        let owner = rift_protocol::identity::SymbolNamespace::NamedLocal {
-            name: "sample".to_owned(),
-        };
+        let owner: rift_protocol::identity::SymbolNamespace =
+            rift_protocol::identity::SymbolNamespace::NamedLocal {
+                name: "sample".to_owned(),
+            };
         for (recorded_root, recorded_owner) in [
             (
                 root.path().canonicalize()?,

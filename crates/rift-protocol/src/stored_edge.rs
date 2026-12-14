@@ -1,7 +1,8 @@
 //! Stored producer rows, before read projection.
 
 use crate::read::{
-    EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceUnitSpan, SymbolFqdn,
+    EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceAddress, SourceUnitSpan,
+    SymbolAddress,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 #[schemars(transform = crate::schema::declare_edge_empty_defaults)]
 pub struct StoredEdge {
     /// The symbol the edge starts at.
-    pub from: SymbolFqdn,
+    pub from: SymbolAddress,
     /// What the edge is in this provider's vocabulary, such as `import`, `use`, or
     /// `implements`.
     pub kind: ExactKind,
@@ -22,7 +23,7 @@ pub struct StoredEdge {
     pub kinds: Vec<EdgeKind>,
     /// The symbol the edge points at. One Rift cannot read carries the `external` origin;
     /// the edge is the same either way.
-    pub to: SymbolFqdn,
+    pub to: SymbolAddress,
     /// Exact physical occurrence when this edge was read from source, independent of
     /// whether the provider supplied a source syntax element.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,10 +89,10 @@ impl StoredEdge {
     /// `extensions` alone.
     #[must_use]
     pub fn stored_order(&self, other: &Self) -> std::cmp::Ordering {
-        fn span(edge: &StoredEdge) -> Option<(&str, u64, u64)> {
+        fn span(edge: &StoredEdge) -> Option<(&SourceAddress, u64, u64)> {
             edge.occurrence
                 .as_ref()
-                .map(|span| (span.unit.0.as_str(), span.range.start, span.range.end))
+                .map(|span| (&span.unit, span.range.start, span.range.end))
         }
         (&self.from, &self.to, &self.kind)
             .cmp(&(&other.from, &other.to, &other.kind))
@@ -134,10 +135,10 @@ mod tests {
 
     fn row(provider: EdgeProvider) -> StoredEdge {
         serde_json::from_value(json!({
-            "from": "rift://symbol/local/~/rust/app/caller",
+            "from": "rift://symbol/rust/app/caller",
             "kind": "calls", "kinds": ["calls"],
-            "to": "rift://symbol/local/~/rust/app/callee",
-            "occurrence": {"unit": "rift://source/project/src/lib.rs", "range": {"start": 10, "end": 16}},
+            "to": "rift://symbol/rust/app/callee",
+            "occurrence": {"unit": "rift://source?namespace=local&path=src/lib.rs", "range": {"start": 10, "end": 16}},
             "provider": provider, "derivation": "resolution"
         })).expect("stored producer row")
     }
@@ -181,9 +182,8 @@ mod tests {
     #[test]
     fn one_use_can_select_distinct_target_releases() {
         let mut first = row(EdgeProvider::Static);
-        first.to =
-            crate::identity::SymbolFqdn::parse("rift://symbol/cargo/beacon/~/rust/beacon#open")
-                .expect("package symbol");
+        first.to = crate::identity::SymbolAddress::parse("rift://symbol/rust/beacon#open")
+            .expect("package symbol");
         first.target_revision = Some(
             crate::revision::Revision::parse("rift://revision/cargo/beacon@1.2.0")
                 .expect("first release"),
@@ -192,7 +192,7 @@ mod tests {
         richer.provider = EdgeProvider::Lsp;
         richer.target_source = Some(
             serde_json::from_value(json!({
-                "unit": "rift://source/cargo/beacon/~/src/lib.rs",
+                "unit": "rift://source?namespace=cargo&package=beacon&path=src/lib.rs",
                 "range": { "start": 60, "end": 84 }
             }))
             .expect("target contribution"),

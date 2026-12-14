@@ -652,7 +652,11 @@ mod tests {
             .expect("the pinned grammar must load");
         let tree = parser.parse(text, None).expect("the fixture must parse");
         let path = ProjectPath::new("fixture").expect("valid fixture path");
-        let source = SyntaxSource { path: &path, text };
+        let source = SyntaxSource {
+            path: &path,
+            text,
+            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+        };
         let language = shipped.language();
         let oracle = LinkOracle {
             compared: Cell::new(0),

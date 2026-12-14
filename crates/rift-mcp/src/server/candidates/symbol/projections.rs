@@ -10,8 +10,8 @@ use rift_protocol::edge_read::{
 use rift_protocol::identity::{Registry, SymbolNamespace};
 use rift_protocol::mcp_edges::{SYMBOL_EDGES_MAX, SymbolEdge, SymbolEdges};
 use rift_protocol::read::{
-    ExactKind, PackageIdentity, RuntimeIdentity, SOURCE_READ_BYTES_MAX, SourceUnitSpan, SymbolFqdn,
-    TraversalDirection,
+    ExactKind, PackageIdentity, RuntimeIdentity, SOURCE_READ_BYTES_MAX, SourceUnitSpan,
+    SymbolAddress, TraversalDirection,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
 use rift_protocol::symbol_read::{CapturedViewId, SymbolFqdns};
@@ -24,7 +24,7 @@ use crate::server::RequestDeadline;
 /// names, if any.
 pub(super) fn project_symbol_edges(
     reads: &ReadService,
-    id: &SymbolFqdn,
+    id: &SymbolAddress,
     revision: Option<&Revision>,
 ) -> Result<SymbolEdges, RiftError> {
     use rift_server::SymbolPresence;
@@ -82,7 +82,7 @@ fn local_endpoint(direction: TraversalDirection, record: &rift_analysis::Edge) -
     (direction, record.kind().into(), symbol.as_str())
 }
 
-fn project_edges(reads: &ReadService, id: &SymbolFqdn) -> Vec<SymbolEdge> {
+fn project_edges(reads: &ReadService, id: &SymbolAddress) -> Vec<SymbolEdge> {
     let store = reads.edges();
     if !store.is_complete() {
         section_warning("edges", "the captured index omits some edges");
@@ -151,7 +151,7 @@ fn edge_endpoints(edges: BTreeSet<EdgeEndpoint<'_>>) -> Vec<SymbolEdge> {
         .map(|(direction, kind, symbol)| SymbolEdge {
             direction,
             kind: ExactKind(kind.to_owned()),
-            symbol: SymbolFqdn::parse(symbol).expect("canonical symbol FQDN"),
+            symbol: SymbolAddress::parse(symbol).expect("canonical symbol FQDN"),
         })
         .collect()
 }
@@ -277,9 +277,6 @@ fn released_edges(
     })
 }
 
-/// Attaches to each declaration of each found package or runtime symbol its first incoming
-/// and outgoing edges with their totals: one edge read per direction for the symbols of each
-/// release, then one exact read places the listed symbols of that release.
 fn released_endpoint(direction: TraversalDirection, record: &EdgeRecord) -> EdgeEndpoint<'_> {
     let edge = &record.edge;
     let symbol = match direction {
@@ -383,8 +380,8 @@ mod tests {
     use rift_protocol::symbol_read::SYMBOL_MAX_RESULTS;
     use serde_json::json;
 
-    const SYMBOL: &str = "rift://symbol/local/~/rust/app/known";
-    const NEIGHBOR: &str = "rift://symbol/local/~/rust/app/helper";
+    const SYMBOL: &str = "rift://symbol/rust/app/known";
+    const NEIGHBOR: &str = "rift://symbol/rust/app/helper";
 
     /// An edge store the edge bound cut short still answers what it holds, and each section
     /// that reads it records that the captured index omits some edges.
@@ -418,7 +415,7 @@ mod tests {
             .find(|hit| hit.symbol.name == "helper")
             .and_then(|hit| hit.symbol.fqdn.clone())
             .ok_or("an identified helper")?;
-        let key = rift_protocol::identity::SymbolFqdn::parse(target.as_str())?;
+        let key = rift_protocol::identity::SymbolAddress::parse(target.as_str())?;
 
         let edges = project_edges(&reads, &target);
         assert_eq!(
@@ -500,7 +497,7 @@ mod tests {
     fn a_release_page_from_another_corpus_does_not_join_the_answer() -> Result<(), serde_json::Error>
     {
         let outgoing: EdgeSearchPage = serde_json::from_value(json!({
-            "groups":[{"seed":SYMBOL,"complete":true,"edges":[
+            "groups":[{"seed":SYMBOL,"edges":[
                 {"id":"a".repeat(8),"edge":{"from":SYMBOL,"to":NEIGHBOR,
                     "kind":"calls","kinds":["calls"],"derivation":"resolution"}}
             ]}],

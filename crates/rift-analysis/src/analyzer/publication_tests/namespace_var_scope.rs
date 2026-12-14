@@ -66,14 +66,11 @@ impl Placement {
         let found = analyze(&manifest, &files);
         let publication = found.publication();
         publication.validate_facts().expect("valid namespace facts");
-        let language = match self.extension {
-            "ts" => "typescript",
-            _ => "typescript:tsx",
-        };
+        let language = "typescript";
         let module = if self.entry {
-            format!("rift://symbol/npm/beacon/~/{language}/beacon")
+            format!("rift://symbol/{language}/beacon")
         } else {
-            format!("rift://symbol/npm/beacon/~/{language}/beacon/{internal}")
+            format!("rift://symbol/{language}/beacon/{internal}")
         };
         let local = |symbol: &str| symbol.strip_prefix(&module).map(str::to_owned);
         let mut declarations = publication

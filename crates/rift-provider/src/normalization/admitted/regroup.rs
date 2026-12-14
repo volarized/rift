@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use rift_core::{IndexRevision, SourceUnitId, SymbolRecord};
 use rift_error::RiftError;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 
 use super::{Layout, Membership, RecordOrdinals};
 use crate::normalization::{
@@ -47,7 +47,11 @@ impl Changed {
                 let Some((min, max)) = part.anchors else {
                     continue;
                 };
-                if anchors.range::<&SymbolFqdn, _>(min..=max).next().is_none() {
+                if anchors
+                    .range::<&SymbolAddress, _>(min..=max)
+                    .next()
+                    .is_none()
+                {
                     continue;
                 }
                 for row in part.rows {
@@ -70,7 +74,7 @@ impl Changed {
 fn selected<'a>(
     parts: &[SourcePart<'a>],
     units: &BTreeSet<SourceUnitId>,
-    anchors: &mut BTreeSet<&'a SymbolFqdn>,
+    anchors: &mut BTreeSet<&'a SymbolAddress>,
 ) -> Option<Vec<usize>> {
     let mut positions = Vec::new();
     for part in parts.iter().filter(|p| units.contains(p.unit)) {

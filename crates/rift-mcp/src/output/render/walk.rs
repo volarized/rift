@@ -4,22 +4,22 @@
 //!
 //! ```text
 //! 3 results
-//!   at rift://symbol/local/~/rust/@file/src/config.rs#load_config
+//!   at rift://symbol/rust/src/config.rs#load_config
 //!
 //!     ↳ referenced
 //!       by fn run(args: &Arguments) -> Result<(), ConfigError>
 //!       in src/app.rs:20
-//!       at rift://symbol/local/~/rust/@file/src/app.rs#run
+//!       at rift://symbol/rust/src/app.rs#run
 //!
 //!       ↳ referenced
 //!         by async fn main() -> Result<(), ConfigError>
 //!         in src/main.rs:9
-//!         at rift://symbol/local/~/rust/@file/src/main.rs#main
+//!         at rift://symbol/rust/src/main.rs#main
 //!
 //!     ↳ referenced
 //!       by fn reload_config() -> Result<(), ConfigError>
 //!       in src/watch.rs:41
-//!       at rift://symbol/local/~/rust/@file/src/watch.rs#reload_config
+//!       at rift://symbol/rust/src/watch.rs#reload_config
 //! ```
 //!
 //! The root is the symbol the walk starts from. Each hop of a `traversal_path` is one level: the
@@ -38,7 +38,7 @@
 //! demo-indexer 0.6.1`). When every kind ends in `by`, the head line leaves that word out and the
 //! declaration line starts with it.
 
-use rift_protocol::read::{Edge, EdgeDerivation, EdgeKind, SymbolFqdn};
+use rift_protocol::read::{Edge, EdgeDerivation, EdgeKind, SymbolAddress};
 use rift_protocol::search::{GraphHop, HopDirection, SearchHit};
 
 use super::facts::spaced_name;
@@ -107,7 +107,7 @@ struct Lead {
 /// One symbol of a walk.
 struct WalkSymbol<'a> {
     /// Identity of the symbol.
-    id: &'a SymbolFqdn,
+    id: &'a SymbolAddress,
     /// Levels under the root.
     depth: usize,
     /// Head line of a symbol under the root. The root has none.
@@ -177,7 +177,7 @@ impl<'a> Walk<'a> {
     }
 
     /// The place of the root that is `start`, added when no tree starts from it yet.
-    fn root(&mut self, start: &'a SymbolFqdn) -> usize {
+    fn root(&mut self, start: &'a SymbolAddress) -> usize {
         let known = self.roots.iter().copied().find(|root| {
             self.symbols
                 .get(*root)
@@ -287,7 +287,7 @@ impl<'a> Walk<'a> {
 ///
 /// An outgoing hop followed the edge from its `from` to its `to`; an incoming hop went
 /// against it.
-fn ends_of(hop: &GraphHop) -> (&SymbolFqdn, &SymbolFqdn) {
+fn ends_of(hop: &GraphHop) -> (&SymbolAddress, &SymbolAddress) {
     let GraphHop { edge, direction } = hop;
     match direction {
         HopDirection::Out => (&edge.from, &edge.to),

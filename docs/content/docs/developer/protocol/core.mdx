@@ -29,26 +29,31 @@ and lockfiles, then publish a source catalog of the project's source units and t
 project depends on. A resolver reads no package source, downloads no package, and does not change
 the environment.
 
-`SourceUnitId` names one unit in that catalog,
+A source address names one file in that catalog,
 and a package file the global index answers from takes the same form:
-`rift://source/cargo/demo/~/src/lib.rs`. The `/~/` separates the package namespace from
-its root-relative path. A released read carries the `revision` and selects the origin of its
-bytes separately. A package can have different bytes at the same revision in two registries.
+`rift://source?namespace=cargo&package=demo&path=src/lib.rs`. The `package` selector names the
+package and `path` its root-relative file. A released read carries the `revision` and selects the
+origin of its bytes separately. A package can have different bytes at the same revision in two registries.
 Exact source positions carry a package `origin` with `unit` and `revision`. The origin
 can name a registry endpoint, a Git repository and exact commit, or a local directory.
-A project source address uses `rift://source/project/` followed by its project-relative path.
+A project source address uses `rift://source?namespace=local&path=` followed by its
+project-relative path.
 
-A symbol's **FQDN** is its fully qualified name, such as `rift://symbol/local/~/rust/app#parse`.
-The server reads the first `/~/` as the end of the namespace. The language and module follow
-that boundary, with `#` before the fragment when a symbol names a declaration in that module.
-For example, `rift://symbol/npm/@types/node/~/typescript/node:buffer#Buffer` names `Buffer` in
-`node:buffer` under the `npm/@types/node` namespace. The package name keeps its canonical
-spelling, with one extra `~` in each slash-separated element that consists only of tildes.
+A symbol address is its language-qualified logical name, such as
+`rift://symbol/rust/app#parse`. The path before `#` names the module; the fragment names
+members in that module. Both the module and an exported member may be empty. A Java entry
+point can therefore use `rift://symbol/java#Main/main`, and an ECMAScript empty export can
+use `rift://symbol/javascript/demo#`.
+
+Project, profile, package, registry and release selection travel in structured request context
+and source addresses. The same logical symbol address remains unchanged across those selections.
+For example, `rift://symbol/typescript/node:buffer#Buffer` names the logical `Buffer` member;
+its source context selects the package that declares it.
 
 A Rust method's fragment names the type, then the method: `Slot/written`. Every `impl`
 block of a type is a contribution of the type's symbol, and a method of the same name in two
 blocks, as in `impl Slot<u8>` and `impl Slot<u16>`, is two contributions of one method symbol.
-Generic arguments never enter the FQDN. A call edge names the method symbol, and its
+Generic arguments never enter the address. A call edge names the method symbol, and its
 `target_source` names the declaration the call resolves to.
 
 A package namespace starts with the authority that names the package. Yarn, pnpm, and Bun
@@ -111,7 +116,7 @@ source kind. A synthetic symbol carries neither a location nor a package. Depend
 standard-library symbols can carry facts even when their provider cannot return source bytes.
 The declaration's own source-catalog unit, where its location differs from the project, rides on
 a [`symbols`](/docs/mcp#tool-symbols) declaration binding, addressed by `unit` instead
-of the `path` a project declaration carries. The logical symbol FQDN remains separate from
+of the `path` a project declaration carries. The logical symbol address remains separate from
 that physical source address.
 
 ## Address codecs
@@ -133,7 +138,7 @@ from an absent member fragment.
 `PackageAnalyzer::symbol_address` keeps Python name normalization and ECMAScript file-module
 naming in the producer. `SourceUnitSpan::saved_worktree_address` projects a project unit and
 range after the caller selects the saved worktree. Captures and routing retain namespace-scoped
-`SymbolFqdn` and `SourceUnitId` lookup identities. Distinct owners can share one public symbol
+`SymbolFqdn` identities and source addresses. Distinct owners can share one public symbol
 address; the address does not select an owner or candidate.
 
 ## Edge provider

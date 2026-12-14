@@ -434,6 +434,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
+                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                 },
                 limits,
             )?
@@ -454,10 +455,12 @@ mod tests {
                 .restore(digest, source, (limits, 1), provider)
                 .is_none()
         );
+        let moved = FileDigest::from_bytes([9; 32]);
         assert!(
             cache
-                .restore(digest, "pub fn another() {}\n", (limits, 0), provider)
-                .is_none()
+                .restore(moved, source, (limits, 0), provider)
+                .is_none(),
+            "the same bytes under another identity key are parsed again"
         );
         let main_repo = rift_history::Repository::open(&main)?;
         let linked_repo = rift_history::Repository::open(&linked)?;
@@ -480,6 +483,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: &source,
+                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -522,6 +526,7 @@ mod tests {
                     SyntaxSource {
                         path: &path,
                         text: &source,
+                        identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                     },
                     limits,
                 )
@@ -571,6 +576,7 @@ mod tests {
                     SyntaxSource {
                         path: &path,
                         text: &source,
+                        identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                     },
                     limits,
                 )
