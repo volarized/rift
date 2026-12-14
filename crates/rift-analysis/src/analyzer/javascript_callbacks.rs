@@ -19,7 +19,7 @@ use rift_syntax::{
 use crate::{EnclosingDefinitions, ExactPackageLimits, WorkspaceSemantics, edge::Edge};
 
 use super::{
-    AnalyzedFile, Records, bound, digest_of, line_of, line_starts, truncation, wire_path, wire_unit,
+    AnalyzedFile, Records, digest_of, line_of, line_starts, truncation, wire_path, wire_unit,
 };
 
 mod argument_properties;
@@ -117,9 +117,6 @@ impl Records {
         modules: Option<&BTreeSet<String>>,
         reads: CallbackReads<'_>,
     ) -> Result<(), RiftError> {
-        if self.symbols_truncated {
-            return Ok(());
-        }
         let mut files = self.ecmascript_callback_files(analyzed, kind);
         if let Some(modules) = modules {
             files.retain(|_, file| modules.contains(file.module.as_str()));
@@ -170,9 +167,6 @@ impl Records {
             }
         }
         let mut callers = BTreeMap::<_, Option<SymbolFqdn>>::new();
-        let declaration_limit = limits
-            .declarations_max()
-            .min(bound(self.publication.symbols));
         let edges = edges
             .into_values()
             .filter(|edge| edge.existing.is_some() || edge.site.from() == edge.file.module)
@@ -198,7 +192,6 @@ impl Records {
                             edge.file,
                             edge.caller,
                             &objects,
-                            declaration_limit,
                             kind == EdgeKind::Reads,
                         )?)
                     }
@@ -315,12 +308,8 @@ impl Records {
         file: &CallbackFile<'_>,
         caller: Callback,
         objects: &BTreeSet<SymbolFqdn>,
-        declaration_limit: usize,
         reuse_existing: bool,
     ) -> Result<Option<SymbolFqdn>, RiftError> {
-        if self.symbols_truncated {
-            return Ok(None);
-        }
         let module = SymbolFqdn::parse(file.module.as_str())?;
         let name = format!("$callback#{}", caller.ordinal);
         let qualified = module.path().clone().child(name.clone());
@@ -331,15 +320,6 @@ impl Records {
         let id = identity.clone();
         if objects.contains(&id) {
             return Ok((reuse_existing && self.retained_callback(file, caller, &id)).then_some(id));
-        }
-        let limit = bound(self.publication.symbols);
-        if self.objects.len() >= limit || self.declarations.len() >= declaration_limit {
-            self.symbols_truncated = true;
-            self.warn(truncation(
-                "declarations",
-                u64::try_from(declaration_limit).unwrap_or(u64::MAX),
-            ));
-            return Ok(None);
         }
         let Some(source) = source_text(file.file.file.source(), caller.range) else {
             return Ok(None);

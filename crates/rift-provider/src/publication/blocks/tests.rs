@@ -1,5 +1,5 @@
 use super::*;
-use crate::{NormalizedTarget, Normalizer, ProviderPublication, PublicationLimits, PublicationSet};
+use crate::{NormalizedTarget, Normalizer, ProviderPublication, PublicationSet};
 use rift_core::{
     ContributionEdge, ContributionKey, ContributionOrigin, ContributionReference,
     DeclarationBinding, EdgeKind, IndexRevision, ProviderSymbolId, SourcePath, SourceRange,
@@ -68,11 +68,9 @@ fn set(
     blocks: Vec<SourceBlock>,
     held: Option<crate::publication::CarriedPositions<'_>>,
 ) -> Arc<PublicationSet> {
-    let limits = PublicationLimits::default();
-    let rows =
-        ProviderPublication::from_source_blocks(provider(), scope(rev), blocks, limits, held)
-            .expect("publication");
-    Arc::new(PublicationSet::empty(limits).replaced(rows).expect("set"))
+    let rows = ProviderPublication::from_source_blocks(provider(), scope(rev), blocks, held)
+        .expect("publication");
+    Arc::new(PublicationSet::empty().replaced(rows))
 }
 fn projected(publication: &ProviderPublication) -> usize {
     let Rows::Captured(parts) = &publication.contributions else {
@@ -297,13 +295,11 @@ fn new_or_overlapping_blocks_keep_publication_bounds_and_duplicate_checks() {
 
     let a = block("a.rs", 1, vec![row("a.rs", 1, "same", 0, None, None)]);
     let b = block("b.rs", 1, vec![row("b.rs", 1, "same", 0, None, None)]);
-    let limits = PublicationLimits::default();
     assert!(
         ProviderPublication::from_source_blocks(
             provider(),
             scope(1),
             vec![a.clone(), b.clone()],
-            limits,
             None
         )
         .is_err()
@@ -319,30 +315,11 @@ fn new_or_overlapping_blocks_keep_publication_bounds_and_duplicate_checks() {
             provider(),
             scope(2),
             vec![carry.clone(), repeated],
-            limits,
             Some((old, &[(0..1, 0)]))
         )
         .is_err()
     );
-    assert!(
-        ProviderPublication::from_source_blocks(provider(), scope(2), vec![b], limits, None)
-            .is_err()
-    );
-    let other = block(
-        "else.rs",
-        2,
-        vec![row("else.rs", 2, "different", 0, None, None)],
-    );
-    assert!(
-        ProviderPublication::from_source_blocks(
-            provider(),
-            scope(2),
-            vec![carry, other],
-            PublicationLimits::new(2, 1, 3).expect("limits"),
-            Some((old, &[(0..1, 0)]))
-        )
-        .is_err()
-    );
+    assert!(ProviderPublication::from_source_blocks(provider(), scope(2), vec![b], None).is_err());
 }
 
 #[test]

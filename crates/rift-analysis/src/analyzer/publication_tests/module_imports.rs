@@ -1062,21 +1062,11 @@ fn module_imports_keep_the_same_authored_root_when_an_alias_selects_it() {
 #[test]
 fn module_imports_refuse_uncertain_sources_and_publication_bounds() {
     let malformed = format!("{SOURCE}export type Broken = ;\n");
-    let cases = [
-        (
-            malformed.as_str(),
-            MANIFEST,
-            PackageConfiguration::default(),
-        ),
-        (
-            "import type { ZodType as Imported } from \"shape\";\nexport type Shape = string;",
-            MANIFEST,
-            PackageConfiguration {
-                symbols: 2,
-                ..PackageConfiguration::default()
-            },
-        ),
-    ];
+    let cases = [(
+        malformed.as_str(),
+        MANIFEST,
+        PackageConfiguration::default(),
+    )];
     for (source, metadata, configuration) in cases {
         let analysis = analyze_module(source, metadata, configuration);
         let publication = analysis.publication();
@@ -1719,7 +1709,7 @@ fn npm_complete_file_modules_can_publish_without_outgoing_edges() {
             Some(("package.json", &metadata)),
         )
         .expect("retained selected module bytes");
-        let (publication, files, semantics, _) = analysis.into_parts();
+        let (publication, _, _, _) = analysis.into_parts();
         publication
             .validate_facts()
             .expect("valid file module facts");
@@ -1745,7 +1735,6 @@ fn npm_complete_file_modules_can_publish_without_outgoing_edges() {
             assert_eq!(symbols[0].kinds, [SymbolKind::Module]);
             assert_eq!(symbols[0].origin.source_kind, SourceKind::Synthetic);
             assert!(publication.declarations.is_empty());
-            assert_empty_module_respects_the_symbol_bound(publication, &files, &semantics);
         }
     }
 }
@@ -1820,26 +1809,6 @@ fn npm_written_file_modules_publish_their_own_source() {
     }));
 }
 
-fn assert_empty_module_respects_the_symbol_bound(
-    publication: PackagePublication,
-    files: &[AnalyzedFile],
-    semantics: &WorkspaceSemantics,
-) {
-    let mut bounded = Records {
-        units: publication.units,
-        publication: PackageConfiguration {
-            symbols: 0,
-            ..PackageConfiguration::default()
-        },
-        ..Records::default()
-    };
-    bounded
-        .edges(&publication.namespace, semantics, files, usize::MAX)
-        .expect("bounded file module publication");
-    assert!(bounded.objects.is_empty());
-    assert!(bounded.symbols_truncated);
-}
-
 #[test]
 fn empty_file_modules_refuse_a_competing_selected_source() {
     let analysis = fixture::package_result_with_metadata(
@@ -1876,73 +1845,6 @@ fn empty_file_modules_refuse_a_competing_selected_source() {
             .is_none_or(|id| id.as_str() != module.as_str())
     }));
     assert!(records.edges.is_empty());
-}
-
-#[test]
-fn empty_file_module_objects_follow_existing_module_edge_owners_at_the_cap() {
-    const ENTRY: &str = "rift://symbol/npm/beacon/~/javascript/beacon";
-    const WORKER: &str = "rift://symbol/npm/beacon/~/javascript/beacon/worker.mjs";
-
-    let analysis = fixture::package_result_with_metadata(
-        ShippedLanguage::JavaScript,
-        vec![
-            ("index.mjs", "export {};\n"),
-            (
-                "worker.mjs",
-                "import { leaf } from './leaf.mjs';\nleaf();\nexport function run() { leaf(); }\n",
-            ),
-            ("leaf.mjs", "export function leaf() {}\n"),
-        ],
-        None,
-        Some((
-            "package.json",
-            r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.mjs"}"#,
-        )),
-    )
-    .expect("captured independent file owners");
-    let (publication, files, semantics, _) = analysis.into_parts();
-    let entry = publication
-        .objects
-        .iter()
-        .find(|object| object.fqdn.as_ref().is_some_and(|id| id.as_str() == ENTRY))
-        .expect("published entry module");
-    assert_eq!(entry.registry, publication.namespace.registry());
-    let declared = publication
-        .objects
-        .into_iter()
-        .filter(|object| !object.kinds.contains(&SymbolKind::Module))
-        .collect::<Vec<_>>();
-    let mut capped = Records {
-        publication: PackageConfiguration {
-            symbols: u32::try_from(declared.len() + 1).expect("at most one module object"),
-            ..PackageConfiguration::default()
-        },
-        objects: declared,
-        units: publication.units,
-        ..Records::default()
-    };
-    capped
-        .edges(&publication.namespace, &semantics, &files, usize::MAX)
-        .expect("prior worker module retained within the bound");
-    let worker = capped
-        .objects
-        .iter()
-        .find(|object| object.fqdn.as_ref().is_some_and(|id| id.as_str() == WORKER))
-        .expect("retained worker module");
-    assert_eq!(worker.registry, publication.namespace.registry());
-    assert!(
-        capped
-            .edges
-            .iter()
-            .any(|edge| { edge.from.as_str() == WORKER && edge.kinds == [EdgeKind::Calls] })
-    );
-    assert!(
-        capped
-            .objects
-            .iter()
-            .all(|object| { object.fqdn.as_ref().is_none_or(|id| id.as_str() != ENTRY) })
-    );
-    assert!(capped.symbols_truncated);
 }
 
 #[test]
@@ -2884,10 +2786,8 @@ fn callback_parameters_preserve_earlier_package_declarations() {
         &manifest,
         r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.mjs"}"#,
     )];
-    let collect = |bound| {
-        let limits = ExactPackageLimits::new(3, 4096)
-            .with_declarations(bound)
-            .expect("bound");
+    let collect = || {
+        let limits = ExactPackageLimits::new(3, 4096);
         let input = ExactPackageInput::new(&owner, &language, &origin, &sources, limits)
             .expect("checked source")
             .with_framework_context(&manifests, &[])
@@ -2897,25 +2797,8 @@ fn callback_parameters_preserve_earlier_package_declarations() {
             .into_parts()
             .0
     };
-    let bounded = collect(4);
-    let roomy = collect(8);
-    assert_eq!(bounded.declarations.len(), 4);
-    assert!(bounded.declarations.iter().any(|row| row.source == SOURCE));
-    assert!(
-        bounded
-            .declarations
-            .iter()
-            .any(|row| row.source == "values")
-    );
+    let roomy = collect();
     assert!(roomy.declarations.iter().any(|row| row.source == "item"));
-    assert!(
-        bounded
-            .declarations
-            .iter()
-            .all(|row| roomy.declarations.contains(row))
-    );
-    assert!(bounded.edges.iter().all(|edge| roomy.edges.contains(edge)));
-    assert!(bounded.declarations.iter().all(|row| row.source != "item"));
 }
 
 #[test]
@@ -3042,60 +2925,6 @@ fn npm_typescript_overloads_retain_their_physical_parameters() {
 }
 
 #[test]
-fn overload_parameters_preserve_regular_parameter_and_module_slots() {
-    const SOURCE: &str = concat!(
-        "export function choose(value: string): string;\n",
-        "export function choose(value: number): number;\n",
-        "export function choose(value: string | number) { return value; }\n",
-        "export function plain(ordinary: number) { return ordinary; }\n",
-    );
-    let mut package = fixture::identity();
-    package.manager = "npm".to_owned();
-    package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.namespace().expect("owned package");
-    let origin = fixture::origin(&package);
-    let language = ShippedLanguage::TypeScript.language();
-    let file = ProjectPath::new("index.ts").expect("entry");
-    let manifest = ProjectPath::new("package.json").expect("manifest");
-    let sources = [PackageSource::new(&file, SOURCE)];
-    let manifests = [PackageSource::new(
-        &manifest,
-        r#"{"name":"beacon","version":"1.0.0","type":"module","exports":{".":{"types":"./index.ts"}}}"#,
-    )];
-    let collect = |bound| {
-        let limits = ExactPackageLimits::new(3, 4096)
-            .with_declarations(bound)
-            .expect("bound");
-        let input = ExactPackageInput::new(&owner, &language, &origin, &sources, limits)
-            .expect("checked source")
-            .with_framework_context(&manifests, &[])
-            .expect("package manifest");
-        PackageAnalyzer::analyze(input, 1)
-            .expect("publication")
-            .into_parts()
-            .0
-    };
-    let bounded = collect(6);
-    let roomy = collect(10);
-    assert_eq!(bounded.declarations.len(), 6);
-    assert!(bounded.declarations.iter().any(|row| row.source == SOURCE));
-    assert!(
-        bounded
-            .declarations
-            .iter()
-            .any(|row| declaration_ends_with(row.symbol.as_str(), "plain/ordinary"))
-    );
-    assert!(
-        bounded
-            .declarations
-            .iter()
-            .all(|row| roomy.declarations.contains(row))
-    );
-    assert!(bounded.edges.iter().all(|edge| roomy.edges.contains(edge)));
-    assert_eq!(roomy.declarations.len() - bounded.declarations.len(), 3);
-}
-
-#[test]
 fn npm_javascript_methods_retain_their_value_parameters_and_reads() {
     const SOURCE: &str = concat!(
         "export const table = {\n",
@@ -3158,7 +2987,7 @@ fn npm_javascript_methods_retain_their_value_parameters_and_reads() {
 }
 
 #[test]
-fn javascript_method_parameters_preserve_existing_parameter_slots() {
+fn javascript_method_parameters_publish_their_written_key() {
     const SOURCE: &str = concat!(
         "export const table = { read(key) { return key; } };\n",
         "export function plain(initial) { const keep = (item) => item; return keep(initial); }\n",
@@ -3176,10 +3005,8 @@ fn javascript_method_parameters_preserve_existing_parameter_slots() {
         &manifest,
         r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.mjs"}"#,
     )];
-    let collect = |bound| {
-        let limits = ExactPackageLimits::new(3, 4096)
-            .with_declarations(bound)
-            .expect("bound");
+    let collect = || {
+        let limits = ExactPackageLimits::new(3, 4096);
         let input = ExactPackageInput::new(&owner, &language, &origin, &sources, limits)
             .expect("checked source")
             .with_framework_context(&manifests, &[])
@@ -3189,39 +3016,12 @@ fn javascript_method_parameters_preserve_existing_parameter_slots() {
             .into_parts()
             .0
     };
-    let bounded = collect(7);
-    let roomy = collect(9);
-    assert_eq!(bounded.declarations.len(), 7);
-    assert!(bounded.declarations.iter().any(|row| row.source == SOURCE));
     assert!(
-        bounded
+        collect()
             .declarations
             .iter()
-            .any(|row| declaration_ends_with(row.symbol.as_str(), "plain/initial"))
+            .any(|row| declaration_ends_with(row.symbol.as_str(), "table/read/key"))
     );
-    assert!(
-        bounded
-            .declarations
-            .iter()
-            .any(|row| declaration_ends_with(row.symbol.as_str(), "keep/item"))
-    );
-    assert!(
-        bounded
-            .declarations
-            .iter()
-            .all(|row| roomy.declarations.contains(row))
-    );
-    assert!(bounded.edges.iter().all(|edge| roomy.edges.contains(edge)));
-    let added = roomy
-        .declarations
-        .iter()
-        .filter(|row| !bounded.declarations.contains(row))
-        .collect::<Vec<_>>();
-    assert_eq!(added.len(), 1);
-    assert!(declaration_ends_with(
-        added[0].symbol.as_str(),
-        "table/read/key"
-    ));
 }
 
 #[test]
@@ -3243,10 +3043,8 @@ fn standalone_typescript_signatures_keep_their_written_value_parameters() {
         &manifest,
         r#"{"name":"beacon","version":"1.0.0","type":"module","exports":{".":{"types":"./index.ts"}}}"#,
     )];
-    let collect = |bound| {
-        let limits = ExactPackageLimits::new(3, 4096)
-            .with_declarations(bound)
-            .expect("bound");
+    let collect = || {
+        let limits = ExactPackageLimits::new(3, 4096);
         let input = ExactPackageInput::new(&owner, &language, &origin, &sources, limits)
             .expect("checked source")
             .with_framework_context(&manifests, &[])
@@ -3256,27 +3054,10 @@ fn standalone_typescript_signatures_keep_their_written_value_parameters() {
             .into_parts()
             .0
     };
-    let bounded = collect(4);
-    let roomy = collect(8);
+    let roomy = collect();
     roomy
         .validate_facts()
         .expect("valid signature declarations");
-    assert_eq!(bounded.declarations.len(), 4);
-    assert!(bounded.declarations.iter().any(|row| row.source == SOURCE));
-    assert!(
-        bounded
-            .declarations
-            .iter()
-            .any(|row| declaration_ends_with(row.symbol.as_str(), "plain/input"))
-    );
-    assert!(
-        bounded
-            .declarations
-            .iter()
-            .all(|row| roomy.declarations.contains(row))
-    );
-    assert!(bounded.edges.iter().all(|edge| roomy.edges.contains(edge)));
-    assert_eq!(roomy.declarations.len() - bounded.declarations.len(), 2);
     for name in ["value", "radix"] {
         let suffix = format!("display/{name}");
         let declaration = roomy
@@ -3316,10 +3097,8 @@ fn javascript_scoped_function_parameters_use_their_established_owner() {
         &manifest,
         r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.mjs"}"#,
     )];
-    let collect = |bound| {
-        let limits = ExactPackageLimits::new(3, 4096)
-            .with_declarations(bound)
-            .expect("bound");
+    let collect = || {
+        let limits = ExactPackageLimits::new(3, 4096);
         let input = ExactPackageInput::new(&owner, &language, &origin, &sources, limits)
             .expect("checked source")
             .with_framework_context(&manifests, &[])
@@ -3329,18 +3108,7 @@ fn javascript_scoped_function_parameters_use_their_established_owner() {
             .into_parts()
             .0
     };
-    let bounded = collect(4);
-    let found = collect(8);
-    assert_eq!(bounded.declarations.len(), 4);
-    assert_eq!(found.declarations.len() - bounded.declarations.len(), 2);
-    assert!(bounded.declarations.iter().any(|row| row.source == SOURCE));
-    assert!(
-        bounded
-            .declarations
-            .iter()
-            .all(|row| found.declarations.contains(row))
-    );
-    assert!(bounded.edges.iter().all(|edge| found.edges.contains(edge)));
+    let found = collect();
     found.validate_facts().expect("physical scoped parameters");
     let names = SOURCE
         .match_indices("visit(key)")
@@ -3587,10 +3355,8 @@ fn javascript_shorthand_property_preserves_both_the_key_and_parameter() {
         &manifest,
         r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.mjs"}"#,
     )];
-    let collect = |bound| {
-        let limits = ExactPackageLimits::new(3, 4096)
-            .with_declarations(bound)
-            .expect("bound");
+    let collect = || {
+        let limits = ExactPackageLimits::new(3, 4096);
         let input = ExactPackageInput::new(&owner, &language, &origin, &sources, limits)
             .expect("validated source")
             .with_framework_context(&manifests, &[])
@@ -3600,7 +3366,7 @@ fn javascript_shorthand_property_preserves_both_the_key_and_parameter() {
             .into_parts()
             .0
     };
-    let found = collect(10);
+    let found = collect();
     found
         .validate_facts()
         .expect("valid property and parameter declarations");
@@ -3639,26 +3405,6 @@ fn javascript_shorthand_property_preserves_both_the_key_and_parameter() {
         read.occurrence.as_ref().expect("physical Read").range,
         property.range
     );
-    let bounded = collect(6);
-    assert!(
-        bounded
-            .declarations
-            .iter()
-            .any(|row| declaration_ends_with(row.symbol.as_str(), "control/input"))
-    );
-    assert!(
-        bounded
-            .declarations
-            .iter()
-            .any(|row| row.symbol == property.symbol)
-    );
-    assert!(
-        !bounded
-            .declarations
-            .iter()
-            .any(|row| row.symbol == parameter.symbol)
-    );
-    assert!(bounded.edges.iter().all(|edge| found.edges.contains(edge)));
 }
 
 #[test]

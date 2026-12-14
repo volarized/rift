@@ -117,17 +117,6 @@ fn unretained_refused_heading_count_keeps_inventory_incomplete() {
 }
 
 #[test]
-fn refused_heading_object_truncation_keeps_inventory_incomplete() {
-    let analysis = refused_heading_analysis();
-    let mut records = retained_heading_records(&analysis);
-    records.publication.symbols = 0;
-    let retained_syntax_complete = records.retained_syntax(&analysis.files);
-    assert!(records.symbols_truncated);
-    assert!(records.objects.is_empty());
-    assert!(!retained_syntax_complete);
-}
-
-#[test]
 fn refused_heading_source_truncation_keeps_inventory_incomplete() {
     let analysis = refused_heading_analysis();
     let mut records = retained_heading_records(&analysis);

@@ -18,7 +18,7 @@ use rift_syntax::{ByteRange, StaticCallee, SyntaxSymbol};
 
 use super::{Callback, CallbackFile, source_text, stored_callback_edge_key};
 use crate::ExactPackageLimits;
-use crate::analyzer::{AnalyzedFile, Records, bound, digest_of, line_of, truncation, wire_path};
+use crate::analyzer::{AnalyzedFile, Records, digest_of, line_of, truncation, wire_path};
 
 struct ArgumentProperty<'file, 'source> {
     file: &'file CallbackFile<'source>,
@@ -35,9 +35,7 @@ impl Records {
         analyzed: &[AnalyzedFile],
         limits: ExactPackageLimits,
     ) -> Result<(), RiftError> {
-        if self.symbols_truncated
-            || !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm")
-        {
+        if !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
             return Ok(());
         }
         let files = self.ecmascript_callback_files(analyzed, EdgeKind::Calls);
@@ -142,9 +140,7 @@ impl Records {
         analyzed: &[AnalyzedFile],
         limits: ExactPackageLimits,
     ) -> Result<(), RiftError> {
-        if self.symbols_truncated
-            || !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm")
-        {
+        if !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
             return Ok(());
         }
         let files = self.ecmascript_callback_files(analyzed, EdgeKind::Calls);
@@ -161,9 +157,6 @@ impl Records {
             .iter()
             .filter_map(|row| row.fqdn.clone())
             .collect();
-        let declaration_limit = limits
-            .declarations_max()
-            .min(bound(self.publication.symbols));
         for file in files.values().filter(|file| {
             ShippedLanguage::of(file.file.file.syntax().language())
                 == Some(ShippedLanguage::JavaScript)
@@ -177,33 +170,18 @@ impl Records {
             for (property, name, callback, member) in
                 argument_properties(file, caller, placed, false)
             {
-                if self.symbols_truncated {
-                    return Ok(());
-                }
                 let id = match callers.entry(callback.range) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(self.publish_ecmascript_callback(
-                            owner,
-                            file,
-                            callback,
-                            &occupied,
-                            declaration_limit,
-                            false,
-                        )?)
-                    }
+                    std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                        self.publish_ecmascript_callback(owner, file, callback, &occupied, false)?,
+                    ),
                 };
                 let id = if id.is_none() && member && placed.contains(&callback.range) {
                     match retained_callers.entry(callback.range) {
                         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::btree_map::Entry::Vacant(entry) => {
                             entry.insert(self.publish_ecmascript_callback(
-                                owner,
-                                file,
-                                callback,
-                                &occupied,
-                                declaration_limit,
-                                true,
+                                owner, file, callback, &occupied, true,
                             )?)
                         }
                     }
@@ -236,8 +214,6 @@ impl Records {
         candidates: impl IntoIterator<Item = ArgumentProperty<'file, 'source>>,
         occupied: &mut BTreeSet<SymbolFqdn>,
     ) -> Result<(), RiftError> {
-        let symbol_limit = bound(self.publication.symbols);
-        let declaration_limit = limits.declarations_max().min(symbol_limit);
         for ArgumentProperty {
             file,
             property,
@@ -252,14 +228,6 @@ impl Records {
             let language = identity.language();
             if !occupied.insert(id.clone()) {
                 continue;
-            }
-            if self.objects.len() >= symbol_limit || self.declarations.len() >= declaration_limit {
-                self.symbols_truncated = true;
-                self.warn(truncation(
-                    "declarations",
-                    u64::try_from(declaration_limit).unwrap_or(u64::MAX),
-                ));
-                break;
             }
             let Some(source) = source_text(file.file.file.source(), property.range) else {
                 continue;

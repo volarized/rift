@@ -111,13 +111,6 @@ impl AnalyzedFile {
             .as_deref()
             .unwrap_or_else(|| self.file.syntax())
     }
-    fn primary_declaration_count(&self) -> usize {
-        self.placed_syntax()
-            .primary_symbols_len()
-            .saturating_mul(self.shared_rust_placements.len().max(1))
-            .saturating_add(self.placement.aliases_count())
-    }
-
     fn static_source(&self) -> crate::static_resolution::StaticSource<'_> {
         crate::static_resolution::StaticSource {
             path: self.file.path(),
@@ -491,14 +484,12 @@ impl PackageAnalyzer {
         analyzed.sort_by(|left, right| left.file.path().cmp(right.file.path()));
         let namespace = place_namespace(&input, &mut analyzed)?;
         join::join_modules(&mut analyzed);
-        let (mut semantics, local_declaration_limit) =
-            assemble_package_graph(&input, &analyzed, &namespace, revision)?;
+        let mut semantics = assemble_package_graph(&input, &analyzed, &namespace, revision)?;
         let (mut publication, notebook_cells) = publish(
             &input,
             &analyzed,
             &mut semantics,
             namespace.unresolved_exports,
-            local_declaration_limit,
         )?;
         attach_rust_macro_expansions(&mut publication, &namespace.rust_macro_expansions);
         publication
@@ -554,7 +545,7 @@ fn assemble_package_graph(
     analyzed: &[AnalyzedFile],
     namespace: &module::PreparedModule,
     revision: u64,
-) -> Result<(WorkspaceSemantics, Option<usize>), RiftError> {
+) -> Result<WorkspaceSemantics, RiftError> {
     let mut placed = analyzed
         .iter()
         .filter(|held| held.shared_rust_placements.is_empty())
@@ -595,15 +586,6 @@ fn assemble_package_graph(
         // The source unit has no single module owner; only its declarations do.
         placement: source.placement.clone().with_module(None),
     }));
-    let (bindings, mut binding_slots, scoped_alias_slots) = binding_capacity(
-        analyzed,
-        input.limits(),
-        usize::from(namespace.rust_package_root.is_some()),
-    );
-    if let Some(scoped_alias_slots) = scoped_alias_slots {
-        limit_python_scoped_aliases(&mut placed, scoped_alias_slots);
-    }
-    let binding_limit = binding_slots.remaining();
     let external = external_exports(&namespace.exports, input.namespace());
     let static_sources = analyzed
         .iter()
@@ -611,7 +593,6 @@ fn assemble_package_graph(
         .collect::<Vec<_>>();
     let built = WorkspaceSemantics::build_facts_placed_with_external(
         &placed,
-        input.limits().declarations_max(),
         input.limits().edges_max(),
         revision,
         &|reference| {
@@ -620,7 +601,6 @@ fn assemble_package_graph(
                 .flatten()
         },
         (&static_sources, &shared, &input.module_placement_input()),
-        &mut binding_slots,
     )
     .map_err(|error| {
         errors::analysis::package_provider_failed()
@@ -628,620 +608,7 @@ fn assemble_package_graph(
             .cause(error)
             .error()
     })?;
-    if let Some(path) = built.beyond_declaration_bound.first() {
-        return errors::analysis::package_declarations_exceeded()
-            .package(package_label(input.namespace()))
-            .path(path.as_str())
-            .fail();
-    }
-    let truncated = (bindings > binding_limit - binding_slots.remaining()).then_some(binding_limit);
-    Ok((built.semantics, truncated))
-}
-
-/// Applies the alias reservation before its declarations share the late binding slots.
-fn limit_python_scoped_aliases(placed: &mut [PlacedFacts<'_>], mut slots: usize) {
-    for file in placed
-        .iter_mut()
-        .filter(|file| ShippedLanguage::of(file.facts.language()) == Some(ShippedLanguage::Python))
-    {
-        let Some(mut anchors) = file.placement.shared_identity_anchors().cloned() else {
-            continue;
-        };
-        let withheld = file
-            .facts
-            .symbols()
-            .iter()
-            .filter(|symbol| module::python::is_scoped_alias(symbol))
-            .filter(|symbol| anchors.contains_key(&symbol.qualified_name))
-            .filter(|_| {
-                let withheld = slots == 0;
-                slots = slots.saturating_sub(1);
-                withheld
-            })
-            .map(|symbol| symbol.qualified_name.as_str())
-            .collect::<BTreeSet<_>>();
-        if !withheld.is_empty() {
-            std::sync::Arc::make_mut(&mut anchors)
-                .retain(|name, _| !withheld.contains(name.as_str()));
-            file.placement = file
-                .placement
-                .clone()
-                .with_shared_identity_anchors(Some(anchors), None);
-        }
-    }
-}
-
-#[derive(Default)]
-struct BindingDemands {
-    rust_locals: BindingDemand,
-    rust_parameters: BindingDemand,
-    rust_receivers: BindingDemand,
-    rust_generics: BindingDemand,
-    rust_library: BindingDemand,
-    rust_explicit: BindingDemand,
-    rust_shorthand: BindingDemand,
-    rust_macro_methods: BindingDemand,
-    rust_disjoint: BindingDemand,
-    python_parameters: BindingDemand,
-    python_lambda_parameters: BindingDemand,
-    python_receivers: BindingDemand,
-    python_loop_bindings: BindingDemand,
-    python_assignment_expression_bindings: BindingDemand,
-    python_scoped_aliases: BindingDemand,
-    python_comprehension_bindings: BindingDemand,
-    python_variadic_parameters: BindingDemand,
-    python_overload_parameters: BindingDemand,
-    python_property_receivers: BindingDemand,
-    ecmascript: EcmaScriptBindingDemand,
-    primary: usize,
-    unnamed: usize,
-}
-
-impl BindingDemands {
-    fn collect(documents: &[AnalyzedFile]) -> Self {
-        let mut demands = Self::default();
-        for document in documents {
-            let facts = document.placed_syntax();
-            demands.primary = demands
-                .primary
-                .saturating_add(document.primary_declaration_count());
-            demands.unnamed = demands
-                .unnamed
-                .saturating_add(facts.left_out_symbols().len());
-            if !document.shared_rust_placements.is_empty() {
-                continue;
-            }
-            let receiver_names = facts.python_receiver_names();
-            let methods = facts.typescript_method_names();
-            for symbol in facts.symbols().iter().filter(|symbol| {
-                symbol.is_package_binding()
-                    && document
-                        .placement
-                        .logical_identity_for_symbol(symbol)
-                        .is_some()
-            }) {
-                let language = ShippedLanguage::of(facts.language());
-                let demand = if language.is_some_and(ShippedLanguage::is_ecmascript)
-                    && symbol.is_ecmascript_package_binding()
-                {
-                    demands.ecmascript.classify(
-                        symbol,
-                        language == Some(ShippedLanguage::JavaScript),
-                        &methods,
-                    )
-                } else if symbol.is_python_variadic_parameter() {
-                    &mut demands.python_variadic_parameters
-                } else if symbol.is_python_overload_parameter() {
-                    &mut demands.python_overload_parameters
-                } else if symbol.is_python_property_receiver() {
-                    &mut demands.python_property_receivers
-                } else if symbol.is_python_lambda_parameter() {
-                    &mut demands.python_lambda_parameters
-                } else if symbol.is_python_parameter() {
-                    if symbol
-                        .name_range
-                        .is_some_and(|name| receiver_names.contains(&name))
-                    {
-                        &mut demands.python_receivers
-                    } else {
-                        &mut demands.python_parameters
-                    }
-                } else if symbol.is_rust_receiver_binding() {
-                    &mut demands.rust_receivers
-                } else if facts.is_disjoint_rust_binding(symbol) {
-                    &mut demands.rust_disjoint
-                } else if symbol.is_rust_shorthand_binding() {
-                    &mut demands.rust_shorthand
-                } else if language == Some(ShippedLanguage::Rust) && symbol.is_rust_macro_method() {
-                    &mut demands.rust_macro_methods
-                } else if symbol.is_rust_explicit_local_binding() {
-                    &mut demands.rust_explicit
-                } else if symbol.is_rust_library_root() {
-                    &mut demands.rust_library
-                } else if symbol.is_rust_generic_parameter() {
-                    &mut demands.rust_generics
-                } else if symbol.is_rust_parameter_binding() {
-                    &mut demands.rust_parameters
-                } else if symbol.is_python_loop_binding() {
-                    &mut demands.python_loop_bindings
-                } else if symbol.is_python_assignment_expression_binding() {
-                    &mut demands.python_assignment_expression_bindings
-                } else if module::python::is_scoped_alias(symbol) {
-                    &mut demands.python_scoped_aliases
-                } else if symbol.is_python_comprehension_binding() {
-                    &mut demands.python_comprehension_bindings
-                } else {
-                    &mut demands.rust_locals
-                };
-                demand.observe(symbol.item_range);
-            }
-        }
-        demands
-    }
-
-    fn count(&self) -> usize {
-        self.rust_locals.count
-            + self.rust_parameters.count
-            + self.python_parameters.count
-            + self.python_receivers.count
-            + self.python_loop_bindings.count
-            + self.python_assignment_expression_bindings.count
-            + self.python_scoped_aliases.count
-            + self.python_lambda_parameters.count
-            + self.python_comprehension_bindings.count
-            + self.python_variadic_parameters.count
-            + self.python_overload_parameters.count
-            + self.python_property_receivers.count
-            + self.rust_receivers.count
-            + self.rust_generics.count
-            + self.rust_library.count
-            + self.rust_explicit.count
-            + self.rust_shorthand.count
-            + self.rust_macro_methods.count
-            + self.rust_disjoint.count
-            + self.ecmascript.count()
-    }
-}
-
-fn binding_capacity(
-    documents: &[AnalyzedFile],
-    limits: ExactPackageLimits,
-    synthetic_objects: usize,
-) -> (usize, rift_syntax::PackageBindingSlots, Option<usize>) {
-    let demands = BindingDemands::collect(documents);
-    let rust_module_sources = BindingDemand::module_sources(documents);
-    let provider = limits.declarations_max().saturating_sub(demands.primary);
-    let publication = bound(limits.publication().symbols).saturating_sub(
-        demands
-            .primary
-            .saturating_add(demands.unnamed)
-            .saturating_add(synthetic_objects),
-    );
-    let count = demands.count() + rust_module_sources.count;
-    let (mut bytes, record) = binding_source_capacity(documents, limits, count);
-    let mut slots = provider.min(publication);
-    let local_slots = demands.rust_locals.reserve(&mut slots, &mut bytes, record);
-    let rust_parameter_slots = demands
-        .rust_parameters
-        .reserve(&mut slots, &mut bytes, record);
-    let python_parameter_slots = demands
-        .python_parameters
-        .reserve(&mut slots, &mut bytes, record);
-    let typescript_parameter_slots = demands
-        .ecmascript
-        .typescript_functions
-        .reserve(&mut slots, &mut bytes, record);
-    let python_receiver_slots = demands
-        .python_receivers
-        .reserve(&mut slots, &mut bytes, record);
-    let python_loop_binding_slots = demands
-        .python_loop_bindings
-        .reserve(&mut slots, &mut bytes, record);
-    let python_variadic_slots = demands
-        .python_variadic_parameters
-        .reserve(&mut slots, &mut bytes, record);
-    let python_overload_slots = demands
-        .python_overload_parameters
-        .reserve(&mut slots, &mut bytes, record);
-    let javascript_parameter_slots = demands
-        .ecmascript
-        .javascript_functions
-        .reserve(&mut slots, &mut bytes, record);
-    let typescript_method_slots = demands
-        .ecmascript
-        .typescript_methods
-        .reserve(&mut slots, &mut bytes, record);
-    let rust_receiver_slots = demands
-        .rust_receivers
-        .reserve(&mut slots, &mut bytes, record);
-    let rust_generic_slots = demands
-        .rust_generics
-        .reserve(&mut slots, &mut bytes, record);
-    let root_slot = demands.rust_library.reserve(&mut slots, &mut bytes, record);
-    let explicit_slots = demands
-        .rust_explicit
-        .reserve(&mut slots, &mut bytes, record);
-    let established = rift_syntax::PackageBindingSlots::new(
-        local_slots,
-        rust_parameter_slots,
-        python_parameter_slots,
-        typescript_parameter_slots,
-    )
-    .with_rust_receivers(rust_receiver_slots)
-    .with_rust_generics(rust_generic_slots)
-    .with_rust_library_root(root_slot)
-    .with_rust_explicit_locals(explicit_slots)
-    .with_python_receiver_slots(python_receiver_slots)
-    .with_python_loop_binding_slots(python_loop_binding_slots)
-    .with_python_variadic_parameter_slots(python_variadic_slots)
-    .with_python_overload_parameter_slots(python_overload_slots)
-    .with_javascript_parameters(javascript_parameter_slots)
-    .with_typescript_method_parameters(typescript_method_slots);
-    let (binding_slots, scoped_alias_slots) = demands.ecmascript.reserve_late_bindings(
-        documents,
-        [
-            &rust_module_sources,
-            &demands.rust_shorthand,
-            &demands.rust_macro_methods,
-            &demands.rust_disjoint,
-        ],
-        [
-            &demands.python_comprehension_bindings,
-            &demands.python_property_receivers,
-            &demands.python_assignment_expression_bindings,
-            &demands.python_lambda_parameters,
-            &demands.python_scoped_aliases,
-        ],
-        (slots, bytes),
-        record,
-        &established,
-    );
-    (
-        count,
-        binding_slots,
-        (demands.python_scoped_aliases.count != 0).then_some(scoped_alias_slots),
-    )
-}
-
-#[derive(Default)]
-struct EcmaScriptBindingDemand {
-    typescript_functions: BindingDemand,
-    javascript_functions: BindingDemand,
-    typescript_methods: BindingDemand,
-    javascript_callbacks: BindingDemand,
-    javascript_callback_patterns: BindingDemand,
-    typescript_overloads: BindingDemand,
-    javascript_methods: BindingDemand,
-    typescript_signatures: BindingDemand,
-    javascript_scoped_functions: BindingDemand,
-    typescript_types: BindingDemand,
-    javascript_shorthand: BindingDemand,
-    typescript_callable_types: BindingDemand,
-    typescript_index_signatures: BindingDemand,
-    javascript_wrapped: BindingDemand,
-    javascript_destructured: BindingDemand,
-    typescript_function_types: BindingDemand,
-    typescript_patterns: BindingDemand,
-    typescript_method_types: BindingDemand,
-    typescript_signature_types: BindingDemand,
-    typescript_declared_signature_types: BindingDemand,
-    typescript_inferred_types: BindingDemand,
-    typescript_mapped_types: BindingDemand,
-    javascript_arrow_wrapped: BindingDemand,
-    typescript_callable_rest: BindingDemand,
-    typescript_callable_pattern: BindingDemand,
-    typescript_argument_callbacks: BindingDemand,
-}
-
-impl EcmaScriptBindingDemand {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one ordered reservation table preserves declaration priority across languages"
-    )]
-    fn reserve_late_bindings(
-        &self,
-        documents: &[AnalyzedFile],
-        [
-            rust_modules,
-            rust_shorthand,
-            rust_macro_methods,
-            rust_disjoint,
-        ]: [&BindingDemand; 4],
-        [
-            python_comprehensions,
-            python_property_receivers,
-            python_assignment_expressions,
-            python_lambda_parameters,
-            python_scoped_aliases,
-        ]: [&BindingDemand; 5],
-        (mut slots, mut bytes): (usize, u64),
-        record: u64,
-        established: &rift_syntax::PackageBindingSlots,
-    ) -> (rift_syntax::PackageBindingSlots, usize) {
-        let [
-            callback_slots,
-            overload_slots,
-            rust_module_slots,
-            rust_shorthand_slots,
-            method_slots,
-            signature_slots,
-            scoped_slots,
-            type_slots,
-            shorthand_slots,
-            callable_type_slots,
-            index_signature_slots,
-            wrapped_slots,
-            destructured_slots,
-            method_type_slots,
-            function_type_slots,
-            typed_pattern_slots,
-            macro_method_slots,
-            disjoint_slots,
-            python_comprehension_slots,
-            callback_pattern_slots,
-            signature_type_slots,
-            declared_signature_type_slots,
-            inferred_type_slots,
-            property_receiver_slots,
-            mapped_type_slots,
-            arrow_wrapped_slots,
-            callable_rest_slots,
-            callable_pattern_slots,
-            typed_arrow_argument_slots,
-            assignment_expression_slots,
-            lambda_parameter_slots,
-            scoped_alias_slots,
-        ] = reserve_scoped_parameters(
-            documents,
-            [
-                &self.javascript_callbacks,
-                &self.typescript_overloads,
-                rust_modules,
-                rust_shorthand,
-                &self.javascript_methods,
-                &self.typescript_signatures,
-                &self.javascript_scoped_functions,
-                &self.typescript_types,
-                &self.javascript_shorthand,
-                &self.typescript_callable_types,
-                &self.typescript_index_signatures,
-                &self.javascript_wrapped,
-                &self.javascript_destructured,
-                &self.typescript_method_types,
-                &self.typescript_function_types,
-                &self.typescript_patterns,
-                rust_macro_methods,
-                rust_disjoint,
-                python_comprehensions,
-                &self.javascript_callback_patterns,
-                &self.typescript_signature_types,
-                &self.typescript_declared_signature_types,
-                &self.typescript_inferred_types,
-                python_property_receivers,
-                &self.typescript_mapped_types,
-                &self.javascript_arrow_wrapped,
-                &self.typescript_callable_rest,
-                &self.typescript_callable_pattern,
-                &self.typescript_argument_callbacks,
-                python_assignment_expressions,
-                python_lambda_parameters,
-                python_scoped_aliases,
-            ],
-            &mut slots,
-            &mut bytes,
-            record,
-        );
-        // The shared pool covers every incumbent assignment expression before admitting aliases.
-        let scoped_alias_slots =
-            if assignment_expression_slots == python_assignment_expressions.count {
-                scoped_alias_slots
-            } else {
-                0
-            };
-        let reserved = established
-            .with_javascript_callback_parameters(callback_slots)
-            .with_typescript_overload_parameters(overload_slots)
-            .with_rust_module_sources(rust_module_slots)
-            .with_rust_shorthand(rust_shorthand_slots)
-            .with_javascript_method_parameters(method_slots)
-            .with_typescript_signature_parameters(signature_slots)
-            .with_javascript_scoped_function_parameters(scoped_slots)
-            .with_typescript_type_parameters(type_slots)
-            .with_javascript_shorthand_parameters(shorthand_slots)
-            .with_typescript_callable_type_parameters(callable_type_slots)
-            .with_typescript_index_signature_parameters(index_signature_slots)
-            .with_javascript_wrapped_parameters(wrapped_slots)
-            .with_javascript_destructured_parameters(destructured_slots)
-            .with_typescript_method_type_parameters(method_type_slots)
-            .with_typescript_function_type_parameters(function_type_slots)
-            .with_typescript_destructured_parameters(typed_pattern_slots)
-            .with_rust_macro_methods(macro_method_slots)
-            .with_disjoint_rust_bindings(disjoint_slots)
-            .with_python_comprehension_bindings(python_comprehension_slots)
-            .with_javascript_callback_patterns(callback_pattern_slots)
-            .with_typescript_signature_type_parameters(signature_type_slots)
-            .with_typescript_declared_signature_type_parameters(declared_signature_type_slots)
-            .with_typescript_inference_parameters(inferred_type_slots)
-            .with_python_property_receivers(property_receiver_slots)
-            .with_typescript_mapped_type_parameters(mapped_type_slots)
-            .with_javascript_arrow_wrapped_parameters(arrow_wrapped_slots)
-            .with_typescript_callable_type_rest_parameters(callable_rest_slots)
-            .with_typescript_callable_type_pattern_parameters(callable_pattern_slots)
-            .with_typescript_argument_callback_parameters(typed_arrow_argument_slots)
-            .with_python_assignment_expression_binding_slots(
-                assignment_expression_slots.saturating_add(scoped_alias_slots),
-            )
-            .with_python_lambda_parameter_slots(lambda_parameter_slots);
-        (reserved, scoped_alias_slots)
-    }
-
-    fn classify(
-        &mut self,
-        symbol: &SyntaxSymbol,
-        javascript: bool,
-        methods: &BTreeSet<&str>,
-    ) -> &mut BindingDemand {
-        if symbol.is_typescript_argument_callback_parameter() {
-            &mut self.typescript_argument_callbacks
-        } else if symbol.is_ecmascript_callback_parameter() {
-            &mut self.javascript_callbacks
-        } else if symbol.is_javascript_callback_pattern_parameter() {
-            &mut self.javascript_callback_patterns
-        } else if symbol.is_ecmascript_overload_parameter() {
-            &mut self.typescript_overloads
-        } else if symbol.is_javascript_method_parameter() {
-            &mut self.javascript_methods
-        } else if symbol.is_typescript_signature_parameter() {
-            &mut self.typescript_signatures
-        } else if symbol.is_javascript_scoped_function_parameter() {
-            &mut self.javascript_scoped_functions
-        } else if symbol.is_typescript_type_parameter() {
-            &mut self.typescript_types
-        } else if symbol.is_javascript_shorthand_parameter() {
-            &mut self.javascript_shorthand
-        } else if symbol.is_typescript_callable_type_pattern_parameter() {
-            &mut self.typescript_callable_pattern
-        } else if symbol.is_typescript_callable_type_rest_parameter() {
-            &mut self.typescript_callable_rest
-        } else if symbol.is_typescript_callable_type_parameter() {
-            &mut self.typescript_callable_types
-        } else if symbol.is_typescript_index_signature_parameter() {
-            &mut self.typescript_index_signatures
-        } else if symbol.is_javascript_wrapped_parameter() {
-            &mut self.javascript_wrapped
-        } else if symbol.is_javascript_arrow_wrapped_parameter() {
-            &mut self.javascript_arrow_wrapped
-        } else if symbol.is_javascript_destructured_parameter() {
-            &mut self.javascript_destructured
-        } else if symbol.is_typescript_method_type_parameter() {
-            &mut self.typescript_method_types
-        } else if symbol.is_typescript_function_type_parameter() {
-            &mut self.typescript_function_types
-        } else if symbol.is_typescript_signature_type_parameter() {
-            &mut self.typescript_signature_types
-        } else if symbol.is_typescript_declared_signature_type_parameter() {
-            &mut self.typescript_declared_signature_types
-        } else if symbol.is_typescript_inference_parameter() {
-            &mut self.typescript_inferred_types
-        } else if symbol.is_typescript_mapped_type_parameter() {
-            &mut self.typescript_mapped_types
-        } else if symbol.is_typescript_destructured_parameter() {
-            &mut self.typescript_patterns
-        } else if javascript {
-            &mut self.javascript_functions
-        } else if symbol
-            .container
-            .as_deref()
-            .is_some_and(|owner| methods.contains(owner))
-        {
-            &mut self.typescript_methods
-        } else {
-            &mut self.typescript_functions
-        }
-    }
-
-    fn count(&self) -> usize {
-        self.typescript_functions.count
-            + self.javascript_functions.count
-            + self.typescript_methods.count
-            + self.javascript_callbacks.count
-            + self.javascript_callback_patterns.count
-            + self.typescript_overloads.count
-            + self.javascript_methods.count
-            + self.typescript_signatures.count
-            + self.javascript_scoped_functions.count
-            + self.typescript_types.count
-            + self.javascript_shorthand.count
-            + self.typescript_callable_types.count
-            + self.typescript_callable_rest.count
-            + self.typescript_callable_pattern.count
-            + self.typescript_argument_callbacks.count
-            + self.typescript_index_signatures.count
-            + self.javascript_wrapped.count
-            + self.javascript_destructured.count
-            + self.typescript_method_types.count
-            + self.typescript_function_types.count
-            + self.typescript_patterns.count
-            + self.typescript_signature_types.count
-            + self.typescript_mapped_types.count
-            + self.javascript_arrow_wrapped.count
-    }
-}
-
-fn binding_source_capacity(
-    documents: &[AnalyzedFile],
-    limits: ExactPackageLimits,
-    count: usize,
-) -> (u64, u64) {
-    limits
-        .retained_source()
-        .filter(|limits| count != 0 && limits.total_bytes_max != u64::MAX)
-        .map_or((u64::MAX, u64::MAX), |limits| {
-            let existing = documents.iter().fold(0_u64, |total, file| {
-                total.saturating_add(primary_retained_source_max(file, limits.record_bytes_max))
-            });
-            (
-                limits.total_bytes_max.saturating_sub(existing),
-                u64::from(limits.record_bytes_max),
-            )
-        })
-}
-
-/// Leaves room for established ECMAScript file declarations before scoped parameters.
-fn reserve_scoped_parameters<const N: usize>(
-    documents: &[AnalyzedFile],
-    demands: [&BindingDemand; N],
-    slots: &mut usize,
-    bytes: &mut u64,
-    record: u64,
-) -> [usize; N] {
-    if demands.iter().all(|demand| demand.count == 0) {
-        return [0; N];
-    }
-    for file in documents {
-        if let Some(source) = complete_module_bytes(file, record) {
-            *slots = slots.saturating_sub(1);
-            *bytes = bytes.saturating_sub(source);
-        }
-    }
-    demands.map(|demand| demand.reserve(slots, bytes, record))
-}
-
-/// Candidate count and the longest retained name in one class of source-local binding.
-#[derive(Default)]
-struct BindingDemand {
-    count: usize,
-    largest: u64,
-}
-
-impl BindingDemand {
-    fn observe(&mut self, range: ByteRange) {
-        self.count += 1;
-        self.largest = self.largest.max(range.end.saturating_sub(range.start));
-    }
-
-    fn module_sources(documents: &[AnalyzedFile]) -> Self {
-        let mut demand = Self::default();
-        for contribution in documents
-            .iter()
-            .filter_map(|file| file.rust_module_source.as_ref()?.symbols().first())
-        {
-            demand.count += 1;
-            demand.largest = demand.largest.max(contribution.item_range.end);
-        }
-        demand
-    }
-
-    fn reserve(&self, slots: &mut usize, bytes: &mut u64, record: u64) -> usize {
-        let each = self.largest.min(record).max(1);
-        let fits = usize::try_from(*bytes / each).unwrap_or(usize::MAX);
-        let count = self.count.min(*slots).min(fits);
-        *slots -= count;
-        *bytes -= u64::try_from(count)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(each);
-        count
-    }
+    Ok(built.semantics)
 }
 
 /// Upper bound on the original units, declarations and their search documents.
@@ -1304,7 +671,6 @@ fn place_namespace(
         &mut namespace,
         &selected,
         &placements,
-        input.limits().declarations_max(),
         None,
         || {
             errors::analysis::package_provider_failed()
@@ -1507,7 +873,6 @@ fn publish(
     analyzed: &[AnalyzedFile],
     semantics: &mut WorkspaceSemantics,
     unresolved_exports: bool,
-    local_declaration_limit: Option<usize>,
 ) -> Result<
     (
         PackagePublication,
@@ -1524,10 +889,6 @@ fn publish(
         ..Records::default()
     };
     for held in analyzed {
-        if records.units.len() >= bound(records.publication.units) {
-            records.warn(truncation("units", u64::from(records.publication.units)));
-            break;
-        }
         records.file(package, held)?;
     }
     records.graph(package, &origin, semantics, analyzed)?;
@@ -1559,13 +920,6 @@ fn publish(
         },
         package,
     )?;
-    if let Some(limit) = local_declaration_limit {
-        records.symbols_truncated = true;
-        records.warn(truncation(
-            "local_declarations",
-            u64::try_from(limit).unwrap_or(u64::MAX),
-        ));
-    }
     log_publication_gaps(
         analyzed,
         &records,
@@ -1683,8 +1037,7 @@ fn log_publication_gaps(
             syntax_complete &= held.file.syntax().declaration_syntax_complete()
                 && held.file.syntax().left_out_declaration_count() == 0;
         }
-        let identity_complete = !records.symbols_truncated
-            && !records.identity_incomplete
+        let identity_complete = !records.identity_incomplete
             && records
                 .objects
                 .iter()
@@ -1882,10 +1235,6 @@ fn add_notebook_document(
     document_id: String,
     records: &mut Records,
 ) -> Result<(), RiftError> {
-    if !records.document_capacity() {
-        records.warn_document_full();
-        return Ok(());
-    }
     let language = match cell.cell().kind {
         NotebookCellKind::Markdown => ShippedLanguage::Markdown.language(),
         NotebookCellKind::Code => cell
@@ -1903,10 +1252,7 @@ fn add_notebook_document(
         language,
         namespace: package.clone(),
         content_digest: text_digest(&retained.text),
-        identifier_terms: identifier_terms_with_limit(
-            &[&name],
-            records.publication.identifier_terms,
-        ),
+        identifier_terms: identifier_terms(&[&name]),
         name,
         qualified_name: None,
         signature: None,
@@ -2246,10 +1592,8 @@ struct Records {
     occurrences: Vec<PackageOccurrence>,
     documents: Vec<PackageDocument>,
     warnings: Vec<PackageAnalysisWarning>,
-    symbols_truncated: bool,
     identity_incomplete: bool,
     symbol_documents: BTreeSet<String>,
-    documents_truncated: bool,
     retained_source: Option<RetainedSourceLimits>,
     retained_source_bytes: u64,
     publication: rift_protocol::configuration::PackageConfiguration,
@@ -2406,8 +1750,7 @@ impl Records {
         let source = held.file.source();
         let needs_document = documentation_format(held.file.path().as_str())
             != Some(DocumentationSourceFormat::Notebook);
-        let publishes_document = needs_document && self.document_capacity();
-        let mut retained = self.retained(source, &path, if publishes_document { 2 } else { 1 })?;
+        let mut retained = self.retained(source, &path, if needs_document { 2 } else { 1 })?;
         let content_digest = file_digest(held.file.digest());
         let mut record = PackageSourceUnit {
             unit: unit.clone(),
@@ -2415,7 +1758,7 @@ impl Records {
             language: language.clone(),
             content_digest: content_digest.clone(),
             file_digest: *held.file.digest().as_bytes(),
-            source: if publishes_document {
+            source: if needs_document {
                 retained.text.clone()
             } else {
                 std::mem::take(&mut retained.text)
@@ -2425,15 +1768,13 @@ impl Records {
         };
         record.digest = digest_of(&record, package)?;
         self.units.push(record);
-        if publishes_document {
+        if needs_document {
             let document_digest = if retained.complete {
                 content_digest
             } else {
                 text_digest(&retained.text)
             };
             self.file_document(package, &language, &unit, &path, retained, document_digest)?;
-        } else if needs_document {
-            self.warn_document_full();
         }
         Ok(())
     }
@@ -2456,10 +1797,7 @@ impl Records {
             language: language.clone(),
             namespace: package.clone(),
             content_digest,
-            identifier_terms: identifier_terms_with_limit(
-                &[&name],
-                self.publication.identifier_terms,
-            ),
+            identifier_terms: identifier_terms(&[&name]),
             name,
             qualified_name: None,
             signature: None,
@@ -2497,8 +1835,7 @@ impl Records {
                 let unit = held.placement.unit().to_string();
                 let syntax = held.file.syntax();
                 let language = ShippedLanguage::of(syntax.language());
-                if !self.symbols_truncated
-                    && language.is_some_and(|it| it.is_ecmascript() || it == ShippedLanguage::Rust)
+                if language.is_some_and(|it| it.is_ecmascript() || it == ShippedLanguage::Rust)
                     && let Some(module) = held.placement.logical_identity(".")
                     && !objects.contains(module.as_str())
                     && semantics
@@ -2684,11 +2021,8 @@ impl Records {
                     ));
                     return;
                 }
-                if !published.contains(module) {
-                    if !self.publish_file_module(owner, language, &name, module) {
-                        return;
-                    }
-                    published.insert(module);
+                if published.insert(module) {
+                    self.publish_file_module(owner, language, &name, module);
                 }
                 self.edges.push(edge.to_protocol());
             }
@@ -2705,9 +2039,7 @@ impl Records {
         objects: &BTreeSet<String>,
         units: &BTreeMap<String, bool>,
     ) {
-        if self.symbols_truncated
-            || !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm")
-        {
+        if !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
             return;
         }
         let mut candidates = BTreeMap::new();
@@ -2774,11 +2106,8 @@ impl Records {
                 continue;
             }
             let name = identity.path().specifier();
-            if identity.matches_namespace(owner)
-                && identity.language() == *language
-                && !self.publish_file_module(owner, language, &name, module)
-            {
-                return;
+            if identity.matches_namespace(owner) && identity.language() == *language {
+                self.publish_file_module(owner, language, &name, module);
             }
         }
     }
@@ -2789,12 +2118,7 @@ impl Records {
         language: &Language,
         name: &str,
         module: &SymbolFqdn,
-    ) -> bool {
-        if self.objects.len() >= bound(self.publication.symbols) {
-            self.symbols_truncated = true;
-            self.warn(truncation("objects", u64::from(self.publication.symbols)));
-            return false;
-        }
+    ) {
         let facts =
             PortableSymbolFacts::new(language.clone(), name, name, ExactKind("module".to_owned()))
                 .kinds(vec![SymbolKind::Module]);
@@ -2805,7 +2129,6 @@ impl Records {
         object.registry = owner.registry();
         self.object_unavailable(&object, name, None);
         self.objects.push(object);
-        true
     }
 
     fn graph_edges(
@@ -2926,11 +2249,6 @@ impl Records {
             {
                 continue;
             }
-            if self.objects.len() >= bound(self.publication.symbols) {
-                self.symbols_truncated = true;
-                self.warn(truncation("objects", u64::from(self.publication.symbols)));
-                break;
-            }
             let assembled = semantics.assembled_record(record).ok_or_else(|| {
                 errors::analysis::package_provider_failed()
                     .package(package_label(owner))
@@ -3018,11 +2336,6 @@ impl Records {
             }
             for symbol in held.file.syntax().left_out_symbols() {
                 complete &= retained_declaration_ranges(held.file.source(), symbol);
-                if self.objects.len() >= bound(self.publication.symbols) {
-                    self.symbols_truncated = true;
-                    self.warn(truncation("objects", u64::from(self.publication.symbols)));
-                    return false;
-                }
                 let facts = symbol.facts(held.file.syntax().language());
                 let object =
                     rift_provider::AssembledSymbol::wire_facts(&facts, held.placement.origin());
@@ -3147,14 +2460,6 @@ impl Records {
             .fqdn
             .as_ref()
             .expect("established declaration identity");
-        if self.declarations.len() >= bound(self.publication.symbols) {
-            self.symbols_truncated = true;
-            self.warn(truncation(
-                "declarations",
-                u64::from(self.publication.symbols),
-            ));
-            return Ok(());
-        }
         let binding = contribution.source().expect("captured source binding");
         let facts = contribution.facts().ok_or_else(|| {
             errors::analysis::package_provider_failed()
@@ -3181,7 +2486,6 @@ impl Records {
                     .contains(&rift_protocol::read::SymbolKind::Public));
         let publishes_document = public
             && object.name_is_public()
-            && self.document_capacity()
             && self.symbol_documents.insert(id.as_str().to_owned());
         let retained = self.retained(source, &path, if publishes_document { 2 } else { 1 })?;
         let mut record = PackageSymbol {
@@ -3215,10 +2519,7 @@ impl Records {
                 language: facts.language().clone(),
                 namespace: owner.clone(),
                 content_digest: text_digest(&record.source),
-                identifier_terms: identifier_terms_with_limit(
-                    &[facts.name(), facts.qualified_name()],
-                    self.publication.identifier_terms,
-                ),
+                identifier_terms: identifier_terms(&[facts.name(), facts.qualified_name()]),
                 name: facts.name().to_owned(),
                 qualified_name: Some(facts.qualified_name().to_owned()),
                 signature: document_signature
@@ -3238,36 +2539,16 @@ impl Records {
                 digest: Digest(String::new()),
             };
             self.document(document)?;
-        } else if public && object.name_is_public() && !self.document_capacity() {
-            self.warn_document_full();
         }
         self.declarations.push(record);
         Ok(())
     }
 
-    /// Takes one document, or reports the bound once the collection reaches it.
+    /// Takes one document.
     fn document(&mut self, mut document: PackageDocument) -> Result<(), RiftError> {
-        if !self.document_capacity() {
-            self.warn_document_full();
-            return Ok(());
-        }
         document.digest = digest_of(&document, &document.namespace.clone())?;
         self.documents.push(document);
         Ok(())
-    }
-
-    fn document_capacity(&self) -> bool {
-        self.documents.len() < bound(self.publication.documents)
-    }
-
-    fn warn_document_full(&mut self) {
-        if !self.documents_truncated {
-            self.documents_truncated = true;
-            self.warn(truncation(
-                "documents",
-                u64::from(self.publication.documents),
-            ));
-        }
     }
 
     /// The bytes one record retains, reporting a cut once for the record that made it.
@@ -3353,30 +2634,13 @@ fn file_name(path: &ProjectPath) -> String {
 }
 
 /// The words a ranking splits identifiers into: each name split on case and separator
-/// boundaries, lowercased, deduplicated, in first-seen order, at most
-/// `PACKAGE_IDENTIFIER_TERMS_MAX` of them by default.
-///
-/// The cut is a work bound, not a decision: the terms a ranking reads come from a
-/// declaration's own name, and a name splitting into more than a thousand words ranks on
-/// the first thousand.
-#[cfg(test)]
+/// boundaries, lowercased, deduplicated, in first-seen order.
 fn identifier_terms(names: &[&str]) -> Vec<String> {
-    identifier_terms_with_limit(names, rift_protocol::index::PACKAGE_IDENTIFIER_TERMS_MAX)
-}
-
-/// Splits identifier words under the accepted publication bound.
-fn identifier_terms_with_limit(names: &[&str], maximum: u32) -> Vec<String> {
-    let terms_max = bound(maximum);
     let mut terms: Vec<String> = Vec::new();
-    for name in names {
-        for word in split_identifier_words(name) {
-            if terms.len() >= terms_max {
-                return terms;
-            }
-            let word = word.to_lowercase();
-            if !terms.contains(&word) {
-                terms.push(word);
-            }
+    for word in names.iter().flat_map(|name| split_identifier_words(name)) {
+        let word = word.to_lowercase();
+        if !terms.contains(&word) {
+            terms.push(word);
         }
     }
     terms
@@ -4381,8 +3645,7 @@ mod tests {
         DocumentationWarningKind,
     };
     use rift_protocol::index::{
-        PACKAGE_IDENTIFIER_TERMS_MAX, PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning,
-        PackageDocumentKind,
+        PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning, PackageDocumentKind,
     };
     use rift_protocol::schema::package_index_schema_document;
     use rift_syntax::{ShippedLanguage, SyntaxLimits};
@@ -4578,45 +3841,6 @@ mod tests {
         assert_eq!(
             unsupported.slug().as_str(),
             "rift.analysis.package_syntax_unavailable"
-        );
-    }
-
-    #[test]
-    fn a_package_past_the_declaration_bound_names_the_limit() {
-        use std::fmt::Write as _;
-
-        let per_file = rift_provider::CONTRIBUTIONS_PER_PROVIDER_MAX_DEFAULT / 2 + 1;
-        let source = (0..per_file).fold(String::new(), |mut source, index| {
-            writeln!(source, "def f{index}():\n    pass").expect("a string write succeeds");
-            source
-        });
-        let files = vec![("pkg/a.py", source.as_str()), ("pkg/b.py", source.as_str())];
-        let raised = rift_syntax::SyntaxLimits::new(8 << 20, 4_000_000, 512).expect("bounds");
-        let mut provider_calls = 0;
-        let result = super::fixture::package_result_with_syntax(
-            ShippedLanguage::Python,
-            files,
-            Some(raised),
-            None,
-            |source| {
-                let syntax = source.parse().expect("fixture syntax");
-                assert_eq!(syntax.facts().symbols().len(), per_file + 1);
-                provider_calls += 1;
-                Some(syntax)
-            },
-        );
-        assert_eq!(provider_calls, 2);
-        let Err(error) = result else {
-            panic!("a package past the declaration bound must be refused");
-        };
-        assert_eq!(
-            error.slug().as_str(),
-            "rift.analysis.package_declarations_exceeded"
-        );
-        assert!(
-            error
-                .context()
-                .any(|(key, value)| key == "path" && value == "pkg/b.py")
         );
     }
 
@@ -5949,21 +5173,5 @@ class _Hidden(_Alone):
             .filter(|warning| matches!(warning, PackageAnalysisWarning::SourceTruncated { .. }))
             .collect();
         assert!(!dropped.is_empty(), "{:?}", publication.warnings);
-    }
-
-    /// The ranking terms stop at their bound: a name splitting into more words than a
-    /// document may carry ranks on the ones that fit.
-    #[test]
-    fn test_identifier_terms_stop_at_their_bound() {
-        let terms_max = bound(PACKAGE_IDENTIFIER_TERMS_MAX);
-        let name: String = (0..=terms_max)
-            .map(|index| format!("w{index}"))
-            .collect::<Vec<String>>()
-            .join("_");
-
-        let terms = super::identifier_terms(&[&name]);
-
-        assert_eq!(terms.len(), terms_max);
-        assert_eq!(terms[0], "w0");
     }
 }

@@ -152,7 +152,7 @@ mod tests {
     };
 
     use super::{AdapterPublication, AdapterViolation, ProviderInputMode, PublicationCoverage};
-    use crate::{ProviderPublication, PublicationLimits};
+    use crate::ProviderPublication;
 
     fn provider() -> ProviderId {
         ProviderId::new("test").expect("provider")
@@ -183,7 +183,6 @@ mod tests {
             provider(),
             ProviderRevision::new(1).expect("revision"),
             vec![contribution],
-            PublicationLimits::default(),
         )
         .expect("publication")
     }

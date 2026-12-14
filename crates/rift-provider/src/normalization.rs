@@ -1372,7 +1372,7 @@ mod tests {
     use rift_protocol::identity::SymbolFqdn;
 
     use super::{AssociationState, NormalizedGraph, Normalizer};
-    use crate::{ProviderPublication, PublicationLimits, PublicationSet};
+    use crate::{ProviderPublication, PublicationSet};
 
     fn provider(value: &str) -> ProviderId {
         ProviderId::new(value).expect("provider")
@@ -1517,15 +1517,14 @@ mod tests {
             provider(provider_id),
             provider_revision(revision),
             contributions,
-            PublicationLimits::default(),
         )
         .expect("publication")
     }
 
     fn publications(values: Vec<ProviderPublication>) -> Arc<PublicationSet> {
-        let mut set = PublicationSet::empty(PublicationLimits::default());
+        let mut set = PublicationSet::empty();
         for publication in values {
-            set = set.replaced(publication).expect("publication set");
+            set = set.replaced(publication);
         }
         Arc::new(set)
     }
@@ -1731,15 +1730,11 @@ mod tests {
                 Some(("rift://symbol/local/~/rust/app#Marker", 20)),
                 false,
             ),
-            Arc::new(
-                moving_publication(2, None, false)
-                    .replaced(publication(
-                        "external",
-                        2,
-                        vec![independent("external", 2, "imported", vec![])],
-                    ))
-                    .expect("additional provider"),
-            ),
+            Arc::new(moving_publication(2, None, false).replaced(publication(
+                "external",
+                2,
+                vec![independent("external", 2, "imported", vec![])],
+            ))),
         ] {
             check_admitted(&changed, 2, &first, false);
         }
@@ -1940,10 +1935,7 @@ mod tests {
             assert!(graph.contribution(key).is_none());
         }
 
-        let next_set = Arc::new(
-            set.replaced(publication("syntax", 2, vec![new]))
-                .expect("replacement"),
-        );
+        let next_set = Arc::new(set.replaced(publication("syntax", 2, vec![new])));
         let next = normalize(&next_set, 1, Some(&graph));
         assert!(next.contribution(&old).is_none());
         assert!(next.contribution(&new_key).is_some());

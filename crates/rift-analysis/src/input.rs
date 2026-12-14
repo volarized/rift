@@ -11,10 +11,6 @@ use rift_protocol::index::PACKAGE_SOURCE_BYTES_CEILING;
 use rift_protocol::index::PackageArtifact;
 use rift_protocol::read::Language;
 #[cfg(feature = "collector")]
-use rift_provider::{
-    CONTRIBUTIONS_PER_PROVIDER_MAX_DEFAULT, PROVIDERS_MAX_DEFAULT, PublicationLimits,
-};
-#[cfg(feature = "collector")]
 use rift_syntax::SyntaxLimits;
 
 /// Original entry kind retained by a captured source inventory.
@@ -63,8 +59,6 @@ pub struct ExactPackageLimits {
     publication: Option<rift_protocol::configuration::PackageConfiguration>,
     edges_max: Option<usize>,
     #[cfg(feature = "collector")]
-    declarations_max: Option<u32>,
-    #[cfg(feature = "collector")]
     syntax: Option<SyntaxLimits>,
 }
 
@@ -78,8 +72,6 @@ impl ExactPackageLimits {
             retained_source: None,
             publication: None,
             edges_max: None,
-            #[cfg(feature = "collector")]
-            declarations_max: None,
             #[cfg(feature = "collector")]
             syntax: None,
         }
@@ -137,33 +129,6 @@ impl ExactPackageLimits {
         }
     }
 
-    /// Applies a positive declaration bound to semantic assembly.
-    ///
-    /// Package publication bounds still apply after assembly and module joining.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when `declarations_max` is zero.
-    #[cfg(feature = "collector")]
-    pub fn with_declarations(self, declarations_max: u32) -> Result<Self, RiftError> {
-        let maximum = declarations_max as usize;
-        PublicationLimits::new(PROVIDERS_MAX_DEFAULT, maximum, maximum)?;
-        Ok(Self {
-            declarations_max: Some(declarations_max),
-            ..self
-        })
-    }
-
-    /// Maximum parsed declarations admitted to semantic assembly, or the provider's default bound.
-    #[cfg(feature = "collector")]
-    #[must_use]
-    pub fn declarations_max(self) -> usize {
-        self.declarations_max
-            .map_or(CONTRIBUTIONS_PER_PROVIDER_MAX_DEFAULT, |maximum| {
-                maximum as usize
-            })
-    }
-
     /// Uses the `[source]` and `[providers.syntax]` bounds for one package analysis.
     ///
     /// Callers may accept it with `rift_core::acceptance::accept_configuration`, which
@@ -188,7 +153,6 @@ impl ExactPackageLimits {
         let syntax = SyntaxLimits::from_configuration(&configuration.providers.syntax)?;
         Self::new(source.files as u32, source.workspace_size.bytes())
             .with_syntax(syntax)
-            .with_declarations(source.declarations as u32)?
             .with_edges(source.edges as usize)?
             .with_publication(configuration.package)
     }
@@ -698,7 +662,7 @@ impl<'input> ExactPackageInput<'input> {
             return errors::analysis::package_input_identity_invalid().fail();
         }
         let observed = self.files.len().saturating_add(sources.len());
-        let bound = self.limits.files_max.min(self.limits.publication().units);
+        let bound = self.limits.files_max;
         if observed > bound as usize {
             return errors::analysis::package_input_too_many_files()
                 .field("package_files_max")
@@ -809,10 +773,7 @@ pub(crate) fn observed_origin(origin: &ContributionOrigin) -> Option<(SymbolName
 }
 
 fn validate_source_count(observed: usize, limits: ExactPackageLimits) -> Result<(), RiftError> {
-    validate_source_count_at_bound(
-        observed,
-        limits.files_max.min(limits.publication().units) as usize,
-    )
+    validate_source_count_at_bound(observed, limits.files_max as usize)
 }
 
 fn validate_source_count_at_bound(observed: usize, bound: usize) -> Result<(), RiftError> {

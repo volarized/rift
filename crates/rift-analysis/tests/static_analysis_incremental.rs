@@ -68,7 +68,6 @@ fn workspace(
         input,
         files,
         64,
-        64,
         revision,
         previous.map(WorkspaceSemantics::graph),
     )

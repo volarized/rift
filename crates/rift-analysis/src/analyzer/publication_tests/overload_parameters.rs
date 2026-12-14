@@ -79,12 +79,6 @@ fn package_python_overloads_keep_each_written_parameter_and_the_implementation_r
             && edge.from.as_str().ends_with("#run")
             && edge.to.as_str().ends_with("#choose")
     }));
-    let prior_declarations = published
-        .declarations
-        .iter()
-        .filter(|entry| !parameter(entry.symbol.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
     let prior_edges = published
         .edges
         .iter()
@@ -99,18 +93,6 @@ fn package_python_overloads_keep_each_written_parameter_and_the_implementation_r
         Some(prior_edges.len()),
     );
     assert_eq!(limited.declarations, published.declarations);
-    assert_eq!(limited.edges, prior_edges);
-
-    let limited = publication_with_configuration(
-        &files,
-        None,
-        &["click"],
-        PackageConfiguration {
-            symbols: u32::try_from(prior_declarations.len()).expect("fixture count"),
-            ..PackageConfiguration::default()
-        },
-    );
-    assert_eq!(limited.declarations, prior_declarations);
     assert_eq!(limited.edges, prior_edges);
 }
 

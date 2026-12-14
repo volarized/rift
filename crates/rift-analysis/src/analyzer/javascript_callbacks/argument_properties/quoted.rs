@@ -23,9 +23,7 @@ impl Records {
         analyzed: &[AnalyzedFile],
         limits: ExactPackageLimits,
     ) -> Result<(), RiftError> {
-        if self.symbols_truncated
-            || !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm")
-        {
+        if !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
             return Ok(());
         }
         let files = self.ecmascript_callback_files(analyzed, EdgeKind::Calls);
@@ -132,7 +130,7 @@ impl Records {
         placed: &BTreeSet<ByteRange>,
         occupied: &mut BTreeSet<SymbolFqdn>,
     ) -> Result<(), RiftError> {
-        if roots.is_empty() || self.symbols_truncated {
+        if roots.is_empty() {
             return Ok(());
         }
         let source = file.file.file.source();

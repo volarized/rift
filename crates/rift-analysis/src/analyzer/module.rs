@@ -201,17 +201,11 @@ pub(crate) fn placed_aliases(
     prepared: &mut PreparedModule,
     selected: &[SelectedFile<'_>],
     placements: &[&rift_syntax::DocumentPlacement],
-    aliases_max: usize,
     captured: Option<crate::static_resolution::ReexportCapture<'_>>,
     invalid: impl Fn() -> rift_error::RiftError,
 ) -> Result<BTreeMap<String, Vec<rift_syntax::PlacedAlias>>, rift_error::RiftError> {
     crate::static_resolution::prepare_javascript_reexports(
-        input,
-        prepared,
-        selected,
-        placements,
-        aliases_max,
-        captured,
+        input, prepared, selected, placements, captured,
     );
     let positions = selected
         .iter()

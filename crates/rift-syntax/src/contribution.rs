@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use rift_core::{
@@ -9,588 +9,12 @@ use rift_core::{
 };
 use rift_error::RiftError;
 use rift_protocol::identity::SymbolFqdn;
-use rift_provider::{ProviderPublication, PublicationLimits, SourceBlock};
+use rift_provider::{ProviderPublication, SourceBlock};
 
 use crate::{SyntaxDocument, SyntaxFacts};
 
 /// Stable identity of built-in syntax Contribution provider.
 pub const SYNTAX_PROVIDER_ID: &str = "syntax";
-
-/// Remaining source-local declaration slots in one package publication.
-#[derive(Clone, Copy, Default)]
-pub struct PackageBindingSlots {
-    rust_local: usize,
-    rust_parameter: usize,
-    rust_receiver: usize,
-    rust_generic: usize,
-    python_parameter: usize,
-    python_lambda_parameter: usize,
-    typescript_parameter: usize,
-    python_receiver: usize,
-    python_loop_binding: usize,
-    python_assignment_expression_binding: usize,
-    python_comprehension_binding: usize,
-    python_variadic_parameter: usize,
-    python_overload_parameter: usize,
-    python_property_receiver: usize,
-    javascript_parameter: usize,
-    javascript_callback_parameter: usize,
-    javascript_callback_pattern: usize,
-    typescript_overload_parameter: usize,
-    javascript_method_parameter: usize,
-    typescript_signature_parameter: usize,
-    javascript_scoped_function_parameter: usize,
-    typescript_method_parameter: usize,
-    rust_library_root: usize,
-    rust_module_source: usize,
-    rust_explicit: usize,
-    rust_shorthand: usize,
-    typescript_type_parameter: usize,
-    javascript_shorthand_parameter: usize,
-    typescript_callable_type_parameter: usize,
-    typescript_index_signature_parameter: usize,
-    javascript_wrapped_parameter: usize,
-    javascript_arrow_wrapped_parameter: usize,
-    javascript_destructured_parameter: usize,
-    typescript_function_type_parameter: usize,
-    typescript_signature_type_parameter: usize,
-    typescript_declared_signature_type_parameter: usize,
-    typescript_inference_parameter: usize,
-    typescript_mapped_type_parameter: usize,
-    typescript_callable_type_rest_parameter: usize,
-    typescript_callable_type_pattern_parameter: usize,
-    typescript_argument_callback_parameter: usize,
-    typescript_destructured_parameter: usize,
-    typescript_method_type_parameter: usize,
-    rust_macro_method: usize,
-    rust_disjoint: usize,
-}
-
-impl PackageBindingSlots {
-    /// Holds the caller's reserved slots for each supported binding class.
-    #[must_use]
-    pub const fn new(
-        rust_local: usize,
-        rust_parameter: usize,
-        python_parameter: usize,
-        typescript_parameter: usize,
-    ) -> Self {
-        Self {
-            rust_local,
-            rust_parameter,
-            rust_receiver: 0,
-            rust_generic: 0,
-            python_parameter,
-            python_lambda_parameter: 0,
-            typescript_parameter,
-            javascript_parameter: 0,
-            python_receiver: 0,
-            python_loop_binding: 0,
-            python_assignment_expression_binding: 0,
-            python_comprehension_binding: 0,
-            python_variadic_parameter: 0,
-            python_overload_parameter: 0,
-            python_property_receiver: 0,
-            javascript_callback_parameter: 0,
-            javascript_callback_pattern: 0,
-            typescript_overload_parameter: 0,
-            javascript_method_parameter: 0,
-            typescript_signature_parameter: 0,
-            javascript_scoped_function_parameter: 0,
-            typescript_method_parameter: 0,
-            rust_library_root: 0,
-            rust_module_source: 0,
-            rust_explicit: 0,
-            rust_shorthand: 0,
-            typescript_type_parameter: 0,
-            javascript_shorthand_parameter: 0,
-            typescript_callable_type_parameter: 0,
-            typescript_index_signature_parameter: 0,
-            javascript_wrapped_parameter: 0,
-            javascript_arrow_wrapped_parameter: 0,
-            javascript_destructured_parameter: 0,
-            typescript_function_type_parameter: 0,
-            typescript_signature_type_parameter: 0,
-            typescript_declared_signature_type_parameter: 0,
-            typescript_inference_parameter: 0,
-            typescript_mapped_type_parameter: 0,
-            typescript_callable_type_rest_parameter: 0,
-            typescript_callable_type_pattern_parameter: 0,
-            typescript_argument_callback_parameter: 0,
-            typescript_destructured_parameter: 0,
-            typescript_method_type_parameter: 0,
-            rust_macro_method: 0,
-            rust_disjoint: 0,
-        }
-    }
-
-    /// Reserves separate slots for Python method receivers after other bindings.
-    #[must_use]
-    pub const fn with_python_receiver_slots(mut self, slots: usize) -> Self {
-        self.python_receiver = slots;
-        self
-    }
-
-    /// Reserves separate slots for Python loop binding declarations.
-    #[must_use]
-    pub const fn with_python_loop_binding_slots(mut self, slots: usize) -> Self {
-        self.python_loop_binding = slots;
-        self
-    }
-
-    /// Reserves slots left for targets of Python assignment expressions.
-    #[must_use]
-    pub const fn with_python_assignment_expression_binding_slots(mut self, slots: usize) -> Self {
-        self.python_assignment_expression_binding = slots;
-        self
-    }
-
-    /// Reserves slots left for parameters declared by Python lambdas.
-    #[must_use]
-    pub const fn with_python_lambda_parameter_slots(mut self, slots: usize) -> Self {
-        self.python_lambda_parameter = slots;
-        self
-    }
-
-    /// Reserves slots remaining for Python comprehension targets.
-    #[must_use]
-    pub const fn with_python_comprehension_bindings(mut self, slots: usize) -> Self {
-        self.python_comprehension_binding = slots;
-        self
-    }
-
-    /// Reserves separate slots for Python variadic parameter declarations.
-    #[must_use]
-    pub const fn with_python_variadic_parameter_slots(mut self, slots: usize) -> Self {
-        self.python_variadic_parameter = slots;
-        self
-    }
-
-    /// Reserves separate slots for parameters in Python overload families.
-    #[must_use]
-    pub const fn with_python_overload_parameter_slots(mut self, slots: usize) -> Self {
-        self.python_overload_parameter = slots;
-        self
-    }
-
-    /// Reserves the remaining declaration slots for Python property receivers.
-    #[must_use]
-    pub const fn with_python_property_receivers(mut self, slots: usize) -> Self {
-        self.python_property_receiver = slots;
-        self
-    }
-
-    /// Holds the slots left for ordinary JavaScript value parameters.
-    #[must_use]
-    pub const fn with_javascript_parameters(mut self, count: usize) -> Self {
-        self.javascript_parameter = count;
-        self
-    }
-
-    /// Holds the slots left for TypeScript method parameters.
-    #[must_use]
-    pub const fn with_typescript_method_parameters(mut self, count: usize) -> Self {
-        self.typescript_method_parameter = count;
-        self
-    }
-
-    /// Holds the slots left for the parameters of JavaScript function values.
-    #[must_use]
-    pub const fn with_javascript_callback_parameters(mut self, count: usize) -> Self {
-        self.javascript_callback_parameter = count;
-        self
-    }
-
-    /// Holds the slots left for written JavaScript callback parameter patterns.
-    #[must_use]
-    pub const fn with_javascript_callback_patterns(mut self, count: usize) -> Self {
-        self.javascript_callback_pattern = count;
-        self
-    }
-
-    /// Holds the slots left for distinct TypeScript overload parameters.
-    #[must_use]
-    pub const fn with_typescript_overload_parameters(mut self, count: usize) -> Self {
-        self.typescript_overload_parameter = count;
-        self
-    }
-
-    /// Reserves additional slots for Rust receiver parameters.
-    #[must_use]
-    pub const fn with_rust_receivers(mut self, rust_receiver: usize) -> Self {
-        self.rust_receiver = rust_receiver;
-        self
-    }
-
-    /// Reserves additional slots for Rust generic parameters.
-    #[must_use]
-    pub const fn with_rust_generics(mut self, rust_generic: usize) -> Self {
-        self.rust_generic = rust_generic;
-        self
-    }
-
-    /// Reserves an additional slot for the authored Cargo library root.
-    #[must_use]
-    pub const fn with_rust_library_root(mut self, rust_library_root: usize) -> Self {
-        self.rust_library_root = rust_library_root;
-        self
-    }
-
-    /// Reserves slots for checked Rust module source declarations.
-    #[must_use]
-    pub const fn with_rust_module_sources(mut self, slots: usize) -> Self {
-        self.rust_module_source = slots;
-        self
-    }
-
-    /// Reserves slots for explicitly written local bindings in opaque Rust scopes.
-    #[must_use]
-    pub const fn with_rust_explicit_locals(mut self, rust_explicit: usize) -> Self {
-        self.rust_explicit = rust_explicit;
-        self
-    }
-
-    /// Reserves slots for checked Rust shorthand pattern bindings.
-    #[must_use]
-    pub const fn with_rust_shorthand(mut self, slots: usize) -> Self {
-        self.rust_shorthand = slots;
-        self
-    }
-
-    /// Holds the slots left for authored JavaScript method parameters.
-    #[must_use]
-    pub const fn with_javascript_method_parameters(mut self, count: usize) -> Self {
-        self.javascript_method_parameter = count;
-        self
-    }
-
-    /// Holds the slots left for authored TypeScript function signature parameters.
-    #[must_use]
-    pub const fn with_typescript_signature_parameters(mut self, count: usize) -> Self {
-        self.typescript_signature_parameter = count;
-        self
-    }
-
-    /// Holds the slots left for parameters of separately anchored JavaScript functions.
-    #[must_use]
-    pub const fn with_javascript_scoped_function_parameters(mut self, count: usize) -> Self {
-        self.javascript_scoped_function_parameter = count;
-        self
-    }
-
-    /// Holds the slots left for authored TypeScript type parameters.
-    #[must_use]
-    pub const fn with_typescript_type_parameters(mut self, count: usize) -> Self {
-        self.typescript_type_parameter = count;
-        self
-    }
-
-    /// Holds the slots left for JavaScript parameters with a same-name shorthand property.
-    #[must_use]
-    pub const fn with_javascript_shorthand_parameters(mut self, count: usize) -> Self {
-        self.javascript_shorthand_parameter = count;
-        self
-    }
-
-    /// Holds the slots left for declared parameters of TypeScript callable types.
-    #[must_use]
-    pub const fn with_typescript_callable_type_parameters(mut self, count: usize) -> Self {
-        self.typescript_callable_type_parameter = count;
-        self
-    }
-
-    /// Holds the slots left for TypeScript index signature parameter declarations.
-    #[must_use]
-    pub const fn with_typescript_index_signature_parameters(mut self, count: usize) -> Self {
-        self.typescript_index_signature_parameter = count;
-        self
-    }
-
-    /// Holds the slots left for JavaScript defaulted and rest parameter declarations.
-    #[must_use]
-    pub const fn with_javascript_wrapped_parameters(mut self, count: usize) -> Self {
-        self.javascript_wrapped_parameter = count;
-        self
-    }
-
-    /// Reserves remaining slots for defaulted and rest parameters of named arrow initializers.
-    #[must_use]
-    pub const fn with_javascript_arrow_wrapped_parameters(mut self, count: usize) -> Self {
-        self.javascript_arrow_wrapped_parameter = count;
-        self
-    }
-
-    /// Holds the slots left for authored JavaScript object and array parameter bindings.
-    #[must_use]
-    pub const fn with_javascript_destructured_parameters(mut self, count: usize) -> Self {
-        self.javascript_destructured_parameter = count;
-        self
-    }
-
-    /// Holds the slots left for authored TypeScript method type parameters.
-    #[must_use]
-    pub const fn with_typescript_method_type_parameters(mut self, count: usize) -> Self {
-        self.typescript_method_type_parameter = count;
-        self
-    }
-
-    /// Holds the slots left for authored TypeScript function type parameters.
-    #[must_use]
-    pub const fn with_typescript_function_type_parameters(mut self, count: usize) -> Self {
-        self.typescript_function_type_parameter = count;
-        self
-    }
-
-    /// Holds slots left for type parameters of anonymous TypeScript signatures.
-    #[must_use]
-    pub const fn with_typescript_signature_type_parameters(mut self, count: usize) -> Self {
-        self.typescript_signature_type_parameter = count;
-        self
-    }
-
-    /// Reserves physical type parameters in written function signatures after earlier declarations.
-    #[must_use]
-    pub const fn with_typescript_declared_signature_type_parameters(
-        mut self,
-        count: usize,
-    ) -> Self {
-        self.typescript_declared_signature_type_parameter = count;
-        self
-    }
-
-    /// Reserves inference names after earlier declaration classes.
-    #[must_use]
-    pub const fn with_typescript_inference_parameters(mut self, count: usize) -> Self {
-        self.typescript_inference_parameter = count;
-        self
-    }
-
-    /// Reserves slots for checked TypeScript mapped type parameters.
-    #[must_use]
-    pub const fn with_typescript_mapped_type_parameters(mut self, count: usize) -> Self {
-        self.typescript_mapped_type_parameter = count;
-        self
-    }
-
-    /// Uses the remaining declaration capacity for written TypeScript arrow argument parameters.
-    #[must_use]
-    pub const fn with_typescript_argument_callback_parameters(mut self, count: usize) -> Self {
-        self.typescript_argument_callback_parameter = count;
-        self
-    }
-
-    /// Uses the remaining declaration capacity for object-pattern bindings in callable types.
-    #[must_use]
-    pub const fn with_typescript_callable_type_pattern_parameters(mut self, count: usize) -> Self {
-        self.typescript_callable_type_pattern_parameter = count;
-        self
-    }
-
-    /// Uses the remaining declaration capacity for rest parameters in TypeScript callable types.
-    #[must_use]
-    pub const fn with_typescript_callable_type_rest_parameters(mut self, count: usize) -> Self {
-        self.typescript_callable_type_rest_parameter = count;
-        self
-    }
-
-    /// Holds slots left for written TypeScript parameter pattern bindings.
-    #[must_use]
-    pub const fn with_typescript_destructured_parameters(mut self, count: usize) -> Self {
-        self.typescript_destructured_parameter = count;
-        self
-    }
-
-    /// Reserves slots for names emitted by checked Rust macro method matchers.
-    #[must_use]
-    pub const fn with_rust_macro_methods(mut self, slots: usize) -> Self {
-        self.rust_macro_method = slots;
-        self
-    }
-
-    /// Reserves slots for Rust bindings outside the effects of a disjoint macro call.
-    #[must_use]
-    pub const fn with_disjoint_rust_bindings(mut self, slots: usize) -> Self {
-        self.rust_disjoint = slots;
-        self
-    }
-
-    /// The total number of reserved slots.
-    #[must_use]
-    pub const fn remaining(self) -> usize {
-        self.rust_local
-            .saturating_add(self.rust_parameter)
-            .saturating_add(self.rust_receiver)
-            .saturating_add(self.rust_generic)
-            .saturating_add(self.python_parameter)
-            .saturating_add(self.python_lambda_parameter)
-            .saturating_add(self.typescript_parameter)
-            .saturating_add(self.javascript_parameter)
-            .saturating_add(self.python_receiver)
-            .saturating_add(self.python_loop_binding)
-            .saturating_add(self.python_assignment_expression_binding)
-            .saturating_add(self.python_comprehension_binding)
-            .saturating_add(self.python_variadic_parameter)
-            .saturating_add(self.python_overload_parameter)
-            .saturating_add(self.typescript_method_parameter)
-            .saturating_add(self.javascript_callback_parameter)
-            .saturating_add(self.javascript_callback_pattern)
-            .saturating_add(self.typescript_overload_parameter)
-            .saturating_add(self.rust_library_root)
-            .saturating_add(self.rust_module_source)
-            .saturating_add(self.rust_explicit)
-            .saturating_add(self.rust_shorthand)
-            .saturating_add(self.javascript_method_parameter)
-            .saturating_add(self.typescript_signature_parameter)
-            .saturating_add(self.javascript_scoped_function_parameter)
-            .saturating_add(self.typescript_type_parameter)
-            .saturating_add(self.javascript_shorthand_parameter)
-            .saturating_add(self.typescript_callable_type_parameter)
-            .saturating_add(self.typescript_index_signature_parameter)
-            .saturating_add(self.javascript_wrapped_parameter)
-            .saturating_add(self.javascript_arrow_wrapped_parameter)
-            .saturating_add(self.javascript_destructured_parameter)
-            .saturating_add(self.typescript_function_type_parameter)
-            .saturating_add(self.typescript_signature_type_parameter)
-            .saturating_add(self.typescript_declared_signature_type_parameter)
-            .saturating_add(self.typescript_inference_parameter)
-            .saturating_add(self.typescript_mapped_type_parameter)
-            .saturating_add(self.typescript_callable_type_rest_parameter)
-            .saturating_add(self.typescript_callable_type_pattern_parameter)
-            .saturating_add(self.typescript_argument_callback_parameter)
-            .saturating_add(self.typescript_destructured_parameter)
-            .saturating_add(self.typescript_method_type_parameter)
-            .saturating_add(self.rust_macro_method)
-            .saturating_add(self.rust_disjoint)
-    }
-
-    fn ecmascript_parameter_slots(
-        &mut self,
-        symbol: &crate::SyntaxSymbol,
-        language: &str,
-        methods: &BTreeSet<&str>,
-    ) -> &mut usize {
-        if language == "javascript" {
-            &mut self.javascript_parameter
-        } else if symbol
-            .container
-            .as_deref()
-            .is_some_and(|owner| methods.contains(owner))
-        {
-            &mut self.typescript_method_parameter
-        } else {
-            &mut self.typescript_parameter
-        }
-    }
-
-    fn admit(
-        &mut self,
-        symbol: &crate::SyntaxSymbol,
-        syntax: &SyntaxFacts,
-        python_receivers: &BTreeSet<crate::ByteRange>,
-        methods: &std::collections::BTreeSet<&str>,
-    ) -> bool {
-        let language = syntax.language().name.as_str();
-        let available = if symbol.is_typescript_argument_callback_parameter() {
-            &mut self.typescript_argument_callback_parameter
-        } else if symbol.is_ecmascript_callback_parameter() {
-            &mut self.javascript_callback_parameter
-        } else if symbol.is_javascript_callback_pattern_parameter() {
-            &mut self.javascript_callback_pattern
-        } else if language == "typescript" && symbol.is_ecmascript_overload_parameter() {
-            &mut self.typescript_overload_parameter
-        } else if symbol.is_javascript_method_parameter() {
-            &mut self.javascript_method_parameter
-        } else if symbol.is_typescript_signature_parameter() {
-            &mut self.typescript_signature_parameter
-        } else if symbol.is_javascript_scoped_function_parameter() {
-            &mut self.javascript_scoped_function_parameter
-        } else if symbol.is_typescript_type_parameter() {
-            &mut self.typescript_type_parameter
-        } else if symbol.is_javascript_shorthand_parameter() {
-            &mut self.javascript_shorthand_parameter
-        } else if symbol.is_typescript_callable_type_pattern_parameter() {
-            &mut self.typescript_callable_type_pattern_parameter
-        } else if symbol.is_typescript_callable_type_rest_parameter() {
-            &mut self.typescript_callable_type_rest_parameter
-        } else if symbol.is_typescript_callable_type_parameter() {
-            &mut self.typescript_callable_type_parameter
-        } else if symbol.is_typescript_index_signature_parameter() {
-            &mut self.typescript_index_signature_parameter
-        } else if symbol.is_javascript_wrapped_parameter() {
-            &mut self.javascript_wrapped_parameter
-        } else if symbol.is_javascript_arrow_wrapped_parameter() {
-            &mut self.javascript_arrow_wrapped_parameter
-        } else if symbol.is_javascript_destructured_parameter() {
-            &mut self.javascript_destructured_parameter
-        } else if symbol.is_typescript_method_type_parameter() {
-            &mut self.typescript_method_type_parameter
-        } else if symbol.is_typescript_function_type_parameter() {
-            &mut self.typescript_function_type_parameter
-        } else if symbol.is_typescript_signature_type_parameter() {
-            &mut self.typescript_signature_type_parameter
-        } else if symbol.is_typescript_declared_signature_type_parameter() {
-            &mut self.typescript_declared_signature_type_parameter
-        } else if symbol.is_typescript_inference_parameter() {
-            &mut self.typescript_inference_parameter
-        } else if symbol.is_typescript_mapped_type_parameter() {
-            &mut self.typescript_mapped_type_parameter
-        } else if symbol.is_typescript_destructured_parameter() {
-            &mut self.typescript_destructured_parameter
-        } else if matches!(language, "javascript" | "typescript")
-            && symbol.is_ecmascript_parameter()
-        {
-            self.ecmascript_parameter_slots(symbol, language, methods)
-        } else if symbol.is_python_variadic_parameter() {
-            &mut self.python_variadic_parameter
-        } else if symbol.is_python_overload_parameter() {
-            &mut self.python_overload_parameter
-        } else if symbol.is_python_property_receiver() {
-            &mut self.python_property_receiver
-        } else if symbol.is_python_lambda_parameter() {
-            &mut self.python_lambda_parameter
-        } else if symbol.is_python_parameter() {
-            if symbol
-                .name_range
-                .is_some_and(|name| python_receivers.contains(&name))
-            {
-                &mut self.python_receiver
-            } else {
-                &mut self.python_parameter
-            }
-        } else if symbol.is_rust_receiver_binding() {
-            &mut self.rust_receiver
-        } else if syntax.is_disjoint_rust_binding(symbol) {
-            &mut self.rust_disjoint
-        } else if symbol.is_rust_shorthand_binding() {
-            &mut self.rust_shorthand
-        } else if language == "rust" && symbol.is_rust_macro_method() {
-            &mut self.rust_macro_method
-        } else if symbol.is_rust_explicit_local_binding() {
-            &mut self.rust_explicit
-        } else if symbol.is_rust_module_source() {
-            &mut self.rust_module_source
-        } else if symbol.is_rust_library_root() {
-            &mut self.rust_library_root
-        } else if symbol.is_rust_generic_parameter() {
-            &mut self.rust_generic
-        } else if symbol.is_rust_parameter_binding() {
-            &mut self.rust_parameter
-        } else if symbol.is_python_loop_binding() {
-            &mut self.python_loop_binding
-        } else if symbol.is_python_assignment_expression_binding()
-            || symbol.kind == crate::python::SCOPED_ALIAS_KIND
-        {
-            &mut self.python_assignment_expression_binding
-        } else if symbol.is_python_comprehension_binding() {
-            &mut self.python_comprehension_binding
-        } else {
-            &mut self.rust_local
-        };
-        let admitted = *available > 0;
-        *available = available.saturating_sub(1);
-        admitted
-    }
-}
 
 /// One established export alias and its defining provider identity.
 #[derive(Debug, Clone, PartialEq)]
@@ -1103,7 +527,6 @@ pub struct SyntaxPublicationBuilder {
     publication: ProviderRevision,
     source_revision: SourceRevision,
     tree_revision: TreeRevision,
-    limits: PublicationLimits,
     blocks: Vec<SourceBlock>,
     admitted: usize,
     carried: Vec<(std::ops::Range<usize>, usize)>,
@@ -1120,30 +543,16 @@ impl SyntaxPublicationBuilder {
         publication: ProviderRevision,
         source_revision: SourceRevision,
         tree_revision: TreeRevision,
-        limits: PublicationLimits,
     ) -> Result<Self, RiftError> {
         Ok(Self {
             provider: ProviderId::new(SYNTAX_PROVIDER_ID)?,
             publication,
             source_revision,
             tree_revision,
-            limits,
             blocks: Vec::new(),
             admitted: 0,
             carried: Vec::new(),
         })
-    }
-
-    /// Declarations this publication still has room for under its bound.
-    ///
-    /// A caller offering a document with more declarations than this would cross the
-    /// per-provider bound [`ProviderPublication`] refuses at, so it can leave that
-    /// document out before the publication refuses the whole set.
-    #[must_use]
-    pub fn declarations_remaining(&self) -> usize {
-        self.limits
-            .contributions_per_provider_max()
-            .saturating_sub(self.admitted)
     }
 
     /// Number of rows already admitted in provider order.
@@ -1155,7 +564,7 @@ impl SyntaxPublicationBuilder {
     /// Copies a previously admitted source block under this publication's revision.
     ///
     /// The caller compares the captured syntax and complete placement before offering
-    /// the block. The builder checks its provider, physical unit, revisions and capacity.
+    /// the block. The builder checks its provider, physical unit, and revisions.
     /// A refused block leaves this builder unchanged.
     pub fn add_unchanged_source(
         &mut self,
@@ -1164,10 +573,7 @@ impl SyntaxPublicationBuilder {
         unit: &SourceUnitId,
         revision: (SourceRevision, TreeRevision),
     ) -> bool {
-        if held.provider() != &self.provider
-            || range.start > range.end
-            || range.len() > self.declarations_remaining()
-        {
+        if held.provider() != &self.provider || range.start > range.end {
             return false;
         }
         let start = self.admitted;
@@ -1238,11 +644,11 @@ impl SyntaxPublicationBuilder {
         syntax: &SyntaxFacts,
         placement: &DocumentPlacement,
     ) -> Result<(), RiftError> {
-        self.add_facts_placed_with_bindings(syntax, placement, &mut PackageBindingSlots::default())
+        self.add_facts_placed_with_bindings(syntax, placement, false)
     }
 
-    /// Adds the primary declarations and any source-local package bindings allowed by the caller.
-    /// Only a binding with a canonical package anchor can use a supplemental slot.
+    /// Adds the primary declarations and, when `package_bindings` is set, every source-local
+    /// package binding with a canonical package anchor.
     ///
     /// # Errors
     ///
@@ -1251,18 +657,14 @@ impl SyntaxPublicationBuilder {
         &mut self,
         syntax: &SyntaxFacts,
         placement: &DocumentPlacement,
-        binding_slots: &mut PackageBindingSlots,
+        package_bindings: bool,
     ) -> Result<(), RiftError> {
         let language_segment = syntax.language().identity_segment();
         let mut additions = Vec::with_capacity(syntax.symbols().len());
         let mut latest: HashMap<&str, &crate::SyntaxSymbol> = HashMap::new();
-        let mut remaining = *binding_slots;
-        let methods = syntax.typescript_method_names();
-        let python_receivers = syntax.python_receiver_names();
         for symbol in syntax.symbols() {
             if symbol.is_package_binding()
-                && (placement.logical_identity_for_symbol(symbol).is_none()
-                    || !remaining.admit(symbol, syntax, &python_receivers, &methods))
+                && (!package_bindings || placement.logical_identity_for_symbol(symbol).is_none())
             {
                 continue;
             }
@@ -1336,7 +738,6 @@ impl SyntaxPublicationBuilder {
             self.admitted += block.len();
             self.blocks.push(block);
         }
-        *binding_slots = remaining;
         Ok(())
     }
 
@@ -1424,7 +825,6 @@ impl SyntaxPublicationBuilder {
             self.provider,
             (self.publication, self.source_revision, self.tree_revision),
             self.blocks,
-            self.limits,
             Some((held, &self.carried)),
         )
     }
@@ -1440,7 +840,6 @@ impl SyntaxPublicationBuilder {
             self.provider,
             (self.publication, self.source_revision, self.tree_revision),
             self.blocks,
-            self.limits,
             None,
         )
     }
@@ -1635,13 +1034,9 @@ mod tests {
                 SyntaxLimits::default(),
             )
             .expect("syntax document");
-        let mut builder = SyntaxPublicationBuilder::new(
-            publication(1),
-            source_revision(1),
-            tree_revision(1),
-            rift_provider::PublicationLimits::default(),
-        )
-        .expect("builder");
+        let mut builder =
+            SyntaxPublicationBuilder::new(publication(1), source_revision(1), tree_revision(1))
+                .expect("builder");
         builder.add_document(&document).expect("document");
         let publication = builder.build().expect("publication");
         let beacon = publication
@@ -1696,13 +1091,9 @@ mod tests {
                 SyntaxLimits::default(),
             )
             .expect("syntax document");
-        let mut builder = SyntaxPublicationBuilder::new(
-            publication(1),
-            source_revision(1),
-            tree_revision(1),
-            rift_provider::PublicationLimits::default(),
-        )
-        .expect("builder");
+        let mut builder =
+            SyntaxPublicationBuilder::new(publication(1), source_revision(1), tree_revision(1))
+                .expect("builder");
         builder.add_document(&document).expect("document");
         let publication = builder.build().expect("distinct keys publish");
         let keys = publication
@@ -1767,13 +1158,9 @@ mod tests {
                 alias("Task", "facade"),
                 alias("Task", "again"),
             ]);
-        let mut builder = SyntaxPublicationBuilder::new(
-            publication(1),
-            source_revision(1),
-            tree_revision(1),
-            rift_provider::PublicationLimits::default(),
-        )
-        .expect("builder");
+        let mut builder =
+            SyntaxPublicationBuilder::new(publication(1), source_revision(1), tree_revision(1))
+                .expect("builder");
         builder
             .add_document_placed(&document, &placement)
             .expect("document");
@@ -1822,13 +1209,9 @@ mod tests {
                 SyntaxLimits::default(),
             )
             .expect("syntax document");
-        let mut builder = SyntaxPublicationBuilder::new(
-            publication(1),
-            source_revision(1),
-            tree_revision(1),
-            rift_provider::PublicationLimits::new(1, 1, 1).expect("limits"),
-        )
-        .expect("builder");
+        let mut builder =
+            SyntaxPublicationBuilder::new(publication(1), source_revision(1), tree_revision(1))
+                .expect("builder");
         builder.add_document(&document).expect("document");
         let publication = builder.build().expect("publication");
         assert_eq!(publication.contributions().len(), 1);
@@ -1860,13 +1243,9 @@ mod tests {
             "fixture has documentation"
         );
 
-        let mut builder = SyntaxPublicationBuilder::new(
-            publication(1),
-            source_revision(1),
-            tree_revision(1),
-            rift_provider::PublicationLimits::new(1, 1, 1).expect("limits"),
-        )
-        .expect("builder");
+        let mut builder =
+            SyntaxPublicationBuilder::new(publication(1), source_revision(1), tree_revision(1))
+                .expect("builder");
         builder.add_document(&document).expect("document");
         let publication = builder.build().expect("publication");
         let facts = publication.contributions()[0]
@@ -1897,14 +1276,9 @@ mod tests {
         let document = provider
             .analyze(source, SyntaxLimits::default())
             .expect("empty module");
-        let limits = rift_provider::PublicationLimits::new(1, 1, 1).expect("limits");
-        let mut builder = SyntaxPublicationBuilder::new(
-            publication(1),
-            source_revision(1),
-            tree_revision(1),
-            limits,
-        )
-        .expect("builder");
+        let mut builder =
+            SyntaxPublicationBuilder::new(publication(1), source_revision(1), tree_revision(1))
+                .expect("builder");
         builder
             .add_document(&document)
             .expect("empty module source");
@@ -1956,13 +1330,9 @@ mod tests {
         .expect("origin");
         let unit = SourceUnitId::for_package(&package, &path).expect("unit");
         let placement = DocumentPlacement::new(origin, unit, "cargo/tokio@1.53.1/src/lib.rs");
-        let mut builder = SyntaxPublicationBuilder::new(
-            publication(1),
-            source_revision(1),
-            tree_revision(1),
-            rift_provider::PublicationLimits::default(),
-        )
-        .expect("builder");
+        let mut builder =
+            SyntaxPublicationBuilder::new(publication(1), source_revision(1), tree_revision(1))
+                .expect("builder");
         builder
             .add_document_placed(&document, &placement)
             .expect("document");

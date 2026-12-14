@@ -24,7 +24,7 @@ pub use rift_analysis::IndexedFile;
 use rift_analysis::documentation::{DocumentationCollection, DocumentationLayer};
 use rift_core::constants::{
     VCS_IGNORE_FILE, WORKSPACE_BYTES_MAX_DEFAULT, WORKSPACE_CONFIGURATION_FILE,
-    WORKSPACE_DECLARATIONS_MAX_DEFAULT, WORKSPACE_FILES_MAX_DEFAULT, WORKSPACE_IGNORED_DIRECTORIES,
+    WORKSPACE_FILES_MAX_DEFAULT, WORKSPACE_IGNORED_DIRECTORIES,
 };
 use rift_core::{
     CompositionId, FileIdentity, FileStat, LanguageFileSelections, PortableSymbolFacts,
@@ -37,9 +37,7 @@ use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::Language;
 use rift_protocol::search::FORCE_INCLUDE_FIELD;
-use rift_protocol::source::{
-    SOURCE_DECLARATIONS_FIELD, SOURCE_FILES_FIELD, SOURCE_WORKSPACE_SIZE_FIELD,
-};
+use rift_protocol::source::{SOURCE_FILES_FIELD, SOURCE_WORKSPACE_SIZE_FIELD};
 use rift_provider::{
     AssembledSymbol, Component, CompositionBuilder, NormalizedGraph, ProviderComposition,
 };
@@ -89,7 +87,6 @@ pub struct WorkspaceIndexLimits {
     files_max: usize,
     file_bytes_max: usize,
     workspace_bytes_max: usize,
-    declarations_max: usize,
     edges_max: usize,
     directory_depth_max: usize,
     results_max: usize,
@@ -101,10 +98,6 @@ pub struct WorkspaceIndexLimits {
 
 impl WorkspaceIndexLimits {
     /// Constructs positive direct-workspace bounds.
-    ///
-    /// The declaration bound is [`WORKSPACE_DECLARATIONS_MAX_DEFAULT`]; the `[source]`
-    /// table replaces it through [`Self::with_workspace_bounds`], beside the two bounds
-    /// it owns.
     ///
     /// # Errors
     ///
@@ -120,7 +113,6 @@ impl WorkspaceIndexLimits {
             files_max,
             file_bytes_max,
             workspace_bytes_max,
-            declarations_max: WORKSPACE_DECLARATIONS_MAX_DEFAULT,
             edges_max: usize::try_from(rift_protocol::source::SOURCE_EDGES_DEFAULT)
                 .unwrap_or(usize::MAX),
             directory_depth_max,
@@ -151,12 +143,11 @@ impl WorkspaceIndexLimits {
         Ok(self)
     }
 
-    const fn bounds(self) -> [usize; 9] {
+    const fn bounds(self) -> [usize; 8] {
         [
             self.files_max,
             self.file_bytes_max,
             self.workspace_bytes_max,
-            self.declarations_max,
             self.edges_max,
             self.directory_depth_max,
             self.results_max,
@@ -166,21 +157,19 @@ impl WorkspaceIndexLimits {
     }
 
     /// The same per-file, depth, and result bounds under the `[source]` table's own
-    /// `files`, `workspace_size`, and `declarations`.
+    /// `files` and `workspace_size`.
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when any of the three bounds is zero.
+    /// Returns [`RiftError`] when either bound is zero.
     pub fn with_workspace_bounds(
         self,
         files_max: usize,
         workspace_bytes_max: usize,
-        declarations_max: usize,
     ) -> Result<Self, RiftError> {
         Self {
             files_max,
             workspace_bytes_max,
-            declarations_max,
             ..self
         }
         .validated()
@@ -273,12 +262,6 @@ impl WorkspaceIndexLimits {
     #[must_use]
     pub const fn files_max(self) -> usize {
         self.files_max
-    }
-
-    /// Returns maximum declarations the publication this index builds holds together.
-    #[must_use]
-    pub const fn declarations_max(self) -> usize {
-        self.declarations_max
     }
 
     /// Returns maximum edges held by the adjacency index.
@@ -382,7 +365,6 @@ impl Default for WorkspaceIndexLimits {
             files_max: WORKSPACE_FILES_MAX_DEFAULT,
             file_bytes_max: registry::file_bytes_max_default(),
             workspace_bytes_max: WORKSPACE_BYTES_MAX_DEFAULT,
-            declarations_max: WORKSPACE_DECLARATIONS_MAX_DEFAULT,
             edges_max: usize::try_from(rift_protocol::source::SOURCE_EDGES_DEFAULT)
                 .unwrap_or(usize::MAX),
             directory_depth_max: usize::try_from(
@@ -1223,8 +1205,6 @@ pub enum WorkspaceIndexWarning {
         /// The Contribution field the refusal names.
         error: Arc<RiftError>,
     },
-    /// The workspace publication was full before this file's declarations were offered.
-    DeclarationsBeyondBound(ProjectPath),
 }
 
 impl PartialEq for WorkspaceIndexWarning {
@@ -1287,10 +1267,7 @@ impl PartialEq for WorkspaceIndexWarning {
                     error: right_error,
                 },
             ) => left_path == right_path && same_error(left_error, right_error),
-            (Self::BinarySource(left), Self::BinarySource(right))
-            | (Self::DeclarationsBeyondBound(left), Self::DeclarationsBeyondBound(right)) => {
-                left == right
-            }
+            (Self::BinarySource(left), Self::BinarySource(right)) => left == right,
             _ => false,
         }
     }
@@ -3251,17 +3228,15 @@ impl WorkspaceIndexWarning {
         !matches!(self, Self::FrameworkContextUnresolved { .. })
     }
 
-    /// Whether a bound left the file's declarations out: the file's byte size, a syntax
-    /// provider bound, or the workspace's declaration bound. Such a file is outside the
+    /// Whether a bound left the file's declarations out: the file's byte size or a syntax
+    /// provider bound. Such a file is outside the
     /// indexed set, as a file the source policy excludes is, so it neither makes an
     /// inventory partial nor reaches an answer; the build names it in the log instead.
     #[must_use]
     pub const fn is_left_out_by_bound(&self) -> bool {
         matches!(
             self,
-            Self::FileTooLarge { .. }
-                | Self::SyntaxTooLarge { .. }
-                | Self::DeclarationsBeyondBound(_)
+            Self::FileTooLarge { .. } | Self::SyntaxTooLarge { .. }
         )
     }
 
@@ -3296,8 +3271,7 @@ impl WorkspaceIndexWarning {
             | Self::BinarySource(path)
             | Self::FileTooLarge { path, .. }
             | Self::SyntaxTooLarge { path, .. }
-            | Self::Contribution { path, .. }
-            | Self::DeclarationsBeyondBound(path) => path,
+            | Self::Contribution { path, .. } => path,
         }
     }
 
@@ -3312,11 +3286,6 @@ impl WorkspaceIndexWarning {
             Self::FileTooLarge { error, .. }
             | Self::SyntaxTooLarge { error, .. }
             | Self::Contribution { error, .. } => error.detail(),
-            Self::DeclarationsBeyondBound(_) => {
-                format!(
-                    "stands past the declarations the index holds ({SOURCE_DECLARATIONS_FIELD})"
-                )
-            }
         }
     }
 }
@@ -6747,7 +6716,6 @@ struct BuiltContents {
 enum ProjectSemanticsAdmission {
     Built(Box<BuiltSemantics>),
     Omitted {
-        beyond_declaration_bound: Vec<ProjectPath>,
         refused_contributions: Vec<(ProjectPath, RiftError)>,
     },
 }
@@ -6776,7 +6744,6 @@ fn captured_project_semantics(
             {
                 WorkspaceSemantics::build_project_facts_with_edges(
                     std::iter::empty(),
-                    limits.declarations_max(),
                     limits.edges_max(),
                     revision,
                     previous.map(WorkspaceSemantics::graph),
@@ -6819,16 +6786,11 @@ fn captured_project_semantics(
     )?
     .with_build_paths(&contents.build_paths)?;
     let mut prepared = WorkspaceSemantics::prepare_captured_project_facts_after(
-        input,
-        &documents,
-        limits.declarations_max(),
-        revision,
-        previous,
+        input, &documents, revision, previous,
     )?;
     check_cancelled(cancelled)?;
     if !prepared.admitted_all() {
         return Ok(ProjectSemanticsAdmission::Omitted {
-            beyond_declaration_bound: prepared.beyond_declaration_bound().to_vec(),
             refused_contributions: prepared.take_refused_contributions(),
         });
     }
@@ -7028,18 +6990,12 @@ fn built_contents_with_owner(
                 );
                 match built {
                     Ok(ProjectSemanticsAdmission::Omitted {
-                        beyond_declaration_bound,
                         refused_contributions,
                     }) => {
                         passes = passes.saturating_add(1);
                         leave_out_refused_contributions(
                             &mut contents,
                             refused_contributions,
-                            passes < passes_max,
-                        )?;
-                        leave_out_beyond_declaration_bound(
-                            &mut contents,
-                            &beyond_declaration_bound,
                             passes < passes_max,
                         )?;
                     }
@@ -7108,32 +7064,6 @@ fn leave_out_refused_contributions(
             error: Arc::new(error.with(ctx::operation("index.build"))),
         };
         if !within_passes || !contents.leave_out_held(&path, warning) {
-            return errors::index::workspace_provider()
-                .path(Path::new(path.as_str()))
-                .fail();
-        }
-    }
-    Ok(())
-}
-
-/// Leaves every document the declaration bound had no room for out of `contents`.
-///
-/// Each one keeps its digests, as every left-out file does, so the next capture of the
-/// tree still compares against what this build read. One pass removes every named
-/// document, so the pass after it publishes.
-///
-/// # Errors
-///
-/// Returns [`RiftError`] when the pass budget is spent or a named document is
-/// not held, either of which means the removal cannot make progress.
-fn leave_out_beyond_declaration_bound(
-    contents: &mut IndexContents,
-    beyond: &[ProjectPath],
-    within_passes: bool,
-) -> Result<(), RiftError> {
-    for path in beyond {
-        let warning = WorkspaceIndexWarning::DeclarationsBeyondBound(path.clone());
-        if !within_passes || !contents.leave_out_held(path, warning) {
             return errors::index::workspace_provider()
                 .path(Path::new(path.as_str()))
                 .fail();
@@ -9752,7 +9682,6 @@ mod tests {
             | WorkspaceIndexWarning::SyntaxTooLarge { path, error }
             | WorkspaceIndexWarning::Contribution { path, error } => (path, error),
             WorkspaceIndexWarning::BinarySource(_)
-            | WorkspaceIndexWarning::DeclarationsBeyondBound(_)
             | WorkspaceIndexWarning::FrameworkContextUnresolved { .. } => return false,
         };
         warning_path == path
@@ -10795,11 +10724,7 @@ mod tests {
         preparation.root = previous.root.clone();
 
         preparation.limits = limits
-            .with_workspace_bounds(
-                limits.files_max() - 1,
-                limits.workspace_bytes_max(),
-                limits.declarations_max(),
-            )
+            .with_workspace_bounds(limits.files_max() - 1, limits.workspace_bytes_max())
             .expect("changed bounds");
         assert!(
             !preparation.accepts_previous(&previous),
@@ -10894,11 +10819,7 @@ mod tests {
     fn workspace_byte_bound_refusal_keeps_previous_count() {
         let directory = tempfile::tempdir().expect("temporary workspace");
         let limits = WorkspaceIndexLimits::default()
-            .with_workspace_bounds(
-                WorkspaceIndexLimits::default().files_max(),
-                4,
-                WorkspaceIndexLimits::default().declarations_max(),
-            )
+            .with_workspace_bounds(WorkspaceIndexLimits::default().files_max(), 4)
             .expect("positive bounds");
         let path = directory.path().join("file.txt");
         let mut workspace_bytes = 3;
@@ -10965,118 +10886,6 @@ mod tests {
     }
 
     #[test]
-    fn preparation_rebuild_retains_bytes_for_declaration_bound_files()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let directory = tempfile::tempdir()?;
-        let root = directory.path();
-        let first = b"pub fn alpha() {}\npub fn bravo() {}\n";
-        let later = b"version = 3\n";
-        let replacement = b"pub fn delta() {}\npub fn gamma() {}\npub fn epsilon() {}\n";
-        fs::write(root.join("a.rs"), first)?;
-        fs::write(root.join("Cargo.lock"), later)?;
-        let limits = WorkspaceIndexLimits::default().with_workspace_bounds(
-            WorkspaceIndexLimits::default().files_max(),
-            replacement.len() + later.len() - 1,
-            1,
-        )?;
-        let mut preparation = WorkspaceIndexPreparation::new(
-            root,
-            limits,
-            &TextFileInclusion::default(),
-            &LanguageFileSelections::default(),
-        )?;
-        assert_eq!(
-            preparation.discover(&SourceVisibility::default(), &|| false)?,
-            2
-        );
-
-        let partial = preparation.advance_to(1, &|| false)?;
-        let first_path = ProjectPath::new("a.rs")?;
-        assert!(partial.file(&first_path).is_none());
-        assert!(matches!(
-            partial
-                .warnings()
-                .iter()
-                .find(|warning| warning.path() == &first_path),
-            Some(WorkspaceIndexWarning::DeclarationsBeyondBound(_))
-        ));
-        let (before, last) =
-            preparation.capture_prepared_paths(&partial, &LastCapture::default(), &|| false)?;
-        assert!(before.is_current());
-
-        fs::write(root.join("a.rs"), replacement)?;
-        let cold_error = WorkspaceIndex::build(
-            root,
-            limits,
-            &SourceVisibility::default(),
-            &TextFileInclusion::default(),
-        )
-        .expect_err("cold indexing must count declaration-refused source bytes");
-        assert_eq!(
-            cold_error.slug(),
-            errors::index::workspace_workspace_too_large::SLUG
-        );
-        let (captured, _) = preparation.capture_prepared_paths(&partial, &last, &|| false)?;
-        let changes = captured.into_changes();
-        assert_eq!(changes.len(), 1);
-        let rebuilt = partial.rebuilt_cancellable(&changes, &|| false)?;
-        preparation.retain_rebuilt_snapshot(&rebuilt);
-
-        let error = preparation
-            .advance_to(2, &|| false)
-            .expect_err("later lockfile must exceed bound after counted earlier source");
-        assert_eq!(
-            error.slug(),
-            errors::index::workspace_workspace_too_large::SLUG
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn preparation_rebuild_releases_bytes_for_a_deleted_declaration_bound_file()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let directory = tempfile::tempdir()?;
-        let root = directory.path();
-        let first = b"pub fn alpha() {}\npub fn bravo() {}\n";
-        let later = b"version = 3\n";
-        fs::write(root.join("a.rs"), first)?;
-        fs::write(root.join("Cargo.lock"), later)?;
-        let limits = WorkspaceIndexLimits::default().with_workspace_bounds(
-            WorkspaceIndexLimits::default().files_max(),
-            first.len() + later.len() - 1,
-            1,
-        )?;
-        let mut preparation = WorkspaceIndexPreparation::new(
-            root,
-            limits,
-            &TextFileInclusion::default(),
-            &LanguageFileSelections::default(),
-        )?;
-        assert_eq!(
-            preparation.discover(&SourceVisibility::default(), &|| false)?,
-            2
-        );
-        let partial = preparation.advance_to(1, &|| false)?;
-        let first_path = ProjectPath::new("a.rs")?;
-        assert!(partial.file(&first_path).is_none());
-
-        fs::remove_file(root.join("a.rs"))?;
-        let changes =
-            PathChanges::resolve([(first_path.clone(), None)], |path| partial.record(path));
-        let rebuilt = partial.rebuilt_cancellable(&changes, &|| false)?;
-        preparation.retain_rebuilt_snapshot(&rebuilt);
-        let complete = preparation.advance_to(2, &|| false)?;
-        let fresh = WorkspaceIndex::build(
-            root,
-            limits,
-            &SourceVisibility::default(),
-            &TextFileInclusion::default(),
-        )?;
-        assert_eq!(complete.held_bytes(), fresh.held_bytes());
-        Ok(())
-    }
-
-    #[test]
     fn rebuilt_counts_a_retained_lockfile_with_a_growing_refused_source()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
@@ -11089,7 +10898,6 @@ mod tests {
         let limits = WorkspaceIndexLimits::default().with_workspace_bounds(
             WorkspaceIndexLimits::default().files_max(),
             first.len() + later.len(),
-            1,
         )?;
         let previous = WorkspaceIndex::build(
             root,
@@ -11126,49 +10934,6 @@ mod tests {
             rebuilt_error.slug(),
             errors::index::workspace_workspace_too_large::SLUG
         );
-        Ok(())
-    }
-
-    #[test]
-    fn rebuilt_recounts_a_shrinking_refused_source() -> Result<(), Box<dyn std::error::Error>> {
-        let directory = tempfile::tempdir()?;
-        let root = directory.path();
-        let first = b"pub fn alpha() {}\npub fn bravo() {}\n";
-        let later = b"version = 3\n";
-        let replacement = b"pub fn kept() {}\n";
-        fs::write(root.join("a.rs"), first)?;
-        fs::write(root.join("Cargo.lock"), later)?;
-        let limits = WorkspaceIndexLimits::default().with_workspace_bounds(
-            WorkspaceIndexLimits::default().files_max(),
-            first.len() + later.len(),
-            1,
-        )?;
-        let previous = WorkspaceIndex::build(
-            root,
-            limits,
-            &SourceVisibility::default(),
-            &TextFileInclusion::default(),
-        )?;
-        let source_path = ProjectPath::new("a.rs")?;
-        assert!(previous.file(&source_path).is_none());
-        fs::write(root.join("a.rs"), replacement)?;
-        let changes = PathChanges::resolve(
-            [(
-                source_path.clone(),
-                Some(FileRecord::Identity(FileDigest::of(replacement))),
-            )],
-            |path| previous.record(path),
-        );
-        let rebuilt = previous.rebuilt_cancellable(&changes, &|| false)?;
-        let cold = WorkspaceIndex::build(
-            root,
-            limits,
-            &SourceVisibility::default(),
-            &TextFileInclusion::default(),
-        )?;
-        assert!(rebuilt.file(&source_path).is_some());
-        assert_eq!(rebuilt.held_bytes(), cold.held_bytes());
-        assert_eq!(counted_bytes(&rebuilt), replacement.len() + later.len());
         Ok(())
     }
 
@@ -13225,19 +12990,13 @@ mod tests {
         )
         .build()
         .expect("current anchored contribution");
-        let limits = rift_provider::PublicationLimits::new(1, 1, 1).expect("fixture bounds");
         let publication = rift_provider::ProviderPublication::new(
             key.reference().provider().clone(),
             key.publication(),
             vec![anchored],
-            limits,
         )
         .expect("current publication");
-        let publications = Arc::new(
-            rift_provider::PublicationSet::empty(limits)
-                .replaced(publication)
-                .expect("captured publication"),
-        );
+        let publications = Arc::new(rift_provider::PublicationSet::empty().replaced(publication));
         let anchored_graph = rift_provider::Normalizer::normalize(
             graph.index_revision(),
             graph.source_revision(),
@@ -15645,25 +15404,19 @@ mod tests {
     }
 
     #[test]
-    fn test_with_workspace_bounds_replaces_the_three_source_bounds_alone() {
+    fn test_with_workspace_bounds_replaces_the_two_source_bounds_alone() {
         let base = WorkspaceIndexLimits::new(8, 16, 1_024, 4, 32).expect("bounds");
-        assert_eq!(
-            base.declarations_max(),
-            WORKSPACE_DECLARATIONS_MAX_DEFAULT,
-            "a build states its declaration bound through the `[source]` table alone"
-        );
         let bounded = base
-            .with_workspace_bounds(2_000, 4_096, 64)
+            .with_workspace_bounds(2_000, 4_096)
             .expect("positive bounds");
         assert_eq!(bounded.files_max(), 2_000);
         assert_eq!(bounded.workspace_bytes_max(), 4_096);
-        assert_eq!(bounded.declarations_max(), 64);
         assert_eq!(bounded.file_bytes_max(), 16);
         assert_eq!(bounded.directory_depth_max(), 4);
         assert_eq!(bounded.results_max(), 32);
         for zero in [
-            base.with_workspace_bounds(0, 4_096, 64),
-            base.with_workspace_bounds(2_000, 4_096, 0),
+            base.with_workspace_bounds(0, 4_096),
+            base.with_workspace_bounds(2_000, 0),
         ] {
             let error = zero.expect_err("a zero bound refuses");
             assert_eq!(error.slug(), errors::index::workspace_zero_limit::SLUG);
@@ -15677,7 +15430,6 @@ mod tests {
         assert_eq!(bounded.directory_depth_max(), 2);
         assert_eq!(bounded.results_max(), 3);
         assert_eq!(bounded.files_max(), base.files_max());
-        assert_eq!(bounded.declarations_max(), base.declarations_max());
         for error in [base.with_read_bounds(0, 3), base.with_read_bounds(2, 0)] {
             assert_eq!(
                 error.expect_err("zero bound").slug(),
@@ -17416,115 +17168,6 @@ mod tests {
         );
     }
 
-    /// A workspace declaring more than the publication holds keeps the files that fit and
-    /// leaves the rest out, so a large workspace is served rather than refused. The
-    /// production bound is a million declarations, which no test tree reaches, so the build
-    /// takes the bound as a parameter and this case passes one it can cross.
-    #[test]
-    fn test_a_workspace_past_the_declaration_bound_publishes_what_fits() {
-        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
-            .capture("trace")
-            .install()
-            .expect("normalization records");
-        let root = tempfile::tempdir().expect("temporary directory");
-        let provider = registry::provider_for_extension("rs").expect("the rust provider");
-        let mut contents = IndexContents::default();
-        for name in ["a.rs", "b.rs", "c.rs"] {
-            let file = declaring_file(name, 3);
-            contents
-                .hold_source_file(
-                    file,
-                    &root.path().join(name),
-                    provider,
-                    SyntaxLimits::default(),
-                )
-                .expect("the catalog holds the file");
-        }
-        let built = built_contents(
-            root.path(),
-            contents.sorted(),
-            WorkspaceIndexLimits {
-                declarations_max: 4,
-                ..WorkspaceIndexLimits::default()
-            },
-            None,
-        )
-        .expect("the build publishes the files that fit");
-        assert_eq!(
-            built
-                .files
-                .keys()
-                .map(ProjectPath::as_str)
-                .collect::<Vec<_>>(),
-            ["a.rs"],
-            "the first file fits the bound and the pass stops at the next one"
-        );
-        assert_eq!(
-            built
-                .left_out
-                .keys()
-                .map(ProjectPath::as_str)
-                .collect::<Vec<_>>(),
-            ["b.rs", "c.rs"],
-            "every file past the bound keeps its digests as a left-out file"
-        );
-        let beyond = built
-            .warnings
-            .iter()
-            .filter(|warning| matches!(warning, WorkspaceIndexWarning::DeclarationsBeyondBound(_)))
-            .map(|warning| warning.path().as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(beyond, ["b.rs", "c.rs"]);
-        assert_eq!(
-            built.warnings[0].reason(),
-            "stands past the declarations the index holds (source.declarations)"
-        );
-        assert_eq!(
-            drain
-                .queued_records()
-                .iter()
-                .filter(|record| {
-                    record.operation() == "WorkspaceSemantics::build_project_facts"
-                })
-                .count(),
-            1,
-            "declaration admission must precede graph construction"
-        );
-    }
-
-    /// A workspace inside the bound leaves nothing out, so the bound never costs a file an
-    /// index that had room for it.
-    #[test]
-    fn test_a_workspace_within_the_declaration_bound_leaves_nothing_out() {
-        let root = tempfile::tempdir().expect("temporary directory");
-        let provider = registry::provider_for_extension("rs").expect("the rust provider");
-        let mut contents = IndexContents::default();
-        for name in ["a.rs", "b.rs"] {
-            let file = declaring_file(name, 3);
-            contents
-                .hold_source_file(
-                    file,
-                    &root.path().join(name),
-                    provider,
-                    SyntaxLimits::default(),
-                )
-                .expect("the catalog holds the file");
-        }
-        let built = built_contents(
-            root.path(),
-            contents.sorted(),
-            WorkspaceIndexLimits {
-                declarations_max: 6,
-                ..WorkspaceIndexLimits::default()
-            },
-            None,
-        )
-        .expect("the build publishes every file");
-        assert_eq!(built.files.len(), 2);
-        assert!(built.left_out.is_empty());
-        assert!(built.warnings.is_empty());
-    }
-
     #[test]
     fn exact_bound_python_names_keep_bounded_provider_keys_in_one_batch() {
         let root = tempfile::tempdir().expect("temporary workspace");
@@ -17556,10 +17199,7 @@ mod tests {
         let built = built_contents(
             root.path(),
             contents.sorted(),
-            WorkspaceIndexLimits {
-                declarations_max: 10,
-                ..WorkspaceIndexLimits::default()
-            },
+            WorkspaceIndexLimits::default(),
             None,
         )
         .expect("valid exact-bound names build together");
@@ -17614,39 +17254,6 @@ mod tests {
             ));
             assert!(binding.range().end() > binding.range().start());
         }
-    }
-
-    /// A semantics build the publication refuses fails the index build, naming the
-    /// operation and the workspace root. A zero declaration bound is the refusal here:
-    /// `WorkspaceIndexLimits` refuses one before any build, so only this entry passes it.
-    #[test]
-    fn a_refused_semantics_build_names_the_index_build_and_the_workspace() {
-        let root = tempfile::tempdir().expect("temporary workspace");
-        let error = built_contents(
-            root.path(),
-            IndexContents::default(),
-            WorkspaceIndexLimits {
-                declarations_max: 0,
-                ..WorkspaceIndexLimits::default()
-            },
-            None,
-        )
-        .err()
-        .expect("a zero declaration bound refuses the publication");
-        assert_eq!(error.slug(), errors::provider::publication_zero_limit::SLUG);
-        let context: Vec<(String, String)> = error
-            .context()
-            .map(|(key, value)| (key.to_string(), value.clone()))
-            .collect();
-        let workspace = root.path().display().to_string();
-        assert!(
-            context.contains(&("operation".to_owned(), "index.build".to_owned())),
-            "{context:?}"
-        );
-        assert!(
-            context.contains(&("workspace".to_owned(), workspace)),
-            "{context:?}"
-        );
     }
 
     #[test]

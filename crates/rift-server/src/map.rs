@@ -369,7 +369,7 @@ mod tests {
     use rift_protocol::read::ProjectPath;
     use rift_provider::{
         NormalizedGraph, NormalizedReference, NormalizedTarget, Normalizer, ProviderPublication,
-        PublicationLimits, PublicationSet,
+        PublicationSet,
     };
     use tempfile::TempDir;
 
@@ -555,14 +555,9 @@ mod tests {
         let mut contributions = declared_contributions(definitions)?;
         contributions.extend(fact_less_contributions(fact_less)?);
         contributions.extend(reference_contributions(references)?);
-        let publication = ProviderPublication::new(
-            syntax_provider()?,
-            ProviderRevision::new(1)?,
-            contributions,
-            PublicationLimits::default(),
-        )?;
-        let publications =
-            Arc::new(PublicationSet::empty(PublicationLimits::default()).replaced(publication)?);
+        let publication =
+            ProviderPublication::new(syntax_provider()?, ProviderRevision::new(1)?, contributions)?;
+        let publications = Arc::new(PublicationSet::empty().replaced(publication));
         Ok(Normalizer::normalize(
             IndexRevision::new(1)?,
             SourceRevision::new(1)?,

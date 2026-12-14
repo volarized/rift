@@ -760,7 +760,7 @@ mod tests {
     use rift_protocol::identity::SymbolFqdn;
 
     use super::{AssemblySources, PresentationField, SymbolAssembler};
-    use crate::{Normalizer, ProviderPublication, PublicationLimits, PublicationSet};
+    use crate::{Normalizer, ProviderPublication, PublicationSet};
 
     fn provider(value: &str) -> ProviderId {
         ProviderId::new(value).expect("provider")
@@ -859,25 +859,19 @@ mod tests {
         .namespaced(lsp.namespaced().clone())
         .build()
         .expect("lsp contribution");
-        let limits = PublicationLimits::default();
         let syntax = ProviderPublication::new(
             provider("syntax"),
             ProviderRevision::new(1).expect("revision"),
             vec![syntax],
-            limits,
         )
         .expect("syntax publication");
         let lsp = ProviderPublication::new(
             provider("lsp"),
             ProviderRevision::new(1).expect("revision"),
             vec![lsp],
-            limits,
         )
         .expect("lsp publication");
-        let set = PublicationSet::empty(limits)
-            .replaced(lsp)
-            .and_then(|set| set.replaced(syntax))
-            .expect("publications");
+        let set = PublicationSet::empty().replaced(lsp).replaced(syntax);
         Normalizer::normalize(
             IndexRevision::new(1).expect("index"),
             SourceRevision::new(1).expect("source"),
@@ -951,7 +945,6 @@ mod tests {
 
     /// A graph whose Contributions supply references and edges, several per record.
     fn linked_graph() -> crate::NormalizedGraph {
-        let limits = PublicationLimits::default();
         let linked = |symbol: &str, name: &str, targets: &[&str]| {
             let plain = contribution(
                 "syntax",
@@ -1007,12 +1000,9 @@ mod tests {
                 linked("syntax-gamma", "Gamma", &[]),
                 linked("syntax-delta", "Delta", &["syntax-alpha", "syntax-beta"]),
             ],
-            limits,
         )
         .expect("syntax publication");
-        let set = PublicationSet::empty(limits)
-            .replaced(syntax)
-            .expect("publications");
+        let set = PublicationSet::empty().replaced(syntax);
         Normalizer::normalize(
             IndexRevision::new(1).expect("index"),
             SourceRevision::new(1).expect("source"),
@@ -1252,12 +1242,9 @@ mod tests {
                 ),
                 declaration("other", ("function", "task"), other, None, Some("pub")),
             ],
-            PublicationLimits::default(),
         )
         .expect("publication");
-        let set = PublicationSet::empty(PublicationLimits::default())
-            .replaced(publication)
-            .expect("set");
+        let set = PublicationSet::empty().replaced(publication);
         let graph = Normalizer::normalize(
             IndexRevision::new(1).expect("index"),
             SourceRevision::new(1).expect("source"),
@@ -1397,19 +1384,13 @@ mod tests {
         .namespaced(namespaced.clone())
         .build()
         .expect("namespaced fact");
-        let limits = PublicationLimits::default();
         let publication = ProviderPublication::new(
             provider("git"),
             ProviderRevision::new(1).expect("revision"),
             vec![fact],
-            limits,
         )
         .expect("publication");
-        let set = Arc::new(
-            PublicationSet::empty(limits)
-                .replaced(publication)
-                .expect("publication set"),
-        );
+        let set = Arc::new(PublicationSet::empty().replaced(publication));
         let graph = Normalizer::normalize(
             IndexRevision::new(1).expect("index"),
             SourceRevision::new(1).expect("source"),

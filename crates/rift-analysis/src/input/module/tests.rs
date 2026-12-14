@@ -146,43 +146,6 @@ fn local_context_does_not_change_released_owner_admission() {
 }
 
 #[test]
-fn local_capture_uses_source_count_without_package_publication_capacity() {
-    let owner = SymbolNamespace::Local;
-    let language = Language::from_identity_segment("rust").expect("Rust language");
-    let path = ProjectPath::new("src/lib.rs").expect("source path");
-    let metadata_path = ProjectPath::new("Cargo.toml").expect("metadata path");
-    let files = [PackageSource::new(&path, "pub fn start() {}")];
-    let metadata = [PackageSource::new(
-        &metadata_path,
-        "[package]\nname='beacon'",
-    )];
-    let limits = ExactPackageLimits::new(2, 128)
-        .with_publication(rift_protocol::configuration::PackageConfiguration {
-            units: 1,
-            ..rift_protocol::configuration::PackageConfiguration::default()
-        })
-        .expect("package publication limit");
-    assert!(
-        ModulePlacementInput::project(&owner, &language, &files, &metadata, &[], limits).is_ok()
-    );
-    let package = rift_protocol::read::PackageIdentity {
-        manager: "cargo".to_owned(),
-        registry: "crates.io".to_owned(),
-        name: "beacon".to_owned(),
-        version: "1.0.0".to_owned(),
-    };
-    let package_owner = package.namespace().expect("released package owner");
-    let origin = ContributionOrigin::new(
-        Some(SourceLocation::Dependency { package }),
-        SourceKind::Authored,
-    )
-    .expect("released origin");
-    let released = ExactPackageInput::new(&package_owner, &language, &origin, &files, limits)
-        .expect("one source fits publication bound");
-    assert!(released.with_framework_context(&metadata, &[]).is_err());
-}
-
-#[test]
 fn module_observations_preserve_separate_conditions_and_reused_declarations() {
     let owner = SymbolNamespace::Local;
     let language = Language::from_identity_segment("javascript").expect("JavaScript language");

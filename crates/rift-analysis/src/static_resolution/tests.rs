@@ -1907,7 +1907,6 @@ fn resolution_with_contents(
             &mut namespaces,
             &selected,
             &placements,
-            1024,
             None,
             || panic!("invalid fixture export"),
         )
@@ -1919,7 +1918,7 @@ fn resolution_with_contents(
                 .with_aliases(aliases.remove(placed.path.as_str()).unwrap_or_default());
         }
     }
-    let semantics = WorkspaceSemantics::build_facts_placed(&placed, 1024, 7, None)
+    let semantics = WorkspaceSemantics::build_facts_placed(&placed, 7, None)
         .expect("fixture graph")
         .semantics;
     let documents = placed
@@ -3429,7 +3428,7 @@ fn captured_static_replay_rechecks_targets_in_the_new_provider_revision() {
                     }
                 })
                 .collect::<Vec<_>>();
-            let graph = WorkspaceSemantics::build_facts_placed(&placed, 1024, 8, None)
+            let graph = WorkspaceSemantics::build_facts_placed(&placed, 8, None)
                 .expect("new provider")
                 .semantics;
             let mut warm = super::resolve_reusing(
@@ -3491,7 +3490,7 @@ fn captured_replay_uses_only_exact_carried_graph_witnesses() {
                     .collect::<Vec<_>>()
             };
             let graph = |revision, prior, without_leaf| {
-                WorkspaceSemantics::build_facts_placed(&placed(without_leaf), 1024, revision, prior)
+                WorkspaceSemantics::build_facts_placed(&placed(without_leaf), revision, prior)
                     .expect("normalized graph")
                     .semantics
             };
@@ -3567,7 +3566,7 @@ fn small_graph_changes_keep_primary_admission_without_reusing_stale_files() {
             let mut last = StaticResolution::default();
             for had_leaf in [true, false] {
                 let prior_graph =
-                    WorkspaceSemantics::build_facts_placed(&placed(had_leaf), 1024, 7, None)
+                    WorkspaceSemantics::build_facts_placed(&placed(had_leaf), 7, None)
                         .expect("previous graph")
                         .semantics;
                 let mut prior = super::resolve_reusing(
@@ -3586,7 +3585,6 @@ fn small_graph_changes_keep_primary_admission_without_reusing_stale_files() {
 
                 let next = WorkspaceSemantics::build_facts_placed(
                     &placed(!had_leaf),
-                    1024,
                     8,
                     Some(prior_graph.graph()),
                 )
@@ -7091,7 +7089,6 @@ fn captured_ordinals_preserve_overloads_appended_aliases_and_negative_probes() {
                 facts: &facts,
                 placement: placement.clone(),
             }],
-            1024,
             7,
             None,
         )

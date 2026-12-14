@@ -57,33 +57,9 @@ error_namespace! {
         },
     }
 
-    publication_contribution_limit {
-        message = "total contribution count exceeds its configured limit",
-        action = "reduce total contributions to configured limit and retry",
-        fields = {
-            field: required(string),
-        },
-    }
-
     publication_duplicate_symbol {
         message = "provider publication repeats a provider symbol",
         action = "publish each provider symbol once and retry",
-        fields = {
-            field: required(string),
-        },
-    }
-
-    publication_provider_contribution_limit {
-        message = "provider contribution count exceeds its configured limit",
-        action = "reduce provider contributions to configured limit and retry",
-        fields = {
-            field: required(string),
-        },
-    }
-
-    publication_provider_limit {
-        message = "provider publication count exceeds its configured limit",
-        action = "reduce provider publications to configured limit and retry",
         fields = {
             field: required(string),
         },
@@ -113,11 +89,4 @@ error_namespace! {
         },
     }
 
-    publication_zero_limit {
-        message = "provider publication limit is zero",
-        action = "set each provider publication limit above zero and retry",
-        fields = {
-            field: required(string),
-        },
-    }
 }

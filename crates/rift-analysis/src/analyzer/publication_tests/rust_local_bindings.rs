@@ -1,8 +1,7 @@
 //! Physical Rust let bindings and reads kept in their lexical scopes.
 
 use rift_core::ProjectPath;
-use rift_protocol::configuration::PackageConfiguration;
-use rift_protocol::index::{PackageAnalysisWarning, PackagePublication, PackageSymbol};
+use rift_protocol::index::{PackagePublication, PackageSymbol};
 use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_syntax::ShippedLanguage;
 
@@ -1073,63 +1072,6 @@ fn package_rust_let_does_not_reserve_identity_for_an_inactive_earlier_binding() 
 }
 
 #[test]
-fn package_rust_let_does_not_displace_older_declarations_or_edges() {
-    let source = format!(
-        "pub fn leaf() {{}}\npub fn choose() -> u16 {{ {} let local = 3; local }}\n",
-        "leaf(); ".repeat(128),
-    );
-    let limits = || ExactPackageLimits::new(2, 1 << 20);
-    let full = analyze(&source);
-    let local = declaration_at(&full, &source, "local = 3;").symbol.clone();
-    let declarations = full
-        .declarations
-        .iter()
-        .filter(|row| row.symbol != local && row.symbol.as_str() != ROOT)
-        .cloned()
-        .collect::<Vec<_>>();
-    let edges = full
-        .edges
-        .iter()
-        .filter(|row| row.to != local && row.from != local && row.from.as_str() != ROOT)
-        .cloned()
-        .collect::<Vec<_>>();
-    assert_eq!(edges.len(), 128);
-    let no_declaration_room = analyze_with_limits(
-        &source,
-        limits().with_declarations(2).expect("primary bound"),
-    );
-    assert_eq!(no_declaration_room.declarations, declarations);
-    assert_eq!(no_declaration_room.edges, edges);
-    assert!(no_declaration_room.warnings.iter().any(|warning| matches!(
-        warning,
-        PackageAnalysisWarning::PublicationTruncated { collection, .. }
-            if collection == "local_declarations"
-    )));
-    let no_publication_room = analyze_with_limits(
-        &source,
-        limits()
-            .with_publication(PackageConfiguration {
-                symbols: 2,
-                ..PackageConfiguration::default()
-            })
-            .expect("primary publication bound"),
-    );
-    assert_eq!(no_publication_room.declarations, declarations);
-    assert_eq!(no_publication_room.edges, edges);
-    let no_edge_room = analyze_with_limits(
-        &source,
-        limits().with_edges(edges.len()).expect("primary edge cap"),
-    );
-    assert_eq!(no_edge_room.declarations, full.declarations);
-    assert_eq!(no_edge_room.edges, edges);
-    assert!(no_edge_room.warnings.iter().any(|warning| matches!(
-        warning,
-        PackageAnalysisWarning::PublicationTruncated { collection, .. }
-            if collection == "edges"
-    )));
-}
-
-#[test]
 fn package_rust_let_keeps_exact_primary_retained_source_budget() {
     let source = "pub fn leaf() {}\npub fn choose() -> u16 { leaf(); let local = 3; local }\n";
     let record = 64;
@@ -1138,12 +1080,7 @@ fn package_rust_let_keeps_exact_primary_retained_source_budget() {
             .with_retained_source_bytes(record, total)
             .expect("retained source bound")
     };
-    let primary = analyze_with_limits(
-        source,
-        limits(u64::MAX)
-            .with_declarations(2)
-            .expect("two functions"),
-    );
+    let primary = analyze_with_limits(source, limits(u64::MAX));
     let bytes = primary
         .units
         .iter()
@@ -1228,29 +1165,6 @@ fn package_rust_parameter_shadowing_keeps_the_initializer_and_call_owner() {
             && row.from.as_str().ends_with("#choose")
             && row.to.as_str().ends_with("#leaf")
     }));
-}
-
-#[test]
-fn package_rust_parameter_leaves_the_existing_let_slot_available() {
-    let source = "pub fn choose(parameter: u16) -> u16 { let local = parameter; local }";
-    let limits = ExactPackageLimits::new(2, 1 << 20)
-        .with_declarations(2)
-        .expect("room for the function and its earlier local");
-    let result = analyze_with_limits(source, limits);
-    let local = declaration_at(&result, source, "local = parameter;");
-    let parameter = position(source, "parameter: u16");
-    assert!(
-        result
-            .declarations
-            .iter()
-            .all(|row| row.range.start != parameter)
-    );
-    assert!(
-        result
-            .edges
-            .iter()
-            .any(|row| { row.kinds == [EdgeKind::Reads] && row.to == local.symbol })
-    );
 }
 
 #[test]
@@ -1344,56 +1258,6 @@ impl Counter {
                 && edge.to.as_str().ends_with("#Counter/current")
         }));
     }
-}
-
-#[test]
-fn package_rust_receiver_leaves_established_declarations_and_edges_at_the_caps() {
-    let source = &format!(
-        "pub fn leaf() {{}}
-pub struct Counter {{ value: u8 }}
-impl Counter {{
-    pub fn current(&self, parameter: u8) -> u8 {{ {} let local = parameter; self.value + local }}
-}}
-",
-        "leaf(); ".repeat(128),
-    );
-    let full = analyze(source);
-    let receiver = &declaration_at(&full, source, "self, parameter").symbol;
-    let declarations = full
-        .declarations
-        .iter()
-        .filter(|row| &row.symbol != receiver && row.symbol.as_str() != ROOT)
-        .cloned()
-        .collect::<Vec<_>>();
-    let edges = full
-        .edges
-        .iter()
-        .filter(|edge| &edge.to != receiver && &edge.from != receiver && edge.from.as_str() != ROOT)
-        .cloned()
-        .collect::<Vec<_>>();
-    assert_eq!(
-        full.edges
-            .iter()
-            .filter(|edge| &edge.to == receiver)
-            .count(),
-        2
-    );
-    let no_declaration_room = analyze_with_limits(
-        source,
-        ExactPackageLimits::new(2, 1 << 20)
-            .with_declarations(u32::try_from(declarations.len()).expect("declaration count"))
-            .expect("room for established declarations"),
-    );
-    assert_eq!(no_declaration_room.declarations, declarations);
-    assert_eq!(no_declaration_room.edges, edges);
-    let no_edge_room = analyze_with_limits(
-        source,
-        ExactPackageLimits::new(2, 1 << 20)
-            .with_edges(edges.len())
-            .expect("room for established edges"),
-    );
-    assert_eq!(no_edge_room.declarations, full.declarations);
-    assert_eq!(no_edge_room.edges, edges);
 }
 
 #[test]
@@ -1507,29 +1371,6 @@ pub fn parameter(Panel { item }: Panel) -> u8 {
                 .any(|site| site.range.start == start && site.range.end == start + 4)
         );
     }
-    let established = result
-        .declarations
-        .iter()
-        .filter(|row| !row.symbol.as_str().contains("%23shorthand"))
-        .cloned()
-        .collect::<Vec<_>>();
-    let bounded = analyze_with_limits(
-        source,
-        ExactPackageLimits::new(2, 1 << 20)
-            .with_declarations(u32::try_from(established.len()).expect("established rows"))
-            .expect("room for previous declarations"),
-    );
-    assert_eq!(bounded.declarations, established);
-    assert!(
-        result
-            .edges
-            .iter()
-            .filter(|edge| {
-                !edge.from.as_str().contains("%23shorthand")
-                    && !edge.to.as_str().contains("%23shorthand")
-            })
-            .all(|edge| bounded.edges.contains(edge))
-    );
 }
 
 #[test]
@@ -1605,19 +1446,6 @@ pub fn opaque(input: u16) -> u16 {
         row.range.start != position(source, "input: u16")
             && row.range.start != position(source, "hidden = input")
     }));
-    let retained = full
-        .declarations
-        .iter()
-        .filter(|row| row.symbol != parameter.symbol && row.symbol != local.symbol)
-        .cloned()
-        .collect::<Vec<_>>();
-    let bounded = analyze_with_limits(
-        source,
-        ExactPackageLimits::new(2, 1 << 20)
-            .with_declarations(u32::try_from(retained.len()).expect("declaration count"))
-            .expect("room for existing declarations"),
-    );
-    assert_eq!(bounded.declarations, retained);
 
     let root_macro = format!(
         "macro_rules! marker {{ () => {{ const MARKER: u16 = 1; }} }} marker!();\n{source}"
@@ -1663,26 +1491,6 @@ pub fn choose() -> u8 {
     }
     assert!(full.edges.iter().all(|edge| edge.kinds != [EdgeKind::Reads]
         || (edge.to != first.symbol && edge.to != second.symbol)));
-
-    let previous = full
-        .declarations
-        .iter()
-        .filter(|row| row.symbol != first.symbol && row.symbol != second.symbol)
-        .cloned()
-        .collect::<Vec<_>>();
-    let bounded = analyze_with_limits(
-        source,
-        ExactPackageLimits::new(2, 1 << 20)
-            .with_declarations(u32::try_from(previous.len()).expect("declaration count"))
-            .expect("room for established declarations"),
-    );
-    assert_eq!(bounded.declarations, previous);
-    assert!(
-        full.edges
-            .iter()
-            .filter(|row| row.to != first.symbol && row.to != second.symbol)
-            .all(|row| bounded.edges.contains(row))
-    );
 }
 
 #[test]

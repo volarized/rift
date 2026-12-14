@@ -80,7 +80,7 @@ fn project_with_edges(
         ExactPackageLimits::new(16, 32_768),
     )
     .expect("captured context");
-    WorkspaceSemantics::prepare_captured_project_facts_after(input, files, 64, revision, previous)
+    WorkspaceSemantics::prepare_captured_project_facts_after(input, files, revision, previous)
         .expect("captured admission")
         .build(edges_max, previous.map(WorkspaceSemantics::graph))
         .expect("captured static semantics")
@@ -255,7 +255,6 @@ fn removed_units_drop_their_definitions_and_only_the_original_publication_can_ca
     let other = WorkspaceSemantics::prepare_captured_project_facts_after(
         input,
         &[&stable],
-        64,
         2,
         Some(&first),
     )
@@ -358,33 +357,6 @@ fn unchanged_admitted_files_share_placements_and_facts_across_held_revisions() {
     );
     assert!(first_bytes > 0 && second_bytes > 0 && third_bytes > 0);
     assert!(third_bytes < cold.get_heap_size_with_tracker(StandardTracker::new()).0);
-    let bounded_files = [&stable, &old];
-    let sources =
-        bounded_files.map(|f| PackageSource::new(f.path(), f.source()).with_identity(f.digest()));
-    let language = Language::from_identity_segment("javascript").expect("language");
-    let namespace = ModulePlacementInput::project(
-        &SymbolNamespace::Local,
-        &language,
-        &sources,
-        &[],
-        &[],
-        ExactPackageLimits::new(16, 32_768),
-    )
-    .expect("namespace");
-    let bounded = WorkspaceSemantics::prepare_captured_project_facts_after(
-        namespace,
-        &bounded_files,
-        first_stable.rows.len(),
-        4,
-        Some(&third),
-    )
-    .expect("bounded admission");
-    assert_eq!(
-        bounded.beyond_declaration_bound(),
-        std::slice::from_ref(old.path())
-    );
-    assert!(!bounded.admitted_all());
-    drop(bounded);
     let weak = Arc::downgrade(stable.syntax_facts());
     drop(stable);
     assert!(weak.upgrade().is_none());
@@ -421,7 +393,7 @@ fn unsupported_rust_use_keeps_independent_static_calls() {
         ExactPackageLimits::new(16, 32_768),
     )
     .expect("captured context");
-    let view = WorkspaceSemantics::build_captured_project_facts(input, &files, 64, 256, 7, None)
+    let view = WorkspaceSemantics::build_captured_project_facts(input, &files, 256, 7, None)
         .expect("captured static semantics")
         .semantics;
 
@@ -614,7 +586,7 @@ fn normal_captured_edit_shares_unchanged_primary_rows_and_keeps_usages_current()
     )
     .expect("restart namespace");
     let restarted =
-        WorkspaceSemantics::prepare_captured_project_facts_after(namespace, &files, 64, 8, None)
+        WorkspaceSemantics::prepare_captured_project_facts_after(namespace, &files, 8, None)
             .expect("restart preparation")
             .build_with_replay(64, None, &|path| {
                 (path == caller.path()).then(|| Arc::clone(&row))
@@ -706,7 +678,6 @@ fn changed_captured_metadata_changes_identity_without_changing_source_or_history
         let prepared = WorkspaceSemantics::prepare_captured_project_facts_after(
             input,
             &[&file],
-            16,
             revision,
             captured.as_ref(),
         )
@@ -778,9 +749,8 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
             ExactPackageLimits::new(2, 256),
         )
         .expect("captured context");
-        let built =
-            WorkspaceSemantics::build_captured_project_facts(input, &[&file], 16, 16, 7, None)
-                .expect("current namespace");
+        let built = WorkspaceSemantics::build_captured_project_facts(input, &[&file], 16, 7, None)
+            .expect("current namespace");
         let assembled = built
             .semantics
             .assembled("rift://declaration/rust/src/lib.rs/start")
@@ -815,7 +785,6 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
         let unknown = WorkspaceSemantics::build_captured_project_facts(
             input,
             &[&file],
-            16,
             16,
             8,
             Some(built.semantics.graph()),
@@ -855,7 +824,7 @@ fn captured_source_membership_mismatch_and_duplicate_documents_refuse() {
     )
     .expect("different captured bytes");
     assert!(
-        WorkspaceSemantics::build_captured_project_facts(input, &[&file], 16, 16, 7, None).is_err()
+        WorkspaceSemantics::build_captured_project_facts(input, &[&file], 16, 7, None).is_err()
     );
     let sources = [PackageSource::new(file.path(), file.source()).with_identity(file.digest())];
     let input = ModulePlacementInput::project(
@@ -868,7 +837,7 @@ fn captured_source_membership_mismatch_and_duplicate_documents_refuse() {
     )
     .expect("captured source");
     assert!(
-        WorkspaceSemantics::build_captured_project_facts(input, &[&file, &file], 16, 16, 7, None)
+        WorkspaceSemantics::build_captured_project_facts(input, &[&file, &file], 16, 7, None)
             .is_err()
     );
 }
@@ -1473,13 +1442,11 @@ fn a_configuration_flag_change_with_the_same_files_equals_its_cold_build() {
                 .with_rust_configuration(&manifest, flags)
                 .expect("captured flags")
         };
-        WorkspaceSemantics::prepare_captured_project_facts_after(
-            input, &files, 64, revision, previous,
-        )
-        .expect("captured admission")
-        .build(64, previous.map(WorkspaceSemantics::graph))
-        .expect("captured static semantics")
-        .semantics
+        WorkspaceSemantics::prepare_captured_project_facts_after(input, &files, revision, previous)
+            .expect("captured admission")
+            .build(64, previous.map(WorkspaceSemantics::graph))
+            .expect("captured static semantics")
+            .semantics
     };
     let primary = ["feature=\"primary\""];
     let steps: [&[&str]; 4] = [&[], &primary, &primary, &[]];

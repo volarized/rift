@@ -33,30 +33,22 @@ use crate::read::{
 };
 use crate::revision::Revision;
 
-/// Source units one publication may carry.
-pub const PACKAGE_UNITS_MAX: u32 = 100_000;
-/// Symbols one publication may carry.
-pub const PACKAGE_SYMBOLS_MAX: u32 = 1_000_000;
-/// Search documents one publication may carry: one per symbol plus one per selected file.
-pub const PACKAGE_DOCUMENTS_MAX: u32 = 1_100_000;
 /// Analysis warnings one publication may carry.
 pub const PACKAGE_WARNINGS_MAX: u32 = 256;
 /// Default bytes one record's retained source may hold.
 pub const PACKAGE_SOURCE_BYTES_MAX: u32 = 1 << 20;
 /// Largest supported retained source, matching the package archive member ceiling.
 pub const PACKAGE_SOURCE_BYTES_CEILING: u32 = 64 << 20;
-/// Ranking terms one search document may carry.
-pub const PACKAGE_IDENTIFIER_TERMS_MAX: u32 = 1_024;
 
-/// Supported source-unit capacity; the default remains [`PACKAGE_UNITS_MAX`].
+/// Most source units one publication record may declare.
 pub const PACKAGE_UNITS_CEILING: u32 = 5_000_000;
-/// Supported declaration capacity; the default remains [`PACKAGE_SYMBOLS_MAX`].
+/// Most declarations one publication record may declare.
 pub const PACKAGE_SYMBOLS_CEILING: u32 = 50_000_000;
-/// Supported search-document capacity; the default remains [`PACKAGE_DOCUMENTS_MAX`].
+/// Most search documents one publication record may declare.
 pub const PACKAGE_DOCUMENTS_CEILING: u32 = PACKAGE_UNITS_CEILING + PACKAGE_SYMBOLS_CEILING;
 /// Supported warning capacity; the default remains [`PACKAGE_WARNINGS_MAX`].
 pub const PACKAGE_WARNINGS_CEILING: u32 = 65_536;
-/// Supported identifier-term capacity; the default remains [`PACKAGE_IDENTIFIER_TERMS_MAX`].
+/// Most identifier terms one search document may declare.
 pub const PACKAGE_IDENTIFIER_TERMS_CEILING: u32 = 65_536;
 
 /// One package or runtime namespace's analyzed source, as the analyzer publishes it.

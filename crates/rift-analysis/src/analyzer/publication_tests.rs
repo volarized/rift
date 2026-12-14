@@ -138,70 +138,6 @@ fn python_publication_with_limits(
 }
 
 #[test]
-fn declaration_bound_keeps_original_units_and_reports_incomplete_coverage() {
-    let files = [
-        (
-            "src/click/core.py",
-            "def echo(value):\n    \"\"\"Return value.\"\"\"\n    return value\n",
-        ),
-        ("src/click/core.pyi", "def echo(value: int) -> int: ...\n"),
-    ];
-    let result = publication_with_configuration(
-        &files,
-        Some("src"),
-        &["click"],
-        rift_protocol::configuration::PackageConfiguration {
-            symbols: 1,
-            ..rift_protocol::configuration::PackageConfiguration::default()
-        },
-    );
-    let id = "rift://symbol/pypi/click/~/python/click/core";
-    assert_eq!(result.objects.len(), 1);
-    assert_eq!(
-        result.objects[0].fqdn.as_ref().map(SymbolFqdn::as_str),
-        Some(id)
-    );
-    assert_eq!(result.declarations.len(), 1);
-    let binding = &result.declarations[0];
-    assert_eq!(binding.symbol.as_str(), id);
-    assert!(binding.unit.as_str().ends_with("src/click/core.py"));
-    let start = usize::try_from(binding.range.start).expect("source start");
-    let end = usize::try_from(binding.range.end).expect("source end");
-    assert_eq!(binding.source, files[0].1[start..end]);
-    assert!(binding.source_complete);
-    assert!(!binding.digest.0.is_empty());
-    assert_eq!(
-        binding.origin.package,
-        Some(rift_protocol::read::PackageIdentity {
-            manager: "pypi".to_owned(),
-            registry: "pypi.org".to_owned(),
-            name: "click".to_owned(),
-            version: "8.3.3".to_owned(),
-        })
-    );
-    assert_eq!(result.units.len(), files.len());
-    for (path, source) in files {
-        let unit = result
-            .units
-            .iter()
-            .find(|unit| unit.path.0 == path)
-            .expect("original source unit");
-        assert_eq!(unit.source, source);
-        assert!(unit.source_complete);
-    }
-    assert_eq!(
-        result
-            .warnings
-            .iter()
-            .filter(|warning| matches!(warning,
-            PackageAnalysisWarning::PublicationTruncated { collection, bound }
-                if collection == "declarations" && *bound == 1))
-            .count(),
-        1
-    );
-}
-
-#[test]
 fn same_module_keeps_implementation_and_stub_bindings_on_one_object() {
     let result = publication(
         &[
@@ -892,12 +828,6 @@ fn assert_python_property_receiver_priority(
 ) {
     use rift_protocol::configuration::PackageConfiguration;
 
-    let prior_declarations = result
-        .declarations
-        .iter()
-        .filter(|entry| !property_receiver(entry.symbol.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
     let prior_edges = result
         .edges
         .iter()
@@ -912,17 +842,6 @@ fn assert_python_property_receiver_priority(
         Some(prior_edges.len()),
     );
     assert_eq!(limited.declarations, result.declarations);
-    assert_eq!(limited.edges, prior_edges);
-    let limited = publication_with_configuration(
-        files,
-        None,
-        &["demo"],
-        PackageConfiguration {
-            symbols: u32::try_from(prior_declarations.len()).expect("fixture count"),
-            ..PackageConfiguration::default()
-        },
-    );
-    assert_eq!(limited.declarations, prior_declarations);
     assert_eq!(limited.edges, prior_edges);
 }
 

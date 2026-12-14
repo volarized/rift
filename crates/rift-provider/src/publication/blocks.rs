@@ -199,7 +199,6 @@ impl Blocks {
         provider: &ProviderId,
         scope: Scope,
         blocks: Vec<SourceBlock>,
-        limit: usize,
     ) -> Result<Self, RiftError> {
         let mut parts = Vec::new();
         let mut end = 0usize;
@@ -217,16 +216,7 @@ impl Blocks {
             if block.is_empty() {
                 continue;
             }
-            end = end.checked_add(block.len()).ok_or_else(|| {
-                errors::provider::publication_provider_contribution_limit()
-                    .field("contributions")
-                    .error()
-            })?;
-            if end > limit {
-                return errors::provider::publication_provider_contribution_limit()
-                    .field("contributions")
-                    .fail();
-            }
+            end += block.len();
             parts.push(Part {
                 end,
                 block,

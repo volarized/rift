@@ -13,8 +13,7 @@ use rift_syntax::{
     ByteRange, EcmaScriptNodeKind, EcmaScriptSymbolKind, StaticBindingKind, SyntaxSymbol,
 };
 
-use crate::ExactPackageLimits;
-use crate::analyzer::{AnalyzedFile, Records, bound, digest_of, line_of, truncation, wire_path};
+use crate::analyzer::{AnalyzedFile, Records, digest_of, line_of, wire_path};
 
 use super::{CallbackFile, source_text};
 
@@ -37,11 +36,8 @@ impl Records {
         &mut self,
         owner: &SymbolNamespace,
         analyzed: &[AnalyzedFile],
-        limits: ExactPackageLimits,
     ) -> Result<(), RiftError> {
-        if self.symbols_truncated
-            || !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm")
-        {
+        if !matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
             return Ok(());
         }
         let mut occupied = self
@@ -69,7 +65,7 @@ impl Records {
         }
         let files = self.ecmascript_callback_files(analyzed, EdgeKind::Calls);
         for file in files.values() {
-            self.own_placed_callback_bindings(owner, file, limits, &mut occupied, &declarations)?;
+            self.own_placed_callback_bindings(owner, file, &mut occupied, &declarations)?;
         }
         let placed = self
             .declarations
@@ -96,10 +92,7 @@ impl Records {
                 if group.iter().any(|local| occupied.contains(&local.identity)) {
                     continue;
                 }
-                if !self.callback_binding_group_fits(file, &group, limits) {
-                    if self.symbols_truncated {
-                        return Ok(());
-                    }
+                if !self.callback_binding_group_fits(file, &group) {
                     continue;
                 }
                 for local in group {
@@ -116,7 +109,6 @@ impl Records {
         &mut self,
         owner: &SymbolNamespace,
         file: &CallbackFile<'_>,
-        limits: ExactPackageLimits,
         occupied: &mut BTreeSet<SymbolFqdn>,
         declarations: &PlacedDeclarations,
     ) -> Result<(), RiftError> {
@@ -176,16 +168,8 @@ impl Records {
             if declarations.identity_counts.get(&identity) != Some(&1) {
                 continue;
             }
-            let Some(callback) = self.publish_ecmascript_callback(
-                owner,
-                file,
-                callback,
-                occupied,
-                limits
-                    .declarations_max()
-                    .min(bound(self.publication.symbols)),
-                true,
-            )?
+            let Some(callback) =
+                self.publish_ecmascript_callback(owner, file, callback, occupied, true)?
             else {
                 continue;
             };
@@ -298,20 +282,7 @@ impl Records {
         &mut self,
         file: &CallbackFile<'_>,
         group: &[Local<'_>],
-        limits: ExactPackageLimits,
     ) -> bool {
-        let symbols = bound(self.publication.symbols);
-        let declarations = limits.declarations_max().min(symbols);
-        if self.objects.len().saturating_add(group.len()) > symbols
-            || self.declarations.len().saturating_add(group.len()) > declarations
-        {
-            self.symbols_truncated = true;
-            self.warn(truncation(
-                "declarations",
-                u64::try_from(declarations).unwrap_or(u64::MAX),
-            ));
-            return false;
-        }
         let sizes = group
             .iter()
             .map(|local| local.symbol.range.end - local.symbol.range.start);

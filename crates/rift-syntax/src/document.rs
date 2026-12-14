@@ -355,7 +355,7 @@ impl SyntaxSymbol {
         self.kind == crate::EcmaScriptSyntheticKind::MappedTypeParameter.as_str()
     }
 
-    /// Whether this ECMAScript binding uses a package declaration reservation.
+    /// Whether this ECMAScript binding is published only by package analysis.
     #[must_use]
     pub fn is_ecmascript_package_binding(&self) -> bool {
         self.is_ecmascript_parameter()
@@ -407,7 +407,7 @@ impl SyntaxSymbol {
             && self.name_range == Some(self.item_range)
     }
 
-    /// Whether this binding uses a package-only declaration reservation.
+    /// Whether this binding is published only by package analysis.
     #[must_use]
     pub fn is_package_binding(&self) -> bool {
         self.is_rust_local_binding()
@@ -1163,45 +1163,6 @@ impl SyntaxFacts {
     #[must_use]
     pub const fn static_facts(&self) -> Option<&crate::StaticFacts> {
         self.static_facts.as_ref()
-    }
-
-    /// Returns the names with a captured Python method receiver binding.
-    #[must_use]
-    pub fn python_receiver_names(&self) -> BTreeSet<ByteRange> {
-        if self.language().name != "python" {
-            return BTreeSet::new();
-        }
-        self.static_facts()
-            .into_iter()
-            .flat_map(crate::StaticFacts::bindings)
-            .filter_map(|binding| {
-                matches!(
-                    binding.kind,
-                    crate::StaticBindingKind::PythonReceiver { .. }
-                )
-                .then_some(binding.name)
-            })
-            .collect()
-    }
-
-    /// Whether the Rust binding was recovered in a function disjoint from macro effects.
-    ///
-    /// Those bindings use their ordinary identities and have a later package admission
-    /// reservation, so they cannot consume slots for previously retained declarations.
-    #[must_use]
-    pub fn is_disjoint_rust_binding(&self, symbol: &SyntaxSymbol) -> bool {
-        symbol.is_rust_local_binding()
-            && !symbol.is_rust_receiver_binding()
-            && !symbol.is_rust_generic_parameter()
-            && !symbol.is_rust_explicit_local_binding()
-            && self.static_facts().is_some_and(|facts| {
-                !facts.rust_textual_macro_calls().is_empty()
-                    || facts.rust_uses().iter().any(|import| import.glob)
-                    || facts
-                        .rust_macro_barriers()
-                        .iter()
-                        .any(|barrier| barrier.expands)
-            })
     }
 
     /// Returns the complete named tree in pre-order, or `None` when these facts hold none.

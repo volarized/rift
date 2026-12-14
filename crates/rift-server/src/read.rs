@@ -5344,7 +5344,6 @@ pub(crate) mod tests {
 
     /// Normalizes one two-provider graph whose contributions disagree on the name.
     fn disagreeing_assembly(identity: Option<&str>) -> rift_provider::AssembledSymbol {
-        let limits = rift_provider::PublicationLimits::default();
         let syntax = rift_provider::ProviderPublication::new(
             rift_core::ProviderId::new("syntax").expect("provider"),
             rift_core::ProviderRevision::new(1).expect("revision"),
@@ -5355,7 +5354,6 @@ pub(crate) mod tests {
                 identity,
                 None,
             )],
-            limits,
         )
         .expect("syntax publication");
         let binding = rift_provider::ProviderPublication::new(
@@ -5368,13 +5366,11 @@ pub(crate) mod tests {
                 None,
                 Some(("syntax", "syntax-beacon")),
             )],
-            limits,
         )
         .expect("binding publication");
-        let set = rift_provider::PublicationSet::empty(limits)
+        let set = rift_provider::PublicationSet::empty()
             .replaced(syntax)
-            .and_then(|set| set.replaced(binding))
-            .expect("publications");
+            .replaced(binding);
         let graph = rift_provider::Normalizer::normalize(
             rift_core::IndexRevision::new(1).expect("index"),
             rift_core::SourceRevision::new(1).expect("source"),

@@ -9,8 +9,7 @@ use rift_core::{
 };
 use rift_error::{ErrorContext, ErrorValue, RiftError};
 use rift_provider::{
-    AssembledSymbol, NormalizedGraph, Normalizer, PROVIDERS_MAX_DEFAULT, PublicationLimits,
-    PublicationSet, SymbolAssembler,
+    AssembledSymbol, NormalizedGraph, Normalizer, PublicationSet, SymbolAssembler,
 };
 use rift_syntax::{
     DocumentPlacement, SYNTAX_PROVIDER_ID, SyntaxDocument, SyntaxFacts, SyntaxPublicationBuilder,
@@ -20,19 +19,6 @@ use crate::edge::EdgeStore;
 use crate::static_resolution::{
     StaticOccurrence, StaticReplay, StaticReplaySource, StaticResolution, StaticSource,
 };
-
-/// Publication bounds for a build that holds at most `declarations_max` declarations.
-///
-/// The workspace index publishes one provider, so the set bound is the per-provider bound.
-/// The caller states the capacity it owns: a workspace build passes the `[source]` table's
-/// `declarations`, a package analysis its accepted `ExactPackageLimits` bound.
-///
-/// # Errors
-///
-/// Returns [`RiftError`] when `declarations_max` is zero.
-fn publication_limits(declarations_max: usize) -> Result<PublicationLimits, RiftError> {
-    PublicationLimits::new(PROVIDERS_MAX_DEFAULT, declarations_max, declarations_max)
-}
 
 /// One syntax document and the placement its declarations are filed under.
 #[derive(Debug)]
@@ -114,8 +100,6 @@ pub struct StaticUse<'a> {
 pub struct BuiltSemantics {
     /// The graph built over the documents that fit.
     pub semantics: WorkspaceSemantics,
-    /// The documents the publication had no room for, in the order they were offered.
-    pub beyond_declaration_bound: Vec<ProjectPath>,
     /// Documents whose Contribution the publication refused.
     pub refused_contributions: Vec<(ProjectPath, RiftError)>,
 }
@@ -131,8 +115,6 @@ pub struct PreparedSemantics {
     previous_static: Option<Arc<StaticReplay>>,
     previous_usages: Option<Arc<crate::static_resolution::UsageOrder>>,
     definition_reuse: Option<crate::edge::DefinitionReuse>,
-    /// Documents outside the publication's declaration capacity.
-    pub beyond_declaration_bound: Vec<ProjectPath>,
     /// Documents whose contributions were refused.
     pub refused_contributions: Vec<(ProjectPath, RiftError)>,
 }
@@ -182,10 +164,7 @@ impl PreparedSemantics {
             })?;
         let syntax_provider = ProviderId::new(SYNTAX_PROVIDER_ID)?;
         let (edges, static_resolution, definitions) = match static_inputs {
-            Some((sources, shared, input))
-                if self.beyond_declaration_bound.is_empty()
-                    && self.refused_contributions.is_empty() =>
-            {
+            Some((sources, shared, input)) if self.refused_contributions.is_empty() => {
                 rift_tracing::traced!(component = "analysis", operation = "analysis.edges", {
                     let (edges, resolution, definitions) = EdgeStore::build_resolving_definitions(
                         &graph,
@@ -247,7 +226,6 @@ impl PreparedSemantics {
         semantics.hold_static_resolution(static_resolution, self.previous_usages.as_ref());
         Ok(BuiltSemantics {
             semantics,
-            beyond_declaration_bound: self.beyond_declaration_bound,
             refused_contributions: self.refused_contributions,
         })
     }
@@ -400,7 +378,6 @@ impl WorkspaceSemantics {
     /// Returns a typed error when publication or graph validation fails.
     pub fn build<'a>(
         documents: impl IntoIterator<Item = &'a SyntaxDocument>,
-        declarations_max: usize,
         revision: u64,
         previous: Option<&NormalizedGraph>,
     ) -> Result<BuiltSemantics, RiftError> {
@@ -413,17 +390,10 @@ impl WorkspaceSemantics {
                 })
             })
             .collect::<Result<Vec<_>, RiftError>>()?;
-        Self::build_placed(&placed, declarations_max, revision, previous)
+        Self::build_placed(&placed, revision, previous)
     }
 
     /// Builds the publication and one normalized graph over documents the caller placed.
-    ///
-    /// The publication holds `declarations_max` declarations. A document that would cross
-    /// that bound stops the pass: it and every document after it are named in
-    /// [`BuiltSemantics::beyond_declaration_bound`], so the index leaves them out and
-    /// serves what fits instead of refusing the whole build. Stopping at the first document
-    /// that does not fit is the rule the file bound already follows, so which documents
-    /// survive does not depend on how the walk happened to order them.
     ///
     /// A document whose declarations the syntax publication refuses for any other reason
     /// names itself in the error, so the index can leave that one file out instead.
@@ -433,7 +403,6 @@ impl WorkspaceSemantics {
     /// Returns a typed error when publication or graph validation fails.
     pub fn build_placed(
         documents: &[PlacedDocument<'_>],
-        declarations_max: usize,
         revision: u64,
         previous: Option<&NormalizedGraph>,
     ) -> Result<BuiltSemantics, RiftError> {
@@ -445,7 +414,7 @@ impl WorkspaceSemantics {
                 placement: placed.placement.clone(),
             })
             .collect::<Vec<_>>();
-        Self::build_facts_placed(&facts, declarations_max, revision, previous)
+        Self::build_facts_placed(&facts, revision, previous)
     }
 
     /// Builds one project publication from path-independent syntax facts.
@@ -457,32 +426,23 @@ impl WorkspaceSemantics {
     /// Returns a typed error when one source path, publication, or graph is invalid.
     pub fn build_project_facts<'a>(
         documents: impl IntoIterator<Item = (&'a SyntaxFacts, &'a ProjectPath)>,
-        declarations_max: usize,
         revision: u64,
         previous: Option<&NormalizedGraph>,
     ) -> Result<BuiltSemantics, RiftError> {
-        Self::build_project_facts_with_edges(
-            documents,
-            declarations_max,
-            crate::EDGES_MAX,
-            revision,
-            previous,
-        )
+        Self::build_project_facts_with_edges(documents, crate::EDGES_MAX, revision, previous)
     }
 
-    /// Builds project semantics under caller-selected declaration and edge bounds.
+    /// Builds project semantics under a caller-selected edge bound.
     ///
     /// # Errors
     /// Returns a typed error when source placement, publication, or graph validation fails.
     pub fn build_project_facts_with_edges<'a>(
         documents: impl IntoIterator<Item = (&'a SyntaxFacts, &'a ProjectPath)>,
-        declarations_max: usize,
         edges_max: usize,
         revision: u64,
         previous: Option<&NormalizedGraph>,
     ) -> Result<BuiltSemantics, RiftError> {
-        Self::prepare_project_facts(documents, declarations_max, revision)?
-            .build(edges_max, previous)
+        Self::prepare_project_facts(documents, revision)?.build(edges_max, previous)
     }
 
     /// Admits project declarations before graph construction.
@@ -491,7 +451,6 @@ impl WorkspaceSemantics {
     /// Returns a typed error when source placement or publication validation fails.
     pub fn prepare_project_facts<'a>(
         documents: impl IntoIterator<Item = (&'a SyntaxFacts, &'a ProjectPath)>,
-        declarations_max: usize,
         revision: u64,
     ) -> Result<PreparedSemantics, RiftError> {
         let placed = documents
@@ -504,7 +463,7 @@ impl WorkspaceSemantics {
                 })
             })
             .collect::<Result<Vec<_>, RiftError>>()?;
-        Self::prepare_facts_placed(&placed, declarations_max, revision, true)
+        Self::prepare_facts_placed(&placed, revision, true)
     }
 
     /// Builds one publication and graph over compact syntax facts with explicit source paths.
@@ -514,47 +473,35 @@ impl WorkspaceSemantics {
     /// Returns a typed error when publication or graph validation fails.
     pub fn build_facts_placed(
         documents: &[PlacedFacts<'_>],
-        declarations_max: usize,
         revision: u64,
         previous: Option<&NormalizedGraph>,
     ) -> Result<BuiltSemantics, RiftError> {
-        Self::build_facts_placed_with_edges(
-            documents,
-            declarations_max,
-            crate::EDGES_MAX,
-            revision,
-            previous,
-        )
+        Self::build_facts_placed_with_edges(documents, crate::EDGES_MAX, revision, previous)
     }
 
-    /// Builds placed facts under caller-selected declaration and edge bounds.
+    /// Builds placed facts under a caller-selected edge bound.
     ///
     /// # Errors
     /// Returns a typed error when publication or graph validation fails.
     pub fn build_facts_placed_with_edges(
         documents: &[PlacedFacts<'_>],
-        declarations_max: usize,
         edges_max: usize,
         revision: u64,
         previous: Option<&NormalizedGraph>,
     ) -> Result<BuiltSemantics, RiftError> {
-        Self::prepare_facts_placed(documents, declarations_max, revision, false)?
-            .build(edges_max, previous)
+        Self::prepare_facts_placed(documents, revision, false)?.build(edges_max, previous)
     }
 
     pub(crate) fn build_facts_placed_with_external(
         documents: &[PlacedFacts<'_>],
-        declarations_max: usize,
         edges_max: usize,
         revision: u64,
         external: &ExternalTarget<'_>,
         static_inputs: StaticInputs<'_, '_>,
-        binding_slots: &mut rift_syntax::PackageBindingSlots,
     ) -> Result<BuiltSemantics, RiftError> {
         let ordinary = documents.len().saturating_sub(static_inputs.1.len());
         Self::prepare_facts_with(
             documents,
-            declarations_max,
             revision,
             false,
             None,
@@ -562,11 +509,7 @@ impl WorkspaceSemantics {
                 if index >= ordinary {
                     return builder.add_facts_placed(placed.facts, &placed.placement);
                 }
-                builder.add_facts_placed_with_bindings(
-                    placed.facts,
-                    &placed.placement,
-                    binding_slots,
-                )
+                builder.add_facts_placed_with_bindings(placed.facts, &placed.placement, true)
             },
         )?
         .build_with_external(edges_max, None, Some(external), Some(static_inputs), None)
@@ -574,13 +517,11 @@ impl WorkspaceSemantics {
 
     fn prepare_facts_placed(
         documents: &[PlacedFacts<'_>],
-        declarations_max: usize,
         revision: u64,
         collect_refused_contributions: bool,
     ) -> Result<PreparedSemantics, RiftError> {
         Self::prepare_facts_with(
             documents,
-            declarations_max,
             revision,
             collect_refused_contributions,
             None,
@@ -590,7 +531,6 @@ impl WorkspaceSemantics {
 
     fn prepare_facts_with(
         documents: &[PlacedFacts<'_>],
-        declarations_max: usize,
         revision: u64,
         collect_refused_contributions: bool,
         held: Option<&rift_provider::ProviderPublication>,
@@ -603,28 +543,10 @@ impl WorkspaceSemantics {
         let source_revision = SourceRevision::new(revision)?;
         let tree_revision = TreeRevision::new(revision)?;
         let provider_revision = ProviderRevision::new(revision)?;
-        let limits = publication_limits(declarations_max)?;
-        let mut builder = SyntaxPublicationBuilder::new(
-            provider_revision,
-            source_revision,
-            tree_revision,
-            limits,
-        )?;
-        let mut beyond_declaration_bound = Vec::new();
+        let mut builder =
+            SyntaxPublicationBuilder::new(provider_revision, source_revision, tree_revision)?;
         let mut refused_contributions = Vec::new();
         for (offered, placed) in documents.iter().enumerate() {
-            if placed
-                .facts
-                .primary_symbols_len()
-                .saturating_add(placed.placement.aliases_count())
-                > builder.declarations_remaining()
-            {
-                beyond_declaration_bound = documents[offered..]
-                    .iter()
-                    .map(|left_out| left_out.path.clone())
-                    .collect();
-                break;
-            }
             match add(offered, placed, &mut builder) {
                 Ok(()) => {}
                 Err(error)
@@ -657,7 +579,7 @@ impl WorkspaceSemantics {
                 }
             }
         )?;
-        let publications = Arc::new(PublicationSet::empty(limits).replaced(publication)?);
+        let publications = Arc::new(PublicationSet::empty().replaced(publication));
         let modules = documents
             .iter()
             .filter_map(|document| {
@@ -672,7 +594,6 @@ impl WorkspaceSemantics {
             publications,
             modules,
             revision,
-            beyond_declaration_bound,
             refused_contributions,
         })
     }
@@ -1112,12 +1033,11 @@ impl get_size2::GetSize for WorkspaceSemantics {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Write as _;
 
     use rift_core::ProjectPath;
     use rift_syntax::{DocumentPlacement, SyntaxLimits, SyntaxSource, registry};
 
-    use super::{PlacedDocument, WorkspaceSemantics, publication_limits};
+    use super::{PlacedDocument, WorkspaceSemantics};
 
     fn document() -> rift_syntax::SyntaxDocument {
         let path = ProjectPath::new("src/lib.rs").expect("path");
@@ -1128,26 +1048,6 @@ mod tests {
                     path: &path,
                     text: "pub fn beacon() {}\n",
                     identity: Some(rift_core::FileDigest::of("pub fn beacon() {}\n".as_bytes())),
-                },
-                SyntaxLimits::default(),
-            )
-            .expect("document")
-    }
-
-    /// One document declaring `count` functions, filed at `path`.
-    fn declaring(path: &str, count: usize) -> rift_syntax::SyntaxDocument {
-        let path = ProjectPath::new(path.to_owned()).expect("path");
-        let mut text = String::new();
-        for index in 0..count {
-            writeln!(text, "pub fn beacon_{index}() {{}}").expect("a string write succeeds");
-        }
-        registry::provider_for_extension("rs")
-            .expect("rust provider")
-            .analyze(
-                SyntaxSource {
-                    path: &path,
-                    text: &text,
-                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -1179,7 +1079,6 @@ mod tests {
                 document: &document,
                 placement,
             }],
-            1,
             7,
             None,
         )
@@ -1207,34 +1106,25 @@ mod tests {
                 document: &document,
                 placement,
             }],
-            1,
             7,
             None,
         )
         .expect("complete document semantics");
         let facts = document.shared_facts();
-        let compact = WorkspaceSemantics::build_project_facts(
-            [(facts.as_ref(), document.path())],
-            1,
-            7,
-            None,
-        )
-        .expect("compact facts semantics");
+        let compact =
+            WorkspaceSemantics::build_project_facts([(facts.as_ref(), document.path())], 7, None)
+                .expect("compact facts semantics");
 
         assert_eq!(
             compact.semantics.graph().records(),
             complete.semantics.graph().records()
-        );
-        assert_eq!(
-            compact.beyond_declaration_bound,
-            complete.beyond_declaration_bound
         );
     }
 
     #[test]
     fn zero_revision_has_registered_identity() {
         let error =
-            WorkspaceSemantics::build(std::iter::empty(), 1, 0, None).expect_err("zero revision");
+            WorkspaceSemantics::build(std::iter::empty(), 0, None).expect_err("zero revision");
         assert_eq!(error.slug().as_str(), "rift.core.revision_zero");
         assert!(!error.to_string().is_empty());
     }
@@ -1244,55 +1134,13 @@ mod tests {
     #[test]
     fn test_build_publishes_the_syntax_provider_alone() {
         let document = document();
-        let semantics = WorkspaceSemantics::build([&document], 1, 3, None)
+        let semantics = WorkspaceSemantics::build([&document], 3, None)
             .expect("semantics")
             .semantics;
         let syntax =
             rift_core::ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID).expect("provider identity");
         assert!(semantics.graph().publications().provider(&syntax).is_some());
         assert_eq!(semantics.graph().publications().provider_count(), 1);
-    }
-
-    /// The bound is the whole publication's, so the documents that fit are published and
-    /// the rest are named. A build that refused the set outright would leave the caller
-    /// with no index at all.
-    #[test]
-    fn test_documents_past_the_declaration_bound_are_named_and_the_rest_publish() {
-        let first = declaring("src/first.rs", 3);
-        let second = declaring("src/second.rs", 3);
-        let third = declaring("src/third.rs", 3);
-        let built = WorkspaceSemantics::build([&first, &second, &third], 4, 11, None)
-            .expect("the publication keeps the documents that fit");
-        assert_eq!(
-            built
-                .beyond_declaration_bound
-                .iter()
-                .map(ProjectPath::as_str)
-                .collect::<Vec<_>>(),
-            ["src/second.rs", "src/third.rs"],
-            "the pass stops at the first document that does not fit"
-        );
-        assert_eq!(built.semantics.graph().records().len(), 3);
-    }
-
-    /// A build under the bound names nothing, so the index never leaves a file out for a
-    /// bound it did not cross.
-    #[test]
-    fn test_a_build_within_the_declaration_bound_names_no_document() {
-        let document = declaring("src/first.rs", 3);
-        let built = WorkspaceSemantics::build([&document], 3, 5, None).expect("semantics");
-        assert!(built.beyond_declaration_bound.is_empty());
-        assert_eq!(built.semantics.graph().records().len(), 3);
-    }
-
-    #[test]
-    fn test_zero_declaration_bound_is_a_typed_failure() {
-        let error = publication_limits(0).expect_err("a zero bound is refused");
-        assert_eq!(
-            error.slug().as_str(),
-            "rift.provider.publication_zero_limit"
-        );
-        assert!(!error.to_string().is_empty());
     }
 
     #[test]

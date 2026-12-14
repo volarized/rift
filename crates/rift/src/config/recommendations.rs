@@ -68,7 +68,6 @@ fn policy(
         .with_workspace_bounds(
             usize::try_from(source.files).unwrap_or(usize::MAX),
             usize::try_from(source.workspace_size.bytes()).unwrap_or(usize::MAX),
-            usize::try_from(source.declarations).unwrap_or(usize::MAX),
         )?
         .with_read_bounds(
             usize::try_from(source.directory_depth).unwrap_or(usize::MAX),

@@ -21,16 +21,12 @@ fn explicit_retention_keeps_complete_source_and_current_declaration_ranges() {
         defaults
             .with_retained_source_bytes(
                 u32::try_from(source.len()).expect("fixture size"),
-                (source.len() * 4) as u64,
+                (source.len() * 5) as u64,
             )
             .expect("retention bounds"),
     )
     .expect("complete analysis");
-    assert!(complete.warnings.iter().all(|warning| matches!(
-        warning,
-        rift_protocol::index::PackageAnalysisWarning::PublicationTruncated { collection, .. }
-            if collection == "local_declarations"
-    )));
+    assert!(complete.warnings.is_empty());
     assert!(complete.units[0].source_complete);
     assert_eq!(complete.units[0].source, source);
     assert_eq!(complete.units[0].unit, cut.units[0].unit);
@@ -61,13 +57,17 @@ fn explicit_retention_keeps_complete_source_and_current_declaration_ranges() {
         super::text_digest(cut_document.file_content.as_deref().expect("retained text"))
     );
     assert_ne!(full_document.content_digest, cut_document.content_digest);
-    assert_eq!(complete.declarations.len(), 1);
-    let cut_run = cut
-        .declarations
-        .iter()
-        .find(|row| row.symbol.as_str().ends_with("#run"))
-        .expect("original function");
-    let full_run = &complete.declarations[0];
+    assert_eq!(complete.declarations.len(), cut.declarations.len());
+    let find_run = |publication: &rift_protocol::index::PackagePublication| {
+        publication
+            .declarations
+            .iter()
+            .find(|row| row.symbol.as_str().ends_with("#run"))
+            .cloned()
+            .expect("original function")
+    };
+    let cut_run = find_run(&cut);
+    let full_run = find_run(&complete);
     assert_eq!(full_run.symbol, cut_run.symbol);
     assert_eq!(full_run.range, cut_run.range);
     assert!(full_run.source_complete);
@@ -180,7 +180,7 @@ fn utf8_cut_and_overflow_refusal_keep_full_byte_accounting() {
 
 #[test]
 fn publication_retention_counts_file_documents_and_public_declaration_copies() {
-    for (source, copies) in [("fn run() {}", 3), ("pub fn run() {}", 4)] {
+    for (source, copies) in [("fn run() {}", 4), ("pub fn run() {}", 5)] {
         let source_bytes = source.len() as u64;
         let maximum = source_bytes * copies;
         let defaults = ExactPackageLimits::new(2, source_bytes + CARGO_MANIFEST.len() as u64);

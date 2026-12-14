@@ -1500,20 +1500,16 @@ the declarations, and renders one `PackagePublication` that carries the analyzed
 index global ingestion consumes. The local server runs no package analysis. Its package facts
 come from the global index.
 
-`ExactPackageLimits::with_declarations` sets the declaration bound for semantic assembly.
-Stub and implementation declarations both count.
 `ExactPackageLimits::from_configuration` validates the configuration and uses the file, aggregate
-byte, declaration, and edge bounds from [`[source]`](/docs/developer/configuration#source).
+byte, and edge bounds from [`[source]`](/docs/developer/configuration#source).
 
 The adapter also applies per-file parsing bounds from
 [`[providers.syntax]`](/docs/developer/configuration#providers), documentation collection
 bounds from [`[documentation]`](/docs/developer/configuration#documentation), and publication
 bounds from [`[package]`](/docs/developer/configuration#package-collection).
 Callers accept the configuration through `rift_core::acceptance::accept_configuration` to apply
-the same environment overrides as the local server, such as `RIFT_SOURCE_DECLARATIONS`.
-
-`ExactPackageLimits::new` keeps the provider's 100,000-declaration default unless the caller
-sets an override. The configuration adapter leaves file selection to the caller.
+the same environment overrides as the local server, such as `RIFT_SOURCE_FILES`.
+The configuration adapter leaves file selection to the caller.
 
 `package.retained_source` bounds each retained source string. `package.retained_total`, when set,
 bounds their aggregate bytes. Units, symbols, and search documents each count their own source
@@ -1521,7 +1517,7 @@ copy, and the analyzer checks the aggregate before allocation.
 
 `ArchiveLimits::from_configuration` applies `[package.archive]` when the caller decodes an archive
 before constructing package input. Archive admission and package input each enforce their selected
-bounds. Increasing compressed bytes alone does not raise expanded bytes or declaration capacity.
+bounds. Increasing compressed bytes alone does not raise expanded bytes.
 A refused bound returns `ArchiveError::BoundExceeded` with the bound, the observed quantity, the
 maximum, and the member path when the reader decoded one. A regular file over `member_size`
 refuses the archive unless the caller selects `OversizedMembers::Skip` through

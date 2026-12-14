@@ -33,11 +33,7 @@ pub use normalization::{
     NormalizedSyntaxUnit, NormalizedTarget, Normalizer, Scope, SyntaxUnitReceipt,
     VerifiedSyntaxUnit,
 };
-pub use publication::{
-    CONTRIBUTIONS_PER_PROVIDER_MAX_DEFAULT, CONTRIBUTIONS_TOTAL_MAX_DEFAULT, PROVIDERS_MAX_DEFAULT,
-    ProviderPublication, PublicationLimits, PublicationSet, PublicationStore, SourceBindings,
-    SourceBlock,
-};
+pub use publication::{ProviderPublication, PublicationSet, SourceBindings, SourceBlock};
 
 /// Compile-time marker for provider-layer ownership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

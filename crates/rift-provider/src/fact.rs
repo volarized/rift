@@ -8,10 +8,7 @@ use rift_core::{
     ProviderSymbolId, SemanticReference, SourceApplicability,
 };
 
-use crate::{
-    AdapterPublication, ProviderInputMode, ProviderPublication, PublicationCoverage,
-    PublicationLimits,
-};
+use crate::{AdapterPublication, ProviderInputMode, ProviderPublication, PublicationCoverage};
 
 /// One directly published provider fact.
 #[derive(Debug, Clone)]
@@ -127,7 +124,6 @@ pub struct DirectFactAdapter {
     provider: ProviderId,
     revision: ProviderRevision,
     coverage: PublicationCoverage,
-    limits: PublicationLimits,
 }
 
 impl DirectFactAdapter {
@@ -137,13 +133,11 @@ impl DirectFactAdapter {
         provider: ProviderId,
         revision: ProviderRevision,
         coverage: PublicationCoverage,
-        limits: PublicationLimits,
     ) -> Self {
         Self {
             provider,
             revision,
             coverage,
-            limits,
         }
     }
 
@@ -160,15 +154,12 @@ impl DirectFactAdapter {
             .into_iter()
             .map(|input| input.into_contribution(self.provider.clone(), self.revision))
             .collect::<Result<Vec<_>, _>>()?;
-        let publication = ProviderPublication::new(
-            self.provider.clone(),
-            self.revision,
-            contributions,
-            self.limits,
-        )
-        .map_err(|error| {
-            direct_fact_error(DirectFactViolation::InvalidPublication, error.to_string())
-        })?;
+        let publication =
+            ProviderPublication::new(self.provider.clone(), self.revision, contributions).map_err(
+                |error| {
+                    direct_fact_error(DirectFactViolation::InvalidPublication, error.to_string())
+                },
+            )?;
         AdapterPublication::new(ProviderInputMode::Fact, self.coverage.clone(), publication)
             .map_err(|error| {
                 direct_fact_error(DirectFactViolation::InvalidCoverage, error.to_string())
@@ -243,9 +234,7 @@ mod tests {
     use serde_json::json;
 
     use super::{DirectFactAdapter, DirectFactInput, DirectFactViolation};
-    use crate::{
-        Normalizer, ProviderInputMode, PublicationCoverage, PublicationLimits, PublicationSet,
-    };
+    use crate::{Normalizer, ProviderInputMode, PublicationCoverage, PublicationSet};
 
     fn provider() -> ProviderId {
         ProviderId::new("direct-facts").expect("provider")
@@ -303,14 +292,9 @@ mod tests {
             synthetic_origin(),
             namespaced("org.example.documentation", json!({"section": "Beacon"})),
         );
-        let output = DirectFactAdapter::new(
-            provider(),
-            revision(),
-            PublicationCoverage::Workspace,
-            PublicationLimits::default(),
-        )
-        .publish(vec![framework, documentation])
-        .expect("fact publication");
+        let output = DirectFactAdapter::new(provider(), revision(), PublicationCoverage::Workspace)
+            .publish(vec![framework, documentation])
+            .expect("fact publication");
 
         assert_eq!(output.mode(), ProviderInputMode::Fact);
         assert_eq!(output.coverage(), &PublicationCoverage::Workspace);
@@ -325,12 +309,7 @@ mod tests {
                         && contribution.identity_anchor().is_none()
                 })
         );
-        let limits = PublicationLimits::default();
-        let publications = Arc::new(
-            PublicationSet::empty(limits)
-                .replaced(output.into_publication())
-                .expect("publication set"),
-        );
+        let publications = Arc::new(PublicationSet::empty().replaced(output.into_publication()));
         let graph = Normalizer::normalize(
             IndexRevision::new(1).expect("index revision"),
             SourceRevision::new(1).expect("source revision"),
@@ -389,14 +368,9 @@ mod tests {
         .equivalence(vec![EquivalenceEvidence::Declaration(output_binding)])
         .references(vec![reference])
         .edges(vec![edge]);
-        let output = DirectFactAdapter::new(
-            provider(),
-            revision(),
-            PublicationCoverage::Workspace,
-            PublicationLimits::default(),
-        )
-        .publish(vec![generated])
-        .expect("generated publication");
+        let output = DirectFactAdapter::new(provider(), revision(), PublicationCoverage::Workspace)
+            .publish(vec![generated])
+            .expect("generated publication");
         let contribution = &output.publication().contributions()[0];
 
         assert_eq!(contribution.applicability(), exact());
@@ -422,14 +396,9 @@ mod tests {
             synthetic_origin(),
             namespaced("Bad", json!({"value": true})),
         );
-        let error = DirectFactAdapter::new(
-            provider(),
-            revision(),
-            PublicationCoverage::Workspace,
-            PublicationLimits::default(),
-        )
-        .publish(vec![input])
-        .expect_err("invalid namespace");
+        let error = DirectFactAdapter::new(provider(), revision(), PublicationCoverage::Workspace)
+            .publish(vec![input])
+            .expect_err("invalid namespace");
 
         assert_eq!(error.violation(), DirectFactViolation::InvalidContribution);
         assert!(!error.detail().is_empty());
@@ -450,7 +419,6 @@ mod tests {
             provider(),
             revision(),
             PublicationCoverage::SourceUnits(vec![binding("src/lib.rs", 0, 1).unit().clone()]),
-            PublicationLimits::default(),
         )
         .publish(vec![input])
         .expect_err("outside coverage");
@@ -468,14 +436,9 @@ mod tests {
                 namespaced("org.example.framework", json!({"value": true})),
             )
         };
-        let error = DirectFactAdapter::new(
-            provider(),
-            revision(),
-            PublicationCoverage::Workspace,
-            PublicationLimits::default(),
-        )
-        .publish(vec![input(), input()])
-        .expect_err("duplicate symbol");
+        let error = DirectFactAdapter::new(provider(), revision(), PublicationCoverage::Workspace)
+            .publish(vec![input(), input()])
+            .expect_err("duplicate symbol");
 
         assert_eq!(error.violation(), DirectFactViolation::InvalidPublication);
     }

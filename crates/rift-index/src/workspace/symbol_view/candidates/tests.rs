@@ -8,7 +8,7 @@ use rift_protocol::{
     read::{Documentation, DocumentationFormat, ExactKind},
     symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult},
 };
-use rift_provider::{Normalizer, ProviderPublication, PublicationLimits, PublicationSet};
+use rift_provider::{Normalizer, ProviderPublication, PublicationSet};
 use std::sync::Arc;
 
 fn graph(rows: Vec<Contribution>) -> NormalizedGraph {
@@ -16,14 +16,9 @@ fn graph(rows: Vec<Contribution>) -> NormalizedGraph {
         ProviderId::new("candidate.tests").expect("provider"),
         ProviderRevision::new(1).expect("revision"),
         rows,
-        PublicationLimits::default(),
     )
     .expect("publication");
-    let publications = Arc::new(
-        PublicationSet::empty(PublicationLimits::default())
-            .replaced(publication)
-            .expect("set"),
-    );
+    let publications = Arc::new(PublicationSet::empty().replaced(publication));
     Normalizer::normalize(
         IndexRevision::new(1).expect("index"),
         SourceRevision::new(1).expect("source"),
@@ -734,16 +729,15 @@ fn members_of<'rows>(
 
 /// The graph of several providers' publications, each named by its provider.
 fn graph_of(publications: Vec<(&str, Vec<Contribution>)>) -> NormalizedGraph {
-    let mut set = PublicationSet::empty(PublicationLimits::default());
+    let mut set = PublicationSet::empty();
     for (provider, rows) in publications {
         let publication = ProviderPublication::new(
             ProviderId::new(provider).expect("provider"),
             ProviderRevision::new(1).expect("revision"),
             rows,
-            PublicationLimits::default(),
         )
         .expect("publication");
-        set = set.replaced(publication).expect("set");
+        set = set.replaced(publication);
     }
     Normalizer::normalize(
         IndexRevision::new(1).expect("index"),

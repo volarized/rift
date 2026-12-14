@@ -747,52 +747,6 @@ fn mapped_type_parameters_keep_their_exact_alias_and_distinct_bodies() {
 }
 
 #[test]
-fn mapped_type_parameters_use_only_remaining_declaration_capacity() {
-    let mut identity = fixture::identity();
-    identity.manager = "npm".to_owned();
-    identity.registry = "registry.npmjs.org".to_owned();
-    let owner = identity.namespace().expect("package owner");
-    let origin = fixture::origin(&identity);
-    let language = ShippedLanguage::TypeScript.language();
-    let path = ProjectPath::new("index.d.ts").expect("entry path");
-    let manifest = ProjectPath::new("package.json").expect("manifest path");
-    let files = [PackageSource::new(
-        &path,
-        "export type Copy<Original> = { [Key in keyof Original]: Original[Key] };\n",
-    )];
-    let metadata = [PackageSource::new(
-        &manifest,
-        r#"{"name":"beacon","version":"1.0.0","types":"./index.d.ts"}"#,
-    )];
-    let collect = |declarations| {
-        let mut limits = ExactPackageLimits::new(2, 4096);
-        if let Some(declarations) = declarations {
-            limits = limits
-                .with_declarations(declarations)
-                .expect("declaration limit");
-        }
-        let input = ExactPackageInput::new(&owner, &language, &origin, &files, limits)
-            .expect("complete source")
-            .with_framework_context(&metadata, &[])
-            .expect("npm manifest");
-        PackageAnalyzer::analyze(input, 1)
-            .expect("selected declarations")
-            .into_parts()
-            .0
-    };
-    let full = collect(None);
-    let remaining = full
-        .declarations
-        .iter()
-        .filter(|row| row.source != "Key")
-        .collect::<Vec<_>>();
-    assert_eq!(full.declarations.len(), remaining.len() + 1);
-    let limit = u32::try_from(remaining.len()).expect("earlier declarations");
-    let bounded = collect(Some(limit));
-    assert_eq!(bounded.declarations.iter().collect::<Vec<_>>(), remaining);
-}
-
-#[test]
 fn callable_type_rest_parameters_keep_their_written_signatures() {
     const REST_ONLY: &str = "    (...early: number[]): Reader;\n";
     const SOURCE: &str = concat!(

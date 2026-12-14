@@ -121,15 +121,6 @@ error_namespace! {
         },
     }
 
-    package_declarations_exceeded {
-        message = "package declaration count exceeds its accepted limit",
-        action = "reduce package declarations below the accepted limit and retry",
-        fields = {
-            package: required(string),
-            path: optional(path),
-        },
-    }
-
     package_identity_invalid {
         message = "package identity cannot form a source unit, resolver, or symbol",
         action = "correct package identity and retry",

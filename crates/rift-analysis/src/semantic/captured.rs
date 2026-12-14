@@ -195,12 +195,6 @@ pub struct PreparedProjectSemantics<'source> {
 }
 
 impl PreparedProjectSemantics<'_> {
-    /// Documents outside the accepted declaration capacity.
-    #[must_use]
-    pub fn beyond_declaration_bound(&self) -> &[rift_core::ProjectPath] {
-        &self.prepared.beyond_declaration_bound
-    }
-
     /// Removes contribution refusals before the caller retries admission.
     pub fn take_refused_contributions(&mut self) -> Vec<(rift_core::ProjectPath, RiftError)> {
         std::mem::take(&mut self.prepared.refused_contributions)
@@ -352,7 +346,6 @@ impl PreparedProjectSemantics<'_> {
     #[must_use]
     pub fn admitted_all(&self) -> bool {
         self.admitted.len() == self.documents.len()
-            && self.prepared.beyond_declaration_bound.is_empty()
             && self.prepared.refused_contributions.is_empty()
     }
 }
@@ -404,13 +397,11 @@ impl WorkspaceSemantics {
     pub fn build_captured_project_facts(
         input: ModulePlacementInput<'_>,
         documents: &[&IndexedFile],
-        declarations_max: usize,
         edges_max: usize,
         revision: u64,
         previous: Option<&NormalizedGraph>,
     ) -> Result<BuiltSemantics, RiftError> {
-        Self::prepare_captured_project_facts(input, documents, declarations_max, revision)?
-            .build(edges_max, previous)
+        Self::prepare_captured_project_facts(input, documents, revision)?.build(edges_max, previous)
     }
 
     /// Admits captured project declarations, including namespace aliases, before graph construction.
@@ -420,16 +411,9 @@ impl WorkspaceSemantics {
     pub fn prepare_captured_project_facts<'source>(
         input: ModulePlacementInput<'source>,
         documents: &[&'source IndexedFile],
-        declarations_max: usize,
         revision: u64,
     ) -> Result<PreparedProjectSemantics<'source>, RiftError> {
-        Self::prepare_captured_project_facts_after(
-            input,
-            documents,
-            declarations_max,
-            revision,
-            None,
-        )
+        Self::prepare_captured_project_facts_after(input, documents, revision, None)
     }
 
     /// Admits current project declarations using unchanged syntax and placement from a
@@ -440,7 +424,6 @@ impl WorkspaceSemantics {
     pub fn prepare_captured_project_facts_after<'source>(
         input: ModulePlacementInput<'source>,
         documents: &[&'source IndexedFile],
-        declarations_max: usize,
         revision: u64,
         previous: Option<&Self>,
     ) -> Result<PreparedProjectSemantics<'source>, RiftError> {
@@ -478,7 +461,6 @@ impl WorkspaceSemantics {
                     documents,
                     &selected,
                     &mut namespace,
-                    declarations_max,
                     crate::static_resolution::ReexportCapture {
                         documents,
                         previous: previous
@@ -507,7 +489,6 @@ impl WorkspaceSemantics {
             {
                 Self::prepare_facts_with(
                     &placed,
-                    declarations_max,
                     revision,
                     true,
                     held.map(|(_, publication, _)| publication),
@@ -552,7 +533,6 @@ fn project_placements<'source>(
     documents: &[&'source IndexedFile],
     selected: &[SelectedFile<'_>],
     namespace: &mut crate::analyzer::module::PreparedModule,
-    declarations_max: usize,
     capture: crate::static_resolution::ReexportCapture<'_>,
     previous: Option<&AdmittedSources>,
 ) -> Result<ProjectPlacements<'source>, RiftError> {
@@ -578,7 +558,6 @@ fn project_placements<'source>(
         namespace,
         selected,
         &placements,
-        declarations_max,
         Some(capture),
         || errors::analysis::package_input_identity_invalid().error(),
     )?;

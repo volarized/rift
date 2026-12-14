@@ -61,11 +61,6 @@ pub const WORKSPACE_FILES_MAX_DEFAULT: usize = 100_000;
 /// together. The served index reads its own bound from `[source] workspace_size`; this
 /// restates that key's own default.
 pub const WORKSPACE_BYTES_MAX_DEFAULT: usize = 512 * 1_024 * 1_024;
-/// Default maximum declarations one workspace publication holds, every language together.
-/// The served index reads its own bound from `[source] declarations`; this restates that
-/// key's own default, and files whose declarations stand past it are left out of the index
-/// and named in the build's warnings.
-pub const WORKSPACE_DECLARATIONS_MAX_DEFAULT: usize = 1_000_000;
 /// Default maximum directory depth scanned from one workspace.
 pub const WORKSPACE_DIRECTORY_DEPTH_MAX_DEFAULT: usize = 64;
 /// Default maximum results returned by one read query.
@@ -109,14 +104,9 @@ pub const HTTPS_SCHEME: &str = "https";
 
 #[cfg(test)]
 mod tests {
-    use rift_protocol::source::{
-        SOURCE_DECLARATIONS_DEFAULT, SOURCE_FILES_DEFAULT, SOURCE_WORKSPACE_BYTES_DEFAULT,
-    };
+    use rift_protocol::source::{SOURCE_FILES_DEFAULT, SOURCE_WORKSPACE_BYTES_DEFAULT};
 
-    use super::{
-        WORKSPACE_BYTES_MAX_DEFAULT, WORKSPACE_DECLARATIONS_MAX_DEFAULT,
-        WORKSPACE_FILES_MAX_DEFAULT,
-    };
+    use super::{WORKSPACE_BYTES_MAX_DEFAULT, WORKSPACE_FILES_MAX_DEFAULT};
 
     /// A `usize` constant cannot be written as the `u64` the table declares, so the two
     /// spellings are pinned to each other here instead.
@@ -126,10 +116,6 @@ mod tests {
         assert_eq!(
             WORKSPACE_BYTES_MAX_DEFAULT as u64,
             SOURCE_WORKSPACE_BYTES_DEFAULT
-        );
-        assert_eq!(
-            WORKSPACE_DECLARATIONS_MAX_DEFAULT as u64,
-            SOURCE_DECLARATIONS_DEFAULT
         );
     }
 }

@@ -239,7 +239,6 @@ impl Positions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PublicationLimits;
     use rift_core::{
         Contribution, ContributionKey, ContributionOrigin, SourceApplicability, SourceRevision,
         TreeRevision,
@@ -293,8 +292,7 @@ mod tests {
             .chars()
             .map(|key| row(&key.to_string(), 1))
             .collect();
-        ProviderPublication::new(provider(), revision(1), rows, PublicationLimits::default())
-            .expect("valid provider publication")
+        ProviderPublication::new(provider(), revision(1), rows).expect("valid provider publication")
     }
     fn apply(
         held: &ProviderPublication,
@@ -302,22 +300,10 @@ mod tests {
         rows: Vec<Contribution>,
         ranges: &[(Range<usize>, usize)],
     ) -> ProviderPublication {
-        let ordinary = ProviderPublication::new(
-            provider(),
-            revision(rev),
-            rows.clone(),
-            PublicationLimits::default(),
-        )
-        .expect("valid provider publication");
-        let built = ProviderPublication::new_reusing(
-            provider(),
-            revision(rev),
-            rows,
-            PublicationLimits::default(),
-            held,
-            ranges,
-        )
-        .expect("valid provider publication");
+        let ordinary = ProviderPublication::new(provider(), revision(rev), rows.clone())
+            .expect("valid provider publication");
+        let built = ProviderPublication::new_reusing(provider(), revision(rev), rows, held, ranges)
+            .expect("valid provider publication");
         for key in "abcdefghijklmnopqrstuvwxyz".chars() {
             let id = ProviderSymbolId::new(key.to_string()).expect("valid provider symbol");
             assert_eq!(built.ordinal(&id), ordinary.ordinal(&id), "{key}");
@@ -386,18 +372,12 @@ mod tests {
         let original = root();
         let mut collided = carry(&original, 0..11, 2);
         collided.push(row("b", 2));
-        let ordinary = ProviderPublication::new(
-            provider(),
-            revision(2),
-            collided.clone(),
-            PublicationLimits::default(),
-        )
-        .expect_err("duplicate key");
+        let ordinary = ProviderPublication::new(provider(), revision(2), collided.clone())
+            .expect_err("duplicate key");
         let offered = ProviderPublication::new_reusing(
             provider(),
             revision(2),
             collided,
-            PublicationLimits::default(),
             &original,
             &[(0..11, 0)],
         )
@@ -416,18 +396,12 @@ mod tests {
         assert!(wrong_order.positions.delta.is_none());
         let mut duplicate = carry(&original, 0..8, 2);
         duplicate.extend([row("q", 2), row("q", 2)]);
-        let ordinary = ProviderPublication::new(
-            provider(),
-            revision(2),
-            duplicate.clone(),
-            PublicationLimits::default(),
-        )
-        .expect_err("duplicate key");
+        let ordinary = ProviderPublication::new(provider(), revision(2), duplicate.clone())
+            .expect_err("duplicate key");
         let offered = ProviderPublication::new_reusing(
             provider(),
             revision(2),
             duplicate,
-            PublicationLimits::default(),
             &original,
             &[(0..8, 0)],
         )

@@ -38,11 +38,6 @@ use crate::static_resolution::StaticOccurrence;
 use crate::static_resolution::{ExternalOccurrence, OccurrenceRange, StaticResolution};
 
 /// Most edges one [`EdgeStore`] holds across both directions combined.
-///
-/// The publication set a build normalizes is already bounded by
-/// [`PublicationLimits`](rift_provider::PublicationLimits), so this cap sits above what any
-/// accepted publication can carry. It bounds the store's own construction work and memory
-/// against a graph built outside those limits.
 pub const EDGES_MAX: usize = 10_000_000;
 
 mod incremental;
@@ -230,8 +225,7 @@ impl Edge {
 /// Built once from every contribution [`NormalizedGraph::records`] holds that carries a
 /// `Contribution::source` binding - only a definition's own declaring contribution sets
 /// that binding, so this is exactly the set of definitions with a placeable range.
-/// Complexity is proportional to the graph's own record and contribution count, both
-/// already bounded by [`PublicationLimits`](rift_provider::PublicationLimits).
+/// Complexity is proportional to the graph's own record and contribution count.
 #[derive(Debug)]
 pub(crate) struct UnitDefinitions {
     publication: std::sync::Weak<rift_provider::PublicationSet>,
@@ -1278,9 +1272,7 @@ mod tests {
         SourcePath, SourceRange, SourceResolverId, SourceRevision, SourceUnitId, TreeRevision,
     };
     use rift_protocol::identity::SymbolFqdn;
-    use rift_provider::{
-        NormalizedGraph, Normalizer, ProviderPublication, PublicationLimits, PublicationSet,
-    };
+    use rift_provider::{NormalizedGraph, Normalizer, ProviderPublication, PublicationSet};
 
     use super::{EdgeKind, EdgeStore, ReferenceRole, role_kind};
 
@@ -1405,14 +1397,9 @@ mod tests {
             provider("syntax"),
             ProviderRevision::new(1).expect("fixture provider revision"),
             contributions,
-            PublicationLimits::default(),
         )
         .expect("fixture publication");
-        let publications = Arc::new(
-            PublicationSet::empty(PublicationLimits::default())
-                .replaced(publication)
-                .expect("fixture publication set"),
-        );
+        let publications = Arc::new(PublicationSet::empty().replaced(publication));
         Normalizer::normalize(
             IndexRevision::new(1).expect("fixture index revision"),
             SourceRevision::new(1).expect("fixture source revision"),
@@ -1476,20 +1463,10 @@ mod tests {
                     vec![definition("d", other.as_str(), "stable.rs", (1, 2))],
                 ),
             ];
-            let limits = PublicationLimits::default();
-            let provider = ProviderPublication::from_source_blocks(
-                provider("syntax"),
-                current,
-                blocks,
-                limits,
-                None,
-            )
-            .expect("provider");
-            Arc::new(
-                PublicationSet::empty(limits)
-                    .replaced(provider)
-                    .expect("publication"),
-            )
+            let provider =
+                ProviderPublication::from_source_blocks(provider("syntax"), current, blocks, None)
+                    .expect("provider");
+            Arc::new(PublicationSet::empty().replaced(provider))
         };
         let graph = |revision, set: &Arc<PublicationSet>, previous: Option<&NormalizedGraph>| {
             Normalizer::normalize(

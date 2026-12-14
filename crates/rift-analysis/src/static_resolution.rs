@@ -374,10 +374,9 @@ pub(crate) fn prepare_javascript_reexports(
     prepared: &mut crate::analyzer::module::PreparedModule,
     selected: &[crate::analyzer::module::SelectedFile<'_>],
     placements: &[&DocumentPlacement],
-    aliases_max: usize,
     captured: Option<ReexportCapture<'_>>,
 ) {
-    javascript_reexports::prepare(input, prepared, selected, placements, aliases_max, captured);
+    javascript_reexports::prepare(input, prepared, selected, placements, captured);
 }
 
 /// The coverage of a selection whose static pass has not run: no occurrence, and every

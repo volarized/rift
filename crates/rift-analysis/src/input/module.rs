@@ -51,10 +51,7 @@ impl<'input> ModulePlacementInput<'input> {
             files: input.files,
             context_sources: input.context_sources,
             import_roots: input.import_roots,
-            files_max: input
-                .limits
-                .files_max()
-                .min(input.limits.publication().units) as usize,
+            files_max: input.limits.files_max() as usize,
             bytes_max: input.limits.bytes_max(),
             syntax: input.limits.syntax(),
             library: input.library,

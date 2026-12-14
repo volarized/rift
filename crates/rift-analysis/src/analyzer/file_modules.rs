@@ -16,7 +16,7 @@ use rift_protocol::{
 use rift_provider::AssembledSymbol;
 
 use super::{
-    AnalyzedFile, ExactPackageInput, ExactPackageLimits, Records, bound, digest_of,
+    AnalyzedFile, ExactPackageInput, ExactPackageLimits, Records, digest_of,
     file_module_declarations_retained, javascript_module_source,
     module::typescript::JavaScriptModulePaths, truncation, wire_path, wire_unit,
 };
@@ -38,7 +38,7 @@ impl Records {
         self.retain_javascript_callback_argument_properties(owner, analyzed, limits)?;
         if matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
             let candidates = self.checked_local_export_module_candidates(analyzed, semantics);
-            self.retain_file_module_candidates(owner, &candidates, limits.declarations_max())?;
+            self.retain_file_module_candidates(owner, &candidates)?;
             self.retain_incomplete_local_export_references(semantics, limits.edges_max());
         }
         self.retain_checked_declaration_specifiers(owner, analyzed, semantics, limits)?;
@@ -71,7 +71,7 @@ impl Records {
             limits,
             &checked_callback_modules,
         )?;
-        self.retain_ecmascript_callback_bindings(owner, analyzed, limits)?;
+        self.retain_ecmascript_callback_bindings(owner, analyzed)?;
         self.retain_supplemental_ecmascript_modules(
             owner,
             analyzed,
@@ -141,11 +141,11 @@ impl Records {
         limits: ExactPackageLimits,
         modules: &FileModuleCandidates<'_>,
     ) -> Result<(), RiftError> {
-        if modules.is_empty() || self.symbols_truncated {
+        if modules.is_empty() {
             return Ok(());
         }
         let first = self.declarations.len();
-        self.retain_file_module_candidates(owner, modules, limits.declarations_max())?;
+        self.retain_file_module_candidates(owner, modules)?;
         let admitted = self.declarations[first..]
             .iter()
             .map(|declaration| declaration.symbol.as_str().to_owned())
@@ -193,12 +193,9 @@ impl Records {
         semantics: &WorkspaceSemantics,
         limits: ExactPackageLimits,
     ) -> Result<BTreeSet<String>, RiftError> {
-        if self.symbols_truncated {
-            return Ok(BTreeSet::new());
-        }
         let candidates = commonjs_expression_entries(owner, analyzed, &self.units);
         if candidates.values().any(Option::is_some) {
-            self.retain_file_module_candidates(owner, &candidates, limits.declarations_max())?;
+            self.retain_file_module_candidates(owner, &candidates)?;
         }
         let targets = self.complete_require_targets();
         if !targets.values().any(Option::is_some) {
@@ -207,7 +204,7 @@ impl Records {
         let (loaders, loads) =
             checked_relative_require_sources(owner, analyzed, &self.units, semantics, &targets);
         let before = self.declarations.len();
-        self.retain_file_module_candidates(owner, &loaders, limits.declarations_max())?;
+        self.retain_file_module_candidates(owner, &loaders)?;
         let admitted = self.declarations[before..]
             .iter()
             .filter(|row| row.source_complete)
@@ -314,13 +311,8 @@ impl Records {
         authored: &JavaScriptModulePaths<'_>,
     ) -> Result<FileModuleCandidates<'file>, RiftError> {
         if matches!(owner, SymbolNamespace::Package { manager, .. } if manager == "npm") {
-            let supplemental = self.retain_ecmascript_file_modules(
-                owner,
-                analyzed,
-                semantics,
-                limits.declarations_max(),
-                authored,
-            )?;
+            let supplemental =
+                self.retain_ecmascript_file_modules(owner, analyzed, semantics, authored)?;
             self.retain_ecmascript_file_module_edges(
                 semantics,
                 limits.edges_max(),
@@ -370,7 +362,7 @@ impl Records {
         }
         let candidates = self.checked_declaration_source_candidates(analyzed);
         let before = self.declarations.len();
-        self.retain_file_module_candidates(owner, &candidates, limits.declarations_max())?;
+        self.retain_file_module_candidates(owner, &candidates)?;
         let new_modules = self.declarations[before..]
             .iter()
             .map(|row| row.symbol.as_str().to_owned())
@@ -718,15 +710,11 @@ impl Records {
         owner: &SymbolNamespace,
         analyzed: &'file [AnalyzedFile],
         semantics: &WorkspaceSemantics,
-        declaration_limit: usize,
         authored: &JavaScriptModulePaths<'_>,
     ) -> Result<FileModuleCandidates<'file>, RiftError> {
-        if self.symbols_truncated {
-            return Ok(BTreeMap::new());
-        }
         let (modules, supplemental) =
             file_module_candidates(owner, analyzed, &self.units, semantics, authored);
-        self.retain_file_module_candidates(owner, &modules, declaration_limit)?;
+        self.retain_file_module_candidates(owner, &modules)?;
         Ok(supplemental)
     }
 
@@ -734,11 +722,7 @@ impl Records {
         &mut self,
         owner: &SymbolNamespace,
         modules: &FileModuleCandidates<'_>,
-        declaration_limit: usize,
     ) -> Result<(), RiftError> {
-        if self.symbols_truncated {
-            return Ok(());
-        }
         let declared = self
             .declarations
             .iter()
@@ -750,7 +734,6 @@ impl Records {
             .enumerate()
             .filter_map(|(position, row)| Some((row.fqdn.as_ref()?.as_str().to_owned(), position)))
             .collect::<BTreeMap<_, _>>();
-        let declaration_limit = declaration_limit.min(bound(self.publication.symbols));
         let checked = modules
             .iter()
             .filter_map(|(&module, &file)| Some((module, file?)));
@@ -778,14 +761,6 @@ impl Records {
             }) {
                 continue;
             }
-            if self.declarations.len() >= declaration_limit {
-                self.symbols_truncated = true;
-                self.warn(truncation(
-                    "declarations",
-                    u64::try_from(declaration_limit).unwrap_or(u64::MAX),
-                ));
-                return Ok(());
-            }
             let source = file.file.source();
             let path = wire_path(file.file.path());
             let bytes = u64::try_from(source.len()).unwrap_or(u64::MAX);
@@ -800,9 +775,7 @@ impl Records {
                 position
             } else {
                 let position = self.objects.len();
-                if !self.publish_file_module(owner, language, &name, module) {
-                    return Ok(());
-                }
+                self.publish_file_module(owner, language, &name, module);
                 position
             };
             let retained = self.retained(source, &path, 1)?;

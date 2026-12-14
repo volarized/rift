@@ -16,7 +16,6 @@ use rift_core::{
 };
 use rift_provider::{
     AdapterPublication, ProviderInputMode, ProviderPublication, PublicationCoverage,
-    PublicationLimits,
 };
 use serde_json::{Value, json};
 
@@ -116,8 +115,6 @@ pub struct LspContributionInput {
     pub source: String,
     /// Negotiated LSP position encoding.
     pub encoding: PositionEncoding,
-    /// Publication bounds.
-    pub limits: PublicationLimits,
 }
 
 /// Converts one bounded LSP document-symbol answer.
@@ -131,7 +128,6 @@ pub struct LspContributionAdapter {
     language: Language,
     source: String,
     encoding: PositionEncoding,
-    limits: PublicationLimits,
 }
 
 impl LspContributionAdapter {
@@ -147,7 +143,6 @@ impl LspContributionAdapter {
             language: input.language,
             source: input.source,
             encoding: input.encoding,
-            limits: input.limits,
         }
     }
 
@@ -237,7 +232,6 @@ impl LspContributionAdapter {
             self.provider.clone(),
             self.publication_revision,
             contributions,
-            self.limits,
         )
         .map_err(|error| {
             lsp_error(
@@ -471,7 +465,7 @@ mod tests {
         Language, ProviderId, ProviderRevision, SourcePath, SourceResolverId, SourceRevision,
         SourceUnitId, TreeRevision,
     };
-    use rift_provider::{ProviderInputMode, PublicationLimits};
+    use rift_provider::ProviderInputMode;
 
     use super::{LspContributionAdapter, LspContributionInput, LspResultAddress};
     use crate::capabilities::PositionEncoding;
@@ -493,7 +487,6 @@ mod tests {
             },
             source: "struct Beacon;\n".to_owned(),
             encoding: PositionEncoding::Utf16,
-            limits: PublicationLimits::default(),
         })
     }
 

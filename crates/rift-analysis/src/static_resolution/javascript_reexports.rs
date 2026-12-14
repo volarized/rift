@@ -20,7 +20,8 @@ use crate::ModulePlacementInput;
 use crate::analyzer::module::typescript::{binding_name_from_token, commonjs};
 use crate::analyzer::module::{ExportBinding, PreparedModule, SelectedFile};
 
-const WORK_PER_DECLARATION: usize = 16;
+/// Steps one reexport pass may take before it reports its exports unresolved.
+const WORK_MAX: usize = 1_600_000;
 /// The name an ECMAScript module gives its default export and a `CommonJS` module value.
 const DEFAULT_NAME: &str = "default";
 
@@ -29,7 +30,6 @@ pub(super) fn prepare(
     prepared: &mut PreparedModule,
     selected: &[SelectedFile<'_>],
     placements: &[&DocumentPlacement],
-    aliases_max: usize,
     captured: Option<super::ReexportCapture<'_>>,
 ) {
     if !selected
@@ -46,11 +46,11 @@ pub(super) fn prepare(
         documents.retain(|document| javascript_or_typescript(&document.facts.language().name));
     }
     let unresolved = prepared.unresolved_exports;
-    if !prepare_directory(input, prepared, &documents, aliases_max, captured) {
+    if !prepare_directory(input, prepared, &documents, captured) {
         // An unchanged, successful file should have its recorded charge. If that
         // invariant fails, restart the same bounded pass without any receipts.
         prepared.unresolved_exports = unresolved;
-        let _ = prepare_directory(input, prepared, &documents, aliases_max, None);
+        let _ = prepare_directory(input, prepared, &documents, None);
     }
 }
 
@@ -58,10 +58,9 @@ fn prepare_directory(
     input: &ModulePlacementInput<'_>,
     prepared: &mut PreparedModule,
     documents: &[StaticSource<'_>],
-    aliases_max: usize,
     captured: Option<super::ReexportCapture<'_>>,
 ) -> bool {
-    let mut work = Work::new(aliases_max.saturating_mul(WORK_PER_DECLARATION));
+    let mut work = Work::new(WORK_MAX);
     let files = rift_tracing::traced!(
         component = "analysis",
         operation = "analysis.javascript_reexport_files",
@@ -106,14 +105,9 @@ fn prepare_directory(
             files.visit(|row| {
                 work.charge().then_some(())?;
                 match row {
-                    Row::Ready(file) => collect(
-                        &resolver,
-                        file,
-                        prepared,
-                        &mut additions,
-                        aliases_max,
-                        &mut work,
-                    ),
+                    Row::Ready(file) => {
+                        collect(&resolver, file, prepared, &mut additions, &mut work);
+                    }
                     Row::Deferred(file) => {
                         commonjs_source(&resolver, file.document, file.facts, &mut work);
                         charge_local_bindings(file.document, &mut work);
@@ -127,7 +121,7 @@ fn prepare_directory(
         return false;
     }
     append_unclaimed(prepared, additions);
-    collect_commonjs_modules(input, &resolver, prepared, aliases_max, &mut work);
+    collect_commonjs_modules(input, &resolver, prepared, &mut work);
     prepared.unresolved_exports |= work.exhausted;
     let refused =
         crate::analyzer::module::typescript::conflicting_export_identities(&prepared.exports);
@@ -287,7 +281,6 @@ fn collect_commonjs_modules(
     input: &ModulePlacementInput<'_>,
     resolver: &Exports<'_, '_>,
     prepared: &mut PreparedModule,
-    aliases_max: usize,
     work: &mut Work,
 ) {
     let SymbolNamespace::Package { name, manager, .. } = input.namespace() else {
@@ -353,7 +346,7 @@ fn collect_commonjs_modules(
             continue;
         }
         for binding in file.document.facts.export_bindings().unwrap_or_default() {
-            if !work.charge() || prepared.exports.len() >= aliases_max {
+            if !work.charge() {
                 prepared.unresolved_exports = true;
                 return;
             }
@@ -528,7 +521,6 @@ fn collect<'source>(
     file: &File<'source>,
     prepared: &mut PreparedModule,
     additions: &mut Vec<ExportBinding>,
-    aliases_max: usize,
     work: &mut Work,
 ) {
     let forwarding = Forwarding {
@@ -553,9 +545,7 @@ fn collect<'source>(
             && names.iter().any(|name| name.starts_with(['"', '\''])))
         .then(BTreeSet::new);
         for name in names {
-            if !work.charge()
-                || additions.len().saturating_add(prepared.exports.len()) >= aliases_max
-            {
+            if !work.charge() {
                 prepared.unresolved_exports = true;
                 return;
             }
@@ -975,7 +965,6 @@ mod preparation_tests {
                 local,
                 &mut prepared,
                 &mut additions,
-                1024,
                 &mut expected,
             );
             assert!(additions.is_empty() && !prepared.unresolved_exports);
