@@ -25,6 +25,7 @@ pub mod feedback;
 pub mod file_identity;
 pub mod identity;
 pub mod index;
+pub mod language;
 pub mod lock;
 pub mod map;
 pub mod mcp_edges;

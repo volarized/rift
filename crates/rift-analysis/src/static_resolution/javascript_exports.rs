@@ -7,7 +7,7 @@ use super::{File, Target, Work};
 use crate::analyzer::module::typescript::{
     Loader, binding_name_from_token, folder_path, package_file_candidates,
 };
-use rift_syntax::EcmaScriptLanguage;
+use rift_protocol::language::ShippedLanguage;
 use rift_syntax::EcmaScriptToken;
 use rift_syntax::EcmaScriptWellKnownName;
 use rift_syntax::{
@@ -172,7 +172,8 @@ impl<'source> Exports<'_, 'source> {
         let path = relative_path(from_path, module, work)?;
         // TypeScript applies Node ESM file lookup to JavaScript only under node16 or
         // nodenext. Bundler and node10 projects keep extension and folder probing.
-        if EcmaScriptLanguage::JavaScript.matches(&from.document.facts.language().name)
+        if (ShippedLanguage::of(from.document.facts.language())
+            == Some(ShippedLanguage::JavaScript))
             && loader == Loader::Module
         {
             return javascript_esm_extension(&path)
@@ -181,7 +182,8 @@ impl<'source> Exports<'_, 'source> {
         }
         if is_declaration_file(from_path)
             || (loader == Loader::Module
-                && EcmaScriptLanguage::TypeScript.matches(&from.document.facts.language().name))
+                && ShippedLanguage::of(from.document.facts.language())
+                    .is_some_and(ShippedLanguage::is_typescript))
         {
             return declared_file(self.files, self.modes, &path, Spelling::Relative, loader)
                 .or_else(|| {
@@ -221,8 +223,8 @@ impl<'source> Exports<'_, 'source> {
         } else {
             self.imported(from, module, work)
         };
-        let typescript =
-            EcmaScriptLanguage::TypeScript.matches(&from.document.facts.language().name);
+        let typescript = ShippedLanguage::of(from.document.facts.language())
+            .is_some_and(ShippedLanguage::is_typescript);
         let from = from.document.path.as_str();
         let (name, _) = split_export_name(name, mode);
         if module.starts_with('#')
@@ -314,7 +316,8 @@ impl<'source> Exports<'_, 'source> {
         };
         let mode = if mode == ModuleMode::Esm
             && module.starts_with('#')
-            && EcmaScriptLanguage::JavaScript.matches(&from.document.facts.language().name)
+            && (ShippedLanguage::of(from.document.facts.language())
+                == Some(ShippedLanguage::JavaScript))
             && self.named_private_commonjs_export(imported, module, name, work)
         {
             ModuleMode::CommonJs
@@ -1020,7 +1023,8 @@ pub(super) fn package_import_file<'index, 'source>(
     kind: ImportKind,
     work: &mut Work,
 ) -> Option<&'index File<'source>> {
-    let typescript = from.document.facts.language().name == EcmaScriptLanguage::TypeScript.as_str();
+    let typescript = ShippedLanguage::of(from.document.facts.language())
+        .is_some_and(ShippedLanguage::is_typescript);
     let current = from.document.path.as_str();
     if !typescript
         && kind != ImportKind::Require
@@ -1050,7 +1054,7 @@ pub(super) fn package_import_file<'index, 'source>(
         return Some(typed);
     }
     files.get(path).filter(|file| {
-        EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
+        ShippedLanguage::of(file.document.facts.language()) == Some(ShippedLanguage::JavaScript)
             && file.document.placement.logical_identity(".").is_some()
     })
 }
@@ -1246,7 +1250,8 @@ fn typed_file<'index, 'source>(
     path: &str,
 ) -> Option<&'index File<'source>> {
     files.get(path).filter(|file| {
-        file.document.facts.language().name == EcmaScriptLanguage::TypeScript.as_str()
+        ShippedLanguage::of(file.document.facts.language())
+            .is_some_and(ShippedLanguage::is_typescript)
     })
 }
 
@@ -1330,7 +1335,7 @@ pub(super) fn module_file_with_runtime_observations<'index, 'source>(
     }
     if let Some(file) = files
         .get(path)
-        .filter(|file| javascript_or_typescript(&file.document.facts.language().name))
+        .filter(|file| javascript_or_typescript(file.document.facts.language()))
     {
         return Some(file);
     }
@@ -1451,7 +1456,8 @@ fn folder_file<'index, 'source>(
         };
         return entry
             .filter(|file| {
-                EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
+                ShippedLanguage::of(file.document.facts.language())
+                    == Some(ShippedLanguage::JavaScript)
             })
             .map_or(Candidate::Open, Candidate::File);
     }
@@ -1682,7 +1688,8 @@ impl<'source> File<'source> {
         name: &str,
         work: &mut Work,
     ) -> Option<[Target<'source>; 2]> {
-        if self.document.facts.language().name != EcmaScriptLanguage::TypeScript.as_str()
+        if !ShippedLanguage::of(self.document.facts.language())
+            .is_some_and(ShippedLanguage::is_typescript)
             || !self.document.facts.declaration_syntax_complete()
         {
             return None;
@@ -1809,7 +1816,7 @@ impl<'source> File<'source> {
             return;
         };
         if repeated.is_empty()
-            || !EcmaScriptLanguage::JavaScript.matches(&facts.language().name)
+            || ShippedLanguage::of(facts.language()) != Some(ShippedLanguage::JavaScript)
             || !facts.declaration_syntax_complete()
             || facts.left_out_declaration_count() != 0
             || self.facts.has_javascript_module_syntax()

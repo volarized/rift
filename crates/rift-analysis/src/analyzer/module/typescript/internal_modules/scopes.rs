@@ -1,8 +1,8 @@
 //! Names one file declares in more than one scope.
 
+use rift_protocol::language::ShippedLanguage;
 use rift_syntax::{
-    EcmaScriptKeyword, EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind,
-    EcmaScriptWellKnownName,
+    EcmaScriptKeyword, EcmaScriptNodeKind, EcmaScriptSymbolKind, EcmaScriptWellKnownName,
 };
 mod assigned_literals;
 
@@ -473,7 +473,8 @@ impl<'source> FileScopes<'source> {
     ) -> ScopedIdentityAnchors {
         let Some(facts) = file.syntax.static_facts().filter(|_| {
             !repeated.is_empty()
-                && file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str()
+                && (ShippedLanguage::of(file.syntax.language())
+                    == Some(ShippedLanguage::JavaScript))
                 && !file.syntax.has_errors()
                 && file.syntax.left_out_declaration_count() == 0
         }) else {
@@ -578,11 +579,10 @@ impl<'source> FileScopes<'source> {
         repeated: &BTreeSet<&str>,
         anchors: &BTreeMap<String, SymbolFqdn>,
     ) -> ScopedIdentityAnchors {
-        let language = file.syntax.language().name.as_str();
-        let typed = language == EcmaScriptLanguage::TypeScript.as_str();
+        let language = ShippedLanguage::of(file.syntax.language());
+        let typed = language.is_some_and(ShippedLanguage::is_typescript);
         if repeated.is_empty()
-            || !(EcmaScriptLanguage::JavaScript.matches(language)
-                || EcmaScriptLanguage::TypeScript.matches(language))
+            || !language.is_some_and(ShippedLanguage::is_ecmascript)
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {
@@ -920,7 +920,8 @@ impl<'source> FileScopes<'source> {
     ) {
         let Some(facts) = file.syntax.static_facts().filter(|_| {
             !scoped.is_empty()
-                && file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str()
+                && (ShippedLanguage::of(file.syntax.language())
+                    == Some(ShippedLanguage::JavaScript))
                 && !file.syntax.has_errors()
                 && file.syntax.left_out_declaration_count() == 0
         }) else {
@@ -1022,10 +1023,9 @@ impl<'source> FileScopes<'source> {
         withheld: &BTreeSet<&str>,
         anchors: &BTreeMap<String, SymbolFqdn>,
     ) -> ScopedIdentityAnchors {
-        let language = file.syntax.language().name.as_str();
-        let typed = language == EcmaScriptLanguage::TypeScript.as_str();
-        if !(EcmaScriptLanguage::JavaScript.matches(language)
-            || EcmaScriptLanguage::TypeScript.matches(language))
+        let language = ShippedLanguage::of(file.syntax.language());
+        let typed = language.is_some_and(ShippedLanguage::is_typescript);
+        if !language.is_some_and(ShippedLanguage::is_ecmascript)
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {
@@ -1107,7 +1107,7 @@ impl<'source> FileScopes<'source> {
         withheld: &BTreeSet<&str>,
         anchors: &BTreeMap<String, SymbolFqdn>,
     ) -> ScopedIdentityAnchors {
-        if file.syntax.language().name != EcmaScriptLanguage::TypeScript.as_str()
+        if !ShippedLanguage::of(file.syntax.language()).is_some_and(ShippedLanguage::is_typescript)
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {
@@ -1278,7 +1278,7 @@ impl<'source> FileScopes<'source> {
         anchors: &BTreeMap<String, SymbolFqdn>,
         earlier: &ScopedIdentityAnchors,
     ) -> ScopedIdentityAnchors {
-        if file.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str()
+        if ShippedLanguage::of(file.syntax.language()) != Some(ShippedLanguage::JavaScript)
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {

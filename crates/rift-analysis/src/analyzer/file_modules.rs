@@ -96,8 +96,8 @@ impl Records {
         let references = analyzed
             .iter()
             .filter(|file| {
-                rift_syntax::EcmaScriptLanguage::parse(&file.file.syntax().language().name)
-                    == Some(rift_syntax::EcmaScriptLanguage::JavaScript)
+                rift_syntax::ShippedLanguage::of(file.file.syntax().language())
+                    == Some(rift_syntax::ShippedLanguage::JavaScript)
             })
             .filter_map(|file| Some((file, semantics.edges().edge_module(file.placement.unit())?)))
             .filter(|(_, module)| objects.contains(module))

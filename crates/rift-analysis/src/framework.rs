@@ -94,8 +94,7 @@ impl ResolvedFramework {
             && original.language() != &rift_syntax::ShippedLanguage::HtmlAngular.language()
         {
             interpreted = Some(
-                rift_syntax::ShippedLanguage::HtmlAngular
-                    .definition()
+                rift_syntax::language::definition(rift_syntax::ShippedLanguage::HtmlAngular)
                     .syntax_provider()
                     .analyze(source, limits)?,
             );
@@ -467,7 +466,7 @@ fn framework_source(path: &ProjectPath) -> bool {
         rift_syntax::ShippedLanguage::Svelte,
     ]
     .iter()
-    .any(|language| language.definition().matches_extension(extension(path)))
+    .any(|language| rift_syntax::language::definition(*language).matches_extension(extension(path)))
 }
 
 fn component_source(path: &ProjectPath, text: &str) -> bool {
@@ -476,7 +475,7 @@ fn component_source(path: &ProjectPath, text: &str) -> bool {
         rift_syntax::ShippedLanguage::TypeScriptTsx,
     ]
     .iter()
-    .any(|language| language.definition().matches_extension(extension(path)))
+    .any(|language| rift_syntax::language::definition(*language).matches_extension(extension(path)))
         && text.contains("@angular/core")
 }
 

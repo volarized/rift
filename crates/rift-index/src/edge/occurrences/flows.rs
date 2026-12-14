@@ -49,7 +49,7 @@ impl LanguageMembers {
         language: &Language,
         context: &LocalContext,
     ) -> Result<Self, SymbolUnavailableReason> {
-        let shared = OccurrenceMembers::new(index, &language.name, context)?;
+        let shared = OccurrenceMembers::new(index, language, context)?;
         let mut candidates = BTreeMap::<OccurrenceCandidate, Vec<usize>>::new();
         for (position, contribution) in shared.contributions().iter().enumerate() {
             candidates

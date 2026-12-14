@@ -2,6 +2,7 @@
 
 use rift_error::{RiftError, errors};
 use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::language::ShippedLanguage;
 use rift_protocol::revision::Revision;
 use rift_protocol::symbol_read::SymbolUnavailableReason;
 
@@ -157,7 +158,9 @@ fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolFqdn) -> 
     if !index.exact_coverage_complete(identity) {
         return false;
     }
-    if identity.language().name != "javascript" || !identity.namespace().is_local() {
+    if ShippedLanguage::of(&identity.language()) != Some(ShippedLanguage::JavaScript)
+        || !identity.namespace().is_local()
+    {
         return true;
     }
     if identity.path().is_file() {

@@ -1,5 +1,6 @@
 //! Compares independent call observations over the captured source.
 
+use rift_protocol::language::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::SymbolFqdn;
@@ -319,7 +320,9 @@ fn rust_trait_method(
     method: &SymbolFqdn,
 ) -> Option<bool> {
     let identity = SymbolFqdn::parse(method.as_str()).ok()?;
-    if !identity.namespace().is_local() || identity.language().name != "rust" {
+    if !identity.namespace().is_local()
+        || ShippedLanguage::of(&identity.language()) != Some(ShippedLanguage::Rust)
+    {
         return None;
     }
     let target = SymbolFqdn::parse(target.as_str()).ok()?;

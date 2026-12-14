@@ -11,6 +11,7 @@
 
 use super::{ByteRange, MacroInvocation, Scope, ScopeRange, SyntaxFacts, SyntaxSymbol};
 use crate::rust::RustSymbolKind;
+use rift_protocol::language::ShippedLanguage;
 
 /// One contiguous byte change between an old and a new source of one path.
 ///
@@ -301,7 +302,7 @@ impl SyntaxFacts {
     #[must_use]
     pub fn body_edit(&self, old_source: &str, new: &Self, new_source: &str) -> Option<EditShift> {
         let limits = self.syntax_limits?;
-        if self.language.name != "rust"
+        if ShippedLanguage::of(&self.language) != Some(ShippedLanguage::Rust)
             || new.language != self.language
             || self.has_errors
             || new.has_errors

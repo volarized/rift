@@ -5,7 +5,8 @@ use super::{
     SelectedFile, StaticBindingKind, StaticBodyMember, StaticCallee, SymbolFqdn, SyntaxSymbol,
     local_group_identity, ordinary_private_property, private_variable_declaration,
 };
-use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind};
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::EcmaScriptNodeKind;
 
 impl<'source> FileScopes<'source> {
     /// Places a checked return pair separately from a same-name local or literal argument.
@@ -18,7 +19,8 @@ impl<'source> FileScopes<'source> {
     ) {
         let Some(facts) = file.syntax.static_facts().filter(|_| {
             !repeated.is_empty()
-                && file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str()
+                && (ShippedLanguage::of(file.syntax.language())
+                    == Some(ShippedLanguage::JavaScript))
                 && !file.syntax.has_errors()
                 && file.syntax.left_out_declaration_count() == 0
         }) else {

@@ -59,7 +59,7 @@ impl crate::WorkspaceIndex {
         claims: &super::ProviderClaims,
     ) -> Result<OccurrencePublication, SymbolUnavailableReason> {
         accept_language(&request.fqdn)?;
-        let members = OccurrenceMembers::new(self, &request.fqdn.language().name, context)?;
+        let members = OccurrenceMembers::new(self, &request.fqdn.language(), context)?;
         let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
             .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
         let selected = self.selected_members(context, request)?;
@@ -158,11 +158,14 @@ impl OccurrenceMembers {
     /// Refuses unreadable candidate metadata and a context that selects no admitted members.
     pub(crate) fn new(
         index: &crate::WorkspaceIndex,
-        language: &str,
+        language: &rift_protocol::read::Language,
         context: &LocalContext,
     ) -> Result<Self, SymbolUnavailableReason> {
         let catalog = index
-            .occurrence_candidates(language)
+            .occurrence_candidates(
+                rift_syntax::ShippedLanguage::of(language)
+                    .ok_or(SymbolUnavailableReason::NoResultsFound)?,
+            )
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?
             .in_local_context(context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
@@ -687,22 +690,18 @@ fn accept_language(
 /// its symbols.
 fn produces_calls(language: &rift_protocol::read::Language) -> bool {
     use rift_syntax::ShippedLanguage;
-    rift_syntax::definitions()
-        .iter()
-        .map(|definition| definition.shipped())
-        .find(|shipped| &shipped.language() == language)
-        .is_some_and(|shipped| {
-            matches!(
-                shipped,
-                ShippedLanguage::Rust
-                    | ShippedLanguage::JavaScript
-                    | ShippedLanguage::TypeScript
-                    | ShippedLanguage::TypeScriptTsx
-                    | ShippedLanguage::Python
-                    | ShippedLanguage::Java
-                    | ShippedLanguage::Kotlin
-            )
-        })
+    ShippedLanguage::of(language).is_some_and(|shipped| {
+        matches!(
+            shipped,
+            ShippedLanguage::Rust
+                | ShippedLanguage::JavaScript
+                | ShippedLanguage::TypeScript
+                | ShippedLanguage::TypeScriptTsx
+                | ShippedLanguage::Python
+                | ShippedLanguage::Java
+                | ShippedLanguage::Kotlin
+        )
+    })
 }
 
 /// Whether static call evidence covers every language that produces calls. Data and markup

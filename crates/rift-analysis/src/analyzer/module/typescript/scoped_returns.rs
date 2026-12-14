@@ -1,6 +1,7 @@
 //! Physical return ownership for separately placed private functions.
 
-use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind};
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::{identity::SymbolFqdn, read::SymbolKind};
@@ -20,7 +21,7 @@ pub(super) fn place(
     anchors: &BTreeMap<String, SymbolFqdn>,
     scoped: &mut ScopedIdentityAnchors,
 ) {
-    if file.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str()
+    if ShippedLanguage::of(file.syntax.language()) != Some(ShippedLanguage::JavaScript)
         || file.syntax.has_errors()
         || file.syntax.left_out_declaration_count() != 0
     {

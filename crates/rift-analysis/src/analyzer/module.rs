@@ -437,10 +437,15 @@ fn prepare_documents(
     for file in selected {
         let language = file.syntax.language();
         let document = matches!(
-            language.name.as_str(),
-            "markdown" | "json" | "yaml" | "toml"
+            ShippedLanguage::of(language),
+            Some(
+                ShippedLanguage::Markdown
+                    | ShippedLanguage::Json
+                    | ShippedLanguage::Yaml
+                    | ShippedLanguage::Toml
+            )
         );
-        if !document || language.dialect.is_some() {
+        if !document {
             continue;
         }
         // Selection pairs each file's syntax facts with the bytes they were parsed from, and

@@ -1155,7 +1155,9 @@ fn selected_libraries(
 ) -> Vec<(String, String)> {
     match input.namespace() {
         SymbolNamespace::Package { .. } => library(input).into_iter().collect(),
-        SymbolNamespace::Runtime { runtime, .. } if runtime == "rust" => {
+        SymbolNamespace::Runtime { runtime, .. }
+            if ShippedLanguage::from_identity_segment(runtime) == Some(ShippedLanguage::Rust) =>
+        {
             libraries(input, inventory)
         }
         SymbolNamespace::Local

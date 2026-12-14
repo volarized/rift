@@ -2475,9 +2475,9 @@ fn javascript_dynamic_imports_from_commonjs_follow_configured_loader() {
 fn javascript_dynamic_imports_apply_static_package_and_workspace_importer_guards() {
     let source = "import('#leaf'); import('workspace-leaf');";
     for (language, importer) in [
-        (rift_syntax::EcmaScriptLanguage::JavaScript, "main.cjs"),
-        (rift_syntax::EcmaScriptLanguage::JavaScript, "main.js"),
-        (rift_syntax::EcmaScriptLanguage::TypeScript, "main.cts"),
+        (rift_syntax::ShippedLanguage::JavaScript, "main.cjs"),
+        (rift_syntax::ShippedLanguage::JavaScript, "main.js"),
+        (rift_syntax::ShippedLanguage::TypeScript, "main.cts"),
     ] {
         let sources = [
             (importer, source),
@@ -2499,7 +2499,7 @@ fn javascript_dynamic_imports_apply_static_package_and_workspace_importer_guards
             if let Some(config) = config {
                 metadata.push(("tsconfig.json", config));
             }
-            let result = resolution(language.as_str(), &sources, &metadata, WORK_MAX);
+            let result = resolution(language.name(), &sources, &metadata, WORK_MAX);
             let mut found = result
                 .occurrences
                 .iter()
@@ -2527,7 +2527,7 @@ fn javascript_dynamic_imports_apply_static_package_and_workspace_importer_guards
                     "rift://symbol/local/~/javascript/@file/packages/leaf/index.mjs",
                 ),
             ];
-            if language == rift_syntax::EcmaScriptLanguage::TypeScript || dynamic_esm {
+            if language == rift_syntax::ShippedLanguage::TypeScript || dynamic_esm {
                 expected.push((
                     importer,
                     "'#leaf'",

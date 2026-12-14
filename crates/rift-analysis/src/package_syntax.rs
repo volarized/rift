@@ -97,8 +97,7 @@ impl<'source> PackageSyntaxSource<'source> {
                     && extension.eq_ignore_ascii_case("h");
                 let angular_template = package_language
                     == &rift_syntax::ShippedLanguage::HtmlAngular.language()
-                    && rift_syntax::ShippedLanguage::Html
-                        .definition()
+                    && rift_syntax::language::definition(rift_syntax::ShippedLanguage::Html)
                         .matches_extension(extension);
                 if cpp_header || angular_template {
                     rift_syntax::registry::provider_for_language(package_language)

@@ -24,8 +24,7 @@ fn assert_nested_template(shipped: ShippedLanguage) {
         identity: Some(rift_core::FileDigest::of(text.as_bytes())),
     };
     let limits = SyntaxLimits::default();
-    let raw = shipped
-        .definition()
+    let raw = rift_syntax::language::definition(shipped)
         .syntax_provider()
         .analyze(source, limits)
         .expect("TypeScript source");
@@ -130,8 +129,7 @@ fn assert_aggregate_bounds(
         limits.syntax_depth_max(),
     )
     .expect("exact aggregate bounds");
-    let exact_raw = shipped
-        .definition()
+    let exact_raw = rift_syntax::language::definition(shipped)
         .syntax_provider()
         .analyze(source, exact)
         .expect("host fits exact aggregate bound");
@@ -147,8 +145,7 @@ fn assert_aggregate_bounds(
         limits.syntax_depth_max(),
     )
     .expect("lower aggregate bound");
-    let below_raw = shipped
-        .definition()
+    let below_raw = rift_syntax::language::definition(shipped)
         .syntax_provider()
         .analyze(source, below)
         .expect("host fits lower aggregate bound");
@@ -191,8 +188,7 @@ fn assert_component_count(text: &str, count: usize) {
         text,
         identity: Some(rift_core::FileDigest::of(text.as_bytes())),
     };
-    let document = ShippedLanguage::TypeScript
-        .definition()
+    let document = rift_syntax::language::definition(ShippedLanguage::TypeScript)
         .syntax_provider()
         .analyze(source, SyntaxLimits::default())
         .expect("TypeScript source");
@@ -216,8 +212,7 @@ fn quoted_component_template_keys_keep_import_ownership_and_original_ranges() {
         identity: Some(rift_core::FileDigest::of(text.as_bytes())),
     };
     for shipped in [ShippedLanguage::TypeScript, ShippedLanguage::TypeScriptTsx] {
-        let document = shipped
-            .definition()
+        let document = rift_syntax::language::definition(shipped)
             .syntax_provider()
             .analyze(source, SyntaxLimits::default())
             .expect("TypeScript source");

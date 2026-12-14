@@ -8,6 +8,7 @@ use rift_core::{
     ProviderSymbolId, SourceRevision, TreeRevision,
 };
 use rift_error::{ErrorContext, ErrorValue, RiftError};
+use rift_protocol::language::ShippedLanguage;
 use rift_provider::{
     AssembledSymbol, NormalizedGraph, Normalizer, PublicationSet, SymbolAssembler,
 };
@@ -359,11 +360,12 @@ impl WorkspaceSemantics {
             }
             None => coverage
                 .values()
-                .filter(|source| match selected.language.name.as_str() {
-                    "javascript" | "typescript" => {
-                        matches!(source.language.name.as_str(), "javascript" | "typescript")
+                .filter(|source| match ShippedLanguage::of(&selected.language) {
+                    Some(language) if language.is_ecmascript() => {
+                        ShippedLanguage::of(&source.language)
+                            .is_some_and(ShippedLanguage::is_ecmascript)
                     }
-                    _ => source.language.name == selected.language.name,
+                    _ => source.language == selected.language,
                 })
                 .all(|source| !source.unavailable && source.unresolved.is_empty()),
         }

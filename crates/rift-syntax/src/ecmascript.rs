@@ -109,11 +109,12 @@ pub use property_selectors::{CheckedKeyofBound, CheckedPropertySelector};
 pub(crate) use property_selectors::{check as checked_property_selectors, closed_keyof_members};
 pub use text::{
     EcmaScriptDirective, EcmaScriptDocTag, EcmaScriptExtension, EcmaScriptKeyword,
-    EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptPackageCondition, EcmaScriptSyntheticKind,
-    EcmaScriptToken, EcmaScriptWellKnownName,
+    EcmaScriptNodeKind, EcmaScriptPackageCondition, EcmaScriptSyntheticKind, EcmaScriptToken,
+    EcmaScriptWellKnownName,
 };
 pub(crate) use wrapped_parameters::arrow_body_with_wrapped_parameters;
 
+use crate::ShippedLanguage;
 use tree_sitter::{Node, Parser};
 
 use crate::document::{ByteRange, SyntaxDocument, SyntaxExportBinding, SyntaxExportKind};
@@ -2572,7 +2573,7 @@ pub(crate) fn analyze_included(
     // A host grammar's ranges already select what this parser reads.
     let parsed = if !ranges.is_empty() {
         parser.parse(source.text, None).map(|tree| (tree, false))
-    } else if EcmaScriptLanguage::TypeScript.matches(&language.name) {
+    } else if ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_typescript) {
         recovery::parse_typescript(&mut parser, source.text, limits)
     } else {
         recovery::parse(&mut parser, source.text)
@@ -2669,13 +2670,11 @@ fn package_capture<'source>(
     language: &Language,
     text: &'source str,
 ) -> crate::static_analysis::Capture<'source> {
-    if EcmaScriptLanguage::TypeScript.matches(&language.name) {
+    if ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_typescript) {
         crate::static_analysis::Capture::for_edge_typescript(
             text,
-            match language.dialect.as_deref() {
-                Some(dialect) if EcmaScriptLanguage::Tsx.matches(dialect) => {
-                    crate::typescript::TypeScriptDialect::Tsx
-                }
+            match ShippedLanguage::of(language) {
+                Some(ShippedLanguage::TypeScriptTsx) => crate::typescript::TypeScriptDialect::Tsx,
                 _ => crate::typescript::TypeScriptDialect::TypeScript,
             },
         )
@@ -2693,7 +2692,7 @@ const DECLARATION_MTS_CTS: u8 = 2;
 /// declaration file extensions. Other source paths use mode zero.
 #[must_use]
 pub fn syntax_cache_path_mode(language: &Language, path: &ProjectPath) -> u8 {
-    if !EcmaScriptLanguage::TypeScript.matches(&language.name) {
+    if !ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_typescript) {
         return 0;
     }
     let path = path.as_str();
@@ -2716,7 +2715,7 @@ fn finish_package_type_recovery(
     symbols: &mut [crate::SyntaxSymbol],
 ) -> bool {
     if !original_unit
-        || !EcmaScriptLanguage::TypeScript.matches(&language.name)
+        || !ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_typescript)
         || !root.has_error()
     {
         return false;
@@ -2831,7 +2830,7 @@ fn complete_region(root: Node<'_>, range: ByteRange) -> Option<Node<'_>> {
 
 /// Whether `language` names the JavaScript grammar.
 fn is_javascript(language: &Language) -> bool {
-    EcmaScriptLanguage::JavaScript.matches(&language.name)
+    ShippedLanguage::of(language) == Some(ShippedLanguage::JavaScript)
 }
 
 fn append_package_declarations(
@@ -2866,7 +2865,7 @@ fn append_package_declarations(
         mapped_types,
         typed_patterns,
     } = candidates;
-    let scoped = if EcmaScriptLanguage::TypeScript.matches(&language.name) {
+    let scoped = if ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_typescript) {
         overload_parameters::capture(symbols, &parameters, facts, root)
     } else {
         scoped_function_parameters::capture(symbols, &parameters, facts)

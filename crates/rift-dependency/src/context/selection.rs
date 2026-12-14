@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use rift_protocol::context::SelectionUnavailable;
 use rift_protocol::identity::{Registry, SymbolAddressNamespace, SymbolNamespace};
+use rift_protocol::language::ShippedLanguage;
 use rift_protocol::revision::Revision;
 
 use super::DependencyContext;
@@ -134,7 +135,9 @@ fn matches_owner(
             entry.manager == crate::STANDARD_LIBRARY_MANAGER
                 && StandardLibrary::from_name(&entry.name).is_some_and(|library| {
                     library.runtime() == runtime
-                        || library == StandardLibrary::Rust && runtime == "rust"
+                        || library == StandardLibrary::Rust
+                            && ShippedLanguage::from_identity_segment(runtime)
+                                == Some(ShippedLanguage::Rust)
                 })
         }
         _ => false,

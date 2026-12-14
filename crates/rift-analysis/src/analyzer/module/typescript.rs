@@ -10,9 +10,8 @@ use rift_core::ProjectPath;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace, SymbolPath};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptPackageCondition,
-    LogicalDeclaration, ScopedIdentityAnchors, SyntaxExportBinding, SyntaxExportKind, SyntaxFacts,
-    SyntaxSymbol,
+    ByteRange, EcmaScriptNodeKind, EcmaScriptPackageCondition, LogicalDeclaration,
+    ScopedIdentityAnchors, SyntaxExportBinding, SyntaxExportKind, SyntaxFacts, SyntaxSymbol,
 };
 use serde::{Deserialize, Deserializer, de};
 
@@ -36,6 +35,18 @@ pub(crate) use entry::{
 };
 pub(crate) use resolution::ResolutionModes;
 
+/// The shipped ECMAScript entry language of a physical module.
+fn module_language(language: &rift_protocol::read::Language) -> Option<ShippedLanguage> {
+    let shipped = rift_syntax::ShippedLanguage::of(language)?;
+    shipped
+        .is_ecmascript()
+        .then_some(if shipped.is_typescript() {
+            ShippedLanguage::TypeScript
+        } else {
+            ShippedLanguage::JavaScript
+        })
+}
+
 pub(super) fn manifest_path(directory: &str) -> String {
     if directory.is_empty() {
         PACKAGE_MANIFEST.into()
@@ -57,13 +68,10 @@ pub(super) fn changed_metadata_paths(
     let Some(metadata) = captured_metadata(input) else {
         return BTreeSet::new();
     };
-    [
-        EcmaScriptLanguage::JavaScript,
-        EcmaScriptLanguage::TypeScript,
-    ]
-    .into_iter()
-    .filter_map(|language| entry_path(&metadata, language))
-    .collect()
+    [ShippedLanguage::JavaScript, ShippedLanguage::TypeScript]
+        .into_iter()
+        .filter_map(|language| entry_path(&metadata, language))
+        .collect()
 }
 
 /// Establishes declarations in an entry module from captured owner and metadata.
@@ -111,17 +119,13 @@ fn prepare_with(
     // Each file an entry names, with a module or without one the entries settle.
     let mut entry_files = BTreeSet::new();
     if let Some(metadata) = &metadata {
-        let entries = [
-            EcmaScriptLanguage::TypeScript,
-            EcmaScriptLanguage::JavaScript,
-        ]
-        .map(|language| {
+        let entries = [ShippedLanguage::TypeScript, ShippedLanguage::JavaScript].map(|language| {
             let has_files = selected
                 .iter()
-                .any(|file| language.matches(&file.syntax.language().name));
+                .any(|file| module_language(file.syntax.language()) == Some(language));
             let (modules, unresolved) = entry_modules(&files, metadata, language, has_files);
             prepared.unresolved_exports |=
-                unresolved && (has_files || language != EcmaScriptLanguage::TypeScript);
+                unresolved && (has_files || language != ShippedLanguage::TypeScript);
             (language, modules)
         });
         // The file an admitted observation names holds its module before any file the
@@ -148,14 +152,13 @@ fn prepare_with(
         let inventory = selected
             .iter()
             .filter_map(|file| {
-                EcmaScriptLanguage::parse(&file.syntax.language().name)
-                    .map(|language| (file.path, language))
+                module_language(file.syntax.language()).map(|language| (file.path, language))
             })
             .collect::<BTreeSet<_>>();
         for (language, modules) in &entries {
             if selected
                 .iter()
-                .any(|file| language.matches(&file.syntax.language().name))
+                .any(|file| module_language(file.syntax.language()) == Some(*language))
             {
                 prepared.unresolved_exports |= modules
                     .keys()
@@ -165,7 +168,7 @@ fn prepare_with(
         for file in selected {
             let Some(module) = entries
                 .iter()
-                .find(|(language, _)| language.matches(&file.syntax.language().name))
+                .find(|(language, _)| module_language(file.syntax.language()) == Some(*language))
                 .and_then(|(_, modules)| modules.get(file.path))
                 .and_then(Option::as_deref)
             else {
@@ -219,7 +222,7 @@ fn prepare_relative_augmentations(
     prepared: &mut PreparedModule,
 ) {
     for file in selected {
-        if !EcmaScriptLanguage::TypeScript.matches(file.syntax.language().name.as_str())
+        if !ShippedLanguage::of(file.syntax.language()).is_some_and(ShippedLanguage::is_typescript)
             || !selected_source_is_valid(files, file)
         {
             continue;
@@ -777,7 +780,7 @@ pub(crate) fn checked_javascript_module_paths<'input>(
         entry_modules(
             &PackageFiles::captured(input),
             &metadata,
-            EcmaScriptLanguage::JavaScript,
+            ShippedLanguage::JavaScript,
             true,
         )
         .0
@@ -875,10 +878,10 @@ fn captured_metadata(input: &ModulePlacementInput<'_>) -> Option<PackageMetadata
 fn entry_modules(
     files: &PackageFiles<'_>,
     metadata: &PackageMetadata,
-    language: EcmaScriptLanguage,
+    language: ShippedLanguage,
     has_files: bool,
 ) -> (BTreeMap<ProjectPath, Option<String>>, bool) {
-    let mut declaration_root = (language == EcmaScriptLanguage::TypeScript)
+    let mut declaration_root = (language == ShippedLanguage::TypeScript)
         .then(|| metadata.exports.as_ref()?.direct_root()?.strip_prefix("./"))
         .flatten()
         .and_then(|runtime| files.runtime_declaration(runtime));
@@ -903,7 +906,7 @@ fn entry_modules(
         })
         .collect::<BTreeMap<_, _>>();
     let mut candidates = BTreeMap::<ProjectPath, Vec<EntryCandidate>>::new();
-    let mut declaration_subpaths = if language == EcmaScriptLanguage::TypeScript {
+    let mut declaration_subpaths = if language == ShippedLanguage::TypeScript {
         runtime_subpath_declarations(files, export_map, &pattern_entries)
     } else {
         BTreeMap::new()
@@ -974,7 +977,7 @@ fn pattern_candidates(
     name: &str,
     key: &str,
     target: &ExportTarget,
-    language: EcmaScriptLanguage,
+    language: ShippedLanguage,
 ) -> Option<BTreeMap<ProjectPath, EntryCandidate>> {
     let (prefix, suffix) = key.split_once('*').filter(|(prefix, suffix)| {
         prefix.starts_with("./")
@@ -1062,7 +1065,7 @@ fn runtime_subpath_declarations(
                 continue;
             }
             let Some(path) = target
-                .target(EcmaScriptLanguage::TypeScript)
+                .target(ShippedLanguage::TypeScript)
                 .and_then(|path| path.strip_prefix("./"))
                 .filter(|path| export_subpath_is_valid(path))
                 .and_then(|path| ProjectPath::new(path).ok())
@@ -1169,7 +1172,7 @@ pub(crate) fn direct_root_export(manifest: &str) -> Option<ProjectPath> {
         .flatten()
 }
 
-fn entry_path(metadata: &PackageMetadata, language: EcmaScriptLanguage) -> Option<ProjectPath> {
+fn entry_path(metadata: &PackageMetadata, language: ShippedLanguage) -> Option<ProjectPath> {
     let target = entry_target(metadata, language)?;
     let path = ProjectPath::new(target.strip_prefix("./").unwrap_or(target)).ok()?;
     (!path.as_str().is_empty()).then_some(path)
@@ -1196,12 +1199,12 @@ fn map_declared_types(
     {
         return;
     }
-    let Entry::File(types_path) = entry::resolve(files, metadata, EcmaScriptLanguage::TypeScript)
+    let Entry::File(types_path) = entry::resolve(files, metadata, ShippedLanguage::TypeScript)
     else {
         return;
     };
     let Entry::File(implementation_path) =
-        entry::resolve(files, metadata, EcmaScriptLanguage::JavaScript)
+        entry::resolve(files, metadata, ShippedLanguage::JavaScript)
     else {
         return;
     };
@@ -1359,7 +1362,7 @@ fn named_export_targets_in<'facts>(
     exports
 }
 
-fn entry_target(metadata: &PackageMetadata, language: EcmaScriptLanguage) -> Option<&str> {
+fn entry_target(metadata: &PackageMetadata, language: ShippedLanguage) -> Option<&str> {
     if let Some(exports) = &metadata.exports {
         return exports.target(language);
     }
@@ -1367,14 +1370,14 @@ fn entry_target(metadata: &PackageMetadata, language: EcmaScriptLanguage) -> Opt
         return None;
     }
     match language {
-        EcmaScriptLanguage::TypeScript => metadata.package_file(),
-        EcmaScriptLanguage::JavaScript => match (metadata.main(), metadata.module.as_deref()) {
+        ShippedLanguage::TypeScript => metadata.package_file(),
+        ShippedLanguage::JavaScript => match (metadata.main(), metadata.module.as_deref()) {
             (Some(main), Some(module)) if main != module => None,
             (Some(main), _) => Some(main),
             (_, Some(module)) => Some(module),
             _ => None,
         },
-        EcmaScriptLanguage::Tsx => None,
+        _ => None,
     }
 }
 
@@ -1563,20 +1566,17 @@ impl PackageImports {
             let Some(name) = key.strip_prefix('#') else {
                 continue;
             };
-            let targets = [
-                EcmaScriptLanguage::JavaScript,
-                EcmaScriptLanguage::TypeScript,
-            ]
-            .map(|language| {
-                [Loader::Module, Loader::CommonJs].map(|loader| {
-                    target
-                        .selected_target(
-                            language == EcmaScriptLanguage::TypeScript,
-                            consumer_conditions(language, loader),
-                        )
-                        .map(str::to_owned)
-                })
-            });
+            let targets =
+                [ShippedLanguage::JavaScript, ShippedLanguage::TypeScript].map(|language| {
+                    [Loader::Module, Loader::CommonJs].map(|loader| {
+                        target
+                            .selected_target(
+                                language == ShippedLanguage::TypeScript,
+                                consumer_conditions(language, loader),
+                            )
+                            .map(str::to_owned)
+                    })
+                });
             if let Some((prefix, suffix)) = name.split_once('*') {
                 if !suffix.contains('*') && export_subpath_is_valid(&format!("{prefix}x{suffix}")) {
                     patterns.push(PackageImportPattern {
@@ -1685,7 +1685,7 @@ impl Exports {
     /// Whether the subpath `./path` names anything but the file at `path` to a consumer of
     /// `language`. The exact key decides, else the pattern with the longest prefix, as Node
     /// matches them.
-    fn spells_other_file(&self, path: &str, language: EcmaScriptLanguage) -> bool {
+    fn spells_other_file(&self, path: &str, language: ShippedLanguage) -> bool {
         let spelled = format!("./{path}");
         let Some((claim, capture)) = self.subpath_claim(&spelled) else {
             return false;
@@ -1756,7 +1756,7 @@ impl Exports {
             .map(|(.., matched, target)| (target, Some(matched)))
     }
 
-    fn target(&self, language: EcmaScriptLanguage) -> Option<&str> {
+    fn target(&self, language: ShippedLanguage) -> Option<&str> {
         match self {
             Self::Direct(path) => Some(path),
             Self::Subpaths(_) => self.entry()?.target(language),
@@ -1849,14 +1849,14 @@ pub(crate) enum Loader {
 /// The conditions a consumer of `language` matches beside `types` and `default`. Custom,
 /// community and bundler conditions match none: no static consumer enables them.
 fn consumer_conditions(
-    language: EcmaScriptLanguage,
+    language: ShippedLanguage,
     loader: Loader,
 ) -> &'static [PackageCondition<'static>] {
     use EcmaScriptPackageCondition::{Import, ModuleSync, Node, Require};
     use PackageCondition::Standard;
     match (language, loader) {
-        (EcmaScriptLanguage::TypeScript, Loader::Module) => &[Standard(Node), Standard(Import)],
-        (EcmaScriptLanguage::TypeScript, Loader::CommonJs) => &[Standard(Node), Standard(Require)],
+        (ShippedLanguage::TypeScript, Loader::Module) => &[Standard(Node), Standard(Import)],
+        (ShippedLanguage::TypeScript, Loader::CommonJs) => &[Standard(Node), Standard(Require)],
         (_, Loader::Module) => &[Standard(Node), Standard(Import), Standard(ModuleSync)],
         (_, Loader::CommonJs) => &[Standard(Node), Standard(Require), Standard(ModuleSync)],
     }
@@ -1908,10 +1908,10 @@ enum SelectedTarget<'metadata> {
 impl ExportTarget {
     /// The target that holds the module identity for `language`: the one an ECMAScript
     /// module consumer selects in the declared order, else the one a `require` selects.
-    fn target(&self, language: EcmaScriptLanguage) -> Option<&str> {
+    fn target(&self, language: ShippedLanguage) -> Option<&str> {
         for loader in [Loader::Module, Loader::CommonJs] {
             match self.select(
-                language == EcmaScriptLanguage::TypeScript,
+                language == ShippedLanguage::TypeScript,
                 consumer_conditions(language, loader),
                 false,
             ) {
@@ -1925,12 +1925,12 @@ impl ExportTarget {
 
     /// Every static loader must exclude this key. TypeScript falls through null
     /// branches, so every reachable branch must exclude it too.
-    fn excludes_all(&self, language: EcmaScriptLanguage) -> bool {
+    fn excludes_all(&self, language: ShippedLanguage) -> bool {
         [Loader::Module, Loader::CommonJs]
             .into_iter()
             .all(|loader| {
                 let conditions = consumer_conditions(language, loader);
-                if language == EcmaScriptLanguage::TypeScript {
+                if language == ShippedLanguage::TypeScript {
                     self.typescript_excludes_all(conditions)
                 } else {
                     matches!(self.node_target(conditions), SelectedTarget::Excluded)
@@ -2014,7 +2014,7 @@ impl ExportTarget {
     /// Whether the target was resolved by its first condition alone: a direct file, a first
     /// `default`, or a first `types` for TypeScript. A subpath that first resolves through
     /// the condition walk never takes a file from such a subpath.
-    fn is_unconditional(&self, language: EcmaScriptLanguage) -> bool {
+    fn is_unconditional(&self, language: ShippedLanguage) -> bool {
         match self {
             Self::Direct(_) => true,
             Self::Unresolved(_) => false,
@@ -2027,7 +2027,7 @@ impl ExportTarget {
                     (condition == PackageCondition::Standard(EcmaScriptPackageCondition::Default)
                         || (condition
                             == PackageCondition::Standard(EcmaScriptPackageCondition::Types)
-                            && language == EcmaScriptLanguage::TypeScript))
+                            && language == ShippedLanguage::TypeScript))
                         && target.is_unconditional(language)
                 })
             }
@@ -2036,7 +2036,7 @@ impl ExportTarget {
 
     /// Whether the target gives a consumer of `language` anything but `file`, with `matched`
     /// in place of `*`. Conditions no static consumer enables count when it enables none.
-    fn names_other(&self, file: &str, matched: Option<&str>, language: EcmaScriptLanguage) -> bool {
+    fn names_other(&self, file: &str, matched: Option<&str>, language: ShippedLanguage) -> bool {
         let is_file = |path: &str| match matched {
             Some(matched) => path.replace('*', matched) == file,
             None => path == file,
@@ -2044,11 +2044,7 @@ impl ExportTarget {
         let mut unmatched = true;
         for loader in [Loader::Module, Loader::CommonJs] {
             let conditions = consumer_conditions(language, loader);
-            match self.select(
-                language == EcmaScriptLanguage::TypeScript,
-                conditions,
-                false,
-            ) {
+            match self.select(language == ShippedLanguage::TypeScript, conditions, false) {
                 SelectedTarget::Unmatched => continue,
                 SelectedTarget::Excluded => {}
                 SelectedTarget::Path { path, .. } if is_file(path) => {}

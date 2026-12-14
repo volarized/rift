@@ -7,6 +7,7 @@
 //! declaration rules live in [`crate::ecmascript`], shared with the
 //! JavaScript provider.
 
+use rift_protocol::language::ShippedLanguage;
 use std::sync::OnceLock;
 
 use rift_protocol::read::{Language, SyntaxKind};
@@ -33,15 +34,11 @@ impl TypeScriptDialect {
     }
 
     fn language(self) -> Language {
-        Language {
-            name: ecmascript::EcmaScriptLanguage::TypeScript
-                .as_str()
-                .to_owned(),
-            dialect: match self {
-                Self::TypeScript => None,
-                Self::Tsx => Some(ecmascript::EcmaScriptLanguage::Tsx.as_str().to_owned()),
-            },
+        match self {
+            Self::TypeScript => ShippedLanguage::TypeScript,
+            Self::Tsx => ShippedLanguage::TypeScriptTsx,
         }
+        .language()
     }
 
     pub(crate) fn grammar(self) -> tree_sitter::Language {

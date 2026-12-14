@@ -1,6 +1,7 @@
 //! Placement of shorthand written to an earlier module variable.
 
-use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind};
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::EcmaScriptNodeKind;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::SymbolFqdn;
@@ -26,7 +27,8 @@ impl<'source> FileScopes<'source> {
         let Some(facts) = file.syntax.static_facts().filter(|facts| {
             !facts.assigned_objects().is_empty()
                 && !withheld.is_empty()
-                && file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str()
+                && (ShippedLanguage::of(file.syntax.language())
+                    == Some(ShippedLanguage::JavaScript))
                 && !file.syntax.has_errors()
                 && file.syntax.left_out_declaration_count() == 0
         }) else {

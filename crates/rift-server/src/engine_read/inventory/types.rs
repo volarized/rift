@@ -1,5 +1,6 @@
 //! Declared type positions and inferred type requests for engine inventories.
 
+use rift_protocol::language::ShippedLanguage;
 use std::collections::BTreeMap;
 
 use lsp_types::Position;
@@ -12,7 +13,8 @@ use super::{InventoryPosition, InventoryReport};
 pub(super) fn declared_types(
     file: &rift_index::IndexedFile,
 ) -> Result<BTreeMap<u64, Vec<usize>>, RiftError> {
-    let mut types = if file.syntax().language().name == "rust" {
+    let mut types = if ShippedLanguage::of(file.syntax().language()) == Some(ShippedLanguage::Rust)
+    {
         rust_types(file.source())?
     } else {
         BTreeMap::new()

@@ -1,5 +1,6 @@
 //! ECMAScript containment, access, type usage, and override facts.
 
+use rift_protocol::language::ShippedLanguage;
 use rift_syntax::EcmaScriptExtension;
 use rift_syntax::EcmaScriptKeyword;
 use rift_syntax::EcmaScriptWellKnownName;
@@ -10,7 +11,6 @@ use rift_core::{ReferenceRole, SourceLocation, SourceRange};
 use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_provider::NormalizedTarget;
-use rift_syntax::EcmaScriptLanguage;
 use rift_syntax::{
     ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee, StaticReference,
     SyntaxExportBinding, SyntaxExportKind, SyntaxSymbol, TypeScriptDialect,
@@ -33,7 +33,7 @@ impl<'source> Index<'source> {
         let start = result.occurrences.len();
         'files: for file in self.files.values() {
             let facts = file.document.facts;
-            if facts.language().name != EcmaScriptLanguage::TypeScript.as_str()
+            if !ShippedLanguage::of(facts.language()).is_some_and(ShippedLanguage::is_typescript)
                 || !facts.declaration_syntax_complete()
                 || !is_declaration_file(file.document.path.as_str())
             {
@@ -109,7 +109,9 @@ impl<'source> Index<'source> {
     ) {
         let start = result.occurrences.len();
         'files: for file in self.files.values() {
-            if file.document.facts.language().name != EcmaScriptLanguage::TypeScript.as_str() {
+            if !ShippedLanguage::of(file.document.facts.language())
+                .is_some_and(ShippedLanguage::is_typescript)
+            {
                 continue;
             }
             for reference in file
@@ -185,7 +187,7 @@ impl<'source> Index<'source> {
         let start = result.occurrences.len();
         'files: for file in self.files.values() {
             let facts = file.document.facts;
-            if facts.language().name != EcmaScriptLanguage::TypeScript.as_str()
+            if !ShippedLanguage::of(facts.language()).is_some_and(ShippedLanguage::is_typescript)
                 || !facts.declaration_syntax_complete()
             {
                 continue;
@@ -214,7 +216,7 @@ impl<'source> Index<'source> {
         let provider = TypeScriptSyntaxProvider::new(TypeScriptDialect::TypeScript);
         for file in self.files.values() {
             let facts = file.document.facts;
-            if facts.language().name != EcmaScriptLanguage::TypeScript.as_str()
+            if !ShippedLanguage::of(facts.language()).is_some_and(ShippedLanguage::is_typescript)
                 || facts.declaration_syntax_complete()
                 || !is_declaration_file(file.document.path.as_str())
             {
@@ -307,7 +309,8 @@ impl<'source> Index<'source> {
     ) {
         let start = result.occurrences.len();
         'files: for file in self.files.values().filter(|file| {
-            file.document.facts.language().name == EcmaScriptLanguage::TypeScript.as_str()
+            ShippedLanguage::of(file.document.facts.language())
+                .is_some_and(ShippedLanguage::is_typescript)
                 && file.document.facts.declaration_syntax_complete()
                 && self.javascript_has_file_module(file)
         }) {
@@ -610,7 +613,8 @@ impl<'source> Index<'source> {
             }
             if occurrence.is_none()
                 && reference.role == ReferenceRole::Type
-                && file.document.facts.language().name == EcmaScriptLanguage::TypeScript.as_str()
+                && ShippedLanguage::of(file.document.facts.language())
+                    .is_some_and(ShippedLanguage::is_typescript)
                 && file.document.facts.declaration_syntax_complete()
                 && !file.members.contains_key(&reference.target)
                 && file
@@ -1152,7 +1156,8 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<StaticOccurrence> {
         // Node ESM file lookup applies to JavaScript only under node16 or nodenext.
-        if EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
+        if (ShippedLanguage::of(file.document.facts.language())
+            == Some(ShippedLanguage::JavaScript))
             && self
                 .javascript
                 .typescript_loader(file.document.path.as_str())
@@ -1412,7 +1417,8 @@ impl<'source> Index<'source> {
     ) {
         let start = result.occurrences.len();
         'files: for file in self.files.values().filter(|file| {
-            EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
+            (ShippedLanguage::of(file.document.facts.language())
+                == Some(ShippedLanguage::JavaScript))
                 && self.javascript_has_file_module(file)
                 && file.document.facts.declaration_syntax_complete()
         }) {
@@ -1457,7 +1463,8 @@ impl<'source> Index<'source> {
     ) {
         result.commonjs_export_import_start = Some(result.occurrences.len());
         for file in self.files.values().filter(|file| {
-            EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
+            (ShippedLanguage::of(file.document.facts.language())
+                == Some(ShippedLanguage::JavaScript))
                 && self.javascript_has_file_module(file)
                 && file.document.facts.declaration_syntax_complete()
         }) {
@@ -1626,7 +1633,8 @@ impl<'source> Index<'source> {
         let loader = kind.loader(&self.javascript, current);
         // TypeScript applies Node ESM file lookup to JavaScript only under node16 or
         // nodenext. Bundler and node10 projects keep extension and folder probing.
-        if EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
+        if (ShippedLanguage::of(file.document.facts.language())
+            == Some(ShippedLanguage::JavaScript))
             && loader == Loader::Module
         {
             let imported = javascript_exports::javascript_esm_extension(&path)
@@ -1638,7 +1646,8 @@ impl<'source> Index<'source> {
         let imported = if declaration_only
             || (kind != ImportKind::Require
                 && loader == Loader::Module
-                && EcmaScriptLanguage::TypeScript.matches(&file.document.facts.language().name))
+                && ShippedLanguage::of(file.document.facts.language())
+                    .is_some_and(ShippedLanguage::is_typescript))
         {
             javascript_exports::declared_file(
                 &self.files,
@@ -1725,12 +1734,12 @@ impl Target<'_> {
 
     /// Package declarations admitted through a physical scope with no shared name anchor.
     pub(super) fn is_physical_only_javascript_package_symbol(self) -> bool {
-        EcmaScriptLanguage::JavaScript.matches(&self.file.facts.language().name)
+        ShippedLanguage::of(self.file.facts.language()) == Some(ShippedLanguage::JavaScript)
             && self.is_physical_only_package_symbol()
     }
 
     fn is_scoped_typescript_union_property(self) -> bool {
-        self.file.facts.language().name == EcmaScriptLanguage::TypeScript.as_str()
+        ShippedLanguage::of(self.file.facts.language()).is_some_and(ShippedLanguage::is_typescript)
             && self.symbol.kind == EcmaScriptSymbolKind::Property.as_str()
             && self.symbol.syntax_element_kind
                 == Some(EcmaScriptNodeKind::PropertySignature.as_str())

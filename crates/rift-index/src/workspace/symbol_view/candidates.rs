@@ -1,6 +1,7 @@
 //! Candidate metadata derived from original provider contributions, before public address grouping.
 
 use rift_core::{Contribution, ContributionKey, ContributionReference, SymbolRecord};
+use rift_protocol::language::ShippedLanguage;
 use rift_protocol::{
     identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolFqdn},
     read::{SourceLocation, TextRange},
@@ -50,7 +51,7 @@ impl WorkspaceIndex {
     /// Candidates of every symbol in `language`, the targets a static use can reach.
     pub(crate) fn occurrence_candidates(
         &self,
-        language: &str,
+        language: ShippedLanguage,
     ) -> Result<SymbolCandidateCatalog, RiftError> {
         let graph = self.normalized_graph();
         let mut rows = Vec::new();
@@ -58,7 +59,9 @@ impl WorkspaceIndex {
             let Some((_, Some(owner))) = graph.record_state(position) else {
                 continue;
             };
-            if owner.language().name != language {
+            if !ShippedLanguage::of(&owner.language()).is_some_and(|owner| {
+                owner == language || owner.is_typescript() && language.is_typescript()
+            }) {
                 continue;
             }
             let address = rift_analysis::PackageAnalyzer::symbol_address(
@@ -191,13 +194,15 @@ fn candidate_groups<'graph>(
 ) -> Vec<Group<'graph>> {
     // A TypeScript source anchored under a JavaScript owner carries the resolver's
     // established declaration alias. Keep its overloads with that implementation.
-    let typescript = owner.language().name == "typescript"
+    let typescript = ShippedLanguage::of(&owner.language())
+        .is_some_and(ShippedLanguage::is_typescript)
         || members.iter().any(|member| {
-            member
-                .facts()
-                .is_some_and(|facts| source_language(member, facts, files).name == "typescript")
+            member.facts().is_some_and(|facts| {
+                ShippedLanguage::of(source_language(member, facts, files))
+                    .is_some_and(ShippedLanguage::is_typescript)
+            })
         });
-    let java = owner.language().name == "java";
+    let java = ShippedLanguage::of(&owner.language()) == Some(ShippedLanguage::Java);
     let mut declarations = BTreeMap::<SymbolBinding, (usize, usize, bool)>::new();
     for member in members {
         let counts = declarations

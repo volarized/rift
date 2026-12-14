@@ -1,5 +1,6 @@
 //! Resolves explicit JavaScript module paths and lexical bindings.
 
+use rift_protocol::language::ShippedLanguage;
 use rift_syntax::EcmaScriptSymbolKind;
 use rift_syntax::EcmaScriptWellKnownName;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,7 +12,7 @@ use rift_provider::NormalizedTarget;
 use rift_syntax::{
     ByteRange, HeritageEdge, StaticBinding, StaticBindingKind, StaticCall, StaticCallee,
 };
-use rift_syntax::{EcmaScriptExtension, EcmaScriptKeyword, EcmaScriptLanguage, EcmaScriptNodeKind};
+use rift_syntax::{EcmaScriptExtension, EcmaScriptKeyword, EcmaScriptNodeKind};
 
 use super::javascript_scopes::Scopes;
 use super::javascript_workspaces::WorkspacePackages;
@@ -233,7 +234,7 @@ impl<'source> PackageModes<'source> {
         let mut module_syntax = std::collections::BTreeSet::new();
         for file in files
             .values()
-            .filter(|file| javascript_or_typescript(&file.document.facts.language().name))
+            .filter(|file| javascript_or_typescript(file.document.facts.language()))
         {
             if file.facts.has_javascript_module_syntax() {
                 module_syntax.insert(file.document.path.as_str());
@@ -668,7 +669,7 @@ impl<'source> Index<'source> {
         }
         for file in self.files.values().filter(|file| {
             let facts = file.document.facts;
-            javascript_or_typescript(&facts.language().name)
+            javascript_or_typescript(facts.language())
                 && !facts.has_errors()
                 && facts.left_out_declaration_count() == 0
         }) {
@@ -1448,7 +1449,8 @@ impl<'source> Index<'source> {
         if !matches!(
             role,
             rift_core::ReferenceRole::Read | rift_core::ReferenceRole::Call
-        ) || !EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
+        ) || ShippedLanguage::of(file.document.facts.language())
+            != Some(ShippedLanguage::JavaScript)
             || self.javascript.mode(supplied.document.path.as_str(), work) != ModuleMode::CommonJs
             || supplied.facts.has_javascript_module_syntax()
         {
@@ -1964,7 +1966,8 @@ fn typescript_namespace_binding<'source>(
     left: &'source StaticBinding,
     right: &'source StaticBinding,
 ) -> Option<&'source StaticBinding> {
-    if !EcmaScriptLanguage::TypeScript.matches(&file.document.facts.language().name)
+    if !ShippedLanguage::of(file.document.facts.language())
+        .is_some_and(ShippedLanguage::is_typescript)
         || left.kind != StaticBindingKind::Local
         || right.kind != StaticBindingKind::Local
         || left.scope != right.scope
@@ -2089,8 +2092,8 @@ fn shared_variable_binding(
 }
 
 /// Whether a syntax facts language name is JavaScript or TypeScript.
-pub(super) fn javascript_or_typescript(name: &str) -> bool {
-    EcmaScriptLanguage::JavaScript.matches(name) || EcmaScriptLanguage::TypeScript.matches(name)
+pub(super) fn javascript_or_typescript(language: &rift_protocol::read::Language) -> bool {
+    ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript)
 }
 
 #[cfg(test)]

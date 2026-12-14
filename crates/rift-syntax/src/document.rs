@@ -1,5 +1,6 @@
 //! Generic syntax facts one provider emits for one source file.
 
+use rift_protocol::language::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -818,7 +819,7 @@ impl SyntaxDocument {
         language: &Language,
         syntax_elements: &[SyntaxElement],
     ) -> Option<Vec<MacroInvocation>> {
-        (language.name == "rust" && language.dialect.is_none()).then(|| {
+        (ShippedLanguage::of(language) == Some(ShippedLanguage::Rust)).then(|| {
             syntax_elements
                 .iter()
                 .filter(|syntax_element| {
@@ -985,7 +986,7 @@ impl SyntaxDocument {
         facts.source_identity = source.identity;
         let source = source.text;
         let syntax_elements = facts.syntax_elements.clone().unwrap_or_default();
-        if facts.language.name == "rust" && facts.language.dialect.is_none() {
+        if ShippedLanguage::of(&facts.language) == Some(ShippedLanguage::Rust) {
             facts.scope = rust_macros::capture_scope(source, &syntax_elements, facts.has_errors);
         }
         if let Some(invocations) = &mut facts.macro_invocations {
@@ -1123,7 +1124,7 @@ impl SyntaxFacts {
         source: crate::SyntaxSource<'_>,
         qualified: crate::RustSourceModule,
     ) -> Option<SyntaxSymbol> {
-        if self.language.name != "rust"
+        if ShippedLanguage::of(&self.language) != Some(ShippedLanguage::Rust)
             || self.has_errors
             || self.left_out_declaration_count() != 0
             || !self.parsed_from(source)
@@ -1234,7 +1235,7 @@ impl SyntaxFacts {
     /// Qualified names of TypeScript methods that can own a value parameter.
     #[must_use]
     pub fn typescript_method_names(&self) -> BTreeSet<&str> {
-        if self.language.name != "typescript"
+        if !ShippedLanguage::of(&self.language).is_some_and(ShippedLanguage::is_typescript)
             || !self
                 .symbols
                 .iter()
@@ -1253,8 +1254,14 @@ impl SyntaxFacts {
     #[must_use]
     pub fn primary_symbols_len(&self) -> usize {
         if matches!(
-            self.language.name.as_str(),
-            "rust" | "python" | "javascript" | "typescript"
+            ShippedLanguage::of(&self.language),
+            Some(
+                ShippedLanguage::Rust
+                    | ShippedLanguage::Python
+                    | ShippedLanguage::JavaScript
+                    | ShippedLanguage::TypeScript
+                    | ShippedLanguage::TypeScriptTsx
+            )
         ) {
             self.symbols
                 .iter()

@@ -14,8 +14,7 @@ fn parsed(
     limits: SyntaxLimits,
 ) -> SyntaxDocument {
     let path = ProjectPath::new(path).expect("fixture path");
-    shipped
-        .definition()
+    rift_syntax::language::definition(shipped)
         .syntax_provider()
         .analyze(
             SyntaxSource {
@@ -36,7 +35,7 @@ fn assert_syntax_element_kinds(
 ) {
     let document = parsed(shipped, "source", text, SyntaxLimits::default());
     assert!(!document.has_errors());
-    let provider = shipped.definition().syntax_provider();
+    let provider = rift_syntax::language::definition(shipped).syntax_provider();
     for (kind, source) in expected {
         let syntax_element = document
             .syntax_elements()
@@ -190,7 +189,7 @@ fn new_source_providers_refuse_byte_syntax_element_and_depth_bounds() {
     ];
     let path = ProjectPath::new("source.fixture").expect("fixture path");
     for (shipped, text) in cases {
-        let provider = shipped.definition().syntax_provider();
+        let provider = rift_syntax::language::definition(shipped).syntax_provider();
         for limits in [
             SyntaxLimits::new(1, 1000, 100).expect("byte bound"),
             SyntaxLimits::new(10000, 1, 100).expect("syntax element bound"),

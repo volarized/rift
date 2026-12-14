@@ -1,7 +1,8 @@
 //! Calls through an object returned by a checked local binding.
 
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::EcmaScriptNodeKind;
 use rift_syntax::EcmaScriptWellKnownName;
-use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
@@ -261,7 +262,9 @@ impl<'source> Index<'source> {
             if work.exhausted {
                 break;
             }
-            if file.document.facts.language().name != EcmaScriptLanguage::JavaScript.as_str() {
+            if ShippedLanguage::of(file.document.facts.language())
+                != Some(ShippedLanguage::JavaScript)
+            {
                 continue;
             }
             let Some(coverage) = result.edge_calls.get_mut(file.document.placement.unit()) else {
@@ -453,7 +456,8 @@ impl<'source> Index<'source> {
         work.javascript_lookup(|work| {
             let (function, declared, objects) =
                 self.javascript_call_returned_objects(file, call, work)?;
-            if declared.document.facts.language().name != EcmaScriptLanguage::JavaScript.as_str()
+            if ShippedLanguage::of(declared.document.facts.language())
+                != Some(ShippedLanguage::JavaScript)
                 || !plain_function(declared, function)
             {
                 return None;

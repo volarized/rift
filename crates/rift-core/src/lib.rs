@@ -34,6 +34,7 @@ pub use path::{PathKind, PathViolation, ProjectPath, SourcePath};
 pub use rift_protocol::file_identity::UnixStatus;
 pub use rift_protocol::file_identity::{FileIdentity, FileStat, GitBlobId};
 pub use rift_protocol::identity::{Registry, ReleaseOrigin};
+pub use rift_protocol::language::ShippedLanguage;
 pub use rift_protocol::revision::Revision;
 pub use semantic::{
     CONTRIBUTION_EVIDENCE_MAX, CONTRIBUTION_FACTS_MAX, CONTRIBUTION_NAMESPACE_BYTES_MAX,

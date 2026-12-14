@@ -8,8 +8,7 @@ fn native_function_prototypes_and_nested_pointer_declarations_keep_distinct_kind
     let text = "int open(void); int *address(void); int (parenthesized)(void); int (*factory(void))(void); int (*callback)(void); int (*callbacks[2])(void); typedef int Port;";
     for shipped in [ShippedLanguage::C, ShippedLanguage::Cpp] {
         let path = ProjectPath::new("client.h").expect("fixture path");
-        let document = shipped
-            .definition()
+        let document = rift_syntax::language::definition(shipped)
             .syntax_provider()
             .analyze(
                 SyntaxSource {
@@ -44,8 +43,7 @@ fn native_function_prototypes_and_nested_pointer_declarations_keep_distinct_kind
 fn cpp_method_prototypes_and_function_references_keep_distinct_kinds() {
     let text = "struct Client { int open() const; int (*callback)(); }; extern int (&reference)(); extern int (&factory())();";
     let path = ProjectPath::new("client.hpp").expect("fixture path");
-    let document = ShippedLanguage::Cpp
-        .definition()
+    let document = rift_syntax::language::definition(ShippedLanguage::Cpp)
         .syntax_provider()
         .analyze(
             SyntaxSource {
@@ -77,8 +75,7 @@ fn every_native_declarator_in_one_declaration_preserves_its_name() {
     for shipped in [ShippedLanguage::C, ShippedLanguage::Cpp] {
         let path = ProjectPath::new("client.h").expect("fixture path");
         let text = "int first = external(4), second = first; int open(void), close(void); int (*callback)(void), value;";
-        let document = shipped
-            .definition()
+        let document = rift_syntax::language::definition(shipped)
             .syntax_provider()
             .analyze(
                 SyntaxSource {
@@ -125,8 +122,7 @@ fn every_native_declarator_in_one_declaration_preserves_its_name() {
 fn cython_multiple_names_exclude_initializer_references() {
     let path = ProjectPath::new("client.pyx").expect("fixture path");
     let text = "cdef int first = external(4), second = first\ncdef int third, fourth\n";
-    let document = ShippedLanguage::Cython
-        .definition()
+    let document = rift_syntax::language::definition(ShippedLanguage::Cython)
         .syntax_provider()
         .analyze(
             SyntaxSource {
@@ -174,8 +170,7 @@ fn qualified_cpp_prototype_and_cython_pointer_keep_declaration_and_name_ranges()
     ];
     for (shipped, path, text, declaration, expected) in cases {
         let path = ProjectPath::new(path).expect("fixture path");
-        let document = shipped
-            .definition()
+        let document = rift_syntax::language::definition(shipped)
             .syntax_provider()
             .analyze(
                 SyntaxSource {
@@ -213,7 +208,7 @@ fn wide_native_declarations_keep_every_name_without_cross_parse_state() {
     let names = (0..COUNT).map(|index| format!("value{index} = external({index})"));
     let text = format!("int {};", names.collect::<Vec<_>>().join(", "));
     for shipped in [ShippedLanguage::C, ShippedLanguage::Cpp] {
-        let provider = shipped.definition().syntax_provider();
+        let provider = rift_syntax::language::definition(shipped).syntax_provider();
         let document = provider
             .analyze(
                 SyntaxSource {

@@ -2,13 +2,13 @@
 
 mod returned_locals;
 
+use rift_protocol::language::ShippedLanguage;
 use rift_syntax::EcmaScriptKeyword;
 use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
 use rift_provider::NormalizedTarget;
-use rift_syntax::EcmaScriptLanguage;
 use rift_syntax::{
     ByteRange, StaticBinding, StaticCall, StaticCallee, StaticFacts, StaticFunctionContext,
     StaticMemberCallback,
@@ -624,7 +624,8 @@ impl<'source> Index<'source> {
     ) {
         let start = result.occurrences.len();
         'files: for file in self.files.values() {
-            if !EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
+            if ShippedLanguage::of(file.document.facts.language())
+                != Some(ShippedLanguage::JavaScript)
                 || !file.document.facts.declaration_syntax_complete()
             {
                 continue;
@@ -660,7 +661,8 @@ impl<'source> Index<'source> {
             let [Some(object)] = objects else {
                 return None;
             };
-            if !EcmaScriptLanguage::JavaScript.matches(&declared.document.facts.language().name)
+            if ShippedLanguage::of(declared.document.facts.language())
+                != Some(ShippedLanguage::JavaScript)
                 || !declared.document.facts.declaration_syntax_complete()
                 || !declared.callbacks.plain_return_objects.contains(object)
             {
@@ -754,8 +756,10 @@ impl<'source> Index<'source> {
             let mut pair_target: Option<Target<'source>> = None;
             let mut resolve_pair = pair_unchanged
                 && role == ReferenceRole::Call
-                && EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
-                && EcmaScriptLanguage::JavaScript.matches(&declared.document.facts.language().name);
+                && (ShippedLanguage::of(file.document.facts.language())
+                    == Some(ShippedLanguage::JavaScript))
+                && (ShippedLanguage::of(declared.document.facts.language())
+                    == Some(ShippedLanguage::JavaScript));
             for object in objects {
                 let object = (*object)?;
                 let target = Self::javascript_literal_member(declared, object, member, work)?;

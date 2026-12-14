@@ -1,5 +1,6 @@
 //! Bounded original sources used to place an engine target.
 
+use rift_protocol::language::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -62,7 +63,7 @@ impl Sources {
             .ok_or_else(coverage_failure)?;
         let provider = target_language(&owner, extension)?;
         let mut import_roots = Vec::new();
-        if provider == "python" {
+        if provider == ShippedLanguage::Python {
             import_roots.push(match &owner {
                 SymbolNamespace::Runtime { .. } => PackageImportRoot::runtime(owner.clone(), None)?,
                 _ => python_import_root(import_root.as_ref().ok_or_else(coverage_failure)?)?,
@@ -73,10 +74,7 @@ impl Sources {
             context: BTreeMap::new(),
             owner,
             origin,
-            language: Language {
-                name: provider.to_owned(),
-                dialect: None,
-            },
+            language: provider.language(),
             import_roots,
             root,
             limits,
@@ -87,7 +85,7 @@ impl Sources {
                 .context
                 .insert(ProjectPath::new("package.json")?, metadata);
         }
-        if provider == "rust" {
+        if provider == ShippedLanguage::Rust {
             let manifest = match &captured.owner {
                 SymbolNamespace::Runtime { .. } => {
                     let directory = callee
@@ -132,7 +130,7 @@ impl Sources {
         #[cfg(test)]
         super::runs::record(tree, callee);
         let mut parsed = BTreeMap::<ProjectPath, IndexedFile>::new();
-        if self.language.name == "rust" {
+        if ShippedLanguage::of(&self.language) == Some(ShippedLanguage::Rust) {
             self.capture_modules(callee, roots, tree, &mut parsed)?;
         }
         let files = sources(&self.files);
@@ -335,33 +333,39 @@ fn target_owner(
     ))
 }
 
-fn target_language(owner: &SymbolNamespace, extension: &str) -> Result<&'static str, RiftError> {
+fn target_language(owner: &SymbolNamespace, extension: &str) -> Result<ShippedLanguage, RiftError> {
     match (owner, extension) {
         (SymbolNamespace::Package { manager, .. }, "py" | "pyi") if manager == "pypi" => {
-            Ok("python")
+            Ok(ShippedLanguage::Python)
         }
-        (SymbolNamespace::Package { manager, .. }, "rs") if manager == "cargo" => Ok("rust"),
+        (SymbolNamespace::Package { manager, .. }, "rs") if manager == "cargo" => {
+            Ok(ShippedLanguage::Rust)
+        }
         (SymbolNamespace::Runtime { runtime }, "py" | "pyi")
             if matches!(runtime.as_str(), "cpython" | "python") =>
         {
-            Ok("python")
+            Ok(ShippedLanguage::Python)
         }
-        (SymbolNamespace::Runtime { runtime }, "rs") if runtime == "rust" => Ok("rust"),
+        (SymbolNamespace::Runtime { runtime }, "rs")
+            if ShippedLanguage::from_identity_segment(runtime) == Some(ShippedLanguage::Rust) =>
+        {
+            Ok(ShippedLanguage::Rust)
+        }
         (SymbolNamespace::Package { manager, .. }, "ts" | "mts" | "cts" | "tsx")
             if manager == "npm" =>
         {
-            Ok("typescript")
+            Ok(ShippedLanguage::TypeScript)
         }
         (SymbolNamespace::Package { manager, .. }, "js" | "mjs" | "cjs" | "jsx")
             if manager == "npm" =>
         {
-            Ok("javascript")
+            Ok(ShippedLanguage::JavaScript)
         }
         (SymbolNamespace::Runtime { runtime }, "ts" | "mts" | "cts") if runtime == "node" => {
-            Ok("typescript")
+            Ok(ShippedLanguage::TypeScript)
         }
         (SymbolNamespace::Runtime { runtime }, "js" | "mjs" | "cjs") if runtime == "node" => {
-            Ok("javascript")
+            Ok(ShippedLanguage::JavaScript)
         }
         _ => Err(coverage_failure()),
     }

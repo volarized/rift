@@ -1,6 +1,7 @@
 //! Initializer children of already separated JavaScript local bindings.
 
-use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind};
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::SymbolFqdn;
@@ -17,7 +18,7 @@ impl<'source> FileScopes<'source> {
         anchors: &BTreeMap<String, SymbolFqdn>,
         scoped: &mut ScopedIdentityAnchors,
     ) {
-        if file.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str() {
+        if ShippedLanguage::of(file.syntax.language()) != Some(ShippedLanguage::JavaScript) {
             return;
         }
         let Some(facts) = file.syntax.static_facts().filter(|_| !scoped.is_empty()) else {

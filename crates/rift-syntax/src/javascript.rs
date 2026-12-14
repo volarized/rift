@@ -6,6 +6,7 @@
 
 use crate::EcmaScriptToken;
 use crate::EcmaScriptWellKnownName;
+use rift_protocol::language::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -27,12 +28,7 @@ pub struct JavaScriptSyntaxProvider {
 impl Default for JavaScriptSyntaxProvider {
     fn default() -> Self {
         Self {
-            language: Language {
-                name: ecmascript::EcmaScriptLanguage::JavaScript
-                    .as_str()
-                    .to_owned(),
-                dialect: None,
-            },
+            language: ShippedLanguage::JavaScript.language(),
         }
     }
 }

@@ -230,14 +230,20 @@ fn selection(
     language: Option<&str>,
     script_type: Option<&str>,
 ) -> Option<EmbeddedLanguage> {
+    let language = match language {
+        None => None,
+        Some("js") => Some(ShippedLanguage::JavaScript),
+        Some("ts") => Some(ShippedLanguage::TypeScript),
+        Some(segment) => Some(ShippedLanguage::from_identity_segment(segment)?),
+    };
     match (host, language, script_type) {
         (
             SCRIPT,
-            None | Some("js" | "javascript"),
+            None | Some(ShippedLanguage::JavaScript),
             None | Some("module" | "text/javascript" | "application/javascript"),
         ) => Some(EmbeddedLanguage::JavaScript),
-        (SCRIPT, Some("ts" | "typescript"), _) => Some(EmbeddedLanguage::TypeScript),
-        (STYLE, None | Some("css"), _) => Some(EmbeddedLanguage::Css),
+        (SCRIPT, Some(ShippedLanguage::TypeScript), _) => Some(EmbeddedLanguage::TypeScript),
+        (STYLE, None | Some(ShippedLanguage::Css), _) => Some(EmbeddedLanguage::Css),
         _ => None,
     }
 }

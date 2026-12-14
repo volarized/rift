@@ -1,5 +1,6 @@
 //! Installed language servers in package manager layouts.
 
+use rift_protocol::language::ShippedLanguage;
 use std::ffi::OsStr;
 use std::io::Read as _;
 use std::path::Path;
@@ -101,10 +102,10 @@ fn installed_cargo_server(
 /// Manager declared by an exact language's project. A packageManager declaration
 /// precedes lockfiles; a package.json without a Bun lockfile uses npm.
 pub(crate) fn detect(language: &str, root: &Path) -> Option<LspPackageManager> {
-    match language {
-        "rust" => Some(LspPackageManager::Cargo),
-        "python" => Some(LspPackageManager::Uv),
-        "javascript" | "typescript" | "typescript:tsx" => {
+    match ShippedLanguage::from_identity_segment(language) {
+        Some(ShippedLanguage::Rust) => Some(LspPackageManager::Cargo),
+        Some(ShippedLanguage::Python) => Some(LspPackageManager::Uv),
+        Some(shipped) if shipped.is_ecmascript() => {
             let declared = read_text(&root.join("package.json"))
                 .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
                 .and_then(|package| package.get("packageManager")?.as_str().map(str::to_owned));

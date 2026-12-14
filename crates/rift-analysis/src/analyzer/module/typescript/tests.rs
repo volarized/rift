@@ -6,8 +6,8 @@ use rift_protocol::{
     read::{PackageIdentity, SourceKind, SourceLocation},
 };
 use rift_syntax::{
-    EcmaScriptLanguage, JavaScriptSyntaxProvider, ShippedLanguage, SyntaxProvider, SyntaxSource,
-    TypeScriptDialect, TypeScriptSyntaxProvider,
+    JavaScriptSyntaxProvider, ShippedLanguage, SyntaxProvider, SyntaxSource, TypeScriptDialect,
+    TypeScriptSyntaxProvider,
 };
 
 use crate::{ExactPackageInput, ExactPackageLimits, PackageSource};
@@ -585,8 +585,8 @@ fn export_conditions_resolve_the_first_one_a_static_consumer_selects() {
         ))
         .expect("captured metadata");
         for (language, expected) in [
-            (EcmaScriptLanguage::TypeScript, types),
-            (EcmaScriptLanguage::JavaScript, implementation),
+            (ShippedLanguage::TypeScript, types),
+            (ShippedLanguage::JavaScript, implementation),
         ] {
             assert_eq!(
                 super::entry_path(&metadata, language)
@@ -601,7 +601,7 @@ fn export_conditions_resolve_the_first_one_a_static_consumer_selects() {
         r#"{"name":"prettier","version":"3.8.5","exports":{".":{"types":"./index.d.ts"}}}"#,
     )
     .expect("captured metadata");
-    assert!(super::entry_path(&metadata, EcmaScriptLanguage::JavaScript).is_none());
+    assert!(super::entry_path(&metadata, ShippedLanguage::JavaScript).is_none());
 }
 
 #[test]
@@ -1159,7 +1159,7 @@ fn package_ambient_original_buffer_keeps_owner_ranges_and_unknown_entry() {
     let metadata: super::PackageMetadata =
         serde_json::from_str(metadata).expect("original metadata");
     assert!(
-        super::entry_path(&metadata, EcmaScriptLanguage::TypeScript).is_none(),
+        super::entry_path(&metadata, ShippedLanguage::TypeScript).is_none(),
         "compiler applicability remains unknown"
     );
 }
