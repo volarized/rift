@@ -59,8 +59,8 @@ mod tests;
 pub const LOCAL_GRAPH: &str = "urn:rift:graph:local";
 
 pub use dataset::{
-    FlowCallSite, GraphDataset, GraphDatasetBuilder, GraphFact, HistoryEvent, QueryFlows,
-    RevisionIri, SymbolAddress, SymbolRelation, SyntaxAddress, SyntaxFact, SyntaxLocation,
+    GraphDataset, GraphDatasetBuilder, GraphFact, HistoryEvent, QueryFlows, RevisionIri,
+    SymbolAddress, SymbolRelation, SyntaxAddress, SyntaxFact, SyntaxLocation,
 };
 pub use evaluation::{GraphAnswer, GraphTerm, QueryCancellation, SolutionTable};
 pub use inventory::{

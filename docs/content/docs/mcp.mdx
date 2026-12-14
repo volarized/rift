@@ -351,13 +351,13 @@ resume that enters it.
 When providers disagree on a target, or one symbol address has several targets, that branch
 stops and its claims are listed under `unresolved` as edges, also when no flow remains. Selectors
 that disagree answer `unavailable` with `selection`. An endpoint or walk that finds nothing
-answers `unavailable` with `no_results_found`. The server logs a stopped branch or a walk bound
-for the operator.
+answers `unavailable` with `no_results_found`. The server logs stopped branches for the operator.
 
 `SERVICE :flows` runs the same walk inside [`search`](#tool-search), seeded with symbols matched
 by ranked text. The caller supplies a constant string in `:query` and may supply an integer
-`:max_results` from 1 to 32, whose default is 5. The service applies it to whole flows, so an
-outer `LIMIT` or `OFFSET` counts rows and can split a flow's steps. `:steps` links a flow to its
+`:max_results` from 1 to 32, whose default is 5, and a one-based `:page`, whose default is 1.
+All matched seeds and connected claims remain available. Pages list whole flows in descending
+score and then candidate order; advancing `:page` continues that ordering. An outer `LIMIT` or `OFFSET` counts rows and can split a flow's steps. `:steps` links a flow to its
 steps, each with a zero-based `:index` and a `:value` naming the symbol. The destination step of a
 call can carry several `:evidence` occurrences, each with a `:range` for the call site.
 

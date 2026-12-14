@@ -1023,3 +1023,264 @@ fn a_page_walks_a_long_branching_graph_without_listing_every_path() -> TestResul
     }
     Ok(())
 }
+
+fn ranked_fixture(
+    seeds: &[(char, f64)],
+    calls: &[(char, char)],
+) -> Result<super::RankedTraversal, Box<dyn std::error::Error>> {
+    let at = |name: char| {
+        visit(
+            &name.to_string(),
+            "src/flow.ts",
+            u64::from(u32::from(name)) * 100,
+            u64::from(u32::from(name)) * 100 + 90,
+        )
+    };
+    let mut claims = Claims::default();
+    for (from, to) in calls {
+        let owner = at(*from)?;
+        let start = u64::from(u32::from(*from)) * 100 + 10;
+        claims
+            .records
+            .push(call(&owner, (start, start + 5), &at(*to)?)?);
+    }
+    let selected = seeds
+        .iter()
+        .map(|(name, score)| {
+            Ok(super::RankedSeed {
+                visit: at(*name)?,
+                score: *score,
+            })
+        })
+        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+    Ok(super::RankedTraversal::read(selected, &mut claims)
+        .map_err(|reason| format!("{reason:?}"))?)
+}
+
+fn ranked_names(page: &super::RankedFlows) -> Vec<(String, f64)> {
+    page.paths
+        .iter()
+        .map(|path| {
+            (
+                path.steps
+                    .iter()
+                    .map(|step| step.visit.candidate.member.as_str())
+                    .collect::<String>(),
+                path.score,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn ranked_flows_keep_both_directions_original_evidence_and_scores() -> TestResult {
+    let graph = ranked_fixture(
+        &[('b', 4.0)],
+        &[('a', 'b'), ('b', 'c'), ('b', 'c'), ('x', 'y')],
+    )?;
+    let page = graph
+        .page(FlowWalkLimits {
+            flows_max: 32,
+            cursor: None,
+        })
+        .map_err(|reason| format!("{reason:?}"))?;
+    assert_eq!(ranked_names(&page), vec![("abc".to_owned(), 4.0)]);
+    assert!(page.paths[0].claims.iter().all(|claims| !claims.is_empty()));
+    assert!(
+        page.paths[0]
+            .claims
+            .iter()
+            .flatten()
+            .all(|claim| claim.kind.0 == "calls")
+    );
+    Ok(())
+}
+
+#[test]
+fn ranked_flow_pages_are_disjoint_ordered_and_cover_the_full_set() -> TestResult {
+    let graph = ranked_fixture(
+        &[('a', 4.0), ('d', 2.0)],
+        &[('a', 'b'), ('a', 'c'), ('c', 'd')],
+    )?;
+    let full = graph
+        .page(FlowWalkLimits {
+            flows_max: 32,
+            cursor: None,
+        })
+        .map_err(|reason| format!("{reason:?}"))?;
+    assert_eq!(
+        ranked_names(&full),
+        vec![
+            ("acd".to_owned(), 4.5),
+            ("ab".to_owned(), 4.0),
+            ("ac".to_owned(), 4.0),
+            ("cd".to_owned(), 2.0)
+        ]
+    );
+    for size in [1, 2] {
+        let mut cursor = None;
+        let mut found = Vec::new();
+        loop {
+            let page = graph
+                .page(FlowWalkLimits {
+                    flows_max: size,
+                    cursor: cursor.as_deref(),
+                })
+                .map_err(|reason| format!("{reason:?}"))?;
+            let names = ranked_names(&page);
+            assert!(names.iter().all(|path| !found.contains(path)));
+            found.extend(names);
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(found, ranked_names(&full));
+    }
+    Ok(())
+}
+
+#[test]
+fn ranked_flows_keep_every_seed_and_long_chain_and_guard_cycles() -> TestResult {
+    let seeds = ('a'..='z').map(|name| (name, 1.0)).collect::<Vec<_>>();
+    let calls = ('a'..='y')
+        .map(|name| (name, char::from_u32(u32::from(name) + 1).expect("letter")))
+        .collect::<Vec<_>>();
+    let graph = ranked_fixture(&seeds, &calls)?;
+    assert_eq!(graph.inputs().count(), 26);
+    let page = graph
+        .page(FlowWalkLimits {
+            flows_max: 1,
+            cursor: None,
+        })
+        .map_err(|reason| format!("{reason:?}"))?;
+    assert!(!page.paths.is_empty());
+    let cycle = ranked_fixture(
+        &[('b', 2.0)],
+        &[('a', 'a'), ('a', 'b'), ('b', 'c'), ('c', 'a')],
+    )?;
+    let page = cycle
+        .page(FlowWalkLimits {
+            flows_max: 32,
+            cursor: None,
+        })
+        .map_err(|reason| format!("{reason:?}"))?;
+    assert_eq!(
+        ranked_names(&page),
+        vec![
+            ("abc".to_owned(), 2.0),
+            ("bca".to_owned(), 2.0),
+            ("cab".to_owned(), 2.0)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn ranked_flows_keep_stable_ties_and_every_three_symbol_graph() -> TestResult {
+    let graph = ranked_fixture(
+        &[('a', 4.0), ('a', 4.0)],
+        &[('c', 'd'), ('b', 'd'), ('a', 'c'), ('a', 'b')],
+    )?;
+    let page = graph
+        .page(FlowWalkLimits {
+            flows_max: 32,
+            cursor: None,
+        })
+        .map_err(|reason| format!("{reason:?}"))?;
+    assert_eq!(
+        ranked_names(&page),
+        vec![("abd".to_owned(), 4.0), ("acd".to_owned(), 4.0)]
+    );
+    let edges = [
+        ('a', 'b'),
+        ('a', 'c'),
+        ('b', 'a'),
+        ('b', 'c'),
+        ('c', 'a'),
+        ('c', 'b'),
+    ];
+    let paths = [
+        "ab", "abc", "acb", "ba", "bac", "bc", "bca", "cab", "cb", "cba",
+    ];
+    for mask in 0..(1 << edges.len()) {
+        let calls = edges
+            .iter()
+            .enumerate()
+            .filter_map(|(index, edge)| (mask & (1 << index) != 0).then_some(*edge))
+            .collect::<Vec<_>>();
+        let present = paths
+            .iter()
+            .filter(|path| {
+                path.as_bytes()
+                    .windows(2)
+                    .all(|pair| calls.contains(&(char::from(pair[0]), char::from(pair[1]))))
+            })
+            .collect::<Vec<_>>();
+        let expected = present
+            .iter()
+            .filter(|path| {
+                !present
+                    .iter()
+                    .any(|other| other.len() > path.len() && other.contains(**path))
+            })
+            .map(|path| ((*path).to_string(), 1.0))
+            .collect::<Vec<_>>();
+        let graph = ranked_fixture(&[('b', 1.0)], &calls)?;
+        let page = graph
+            .page(FlowWalkLimits {
+                flows_max: 32,
+                cursor: None,
+            })
+            .map_err(|reason| format!("{reason:?}"))?;
+        assert_eq!(ranked_names(&page), expected, "edge mask {mask}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ranked_pages_walk_a_branching_graph_without_listing_every_path() -> TestResult {
+    let visits = (0_u64..41)
+        .map(|index| {
+            visit(
+                &format!("node{index:02}"),
+                "src/branches.ts",
+                index * 100,
+                index * 100 + 90,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut claims = Claims::default();
+    let mut previous = vec![0_usize];
+    for layer in 0..20 {
+        let next = vec![layer * 2 + 1, layer * 2 + 2];
+        for from in &previous {
+            for to in &next {
+                let start = u64::try_from(*from)? * 100 + 10;
+                claims
+                    .records
+                    .push(call(&visits[*from], (start, start + 5), &visits[*to])?);
+            }
+        }
+        previous = next;
+    }
+    let graph = super::RankedTraversal::read(
+        vec![super::RankedSeed {
+            visit: visits[0].clone(),
+            score: 1.0,
+        }],
+        &mut claims,
+    )
+    .map_err(|reason| format!("{reason:?}"))?;
+    let page = graph
+        .page(FlowWalkLimits {
+            flows_max: 1,
+            cursor: None,
+        })
+        .map_err(|reason| format!("{reason:?}"))?;
+    assert_eq!(graph.inputs().count(), 41);
+    assert_eq!(page.paths.len(), 1);
+    assert_eq!(page.paths[0].steps.len(), 21);
+    assert!(page.next_cursor.is_some());
+    Ok(())
+}

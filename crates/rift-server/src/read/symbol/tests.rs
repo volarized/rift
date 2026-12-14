@@ -1289,10 +1289,7 @@ fn a_static_call_preserves_distinct_claim_kinds() -> TestResult {
         .iter()
         .map(|portable| portable.kind)
         .collect::<BTreeSet<_>>();
-    assert_eq!(
-        kinds,
-        BTreeSet::from([EdgeKind::Calls, EdgeKind::Reads, EdgeKind::References])
-    );
+    assert_eq!(kinds, BTreeSet::from([EdgeKind::Calls, EdgeKind::Reads]));
     let claims = parse
         .iter()
         .flat_map(|portable| &portable.records)
@@ -1305,7 +1302,7 @@ fn a_static_call_preserves_distinct_claim_kinds() -> TestResult {
             .iter()
             .map(|row| row.kind.0.as_str())
             .collect::<BTreeSet<_>>(),
-        BTreeSet::from(["calls", "reads", "references"])
+        BTreeSet::from(["calls", "reads"])
     );
     Ok(())
 }

@@ -246,7 +246,7 @@ impl RiftMcp {
         };
         let retrieved = match tokio::time::timeout_at(
             deadline.at(),
-            Box::pin(self.prepare_retrievals(&resolved, query, limits, deadline)),
+            Box::pin(self.prepare_retrievals(&resolved, query, deadline)),
         )
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))??
@@ -289,32 +289,32 @@ impl RiftMcp {
         &self,
         resolved: &super::super::ResolvedWorkspace,
         query: &GraphQuery,
-        limits: GraphLimits,
         deadline: RequestDeadline,
     ) -> Result<Result<Vec<AcquiredRetrieval>, SearchUnavailable>, ToolFailure> {
         use edges::FlowAcquisition;
 
         let mut retrieved = Vec::new();
-        let mut acquisition = FlowAcquisition::new(self, resolved, limits, deadline);
+        let acquisition = FlowAcquisition::new(self, resolved, deadline);
         for selection in query.retrieval_requests() {
-            let (result, publication) =
-                match Box::pin(self.query_retrieval(selection, limits)).await? {
-                    Ok(result) => result,
-                    Err(reason) => return Ok(Err(reason)),
-                };
+            let (result, publication) = match Box::pin(self.query_retrieval(selection)).await? {
+                Ok(result) => result,
+                Err(reason) => return Ok(Err(reason)),
+            };
             let flows = if let Some(limit) = selection.flow_limit {
                 let ranked = result.as_ref();
                 let ranked_rows = ranked.results.len();
-                let flow_acquisition = &mut acquisition;
+                let flow_acquisition = &acquisition;
                 let acquired = rift_tracing::traced!(
                     component = "search",
                     operation = "search.flows.acquire",
                     ranked_rows = ranked_rows,
-                    async move { Box::pin(flow_acquisition.acquire(ranked)).await }
+                    async move {
+                        Box::pin(flow_acquisition.acquire(ranked, limit, selection.flow_page)).await
+                    }
                 )
                 .await;
                 match acquired {
-                    Ok(flows) => Some((limit, flows)),
+                    Ok(flows) => Some(flows),
                     Err(error) if lacks_coverage(&error) => {
                         return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
                     }
@@ -329,7 +329,6 @@ impl RiftMcp {
                 publication,
             });
         }
-        acquisition.validate().await.map_err(read_failure)?;
         Ok(Ok(retrieved))
     }
     async fn prepare_edges(
@@ -437,7 +436,7 @@ struct AcquiredGraph {
 
 struct AcquiredRetrieval {
     result: Box<SearchResult>,
-    flows: Option<(usize, edges::AcquiredFlows)>,
+    flows: Option<edges::AcquiredFlows>,
     publication: rift_protocol::context::PublicationAgreement,
 }
 
@@ -450,14 +449,7 @@ fn accept_acquired_publications(
     let mut agreement = PublicationAgreement::default();
     let observations = std::iter::once(&acquired.publication)
         .chain(exact.map(|exact| &exact.publication))
-        .chain(retrieved.iter().flat_map(|retrieved| {
-            std::iter::once(&retrieved.publication).chain(
-                retrieved
-                    .flows
-                    .as_ref()
-                    .map(|(_, flows)| &flows.publication),
-            )
-        }));
+        .chain(retrieved.iter().map(|retrieved| &retrieved.publication));
     for observation in observations {
         agreement.join(observation)?;
     }
@@ -479,11 +471,11 @@ fn project_retrievals(
 ) -> Result<ProjectedRetrievals, RiftError> {
     let mut coverage = ProjectedRetrievals::Complete;
     for (selection, entry) in query.retrieval_requests().iter().zip(retrieved) {
-        let Some((limit, flows)) = entry.flows.take() else {
+        let Some(flows) = entry.flows.take() else {
             dataset.insert_retrieval(selection, &entry.result)?;
             continue;
         };
-        let (flows, partial) = flows.finish(limit, warnings);
+        let (flows, partial) = flows.finish(warnings);
         if partial {
             if flows.paths.is_empty() || !query.admits_partial_rows() {
                 return Ok(ProjectedRetrievals::Unavailable);

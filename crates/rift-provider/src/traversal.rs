@@ -785,3 +785,6 @@ fn reaching_end(reach: &Reach, end: &FlowEnd) -> BTreeMap<usize, usize> {
 
 #[cfg(test)]
 mod tests;
+
+mod ranked;
+pub use ranked::{RankedFlow, RankedFlows, RankedSeed, RankedTraversal};

@@ -201,7 +201,7 @@ impl VocabularyClass {
                 "A point on the history axis: `rift://revision/git/<commit sha>`, a package or runtime release such as `rift://revision/cargo/demo@1.0.0`, or a served working tree `rift://revision/tree/<origin>.<serial>`."
             }
             Self::SourceUnit => {
-                "A physical file with a revision-free identity, such as `rift://source/project/src/lib.rs`."
+                "A physical file or fileless origin. Flow evidence retains its canonical source address, including namespace and state selectors, without a byte range."
             }
             Self::Commit => {
                 "A git revision `rift://revision/git/<commit sha>`, typed both `Commit` and `Revision`."

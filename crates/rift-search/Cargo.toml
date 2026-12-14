@@ -18,6 +18,7 @@ rift-core.workspace = true
 rift-error.workspace = true
 rift-index.workspace = true
 rift-protocol.workspace = true
+rift-provider.workspace = true
 rift-ranking.workspace = true
 rift-tracing.workspace = true
 serde.workspace = true
