@@ -310,7 +310,11 @@ const fn width(range: &TextRange) -> u64 {
 }
 
 /// The entry of `record` at `occurrence`, relative to the owner at `from`.
-fn entry(record: &StoredOccurrence, occurrence: &SourceAddress, from: &SourceAddress) -> EdgeEntry {
+pub(super) fn entry(
+    record: &StoredOccurrence,
+    occurrence: &SourceAddress,
+    from: &SourceAddress,
+) -> EdgeEntry {
     let local = occurrence.without_range() == from.without_range();
     let target = &record.target;
     let (range, source) = match &target.scope {

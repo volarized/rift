@@ -181,17 +181,21 @@ pub(super) fn qualify_search(
 
 /// Qualifies the pair and every step of each flow with `backend`.
 pub(super) fn qualify_flows(
-    result: &mut rift_protocol::mcp_flows::FlowsResult,
+    result: &mut rift_protocol::mcp_flows::FlowsToolResult,
     backend: &str,
 ) -> Result<(), RiftError> {
-    qualify_id(&mut result.from, backend)?;
-    qualify_id(&mut result.to, backend)?;
-    for flow in &mut result.flows {
-        for step in &mut flow.steps {
-            qualify_id(&mut step.symbol, backend)?;
+    use rift_protocol::mcp_flows::FlowsToolResult;
+    let owner = backend_source_owner(backend);
+    if let FlowsToolResult::Flows { flows, .. } = result {
+        let steps = flows.iter_mut().flat_map(|flow| &mut flow.steps);
+        for source in steps.filter_map(|step| step.source.as_mut()) {
+            qualify_source(source, "flows", &owner)?;
         }
     }
-    qualify_warnings(&mut result.warnings, backend)
+    for edge in result.unresolved_mut() {
+        qualify_candidate_edge(edge, "flows", &owner)?;
+    }
+    qualify_warnings(result.warnings_mut(), backend)
 }
 
 /// The `project` and `profile` selectors that address a source of `backend` on the proxy.
@@ -276,23 +280,33 @@ pub(super) fn qualify_edges_result(
                 qualify_source(source, "edges", &owner)?;
             }
             for edge in &mut candidate.edges {
-                qualify_source(&mut edge.from, "edges", &owner)?;
-                for entry in &mut edge.entries {
-                    for source in [
-                        entry.source.as_mut(),
-                        entry.target_source.as_mut(),
-                        entry
-                            .target_binding
-                            .as_mut()
-                            .and_then(|binding| binding.source.as_mut()),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        qualify_source(source, "edges", &owner)?;
-                    }
-                }
+                qualify_candidate_edge(edge, "edges", &owner)?;
             }
+        }
+    }
+    Ok(())
+}
+
+/// Qualifies all physical sources of a candidate edge for one connection.
+fn qualify_candidate_edge(
+    edge: &mut rift_protocol::mcp_edges::CandidateEdge,
+    tool: &'static str,
+    owner: &(String, Option<String>),
+) -> Result<(), RiftError> {
+    qualify_source(&mut edge.from, tool, owner)?;
+    for entry in &mut edge.entries {
+        for source in [
+            entry.source.as_mut(),
+            entry.target_source.as_mut(),
+            entry
+                .target_binding
+                .as_mut()
+                .and_then(|binding| binding.source.as_mut()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            qualify_source(source, tool, owner)?;
         }
     }
     Ok(())

@@ -3,7 +3,6 @@
 //! The search tier answers a query through the full-text ranking over the
 //! index database, and the graph queries the `sparql` module evaluates.
 
-pub mod flow;
 mod index;
 pub mod sparql;
 

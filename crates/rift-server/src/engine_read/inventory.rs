@@ -596,7 +596,7 @@ impl EngineInventoryAnswer {
                         roots,
                         &identity,
                         CalleeReport {
-                            calls: Ok(calls),
+                            calls,
                             encoding: self.encoding,
                         },
                         &held,
@@ -679,7 +679,7 @@ fn resolve_references(
         let mut engine = super::map_inventory_references_with_mapping(
             &seed,
             ReferenceReport {
-                locations: Ok(locations),
+                locations,
                 definitions: std::sync::Arc::clone(&reference_definitions),
                 encoding,
                 full: true,

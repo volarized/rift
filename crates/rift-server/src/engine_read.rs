@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use lsp_types::{CallHierarchyOutgoingCall, Location, Position, Range, Uri};
 use rift_core::ProjectPath;
 use rift_error::errors;
-use rift_index::{EdgeStore, IndexedFile};
+use rift_index::IndexedFile;
 use rift_lsp::capabilities::PositionEncoding;
 use rift_lsp::position::LineIndex;
 use rift_lsp::session::EngineSession;
@@ -32,10 +32,7 @@ use crate::callee::{
 };
 use crate::engine::{EnginePool, EngineSlot, EngineWalkDeadline, OutgoingAnswer, SessionFuture};
 use crate::read::{ReadService, RiftError, symbol_fqdn};
-use crate::traversal::{
-    TRAVERSAL_SYMBOLS_MAX, engine_kind, resolve_graph_symbol, validate_traversal,
-    walk_traversal_with_references,
-};
+use crate::traversal::{engine_kind, reach_symbols, resolve_graph_symbol, validate_traversal};
 
 /// References and calls resolved from one published source revision.
 #[derive(Debug, Default)]
@@ -124,15 +121,43 @@ impl EngineReferences {
         }
     }
 
+    /// The claims the engines made for this read, one row per providing engine at each
+    /// physical occurrence, for the occurrence publication a walk reads.
+    pub(crate) fn claims(&self) -> rift_index::ProviderClaims {
+        let rows = self
+            .incoming
+            .values()
+            .chain(self.outgoing.values())
+            .flatten()
+            .flat_map(|hop| {
+                let edge = &hop.edge;
+                edge.providers.iter().map(move |provider| StoredEdge {
+                    from: edge.from.clone(),
+                    kind: edge.kind.clone(),
+                    kinds: edge.kinds.clone(),
+                    to: edge.to.clone(),
+                    occurrence: edge.occurrence.clone(),
+                    target_source: edge.target_source.clone(),
+                    target_revision: edge.target_revision.clone(),
+                    provider: *provider,
+                    derivation: edge.derivation,
+                    confidence: edge.confidence,
+                    producer: edge.producer.clone(),
+                    extensions: edge.extensions.clone(),
+                })
+            })
+            .collect();
+        rift_index::ProviderClaims {
+            rows,
+            coverage: BTreeMap::new(),
+        }
+    }
+
     pub(crate) fn resolved(&self, symbol: &SymbolFqdn) -> bool {
         self.incoming
             .keys()
             .chain(self.outgoing.keys())
             .any(|identity| identity.as_str() == symbol.as_str())
-    }
-
-    pub(crate) fn incoming(&self, symbol: &SymbolFqdn) -> &[GraphHop] {
-        self.incoming.get(symbol).map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn outgoing(&self, symbol: &SymbolFqdn) -> &[GraphHop] {
@@ -235,13 +260,13 @@ pub fn uses_engine_references(
         return Ok(false);
     };
     validate_traversal(traversal)?;
-    reachable_reference_source(reads.edges(), seed, traversal, |identity| {
+    reachable_reference_source(reads, seed, traversal, |identity| {
         Ok(reference_source(reads, engines, identity)?.is_some())
     })
 }
 
 fn reachable_reference_source(
-    store: &EdgeStore,
+    reads: &ReadService,
     seed: &SymbolFqdn,
     traversal: &SearchTraversal,
     has_source: impl Fn(&SymbolFqdn) -> Result<bool, RiftError>,
@@ -254,14 +279,7 @@ fn reachable_reference_source(
     }
     let mut prior = traversal.clone();
     prior.depth -= 1;
-    let discovered = walk_traversal_with_references(
-        store,
-        seed,
-        &prior,
-        TRAVERSAL_SYMBOLS_MAX,
-        &EngineReferences::default(),
-    )
-    .discovered;
+    let discovered = reach_symbols(reads, seed, &prior, &EngineReferences::default())?.discovered;
     for (identity, _) in discovered {
         if has_source(&identity)? {
             return Ok(true);
@@ -312,13 +330,13 @@ fn reference_source<'source>(
 ///
 /// Only current-tree symbol traversals that name no kind, or name the engine kind of
 /// their direction, consult engines: `references` incoming, `calls` outgoing.
-/// The traversal's existing depth and syntax element bounds also bound engine requests. Each
+/// The traversal's requested depth selects the engine requests. Each
 /// exchange uses the selected engine's retry and restart policy. The caller applies
 /// its request deadline and validates the captured tree again before using the result.
 /// Engines without references support leave the indexed answer unchanged.
 ///
-/// An engine answering about bytes the served revision does not carry, or answering more
-/// than the traversal bound carries, has its whole contribution dropped: the result holds
+/// An engine answering about bytes the served revision does not carry has its whole
+/// contribution dropped: the result holds
 /// the indexed edges and an `engine_analysis_unavailable` warning naming what is
 /// missing. No such condition refuses the read, because no resend of the same request
 /// clears it.
@@ -401,17 +419,11 @@ pub async fn resolve_engine_references(
         }
         let mut step = traversal.clone();
         step.depth = depth + 1;
-        pending = walk_traversal_with_references(
-            reads.edges(),
-            seed,
-            &step,
-            TRAVERSAL_SYMBOLS_MAX,
-            &references,
-        )
-        .discovered
-        .into_iter()
-        .map(|(symbol, _)| symbol)
-        .collect();
+        pending = reach_symbols(reads, seed, &step, &references)?
+            .discovered
+            .into_iter()
+            .map(|(symbol, _)| symbol)
+            .collect();
     }
     Ok(references)
 }
@@ -424,8 +436,6 @@ async fn extend_references(
     requested: &mut BTreeSet<SymbolFqdn>,
     deadline: Instant,
 ) -> Result<Option<ReadWarning>, RiftError> {
-    let stored: usize = references.incoming.values().map(Vec::len).sum();
-    let mut remaining = TRAVERSAL_SYMBOLS_MAX - stored;
     for identity in pending {
         if !requested.insert(identity.clone()) {
             continue;
@@ -434,30 +444,16 @@ async fn extend_references(
             reads, engines, &identity, deadline,
         ))
         .await?;
-        let (edges, language) = match resolved {
-            SymbolReferences::Resolved {
-                edges,
-                language,
-                unconfirmed,
-            } => {
+        let edges = match resolved {
+            SymbolReferences::Resolved { edges, unconfirmed } => {
                 references.unconfirmed.extend(unconfirmed);
-                (edges, language)
+                edges
             }
             SymbolReferences::NotServed => continue,
             SymbolReferences::Unmapped { language, detail } => {
                 return Ok(Some(engine_analysis_warning(language, detail)));
             }
         };
-        let Some(left) = remaining.checked_sub(edges.len()) else {
-            return Ok(Some(engine_analysis_warning(
-                language,
-                format!(
-                    "the engines answered more incoming references than the \
-                     {TRAVERSAL_SYMBOLS_MAX}-symbol traversal bound carries"
-                ),
-            )));
-        };
-        remaining = left;
         references.incoming.insert(identity, edges);
     }
     if !references.unconfirmed.is_empty() {
@@ -476,8 +472,6 @@ enum SymbolReferences {
     Resolved {
         /// Incoming edges the engine named, mapped into the served tree.
         edges: Vec<GraphHop>,
-        /// The seed declaration's language, the one whose engine answered.
-        language: Language,
         /// The engine's name when the read took its answer unconfirmed.
         unconfirmed: Option<String>,
     },
@@ -586,32 +580,24 @@ async fn extend_callees(
     requested: &mut BTreeSet<SymbolFqdn>,
     walk: OutgoingWalk<'_>,
 ) -> Result<Option<ReadWarning>, RiftError> {
-    let stored: usize = references.outgoing.values().map(Vec::len).sum::<usize>()
-        + references.package_callees.len();
-    let mut remaining = TRAVERSAL_SYMBOLS_MAX - stored;
     for identity in pending {
         if !requested.insert(identity.clone()) {
             continue;
         }
         let resolved = resolve_symbol_callees(reads, engines, &identity, walk).await?;
-        let (edges, held, language) = match resolved {
+        let (edges, held) = match resolved {
             SymbolCallees::Resolved {
                 callees,
                 corroborated,
                 held,
                 dropped,
-                language,
                 unconfirmed,
                 provider,
             } => {
                 references.dropped_callees = references.dropped_callees.saturating_add(dropped);
                 references.unconfirmed.extend(unconfirmed);
                 let seed = SymbolFqdn::parse(identity.as_str()).expect("canonical symbol FQDN");
-                (
-                    callee_hops(&seed, callees, provider, corroborated),
-                    held,
-                    language,
-                )
+                (callee_hops(&seed, callees, provider, corroborated), held)
             }
             SymbolCallees::NotServed => continue,
             SymbolCallees::Unprepared { kind } if identity == *walk.seed => {
@@ -630,16 +616,6 @@ async fn extend_callees(
                 return Ok(Some(engine_analysis_warning(language, detail)));
             }
         };
-        let Some(left) = remaining.checked_sub(edges.len() + held.len()) else {
-            return Ok(Some(engine_analysis_warning(
-                language,
-                format!(
-                    "the engines answered more outgoing calls than the \
-                     {TRAVERSAL_SYMBOLS_MAX}-symbol traversal bound carries"
-                ),
-            )));
-        };
-        remaining = left;
         references.outgoing.insert(identity, edges);
         references.package_callees.extend(held);
     }
@@ -669,8 +645,6 @@ enum SymbolCallees {
         held: Vec<PackageCallee>,
         /// Callees under no root, or outside every declaration of a project file.
         dropped: u64,
-        /// The declaration's language, the one whose engine answered.
-        language: Language,
         /// The engine's name when the walk took its answer unconfirmed.
         unconfirmed: Option<String>,
     },
@@ -741,7 +715,6 @@ async fn resolve_symbol_callees(
             corroborated,
             held,
             dropped,
-            language,
             unconfirmed,
         }),
         Err(error) if error.slug() == errors::server::read_engine_answer::SLUG => {
@@ -754,10 +727,9 @@ async fn resolve_symbol_callees(
     }
 }
 
-/// One outgoing calls answer: each callee the engine named, or the count past the
-/// traversal bound.
+/// Every callee one outgoing calls answer named.
 struct CalleeReport {
-    calls: Result<Vec<CallHierarchyOutgoingCall>, usize>,
+    calls: Vec<CallHierarchyOutgoingCall>,
     encoding: PositionEncoding,
 }
 
@@ -789,12 +761,6 @@ async fn calls_on_engine(
                 if items.is_empty() {
                     return Ok(None);
                 }
-                if items.len() > TRAVERSAL_SYMBOLS_MAX {
-                    return Ok(Some(CalleeReport {
-                        calls: Err(items.len()),
-                        encoding,
-                    }));
-                }
                 let mut calls = Vec::new();
                 let mut exact_caller = true;
                 for item in items {
@@ -813,12 +779,6 @@ async fn calls_on_engine(
                             calls.extend(edge_incoming_calls(session, item).await?);
                         }
                     }
-                    if calls.len() > TRAVERSAL_SYMBOLS_MAX {
-                        return Ok(Some(CalleeReport {
-                            calls: Err(calls.len()),
-                            encoding,
-                        }));
-                    }
                 }
                 // The call walk can use neighbors from a prepared item outside the
                 // selected declaration. Its ranges cannot verify occurrences in this file.
@@ -827,10 +787,7 @@ async fn calls_on_engine(
                         call.from_ranges.clear();
                     }
                 }
-                Ok(Some(CalleeReport {
-                    calls: Ok(calls),
-                    encoding,
-                }))
+                Ok(Some(CalleeReport { calls, encoding }))
             })
         },
         target.closing(),
@@ -844,24 +801,9 @@ async fn edge_incoming_calls(
     item: lsp_types::CallHierarchyItem,
 ) -> Result<Vec<CallHierarchyOutgoingCall>, RiftError> {
     let incoming = session.incoming_calls(item.clone()).await?;
-    if incoming.len() > TRAVERSAL_SYMBOLS_MAX {
-        return Err(graph_call_coverage());
-    }
     let mut calls = Vec::new();
-    let mut remaining = TRAVERSAL_SYMBOLS_MAX;
     for call in incoming {
-        remaining = remaining
-            .checked_sub(1 + call.from_ranges.len())
-            .ok_or_else(graph_call_coverage)?;
         let outgoing = session.outgoing_calls(call.from.clone()).await?;
-        remaining = remaining
-            .checked_sub(outgoing.len())
-            .ok_or_else(graph_call_coverage)?;
-        for edge in &outgoing {
-            remaining = remaining
-                .checked_sub(edge.from_ranges.len())
-                .ok_or_else(graph_call_coverage)?;
-        }
         let matching = outgoing
             .iter()
             .filter(|outgoing| edge_same_callee(&item, &outgoing.to))
@@ -930,12 +872,7 @@ fn map_callees(
     provider: EdgeProvider,
     caller_file: Option<&IndexedFile>,
 ) -> Result<MappedCallees, RiftError> {
-    let calls =
-        report.calls.map_err(|observed| {
-            errors::server::read_engine_answer().operation("engine calls").detail(format!(
-                "outgoing calls {observed} exceed the {TRAVERSAL_SYMBOLS_MAX}-symbol traversal bound"
-            )).error()
-        })?;
+    let calls = report.calls;
     let mut mapped = MappedCallees {
         callees: Vec::new(),
         corroborated: BTreeMap::new(),
@@ -994,7 +931,7 @@ struct WalkCallSites<'source> {
     index: Option<LineIndex<'source>>,
     unit: SourceUnitId,
     encoding: PositionEncoding,
-    remaining: Option<usize>,
+    invalid: bool,
     targets: BTreeMap<(u64, u64), Option<SymbolFqdn>>,
 }
 
@@ -1005,7 +942,7 @@ impl<'source> WalkCallSites<'source> {
             index: None,
             unit: crate::read::source_unit_id(file.path()),
             encoding,
-            remaining: Some(TRAVERSAL_SYMBOLS_MAX),
+            invalid: false,
             targets: BTreeMap::new(),
         }
     }
@@ -1014,19 +951,13 @@ impl<'source> WalkCallSites<'source> {
         if ranges.is_empty() {
             return;
         }
-        self.remaining = self
-            .remaining
-            .and_then(|remaining| remaining.checked_sub(ranges.len()));
-        if self.remaining.is_none() {
-            return;
-        }
         let index = self.index.get_or_insert_with(|| LineIndex::new(self.text));
         for range in ranges {
             let (Ok(start), Ok(end)) = (
                 index.byte_offset(self.encoding, range.start),
                 index.byte_offset(self.encoding, range.end),
             ) else {
-                self.remaining = None;
+                self.invalid = true;
                 return;
             };
             if start >= end {
@@ -1047,12 +978,12 @@ impl<'source> WalkCallSites<'source> {
 
     fn corroborate(self, outgoing: &[rift_index::Edge]) -> BTreeMap<SymbolFqdn, SourceUnitSpan> {
         let mut corroborated = BTreeMap::new();
-        if self.remaining.is_none() || self.targets.is_empty() {
+        if self.invalid || self.targets.is_empty() {
             return corroborated;
         }
         let mut seen = BTreeSet::new();
         // The walk uses the first stored edge of this kind for a neighbor.
-        for edge in outgoing.iter().take(TRAVERSAL_SYMBOLS_MAX) {
+        for edge in outgoing {
             if edge.kind() != EdgeKind::Calls || !seen.insert(edge.to()) {
                 continue;
             }
@@ -1287,7 +1218,6 @@ pub async fn graph_calls(
         ..GraphCalls::default()
     };
     let mut observed = false;
-    let mut remaining = TRAVERSAL_SYMBOLS_MAX;
     for declaration in declarations {
         let answer = Box::pin(graph_calls_for_declaration(
             reads,
@@ -1303,9 +1233,6 @@ pub async fn graph_calls(
             combined.complete &= static_calls.is_complete();
             continue;
         };
-        remaining = remaining
-            .checked_sub(answer.record_count())
-            .ok_or_else(unavailable)?;
         observed = true;
         combined.complete &= answer.complete;
         combined.edges.extend(answer.edges);
@@ -1436,7 +1363,6 @@ fn map_graph_calls(
         ..GraphCalls::default()
     };
     let seed = SymbolFqdn::parse(identity.as_str()).expect("canonical symbol FQDN");
-    let mut locations = 0usize;
     let captured = held
         .unit
         .project_path()
@@ -1448,7 +1374,7 @@ fn map_graph_calls(
     } else {
         None
     };
-    for call in report.calls.map_err(|_| unavailable())? {
+    for call in report.calls {
         let item = &call.to;
         let at = NamedCallee {
             provider: held.provider,
@@ -1483,7 +1409,6 @@ fn map_graph_calls(
             (source, &unit, &index),
             (report.encoding, call.from_ranges),
             outgoing,
-            &mut locations,
         )?;
         if located && occurrences.is_empty() {
             continue;
@@ -1558,20 +1483,15 @@ fn push_reported_graph_call(
     Ok(())
 }
 
-/// Converts provider locations once and keeps the report-wide location ceiling.
+/// Converts every provider location once.
 fn graph_call_site_spans(
     reads: &ReadService,
     (source, unit, index): (&str, &SourceUnitId, &LineIndex),
     (encoding, ranges): (PositionEncoding, Vec<Range>),
     outgoing: Option<(&IndexedFile, &SymbolFqdn)>,
-    locations: &mut usize,
 ) -> Result<Vec<SourceUnitSpan>, RiftError> {
     let mut occurrences = Vec::new();
     for range in ranges {
-        *locations = locations
-            .checked_add(1)
-            .filter(|count| *count <= TRAVERSAL_SYMBOLS_MAX)
-            .ok_or_else(graph_call_coverage)?;
         let start = index.byte_offset(encoding, range.start)?;
         let end = index.byte_offset(encoding, range.end)?;
         if source.get(start..end).is_none() {
@@ -1733,10 +1653,7 @@ pub async fn installed_graph_calls(
                     return Err(graph_call_coverage());
                 }
                 let calls = session.outgoing_calls(item.clone()).await?;
-                if calls.len() > TRAVERSAL_SYMBOLS_MAX {
-                    return Err(graph_call_coverage());
-                }
-                Ok(Some(CalleeReport { calls: Ok(calls), encoding }))
+                Ok(Some(CalleeReport { calls, encoding }))
             })
         },
         move |session| {
@@ -1821,11 +1738,7 @@ fn symbol_references(
     unconfirmed: Option<String>,
 ) -> Result<SymbolReferences, RiftError> {
     match mapped {
-        Ok(edges) => Ok(SymbolReferences::Resolved {
-            edges,
-            language,
-            unconfirmed,
-        }),
+        Ok(edges) => Ok(SymbolReferences::Resolved { edges, unconfirmed }),
         Err(error) if error.slug() == errors::server::read_engine_answer::SLUG => {
             Ok(SymbolReferences::Unmapped {
                 language,
@@ -2040,7 +1953,7 @@ async fn reference_definitions(
 #[derive(PartialEq)]
 struct ReferenceReport {
     definitions: std::sync::Arc<ReferenceDefinitions>,
-    locations: Result<Vec<Location>, usize>,
+    locations: Vec<Location>,
     encoding: PositionEncoding,
     full: bool,
 }
@@ -2068,14 +1981,6 @@ async fn references_on_engine(
                         PositionEncoding::Utf16 => utf16,
                     };
                     let mut locations = session.references(&path, position).await?;
-                    if locations.len() > TRAVERSAL_SYMBOLS_MAX {
-                        return Ok(Some(ReferenceReport {
-                            locations: Err(locations.len()),
-                            definitions: BTreeMap::new().into(),
-                            encoding,
-                            full: true,
-                        }));
-                    }
                     locations.sort_by(|left, right| {
                         (
                             left.uri.as_str(),
@@ -2106,7 +2011,7 @@ async fn references_on_engine(
                     };
                     Ok(Some(ReferenceReport {
                         definitions: definitions.into(),
-                        locations: Ok(locations),
+                        locations,
                         encoding,
                         full: true,
                     }))
@@ -2165,7 +2070,7 @@ pub async fn graph_references(
     .await
     {
         Ok(engine) => Ok(GraphReferences {
-            occurrences: merge_reference_occurrences(captured.occurrences, engine.occurrences)?,
+            occurrences: merge_reference_occurrences(captured.occurrences, engine.occurrences),
             edges: captured.edges.into_iter().chain(engine.edges).collect(),
             complete: captured.complete && engine.complete,
             edge_warnings: engine.edge_warnings,
@@ -2195,13 +2100,9 @@ pub fn captured_graph_references(
 ) -> Result<GraphReferences, RiftError> {
     let mut occurrences = Vec::new();
     let mut complete = true;
-    for (position, usage) in reads.index().static_usage_evidence(target).enumerate() {
+    for usage in reads.index().static_usage_evidence(target) {
         let binding = usage.binding;
         let range = usage.range;
-        if position == TRAVERSAL_SYMBOLS_MAX {
-            complete = false;
-            break;
-        }
         let path = ProjectPath::new(binding.unit().key().as_str())?;
         let Some(file) = reads
             .index()
@@ -2249,7 +2150,7 @@ pub fn captured_graph_references(
 fn merge_reference_occurrences(
     captured: Vec<QueryOccurrence>,
     engine: Vec<QueryOccurrence>,
-) -> Result<Vec<QueryOccurrence>, RiftError> {
+) -> Vec<QueryOccurrence> {
     let mut occurrences = BTreeMap::new();
     for occurrence in engine.into_iter().chain(captured) {
         let key = (
@@ -2266,17 +2167,14 @@ fn merge_reference_occurrences(
             occurrence.target_source.clone_from(&held.target_source);
         }
         occurrences.insert(key, occurrence);
-        if occurrences.len() > TRAVERSAL_SYMBOLS_MAX {
-            return Err(graph_reference_coverage());
-        }
     }
-    Ok(occurrences.into_values().collect())
+    occurrences.into_values().collect()
 }
 
 /// Complete physical usages from configured engines for one local declaration.
 ///
 /// # Errors
-/// Refuses missing readiness, an uncovered source location, or a response above the engine bound.
+/// Refuses missing readiness or an uncovered source location.
 async fn engine_graph_references(
     reads: &ReadService,
     engines: &EnginePool,
@@ -2389,7 +2287,7 @@ fn map_inventory_references_with_mapping(
         .collect();
     let mut dropped = 0_u64;
     let mut found = BTreeMap::new();
-    for location in report.locations.map_err(|_| graph_reference_coverage())? {
+    for location in report.locations {
         let path = mapping.roots[0]
             .project_path(&location.uri)
             .or_else(|_| mapping.roots[1].project_path(&location.uri));
@@ -2421,9 +2319,6 @@ fn map_inventory_references_with_mapping(
         let Some(target_source) = resolved.get(target) else {
             continue;
         };
-        if found.len() == TRAVERSAL_SYMBOLS_MAX {
-            return Err(graph_reference_coverage());
-        }
         let enclosing = edge_enclosing_symbol(reads, file, key.1, key.2)?;
         if require_caller && enclosing.is_none() {
             continue;
@@ -2590,9 +2485,9 @@ fn all_edge_declarations<'read>(
     reads: &'read ReadService,
     identity: &SymbolFqdn,
 ) -> Result<Vec<rift_index::SymbolMatch<'read>>, RiftError> {
-    let limit = reads.index().results_max().min(TRAVERSAL_SYMBOLS_MAX);
+    let limit = reads.index().results_max();
     let (mut declarations, total) = reads.index().symbols_by_identity_page(identity, 0, limit)?;
-    if total > TRAVERSAL_SYMBOLS_MAX || declarations.len() != total.min(limit) {
+    if declarations.len() != total.min(limit) {
         return Err(graph_reference_coverage());
     }
     while declarations.len() < total {
@@ -2654,34 +2549,39 @@ fn map_references(
     workspace_root: &std::path::Path,
     provider: EdgeProvider,
 ) -> Result<Vec<GraphHop>, RiftError> {
-    let locations = report.locations.map_err(|observed| errors::server::read_engine_answer().operation("engine references").detail(format!("reference locations {observed} exceed the {TRAVERSAL_SYMBOLS_MAX}-symbol traversal bound")).error())?;
+    let locations = report.locations;
     let root = TreeRoot::new(workspace_root).map_err(|error| {
         errors::server::read_task()
             .operation("reference root conversion")
             .detail(error.detail())
             .error()
     })?;
-    let mut callers = BTreeSet::new();
+    let mut uses = BTreeMap::new();
     for location in locations {
         let at = EngineLocation {
             uri: &location.uri,
             range: location.range,
             encoding: report.encoding,
         };
-        if let Some(caller) = reference_caller(reads, &root, at)?
+        if let Some((caller, occurrence)) = reference_caller(reads, &root, at)?
             && caller.as_str() != target.as_str()
         {
-            callers.insert(caller);
+            let key = (
+                occurrence.unit.as_str().to_owned(),
+                occurrence.range.start,
+                occurrence.range.end,
+            );
+            uses.entry(key).or_insert((caller, occurrence));
         }
     }
-    Ok(callers
-        .into_iter()
-        .map(|caller| GraphHop {
+    Ok(uses
+        .into_values()
+        .map(|(caller, occurrence)| GraphHop {
             edge: graph_edge(
                 &caller,
                 target.clone(),
                 EdgeKind::References,
-                None,
+                Some(occurrence),
                 provider,
             )
             .into(),
@@ -2699,13 +2599,14 @@ struct EngineLocation<'location> {
 }
 
 /// The declaration whose complete span, attached documentation included, holds one
-/// reference location: the caller an incoming hop names. `None` for a location outside the
-/// served tree or outside every declaration of its file.
+/// reference location, with the location's own span: the caller and occurrence an incoming
+/// hop names. `None` for a location outside the served tree or outside every declaration of
+/// its file.
 fn reference_caller(
     reads: &ReadService,
     root: &TreeRoot,
     at: EngineLocation<'_>,
-) -> Result<Option<SymbolFqdn>, RiftError> {
+) -> Result<Option<(SymbolFqdn, SourceUnitSpan)>, RiftError> {
     let relative = root.project_path(at.uri).or_else(|error| {
         if error.slug() == errors::lsp::uri_outside_root::SLUG {
             TreeRoot::new(reads.index().root())?.project_path(at.uri)
@@ -2718,7 +2619,14 @@ fn reference_caller(
         Err(error) if error.slug() == errors::lsp::uri_outside_root::SLUG => return Ok(None),
         Err(error) => return error.fail(),
     };
-    project_declaration(reads, &path, (at.range, at.encoding), "engine references")
+    Ok(
+        project_declaration_at(reads, &path, (at.range, at.encoding), "engine references")?.map(
+            |(caller, range)| {
+                let unit = crate::read::source_unit_id(&path);
+                (caller, SourceUnitSpan { unit, range })
+            },
+        ),
+    )
 }
 
 /// The declaration of the project file at `path` whose complete span, attached
@@ -2728,9 +2636,19 @@ fn reference_caller(
 fn project_declaration(
     reads: &ReadService,
     path: &ProjectPath,
-    (range, encoding): (Range, PositionEncoding),
+    selection: (Range, PositionEncoding),
     operation: &'static str,
 ) -> Result<Option<SymbolFqdn>, RiftError> {
+    Ok(project_declaration_at(reads, path, selection, operation)?.map(|(symbol, _)| symbol))
+}
+
+/// [`project_declaration`] with the byte range `range` spans in that file.
+fn project_declaration_at(
+    reads: &ReadService,
+    path: &ProjectPath,
+    (range, encoding): (Range, PositionEncoding),
+    operation: &'static str,
+) -> Result<Option<(SymbolFqdn, TextRange)>, RiftError> {
     let Some(file) = reads.index().file(path) else {
         return Ok(None);
     };
@@ -2754,7 +2672,10 @@ fn project_declaration(
     let Some(symbol) = file.enclosing_symbol(start, end) else {
         return Ok(None);
     };
-    symbol_fqdn(reads.index(), crate::search::declared(file, symbol))
+    Ok(
+        symbol_fqdn(reads.index(), crate::search::declared(file, symbol))?
+            .map(|declared| (declared, TextRange { start, end })),
+    )
 }
 
 /// Names an engine definition only when its range belongs to a declaration's name.
@@ -2948,10 +2869,9 @@ mod tests {
         let mut ambiguous = item(location(directory.path(), "lib.rs", 2, 7, 12), "decoy");
         ambiguous.from_ranges.clone_from(&exact.from_ranges);
         let mut overflow = exact.clone();
-        overflow.from_ranges.resize(
-            super::TRAVERSAL_SYMBOLS_MAX + 1,
-            utf16_call_range(&line, first)?,
-        );
+        overflow
+            .from_ranges
+            .resize(10_000 + 1, utf16_call_range(&line, first)?);
         let traversal: SearchTraversal = serde_json::from_value(json!({
             "seed": caller, "direction": TraversalDirection::Out, "kinds": ["calls"], "depth": 1
         }))?;
@@ -2962,16 +2882,16 @@ mod tests {
             ("neighbor only", vec![neighbor], false),
             ("multiple destinations", vec![exact, ambiguous], false),
             (
-                "all locations exceed the corroboration budget",
+                "repeated locations retain corroboration",
                 vec![overflow],
-                false,
+                true,
             ),
             ("ready empty", Vec::new(), false),
         ] {
             let mapped = map_callees(
                 &reads,
                 CalleeReport {
-                    calls: Ok(calls),
+                    calls,
                     encoding: PositionEncoding::Utf16,
                 },
                 &caller_id,
@@ -2987,23 +2907,12 @@ mod tests {
             );
             let engine =
                 EngineReferences::from_outgoing(BTreeMap::from([(caller_id.clone(), hops)]));
-            let walk = crate::traversal::walk_traversal_with_references(
-                store,
-                &caller_id,
-                &traversal,
-                super::TRAVERSAL_SYMBOLS_MAX,
-                &engine,
-            );
-            assert_selected_call_providers(&walk, first, label, lsp);
+            let reach = super::reach_symbols(&reads, &caller_id, &traversal, &engine)?;
+            assert_selected_call_providers(&reach.discovered, first, label, lsp);
         }
-        let walk = crate::traversal::walk_traversal_with_references(
-            store,
-            &caller_id,
-            &traversal,
-            super::TRAVERSAL_SYMBOLS_MAX,
-            &EngineReferences::default(),
-        );
-        assert_selected_call_providers(&walk, first, "no engine", false);
+        let reach =
+            super::reach_symbols(&reads, &caller_id, &traversal, &EngineReferences::default())?;
+        assert_selected_call_providers(&reach.discovered, first, "no engine", false);
         Ok(())
     }
 
@@ -3019,12 +2928,12 @@ mod tests {
     }
 
     fn assert_selected_call_providers(
-        walk: &rift_index::TraversalWalk,
+        discovered: &[(SymbolFqdn, Vec<rift_protocol::read::GraphHop>)],
         stored: &rift_index::Edge,
         label: &str,
         lsp: bool,
     ) {
-        let mut paths = walk.discovered.iter().filter(|(id, _)| id == stored.to());
+        let mut paths = discovered.iter().filter(|(id, _)| id == stored.to());
         let Some((_, path)) = paths.next() else {
             panic!("{label}: target expected")
         };
@@ -3067,7 +2976,9 @@ mod tests {
         )?;
         let language = rift_protocol::read::Language::from_identity_segment("typescript")?;
         assert!(!reads.index().identity_coverage_complete(&language)?);
-        assert_ne!(symbol(&reads, "caller"), symbol(&reads, "target"));
+        for name in ["caller", "target"] {
+            assert!(!super::all_edge_declarations(&reads, &symbol(&reads, name))?.is_empty());
+        }
         assert!(reads.static_edges_complete()?);
         assert!(reads.edge_identity_warning().is_some());
         Ok(())
@@ -3103,7 +3014,7 @@ mod tests {
             .push(Range::new(Position::new(1, 18), Position::new(1, 24)));
         let absent = item(location(outside.path(), "lib.rs", 0, 7, 13), "outside");
         let report = CalleeReport {
-            calls: Ok(vec![absent, valid]),
+            calls: vec![absent, valid],
             encoding: PositionEncoding::Utf16,
         };
         let caller = symbol(&reads, "larger");
@@ -3173,7 +3084,7 @@ mod tests {
                 &CalleeRoots::default(),
                 &seed,
                 CalleeReport {
-                    calls: Ok(vec![observed]),
+                    calls: vec![observed],
                     encoding: PositionEncoding::Utf16,
                 },
                 &held,
@@ -3309,7 +3220,7 @@ pub fn unlocated() {}
                 &CalleeRoots::default(),
                 &seed,
                 CalleeReport {
-                    calls: Ok(calls),
+                    calls,
                     encoding: PositionEncoding::Utf16,
                 },
                 &held,
@@ -3368,7 +3279,7 @@ pub fn unlocated() {}
             item(location(directory.path(), "absent.rs", 0, 0, 1), "absent"),
         ];
         let report = CalleeReport {
-            calls: Ok(calls),
+            calls,
             encoding: PositionEncoding::Utf16,
         };
         let caller = symbol(&reads, "larger");
@@ -3415,8 +3326,7 @@ pub fn unlocated() {}
         Ok(())
     }
 
-    /// A callee range the served bytes do not hold, and an answer past the syntax element bound, are
-    /// the engine answer faults that degrade a walk rather than refuse it.
+    /// A callee range outside the served bytes is an engine answer fault.
     #[test]
     fn callee_mapping_names_an_unmappable_answer_an_engine_answer_fault() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -3424,10 +3334,8 @@ pub fn unlocated() {}
         let reads = reads(directory.path())?;
         let past_the_line = location(directory.path(), "lib.rs", 0, 80, 81);
         let caller = symbol(&reads, "beacon");
-        for calls in [
-            Ok(vec![item(past_the_line.clone(), "beacon")]),
-            Err(super::TRAVERSAL_SYMBOLS_MAX + 1),
-        ] {
+        {
+            let calls = vec![item(past_the_line.clone(), "beacon")];
             let report = CalleeReport {
                 calls,
                 encoding: PositionEncoding::Utf16,
@@ -3789,12 +3697,12 @@ pub fn unlocated() {}
                 vec![location(directory.path(), "lib.rs", 0, 7, 13)],
             )])
             .into(),
-            locations: Ok(vec![
+            locations: vec![
                 location(outside.path(), "other.rs", 0, 0, 3),
                 location(directory.path(), "lib.rs", 0, 7, 13),
                 location(directory.path(), "not_indexed.rs", 0, 0, 3),
                 location(directory.path(), "lib.rs", 1, 18, 24),
-            ]),
+            ],
             encoding: PositionEncoding::Utf16,
             full: true,
         };
@@ -3830,7 +3738,7 @@ pub fn unlocated() {}
         let key = location(directory.path(), "headers.js", 2, 3, 7);
         let report = ReferenceReport {
             definitions: BTreeMap::from([(super::reference_key(&key), vec![key.clone()])]).into(),
-            locations: Ok(vec![key]),
+            locations: vec![key],
             encoding: PositionEncoding::Utf16,
             full: true,
         };
@@ -3886,7 +3794,7 @@ pub fn unlocated() {}
         for (target, start) in [(first, 55), (second, 64)] {
             let report = ReferenceReport {
                 definitions: definitions.clone().into(),
-                locations: Ok(locations.clone()),
+                locations: locations.clone(),
                 encoding: PositionEncoding::Utf8,
                 full: true,
             };
@@ -3929,23 +3837,34 @@ pub fn unlocated() {}
         let canonical = location(reads.index().root(), "caller.rs", 0, 18, 24);
         let report = ReferenceReport {
             definitions: BTreeMap::new().into(),
-            locations: Ok(vec![own, caller.clone(), other, caller, canonical]),
+            locations: vec![own, caller.clone(), other, caller, canonical],
             encoding: PositionEncoding::Utf16,
             full: true,
         };
         let edges = map_references(&reads, &target, report, directory.path(), EdgeProvider::Lsp)?;
-        assert_eq!(edges.len(), 1);
-        assert_eq!(edges[0].edge.from, symbol(&reads, "caller"));
-        assert_eq!(edges[0].edge.to, seed);
-        assert_eq!(
-            edges[0].edge.kinds,
-            vec![rift_protocol::read::EdgeKind::References]
-        );
+        let occurrences: Vec<_> = edges
+            .iter()
+            .map(|hop| {
+                hop.edge
+                    .occurrence
+                    .as_ref()
+                    .map(|span| (span.range.start, span.range.end))
+            })
+            .collect();
+        assert_eq!(occurrences, [Some((18, 24)), Some((28, 34))]);
+        for hop in &edges {
+            assert_eq!(hop.edge.from, symbol(&reads, "caller"));
+            assert_eq!(hop.edge.to, seed);
+            assert_eq!(
+                hop.edge.kinds,
+                vec![rift_protocol::read::EdgeKind::References]
+            );
+        }
         Ok(())
     }
 
     #[test]
-    fn reference_mapping_refuses_invalid_ranges_and_location_overflow() -> TestResult {
+    fn reference_mapping_refuses_invalid_ranges() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         let reads = reads(directory.path())?;
@@ -3953,7 +3872,7 @@ pub fn unlocated() {}
         for (start, end) in [(80, 81), (10, 2)] {
             let report = ReferenceReport {
                 definitions: BTreeMap::new().into(),
-                locations: Ok(vec![location(directory.path(), "lib.rs", 0, start, end)]),
+                locations: vec![location(directory.path(), "lib.rs", 0, start, end)],
                 encoding: PositionEncoding::Utf16,
                 full: true,
             };
@@ -3961,15 +3880,6 @@ pub fn unlocated() {}
                 map_references(&reads, &seed, report, directory.path(), EdgeProvider::Lsp).is_err()
             );
         }
-        let overflow = ReferenceReport {
-            definitions: BTreeMap::new().into(),
-            locations: Err(super::TRAVERSAL_SYMBOLS_MAX + 1),
-            encoding: PositionEncoding::Utf16,
-            full: true,
-        };
-        assert!(
-            map_references(&reads, &seed, overflow, directory.path(), EdgeProvider::Lsp).is_err()
-        );
         Ok(())
     }
 
@@ -3982,10 +3892,10 @@ pub fn unlocated() {}
         let target = symbol(&reads, "beacon");
         let report = ReferenceReport {
             definitions: BTreeMap::new().into(),
-            locations: Ok(vec![
+            locations: vec![
                 location(outside.path(), "lib.rs", 0, 0, 1),
                 location(directory.path(), "absent.rs", 0, 0, 1),
-            ]),
+            ],
             encoding: PositionEncoding::Utf16,
             full: true,
         };
@@ -3997,7 +3907,7 @@ pub fn unlocated() {}
         refused.uri = "https://example.com/lib.rs".parse()?;
         let report = ReferenceReport {
             definitions: BTreeMap::new().into(),
-            locations: Ok(vec![refused]),
+            locations: vec![refused],
             encoding: PositionEncoding::Utf16,
             full: true,
         };
@@ -4135,11 +4045,11 @@ pub fn unlocated() {}
         let seed = symbol(&reads, "beacon");
         let caller = symbol(&reads, "caller");
         assert_eq!(
-            references.incoming(&seed)[0].edge.from.as_str().to_owned(),
+            references.incoming[&seed][0].edge.from.as_str().to_owned(),
             caller.as_str()
         );
         assert_eq!(
-            references.incoming(&caller)[0].edge.from,
+            references.incoming[&caller][0].edge.from,
             symbol(&reads, "outer")
         );
         let answer =
@@ -4150,12 +4060,15 @@ pub fn unlocated() {}
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn engine_reference_locations_are_bounded_before_deduplication() -> TestResult {
+    async fn engine_reference_locations_are_deduplicated_without_a_cut() -> TestResult {
         let directory = tempfile::tempdir()?;
-        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        fs::write(
+            directory.path().join("lib.rs"),
+            "pub fn beacon() {}\npub fn caller() { beacon(); }\n",
+        )?;
         let reads = reads(directory.path())?;
-        let count = super::TRAVERSAL_SYMBOLS_MAX + 1;
-        let locations = vec![location(directory.path(), "lib.rs", 0, 7, 13); count];
+        let count = 10_000 + 1;
+        let locations = vec![location(directory.path(), "lib.rs", 1, 18, 24); count];
         let locations = serde_json::to_string(&locations)?;
         let script = directory.path().join("edge_responses.sh");
         let engine = r#"locations='$EDGE_LOCATIONS'
@@ -4194,28 +4107,13 @@ done
         .await;
         engines.shutdown().await;
         let references = result?;
-        assert!(
-            references.is_empty(),
-            "an answer past the bound contributes no edge"
-        );
-        let Some(rift_protocol::read::ReadWarning::EngineAnalysisUnavailable { language, detail }) =
-            references.analysis_unavailable()
-        else {
-            panic!("an oversized engine answer warns: {references:?}");
-        };
-        assert_eq!(
-            language.as_ref().map(|language| language.name.as_str()),
-            Some("rust")
-        );
-        assert!(
-            detail.contains(&format!("reference locations {count}")),
-            "{detail}"
-        );
+        assert!(!references.incoming.is_empty());
+        assert!(references.analysis_unavailable().is_none());
         Ok(())
     }
 
     #[tokio::test]
-    async fn reference_edge_bound_applies_across_engine_requests() -> TestResult {
+    async fn reference_edges_keep_results_across_engine_requests() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(
             directory.path().join("main.py"),
@@ -4227,13 +4125,13 @@ done
         let prior = symbol(&reads, "caller");
         let report = ReferenceReport {
             definitions: BTreeMap::new().into(),
-            locations: Ok(vec![location(directory.path(), "main.py", 4, 11, 17)]),
+            locations: vec![location(directory.path(), "main.py", 4, 11, 17)],
             encoding: PositionEncoding::Utf16,
             full: true,
         };
         let edge =
             map_references(&reads, &target, report, directory.path(), EdgeProvider::Lsp)?.remove(0);
-        let prior_edges = (0..super::TRAVERSAL_SYMBOLS_MAX)
+        let prior_edges = (0..10_000)
             .map(|index| {
                 let mut edge = edge.clone();
                 edge.edge.from = SymbolFqdn::parse(
@@ -4261,16 +4159,8 @@ done
         ))
         .await;
         engines.shutdown().await;
-        let Some(rift_protocol::read::ReadWarning::EngineAnalysisUnavailable { detail, .. }) =
-            result?
-        else {
-            panic!("the cumulative edge bound warns");
-        };
-        assert!(
-            detail.contains("more incoming references than the"),
-            "{detail}"
-        );
-        assert!(references.incoming(&target).is_empty());
+        assert!(result?.is_none());
+        assert!(references.incoming.contains_key(&target));
         Ok(())
     }
 
@@ -4568,33 +4458,34 @@ done
 
     #[test]
     fn depth_two_reaches_engine_configured_caller_of_unconfigured_seed() -> TestResult {
-        let store = crate::traversal::tests::call_graph_store();
-        let seed = rift_protocol::identity::SymbolFqdn::parse(
-            &crate::traversal::tests::graph_identity("leaf"),
+        let directory = tempfile::tempdir()?;
+        fs::write(
+            directory.path().join("lib.rs"),
+            "pub fn leaf() {}\npub fn branch() { leaf(); }\npub fn top() { branch(); }\n",
         )?;
-        let caller = rift_protocol::identity::SymbolFqdn::parse(
-            &crate::traversal::tests::graph_identity("branch_a"),
-        )?;
+        let reads = reads(directory.path())?;
+        let seed = SymbolFqdn::parse(symbol(&reads, "leaf").as_str())?;
+        let caller = SymbolFqdn::parse(symbol(&reads, "branch").as_str())?;
         let mut traversal = request(&seed).traversal.expect("traversal");
-        traversal.kinds.clear();
-        let selected = |identity: &rift_protocol::identity::SymbolFqdn| identity == &caller;
+        traversal.kinds = vec![rift_protocol::read::EdgeKind::Calls];
+        let selected = |identity: &SymbolFqdn| identity == &caller;
         assert!(!selected(&seed));
         assert!(!super::reachable_reference_source(
-            &store,
+            &reads,
             &seed,
             &traversal,
             |identity| Ok(selected(identity))
         )?);
         traversal.depth = 2;
         assert!(super::reachable_reference_source(
-            &store,
+            &reads,
             &seed,
             &traversal,
             |identity| Ok(selected(identity))
         )?);
-        traversal.kinds = vec![rift_protocol::read::EdgeKind::References];
+        traversal.kinds = vec![rift_protocol::read::EdgeKind::Implements];
         assert!(!super::reachable_reference_source(
-            &store,
+            &reads,
             &seed,
             &traversal,
             |identity| Ok(selected(identity))
@@ -4893,16 +4784,15 @@ done
         Ok(())
     }
 
-    /// One declaration's outgoing calls past the syntax element bound drop the engine's whole
-    /// contribution, with the warning naming the count, before any callee is mapped.
+    /// Every returned callee is mapped even when many reports name the same callee.
     #[cfg(unix)]
     #[tokio::test]
-    async fn outgoing_calls_past_the_symbol_bound_drop_the_engine_contribution() -> TestResult {
+    async fn outgoing_calls_keep_the_full_engine_contribution() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         let reads = reads(directory.path())?;
         let engine = tempfile::tempdir()?;
-        let count = super::TRAVERSAL_SYMBOLS_MAX + 1;
+        let count = 10_000 + 1;
         let range = json!({"start":{"line":0,"character":7},"end":{"line":0,"character":13}});
         let callee = json!({"name":"beacon","kind":12,"uri":"file:///elsewhere/lib.rs","range":range,"selectionRange":range});
         let calls = engine.path().join("calls.json");
@@ -4924,15 +4814,8 @@ done
         let result = Box::pin(resolve_engine_references(&reads, &engines, &params, walk())).await;
         engines.shutdown().await;
         let references = result?;
-        assert!(
-            references.is_empty(),
-            "an answer past the bound adds no edge"
-        );
-        let warning = serde_json::to_value(references.analysis_unavailable())?;
-        assert_eq!(warning["code"], "engine_analysis_unavailable", "{warning}");
-        let expected = format!("outgoing calls {count} exceed");
-        let detail = warning["detail"].as_str().unwrap_or_default();
-        assert!(detail.contains(&expected), "{detail}");
+        assert_eq!(references.dropped_callees, u64::try_from(count)?);
+        assert!(references.analysis_unavailable().is_none());
         Ok(())
     }
 
@@ -5039,11 +4922,9 @@ done
         Ok(())
     }
 
-    /// The outgoing edge bound counts the edges earlier requests of the same walk stored:
-    /// a request whose callees pass what is left drops the engine contribution with a
-    /// warning.
+    /// An outgoing walk retains the edges of every engine request.
     #[tokio::test]
-    async fn callee_edge_bound_applies_across_engine_requests() -> TestResult {
+    async fn callee_edges_keep_results_across_engine_requests() -> TestResult {
         let directory = tempfile::tempdir()?;
         let source =
             "def beacon() -> int:\n    return 7\n\ndef caller() -> int:\n    return beacon()\n";
@@ -5052,7 +4933,7 @@ done
         let reads = reads(directory.path())?;
         let caller = symbol(&reads, "caller");
         let prior = symbol(&reads, "beacon");
-        let prior_edges = (0..super::TRAVERSAL_SYMBOLS_MAX)
+        let prior_edges = (0..10_000)
             .map(|index| {
                 let end = SymbolFqdn::parse(
                     &(format!("rift://symbol/local/~/python/@file/prior.py#callee_{index}")),
@@ -5090,11 +4971,8 @@ done
         ))
         .await;
         engines.shutdown().await;
-        let warning = serde_json::to_value(extended?)?;
-        assert_eq!(warning["code"], "engine_analysis_unavailable", "{warning}");
-        let detail = warning["detail"].as_str().unwrap_or_default();
-        assert!(detail.contains("more outgoing calls than the"), "{detail}");
-        assert!(references.outgoing(&caller).is_empty());
+        assert!(extended?.is_none());
+        assert!(!references.outgoing(&caller).is_empty());
         Ok(())
     }
 

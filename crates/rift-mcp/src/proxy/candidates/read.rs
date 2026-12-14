@@ -1,8 +1,7 @@
 use super::{CANDIDATE_BYTES_MAX, RiftProxy, invalid};
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::{SymbolAddressNamespace, SymbolFqdn};
 use rift_protocol::mcp_edges::{EdgesParams, EdgesResult};
-use rift_protocol::mcp_flows::{FlowsResult, FlowsToolParams};
+use rift_protocol::mcp_flows::{FlowsToolParams, FlowsToolResult};
 use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
 use rmcp::handler::server::tool::IntoCallToolResult;
 use rmcp::model::{
@@ -42,7 +41,7 @@ impl RiftProxy {
         };
         let backend = self.source_selected_backend(request, params.source())?;
         let name = self.backend_key(backend).unwrap_or("local");
-        let dispatched = dispatch_source(&params)?;
+        let dispatched = dispatch_source(&params, name)?;
         let response = backend
             .forward_read(request_with_arguments(request, &dispatched)?)
             .await?;
@@ -105,8 +104,7 @@ impl RiftProxy {
             .find_map(|(key, selected)| std::ptr::eq(selected, backend).then_some(key.as_str()))
     }
 
-    /// Reads the flows between a pair of symbols from the project that owns both, with the
-    /// pair dispatched to that project's own `local` owner.
+    /// Reads flows in the project selected by their endpoint sources.
     async fn flow_read(
         &self,
         request: &CallToolRequestParams,
@@ -114,55 +112,70 @@ impl RiftProxy {
         let arguments = request.arguments.clone().unwrap_or_default();
         super::super::encode_bounded(&arguments, CANDIDATE_BYTES_MAX)
             .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-        let Ok(params) = serde_json::from_value::<FlowsToolParams>(arguments.clone().into()) else {
+        let Ok(params) = serde_json::from_value::<FlowsToolParams>(arguments.into()) else {
             return Ok(Some(self.forward_read(request.clone()).await?));
         };
-        let from = SymbolFqdn::parse(params.from.as_str())?;
-        let to = SymbolFqdn::parse(params.to.as_str())?;
-        if from.namespace() != to.namespace() {
-            return Err(invalid("to", "a flow joins symbols of one owner"));
+        // An endpoint source names the project; an endpoint without one reads there too.
+        let mut selected = None::<&Self>;
+        for source in [params.from.source(), params.to.source()]
+            .into_iter()
+            .flatten()
+        {
+            let backend = self.source_selected_backend(request, Some(source))?;
+            if selected.is_some_and(|selected| !std::ptr::eq(selected, backend)) {
+                return Err(invalid("to", "a flow joins endpoints of one project"));
+            }
+            selected = Some(backend);
         }
-        refuse_local_registry(&from.namespace(), params.registry.is_some())?;
-        let key = super::super::identity::backend_key(&from.namespace());
-        let name = key.as_deref().unwrap_or("local");
-        let backend = match key {
-            Some(ref key) => self.project_backend(request, key)?,
-            None => self,
+        let from = match selected {
+            Some(backend) => backend,
+            None => self.source_selected_backend(request, None)?,
         };
+        let key = match symbol_backend(params.from.source())? {
+            Some(key) => Some(key),
+            None => symbol_backend(params.to.source())?,
+        }
+        .or_else(|| self.backend_key(from).map(str::to_owned));
+        let name = key.as_deref().unwrap_or("local");
         let mut dispatched = params.clone();
-        dispatched.from = super::super::identity::dispatch_id(&params.from, name)?;
-        dispatched.to = super::super::identity::dispatch_id(&params.to, name)?;
-        let mut response = backend
+        for endpoint in [&mut dispatched.from, &mut dispatched.to] {
+            if let Some(source) = endpoint.source_mut() {
+                *source = dispatch_local_source(source, name)?;
+            }
+        }
+        let response = from
             .forward_read(request_with_arguments(request, &dispatched)?)
             .await?;
-        if let Ok(CallToolResponse::Complete(result)) = &response
-            && result.is_error != Some(true)
-        {
-            super::super::encode_bounded(result, CANDIDATE_BYTES_MAX)
-                .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-            let value = result.structured_content.clone().ok_or_else(|| {
-                invalid(
-                    "structuredContent",
-                    "captured response has no structured result",
-                )
-            })?;
-            let mut decoded: FlowsResult = serde_json::from_value(value)
-                .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-            if !decoded.is_valid_for_request(&dispatched.clone().into()) {
-                return Err(invalid("from", "the project answered another pair"));
-            }
-            super::super::identity::qualify_flows(&mut decoded, name)?;
-            let meta = result.meta.clone();
-            response = bounded_response(crate::output::Json(decoded).into_call_tool_result().map(
-                |mut response| {
-                    if let CallToolResponse::Complete(result) = &mut response {
-                        result.meta = meta;
-                    }
-                    response
-                },
-            ))?;
+        let Ok(CallToolResponse::Complete(mut result)) = response else {
+            return Ok(Some(response));
+        };
+        if result.is_error == Some(true) {
+            return Ok(Some(Ok(CallToolResponse::Complete(result))));
         }
-        Ok(Some(response))
+        super::super::encode_bounded(&result, CANDIDATE_BYTES_MAX)
+            .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
+        let value = result.structured_content.clone().ok_or_else(|| {
+            invalid(
+                "structuredContent",
+                "project response has no structured result",
+            )
+        })?;
+        let mut answer: FlowsToolResult = serde_json::from_value(value)
+            .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
+        if !answer.is_valid_for_request(&dispatched) {
+            return Err(invalid("from", "the project answered another pair"));
+        }
+        super::super::identity::qualify_flows(&mut answer, name)?;
+        answer.echo(&params);
+        let response = crate::output::Json(answer)
+            .into_call_tool_result()
+            .map(|mut response| {
+                if let CallToolResponse::Complete(answer) = &mut response {
+                    answer.meta = result.meta.take();
+                }
+                response
+            });
+        Ok(Some(bounded_response(response)?))
     }
 
     fn project_backend(
@@ -209,44 +222,79 @@ pub(in crate::proxy) fn dispatch_symbols_request(
             .accepted(source.to_string())
             .error()
     })?;
-    params = dispatch_source(&params)?;
+    let key = symbol_backend(params.source.as_ref())?;
+    params = dispatch_source(&params, key.as_deref().unwrap_or("local"))?;
     request_with_arguments(request, &params)
 }
 
-/// The request a backend reads: local source selectors name that backend's own root.
-fn dispatch_source<P: CandidateRead>(params: &P) -> Result<P, RiftError> {
+fn symbol_backend(
+    source: Option<&rift_protocol::identity::SourceAddress>,
+) -> Result<Option<String>, RiftError> {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    if source.namespace() != rift_protocol::identity::SourceNamespace::Local {
+        return Ok(None);
+    }
+    let project = source.selector("project").unwrap_or("local");
+    let profile = source.selector("profile");
+    if (project != "local" && !rift_protocol::identity::valid_registration_name(project))
+        || profile.is_some_and(|profile| !rift_protocol::identity::valid_registration_name(profile))
+    {
+        return Err(invalid(
+            "source",
+            "project and profile selectors require canonical registration names",
+        ));
+    }
+    Ok(match (project, profile) {
+        ("local", None) => None,
+        ("local", Some(profile)) => Some(super::super::identity::profile_key(profile)),
+        (project, Some(profile)) => Some(super::super::identity::project_profile_key(
+            project, profile,
+        )),
+        (project, None) => Some(project.to_owned()),
+    })
+}
+
+fn dispatch_source<P: CandidateRead>(params: &P, backend: &str) -> Result<P, RiftError> {
     let mut dispatched = params.clone();
     if let Some(source) = params.source() {
-        use rift_protocol::identity::{SourceAddress, SourceNamespace};
-        if source.namespace() == SourceNamespace::Local {
-            let mut uri = SourceAddress::builder(SourceNamespace::Local, source.target().clone());
-            for key in ["worktree", "submodule", "revision", "cached"] {
-                if let Some(value) = source.selector(key) {
-                    // The resource router already accepted this connection's root.
-                    uri = uri.selector(key, if key == "worktree" { "local" } else { value });
-                }
-            }
-            uri = uri.selector("project", "local");
-            if let Some(range) = source.range() {
-                uri = uri.range(range.clone());
-            }
-            *dispatched.source_mut() = Some(uri.build()?);
-        }
+        *dispatched.source_mut() = Some(dispatch_local_source(source, backend)?);
     }
     Ok(dispatched)
 }
 
-fn refuse_local_registry(
-    owner: &SymbolAddressNamespace,
-    has_registry: bool,
-) -> Result<(), RiftError> {
-    if owner.is_local() && has_registry {
+/// `source` with a local address rewritten to the `local` selectors of `backend`'s own
+/// connection. Other namespaces pass unchanged.
+fn dispatch_local_source(
+    source: &rift_protocol::identity::SourceAddress,
+    backend: &str,
+) -> Result<rift_protocol::identity::SourceAddress, RiftError> {
+    use rift_protocol::identity::{SourceAddress, SourceNamespace};
+    if symbol_backend(Some(source))?
+        .as_deref()
+        .is_some_and(|selected| selected != backend)
+    {
         return Err(invalid(
-            "registry",
-            "a local symbol has no defining registry",
+            "source",
+            "source selectors conflict with the selected project",
         ));
     }
-    Ok(())
+    if source.namespace() != SourceNamespace::Local {
+        return Ok(source.clone());
+    }
+    let mut uri = SourceAddress::builder(SourceNamespace::Local, source.target().clone());
+    for key in ["worktree", "submodule", "revision", "cached"] {
+        if let Some(value) = source.selector(key) {
+            // The resource router already accepted this connection's root.
+            uri = uri.selector(key, if key == "worktree" { "local" } else { value });
+        }
+    }
+    uri = uri.selector("project", "local");
+    if let Some(range) = source.range() {
+        uri = uri.range(range.clone());
+    }
+    uri.build()
 }
 
 fn bounded_response(

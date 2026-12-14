@@ -2223,16 +2223,18 @@ impl RiftMcp {
         Box::pin(self.read_edges(params)).await
     }
 
-    /// Reads the flows from the symbol `from` to the symbol `to`: the paths of call edges that
-    /// lead from one to the other, shortest first, each listing its steps in call order. The
-    /// walk is the one `SERVICE :flows` runs, seeded with the pair. Both symbols belong to one
-    /// owner. Use `edges` for the direct edges of one symbol.
+    /// Reads the flows from `from` to `to`: paths of established edges, shortest first, each
+    /// step naming the exact `kind` of the edge that reaches it. An endpoint is a symbol
+    /// address, a source address, or an object with `fqdn` and the `symbols` `source` and
+    /// `binding` selectors. A source selects a contribution or a callable scope inside it.
+    /// Competing bindings stop their branch and return in `unresolved`. Use `edges` for the
+    /// direct edges of one symbol.
     #[tool]
     async fn flows(
         &self,
         Parameters(params): Parameters<rift_protocol::mcp_flows::FlowsToolParams>,
-    ) -> Result<Json<rift_protocol::mcp_flows::FlowsResult>, ToolFailure> {
-        Box::pin(self.read_flows(params.into())).await
+    ) -> Result<Json<rift_protocol::mcp_flows::FlowsToolResult>, ToolFailure> {
+        Box::pin(self.read_flows(params)).await
     }
 
     /// The search tool allows you to query the codebase and find relevant symbols, source addresses, edges
@@ -2242,9 +2244,9 @@ impl RiftMcp {
     /// `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
     /// `exclude` lists for several globs.
     ///
-    /// A query whose answer needs every fact it selects answers `unavailable` with
-    /// `no_results_found` when the server cannot establish that answer. A bound ends the answer with the rows
-    /// it reached. The server records read warnings and bounds in its logs.
+    /// A query answers from the facts the selected analyses established, and `page` and
+    /// `max_results` page every row of the answer. A query that outlasts its deadline fails
+    /// and returns no rows. The server records coverage gaps in its logs.
     #[tool(name = "search")]
     async fn search_query(
         &self,
@@ -5856,10 +5858,11 @@ done
             .await?;
         assert_indexing_failure(&symbols);
         assert_indexing_failure(&call_syntax(&client).await?);
+        let address = symbol_request(beacon)?["fqdn"].clone();
         let flows = client
             .call_tool(
                 CallToolRequestParams::new("flows")
-                    .with_arguments(arguments(&json!({"from": beacon, "to": beacon}))?),
+                    .with_arguments(arguments(&json!({"from": address, "to": address}))?),
             )
             .await?;
         assert_indexing_failure(&flows);
@@ -5894,9 +5897,10 @@ done
         });
         let client = ().serve(client_transport).await?;
         let beacon = "rift://symbol/local/~/rust/beacon";
+        let address = symbol_request(beacon)?["fqdn"].clone();
         for (tool, parameters) in [
             ("symbols", symbol_request(beacon)?),
-            ("flows", json!({"from": beacon, "to": beacon})),
+            ("flows", json!({"from": address, "to": address})),
         ] {
             let answer = client
                 .call_tool(CallToolRequestParams::new(tool).with_arguments(arguments(&parameters)?))
@@ -9529,13 +9533,16 @@ done
             TestResult::Ok(usize::from(resolved.context_pending.is_some()))
         };
         let flows = || async {
-            let params = serde_json::from_value(json!({"from": seed, "to": seed}))?;
-            let answer = server
-                .local_flows(&params)
+            let address = symbol_request(&seed)?["fqdn"].clone();
+            let params: rift_protocol::mcp_flows::FlowsToolParams =
+                serde_json::from_value(json!({"from": address, "to": address}))?;
+            let mut answer = server
+                .read_flows(params)
                 .await
-                .map_err(rmcp::ErrorData::from)?;
+                .map_err(rmcp::ErrorData::from)?
+                .0;
             let pending = ReadWarning::DependencyContextPending;
-            TestResult::Ok(usize::from(answer.warnings.contains(&pending)))
+            TestResult::Ok(usize::from(answer.warnings_mut().contains(&pending)))
         };
         let pending_in_map = |published: &PublishedWorkspace| {
             published

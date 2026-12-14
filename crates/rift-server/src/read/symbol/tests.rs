@@ -1689,3 +1689,183 @@ fn a_submodule_serves_the_child_commit_its_state_records() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn a_static_call_preserves_distinct_claim_kinds() -> TestResult {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        read::{EdgeKind, EdgeProvider, TraversalDirection},
+        symbol_read::SymbolCandidatesParams,
+    };
+    use std::collections::BTreeSet;
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export function parse() {}\nexport function busy() { parse(); }\n",
+    )?;
+    let service = build(directory.path())?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let symbol: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
+        "fqdn": "rift://symbol/typescript/index#busy",
+        "source": context.source(),
+        "binding": {}
+    }))?;
+    let selection = rift_provider::OccurrenceSelection {
+        symbol: symbol.clone(),
+        direction: TraversalDirection::Out,
+        providers: BTreeSet::new(),
+        kinds: BTreeSet::new(),
+    };
+    let publication = service
+        .index
+        .occurrence_publication(
+            &context,
+            &symbol,
+            &[TraversalDirection::Out],
+            &rift_index::ProviderClaims::default(),
+        )
+        .map_err(|reason| format!("{reason:?}"))?;
+    let read = service
+        .occurrence_read(&publication, &context, &selection)?
+        .map_err(|reason| format!("{reason:?}"))?;
+    let candidate = &read.candidates[0];
+    let parse = candidate
+        .portable
+        .iter()
+        .filter(|portable| portable.target.candidate.owner.as_str().ends_with("#parse"))
+        .collect::<Vec<_>>();
+    let kinds = parse
+        .iter()
+        .map(|portable| portable.kind)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        kinds,
+        BTreeSet::from([Some(EdgeKind::Calls), Some(EdgeKind::Reads)])
+    );
+    let claims = parse
+        .iter()
+        .flat_map(|portable| &portable.records)
+        .map(|index| &candidate.records[*index])
+        .filter(|row| row.provider == EdgeProvider::Static)
+        .collect::<Vec<_>>();
+    assert!(claims.iter().all(|row| row.key == claims[0].key));
+    assert_eq!(
+        claims
+            .iter()
+            .map(|row| row.kind.0.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["calls", "reads"])
+    );
+    Ok(())
+}
+
+fn flow_request(name: &str) -> TestResult<rift_protocol::symbol_read::SymbolCandidatesParams> {
+    Ok(serde_json::from_value(serde_json::json!({
+        "fqdn": format!("rift://symbol/typescript/index#{name}")
+    }))?)
+}
+
+fn flow_names(walk: &rift_provider::traversal::FlowWalk) -> Vec<Vec<String>> {
+    walk.flows
+        .iter()
+        .map(|flow| {
+            flow.iter()
+                .map(|step| {
+                    let member = &step.visit.candidate.member;
+                    member.rsplit('/').next().unwrap_or(member).to_owned()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn walk_between(
+    evidence: &mut rift_index::OccurrenceFlowEvidence<'_>,
+    (from, to): (&str, &str),
+    direction: rift_protocol::read::TraversalDirection,
+) -> TestResult<rift_provider::traversal::FlowWalk> {
+    use rift_provider::traversal::{self, FlowEnd, FlowFilter, FlowWalkLimits};
+    let starts = evidence
+        .symbol_visits(&flow_request(from)?)
+        .map_err(|reason| format!("{reason:?}"))?;
+    let end = FlowEnd {
+        candidates: evidence
+            .symbol_visits(&flow_request(to)?)
+            .map_err(|reason| format!("{reason:?}"))?
+            .into_iter()
+            .map(|visit| visit.candidate)
+            .collect(),
+        source: None,
+    };
+    let limits = FlowWalkLimits {
+        flows_max: 4,
+        cursor: None,
+    };
+    let filter = FlowFilter {
+        direction,
+        kinds: std::collections::BTreeSet::from([rift_protocol::read::EdgeKind::Calls]),
+    };
+    Ok(traversal::walk(starts, &end, evidence, limits, &filter)
+        .map_err(|reason| format!("{reason:?}"))?)
+}
+
+#[test]
+fn flow_evidence_walks_callers_and_engine_claims_both_ways() -> TestResult {
+    use rift_index::OccurrenceFlowEvidence;
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        read::TraversalDirection,
+    };
+    let directory = tempfile::tempdir()?;
+    let body = "export function leaf() { return 1; }\nexport function mid() { return leaf(); }\nexport function top() { return mid(); }\nexport function extra() { return 2; }\n";
+    std::fs::write(directory.path().join("index.ts"), body)?;
+    let service = build(directory.path())?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let mut evidence = OccurrenceFlowEvidence::new(&service.index, &context)
+        .map_err(|reason| format!("{reason:?}"))?;
+    let callers = walk_between(&mut evidence, ("leaf", "top"), TraversalDirection::In)?;
+    assert_eq!(
+        flow_names(&callers),
+        vec![vec!["leaf".to_owned(), "mid".to_owned(), "top".to_owned()]],
+        "{callers:#?}"
+    );
+    let call = body.find("return 2").ok_or("extra body")?;
+    let claims = rift_index::ProviderClaims {
+        rows: vec![engine_call(
+            &SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#extra")?,
+            SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#leaf")?,
+            &format!("{call}-{}", call + 8),
+        )?],
+        coverage: std::collections::BTreeMap::new(),
+    };
+    let mut resolved = OccurrenceFlowEvidence::new(&service.index, &context)
+        .and_then(|evidence| evidence.with_claims(&claims))
+        .map_err(|reason| format!("{reason:?}"))?;
+    let out = walk_between(&mut resolved, ("extra", "leaf"), TraversalDirection::Out)?;
+    assert_eq!(
+        flow_names(&out),
+        vec![vec!["extra".to_owned(), "leaf".to_owned()]],
+        "a language engine claim is walked like a static one: {out:#?}"
+    );
+    let back = walk_between(&mut resolved, ("leaf", "extra"), TraversalDirection::In)?;
+    assert_eq!(
+        flow_names(&back),
+        vec![vec!["leaf".to_owned(), "extra".to_owned()]],
+        "{back:#?}"
+    );
+    Ok(())
+}

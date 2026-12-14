@@ -9,8 +9,6 @@ use rift_syntax::{ByteRange, RustQuery};
 
 use super::{InventoryPosition, InventoryReport};
 
-const TYPE_CAPTURES_MAX: usize = crate::traversal::TRAVERSAL_SYMBOLS_MAX * 4;
-
 pub(super) fn declared_types(
     file: &rift_index::IndexedFile,
 ) -> Result<BTreeMap<u64, Vec<usize>>, RiftError> {
@@ -57,7 +55,7 @@ fn rust_types(source: &str) -> Result<BTreeMap<u64, Vec<usize>>, RiftError> {
     let mut declaration = None;
     let mut annotations = BTreeMap::<u64, ByteRange>::new();
     let mut names = BTreeMap::new();
-    for capture in query.captures(source, TYPE_CAPTURES_MAX)? {
+    for capture in query.captures(source, usize::MAX)? {
         match capture.name.as_str() {
             "declaration" => declaration = Some(capture.range.start),
             "annotation" => {

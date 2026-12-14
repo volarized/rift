@@ -1291,17 +1291,6 @@ pub enum ReadWarning {
         #[schemars(length(max = 4096))]
         detail: String,
     },
-    /// A traversal walk stopped at its symbol bound before exhausting the reachable graph,
-    /// so hits reachable beyond the bound are missing from this answer. Narrow the walk -
-    /// a tighter `kinds` list, a smaller `depth`, or a less-connected seed - to fit it
-    /// under the bound.
-    TraversalTruncated {
-        /// Symbols the walk visited before it stopped, equal to the bound it hit.
-        visited: u64,
-        /// Why the warning was raised - prose for a reader; nothing keys on it.
-        #[schemars(length(max = 4096))]
-        detail: String,
-    },
     /// Part of the edge coverage the read asked for is missing: no lane populates it, so
     /// the walk had nothing to follow there whatever the graph holds, or static analysis
     /// left sites whose targets it could not name, such as a dependency or standard-library

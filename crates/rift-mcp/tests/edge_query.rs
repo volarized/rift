@@ -91,8 +91,8 @@ async fn test_static_usage_records_keep_kind_and_enclosing_symbol_together() -> 
 }
 
 #[tokio::test]
-async fn test_static_inventory_projects_repeated_occurrences_with_dataset_bounds() -> TestResult {
-    let count = 10_001;
+async fn test_static_inventory_projects_every_repeated_occurrence() -> TestResult {
+    let count = 3;
     let source = format!(
         "function leaf() {{}}\nexport function root() {{ {} }}\n",
         "leaf();".repeat(count)

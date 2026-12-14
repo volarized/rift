@@ -25,7 +25,7 @@ async fn cached_edge_capability_does_not_retry_an_unsupported_operation() {
         .await
         .expect("cached supported capability");
     let error = client
-        .edge_pages(&request(), limits())
+        .edge_pages(&request())
         .await
         .expect_err("unsupported operation");
     assert_eq!(error.slug().as_str(), "rift.server.read_unsupported");
@@ -48,7 +48,7 @@ async fn missing_edge_coverage_keeps_its_typed_reason() {
     })
     .await;
     let answer = client
-        .edge_pages(&request(), limits())
+        .edge_pages(&request())
         .await
         .expect("typed unavailable");
     assert_eq!(serde_json::to_value(answer).expect("typed result"), value);
@@ -77,10 +77,6 @@ fn symbol(id: &str, name: &str) -> Value {
     json!({"symbol":{"fqdn":id,"registry":"crates.io","name":name,"language":"rust","kind":"function","origin":{"source_kind":"synthetic"}},"declarations":[]})
 }
 
-fn limits() -> crate::edges::EdgeReadLimits {
-    crate::edges::EdgeReadLimits { requests_max: 8 }
-}
-
 #[tokio::test]
 async fn raw_edge_pages_preserve_parallel_records_and_original_selection() {
     let (server, client) = operation_client(OperationFixture::Edges {
@@ -89,7 +85,7 @@ async fn raw_edge_pages_preserve_parallel_records_and_original_selection() {
     })
     .await;
     let result = client
-        .edge_pages(&request(), limits())
+        .edge_pages(&request())
         .await
         .expect("complete adjacency");
     let EdgeSearchResult::Page(result) = result else {
@@ -152,7 +148,7 @@ async fn edge_ids_are_eight_hex_characters_and_may_collide_within_a_page() {
         })
         .await;
         assert_eq!(
-            client.edge_pages(&request(), limits()).await.is_ok(),
+            client.edge_pages(&request()).await.is_ok(),
             accepted,
             "{second}"
         );
@@ -169,7 +165,7 @@ async fn complete_raw_pages_require_reached_symbol_and_physical_source_projectio
             advertised: true,
         })
         .await;
-        assert!(client.edge_pages(&request(), limits()).await.is_err());
+        assert!(client.edge_pages(&request()).await.is_err());
     }
     let mut selected = page(0, true, None);
     selected["sources"][0]["text"] = json!("é");
@@ -182,7 +178,7 @@ async fn complete_raw_pages_require_reached_symbol_and_physical_source_projectio
     })
     .await;
     assert!(
-        client.edge_pages(&request, limits()).await.is_err(),
+        client.edge_pages(&request).await.is_err(),
         "byte range splits UTF-8"
     );
 }
@@ -197,10 +193,7 @@ async fn raw_edge_coverage_warning_admits_only_retained_witnesses() {
         advertised: true,
     })
     .await;
-    let result = client
-        .edge_pages(&request(), limits())
-        .await
-        .expect("witness");
+    let result = client.edge_pages(&request()).await.expect("witness");
     let EdgeSearchResult::Page(result) = result else {
         panic!("partial edge page");
     };
@@ -217,7 +210,7 @@ async fn raw_edge_coverage_warning_admits_only_retained_witnesses() {
         advertised: true,
     })
     .await;
-    assert!(client.edge_pages(&request(), limits()).await.is_err());
+    assert!(client.edge_pages(&request()).await.is_err());
 }
 
 #[tokio::test]
@@ -257,7 +250,7 @@ async fn raw_edge_failure_never_exposes_a_partial_batch() {
             advertised: true,
         })
         .await;
-        assert!(client.edge_pages(&request(), limits()).await.is_err());
+        assert!(client.edge_pages(&request()).await.is_err());
     }
 }
 
@@ -268,7 +261,7 @@ async fn raw_edge_bound_and_capability_refusals_are_explicit() {
         advertised: false,
     })
     .await;
-    assert!(client.edge_pages(&request(), limits()).await.is_err());
+    assert!(client.edge_pages(&request()).await.is_err());
     assert!(
         !server
             .state
@@ -278,17 +271,6 @@ async fn raw_edge_bound_and_capability_refusals_are_explicit() {
             .iter()
             .any(|request| request.path.ends_with("/edges"))
     );
-    let (_server, client) = operation_client(OperationFixture::Edges {
-        pages: vec![page(0, true, None)],
-        advertised: true,
-    })
-    .await;
-    assert!(
-        client
-            .edge_pages(&request(), crate::edges::EdgeReadLimits { requests_max: 0 })
-            .await
-            .is_err()
-    );
     let mut invalid = request();
     invalid.packages.clear();
     let (server, client) = operation_client(OperationFixture::Edges {
@@ -296,7 +278,7 @@ async fn raw_edge_bound_and_capability_refusals_are_explicit() {
         advertised: true,
     })
     .await;
-    assert!(client.edge_pages(&invalid, limits()).await.is_err());
+    assert!(client.edge_pages(&invalid).await.is_err());
     assert!(server.state.request_log.lock().await.is_empty());
 }
 
@@ -309,10 +291,8 @@ async fn complete_empty_subject_is_authoritative_and_file_level_occurrence_survi
         advertised: true,
     })
     .await;
-    let EdgeSearchResult::Page(result) = client
-        .edge_pages(&request(), limits())
-        .await
-        .expect("complete empty")
+    let EdgeSearchResult::Page(result) =
+        client.edge_pages(&request()).await.expect("complete empty")
     else {
         panic!("page");
     };
@@ -330,7 +310,7 @@ async fn complete_empty_subject_is_authoritative_and_file_level_occurrence_survi
     })
     .await;
     let EdgeSearchResult::Page(result) = client
-        .edge_pages(&incoming, limits())
+        .edge_pages(&incoming)
         .await
         .expect("file-level occurrence")
     else {
@@ -393,18 +373,13 @@ async fn assert_edge_page_window(local: usize, remote: u64, expected: i64, occur
         configuration.max_edges = local;
     }
     let client = crate::GlobalClient::new(configuration).expect("accepted count policy");
-    let mut admissions = 0;
     let result = client
-        .edge_pages_with_admission(&request(), limits(), || {
-            admissions += 1;
-            Ok(())
-        })
+        .edge_pages(&request())
         .await
         .expect("complete selected pages");
     let EdgeSearchResult::Page(result) = result else {
         panic!("raw pages");
     };
-    assert_eq!(admissions, 1);
     assert_eq!(result.groups[0].edges.len(), 2);
     assert_eq!(
         result.groups[0].occurrences.len(),
@@ -456,10 +431,7 @@ async fn merged_edge_providers_are_requested_and_default_edges_omit_them() {
         .await;
         let mut request = request();
         request.include.providers = included;
-        let result = client
-            .edge_pages(&request, limits())
-            .await
-            .expect("merged edge page");
+        let result = client.edge_pages(&request).await.expect("merged edge page");
         let EdgeSearchResult::Page(result) = result else {
             panic!("raw page")
         };
@@ -504,7 +476,7 @@ async fn raw_edge_pages_refuse_unmerged_edges_and_singular_wire_provider() {
             advertised: true,
         })
         .await;
-        assert!(client.edge_pages(&request(), limits()).await.is_err());
+        assert!(client.edge_pages(&request()).await.is_err());
     }
 }
 
@@ -522,7 +494,7 @@ async fn raw_edge_pages_retain_every_original_record() {
     })
     .await;
     let EdgeSearchResult::Page(answer) = client
-        .edge_pages(&request(), limits())
+        .edge_pages(&request())
         .await
         .expect("all original records")
     else {

@@ -597,14 +597,20 @@ async fn capture_flows_example(
     let config = symbol
         .strip_suffix("#load_config")
         .ok_or("load_config identity")?;
-    let from = format!("{config}#load_default_config");
-    let to = format!("{config}#parse_config");
+    let address = |name: &str| -> TestResult<Value> {
+        Ok(crate::workspace_client::symbol_request(&format!("{config}#{name}"))?["fqdn"].clone())
+    };
+    let (from, through, to) = (
+        address("load_default_config")?,
+        address("load_config")?,
+        address("parse_config")?,
+    );
     let example = capture_tool(client, "flows", json!({"from": from, "to": to}), false).await?;
     assert_eq!(
         example["json"]["flows"],
         json!([{"steps": [
             {"symbol": from},
-            {"symbol": symbol, "kind": "calls"},
+            {"symbol": through, "kind": "calls"},
             {"symbol": to, "kind": "calls"}
         ]}]),
         "{example}"

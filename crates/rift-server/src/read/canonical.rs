@@ -246,22 +246,16 @@ impl LocalSymbolViewInput {
         self.material.index.file(&path)?.source().get(start..end)
     }
 
-    /// Collects canonical declarations with source names for a bounded engine read.
+    /// Collects every canonical declaration with a source name for an engine read.
     ///
     /// # Errors
-    /// Refuses incomplete source coverage and a seed inventory above the bound.
-    pub fn semantic_seeds(
-        &self,
-        mut remaining: usize,
-    ) -> Result<Vec<rift_protocol::read::SymbolFqdn>, RiftError> {
-        let unavailable = || {
-            errors::server::search_coverage_unavailable()
-                .operation("local semantic inventory")
-                .error()
-        };
+    /// Refuses incomplete source coverage.
+    pub fn semantic_seeds(&self) -> Result<Vec<rift_protocol::read::SymbolFqdn>, RiftError> {
         let index = &self.material.index;
         if !index.objects_complete() {
-            return Err(unavailable());
+            return errors::server::search_coverage_unavailable()
+                .operation("local semantic inventory")
+                .fail();
         }
         let mut seeds = Vec::new();
         for (id, object) in index.objects() {
@@ -272,10 +266,6 @@ impl LocalSymbolViewInput {
             if facts.language().name == "python" && facts.kind().0 == "module" {
                 continue;
             }
-            let declarations = object.assembled().contributions().len().max(1);
-            remaining = remaining
-                .checked_sub(declarations)
-                .ok_or_else(unavailable)?;
             seeds.push(id.clone());
         }
         Ok(seeds)

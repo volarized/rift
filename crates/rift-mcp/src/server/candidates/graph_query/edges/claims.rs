@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use rift_error::RiftError;
 use rift_index::ProviderClaims;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::{SymbolAddress, SymbolFqdn};
 use rift_protocol::index::StoredEdge;
 use rift_protocol::read::{EdgeKind, EdgeProvider, TraversalDirection};
 use rift_protocol::symbol_read::SymbolCandidatesParams;
+use rift_protocol::symbol_read::SymbolUnavailableReason;
 
 use super::super::super::super::{ResolvedWorkspace, RiftMcp};
 
@@ -16,6 +17,68 @@ use super::super::super::super::{ResolvedWorkspace, RiftMcp};
 const INVENTORY_KINDS: [EdgeKind; 3] = [EdgeKind::Extends, EdgeKind::Implements, EdgeKind::HasType];
 
 impl RiftMcp {
+    /// Acquires engine claims of every input reachable from a flow's start. New engine
+    /// targets join the next round; each address is acquired once.
+    pub(in crate::server) async fn flow_provider_claims(
+        &self,
+        resolved: &ResolvedWorkspace,
+        request: &rift_protocol::mcp_flows::FlowsToolParams,
+        end: tokio::time::Instant,
+    ) -> Result<ProviderClaims, RiftError> {
+        let mut claims = ProviderClaims::default();
+        let mut acquired = std::collections::BTreeSet::new();
+        loop {
+            let request = request.clone();
+            let supplied = claims.clone();
+            let reads = std::sync::Arc::clone(&resolved.published.reads);
+            let inputs = self
+                .blocking
+                .run("flow inputs", move || {
+                    Ok(reads.flow_inputs(&request, &supplied))
+                })
+                .await?;
+            let inputs = match inputs {
+                Ok(inputs) => inputs,
+                Err(
+                    SymbolUnavailableReason::NoResultsFound | SymbolUnavailableReason::Selection,
+                ) => break,
+                Err(reason) => {
+                    return Err(rift_error::errors::server::read_unavailable()
+                        .operation("flows")
+                        .detail(format!("{reason:?}"))
+                        .error());
+                }
+            };
+            let addresses = inputs.difference(&acquired).cloned().collect::<Vec<_>>();
+            if addresses.is_empty() {
+                break;
+            }
+            acquired.extend(addresses.iter().cloned());
+            let requests = addresses
+                .iter()
+                .cloned()
+                .map(flow_request)
+                .collect::<Vec<_>>();
+            let next = self
+                .provider_claims(
+                    resolved,
+                    &requests,
+                    &[rift_protocol::read::TraversalDirection::Out],
+                    end,
+                )
+                .await?;
+            let added = !next.rows.is_empty();
+            claims.rows.extend(next.rows);
+            for (provider, covered) in next.coverage {
+                *claims.coverage.entry(provider).or_insert(true) &= covered;
+            }
+            if !added {
+                break;
+            }
+        }
+        Ok(claims)
+    }
+
     /// Reads language-engine and server claims for the candidates each request selects, in
     /// `directions`, retaining every original row at its physical occurrence. Engine failures
     /// propagate through the shared read deadline.
@@ -187,5 +250,18 @@ fn admit(coverage: &mut BTreeMap<EdgeProvider, bool>, complete: bool, rows: &[St
     }
     for covered in coverage.values_mut() {
         *covered &= complete;
+    }
+}
+
+/// Selects every candidate of a reached flow address.
+pub(super) fn flow_request(address: SymbolAddress) -> SymbolCandidatesParams {
+    SymbolCandidatesParams {
+        fqdn: address,
+        revision: None,
+        source: None,
+        binding: None,
+        include: BTreeSet::new(),
+        max_results: rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
+        page: 1,
     }
 }

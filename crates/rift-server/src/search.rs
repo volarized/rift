@@ -57,9 +57,7 @@ use crate::read::{
     project_path, results_truncation_warning, source_warnings, text_range,
     validate_requested_packages, wire_symbol,
 };
-use crate::traversal::{
-    TraversalReport, collect_traversal_hits, traversal_truncation_warning, validate_traversal,
-};
+use crate::traversal::{collect_traversal_hits, validate_traversal};
 
 /// What the search store answered for one request, and the shares the three ranking
 /// inputs fuse under.
@@ -468,7 +466,6 @@ impl ReadService {
                 (&mut results, &mut warnings),
             )?;
         }
-        let mut traversal_report = TraversalReport::default();
         // `validate_search` refuses a `traversal` naming no `seed`, and one beside
         // `change`, so a walk here always starts at its `seed`.
         if let Some(traversal) = params.traversal.as_ref()
@@ -478,7 +475,7 @@ impl ReadService {
                 SearchParamsTarget::All | SearchParamsTarget::Symbol
             )
         {
-            traversal_report = collect_traversal_hits(
+            collect_traversal_hits(
                 self,
                 selected.matcher.as_ref(),
                 self.index().root(),
@@ -495,10 +492,7 @@ impl ReadService {
             order_and_bound_hits(&mut results, params.order, fetch_limit).or(ranked_truncated_at);
         let (output, payload_warnings) = finish(results, &selected, payloads, limit)?;
         warnings.extend(payload_warnings);
-        Ok((
-            output,
-            Self::search_warnings(warnings, traversal_report, results_max_reached),
-        ))
+        Ok((output, Self::search_warnings(warnings, results_max_reached)))
     }
 
     fn populate_search_payloads(
@@ -599,13 +593,8 @@ impl ReadService {
     /// lane reported, and the result bound when the pool reached it.
     fn search_warnings(
         mut warnings: Vec<ReadWarning>,
-        traversal: TraversalReport,
         results_max_reached: Option<usize>,
     ) -> Vec<ReadWarning> {
-        warnings.extend(traversal.coverage_missing);
-        if traversal.truncated {
-            warnings.push(traversal_truncation_warning());
-        }
         if let Some(results_max) = results_max_reached {
             warnings.push(results_truncation_warning(results_max));
         }

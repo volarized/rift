@@ -37,18 +37,20 @@ Parameters:
 
 ## flows
 
-Reads the flows from the symbol `from` to the symbol `to`: the paths of call edges that
-lead from one to the other, shortest first, each listing its steps in call order. The
-walk is the one `SERVICE :flows` runs, seeded with the pair. Both symbols belong to one
-owner. Use `edges` for the direct edges of one symbol.
+Reads the flows from `from` to `to`: paths of established edges, shortest first, each
+step naming the exact `kind` of the edge that reaches it. An endpoint is a symbol
+address, a source address, or an object with `fqdn` and the `symbols` `source` and
+`binding` selectors. A source selects a contribution or a callable scope inside it.
+Competing bindings stop their branch and return in `unresolved`. Use `edges` for the
+direct edges of one symbol.
 
 Parameters:
 
-- `from` (required) - The symbol each flow starts at: the first caller.
-- `to` (required) - The symbol each flow ends at: the last callee.
-- `registry` - Selects the defining registry of a package pair.
-- `revision` - Selects a commit, release, or served tree.
+- `from` (required) - Where each flow starts: a symbol address, a source address, or an endpoint object.
+- `to` (required) - Where each flow ends.
+- `revision` - State of the selected workspace.
 - `max_results` - Flows to return, at most 32.
+- `cursor` - Opaque continuation from the preceding page with the same endpoints and revision.
 
 ## search
 
@@ -58,9 +60,9 @@ and flows between them. Search supports queries in SPARQL language, and follows 
 In `SERVICE :search`, `:paths "src/**"` selects one include glob, equivalent to
 `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
 `exclude` lists for several globs.
-A query whose answer needs every fact it selects answers `unavailable` with
-`no_results_found` when the server cannot establish that answer. A bound ends the answer with the rows
-it reached. The server records read warnings and bounds in its logs.
+A query answers from the facts the selected analyses established, and `page` and
+`max_results` page every row of the answer. A query that outlasts its deadline fails
+and returns no rows. The server records coverage gaps in its logs.
 
 Parameters:
 

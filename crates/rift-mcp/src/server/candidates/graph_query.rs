@@ -50,74 +50,6 @@ impl Drop for QueryGuard {
 }
 
 impl RiftMcp {
-    /// Reads the flows from `params.from` to `params.to`: the same bounded walk over call
-    /// edges `SERVICE :flows` runs, seeded with the pair, in the served project tree.
-    pub(in crate::server) async fn local_flows(
-        &self,
-        params: &rift_protocol::mcp_flows::FlowsParams,
-    ) -> Result<rift_protocol::mcp_flows::FlowsResult, ToolFailure> {
-        use rift_protocol::mcp_flows::FlowsResult;
-
-        let limit = usize::try_from(params.max_results).unwrap_or(usize::MAX);
-        if let Some(git) = params
-            .revision
-            .as_ref()
-            .and_then(rift_protocol::revision::Revision::git_revision)
-        {
-            let params = params.clone();
-            let Json(flows) = self
-                .read_at(Some(git), move |reads| {
-                    reads.accept_revision(params.revision.as_ref())?;
-                    let mut warnings = Vec::new();
-                    let flows =
-                        edges::stored_flows(reads, &params.from, &params.to, limit, &mut warnings);
-                    Ok(FlowsResult {
-                        revision: reads.served_revision()?,
-                        flows,
-                        from: params.from,
-                        to: params.to,
-                        warnings,
-                    })
-                })
-                .await?;
-            return Ok(flows);
-        }
-        let deadline = self.request_deadline().await;
-        let resolved = self
-            .published_workspace(
-                super::super::wire::ErrorPhase::Read,
-                deadline,
-                crate::server::HistoryRead::Skipped,
-            )
-            .await?;
-        let resolved = self.with_known_dependency_context(resolved, deadline).await;
-        resolved
-            .published
-            .configuration
-            .accepted_for_tool(super::super::wire::ErrorPhase::Read)?;
-        let reads = &resolved.published.reads;
-        reads
-            .accept_revision(params.revision.as_ref())
-            .map_err(read_failure)?;
-        let revision = reads.served_revision().map_err(read_failure)?;
-        let mut acquisition = edges::FlowAcquisition::new(self, &resolved, deadline);
-        let acquired = Box::pin(acquisition.acquire_pair(&params.from, &params.to))
-            .await
-            .map_err(read_failure)?;
-        acquisition.validate().await.map_err(read_failure)?;
-        let mut warnings = Vec::new();
-        let flows = acquired.between(&params.from, &params.to, limit, &mut warnings);
-        warnings.extend(resolved.stale.clone());
-        warnings.extend(resolved.context_pending.clone());
-        Ok(FlowsResult {
-            from: params.from.clone(),
-            to: params.to.clone(),
-            revision,
-            flows,
-            warnings,
-        })
-    }
-
     pub(in crate::server) async fn graph_query(
         &self,
         params: QueryParams,
@@ -364,7 +296,7 @@ impl RiftMcp {
         use edges::FlowAcquisition;
 
         let mut retrieved = Vec::new();
-        let mut acquisition = FlowAcquisition::new(self, resolved, deadline);
+        let acquisition = FlowAcquisition::new(self, resolved, deadline);
         for selection in query.retrieval_requests() {
             let (result, publication) = match Box::pin(self.query_retrieval(selection)).await? {
                 Ok(result) => result,
@@ -373,16 +305,18 @@ impl RiftMcp {
             let flows = if let Some(limit) = selection.flow_limit {
                 let ranked = result.as_ref();
                 let ranked_rows = ranked.results.len();
-                let flow_acquisition = &mut acquisition;
+                let flow_acquisition = &acquisition;
                 let acquired = rift_tracing::traced!(
                     component = "search",
                     operation = "search.flows.acquire",
                     ranked_rows = ranked_rows,
-                    async move { Box::pin(flow_acquisition.acquire(ranked)).await }
+                    async move {
+                        Box::pin(flow_acquisition.acquire(ranked, limit, selection.flow_page)).await
+                    }
                 )
                 .await;
                 match acquired {
-                    Ok(flows) => Some((limit, flows)),
+                    Ok(flows) => Some(flows),
                     Err(error) if lacks_coverage(&error) => {
                         return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
                     }
@@ -397,7 +331,6 @@ impl RiftMcp {
                 publication,
             });
         }
-        acquisition.validate().await.map_err(read_failure)?;
         Ok(Ok(retrieved))
     }
     async fn prepare_edges(
@@ -511,7 +444,7 @@ struct AcquiredGraph {
 
 struct AcquiredRetrieval {
     result: Box<SearchResult>,
-    flows: Option<(usize, edges::AcquiredFlows)>,
+    flows: Option<edges::AcquiredFlows>,
     publication: rift_protocol::context::PublicationAgreement,
 }
 
@@ -524,14 +457,7 @@ fn accept_acquired_publications(
     let mut agreement = PublicationAgreement::default();
     let observations = std::iter::once(&acquired.publication)
         .chain(exact.map(|exact| &exact.publication))
-        .chain(retrieved.iter().flat_map(|retrieved| {
-            std::iter::once(&retrieved.publication).chain(
-                retrieved
-                    .flows
-                    .as_ref()
-                    .map(|(_, flows)| &flows.publication),
-            )
-        }));
+        .chain(retrieved.iter().map(|retrieved| &retrieved.publication));
     for observation in observations {
         agreement.join(observation)?;
     }
@@ -545,11 +471,11 @@ fn project_retrievals(
     warnings: &mut Vec<ReadWarning>,
 ) -> Result<(), RiftError> {
     for (selection, entry) in query.retrieval_requests().iter().zip(retrieved) {
-        let Some((limit, flows)) = entry.flows.take() else {
+        let Some(flows) = entry.flows.take() else {
             dataset.insert_retrieval(selection, &entry.result)?;
             continue;
         };
-        let flows = flows.finish(limit, warnings);
+        let flows = flows.finish(warnings);
         dataset.insert_flows(selection, &flows)?;
     }
     Ok(())
@@ -2076,7 +2002,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn graph_query_keeps_retained_edge_witnesses_and_refuses_exact_claims() -> TestResult {
+    async fn graph_query_answers_from_retained_edge_witnesses() -> TestResult {
         let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let app = remote_graph_routes(
             Arc::clone(&requests),
@@ -2630,6 +2556,36 @@ pub fn beta() {}
     }
 
     #[tokio::test]
+    async fn graph_ask_answers_uncovered_edges_from_established_facts() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "")?;
+        std::fs::write(directory.path().join("lib.rs"), "fn alpha() {}\n")?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        for query in [
+            "ASK { ?a :calls ?b }",
+            "SELECT (COUNT(?usage) AS ?n) FROM <urn:rift:graph:local> { ?symbol :usages ?usage }",
+        ] {
+            let result = server
+                .graph_query(QueryParams {
+                    query: query.to_owned(),
+                    language: QueryLanguage::Sparql,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|failure| format!("{failure:?}"))?
+                .0
+                .result;
+            assert!(
+                matches!(result, QueryReadResult::Results(_)),
+                "{query}: {result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn graph_ask_accepts_static_call_witness_without_a_language_engine() -> TestResult {
         let directory = tempfile::tempdir()?;
         crate::server::hermetic_workspace(directory.path(), "")?;
@@ -2666,6 +2622,34 @@ pub fn beta() {}
             assert!(
                 matches!(&result, QueryReadResult::Results(result)
                     if matches!(&result.answer, QueryAnswer::Boolean { value: true })),
+                "{query}: {result:?}"
+            );
+        }
+        for (query, expected) in [
+            (
+                format!("ASK {{ <{source_symbol}> :calls ?callee . ?callee :name 'decoy' }}"),
+                false,
+            ),
+            (
+                format!(
+                    "ASK {{ <{source_symbol}> :name 'caller' . FILTER NOT EXISTS {{ <{source_symbol}> :calls ?callee . ?callee :name 'decoy' }} }}"
+                ),
+                true,
+            ),
+        ] {
+            let result = server
+                .graph_query(QueryParams {
+                    query: query.clone(),
+                    language: QueryLanguage::Sparql,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|failure| format!("{failure:?}"))?
+                .0
+                .result;
+            assert!(
+                matches!(&result, QueryReadResult::Results(result)
+                    if matches!(&result.answer, QueryAnswer::Boolean { value } if *value == expected)),
                 "{query}: {result:?}"
             );
         }

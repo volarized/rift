@@ -14,13 +14,6 @@ use crate::{GlobalClient, contract, failure, response};
 
 mod facts;
 
-/// Accepted operation bounds supplied by the shared query acquisition owner.
-#[derive(Clone, Copy, Debug)]
-pub struct EdgeReadLimits {
-    /// Most HTTP pages acquired for this batch.
-    pub requests_max: u64,
-}
-
 impl GlobalClient {
     /// Reads the exact direction and kinds supported by the advertised reader.
     ///
@@ -223,38 +216,17 @@ impl GlobalClient {
         Ok(parsed.value)
     }
 
-    /// Acquires a batch under the original context and explicit work bounds.
+    /// Acquires one complete batch under the original context.
     ///
     /// # Errors
-    /// Returns unavailable or validation failure when the selected facts cannot be established.
+    /// Returns unavailable or strict response validation failure.
     pub async fn edge_pages(
         &self,
         request: &EdgeSearchRequest,
-        limits: EdgeReadLimits,
-    ) -> Result<EdgeSearchResult, RiftError> {
-        self.edge_pages_with_admission(request, limits, || Ok(()))
-            .await
-    }
-
-    /// Acquires a batch after admission by the request's shared work owner.
-    ///
-    /// # Errors
-    /// Returns admission, unavailable or strict response validation failure.
-    pub async fn edge_pages_with_admission(
-        &self,
-        request: &EdgeSearchRequest,
-        limits: EdgeReadLimits,
-        mut admit: impl FnMut() -> Result<(), RiftError>,
     ) -> Result<EdgeSearchResult, RiftError> {
         validate_request(request, &self.inner.config)?;
-        if limits.requests_max == 0 {
-            return Err(invalid(
-                "edge acquisition exceeds the accepted request bound",
-            ));
-        }
         let capabilities = self.capabilities().await?;
         let limit = crate::advertised_page_limit(crate::PAGE_LIMIT_MAX, &capabilities);
-        admit()?;
         let result = self.edge_page(request, limit).await?;
         if let EdgeSearchResult::Page(page) = &result {
             facts::validate_complete(request, page)?;

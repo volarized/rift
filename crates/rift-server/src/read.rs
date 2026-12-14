@@ -32,6 +32,7 @@ use crate::history::{StoredHistory, SymbolTimelines};
 
 mod canonical;
 mod edges;
+mod flows;
 mod source_bytes;
 mod symbol;
 pub use canonical::{

@@ -4,6 +4,7 @@ mod adapter;
 mod assembly;
 mod fact;
 mod occurrence;
+pub mod traversal;
 pub use occurrence::{
     CandidateOccurrences, OccurrencePublication, OccurrenceRead, OccurrenceSelection,
     PortableOccurrence,

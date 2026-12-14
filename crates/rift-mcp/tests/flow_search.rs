@@ -153,42 +153,14 @@ async fn static_javascript_finds_a_path_around_the_ranked_middle_step() -> TestR
     Ok(())
 }
 
-/// The `flows` tool answers, for a reachable pair, the paths `SERVICE :flows` finds through
-/// that pair, cut to the steps between it: the two read the same call edges with the same
-/// discovery. They differ only in seeds: the service seeds the ranked hits of its query, the
-/// tool the pair itself, so a path the service's bounds cut before it reaches the pair can
-/// still be one the tool answers.
+/// The `flows` tool lists each path between two symbol addresses over the call claims of the
+/// served tree, every step after the first naming the exact kind that reached it.
 #[tokio::test]
-async fn flows_tool_answers_the_service_paths_through_a_pair() -> TestResult {
+async fn flows_tool_lists_every_path_through_a_branching_pair() -> TestResult {
     let files = [(JAVASCRIPT_PATH, BRANCHING_SOURCE)];
     let (_fixture, client, task) = served_workspace(&files, None).await?;
-    let entry = captured_seed(&client, "entry", JAVASCRIPT_PATH).await?;
-    let finish = captured_seed(&client, "finish", JAVASCRIPT_PATH).await?;
-    let mut service = sparql(format!(
-        "SELECT ?flow ?index ?symbol {{
-           SERVICE :flows {{
-             ?flow :query '{SEED}'; :max_results 32; :steps ?step .
-             ?step :index ?index; :value ?symbol
-           }}
-         }} ORDER BY ?flow ?index"
-    ));
-    service.max_results = 200;
-    let service = query_after_population(&client, &service).await?;
-    let mut paths = std::collections::BTreeMap::<String, Vec<String>>::new();
-    for row in rows(&service)? {
-        paths
-            .entry(row["flow"].to_string())
-            .or_default()
-            .push(iri(row, "symbol")?.to_owned());
-    }
-    let mut expected = std::collections::BTreeSet::new();
-    for steps in paths.values() {
-        if let Some(start) = steps.iter().position(|step| *step == entry)
-            && let Some(end) = steps[start..].iter().position(|step| *step == finish)
-        {
-            expected.insert(steps[start..=start + end].to_vec());
-        }
-    }
+    let address = |name: &str| format!("rift://symbol/javascript/flow#{name}");
+    let (entry, finish) = (address("entry"), address("finish"));
     let (answer, _warnings) = populated_answer(
         &client,
         "flows",
@@ -213,15 +185,16 @@ async fn flows_tool_answers_the_service_paths_through_a_pair() -> TestResult {
                 .collect::<Result<Vec<_>, _>>()
         })
         .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(flows.len(), 3, "three paths join the pair: {answer}");
-    assert!(
-        flows.windows(2).all(|pair| pair[0].len() <= pair[1].len()),
-        "shortest first: {answer}"
-    );
+    let expected = [
+        ["entry", "left", "middle", "finish"],
+        ["entry", "right", "middle", "finish"],
+        ["entry", "right", "shortcut", "finish"],
+    ]
+    .map(|names| names.map(address).to_vec());
     assert_eq!(
         flows.into_iter().collect::<std::collections::BTreeSet<_>>(),
-        expected,
-        "service rows: {service}"
+        expected.into_iter().collect(),
+        "{answer}"
     );
     for max_results in [0, 33] {
         let refused = client
@@ -385,8 +358,15 @@ async fn assert_javascript_evidence(
 }
 
 fn call_site(row: &Value) -> TestResult<(u64, &str, usize)> {
-    let unit = format!("rift://source/project/{JAVASCRIPT_PATH}");
-    assert_eq!(iri(row, "unit")?, unit);
+    let unit = rift_protocol::identity::SourceAddress::parse(iri(row, "unit")?)?;
+    assert_eq!(
+        unit.namespace(),
+        rift_protocol::identity::SourceNamespace::Local
+    );
+    assert_eq!(
+        unit.target(),
+        &rift_protocol::identity::SourceTarget::Path(JAVASCRIPT_PATH.to_owned())
+    );
     let name = literal(row, "name")?;
     let start = literal(row, "start")?.parse()?;
     let end = literal(row, "end")?.parse()?;
@@ -548,6 +528,49 @@ async fn assert_full_flow(workspace: ServedWorkspace, path: &str) -> TestResult 
         (2, finish.as_str()),
     ];
     assert_steps(&answer, &expected)?;
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ranked_flow_pages_continue_over_the_full_candidate_set() -> TestResult {
+    use std::collections::BTreeSet;
+    let (_fixture, client, task) =
+        served_workspace(&[(JAVASCRIPT_PATH, BRANCHING_SOURCE)], None).await?;
+    let request = |limit, page| QueryParams {
+        max_results: 100,
+        ..sparql(format!(
+            "SELECT ?flow ?score ?index ?symbol {{ SERVICE :flows {{ ?flow :query '{SEED}'; :max_results {limit}; :page {page}; :score ?score; :steps ?step . ?step :index ?index; :value ?symbol }} }} ORDER BY DESC(?score) ?flow ?index"
+        ))
+    };
+    let full = query_after_population(&client, &request(32, 1)).await?;
+    let full_rows = rows(&full)?;
+    let flow_ids = full_rows
+        .iter()
+        .map(|row| row["flow"].to_string())
+        .collect::<BTreeSet<_>>();
+    assert!(flow_ids.len() > 1, "{full}");
+    let expected = full_rows
+        .iter()
+        .map(Value::to_string)
+        .collect::<BTreeSet<_>>();
+    let mut collected = BTreeSet::new();
+    let mut seen_flows = BTreeSet::new();
+    let mut previous_score = f64::MAX;
+    for page in 1..=flow_ids.len() {
+        let answer = query_after_population(&client, &request(1, page)).await?;
+        let page_rows = rows(&answer)?;
+        let first = page_rows.first().ok_or("one ranked flow page")?;
+        assert!(seen_flows.insert(first["flow"].to_string()));
+        let score = literal(first, "score")?.parse::<f64>()?;
+        assert!(score <= previous_score);
+        previous_score = score;
+        for row in page_rows {
+            assert!(collected.insert(row.to_string()));
+        }
+    }
+    assert_eq!(collected, expected);
     client.cancel().await?;
     task.await?;
     Ok(())

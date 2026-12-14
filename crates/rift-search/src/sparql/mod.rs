@@ -59,8 +59,8 @@ mod tests;
 pub const LOCAL_GRAPH: &str = "urn:rift:graph:local";
 
 pub use dataset::{
-    FlowCallSite, GraphDataset, GraphDatasetBuilder, GraphFact, HistoryEvent, QueryFlows,
-    RevisionIri, SymbolAddress, SymbolRelation, SyntaxAddress, SyntaxFact, SyntaxLocation,
+    GraphDataset, GraphDatasetBuilder, GraphFact, HistoryEvent, QueryFlows, RevisionIri,
+    SymbolAddress, SymbolRelation, SyntaxAddress, SyntaxFact, SyntaxLocation,
 };
 pub use evaluation::{GraphAnswer, GraphTerm, QueryCancellation, SolutionTable};
 pub use inventory::{
@@ -68,9 +68,9 @@ pub use inventory::{
     SemanticInventory, TypeSelection,
 };
 pub use limits::{
-    ALGEBRA_DEPTH_MAX, ANSWER_BYTES_MAX, BRACKETS_MAX, COMPUTED_BYTES_MAX, EVALUATION_TIMEOUT,
-    EXPRESSION_BYTES_MAX, GraphLimits, GraphLimitsBuilder, LITERAL_BYTES_MAX, OPERATORS_MAX,
-    PATTERNS_MAX, QUERY_BYTES_MAX, SOLUTIONS_MAX, TRIPLES_MAX,
+    ALGEBRA_DEPTH_MAX, BRACKETS_MAX, COMPUTED_BYTES_MAX, EVALUATION_TIMEOUT, EXPRESSION_BYTES_MAX,
+    GraphLimits, GraphLimitsBuilder, LITERAL_BYTES_MAX, OPERATORS_MAX, PATTERNS_MAX,
+    QUERY_BYTES_MAX, TRIPLES_MAX,
 };
 pub use presentation::{QueryField, QueryPresentation};
 pub use query::GraphQuery;
