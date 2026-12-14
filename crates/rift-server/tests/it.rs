@@ -4,4 +4,3 @@
 
 mod engine_pool;
 mod local_index_oracle;
-mod symbol_alternatives;

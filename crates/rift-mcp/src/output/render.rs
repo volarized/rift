@@ -18,11 +18,10 @@ mod unavailable;
 mod walk;
 
 use rift_protocol::error::ErrorData;
-use rift_protocol::read::SymbolLookupResult;
 use rift_protocol::search::SearchResult;
 
 use super::text::{TextError, TextWriter};
-use super::warnings::{record_documentation, record_warnings};
+use super::warnings::record_warnings;
 use layout::Page;
 
 pub(crate) use query::{QueryDisplay, QueryOutput};
@@ -147,23 +146,6 @@ impl Render for rift_protocol::search_read::SearchUnavailable {
             )?;
         }
         Ok(())
-    }
-}
-
-impl Render for SymbolLookupResult {
-    fn log_warnings(&mut self) {
-        record_warnings(&mut self.warnings);
-        for hit in &mut self.hits {
-            record_documentation(&mut hit.documentation);
-        }
-    }
-
-    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        let Self {
-            hits, pagination, ..
-        } = self;
-        let page = Page { pagination };
-        layout::answer(out, &page, hits, symbol::hit)
     }
 }
 

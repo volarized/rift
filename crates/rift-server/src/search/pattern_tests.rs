@@ -850,15 +850,10 @@ fn split_verifies_unparsed_text_and_names_it_only_where_selected() -> TestResult
         "{:?}",
         result.warnings
     );
-    let symbol = service.lookup_symbol(&serde_json::from_value(json!({"name": "HUGE"}))?)?;
-    assert!(
-        symbol.hits.is_empty(),
+    assert_eq!(
+        crate::read::tests::declared(&service, "HUGE")?,
+        json!([]),
         "no declaration of huge.rs was extracted"
-    );
-    assert!(
-        !symbol.warnings.iter().any(omitted),
-        "{:?}",
-        symbol.warnings
     );
     let selected = crate::read::source_warnings(service.index().warnings());
     let [ReadWarning::LargeFileUnparsed { files, detail }] = selected.as_slice() else {
@@ -906,10 +901,11 @@ fn skip_counts_the_selected_files_text_search_leaves_out() -> TestResult {
         "a selection reaching no skipped file carries no count: {:?}",
         narrowed.warnings
     );
-    let symbol = service.lookup_symbol(&serde_json::from_value(json!({"name": "wide"}))?)?;
     assert_eq!(
-        symbol.hits.len(),
-        1,
+        crate::read::tests::declared(&service, "wide")?
+            .as_array()
+            .map(Vec::len),
+        Some(1),
         "a skipped file's declaration still answers"
     );
     Ok(())

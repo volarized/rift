@@ -346,14 +346,7 @@ fn source_metadata_matches_local_placement_for_nested_and_equal_range_nodes() ->
         };
         let elements = read.syntax.as_ref().ok_or("established syntax")?;
         for name in names {
-            let selected =
-                reads.lookup_symbol(&serde_json::from_value(serde_json::json!({"name":name}))?)?;
-            let id = selected
-                .hits
-                .iter()
-                .find(|hit| hit.symbol.name == name)
-                .and_then(|hit| hit.symbol.fqdn.clone())
-                .ok_or("established fixture identity")?;
+            let id = crate::read::tests::declared_fqdn(&reads, name)?;
             let request = SymbolCandidatesParams {
                 fqdn: rift_analysis::PackageAnalyzer::owner_address(&id)?,
                 revision: None,

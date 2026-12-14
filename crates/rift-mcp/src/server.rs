@@ -24,8 +24,7 @@ use rift_protocol::error as wire;
 use rift_protocol::lock::ProductIdentity;
 use rift_protocol::map::LspState;
 use rift_protocol::read::{
-    ReadWarning, SearchParams, SearchResult, SearchScope, SymbolLookupResult, TraversalDirection,
-    TreeRevision,
+    ReadWarning, SearchParams, SearchResult, SearchScope, TraversalDirection, TreeRevision,
 };
 use rift_protocol::revision::Revision;
 use rift_ranking::{
@@ -555,12 +554,6 @@ impl ResolvedWorkspace {
 pub(crate) trait ReadAnswer {
     /// The warnings this answer carries.
     fn warnings_mut(&mut self) -> &mut Vec<ReadWarning>;
-}
-
-impl ReadAnswer for SymbolLookupResult {
-    fn warnings_mut(&mut self) -> &mut Vec<ReadWarning> {
-        &mut self.warnings
-    }
 }
 
 impl ReadAnswer for SearchResult {
@@ -1501,6 +1494,31 @@ pub(crate) const HERMETIC_TABLES: &str = "[dependencies]\nresolution = \"static\
 pub(crate) fn hermetic_workspace(root: &Path, configuration: &str) -> std::io::Result<()> {
     let contents = format!("{HERMETIC_TABLES}{configuration}");
     std::fs::write(root.join("rift.toml"), contents)
+}
+
+/// The established FQDN of the best declaration matching `name` in `reads`.
+///
+/// # Errors
+///
+/// Returns the index failure, or a message when no declaration with an identity matches.
+#[cfg(test)]
+pub(crate) fn declared_fqdn(
+    reads: &rift_server::ReadService,
+    name: &str,
+) -> Result<rift_protocol::identity::SymbolFqdn, String> {
+    let index = reads.workspace_index();
+    let matches = index
+        .symbols(name, index.results_max())
+        .map_err(|error| error.to_string())?;
+    for matched in matches {
+        let assembled = index
+            .assembled_symbol(matched)
+            .map_err(|error| error.to_string())?;
+        if let Some(identity) = assembled.identity() {
+            return Ok(identity.clone());
+        }
+    }
+    Err(format!("no declared identity for {name}"))
 }
 
 /// One request capture's files and the watcher position that selected them.
@@ -6361,17 +6379,7 @@ done
         let (published, _) = crate::validation::read_published(&server.published)
             .await
             .snapshot();
-        let answer = published
-            .reads
-            .lookup_symbol(&serde_json::from_value(json!({
-                "name": "beacon", "language": "rust"
-            }))?)?;
-        let id = answer.hits[0]
-            .symbol
-            .fqdn
-            .as_ref()
-            .ok_or("declared beacon identity required")?;
-        let id = rift_protocol::read::SymbolFqdn::parse(id.as_str())?;
+        let id = super::declared_fqdn(&published.reads, "beacon")?;
         drop(published);
         Ok((directory, server, id))
     }
@@ -8220,22 +8228,11 @@ done
     }
 
     fn captured_traversal_seed(reads: &rift_server::ReadService, name: &str) -> TestResult<String> {
-        let params = serde_json::from_value(json!({"name": name, "scope": "local"}))?;
-        let answer = reads.lookup_symbol(&params)?;
-        let mut exact = answer.hits.iter().filter(|hit| hit.symbol.name == name);
-        let hit = exact.next().ok_or("captured seed declaration")?;
-        assert!(exact.next().is_none(), "one exact fixture seed");
-        let identity = hit
-            .symbol
-            .fqdn
-            .as_ref()
-            .ok_or("captured seed has an established identity")?;
-        let parsed = rift_protocol::identity::SymbolFqdn::parse(identity.as_str())?;
+        let identity = super::declared_fqdn(reads, name)?;
         assert_eq!(
-            parsed.namespace(),
+            identity.namespace(),
             rift_protocol::identity::SymbolNamespace::Local
         );
-        assert_eq!(parsed.as_str(), identity.as_str());
         Ok(identity.as_str().to_owned())
     }
 
@@ -8857,8 +8854,8 @@ done
         Ok(json!({"fqdn":address}))
     }
 
-    /// Candidate reads and history reads use the accepted publication without waiting on history fill.
-    async fn beacon_history(server: &RiftMcp) -> TestResult<rift_protocol::read::SymbolHistory> {
+    /// A candidate read uses the accepted publication without waiting on history fill.
+    async fn beacon_candidate(server: &RiftMcp) -> TestResult<String> {
         let published = current_publication(server).await;
         let id = captured_traversal_seed(&published.reads, "beacon")?;
         let request = symbol_request(&id)?;
@@ -8894,21 +8891,28 @@ done
             (range.start, range.end),
             (0, "pub fn beacon() {}".len() as u64)
         );
-        let lookup = serde_json::from_value(json!({"name":"beacon","include":{"history":true}}))?;
-        let answer = tokio::time::timeout(
-            UNWAITED_READ_MAX,
-            server.read_at(None, move |reads| reads.lookup_symbol(&lookup)),
-        )
-        .await
-        .map_err(|_| "a history read waits on no fill")??
-        .0;
-        Ok(answer
-            .hits
-            .into_iter()
-            .next()
-            .ok_or("beacon hit")?
-            .history
-            .ok_or("the symbol carries its history")?)
+        Ok(id)
+    }
+
+    /// How many commits introduced `id`, as the graph reads its history.
+    async fn introductions(server: &RiftMcp, id: &str) -> TestResult<usize> {
+        let query = rift_protocol::query::QueryParams {
+            query: format!("SELECT ?revision {{ <{id}> :introducedIn ?revision }}"),
+            ..Default::default()
+        };
+        let answer = server
+            .graph_query(query)
+            .await
+            .map_err(|failure| format!("{failure:?}"))?
+            .0
+            .result;
+        let rift_protocol::query::QueryReadResult::Results(result) = answer else {
+            return Err(format!("history query answered {answer:?}").into());
+        };
+        let rift_protocol::query::QueryAnswer::Bindings { bindings, .. } = result.answer else {
+            return Err("history query bindings".into());
+        };
+        Ok(bindings.len())
     }
 
     #[tokio::test]
@@ -8934,7 +8938,7 @@ done
         held.reached().await?;
         wait_for_complete_publication(&server).await?;
 
-        let lagging = beacon_history(&server).await?;
+        let id = beacon_candidate(&server).await?;
         let search: SearchParams = serde_json::from_value(json!({"query": "beacon"}))?;
         let searched = tokio::time::timeout(
             UNWAITED_READ_MAX,
@@ -8944,47 +8948,16 @@ done
         .map_err(|_| "a search waits on no fill")??
         .0;
 
-        assert!(lagging.edges.is_empty());
         assert!(!searched.results.is_empty(), "{searched:#?}");
 
         held.release();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let filled =
-            loop {
-                let history = beacon_history(&server).await?;
-                if history.edges.iter().any(|edge| {
-                    matches!(edge, rift_protocol::read::HistoryEdge::IntroducedIn { .. })
-                }) {
-                    break history;
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    return Err("the store never caught up with the served commit".into());
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            };
-        let introductions = filled
-            .edges
-            .iter()
-            .filter_map(|edge| match edge {
-                rift_protocol::read::HistoryEdge::IntroducedIn { commit } => Some(commit),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let [commit] = introductions.as_slice() else {
-            return Err(format!("one introduction expected: {:?}", filled.edges).into());
-        };
-        assert_eq!(commit.author.name, "Rift Fixture");
-        // Cargo.toml contributes five declarations; rift.toml contributes the
-        // dependencies table and its resolution setting.
-        assert_eq!(
-            filled.edges.len(),
-            8,
-            "one introduction and seven document co-changes"
-        );
-        assert!(filled.edges.iter().skip(1).all(|edge| matches!(
-            edge,
-            rift_protocol::read::HistoryEdge::CoChanges { commits: 1, .. }
-        )));
+        while introductions(&server, &id).await? != 1 {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("the store never caught up with the served commit".into());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         Ok(())
     }
 
@@ -11857,17 +11830,7 @@ done
         let (published, _) = crate::validation::read_published(&server.published)
             .await
             .snapshot();
-        let answer = published
-            .reads
-            .lookup_symbol(&serde_json::from_value(json!({
-                "name": "BLOB", "language": "rust"
-            }))?)?;
-        let id = answer.hits[0]
-            .symbol
-            .fqdn
-            .as_ref()
-            .ok_or("declared BLOB identity required")?;
-        let id = rift_protocol::read::SymbolFqdn::parse(id.as_str())?;
+        let id = super::declared_fqdn(&published.reads, "BLOB")?;
         let request = serde_json::from_value(symbol_request(&id)?)?;
         drop(published);
         let super::Json(mut symbols) = server

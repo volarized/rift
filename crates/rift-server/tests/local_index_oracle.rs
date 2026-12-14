@@ -13,21 +13,16 @@ use rift_index::{
     DatabasePool, LexicalIndexLimits, LexicalSearchIndex, LexicalStamp, PathChanges,
     WorkspaceDatabase, WorkspaceIndex, WorkspaceIndexLimits, capture_changes,
 };
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::{SymbolAddress, SymbolFqdn};
 use rift_protocol::{
-    configuration::HistoryConfiguration,
-    map::WorkspaceMap,
-    read::{
-        ReadWarning, SYMBOL_ALTERNATIVES_MAX, SearchScope, SymbolInclude, SymbolLookupParams,
-        SymbolLookupResult,
-    },
+    configuration::HistoryConfiguration, map::WorkspaceMap, read::MAX_RESULTS_DEFAULT,
+    symbol_read::SymbolCandidatesParams,
 };
 use rift_server::ReadService;
 use tempfile::TempDir;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 type EdgeRow = (String, String, String, String, u64, u64);
-const SYMBOL_PAGES_MAX: u64 = 32;
 
 const SOURCE_A: &str = "pub struct Beacon;\npub fn old() {}\n";
 const README_A: &str = "See [Beacon](src/lib.rs#Beacon).\n";
@@ -82,7 +77,7 @@ fn updated(previous: &ReadService, root: &Path) -> TestResult<ReadService> {
     Ok(previous.rebuilt(&changes)?)
 }
 
-fn symbol_facts(root: &Path) -> TestResult<(BTreeSet<SymbolFqdn>, BTreeSet<String>)> {
+fn symbol_facts(root: &Path) -> TestResult<BTreeSet<SymbolFqdn>> {
     let index = WorkspaceIndex::build(
         root,
         WorkspaceIndexLimits::default(),
@@ -90,10 +85,8 @@ fn symbol_facts(root: &Path) -> TestResult<(BTreeSet<SymbolFqdn>, BTreeSet<Strin
         &TextFileInclusion::default(),
     )?;
     let mut ids = BTreeSet::new();
-    let mut names = BTreeSet::new();
     for file in index.files() {
         for symbol in file.syntax().symbols() {
-            names.insert(symbol.name.clone());
             let matched = rift_index::SymbolMatch {
                 file,
                 symbol,
@@ -104,7 +97,7 @@ fn symbol_facts(root: &Path) -> TestResult<(BTreeSet<SymbolFqdn>, BTreeSet<Strin
             }
         }
     }
-    Ok((ids, names))
+    Ok(ids)
 }
 
 fn case_source_paths(root: &Path) -> TestResult<BTreeSet<String>> {
@@ -148,183 +141,30 @@ fn edge_rows(service: &ReadService, ids: &BTreeSet<SymbolFqdn>) -> TestResult<BT
     Ok(rows)
 }
 
-fn symbol_pages(
-    service: &ReadService,
-    name: &str,
-    current_ids: &BTreeSet<SymbolFqdn>,
-    current_names: &BTreeSet<String>,
-) -> TestResult<Vec<serde_json::Value>> {
-    let mut pages = Vec::new();
-    let mut page = 1;
-    loop {
-        let result = service.lookup_symbol(&SymbolLookupParams {
-            name: name.to_owned(),
-            language: None,
-            scope: SearchScope::Local,
-            packages: Vec::new(),
-            include: SymbolInclude::default(),
-            max_results: 1,
-            page,
-            revision: None,
-        })?;
-        let page_count = result.pagination.pages;
-        if page_count > SYMBOL_PAGES_MAX {
-            return Err(format!("symbol lookup exceeded {SYMBOL_PAGES_MAX} pages: {name}").into());
-        }
-        validate_symbol_page(&result, name, current_ids, current_names)?;
-        pages.push(serde_json::to_value(&result)?);
-        page += 1;
-        if page > page_count {
-            return Ok(pages);
-        }
-    }
-}
-
-/// A complete empty lookup carries only its named miss and current declaration identities.
-/// Oracle requests use extracted short names: a name still declared must match exactly.
-fn validate_symbol_page(
-    result: &SymbolLookupResult,
-    name: &str,
-    current_ids: &BTreeSet<SymbolFqdn>,
-    current_names: &BTreeSet<String>,
-) -> TestResult {
-    match result.warnings.as_slice() {
-        [] if !result.hits.is_empty() || result.pagination.pages > 0 => Ok(()),
-        [
-            ReadWarning::SymbolNotFound {
-                name: requested,
-                alternatives,
-                detail,
-            },
-        ] if requested == name
-            && !current_names.contains(name)
-            && result.hits.is_empty()
-            && result.pagination.pages == 0
-            && result.pagination.page == 1
-            && detail.is_none() =>
-        {
-            let distinct = alternatives
-                .iter()
-                .map(rift_protocol::identity::SymbolFqdn::as_str)
-                .collect::<BTreeSet<_>>();
-            let expected = current_ids.len().min(SYMBOL_ALTERNATIVES_MAX);
-            if alternatives.len() != expected
-                || distinct.len() != alternatives.len()
-                || distinct
-                    .iter()
-                    .any(|id| !current_ids.iter().any(|current| current.as_str() == *id))
-            {
-                return Err(format!(
-                    "symbol alternatives are invalid for {name}: {alternatives:?}"
-                )
-                .into());
-            }
-            Ok(())
-        }
-        _ => Err(format!(
-            "symbol lookup is incomplete for {name}: {:?}",
-            result.warnings
-        )
-        .into()),
-    }
-}
-
-#[test]
-fn symbol_page_validation_rejects_incomplete_or_invalid_misses() -> TestResult {
-    let directory = TempDir::new()?;
-    write_tree_a(directory.path())?;
-    let service = build(directory.path())?;
-    let (current_ids, current_names) = symbol_facts(directory.path())?;
-    let request = |name: &str| -> TestResult<SymbolLookupParams> {
-        Ok(serde_json::from_value(
-            serde_json::json!({"name": name, "include": {}}),
-        )?)
-    };
-    let miss = service.lookup_symbol(&request("Absent")?)?;
-    validate_symbol_page(&miss, "Absent", &current_ids, &current_names)?;
-    let wire = serde_json::to_value(&miss)?;
-    let preparing = serde_json::json!({
-        "code": "query_narrowed", "terms_max": 8
-    });
-    let mut wrong_name = wire["warnings"].clone();
-    wrong_name[0]["name"] = serde_json::json!("Other");
-    let mut unavailable = wire["warnings"].clone();
-    unavailable[0]["detail"] =
-        serde_json::json!("closest alternatives unavailable at the work bound");
-    let mut unknown = wire["warnings"].clone();
-    unknown[0]["alternatives"][0] = serde_json::json!(
-        rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolNamespace::Local,
-            &rift_protocol::read::Language {
-                name: "rust".to_owned(),
-                dialect: None
-            },
-            &rift_protocol::identity::SymbolPath::declaration(
-                vec!["beacon".into()],
-                vec!["Unknown".into()]
-            ),
-        )
-        .expect("canonical unknown fixture identity")
-        .as_str()
-        .to_owned()
-    );
-    let mut repeated = wire["warnings"].clone();
-    repeated[0]["alternatives"][1] = repeated[0]["alternatives"][0].clone();
-    let mut oversized = wire["warnings"].clone();
-    let extra = oversized[0]["alternatives"][0].clone();
-    oversized[0]["alternatives"]
-        .as_array_mut()
-        .ok_or("alternatives absent")?
-        .push(extra);
-    let mut mixed = wire["warnings"].clone();
-    mixed
-        .as_array_mut()
-        .ok_or("warnings absent")?
-        .push(preparing.clone());
-    for warnings in [
-        serde_json::json!([]),
-        wrong_name,
-        unavailable,
-        unknown,
-        repeated,
-        oversized,
-        serde_json::json!([preparing]),
-        mixed,
-    ] {
-        let mut invalid = wire.clone();
-        invalid["warnings"] = warnings;
-        let result: SymbolLookupResult = serde_json::from_value(invalid)?;
-        assert!(
-            validate_symbol_page(&result, "Absent", &current_ids, &current_names).is_err(),
-            "{result:?}"
-        );
-    }
-    let mut nonempty = miss.clone();
-    nonempty.hits = service.lookup_symbol(&request("Beacon")?)?.hits;
-    assert!(validate_symbol_page(&nonempty, "Absent", &current_ids, &current_names).is_err());
-    let mut existing = wire;
-    existing["warnings"][0]["name"] = serde_json::json!("Beacon");
-    let existing: SymbolLookupResult = serde_json::from_value(existing)?;
-    assert!(validate_symbol_page(&existing, "Beacon", &current_ids, &current_names).is_err());
-    let mut continuation = miss;
-    continuation.pagination.page = 2;
-    assert!(validate_symbol_page(&continuation, "Absent", &current_ids, &current_names).is_err());
-    Ok(())
-}
-
-fn symbol_rows(
-    service: &ReadService,
-    names: &BTreeSet<String>,
-    current_ids: &BTreeSet<SymbolFqdn>,
-    current_names: &BTreeSet<String>,
-) -> TestResult<BTreeSet<String>> {
-    names
+/// Every candidate read of `fqdns`, serialized, or the refusal slug of one the service
+/// does not answer.
+fn symbol_rows(service: &ReadService, fqdns: &BTreeSet<SymbolFqdn>) -> TestResult<Vec<String>> {
+    let context = service.local_context()?;
+    fqdns
         .iter()
-        .map(|name| {
-            Ok(serde_json::to_string(&(
-                name,
-                symbol_pages(service, name, current_ids, current_names)?,
-            ))?)
+        .map(|fqdn| {
+            let address = match SymbolAddress::new(&fqdn.language(), &fqdn.path()) {
+                Ok(address) => address,
+                Err(error) => return Ok(error.slug().to_string()),
+            };
+            let request = SymbolCandidatesParams {
+                fqdn: address,
+                revision: None,
+                source: None,
+                binding: None,
+                include: BTreeSet::default(),
+                page: 1,
+                max_results: MAX_RESULTS_DEFAULT,
+            };
+            Ok(match service.symbol_candidates(&request, &context) {
+                Ok(result) => serde_json::to_string(&result)?,
+                Err(error) => error.slug().to_string(),
+            })
         })
         .collect()
 }
@@ -333,10 +173,8 @@ fn assert_matches_cold(
     incremental: &ReadService,
     root: &Path,
     symbol_fqdns: &BTreeSet<SymbolFqdn>,
-    symbol_names: &BTreeSet<String>,
 ) -> TestResult {
     let cold = build(root)?;
-    let (current_ids, current_names) = symbol_facts(root)?;
     assert_eq!(
         incremental.workspace_index().held_bytes(),
         cold.workspace_index().held_bytes(),
@@ -355,9 +193,9 @@ fn assert_matches_cold(
         "incremental derived rows must equal a cold build"
     );
     assert_eq!(
-        symbol_rows(incremental, symbol_names, &current_ids, &current_names)?,
-        symbol_rows(&cold, symbol_names, &current_ids, &current_names)?,
-        "all served symbol pages and source excerpts must equal a cold build"
+        symbol_rows(incremental, symbol_fqdns)?,
+        symbol_rows(&cold, symbol_fqdns)?,
+        "every symbol candidate read must equal a cold build"
     );
     let incremental_documentation = incremental.documentation_snapshot();
     let cold_documentation = cold.documentation_snapshot();
@@ -383,20 +221,18 @@ fn an_incremental_read_service_matches_cold_workspace_facts() -> TestResult {
     let directory = TempDir::new()?;
     let root = directory.path();
     write_tree_a(root)?;
-    let (mut symbol_fqdns, mut symbol_names) = symbol_facts(root)?;
+    let mut symbol_fqdns = symbol_facts(root)?;
     let mut service = build(root)?;
-    assert_matches_cold(&service, root, &symbol_fqdns, &symbol_names)?;
+    assert_matches_cold(&service, root, &symbol_fqdns)?;
 
     write_tree_b(root)?;
-    let (ids_b, names_b) = symbol_facts(root)?;
-    symbol_fqdns.extend(ids_b);
-    symbol_names.extend(names_b);
+    symbol_fqdns.extend(symbol_facts(root)?);
     service = updated(&service, root)?;
-    assert_matches_cold(&service, root, &symbol_fqdns, &symbol_names)?;
+    assert_matches_cold(&service, root, &symbol_fqdns)?;
 
     write_tree_a(root)?;
     service = updated(&service, root)?;
-    assert_matches_cold(&service, root, &symbol_fqdns, &symbol_names)
+    assert_matches_cold(&service, root, &symbol_fqdns)
 }
 
 #[test]
@@ -404,9 +240,9 @@ fn case_distinct_read_service_matches_cold_workspace_facts() -> TestResult {
     let directory = TempDir::new()?;
     let root = directory.path();
     write_tree_a(root)?;
-    let (mut symbol_fqdns, mut symbol_names) = symbol_facts(root)?;
+    let mut symbol_fqdns = symbol_facts(root)?;
     let mut service = build(root)?;
-    assert_matches_cold(&service, root, &symbol_fqdns, &symbol_names)?;
+    assert_matches_cold(&service, root, &symbol_fqdns)?;
 
     let source_directory = root.join("src");
     let upper = source_directory.join("Case.rs");
@@ -418,11 +254,9 @@ fn case_distinct_read_service_matches_cold_workspace_facts() -> TestResult {
         BTreeSet::from(["src/Case.rs".to_owned()]),
         "upper-case fixture path is visible"
     );
-    let (ids, names) = symbol_facts(root)?;
-    symbol_fqdns.extend(ids);
-    symbol_names.extend(names);
+    symbol_fqdns.extend(symbol_facts(root)?);
     service = updated(&service, root)?;
-    assert_matches_cold(&service, root, &symbol_fqdns, &symbol_names)?;
+    assert_matches_cold(&service, root, &symbol_fqdns)?;
 
     fs::write(&lower, "pub struct LowerBeacon;\n")?;
     let paths = case_source_paths(root)?;
@@ -433,11 +267,9 @@ fn case_distinct_read_service_matches_cold_workspace_facts() -> TestResult {
         "fixture must expose one path per filesystem entry"
     );
     eprintln!("case-distinct fixture retains both paths: {both_paths_coexist}");
-    let (ids, names) = symbol_facts(root)?;
-    symbol_fqdns.extend(ids);
-    symbol_names.extend(names);
+    symbol_fqdns.extend(symbol_facts(root)?);
     service = updated(&service, root)?;
-    assert_matches_cold(&service, root, &symbol_fqdns, &symbol_names)?;
+    assert_matches_cold(&service, root, &symbol_fqdns)?;
 
     fs::write(&lower, "pub struct EditedBeacon;\n")?;
     assert_eq!(
@@ -445,11 +277,9 @@ fn case_distinct_read_service_matches_cold_workspace_facts() -> TestResult {
         paths,
         "editing the lower-case spelling preserves observed path entries"
     );
-    let (ids, names) = symbol_facts(root)?;
-    symbol_fqdns.extend(ids);
-    symbol_names.extend(names);
+    symbol_fqdns.extend(symbol_facts(root)?);
     service = updated(&service, root)?;
-    assert_matches_cold(&service, root, &symbol_fqdns, &symbol_names)?;
+    assert_matches_cold(&service, root, &symbol_fqdns)?;
 
     fs::remove_file(&lower)?;
     let remaining_paths = case_source_paths(root)?;
@@ -462,11 +292,9 @@ fn case_distinct_read_service_matches_cold_workspace_facts() -> TestResult {
         },
         "removal follows the path entries observed on this filesystem"
     );
-    let (ids, names) = symbol_facts(root)?;
-    symbol_fqdns.extend(ids);
-    symbol_names.extend(names);
+    symbol_fqdns.extend(symbol_facts(root)?);
     service = updated(&service, root)?;
-    assert_matches_cold(&service, root, &symbol_fqdns, &symbol_names)
+    assert_matches_cold(&service, root, &symbol_fqdns)
 }
 
 /// Ordered complete stored values; row ids are checked through FTS integrity instead.

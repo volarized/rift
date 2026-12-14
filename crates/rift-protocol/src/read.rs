@@ -4,7 +4,6 @@
 //! the server accepts and returns, and the MCP server derives its advertised
 //! request and response schemas from these definitions.
 
-use crate::dependencies::RequestedPackage;
 use crate::schema;
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
@@ -261,34 +260,6 @@ impl Extensions {
     }
 }
 
-/// One declaration a name lookup found.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = schema::symbol_lookup_hit_addresses_one_location)]
-pub struct SymbolLookupHit {
-    /// The declaration that matched.
-    pub symbol: Symbol,
-    /// Project-relative path, present for a declaration that belongs to the project.
-    /// Exactly one of `path` and `unit` is present.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<ProjectPath>,
-    /// Source-catalog unit, present for a declaration that belongs to a dependency or the
-    /// standard library. Exactly one of `path` and `unit` is present.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<SourceAddress>,
-    /// Byte range of the declaration within `path` or `unit`.
-    pub range: TextRange,
-    /// The 1-based source line where the declaration begins.
-    #[schemars(range(min = 1_u64))]
-    pub line: u64,
-    /// The symbol's timeline, present when `include.history` is `true`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub history: Option<SymbolHistory>,
-    /// Exact documentation references, present only when `include.documentation` is `true`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub documentation: Option<crate::documentation::DocumentationContext>,
-}
-
 /// The optional `symbols` projections the caller opts into. An omitted member is `false`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -309,237 +280,6 @@ impl SymbolInclude {
     pub const fn is_empty(&self) -> bool {
         !self.documentation && !self.history
     }
-}
-
-/// Gets declarations by name, with each declaration's location and the projections
-/// `include` selects.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-#[schemars(extend("rift:since" = "v0.0.4"))]
-#[schemars(extend("examples" = [
-    {
-        "name": "ReadService",
-        "language": "rust",
-        "include": {
-            "history": true
-        },
-        "max_results": 5,
-        "page": 1
-    },
-    {
-        "name": "Deserialize",
-        "max_results": 10,
-        "page": 1
-    },
-    {
-        "name": "spawn",
-        "scope": "all",
-        "max_results": 5
-    },
-    {
-        "name": "spawn",
-        "scope": "global",
-        "packages": [
-            {
-                "manager": "cargo",
-                "name": "tokio",
-                "version": "1.47.1"
-            }
-        ],
-        "max_results": 5
-    }
-]))]
-pub struct SymbolLookupParams {
-    /// The declaration name to look up - a name, not a full `SymbolFqdn` or free-text
-    /// query; `search` takes free text. The server ranks exact original name or qualified-name
-    /// spelling first, followed by case-insensitive exact, prefix, and qualified-name substring
-    /// matches. Every tier joins the result set, so a substring match still answers after
-    /// the exact and prefix matches.
-    #[schemars(length(min = 1))]
-    pub name: String,
-    /// Narrows the answer to one language. Omitted searches every served language.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub language: Option<Language>,
-    /// Which declarations the lookup searches: the project tree, the dependency
-    /// packages, or both. Omitted, `local`. The server refuses a scope beyond `local`
-    /// together with a git `revision`, since package facts are served for the current tree
-    /// alone.
-    #[serde(default)]
-    pub scope: SearchScope,
-    /// Packages this lookup reads beside the ones the workspace's manifests and
-    /// lockfiles name, at most 64. An entry naming a package the workspace depends on
-    /// replaces that package's versions for this read, and an entry naming another
-    /// package adds it. The server refuses `packages` beside the `local` scope, since a
-    /// project read consults no package, and beside a git `revision`, since package facts
-    /// are served for the current tree alone.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = 64))]
-    pub packages: Vec<RequestedPackage>,
-    /// Optional hit fields to attach. Omitted attaches neither `history` nor
-    /// `documentation`. A declaration's source address selects its bytes through `resources/read`.
-    #[serde(default, skip_serializing_if = "SymbolInclude::is_empty")]
-    pub include: SymbolInclude,
-    /// Most hits to return in one page, at most 10,000; the server refuses a larger
-    /// `max_results` naming the field. The server's result bound caps the set itself, and an
-    /// answer whose set reached it warns `results_truncated`.
-    #[serde(default = "default_max_results")]
-    #[schemars(range(min = 1_u64, max = PAGE_LIMIT_MAX))]
-    pub max_results: u64,
-    /// 1-based page of the result set to serve, sized by `max_results`. A `page` past
-    /// the last page returns an empty page whose `pagination` carries the requested
-    /// `page` and the true `pages`.
-    #[serde(default = "default_symbol_lookup_params_page")]
-    #[schemars(range(min = 1_u64))]
-    pub page: u64,
-    /// The revision to read: a git revision reads that commit, a tree revision the served
-    /// working tree. Omitted reads the served working tree. The server refuses a git
-    /// revision when the workspace has no version-control repository, and a tree revision
-    /// once the index serves another tree.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<crate::revision::Revision>,
-}
-
-fn default_symbol_lookup_params_page() -> u64 {
-    PAGE_DEFAULT
-}
-
-/// One page of declarations matching a name.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = schema::declare_symbol_lookup_result_empty_defaults)]
-#[schemars(extend("examples" = [
-    {
-        "hits": [
-            {
-                "symbol": {
-                    "fqdn": "rift://symbol/local/~/rust/app/config#load_config",
-                    "language": "rust",
-                    "name": "load_config",
-                    "kind": "function",
-                    "kinds": [
-                        "value",
-                        "callable",
-                        "public"
-                    ],
-                    "visibility": "pub",
-                    "types": [
-                        {
-                            "role": "return",
-                            "origin": "declared",
-                            "type": {
-                                "language": "rust",
-                                "source": "Result<Config, ConfigError>"
-                            }
-                        }
-                    ],
-                    "signatures": [
-                        {
-                            "display": "pub fn load_config(path: &Path) -> Result<Config, ConfigError>",
-                            "links": [
-                                {
-                                    "range": {
-                                        "start": 42,
-                                        "end": 48
-                                    },
-                                    "symbol": "rift://symbol/local/~/rust/app/config#Config"
-                                }
-                            ],
-                            "language": "rust",
-                            "parameters": [
-                                {
-                                    "name": "path",
-                                    "types": [
-                                        {
-                                            "role": "parameter",
-                                            "origin": "declared",
-                                            "type": {
-                                                "language": "rust",
-                                                "source": "&Path"
-                                            }
-                                        }
-                                    ],
-                                    "optional": false,
-                                    "variadic": false
-                                }
-                            ],
-                            "returns": [
-                                {
-                                    "role": "return",
-                                    "origin": "declared",
-                                    "type": {
-                                        "language": "rust",
-                                        "source": "Result<Config, ConfigError>"
-                                    }
-                                }
-                            ]
-                        }
-                    ],
-                    "documentation": [
-                        {
-                            "format": "markdown",
-                            "text": "Loads the workspace configuration from `rift.toml`."
-                        }
-                    ]
-                },
-                "path": "src/config.rs",
-                "line": 10,
-                "range": {
-                    "start": 162,
-                    "end": 355
-                },
-                "history": {
-                    "symbol": "rift://symbol/local/~/rust/app/config#load_config",
-                    "edges": [
-                        {
-                            "edge": "changed_in",
-                            "commit": {
-                                "revision": "rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1",
-                                "path": "src/config.rs",
-                                "timestamp": "2026-08-21T14:03:22+00:00",
-                                "summary": "Return ConfigError from load_config",
-                                "author": {
-                                    "name": "Alice",
-                                    "email": "alice@example.com"
-                                }
-                            }
-                        },
-                        {
-                            "edge": "introduced_in",
-                            "commit": {
-                                "revision": "rift://revision/git/8259026556ceae156a29adb53178c842ca32c4a2",
-                                "path": "src/config.rs",
-                                "timestamp": "2026-08-17T09:41:05+00:00",
-                                "summary": "Add workspace configuration loading",
-                                "author": {
-                                    "name": "Alice",
-                                    "email": "alice@example.com"
-                                }
-                            }
-                        },
-                        {
-                            "edge": "co_changes",
-                            "symbol": "rift://symbol/local/~/rust/app/config#Config",
-                            "commits": 2
-                        }
-                    ]}
-            }
-        ],
-        "pagination": {
-            "page": 1,
-            "pages": 1,
-            "max_results": 10,
-            "total": 1
-        }
-    }
-]))]
-pub struct SymbolLookupResult {
-    /// The declarations on this page, best match first.
-    pub hits: Vec<SymbolLookupHit>,
-    /// Where this page sits in the full result set under the request's `max_results`.
-    pub pagination: Pagination,
-    /// Warnings attached to this result. Absent when there is nothing to warn about.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<ReadWarning>,
 }
 
 /// A language name and its optional dialect. The pair is the identity facts are filed under,
@@ -2494,9 +2234,9 @@ mod tests {
 
     use super::{
         Digest, EdgeKind, GLOBAL_WARNING_DETAIL_CHARS_MAX, GlobalFailureClass,
-        GlobalPageWarningCode, LANGUAGE_IDENTITY_PATTERN, Language, PAGE_DEFAULT, PAGE_LIMIT_MAX,
-        PackageIdentity, REVISION_ID_BYTES_MAX, ReadWarning, RevisionId, RevisionIdViolation,
-        SearchScope, SourceAddress, Symbol, SymbolFqdn, SymbolLookupParams,
+        GlobalPageWarningCode, LANGUAGE_IDENTITY_PATTERN, Language, PackageIdentity,
+        REVISION_ID_BYTES_MAX, ReadWarning, RevisionId, RevisionIdViolation, SearchScope,
+        SourceAddress, Symbol, SymbolFqdn,
     };
     use schemars::schema_for;
     use serde_json::json;
@@ -2884,15 +2624,6 @@ mod tests {
         );
     }
 
-    /// Attribute arguments and `#[serde(default = ...)]` functions are both compiled apart
-    /// from the schema; this pins the advertised default to the constant the field's
-    /// default function returns.
-    #[test]
-    fn symbol_lookup_params_schema_page_default_equals_the_enforced_constant() {
-        let schema = serde_json::to_value(schema_for!(SymbolLookupParams)).expect("schema");
-        assert_eq!(schema["properties"]["page"]["default"], json!(PAGE_DEFAULT));
-    }
-
     /// A `global_page_warning` carries the global API's `detail` as it arrived, so its
     /// advertised `maxLength` is the bound the client accepts a detail under.
     #[test]
@@ -2907,58 +2638,6 @@ mod tests {
         assert_eq!(
             arm["properties"]["detail"]["maxLength"],
             json!(GLOBAL_WARNING_DETAIL_CHARS_MAX)
-        );
-    }
-
-    /// The schema's `maximum` on `max_results` and `accepted_limit`'s refusal both read
-    /// `PAGE_LIMIT_MAX`; this pins the advertised maximum to that one constant.
-    #[test]
-    fn symbol_lookup_params_schema_limit_maximum_equals_the_enforced_constant() {
-        let schema = serde_json::to_value(schema_for!(SymbolLookupParams)).expect("schema");
-        assert_eq!(
-            schema["properties"]["max_results"]["maximum"],
-            json!(PAGE_LIMIT_MAX)
-        );
-    }
-
-    /// An omitted `include` attaches no projection: the schema advertises no default object,
-    /// and the decoded request carries none.
-    #[test]
-    fn symbol_lookup_params_include_omitted_attaches_nothing() {
-        let schema = serde_json::to_value(schema_for!(SymbolLookupParams)).expect("schema");
-        assert_eq!(schema["properties"]["include"].get("default"), None);
-        let params = serde_json::from_value::<SymbolLookupParams>(json!({"name": "Beacon"}))
-            .expect("a request naming only `name` decodes");
-        assert!(params.include.is_empty(), "{:?}", params.include);
-    }
-
-    /// `scope` takes serde's `default`, which reads the enum's own `Default`; this pins
-    /// the advertised default to the `project` member that impl selects.
-    #[test]
-    fn symbol_lookup_params_schema_scope_default_is_local() {
-        let schema = serde_json::to_value(schema_for!(SymbolLookupParams)).expect("schema");
-        assert_eq!(schema["properties"]["scope"]["default"], json!("local"));
-        assert_eq!(
-            serde_json::to_value(SearchScope::default()).expect("serialize"),
-            json!("local")
-        );
-    }
-
-    /// `include: {"source": true}` names no `SymbolInclude` member: a declaration's source
-    /// is read by source address. A request naming it is refused at deserialization, and the refusal
-    /// names the accepted members.
-    #[test]
-    fn symbol_lookup_include_refuses_source_and_names_the_accepted_values() {
-        let error = serde_json::from_value::<SymbolLookupParams>(
-            json!({"name": "Beacon", "include": {"source": true}}),
-        )
-        .expect_err("`source` is no include member");
-        let message = error.to_string();
-        assert!(
-            message.contains("unknown field `source`")
-                && message.contains("history")
-                && message.contains("documentation"),
-            "{message}"
         );
     }
 

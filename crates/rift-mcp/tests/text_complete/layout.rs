@@ -19,14 +19,11 @@ const SEPARATOR: &str = " | ";
 const HASH_CUT: usize = 8;
 /// Relative difference under which a score token states a score.
 const SCORE_TOLERANCE: f64 = 1e-6;
-/// Label of the history section.
-const HISTORY_LABEL: &str = "history:";
 
 /// The tool whose answer the text states.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Tool {
     Search,
-    SymbolLookup,
 }
 
 impl Tool {
@@ -34,14 +31,13 @@ impl Tool {
     fn items_key(self) -> &'static str {
         match self {
             Self::Search => "results",
-            Self::SymbolLookup => "hits",
         }
     }
 
     /// What the title of the items section counts.
     fn noun(self) -> &'static str {
         match self {
-            Self::Search | Self::SymbolLookup => "result",
+            Self::Search => "result",
         }
     }
 }
@@ -146,16 +142,9 @@ fn items_states(tool: Tool, entries: &[&str], items: &[Value]) -> Result<(), Str
             || "a blank line may not end an item, before the next item or section".to_owned(),
         )?;
         let item = Item::new(chunk, listed.len() > 1, &at)?;
-        if tool == Tool::Search {
-            search_hit(&item, hit, &at)?;
-        } else {
-            symbol_hit(&item, hit, &at)?;
-        }
+        search_hit(&item, hit, &at)?;
     }
     plan.states(&symbols)?;
-    if tool == Tool::SymbolLookup {
-        single_symbol_ends_with_source(entries, items)?;
-    }
     Ok(())
 }
 
@@ -167,32 +156,9 @@ fn source_may_end_blank(source: Option<&Value>) -> bool {
         .is_some_and(|source| source.is_empty() || source.ends_with('\n'))
 }
 
-/// Whether `entries` end with `expected`.
-fn ends_with_lines(entries: &[&str], expected: &[String]) -> bool {
-    entries.len() >= expected.len()
-        && entries
-            .iter()
-            .skip(entries.len() - expected.len())
-            .zip(expected)
-            .all(|(line, wanted)| *line == wanted.as_str())
-}
-
 /// `levels` indent levels as text.
 fn indent(levels: usize) -> String {
     INDENT_UNIT.repeat(levels)
-}
-
-/// The lines of `text` as an item writes them, `levels` deep; empty lines stay empty.
-fn indented_lines(text: &str, levels: usize) -> Vec<String> {
-    text.split('\n')
-        .map(|line| {
-            if line.is_empty() {
-                String::new()
-            } else {
-                format!("{}{line}", indent(levels))
-            }
-        })
-        .collect()
 }
 
 /// Levels that indent the further lines of an item, among several or alone.
@@ -201,20 +167,6 @@ fn item_indent(several: bool) -> usize {
         SECTION_LEVELS + MARKER_LEVELS
     } else {
         SECTION_LEVELS
-    }
-}
-
-/// A single `symbols` hit writes its source last, so the items section ends with it.
-fn single_symbol_ends_with_source(entries: &[&str], items: &[Value]) -> Result<(), String> {
-    let source = match items {
-        [hit] => hit.get("source").and_then(Value::as_str),
-        _ => None,
-    };
-    match source {
-        Some(source) if !ends_with_lines(entries, &indented_lines(source, item_indent(false))) => {
-            Err("$.hits[0].source: the items section must end with the source".to_owned())
-        }
-        _ => Ok(()),
     }
 }
 
@@ -301,11 +253,6 @@ impl<'a> Item<'a> {
     /// Line `index`, or an empty line when there is none.
     fn plain(&self, index: usize) -> &'a str {
         self.lines.get(index).copied().unwrap_or_default()
-    }
-
-    /// Every line.
-    fn plain_lines(&self) -> Vec<&'a str> {
-        self.lines.clone()
     }
 
     /// Whether a line equals `wanted`.
@@ -611,77 +558,6 @@ fn commit_paths_states(item: &Item<'_>, commit: &Value, at: &str) -> Result<(), 
     Ok(())
 }
 
-/// Checks one `symbols` hit against its lines.
-fn symbol_hit(item: &Item<'_>, hit: &Value, at: &str) -> Result<(), String> {
-    let place = place_of(
-        text_at(hit, "/path"),
-        text_at(hit, "/unit"),
-        hit.get("line").and_then(Value::as_u64),
-    );
-    if let Some(place) = place {
-        require(item.plain(1) == place, at, || {
-            format!("the second line must be `{place}`, got `{}`", item.plain(1))
-        })?;
-    }
-    if let Some(id) = text_at(hit, "/symbol/fqdn") {
-        require(item.has_line(id), &format!("{at}.symbol.fqdn"), || {
-            format!("no line equals `{id}`")
-        })?;
-    }
-    if let Some(history) = hit.get("history") {
-        history_states(item, history, &format!("{at}.history"))?;
-    }
-    source_states(item, hit.get("source"), at)
-}
-
-/// Checks the history label and every edge.
-fn history_states(item: &Item<'_>, history: &Value, at: &str) -> Result<(), String> {
-    let label = HISTORY_LABEL;
-    require(item.has_line(label), at, || {
-        "history section is missing".to_owned()
-    })?;
-    let lines = item.plain_lines();
-    let entries: Vec<&str> = lines
-        .iter()
-        .skip_while(|line| **line != label)
-        .skip(1)
-        .take_while(|line| line.starts_with(INDENT_UNIT))
-        .filter(|line| !line.starts_with(indent(2).as_str()))
-        .copied()
-        .collect();
-    let edges = history.get("edges").and_then(Value::as_array);
-    for (index, edge) in edges.into_iter().flatten().enumerate() {
-        edge_states(
-            entries.get(index).copied(),
-            edge,
-            &format!("{at}.edges[{index}]"),
-        )?;
-    }
-    Ok(())
-}
-
-/// Checks that an entry states the edge, and the cut commit of a commit edge or
-/// the other symbol of a co-change.
-fn edge_states(entry: Option<&str>, edge: &Value, at: &str) -> Result<(), String> {
-    let entry = entry.ok_or_else(|| format!("{at}: no entry line under the history label"))?;
-    let facts: Vec<&str> = entry.trim_start().split(SEPARATOR).collect();
-    let spaced = |pointer: &str| text_at(edge, pointer).map(|text| text.replace('_', " "));
-    let mut wanted = vec![("edge", spaced("/edge").unwrap_or_default())];
-    if let Some(revision) = text_at(edge, "/commit/revision") {
-        let commit = revision.rsplit('/').next().unwrap_or_default();
-        wanted.push(("commit.revision", cut_hash(commit).to_owned()));
-    }
-    wanted.extend(text_at(edge, "/symbol").map(|symbol| ("symbol", symbol.to_owned())));
-    for (name, wanted) in wanted {
-        require(
-            facts.contains(&wanted.as_str()),
-            &format!("{at}.{name}"),
-            || format!("no `{wanted}` fact on the entry `{entry}`"),
-        )?;
-    }
-    Ok(())
-}
-
 /// Checks the `revision` line that ends an answer reporting the revision it was read at,
 /// before any captured view.
 fn revision_states<'text, 'sections>(
@@ -811,66 +687,6 @@ mod tests {
 \t\t\t\t}
 ";
 
-    /// A `symbols` answer with history and a source.
-    fn symbol_answer() -> Value {
-        json!({
-            "hits": [{
-                "symbol": { "fqdn": "rift://symbol/local/~/rust/@file/src/a.rs#a", "name": "a" },
-                "path": "src/a.rs",
-                "range": { "start": 0, "end": 12 },
-                "line": 3,
-                "source": "pub fn a() {}",
-                "history": {
-                    "symbol": "rift://symbol/local/~/rust/@file/src/a.rs#a",
-
-                    "edges": [
-                        {
-                            "edge": "changed_in",
-                            "commit": {
-                                "revision": "rift://revision/git/1f2080e5aa00000000000000000000000000000a",
-                                "path": "src/a.rs",
-                                "timestamp": "2026-08-21T10:00:00+00:00",
-                                "summary": "Return an error",
-                                "author": { "name": "Alice", "email": "alice@example.com" }
-                            }
-                        },
-                        {
-                            "edge": "introduced_in",
-                            "commit": {
-                                "revision": "rift://revision/git/2b00000000000000000000000000000000000000",
-                                "path": "src/a.rs",
-                                "timestamp": "2026-08-17T09:41:05+00:00",
-                                "author": { "name": "Alice", "email": "alice@example.com" }
-                            }
-                        },
-                        {
-                            "edge": "co_changes",
-                            "symbol": "rift://symbol/local/~/rust/@file/src/b.rs#b",
-                            "commits": 2
-                        }
-                    ]
-                }
-            }],
-            "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 10}
-        })
-    }
-
-    /// The text the layout writes for [`symbol_answer`].
-    const SYMBOL_TEXT: &str = "\
-1 result
-\tpub fn a()
-\tsrc/a.rs:3
-\trift://symbol/local/~/rust/@file/src/a.rs#a
-
-\thistory:
-\t\t2026-08-21 | 1f2080e5 | changed in | Alice <alice@example.com>
-\t\t\tReturn an error
-\t\t2026-08-17 | 2b000000 | introduced in | Alice <alice@example.com>
-\t\tco changes | rift://symbol/local/~/rust/@file/src/b.rs#b | 2 commits
-
-\tpub fn a() {}
-";
-
     /// `base` with `from` replaced by `to`, refused when `from` is not in `base`.
     fn edited(base: &str, from: &str, to: &str) -> Result<String, String> {
         if base.contains(from) {
@@ -910,10 +726,6 @@ mod tests {
             text_states(Tool::Search, SEARCH_TEXT, &search_answer()),
             Ok(())
         );
-        assert_eq!(
-            text_states(Tool::SymbolLookup, SYMBOL_TEXT, &symbol_answer()),
-            Ok(())
-        );
     }
 
     #[test]
@@ -942,14 +754,6 @@ mod tests {
     }
 
     #[test]
-    fn a_wrong_count_in_the_title_is_refused() -> Result<(), String> {
-        search_refusal("3 results", "4 results", "$.results")?;
-        let failure = refused(Tool::SymbolLookup, "2 results\n", &symbol_answer())?;
-        assert!(failure.contains("$.hits"), "{failure}");
-        Ok(())
-    }
-
-    #[test]
     fn a_title_without_its_page_is_refused() -> Result<(), String> {
         search_refusal(" | page 2/3", "", "$.pagination")?;
         search_refusal("page 2/3", "page 1/3", "$.pagination")
@@ -971,23 +775,6 @@ mod tests {
     }
 
     #[test]
-    fn an_item_line_at_a_wrong_indent_is_refused() -> Result<(), String> {
-        search_refusal(
-            "\t\trift://symbol/local/~/rust/@file/src/a.rs#a\n",
-            "\trift://symbol/local/~/rust/@file/src/a.rs#a\n",
-            "$.results[0]",
-        )?;
-        search_refusal("\t\tb.rs\n", "\tb.rs\n", "$.results[1]")?;
-        let text = edited(SYMBOL_TEXT, "\tsrc/a.rs:3", "src/a.rs:3")?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("src/a.rs:3"), "{failure}");
-        let text = edited(SYMBOL_TEXT, "\trift://symbol", "\t\trift://symbol")?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("$.hits[0].symbol.fqdn"), "{failure}");
-        Ok(())
-    }
-
-    #[test]
     fn a_line_indented_by_spaces_is_refused() {
         let spaced = SEARCH_TEXT.replace(INDENT_UNIT, "  ");
         assert!(text_states(Tool::Search, &spaced, &search_answer()).is_err());
@@ -1001,32 +788,6 @@ mod tests {
         let extra = format!("{SEARCH_TEXT}\t[3] x\n");
         let failure = refused(Tool::Search, &extra, &search_answer())?;
         assert!(failure.contains("[3]"), "{failure}");
-        Ok(())
-    }
-
-    #[test]
-    fn a_missing_location_is_refused() -> Result<(), String> {
-        search_refusal("src/a.rs:10", "src/a.rs:11", "$.results[0]")?;
-        let text = edited(SYMBOL_TEXT, "src/a.rs:3", "src/a.rs:4")?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("$.hits[0]"), "{failure}");
-        Ok(())
-    }
-
-    #[test]
-    fn a_missing_symbol_fqdn_is_refused() -> Result<(), String> {
-        search_refusal(
-            "\t\trift://symbol/local/~/rust/@file/src/a.rs#a\n",
-            "",
-            "$.results[0].hit",
-        )?;
-        let text = edited(
-            SYMBOL_TEXT,
-            "\trift://symbol/local/~/rust/@file/src/a.rs#a\n",
-            "",
-        )?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("$.hits[0].symbol.fqdn"), "{failure}");
         Ok(())
     }
 
@@ -1744,30 +1505,6 @@ mod tests {
     }
 
     #[test]
-    fn single_source_is_unindented_and_ends_a_symbol_lookup_text() -> Result<(), String> {
-        let text = edited(SYMBOL_TEXT, "\tpub fn a() {}\n", "\t\tpub fn a() {}\n")?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("$.hits[0].source"), "{failure}");
-        let trailing = format!("{SYMBOL_TEXT}\trift://symbol/local/~/rust/@file/src/a.rs#a\n");
-        let failure = refused(Tool::SymbolLookup, &trailing, &symbol_answer())?;
-        assert!(failure.contains("must end with the source"), "{failure}");
-        let after = format!("{SYMBOL_TEXT}rift://symbol/local/~/rust/@file/src/a.rs#a\n");
-        let failure = refused(Tool::SymbolLookup, &after, &symbol_answer())?;
-        assert!(failure.contains("$.layout"), "{failure}");
-        Ok(())
-    }
-
-    #[test]
-    fn an_empty_source_has_no_line_to_check() {
-        let answer = with(symbol_answer(), "/hits/0/source", json!(""));
-        let text = SYMBOL_TEXT.replace("\tpub fn a() {}\n", "\n");
-        assert_eq!(
-            answer.and_then(|answer| text_states(Tool::SymbolLookup, &text, &answer)),
-            Ok(())
-        );
-    }
-
-    #[test]
     fn commit_facts_are_checked_one_by_one() -> Result<(), String> {
         search_refusal("9c1d4e7a", "9c1d4e7", "$.results[1].hit.commit.revision")?;
         search_refusal("Alice <", "Bob <", "$.results[1].hit.commit.author")?;
@@ -1777,28 +1514,6 @@ mod tests {
             "$.results[1].hit.commit.message",
         )?;
         search_refusal("\t\t\tb.rs\n", "", "$.results[1].hit.commit.paths[1]")
-    }
-
-    #[test]
-    fn a_history_edge_without_its_entry_is_refused() -> Result<(), String> {
-        let text = edited(SYMBOL_TEXT, "1f2080e5", "1f2080e")?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("edges[0].commit.revision"), "{failure}");
-        let text = edited(
-            SYMBOL_TEXT,
-            " | 2b000000 | introduced in",
-            " | 2b000000 | introduced",
-        )?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("edges[1].edge"), "{failure}");
-        let text = edited(
-            SYMBOL_TEXT,
-            "\t\tco changes | rift://symbol/local/~/rust/@file/src/b.rs#b | 2 commits\n",
-            "",
-        )?;
-        let failure = refused(Tool::SymbolLookup, &text, &symbol_answer())?;
-        assert!(failure.contains("edges[2]"), "{failure}");
-        Ok(())
     }
 
     #[test]

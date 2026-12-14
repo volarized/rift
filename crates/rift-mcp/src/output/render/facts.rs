@@ -10,8 +10,8 @@ use rift_protocol::documentation::{
     DocumentationSourceIdentity,
 };
 use rift_protocol::read::{
-    CommitAuthor, Documentation, PackageIdentity, ProjectPath, Signature, SourceAddress,
-    SourceKind, SourceLocationKind, Symbol, SymbolFqdn, SymbolKind, SymbolOrigin,
+    CommitAuthor, PackageIdentity, ProjectPath, Signature, SourceAddress, SourceKind,
+    SourceLocationKind, Symbol, SymbolFqdn, SymbolKind, SymbolOrigin,
 };
 use serde::Serialize;
 
@@ -172,15 +172,6 @@ fn is_offset(text: &str) -> bool {
     }
 }
 
-/// The date of an RFC 3339 timestamp, or the whole text when it has another shape.
-pub(super) fn date_of(timestamp: &str) -> &str {
-    if is_timestamp(timestamp) {
-        timestamp.get(..TIMESTAMP_DATE_CHARS).unwrap_or(timestamp)
-    } else {
-        timestamp
-    }
-}
-
 /// An RFC 3339 timestamp as `YYYY-MM-DD HH:MM offset`, or the whole text when it has another
 /// shape.
 pub(super) fn moment_of(timestamp: &str) -> String {
@@ -275,8 +266,6 @@ pub(super) struct Described<'a> {
     pub(super) id: Option<&'a SymbolFqdn>,
     /// The first non-empty line of the first documentation text.
     pub(super) summary: Option<&'a str>,
-    /// Every documentation text, in order.
-    pub(super) documentation: &'a [Documentation],
     /// Origin, generation, deprecation, test, and document-local facts that hold.
     pub(super) facts: Facts,
 }
@@ -327,7 +316,6 @@ pub(super) fn describe(symbol: &Symbol) -> Result<Described<'_>, TextError> {
         summary: documentation
             .first()
             .and_then(|first| summary_of(&first.text)),
-        documentation,
         facts,
     })
 }

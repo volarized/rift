@@ -3,7 +3,7 @@ use std::{error::Error, fs};
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::{LexicalIndexLimits, WorkspaceIndexLimits};
 use rift_protocol::configuration::{HistoryConfiguration, RankingConfiguration};
-use rift_protocol::read::{ReadWarning, SearchHit, SearchParams, SearchResult, SymbolLookupParams};
+use rift_protocol::read::{ReadWarning, SearchHit, SearchParams, SearchResult};
 use rift_ranking::{ParsedQuery, QueryPhase, RankingInput, RankingWeights};
 use rift_search::{RevisionScoped, SearchIndex};
 use serde_json::json;
@@ -293,41 +293,6 @@ async fn page_excerpt_budget_respects_utf8_and_coalesces_same_source_warnings() 
     assert_eq!(
         warnings[0].stage,
         rift_protocol::documentation::DocumentationStage::Index
-    );
-    Ok(())
-}
-
-#[test]
-fn documentation_include_reads_exact_reverse_references_and_is_optional() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    fs::write(directory.path().join("lib.rs"), "pub struct Compass;\n")?;
-    fs::write(
-        directory.path().join("guide.md"),
-        "Use `Compass` for navigation.\n",
-    )?;
-    let service = service(directory.path())?;
-    let params: SymbolLookupParams = serde_json::from_value(json!({"name":"Compass"}))?;
-    let baseline = service.lookup_symbol(&params)?;
-    assert!(
-        serde_json::to_value(&baseline)?["hits"][0]
-            .get("documentation")
-            .is_none()
-    );
-    let params: SymbolLookupParams =
-        serde_json::from_value(json!({"name":"Compass","include":{"documentation": true}}))?;
-    let result = service.lookup_symbol(&params)?;
-    let context = result.hits[0]
-        .documentation
-        .as_ref()
-        .ok_or("documentation context required")?;
-    assert_eq!(context.references.len(), 1);
-    assert_eq!(
-        Some(&context.references[0].reference.target),
-        result.hits[0].symbol.fqdn.as_ref()
-    );
-    assert_eq!(
-        context.references[0].excerpt.as_deref(),
-        Some("Use `Compass` for navigation.\n")
     );
     Ok(())
 }
@@ -700,61 +665,6 @@ async fn documentation_scope_answers_workspace_sources_and_no_package_source() -
     assert!(global.results.is_empty(), "{global:#?}");
     assert!(global.warnings.is_empty(), "{:?}", global.warnings);
     assert_eq!(all.results, local.results);
-    Ok(())
-}
-
-#[tokio::test]
-async fn symbol_lookup_documentation_keeps_project_hits_and_exact_source_context() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    fs::create_dir(directory.path().join("src"))?;
-    fs::write(directory.path().join("src/lib.rs"), "pub struct Beacon;\n")?;
-    fs::write(
-        directory.path().join("guide.md"),
-        "Use `Beacon` for local navigation.\n",
-    )?;
-    let service = service(directory.path())?;
-
-    let local_without: SymbolLookupParams = serde_json::from_value(json!({
-        "name": "Beacon",
-        "scope": "local"
-    }))?;
-    let local_with: SymbolLookupParams = serde_json::from_value(json!({
-        "name": "Beacon",
-        "scope": "local",
-        "include": {"documentation": true}
-    }))?;
-    let without = service.lookup_symbol(&local_without)?;
-    let local = service.lookup_symbol(&local_with)?;
-    assert_eq!(local.hits.len(), without.hits.len());
-    assert_eq!(local.hits.len(), 1);
-    assert!(local.hits[0].unit.is_none());
-    assert_eq!(
-        local.hits[0]
-            .documentation
-            .as_ref()
-            .map(|context| context.references.len()),
-        Some(1)
-    );
-    assert!(
-        serde_json::to_value(without)?["hits"][0]
-            .get("documentation")
-            .is_none()
-    );
-
-    let global_params: SymbolLookupParams = serde_json::from_value(json!({
-        "name": "Beacon",
-        "scope": "global",
-        "include": {"documentation": true}
-    }))?;
-    assert!(service.lookup_symbol(&global_params)?.hits.is_empty());
-
-    let all_params: SymbolLookupParams = serde_json::from_value(json!({
-        "name": "Beacon",
-        "scope": "all",
-        "include": {"documentation": true}
-    }))?;
-    let all = service.lookup_symbol(&all_params)?;
-    assert_eq!(all.hits, local.hits);
     Ok(())
 }
 

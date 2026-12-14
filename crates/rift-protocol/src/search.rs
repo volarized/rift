@@ -1017,23 +1017,17 @@ mod tests {
         );
     }
 
-    /// `#[schemars(length(max = ...))]` takes only literals, so this pins the bound both
-    /// reads advertise on `packages` to the constant the server enforces.
+    /// `#[schemars(length(max = ...))]` takes only literals, so this pins the bound search
+    /// advertises on `packages` to the constant the server enforces.
     #[test]
     fn packages_schema_bound_equals_the_enforced_constant() {
         use crate::dependencies::REQUESTED_PACKAGES_MAX;
-        let schemas = [
-            serde_json::to_value(schemars::schema_for!(SearchParams)).expect("schema"),
-            serde_json::to_value(schemars::schema_for!(crate::read::SymbolLookupParams))
-                .expect("schema"),
-        ];
-        for schema in schemas {
-            assert_eq!(
-                schema["properties"]["packages"]["maxItems"],
-                json!(REQUESTED_PACKAGES_MAX),
-                "{schema:#}"
-            );
-        }
+        let schema = serde_json::to_value(schemars::schema_for!(SearchParams)).expect("schema");
+        assert_eq!(
+            schema["properties"]["packages"]["maxItems"],
+            json!(REQUESTED_PACKAGES_MAX),
+            "{schema:#}"
+        );
     }
 
     /// A hop count and a path length name the same walk: `SearchTraversal.depth`,

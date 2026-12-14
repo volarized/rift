@@ -2778,9 +2778,7 @@ mod tests {
     use rift_lsp::capabilities::PositionEncoding;
     use rift_lsp::uri::TreeRoot;
     use rift_protocol::configuration::{HistoryConfiguration, LspConfiguration};
-    use rift_protocol::read::{
-        EdgeProvider, ExactKind, SearchParams, SymbolFqdn, SymbolLookupParams,
-    };
+    use rift_protocol::read::{EdgeProvider, ExactKind, SearchParams, SymbolFqdn};
     use serde_json::json;
 
     use super::{
@@ -3593,13 +3591,7 @@ pub fn unlocated() {}
     }
 
     fn symbol(reads: &ReadService, name: &str) -> SymbolFqdn {
-        let params: SymbolLookupParams =
-            serde_json::from_value(json!({"name": name})).expect("lookup");
-        reads.lookup_symbol(&params).expect("lookup answer").hits[0]
-            .symbol
-            .fqdn
-            .clone()
-            .expect("symbol FQDN")
+        crate::read::tests::declared_fqdn(reads, name).expect("symbol FQDN")
     }
 
     fn request(seed: &SymbolFqdn) -> SearchParams {
@@ -3964,14 +3956,9 @@ pub fn unlocated() {}
         let reads = reads(directory.path())?;
         let configuration = serde_json::from_value(json!({"command":"/refused-engine"}))?;
         let engines = pool(directory.path(), "toml", configuration);
-        let params: SymbolLookupParams = serde_json::from_value(json!({"name": "beacon"}))?;
         assert_eq!(
-            reads.lookup_symbol(&params)?.hits[0]
-                .symbol
-                .fqdn
-                .as_ref()
-                .map(rift_protocol::identity::SymbolFqdn::as_str),
-            Some("rift://symbol/local/~/toml/@file/settings.toml#beacon")
+            crate::read::tests::declared_fqdn(&reads, "beacon")?.as_str(),
+            "rift://symbol/local/~/toml/@file/settings.toml#beacon"
         );
         let language = rift_protocol::read::Language::from_identity_segment("toml")?;
         let identity = |name: &str| {

@@ -1831,16 +1831,6 @@ pub fn pair_identity_unresolved_source(schema: &mut Schema) {
     }
 }
 
-/// A [`SymbolLookupHit`](crate::read::SymbolLookupHit) addresses its declaration through
-/// exactly one of `path` (a project declaration) or `unit` (a dependency or standard
-/// library declaration).
-pub fn symbol_lookup_hit_addresses_one_location(schema: &mut Schema) {
-    use crate::read::SymbolLookupHit;
-    let path = property!(SymbolLookupHit, path);
-    let unit = property!(SymbolLookupHit, unit);
-    append(schema, one_of(vec![requires(&[path]), requires(&[unit])]));
-}
-
 /// A [`Symbol`](crate::read::Symbol) states `default: []` on its collection fields,
 /// `default: {}` on `extensions`, and `default: false` on `document_local`.
 pub fn declare_symbol_empty_defaults(schema: &mut Schema) {
@@ -1912,12 +1902,6 @@ pub fn declare_edge_empty_defaults(schema: &mut Schema) {
 pub fn declare_type_expression_empty_defaults(schema: &mut Schema) {
     use crate::read::TypeExpression;
     declare_empty_object_defaults(schema, &[property!(TypeExpression, extensions)]);
-}
-
-/// A [`SymbolLookupResult`](crate::read::SymbolLookupResult) states `default: []` on `warnings`.
-pub fn declare_symbol_lookup_result_empty_defaults(schema: &mut Schema) {
-    use crate::read::SymbolLookupResult;
-    declare_empty_array_defaults(schema, &[property!(SymbolLookupResult, warnings)]);
 }
 
 /// A [`SearchHit`] states `default: []` on `matched_by`.
@@ -2777,25 +2761,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn symbol_lookup_hit_addresses_one_location_states_exclusive_composition() {
-        let mut schema = schema_from(json!({}));
-        symbol_lookup_hit_addresses_one_location(&mut schema);
-        assert_eq!(
-            schema.as_value(),
-            &json!({
-                "allOf": [
-                    {
-                        "oneOf": [
-                            { "required": ["path"] },
-                            { "required": ["unit"] }
-                        ]
-                    }
-                ]
-            })
-        );
-    }
-
     /// Collects each variant's tag value from a tagged union's generated
     /// schema, wherever the generator placed it.
     fn tag_values(schema: &Value, tag: &str) -> Vec<String> {
@@ -2950,11 +2915,6 @@ mod tests {
                 serde_json::to_value(schema_for!(crate::read::TypeExpression)).expect("schema"),
                 vec![("extensions", object)],
             ),
-            (
-                "SymbolLookupResult",
-                serde_json::to_value(schema_for!(crate::read::SymbolLookupResult)).expect("schema"),
-                vec![("warnings", array)],
-            ),
         ]);
     }
 
@@ -3006,7 +2966,7 @@ mod tests {
 
     #[test]
     fn rule_properties_exist_in_model_schemas() {
-        let cases: [(&str, Value, &[&str]); 6] = [
+        let cases: [(&str, Value, &[&str]); 5] = [
             (
                 "PackageContextEntry",
                 serde_json::to_value(schema_for!(crate::dependencies::PackageContextEntry))
@@ -3024,11 +2984,6 @@ mod tests {
                 serde_json::to_value(schema_for!(crate::configuration::LspConfiguration))
                     .expect("schema"),
                 &["startup_timeout", "request_timeout", "output_limit"],
-            ),
-            (
-                "SymbolLookupParams",
-                serde_json::to_value(schema_for!(crate::read::SymbolLookupParams)).expect("schema"),
-                &["revision"],
             ),
             (
                 "ExecutionConfiguration",

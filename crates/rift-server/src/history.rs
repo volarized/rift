@@ -286,21 +286,6 @@ impl SymbolTimelines {
         self.answer(identity, merged)
     }
 
-    /// Composes one hit's history, newest first, with its `co_changes` edges.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when the repository, the store, or the index cannot be
-    /// read. A blob the tier cannot analyze contributes no edge instead of failing.
-    pub(crate) fn timeline(
-        &mut self,
-        matched: SymbolMatch<'_>,
-        identity: SymbolFqdn,
-    ) -> Result<SymbolHistory, RiftError> {
-        let timeline = self.source.timeline(matched, &identity)?;
-        self.answer(identity, timeline)
-    }
-
     /// The wire history of `identity` from its composed timeline: commit edges newest
     /// first, then the `co_changes` edges the store's listed commits answer.
     fn answer(
@@ -683,7 +668,7 @@ pub(crate) mod tests {
             .symbols("beacon_one", 5)
             .map_err(|error| error.to_string())?;
         let timeline = timelines
-            .timeline(matches[0], timeline_identity(service, matches[0])?)
+            .symbol_timeline(&matches[..1], timeline_identity(service, matches[0])?)
             .map_err(|error| error.to_string())?;
         Ok(timeline)
     }
@@ -822,7 +807,7 @@ pub(crate) mod tests {
             .symbols(name, 5)
             .map_err(|error| error.to_string())?;
         let timeline = timelines
-            .timeline(matches[0], timeline_identity(service, matches[0])?)
+            .symbol_timeline(&matches[..1], timeline_identity(service, matches[0])?)
             .map_err(|error| error.to_string())?;
         Ok(timeline)
     }

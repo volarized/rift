@@ -1475,14 +1475,7 @@ mod tests {
         let server =
             RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
         let published = Arc::clone(&server.published.read().await.current);
-        let params = serde_json::from_value(serde_json::json!({"name": "beacon"}))?;
-        let id = published
-            .reads
-            .lookup_symbol(&params)?
-            .hits
-            .into_iter()
-            .find_map(|hit| hit.symbol.fqdn)
-            .ok_or("canonical beacon declaration")?;
+        let id = crate::server::declared_fqdn(&published.reads, "beacon")?;
         let params = QueryParams {
             query: format!(
                 "SELECT ?start ?text {{ <{}> :usages ?usage . ?usage :range/:start ?start ; :source ?text . FILTER (?text = 'beacon') }} ORDER BY DESC(?start + 1)",

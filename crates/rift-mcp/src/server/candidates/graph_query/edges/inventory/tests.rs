@@ -41,16 +41,7 @@ async fn a_seeded_walk_past_the_deadline_fails_with_engine_progress()
     )?;
     let server = RiftMcp::build_settled(root, rift_index::WorkspaceIndexLimits::default()).await?;
     let published = Arc::clone(&server.published.read().await.current);
-    let seed = published
-        .reads
-        .lookup_symbol(&serde_json::from_value(
-            serde_json::json!({"name":"caller","scope":"local"}),
-        )?)?
-        .hits
-        .into_iter()
-        .find(|hit| hit.symbol.name == "caller")
-        .and_then(|hit| hit.symbol.fqdn)
-        .ok_or("captured caller")?;
+    let seed = crate::server::declared_fqdn(&published.reads, "caller")?;
     let budget = Duration::from_secs(1);
     let deadline = RequestDeadline::starting(budget);
     let resolved = ResolvedWorkspace::current(published, budget);

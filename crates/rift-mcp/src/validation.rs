@@ -7869,19 +7869,9 @@ pub(crate) mod tests {
         );
         let (published, _) = state.blocking_read().snapshot();
         assert_eq!(published.epoch, late_epoch);
-        let params = serde_json::from_value(serde_json::json!({"name": "beacon"}))?;
-        let answer = published.reads.lookup_symbol(&params)?;
-        assert!(answer.hits.is_empty());
-        // D37: a file a bound left out is outside the indexed set, so the answer carries
-        // nothing for it while the publication keeps the omission it captured.
-        assert!(
-            !answer.warnings.iter().any(|warning| matches!(
-                warning,
-                rift_protocol::read::ReadWarning::SourceUnavailable { .. }
-            )),
-            "{:?}",
-            answer.warnings
-        );
+        // A file a bound left out is outside the indexed set while the publication keeps
+        // the omission it captured.
+        assert_eq!(declarations_named(&published, "beacon")?, 0);
         let retained = published.reads.file_warning(&path);
         assert!(
             retained.is_some_and(|warning| warning.is_left_out_by_bound()
@@ -9583,11 +9573,8 @@ pub(crate) mod tests {
                 .visible_refused
                 .contains_key(&rift_core::ProjectPath::new("large.rs")?)
         );
-        let params = serde_json::from_value(serde_json::json!({"name": "beacon"}))?;
         let large = rift_core::ProjectPath::new("large.rs")?;
-        // D37: the publication keeps the omission a bound made; the answer carries nothing
-        // for it, as for a file the source policy excludes.
-        let answer = published.reads.lookup_symbol(&params)?;
+        // The publication keeps the omission a bound made.
         assert!(
             published
                 .reads
@@ -9595,7 +9582,6 @@ pub(crate) mod tests {
                 .is_some_and(rift_index::WorkspaceIndexWarning::is_left_out_by_bound),
             "the new refused file must be retained"
         );
-        assert!(answer.warnings.is_empty(), "{:?}", answer.warnings);
         let repeated = RebuildRequest {
             previous: Some(published),
             ..RebuildRequest::initial(2)
@@ -9610,7 +9596,6 @@ pub(crate) mod tests {
         };
         assert!(!published.visible_refused.is_empty());
         assert!(published.reads.file_warning(&large).is_some());
-        assert!(published.reads.lookup_symbol(&params)?.warnings.is_empty());
         fs::remove_file(directory.path().join("large.rs"))?;
         let repaired = RebuildRequest {
             previous: Some(published),
@@ -9626,7 +9611,6 @@ pub(crate) mod tests {
         };
         assert!(published.visible_refused.is_empty());
         assert!(published.reads.file_warning(&large).is_none());
-        assert!(published.reads.lookup_symbol(&params)?.warnings.is_empty());
         Ok(())
     }
 
@@ -9676,8 +9660,7 @@ pub(crate) mod tests {
             previous.reads.tree_revision(),
             "a rescan that read a new file moves the revision"
         );
-        let params = serde_json::from_value(serde_json::json!({"name": "fresh"}))?;
-        assert_eq!(rescanned.reads.lookup_symbol(&params)?.hits.len(), 1);
+        assert_eq!(declarations_named(&rescanned, "fresh")?, 1);
 
         fs::write(
             directory.path().join("rift.toml"),
@@ -11018,8 +11001,8 @@ pub(crate) mod tests {
 
     /// How many declarations named `name` one snapshot answers.
     fn declarations_named(published: &PublishedWorkspace, name: &str) -> TestResult<usize> {
-        let params = serde_json::from_value(serde_json::json!({ "name": name }))?;
-        Ok(published.reads.lookup_symbol(&params)?.hits.len())
+        let index = published.reads.workspace_index();
+        Ok(index.symbols(name, index.results_max())?.len())
     }
 
     /// The startup record names the installed epoch after every selected file is prepared.
@@ -15065,43 +15048,40 @@ pub(crate) mod tests {
             }
         }
 
+        let index = reads.workspace_index();
+        let context = reads.local_context()?;
         let mut symbol_reads = BTreeMap::new();
         for name in &names {
+            let mut declared = BTreeSet::new();
+            for matched in index.symbols(name, index.results_max())? {
+                if let Some(id) = index.assembled_symbol(matched)?.identity() {
+                    declared.insert(id.clone());
+                }
+            }
             let mut pages = Vec::new();
-            let mut page = 1;
-            loop {
-                let params = serde_json::from_value(serde_json::json!({
-                    "name": name,
-                    "scope": "local",
-                    "include": {"documentation": true},
-                    "max_results": 64,
-                    "page": page,
+            for id in declared {
+                let address =
+                    match rift_protocol::identity::SymbolAddress::new(&id.language(), &id.path()) {
+                        Ok(address) => address,
+                        Err(error) => {
+                            pages.push(serde_json::json!(error.slug().to_string()));
+                            ids.insert(id);
+                            continue;
+                        }
+                    };
+                let request = serde_json::from_value(serde_json::json!({
+                    "fqdn": address,
+                    "include": ["documentation"],
                 }))?;
-                let result = reads.lookup_symbol(&params)?;
-                ids.extend(result.hits.iter().filter_map(|hit| hit.symbol.fqdn.clone()));
-                if !result.warnings.is_empty() {
-                    return Err(format!(
-                        "symbol read is incomplete for {name}: {:?}",
-                        result.warnings
-                    )
-                    .into());
-                }
-                let page_count = result.pagination.pages;
-                if page_count > 32 {
-                    return Err(format!("symbol read exceeded 32 pages: {name}").into());
-                }
-                let mut page_value = serde_json::to_value(&result)?;
-                if let Some(object) = page_value.as_object_mut() {
+                let mut read = match reads.symbol_candidates(&request, &context) {
+                    Ok(read) => serde_json::to_value(read)?,
+                    Err(error) => serde_json::json!(error.slug().to_string()),
+                };
+                if let Some(object) = read.as_object_mut() {
                     object.remove("revision");
                 }
-                pages.push(page_value);
-                page += 1;
-                if page > page_count {
-                    break;
-                }
-                if page > 32 {
-                    return Err(format!("symbol read exceeded 32 pages: {name}").into());
-                }
+                pages.push(read);
+                ids.insert(id);
             }
             symbol_reads.insert(name.clone(), pages);
         }
