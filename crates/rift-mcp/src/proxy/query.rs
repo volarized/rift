@@ -288,6 +288,7 @@ impl RiftProxy {
                 let configuration = ConfigurationState::accept(&root)
                     .search_configuration()
                     .query;
+                let limits = limits.with_resolutions_max(configuration.resolutions);
                 let mut dataset = GraphDataset::builder(limits);
                 let mut warnings = Vec::new();
                 for (service, result) in query.retrieval_requests().iter().zip(&selected) {

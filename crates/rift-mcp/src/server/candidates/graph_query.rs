@@ -101,6 +101,7 @@ impl RiftMcp {
             .configuration
             .search_configuration()
             .query;
+        let limits = limits.with_resolutions_max(configuration.resolutions);
         if params.revision.as_ref() == Some(&revision)
             && let Some(output) = self
                 .retained_query_page(

@@ -18,10 +18,6 @@ use spargebra::Query;
 use super::evaluation::{GraphAnswer, GraphTerm, SolutionTable};
 use super::query::GraphQuery;
 
-/// The most resolutions one read evaluates. A dataset with more is refused whole, so no
-/// answer comes from a subset of them.
-pub(super) const RESOLUTIONS_MAX: usize = 64;
-
 type Row = Vec<Option<GraphTerm>>;
 /// The candidate kept per shared IRI; `None` where the resolver facts admit none.
 type Picks<'a> = BTreeMap<&'a SymbolFqdn, Option<&'a OccurrenceCandidate>>;
@@ -37,9 +33,10 @@ impl<'a> Resolutions<'a> {
     /// shared IRI apart, times the candidates those facts still leave at one IRI.
     ///
     /// # Errors
-    /// Returns `result_bound` past [`RESOLUTIONS_MAX`].
+    /// Returns `result_bound` past `resolutions_max`.
     pub(super) fn of(
         choices: &'a BTreeMap<BTreeSet<OccurrenceCandidate>, NamedNode>,
+        resolutions_max: usize,
     ) -> Result<Self, SymbolUnavailableReason> {
         let mut shared = BTreeMap::<&SymbolFqdn, BTreeSet<&OccurrenceCandidate>>::new();
         for candidate in choices.keys().flatten() {
@@ -62,7 +59,7 @@ impl<'a> Resolutions<'a> {
         }
         let mut worlds = vec![BTreeMap::new()];
         for (name, values) in facts {
-            worlds = extended(&worlds, name, &values)?;
+            worlds = extended(&worlds, name, &values, resolutions_max)?;
         }
         let mut viable = BTreeMap::<Vec<&NamedNode>, Picks<'a>>::new();
         for world in &worlds {
@@ -81,12 +78,12 @@ impl<'a> Resolutions<'a> {
                 } else {
                     admitted
                 };
-                picks = extended(&picks, *symbol, &admitted)?;
+                picks = extended(&picks, *symbol, &admitted, resolutions_max)?;
             }
             for picks in picks {
                 let held = choices.iter().filter(|(set, _)| holds(set, &picks));
                 viable.insert(held.map(|(_, graph)| graph).collect(), picks);
-                if viable.len() > RESOLUTIONS_MAX {
+                if viable.len() > resolutions_max {
                     return Err(SymbolUnavailableReason::ResultBound);
                 }
             }
@@ -232,8 +229,9 @@ fn extended<K: Copy + Ord, V: Copy>(
     partial: &[BTreeMap<K, V>],
     key: K,
     values: &[V],
+    most: usize,
 ) -> Result<Vec<BTreeMap<K, V>>, SymbolUnavailableReason> {
-    if partial.len().saturating_mul(values.len()) > RESOLUTIONS_MAX {
+    if partial.len().saturating_mul(values.len()) > most {
         return Err(SymbolUnavailableReason::ResultBound);
     }
     Ok(partial

@@ -36,6 +36,7 @@ pub struct GraphLimits {
     algebra_depth_max: usize,
     expression_bytes_max: usize,
     computed_bytes_max: usize,
+    resolutions_max: usize,
     evaluation_timeout: Duration,
 }
 
@@ -49,6 +50,8 @@ impl Default for GraphLimits {
             algebra_depth_max: ALGEBRA_DEPTH_MAX,
             expression_bytes_max: EXPRESSION_BYTES_MAX,
             computed_bytes_max: COMPUTED_BYTES_MAX,
+            resolutions_max: usize::try_from(rift_protocol::query::QUERY_RESOLUTIONS_DEFAULT)
+                .unwrap_or(usize::MAX),
             evaluation_timeout: EVALUATION_TIMEOUT,
         }
     }
@@ -60,6 +63,20 @@ impl GraphLimits {
         GraphLimitsBuilder {
             limits: Self::default(),
         }
+    }
+
+    /// These bounds with the candidate resolutions `[search.query] resolutions` configures.
+    #[must_use]
+    pub fn with_resolutions_max(mut self, value: u64) -> Self {
+        self.resolutions_max = usize::try_from(value).unwrap_or(usize::MAX);
+        self
+    }
+
+    /// Most candidate resolutions one evaluation covers. A dataset with more is refused
+    /// whole, so no answer comes from a subset of them.
+    #[must_use]
+    pub const fn resolutions_max(&self) -> usize {
+        self.resolutions_max
     }
 
     /// Most bytes of query text.
@@ -161,6 +178,12 @@ impl GraphLimitsBuilder {
         self
     }
 
+    /// Sets the most candidate resolutions one evaluation covers.
+    pub const fn resolutions_max(mut self, value: usize) -> Self {
+        self.limits.resolutions_max = value;
+        self
+    }
+
     /// Sets the evaluation time before the query is cancelled.
     pub const fn evaluation_timeout(mut self, value: Duration) -> Self {
         self.limits.evaluation_timeout = value;
@@ -183,6 +206,7 @@ impl GraphLimitsBuilder {
             ("algebra_depth_max", limits.algebra_depth_max),
             ("expression_bytes_max", limits.expression_bytes_max),
             ("computed_bytes_max", limits.computed_bytes_max),
+            ("resolutions_max", limits.resolutions_max),
         ];
         match counts.iter().find(|(_, value)| *value == 0) {
             Some((bound, _)) => errors::search::graph_limit_zero().bound(*bound).fail(),

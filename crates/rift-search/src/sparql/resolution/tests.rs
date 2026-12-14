@@ -226,8 +226,13 @@ fn test_exact_forms_answer_where_resolutions_agree() -> Result<(), RiftError> {
 }
 
 /// `symbols` shared IRIs, each with one candidate per member of `members` in every module.
-fn shared(symbols: usize, modules: &[&str], members: &[&str]) -> Result<GraphDataset, RiftError> {
-    let mut graph = GraphDataset::builder(GraphLimits::default());
+fn shared(
+    symbols: usize,
+    modules: &[&str],
+    members: &[&str],
+    limits: GraphLimits,
+) -> Result<GraphDataset, RiftError> {
+    let mut graph = GraphDataset::builder(limits);
     for position in 0..symbols {
         let id = format!("{PARSER}{position}");
         for (module, member) in modules
@@ -248,7 +253,7 @@ fn shared(symbols: usize, modules: &[&str], members: &[&str]) -> Result<GraphDat
 
 #[test]
 fn test_one_resolver_fact_gives_one_resolution_per_value() -> Result<(), RiftError> {
-    let dataset = shared(40, &["reader", "writer"], &["0"])?;
+    let dataset = shared(40, &["reader", "writer"], &["0"], GraphLimits::default())?;
     let found = rows(
         &dataset,
         "SELECT DISTINCT ?callee { ?caller :calls ?callee }",
@@ -259,10 +264,14 @@ fn test_one_resolver_fact_gives_one_resolution_per_value() -> Result<(), RiftErr
 
 #[test]
 fn test_resolutions_past_the_bound_refuse_the_read() -> Result<(), RiftError> {
-    let dataset = shared(7, &["reader"], &["0", "1"])?;
+    let text = "SELECT DISTINCT ?callee { ?caller :calls ?callee }";
+    let dataset = shared(7, &["reader"], &["0", "1"], GraphLimits::default())?;
     assert_eq!(
-        outcome(&dataset, "SELECT ?callee { ?caller :calls ?callee }")?,
+        outcome(&dataset, text)?,
         Err(SymbolUnavailableReason::ResultBound)
     );
+    let configured = GraphLimits::default().with_resolutions_max(128);
+    let dataset = shared(7, &["reader"], &["0", "1"], configured)?;
+    assert_eq!(rows(&dataset, text)?, [row(&[DECODE], &[])]);
     Ok(())
 }

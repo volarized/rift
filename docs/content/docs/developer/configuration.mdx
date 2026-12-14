@@ -1256,6 +1256,10 @@ An answer and each later page from its view count as a use. A later page of a re
 evaluates the query again. A new view whose own charge exceeds `retained_size` is refused with
 `read_unavailable`.
 
+A symbol with several candidates makes a graph query evaluate once per combination of them.
+`resolutions` in `[search.query]` caps those evaluations, 1 to 4096, default `64`. A query
+over more is refused with `result_bound`.
+
 
 <VersionBadge version="v0.0.25" />
 

@@ -224,7 +224,7 @@ impl GraphDataset {
         query: &GraphQuery,
         cancellation: &QueryCancellation,
     ) -> Result<Result<GraphAnswer, SymbolUnavailableReason>, RiftError> {
-        let resolutions = match Resolutions::of(self.choices()) {
+        let resolutions = match Resolutions::of(self.choices(), self.limits().resolutions_max()) {
             Ok(resolutions) => resolutions,
             Err(reason) => return Ok(Err(reason)),
         };
