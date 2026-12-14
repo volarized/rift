@@ -801,6 +801,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn flow_pages_continue_over_the_same_publication() -> TestResult {
+        let (_directory, server) = edge_server(
+            "export function leaf() { return 1; }\nexport function a() { return leaf(); }\nexport function b() { return leaf(); }\nexport function main() { a(); b(); }\n",
+        ).await?;
+        let mut params: FlowsToolParams = serde_json::from_value(json!({
+            "from": "rift://symbol/typescript/index#main", "to": "rift://symbol/typescript/index#leaf", "max_results": 32
+        }))?;
+        let Json(full) = server.read_flows(params.clone()).await?;
+        let FlowsToolResult::Flows {
+            flows: full,
+            revision,
+            next_cursor,
+            ..
+        } = full
+        else {
+            return Err("full flow set".into());
+        };
+        assert!(next_cursor.is_none());
+        assert!(u64::try_from(full.len())? < params.max_results);
+        assert!(!full.is_empty());
+        params.revision = Some(revision);
+        let mut first_cursor = None;
+        for size in [1, 2] {
+            params.max_results = size;
+            params.cursor = None;
+            let mut collected = Vec::new();
+            for _ in 0..=full.len() {
+                let Json(page) = server.read_flows(params.clone()).await?;
+                let FlowsToolResult::Flows {
+                    flows, next_cursor, ..
+                } = page
+                else {
+                    return Err("flow page continues".into());
+                };
+                assert!(u64::try_from(flows.len())? <= size);
+                assert!(flows.iter().all(|flow| !collected.contains(flow)));
+                let end = collected.len() + flows.len();
+                assert_eq!(flows, full[collected.len()..end]);
+                collected.extend(flows);
+                first_cursor = first_cursor.or_else(|| next_cursor.clone());
+                params.cursor = next_cursor;
+                if params.cursor.is_none() {
+                    break;
+                }
+            }
+            assert!(params.cursor.is_none(), "enumeration ends");
+            assert_eq!(collected, full);
+        }
+        params.cursor = Some(first_cursor.ok_or("first page has a continuation")?);
+        std::mem::swap(&mut params.from, &mut params.to);
+        let Json(refused) = server.read_flows(params).await?;
+        assert!(unavailable(&refused, SymbolUnavailableReason::Selection));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_source_endpoint_selects_only_an_exact_contribution() -> TestResult {
         let body =
             "export function leaf() { return 1; }\nexport function main() { return leaf(); }\n";

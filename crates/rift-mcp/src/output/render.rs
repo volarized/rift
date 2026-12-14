@@ -234,12 +234,17 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
                 out.raw_line(0, &format!("flows from {from} to {to}"))?;
                 out.raw_line(0, &unavailable::line(*reason))?;
             }
-            FlowsToolResult::Flows { flows, .. } => {
+            FlowsToolResult::Flows {
+                flows, next_cursor, ..
+            } => {
                 for (index, candidate) in flows.iter().enumerate() {
                     if index > 0 {
                         out.blank_line()?;
                     }
                     flow::candidate(out, index.saturating_add(1), candidate)?;
+                }
+                if let Some(cursor) = next_cursor {
+                    out.raw_line(0, &format!("next_cursor {cursor}"))?;
                 }
             }
         }

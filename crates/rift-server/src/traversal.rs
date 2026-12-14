@@ -1,4 +1,4 @@
-//! `search`'s bounded edge `traversal` lane: a reach from one seed symbol over the
+//! `search`'s edge `traversal` lane: a reach from one seed symbol over the
 //! candidate-bound occurrence claims of the snapshot and the language engine claims of the
 //! read, merged into `search`'s hit set. Extracted from `search` so that module stays below its
 //! size bound.
@@ -10,9 +10,9 @@ use rift_error::errors;
 use rift_index::{IndexedFile, OccurrenceFlowEvidence, PathMatcher, SymbolMatch, WorkspaceIndex};
 use rift_protocol::identity::{SourceAddress, SourceTarget, SymbolFqdn};
 use rift_protocol::read::{
-    Edge, EdgeKind, Extensions, GraphHop, HopDirection, MatchedField, ReadWarning,
-    SEARCH_TRAVERSAL_DEPTH_MAX, SEARCH_TRAVERSAL_DEPTH_MIN, SEARCH_TRAVERSAL_KINDS_MAX, SearchHit,
-    SearchHitTarget, SearchTraversal, SourceUnitId, SourceUnitSpan, TraversalDirection,
+    Edge, EdgeKind, Extensions, GraphHop, HopDirection, MatchedField, SEARCH_TRAVERSAL_DEPTH_MAX,
+    SEARCH_TRAVERSAL_DEPTH_MIN, SEARCH_TRAVERSAL_KINDS_MAX, SearchHit, SearchHitTarget,
+    SearchTraversal, SourceUnitId, SourceUnitSpan, TraversalDirection,
 };
 use rift_protocol::symbol_read::SymbolUnavailableReason;
 use rift_provider::traversal::{self, FlowFilter, FlowReachLimits, ReachedStep};
@@ -58,19 +58,10 @@ pub(crate) fn validate_traversal(traversal: &SearchTraversal) -> Result<(), Rift
 /// changes nothing.
 pub(crate) const TRAVERSAL_CAPABILITY: &str = "edge traversal (no language engine serves the seed)";
 
-/// Most distinct symbols one traversal may visit beyond `seed`. The reach expands claims in
-/// sorted order, so a walk that breaches this bound stops discovering new symbols and
-/// truncates the same way on every call over the same claims.
+/// Record budget of engine inventories.
 pub(crate) const TRAVERSAL_SYMBOLS_MAX: usize = 10_000;
 
-/// What one traversal lane reports beside the hits it merged: whether the reach stopped at
-/// its symbol bound.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct TraversalReport {
-    pub(crate) truncated: bool,
-}
-
-/// Fourth hit-collection lane: a bounded reach from `seed`, merged into `results` alongside
+/// Fourth hit-collection lane: a reach from `seed`, merged into `results` alongside
 /// whatever the lexical and ranked lanes already placed there. Runs after them so a symbol also
 /// reached by the walk absorbs it instead of duplicating it.
 ///
@@ -87,8 +78,8 @@ pub(crate) fn collect_traversal_hits(
     references: &EngineReferences,
     payloads: HitPayloads,
     results: &mut Vec<SearchHit>,
-) -> Result<TraversalReport, RiftError> {
-    let reached = reach_symbols(reads, seed, traversal, references, TRAVERSAL_SYMBOLS_MAX)?;
+) -> Result<(), RiftError> {
+    let reached = reach_symbols(reads, seed, traversal, references)?;
     if !reached.seeded && resolve_graph_symbol(reads.index(), seed)?.is_none() {
         return errors::server::read_not_found()
             .path(seed.as_str().to_owned())
@@ -112,9 +103,7 @@ pub(crate) fn collect_traversal_hits(
         references,
     };
     merge_walk_hits(reads, reached.discovered, merge, results)?;
-    Ok(TraversalReport {
-        truncated: reached.truncated,
-    })
+    Ok(())
 }
 
 /// The symbols one reach found from a seed, each with the hops of its shortest path.
@@ -124,8 +113,6 @@ pub(crate) struct SymbolReach {
     pub(crate) discovered: Vec<(SymbolFqdn, Vec<GraphHop>)>,
     /// Whether the seed selected an admitted candidate.
     pub(crate) seeded: bool,
-    /// Whether the symbol bound cut the reach.
-    pub(crate) truncated: bool,
 }
 
 /// Reaches the symbols within `traversal.depth` of `seed` over the candidate-bound claims of
@@ -141,7 +128,6 @@ pub(crate) fn reach_symbols(
     seed: &SymbolFqdn,
     traversal: &SearchTraversal,
     references: &EngineReferences,
-    symbols_max: usize,
 ) -> Result<SymbolReach, RiftError> {
     let (_, context) = reads.local_scope()?;
     let evidence = match OccurrenceFlowEvidence::new(reads.index(), &context) {
@@ -159,10 +145,7 @@ pub(crate) fn reach_symbols(
         kinds: traversal.kinds.iter().copied().collect(),
     };
     let depth = usize::try_from(traversal.depth).unwrap_or(usize::MAX);
-    let limits = FlowReachLimits {
-        depth_max: depth,
-        visits_max: symbols_max.saturating_add(starts.len()),
-    };
+    let limits = FlowReachLimits { depth_max: depth };
     let reach = traversal::reach(starts, &mut evidence, limits, &filter).map_err(reach_failure)?;
     if !reach.covered || !reach.stopped.is_empty() {
         rift_tracing::warn!(
@@ -195,11 +178,7 @@ pub(crate) fn reach_symbols(
             &mut discovered,
         );
     }
-    Ok(SymbolReach {
-        discovered,
-        seeded,
-        truncated: reach.bounded,
-    })
+    Ok(SymbolReach { discovered, seeded })
 }
 
 /// Adds the package declarations an engine call from the seed or a reached symbol ends at,
@@ -366,19 +345,6 @@ pub(crate) fn resolve_graph_symbol<'a>(
         .map(|matched| (matched.file, matched.symbol)))
 }
 
-/// The warning a truncated traversal walk attaches: the bound the walk hit, and the
-/// narrowing that fits a walk under it.
-pub(crate) fn traversal_truncation_warning() -> ReadWarning {
-    ReadWarning::TraversalTruncated {
-        visited: TRAVERSAL_SYMBOLS_MAX as u64,
-        detail: format!(
-            "the traversal walk stopped at its {TRAVERSAL_SYMBOLS_MAX}-symbol bound; \
-             narrow kinds, lower depth, or start from a less-connected seed to walk \
-             the rest"
-        ),
-    }
-}
-
 /// A reached symbol's `relevance` score: a closer hit (`distance` 1) scores higher than a
 /// farther one (`distance` 2, `SearchTraversal`'s own bound). Ordering by it reproduces the
 /// distance-ascending order `SearchTraversal`'s doc comment promises; a hit also matched
@@ -471,12 +437,12 @@ pub(crate) mod tests {
     use rift_protocol::configuration::HistoryConfiguration;
     use rift_protocol::read::{
         EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, HopDirection, MatchedField,
-        ReadWarning, SearchHitTarget, SearchParams, SearchTraversal, TraversalDirection,
+        SearchHitTarget, SearchParams, SearchTraversal, TraversalDirection,
     };
     use serde_json::json;
     use tempfile::TempDir;
 
-    use super::{Edge, EngineReferences, GraphHop, SymbolFqdn, TRAVERSAL_SYMBOLS_MAX};
+    use super::{Edge, EngineReferences, GraphHop, SymbolFqdn};
     use crate::read::ReadService;
     use crate::search::StoreAnswer;
 
@@ -495,19 +461,6 @@ pub(crate) mod tests {
         .expect("fixture identity")
         .as_str()
         .to_owned()
-    }
-
-    #[test]
-    fn traversal_truncation_warning_names_the_bound_it_hit() {
-        let warning = super::traversal_truncation_warning();
-        let ReadWarning::TraversalTruncated { visited, detail } = warning else {
-            panic!("expected the traversal truncation variant: {warning:?}");
-        };
-        assert_eq!(visited, TRAVERSAL_SYMBOLS_MAX as u64);
-        assert!(
-            detail.contains(&TRAVERSAL_SYMBOLS_MAX.to_string()),
-            "the detail names the bound: {detail}"
-        );
     }
 
     // -- End-to-end `ReadService::search_with_references` coverage: capability refusal,
@@ -947,13 +900,8 @@ pub(crate) mod tests {
                 depth: 1,
                 to: None,
             };
-            let indexed = super::reach_symbols(
-                &service,
-                seed,
-                &traversal,
-                &EngineReferences::default(),
-                TRAVERSAL_SYMBOLS_MAX,
-            )?;
+            let indexed =
+                super::reach_symbols(&service, seed, &traversal, &EngineReferences::default())?;
             let [(found, path)] = indexed.discovered.as_slice() else {
                 return Err(format!("{direction:?}: one reached symbol expected").into());
             };
@@ -973,13 +921,7 @@ pub(crate) mod tests {
                 caller.clone(),
                 vec![confirmed],
             )]));
-            let joined = super::reach_symbols(
-                &service,
-                seed,
-                &traversal,
-                &references,
-                TRAVERSAL_SYMBOLS_MAX,
-            )?;
+            let joined = super::reach_symbols(&service, seed, &traversal, &references)?;
             let [(found, path)] = joined.discovered.as_slice() else {
                 return Err(format!("{direction:?}: one joined symbol expected").into());
             };

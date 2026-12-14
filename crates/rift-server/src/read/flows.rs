@@ -7,16 +7,12 @@ use rift_index::OccurrenceFlowEvidence;
 use rift_protocol::{
     context::LocalContext,
     mcp_edges::CandidateEdge,
-    mcp_flows::{
-        CandidateFlow, CandidateFlowStep, FLOW_STEPS_MAX, FlowEndpoint, FlowsToolParams,
-        FlowsToolResult,
-    },
+    mcp_flows::{CandidateFlow, CandidateFlowStep, FlowEndpoint, FlowsToolParams, FlowsToolResult},
     read::ReadWarning,
     symbol_read::{SymbolBinding, SymbolCandidatesParams, SymbolUnavailableReason},
 };
 use rift_provider::traversal::{
-    self, FLOW_PATH_EXTENSIONS_MAX, FLOW_VISITS_MAX, FlowEnd, FlowVisit, FlowWalk, FlowWalkLimits,
-    StoppedOccurrence, WalkStep,
+    self, FlowEnd, FlowVisit, FlowWalk, FlowWalkLimits, StoppedOccurrence, WalkStep,
 };
 
 use super::ReadService;
@@ -56,13 +52,23 @@ impl ReadService {
             Ok(evidence) => evidence,
             Err(reason) => return unavailable(reason),
         };
-        let walked = match walk_endpoints(&mut evidence, request) {
+        let mut walked = match walk_endpoints(&mut evidence, request, &served) {
             Ok(walked) => walked,
             Err(reason) => return unavailable(reason),
         };
+        walked.next_cursor = walked
+            .next_cursor
+            .map(|cursor| serde_json::to_string(&(&served, &request.from, &request.to, cursor)))
+            .transpose()
+            .map_err(|error| {
+                rift_error::errors::server::read_task()
+                    .operation("flow cursor")
+                    .detail(error.to_string())
+                    .error()
+            })?;
         let warnings = walk_warnings(&walked);
         let unresolved = walked.stopped.iter().flat_map(unresolved_edges).collect();
-        if walked.flows.is_empty() {
+        if walked.flows.is_empty() && request.cursor.is_none() {
             return Ok(FlowsToolResult::Unavailable {
                 from: request.from.clone(),
                 to: request.to.clone(),
@@ -87,6 +93,7 @@ impl ReadService {
             to: request.to.clone(),
             revision: served,
             flows,
+            next_cursor: walked.next_cursor,
             unresolved,
             warnings,
         })
@@ -97,6 +104,7 @@ impl ReadService {
 fn walk_endpoints(
     evidence: &mut OccurrenceFlowEvidence<'_>,
     request: &FlowsToolParams,
+    revision: &rift_protocol::revision::Revision,
 ) -> Result<FlowWalk, SymbolUnavailableReason> {
     let starts = endpoint_visits(evidence, &request.from, request)?;
     let ends = endpoint_visits(evidence, &request.to, request)?;
@@ -108,11 +116,25 @@ fn walk_endpoints(
             .and(ends.first())
             .and_then(|visit| visit.scope.clone().or_else(|| visit.source.clone())),
     };
+    let continuation = request
+        .cursor
+        .as_ref()
+        .map(|cursor| {
+            let (served, from, to, state): (
+                rift_protocol::revision::Revision,
+                FlowEndpoint,
+                FlowEndpoint,
+                String,
+            ) = serde_json::from_str(cursor).map_err(|_| SymbolUnavailableReason::Selection)?;
+            if served != *revision || from != request.from || to != request.to {
+                return Err(SymbolUnavailableReason::Selection);
+            }
+            Ok(state)
+        })
+        .transpose()?;
     let limits = FlowWalkLimits {
-        steps_max: usize::try_from(FLOW_STEPS_MAX).unwrap_or(usize::MAX),
         flows_max: usize::try_from(request.max_results).unwrap_or(usize::MAX),
-        visits_max: FLOW_VISITS_MAX,
-        extensions_max: FLOW_PATH_EXTENSIONS_MAX,
+        cursor: continuation.as_deref(),
     };
     traversal::walk(
         starts,
@@ -176,7 +198,7 @@ fn flow_step(evidence: &OccurrenceFlowEvidence<'_>, step: &WalkStep) -> Candidat
     }
 }
 
-/// Operator warnings for a walk that a coverage gap, bound or stopped branch interrupted.
+/// Operator warnings for a walk that a coverage gap or stopped branch interrupted.
 fn walk_warnings(walked: &FlowWalk) -> Vec<ReadWarning> {
     let mut warnings = Vec::new();
     if !walked.covered || !walked.stopped.is_empty() {
@@ -186,12 +208,6 @@ fn walk_warnings(walked: &FlowWalk) -> Vec<ReadWarning> {
                 "the flow walk met uncovered uses or {} stopped branches",
                 walked.stopped.len()
             ),
-        });
-    }
-    if walked.bounded {
-        warnings.push(ReadWarning::TraversalTruncated {
-            visited: u64::try_from(walked.visited).unwrap_or(u64::MAX),
-            detail: "the flow walk reached its visit, step or extension bound".to_owned(),
         });
     }
     warnings

@@ -13,8 +13,6 @@ use crate::symbol_read::{SymbolBinding, SymbolUnavailableReason};
 pub const FLOWS_MAX_RESULTS: u64 = 32;
 /// Flows one answer lists when the request names no `max_results`.
 pub const FLOWS_MAX_RESULTS_DEFAULT: u64 = 5;
-/// Most steps one flow lists: the call hops a flow walk follows, plus its first symbol.
-pub const FLOW_STEPS_MAX: u64 = 9;
 
 /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -87,6 +85,9 @@ pub struct FlowsToolParams {
     #[serde(default = "default_max_results")]
     #[schemars(range(min = 1_u64, max = FLOWS_MAX_RESULTS))]
     pub max_results: u64,
+    /// Opaque continuation from the preceding page with the same endpoints and revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 /// One step of a candidate flow: the symbol it reaches and the exact kind that reached it.
@@ -111,7 +112,7 @@ pub struct CandidateFlowStep {
 #[serde(deny_unknown_fields)]
 pub struct CandidateFlow {
     /// Steps in order: the start first, the end last.
-    #[schemars(length(min = 2, max = FLOW_STEPS_MAX))]
+    #[schemars(length(min = 2))]
     pub steps: Vec<CandidateFlowStep>,
 }
 
@@ -166,8 +167,12 @@ pub enum FlowsToolResult {
         /// Publication the walk read.
         revision: Revision,
         /// Distinct flows, shortest first.
-        #[schemars(length(min = 1, max = FLOWS_MAX_RESULTS))]
+        #[schemars(length(max = FLOWS_MAX_RESULTS))]
         flows: Vec<CandidateFlow>,
+        /// Opaque continuation for the next page. Absence means enumeration ended.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+
         /// Competing claims where a branch stopped, one edge per claim.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         unresolved: Vec<CandidateEdge>,
@@ -239,11 +244,8 @@ impl FlowsToolResult {
         let Self::Flows { flows, .. } = self else {
             return echoed;
         };
-        if flows.is_empty() {
-            return false;
-        }
         let steps = |flow: &CandidateFlow| {
-            u64::try_from(flow.steps.len()).is_ok_and(|steps| (2..=FLOW_STEPS_MAX).contains(&steps))
+            u64::try_from(flow.steps.len()).is_ok_and(|steps| steps >= 2)
                 && flow
                     .steps
                     .iter()
@@ -294,7 +296,7 @@ fn default_max_results() -> u64 {
 #[serde(deny_unknown_fields)]
 pub struct Flow {
     /// The steps of the path in call order: `from` first, `to` last, each calling the next.
-    #[schemars(length(min = 2, max = FLOW_STEPS_MAX))]
+    #[schemars(length(min = 2))]
     pub steps: Vec<FlowStep>,
 }
 
@@ -354,8 +356,7 @@ impl FlowsResult {
                         .iter()
                         .enumerate()
                         .all(|(index, step)| step.kind.is_some() == (index > 0))
-                    && u64::try_from(flow.steps.len())
-                        .is_ok_and(|steps| (2..=FLOW_STEPS_MAX).contains(&steps))
+                    && u64::try_from(flow.steps.len()).is_ok_and(|steps| steps >= 2)
             })
             && self.flows.windows(2).all(|pair| {
                 (pair[0].steps.len(), &pair[0].steps) < (pair[1].steps.len(), &pair[1].steps)

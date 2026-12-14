@@ -2975,8 +2975,6 @@ pub struct ReadWarning {
     /// Providers whose Contribution carries a differing value for at least one
     /// presentation field, sorted and deduplicated.
     pub providers: Option<Vec<String>>,
-    /// Symbols the walk visited before it stopped, equal to the bound it hit.
-    pub visited: Option<u64>,
     /// The requested kinds no lane populates, in the request's own order,
     /// deduplicated. Absent when every requested kind has a lane.
     pub kinds: Option<Vec<EdgeKind>>,

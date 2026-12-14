@@ -20,14 +20,6 @@ use rift_protocol::{
     symbol_read::SymbolUnavailableReason,
 };
 
-/// Most visits one walk reads claims for. Reaching it leaves the walk incomplete.
-pub const FLOW_VISITS_MAX: usize = 4096;
-/// Most partial paths one walk extends while it lists flows. Reaching it leaves the walk
-/// incomplete.
-pub const FLOW_PATH_EXTENSIONS_MAX: usize = 65_536;
-/// Most stopped occurrences one walk returns. Further stops still leave the walk incomplete.
-pub const FLOW_UNRESOLVED_MAX: usize = 64;
-
 /// One place a flow stands: a candidate, an exact contribution, and a callable scope.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlowVisit {
@@ -174,17 +166,13 @@ impl FlowEnd {
     }
 }
 
-/// Bounds of one walk.
+/// Page of a flow walk.
 #[derive(Clone, Copy, Debug)]
-pub struct FlowWalkLimits {
-    /// Most steps in one flow, the first step included.
-    pub steps_max: usize,
-    /// Most flows listed.
+pub struct FlowWalkLimits<'cursor> {
+    /// Flows to show on this page.
     pub flows_max: usize,
-    /// Most visits whose claims the walk reads.
-    pub visits_max: usize,
-    /// Most partial paths extended while listing flows.
-    pub extensions_max: usize,
+    /// Opaque continuation from the preceding page of the same publication and endpoints.
+    pub cursor: Option<&'cursor str>,
 }
 
 /// One step of a walked flow: where it stands and the exact kind of the claim that reached it.
@@ -210,22 +198,22 @@ pub struct StoppedOccurrence {
 pub struct FlowWalk {
     /// Distinct flows, shortest first, then in step order of their visits.
     pub flows: Vec<Vec<WalkStep>>,
-    /// Stopped branches, at most [`FLOW_UNRESOLVED_MAX`].
+    /// Stopped branches, with every competing claim.
     pub stopped: Vec<StoppedOccurrence>,
     /// Whether the evidence of every read visit covered each use inside it.
     pub covered: bool,
-    /// Whether a visit, step or extension bound cut a path the answer would list.
-    pub bounded: bool,
+    /// Continuation of the lazy path enumeration.
+    pub next_cursor: Option<String>,
     /// Visits whose claims the walk read.
     pub visited: usize,
 }
 
 impl FlowWalk {
-    /// Whether a coverage gap, bound or stopped branch can change `flows`. A walk that is not
+    /// Whether a coverage gap or stopped branch can change `flows`. A walk that is not
     /// interrupted and found no flow proves that no flow exists.
     #[must_use]
     pub fn is_interrupted(&self) -> bool {
-        !self.covered || self.bounded || !self.stopped.is_empty()
+        !self.covered || !self.stopped.is_empty()
     }
 }
 
@@ -249,21 +237,18 @@ struct Reach {
     index: BTreeMap<VisitKey, usize>,
     stopped: Vec<StoppedOccurrence>,
     covered: bool,
-    bounded: bool,
 }
 
 impl Reach {
     /// A reach holding the distinct `starts`, and their node indices in order.
-    fn from_starts(starts: Vec<FlowVisit>, visits_max: usize) -> (Self, Vec<usize>) {
+    fn from_starts(starts: Vec<FlowVisit>) -> (Self, Vec<usize>) {
         let mut reach = Self {
             covered: true,
             ..Self::default()
         };
         let mut origins = Vec::new();
         for start in starts {
-            if let Some(index) = reach.node(start, visits_max) {
-                origins.push(index);
-            }
+            origins.push(reach.node(start));
         }
         origins.sort_unstable();
         origins.dedup();
@@ -276,28 +261,23 @@ impl Reach {
         index: usize,
         evidence: &mut impl FlowEvidence,
         filter: &FlowFilter,
-        visits_max: usize,
     ) -> Result<(), SymbolUnavailableReason> {
         let visit = self.nodes[index].visit.clone();
         let claims = evidence.claims(&visit, filter.direction)?;
         self.covered &= claims.complete;
         let hops = match filter.direction {
-            TraversalDirection::Out => hops(&visit, claims, filter, self, visits_max),
-            TraversalDirection::In => callers(&visit, claims, filter, self, visits_max),
+            TraversalDirection::Out => hops(&visit, claims, filter, self),
+            TraversalDirection::In => callers(&visit, claims, filter, self),
         };
         self.nodes[index].hops = hops;
         Ok(())
     }
 
-    /// The node of `visit`, added when new. `None` when the visit bound is spent.
-    fn node(&mut self, visit: FlowVisit, visits_max: usize) -> Option<usize> {
+    /// The node of `visit`, added when new.
+    fn node(&mut self, visit: FlowVisit) -> usize {
         let key = visit.key();
         if let Some(index) = self.index.get(&key) {
-            return Some(*index);
-        }
-        if self.nodes.len() >= visits_max {
-            self.bounded = true;
-            return None;
+            return *index;
         }
         let index = self.nodes.len();
         self.nodes.push(Node {
@@ -305,19 +285,15 @@ impl Reach {
             hops: Vec::new(),
         });
         self.index.insert(key, index);
-        Some(index)
+        index
     }
 
-    /// Keeps a stopped branch. Past [`FLOW_UNRESOLVED_MAX`] the branch only clears coverage.
+    /// Keeps every claim of a stopped branch.
     fn stop(&mut self, visit: &FlowVisit, claims: Vec<StoredOccurrence>) {
-        if self.stopped.len() >= FLOW_UNRESOLVED_MAX {
-            self.covered = false;
-        } else {
-            self.stopped.push(StoppedOccurrence {
-                visit: visit.clone(),
-                claims,
-            });
-        }
+        self.stopped.push(StoppedOccurrence {
+            visit: visit.clone(),
+            claims,
+        });
     }
 }
 
@@ -334,26 +310,32 @@ pub fn walk(
     starts: Vec<FlowVisit>,
     end: &FlowEnd,
     evidence: &mut impl FlowEvidence,
-    limits: FlowWalkLimits,
+    limits: FlowWalkLimits<'_>,
     filter: &FlowFilter,
 ) -> Result<FlowWalk, SymbolUnavailableReason> {
-    let (mut reach, origins) = Reach::from_starts(starts, limits.visits_max);
+    let (mut reach, mut origins) = Reach::from_starts(starts);
     let mut queue = origins.iter().copied().collect::<VecDeque<_>>();
     let mut read = BTreeSet::new();
     while let Some(index) = queue.pop_front() {
         if !read.insert(index) {
             continue;
         }
-        reach.expand(index, evidence, filter, limits.visits_max)?;
+        reach.expand(index, evidence, filter)?;
         queue.extend(reach.nodes[index].hops.iter().map(|hop| hop.to));
     }
-    let (flows, listed) = list_flows(&reach, &origins, end, limits);
+    for index in 0..reach.nodes.len() {
+        let mut hops = std::mem::take(&mut reach.nodes[index].hops);
+        hops.sort_by_key(|hop| (reach.nodes[hop.to].visit.key(), hop.kind.clone()));
+        reach.nodes[index].hops = hops;
+    }
+    origins.sort_by_key(|origin| reach.nodes[*origin].visit.key());
+    let (flows, next_cursor) = list_flows(&reach, &origins, end, limits)?;
     Ok(FlowWalk {
         flows,
         visited: read.len(),
         stopped: reach.stopped,
         covered: reach.covered,
-        bounded: reach.bounded || !listed,
+        next_cursor,
     })
 }
 
@@ -362,8 +344,6 @@ pub fn walk(
 pub struct FlowReachLimits {
     /// Most hops from a start to a reported visit.
     pub depth_max: usize,
-    /// Most visits the reach holds.
-    pub visits_max: usize,
 }
 
 /// One hop of a reached path: the visits it joins in walk order, and the admitted claims it
@@ -395,12 +375,10 @@ pub struct ReachedVisit {
 pub struct FlowReach {
     /// Reached visits other than the starts, nearest first, then in discovery order.
     pub reached: Vec<ReachedVisit>,
-    /// Stopped branches, at most [`FLOW_UNRESOLVED_MAX`].
+    /// Stopped branches, with every competing claim.
     pub stopped: Vec<StoppedOccurrence>,
     /// Whether the evidence of every read visit covered each use in its direction.
     pub covered: bool,
-    /// Whether the visit bound cut the reach.
-    pub bounded: bool,
     /// Visits whose claims the reach read.
     pub visited: usize,
 }
@@ -417,7 +395,7 @@ pub fn reach(
     limits: FlowReachLimits,
     filter: &FlowFilter,
 ) -> Result<FlowReach, SymbolUnavailableReason> {
-    let (mut reach, origins) = Reach::from_starts(starts, limits.visits_max);
+    let (mut reach, origins) = Reach::from_starts(starts);
     let mut depths = origins
         .iter()
         .map(|origin| (*origin, 0))
@@ -432,7 +410,7 @@ pub fn reach(
     let mut visited = 0;
     while let Some(index) = queue.pop_front() {
         visited += 1;
-        reach.expand(index, evidence, filter, limits.visits_max)?;
+        reach.expand(index, evidence, filter)?;
         let next = depths[&index] + 1;
         for (position, hop) in reach.nodes[index].hops.iter().enumerate() {
             if depths.contains_key(&hop.to) {
@@ -457,7 +435,6 @@ pub fn reach(
         reached,
         stopped: reach.stopped,
         covered: reach.covered,
-        bounded: reach.bounded,
         visited,
     })
 }
@@ -518,7 +495,6 @@ fn hops(
     claims: VisitClaims,
     filter: &FlowFilter,
     reach: &mut Reach,
-    visits_max: usize,
 ) -> Vec<Hop> {
     let VisitClaims {
         records, scopes, ..
@@ -540,13 +516,12 @@ fn hops(
                         })
                         .cloned()
                         .collect();
-                    if let Some(to) = reach.node(target, visits_max) {
-                        hops.push(Hop {
-                            kind,
-                            to,
-                            claims: establishing,
-                        });
-                    }
+                    let to = reach.node(target);
+                    hops.push(Hop {
+                        kind,
+                        to,
+                        claims: establishing,
+                    });
                 }
             }
             None => reach.stop(visit, claims),
@@ -562,7 +537,6 @@ fn callers(
     claims: VisitClaims,
     filter: &FlowFilter,
     reach: &mut Reach,
-    visits_max: usize,
 ) -> Vec<Hop> {
     let VisitClaims {
         records, scopes, ..
@@ -601,13 +575,12 @@ fn callers(
                 source: Some(owner.source.clone()),
                 scope,
             };
-            if let Some(from) = reach.node(caller, visits_max) {
-                hops.push(Hop {
-                    kind: record.kind.clone(),
-                    to: from,
-                    claims: vec![record.clone()],
-                });
-            }
+            let to = reach.node(caller);
+            hops.push(Hop {
+                kind: record.kind.clone(),
+                to,
+                claims: vec![record.clone()],
+            });
         }
     }
     sorted(hops)
@@ -742,115 +715,92 @@ struct Partial {
     kinds: Vec<ExactKind>,
 }
 
-/// Ordering key of one flow within its length: its visits and kinds in step order.
-type StepOrder = Vec<(VisitKey, Option<ExactKind>)>;
-
-/// Lists simple flows from `origins` to accepted visits, shortest first. The flag reports
-/// whether no step or extension bound cut a flow the answer would list.
+/// Enumerates one page, shortest first, keeping only the current path and its continuation.
 fn list_flows(
     reach: &Reach,
     origins: &[usize],
     end: &FlowEnd,
-    limits: FlowWalkLimits,
-) -> (Vec<Vec<WalkStep>>, bool) {
-    let mut listing = Listing {
-        reach,
-        end,
-        limits,
-        reaching: reaching_end(reach, end),
-        extensions: 0,
-        cut: false,
+    limits: FlowWalkLimits<'_>,
+) -> Result<(Vec<Vec<WalkStep>>, Option<String>), SymbolUnavailableReason> {
+    if limits.flows_max == 0 {
+        return Err(SymbolUnavailableReason::Selection);
+    }
+    let mut state = match limits.cursor {
+        Some(cursor) => cursor
+            .split('.')
+            .map(|part| usize::from_str_radix(part, 16))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| SymbolUnavailableReason::Selection)?,
+        None => vec![2, 0, 0],
     };
-    let mut layer = origins
-        .iter()
-        .filter(|origin| listing.reaching.contains(origin))
-        .map(|origin| Partial {
-            nodes: vec![*origin],
-            kinds: Vec::new(),
-        })
-        .collect::<Vec<_>>();
+    if state.len() < 3
+        || state.len() > reach.nodes.len() + 3
+        || state[0] < 2
+        || state[0] > reach.nodes.len() + 1
+    {
+        return Err(SymbolUnavailableReason::Selection);
+    }
+    let reaching = reaching_end(reach, end);
     let mut flows = Vec::new();
-    while !layer.is_empty() && flows.len() < limits.flows_max {
-        let mut found = BTreeMap::new();
-        let mut next = Vec::new();
-        let room = limits.flows_max - flows.len();
-        for partial in &layer {
-            listing.extend(partial, room, &mut found, &mut next);
-        }
-        flows.extend(
-            found
-                .into_values()
-                .map(|partial: Partial| partial.steps(reach)),
-        );
-        layer = next;
+    if reaching.is_empty() {
+        return Ok((flows, None));
     }
-    let listed = flows.len() >= limits.flows_max || !listing.cut;
-    (flows, listed)
-}
-
-/// State of one flow listing: the reach it reads, its bounds, and whether a bound cut a path.
-struct Listing<'walk> {
-    reach: &'walk Reach,
-    end: &'walk FlowEnd,
-    limits: FlowWalkLimits,
-    reaching: BTreeSet<usize>,
-    extensions: usize,
-    cut: bool,
-}
-
-impl Listing<'_> {
-    /// Extends `partial` by each hop of its last visit. An accepted visit ends a flow kept in
-    /// `found`, which holds at most `room` flows, the first in step order. An open visit that
-    /// can still reach the end continues in `next`. Every extension counts toward the bound.
-    fn extend(
-        &mut self,
-        partial: &Partial,
-        room: usize,
-        found: &mut BTreeMap<StepOrder, Partial>,
-        next: &mut Vec<Partial>,
-    ) {
-        let last = partial.nodes[partial.nodes.len() - 1];
-        for hop in &self.reach.nodes[last].hops {
-            let accepted = self.end.accepts(&self.reach.nodes[hop.to].visit);
-            let open = self.reaching.contains(&hop.to) && !partial.nodes.contains(&hop.to);
-            if !accepted && !open {
-                continue;
+    while state[0] <= reach.nodes.len() + 1 {
+        if state[1] >= origins.len() {
+            state = vec![state[0] + 1, 0, 0];
+            continue;
+        }
+        let mut partial = Partial {
+            nodes: vec![origins[state[1]]],
+            kinds: Vec::new(),
+        };
+        for choice in &state[2..state.len() - 1] {
+            let node = *partial
+                .nodes
+                .last()
+                .ok_or(SymbolUnavailableReason::Selection)?;
+            let hop = choice
+                .checked_sub(1)
+                .and_then(|index| reach.nodes[node].hops.get(index))
+                .ok_or(SymbolUnavailableReason::Selection)?;
+            partial = partial.extended(hop);
+        }
+        let node = partial.nodes[partial.nodes.len() - 1];
+        let next = state.len() - 1;
+        let Some(hop) = reach.nodes[node].hops.get(state[next]) else {
+            state.pop();
+            if state.len() == 2 {
+                state[1] += 1;
+                state.push(0);
             }
-            if self.extensions >= self.limits.extensions_max
-                || (!accepted && partial.nodes.len() + 1 >= self.limits.steps_max)
-            {
-                self.cut = true;
-                continue;
+            continue;
+        };
+        state[next] += 1;
+        let accepted = end.accepts(&reach.nodes[hop.to].visit);
+        if accepted && partial.nodes.len() + 1 == state[0] {
+            flows.push(partial.extended(hop).steps(reach));
+            if flows.len() == limits.flows_max {
+                let cursor = state
+                    .iter()
+                    .map(|value| format!("{value:x}"))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                return Ok((flows, Some(cursor)));
             }
-            self.extensions += 1;
-            let extended = partial.extended(hop);
-            if accepted {
-                found.insert(extended.order(self.reach), extended);
-                if found.len() > room {
-                    found.pop_last();
-                }
-            } else {
-                next.push(extended);
-            }
+        } else if !accepted
+            && partial.nodes.len() + 1 < state[0]
+            && reaching
+                .get(&hop.to)
+                .is_some_and(|distance| partial.nodes.len() + 1 + distance <= state[0])
+            && !partial.nodes.contains(&hop.to)
+        {
+            state.push(0);
         }
     }
+    Ok((flows, None))
 }
 
 impl Partial {
-    fn order(&self, reach: &Reach) -> StepOrder {
-        self.nodes
-            .iter()
-            .enumerate()
-            .map(|(position, node)| {
-                let kind = position
-                    .checked_sub(1)
-                    .and_then(|previous| self.kinds.get(previous))
-                    .cloned();
-                (reach.nodes[*node].visit.key(), kind)
-            })
-            .collect()
-    }
-
     fn extended(&self, hop: &Hop) -> Self {
         let mut extended = self.clone();
         extended.nodes.push(hop.to);
@@ -874,25 +824,33 @@ impl Partial {
 }
 
 /// Nodes with a path to a visit `end` accepts, the accepted ones included.
-fn reaching_end(reach: &Reach, end: &FlowEnd) -> BTreeSet<usize> {
+fn reaching_end(reach: &Reach, end: &FlowEnd) -> BTreeMap<usize, usize> {
     let mut callers = BTreeMap::<usize, Vec<usize>>::new();
     for (index, node) in reach.nodes.iter().enumerate() {
         for hop in &node.hops {
             callers.entry(hop.to).or_default().push(index);
         }
     }
-    let mut reaching = BTreeSet::new();
+    let mut reaching = BTreeMap::new();
     let mut queue = reach
         .nodes
         .iter()
         .enumerate()
         .filter(|(_, node)| end.accepts(&node.visit))
-        .map(|(index, _)| index)
+        .map(|(index, _)| (index, 0))
         .collect::<VecDeque<_>>();
-    while let Some(index) = queue.pop_front() {
-        if reaching.insert(index) {
-            queue.extend(callers.get(&index).into_iter().flatten().copied());
+    while let Some((index, distance)) = queue.pop_front() {
+        if reaching.contains_key(&index) {
+            continue;
         }
+        reaching.insert(index, distance);
+        queue.extend(
+            callers
+                .get(&index)
+                .into_iter()
+                .flatten()
+                .map(|caller| (*caller, distance + 1)),
+        );
     }
     reaching
 }

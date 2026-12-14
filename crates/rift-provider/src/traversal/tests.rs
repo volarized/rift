@@ -15,11 +15,9 @@ use super::{
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-const LIMITS: FlowWalkLimits = FlowWalkLimits {
-    steps_max: 9,
+const LIMITS: FlowWalkLimits<'static> = FlowWalkLimits {
     flows_max: 8,
-    visits_max: 64,
-    extensions_max: 1024,
+    cursor: None,
 };
 
 fn source(path: &str, start: u64, end: u64) -> Result<SourceAddress, rift_error::RiftError> {
@@ -177,7 +175,7 @@ fn run(
     claims: &mut Claims,
     from: &FlowVisit,
     to: &FlowEnd,
-    limits: FlowWalkLimits,
+    limits: FlowWalkLimits<'_>,
 ) -> Result<FlowWalk, String> {
     walk_with(claims, from, to, limits, &FlowFilter::outgoing())
 }
@@ -186,7 +184,7 @@ fn walk_with(
     claims: &mut Claims,
     from: &FlowVisit,
     to: &FlowEnd,
-    limits: FlowWalkLimits,
+    limits: FlowWalkLimits<'_>,
     filter: &FlowFilter,
 ) -> Result<FlowWalk, String> {
     walk(vec![from.clone()], to, claims, limits, filter).map_err(|reason| format!("{reason:?}"))
@@ -311,10 +309,7 @@ fn a_specific_relation_subsumes_a_reference_to_its_target_at_one_occurrence() ->
     let reached = reach(
         vec![button.clone()],
         &mut joined,
-        FlowReachLimits {
-            depth_max: 1,
-            visits_max: 8,
-        },
+        FlowReachLimits { depth_max: 1 },
         &FlowFilter::outgoing(),
     )
     .map_err(|reason| format!("{reason:?}"))?;
@@ -681,9 +676,9 @@ fn syntax_establishes_structural_relations_but_no_invocation() -> TestResult {
 }
 
 #[test]
-fn accepted_hops_count_toward_the_extension_bound() -> TestResult {
+fn pages_continue_without_losing_or_repeating_flows() -> TestResult {
     let caller = visit("main", "src/main.ts", 0, 1000)?;
-    let ends = (0..20_u64)
+    let ends = (0..4_u64)
         .map(|index| {
             visit(
                 &format!("end{index}"),
@@ -715,14 +710,21 @@ fn accepted_hops_count_toward_the_extension_bound() -> TestResult {
         symbols(&first),
         vec![vec!["main".to_owned(), "end0".to_owned()]]
     );
-    assert!(!first.bounded, "the one requested flow was listed");
-    let bounded = FlowWalkLimits {
-        extensions_max: 5,
-        ..LIMITS
-    };
-    let cut = run(&mut claims, &caller, &every, bounded)?;
-    assert_eq!(cut.flows.len(), 5);
-    assert!(cut.bounded, "terminal extensions spend the bound");
+
+    let cursor = first.next_cursor.as_deref().ok_or("next page")?;
+    let second = run(
+        &mut claims,
+        &caller,
+        &every,
+        FlowWalkLimits {
+            cursor: Some(cursor),
+            ..LIMITS
+        },
+    )?;
+    assert_ne!(first.flows[0], second.flows[0]);
+    let full = run(&mut claims, &caller, &every, LIMITS)?;
+    assert_eq!([first.flows, second.flows].concat(), full.flows);
+    assert!(second.next_cursor.is_none());
     Ok(())
 }
 
@@ -837,7 +839,7 @@ fn an_uncovered_visit_interrupts_an_empty_walk() -> TestResult {
 }
 
 #[test]
-fn a_spent_visit_bound_interrupts_the_walk() -> TestResult {
+fn a_walk_keeps_the_full_chain() -> TestResult {
     let chain = [
         visit("a", "src/chain.ts", 0, 50)?,
         visit("b", "src/chain.ts", 100, 150)?,
@@ -857,26 +859,7 @@ fn a_spent_visit_bound_interrupts_the_walk() -> TestResult {
     let full = run(&mut claims, &chain[0], &to_last, LIMITS)?;
     assert_eq!(full.flows.len(), 1);
     assert!(!full.is_interrupted());
-    let visits = FlowWalkLimits {
-        visits_max: 2,
-        ..LIMITS
-    };
-    let interrupted = run(&mut claims, &chain[0], &to_last, visits)?;
-    assert!(interrupted.flows.is_empty());
-    assert!(
-        interrupted.is_interrupted(),
-        "an interrupted walk proves nothing"
-    );
-    let steps = FlowWalkLimits {
-        steps_max: 3,
-        ..LIMITS
-    };
-    let cut = run(&mut claims, &chain[0], &to_last, steps)?;
-    assert!(cut.flows.is_empty());
-    assert!(
-        cut.is_interrupted(),
-        "a step bound that cut a path interrupts the walk"
-    );
+    assert_eq!(symbols(&full), vec![vec!["a", "b", "c", "d"]]);
     Ok(())
 }
 
@@ -913,10 +896,7 @@ fn a_reach_keeps_each_visit_once_at_its_shortest_path_within_the_depth() -> Test
         ],
         ..Claims::default()
     };
-    let limits = FlowReachLimits {
-        depth_max: 1,
-        visits_max: 64,
-    };
+    let limits = FlowReachLimits { depth_max: 1 };
     let near = reach(
         vec![button.clone()],
         &mut claims,
@@ -945,10 +925,7 @@ fn a_reach_keeps_each_visit_once_at_its_shortest_path_within_the_depth() -> Test
     let far = reach(
         vec![button],
         &mut claims,
-        FlowReachLimits {
-            depth_max: 2,
-            ..limits
-        },
+        FlowReachLimits { depth_max: 2 },
         &FlowFilter::outgoing(),
     )
     .map_err(|reason| format!("{reason:?}"))?;
@@ -963,14 +940,71 @@ fn a_reach_keeps_each_visit_once_at_its_shortest_path_within_the_depth() -> Test
     let none = reach(
         vec![label],
         &mut claims,
-        FlowReachLimits {
-            depth_max: 0,
-            ..limits
-        },
+        FlowReachLimits { depth_max: 0 },
         &incoming(),
     )
     .map_err(|reason| format!("{reason:?}"))?;
     assert!(none.reached.is_empty());
     assert_eq!(none.visited, 0);
+    Ok(())
+}
+
+#[test]
+fn a_page_walks_a_long_branching_graph_without_listing_every_path() -> TestResult {
+    let caller = visit("main", "src/main.ts", 0, 100)?;
+    let leaf = visit("leaf", "src/leaf.ts", 0, 100)?;
+    let mut previous = vec![caller.clone()];
+    let mut records = Vec::new();
+    for layer in 0..20 {
+        let next = (0..2)
+            .map(|side| {
+                visit(
+                    &format!("layer{layer}_{side}"),
+                    &format!("src/layer{layer}_{side}.ts"),
+                    0,
+                    100,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for from in &previous {
+            for (position, to) in next.iter().enumerate() {
+                let offset = u64::try_from(position)? * 10;
+                records.push(call(from, (offset, offset + 5), to)?);
+            }
+        }
+        previous = next;
+    }
+    for from in previous {
+        records.push(call(&from, (0, 5), &leaf)?);
+    }
+    let mut claims = Claims {
+        records,
+        ..Claims::default()
+    };
+    let page = run(
+        &mut claims,
+        &caller,
+        &end(&[&leaf]),
+        FlowWalkLimits {
+            flows_max: 1,
+            cursor: None,
+        },
+    )?;
+    assert_eq!(page.flows.len(), 1);
+    assert_eq!(page.flows[0].len(), 22);
+    assert!(page.next_cursor.is_some());
+    for cursor in ["invalid", "1.0.0", "2.0.0.0", "ffffffffffffffff.0.0"] {
+        let result = walk(
+            vec![caller.clone()],
+            &end(&[&leaf]),
+            &mut claims,
+            FlowWalkLimits {
+                flows_max: 1,
+                cursor: Some(cursor),
+            },
+            &FlowFilter::outgoing(),
+        );
+        assert_eq!(result, Err(SymbolUnavailableReason::Selection));
+    }
     Ok(())
 }

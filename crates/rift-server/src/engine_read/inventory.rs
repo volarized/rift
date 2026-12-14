@@ -530,8 +530,7 @@ async fn read_positions(
         .flat_map(|(_, locations)| locations.iter().cloned())
         .collect();
     report.reference_definitions =
-        super::reference_definitions(session, &locations, (maximum, report.remaining), sources)
-            .await?;
+        super::reference_definitions(session, &locations, maximum, sources).await?;
     report.charge(report.reference_definitions.values().map(Vec::len).sum())?;
     Ok(report)
 }
@@ -656,7 +655,7 @@ impl EngineInventoryAnswer {
                         roots,
                         &identity,
                         CalleeReport {
-                            calls: Ok(calls),
+                            calls,
                             encoding: self.encoding,
                         },
                         &held,
@@ -739,7 +738,7 @@ fn resolve_references(
         let mut engine = super::map_inventory_references_with_mapping(
             &seed,
             ReferenceReport {
-                locations: Ok(locations),
+                locations,
                 definitions: std::sync::Arc::clone(&reference_definitions),
                 encoding,
                 full: true,

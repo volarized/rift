@@ -49,6 +49,7 @@ Parameters:
 - `to` (required) - Where each flow ends.
 - `revision` - State of the selected workspace.
 - `max_results` - Flows to return, at most 32.
+- `cursor` - Opaque continuation from the preceding page with the same endpoints and revision.
 
 ## search
 

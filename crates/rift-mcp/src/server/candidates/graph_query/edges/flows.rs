@@ -240,10 +240,7 @@ impl AcquiredFlows {
                 .chain(self.request_limit.then_some("provider requests"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            warnings.push(ReadWarning::TraversalTruncated {
-                visited: u64::try_from(flows.visited).unwrap_or(u64::MAX),
-                detail: format!("flow discovery reached these bounds: {cuts}"),
-            });
+            rift_tracing::warn!(component = "search", visited = flows.visited, %cuts, "flow discovery reached its request bounds");
         }
         let paths = flows.paths.len();
         let steps = flows

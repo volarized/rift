@@ -323,7 +323,8 @@ shortest first, each listing its steps in order. An endpoint is a public symbol 
 address, or an object with `fqdn` and the `source` and `binding` selectors of
 [`symbols`](#tool-symbols). A source address selects the contribution at that range, or the
 callable scope inside a contribution, such as one closure. `max_results` bounds the flows
-returned, from 1 to 32. This request reads the flow from `load_default_config` through
+returned on one page, from 1 to 32. Continue with `next_cursor` as `cursor`, keeping
+the same endpoints and `revision`. Path enumeration stops at the page end. This request reads the flow from `load_default_config` through
 `load_config` to `parse_config`:
 
 <ReadExample name="flows" />

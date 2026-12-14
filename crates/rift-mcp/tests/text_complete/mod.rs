@@ -644,7 +644,7 @@ mod tests {
     fn query_answers_refuse_diagnostics_in_either_representation() {
         let structured = json!({
             "answer": { "result": "boolean", "value": true },
-            "warnings": [{ "code": "traversal_truncated", "detail": "flow discovery reached the provider request bound" }]
+            "warnings": [{ "code": "engine_analysis_unavailable", "detail": "language engine unavailable" }]
         });
         assert!(text_states(SEARCH_TOOL, &result_of(ASK_TRUE, structured.clone())).is_err());
         let mut without_warnings = structured;
@@ -652,8 +652,7 @@ mod tests {
             .as_object_mut()
             .expect("query result")
             .remove("warnings");
-        let warned =
-            format!("{ASK_TRUE}warning | flow discovery reached the provider request bound\n");
+        let warned = format!("{ASK_TRUE}warning | language engine unavailable\n");
         assert!(text_states(SEARCH_TOOL, &result_of(&warned, without_warnings)).is_err());
     }
 }
