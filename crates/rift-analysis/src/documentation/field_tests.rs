@@ -2,9 +2,8 @@
 //! addresses its own source bytes.
 
 use rift_protocol::documentation::{
-    DOCUMENTATION_WARNINGS_MAX, DocumentationBlock, DocumentationConfiguration,
-    DocumentationFieldsOmitted, DocumentationLink, DocumentationLinkResolution,
-    DocumentationWarningKind,
+    DocumentationBlock, DocumentationConfiguration, DocumentationFieldsOmitted, DocumentationLink,
+    DocumentationLinkResolution, DocumentationWarningKind,
 };
 use rift_protocol::read::TextRange;
 
@@ -326,7 +325,7 @@ fn every_link_after_many_literal_blocks_names_its_own_prose() {
 }
 
 #[test]
-fn the_count_of_left_out_fields_survives_the_warning_cap() {
+fn every_source_keeps_its_warning_and_the_count_of_left_out_fields() {
     const SOURCES: u64 = 300;
     let long = "x".repeat(4_097);
     let text = format!("[kept](other.md) ![badge]({long}) `{long}`\n");
@@ -337,35 +336,29 @@ fn the_count_of_left_out_fields_survives_the_warning_cap() {
         .iter()
         .map(|path| (path.as_str(), text.as_str()))
         .collect();
-    for max_warnings in [1, DOCUMENTATION_WARNINGS_MAX] {
-        let configuration = DocumentationConfiguration {
-            max_warnings,
-            ..DocumentationConfiguration::default()
-        };
-        let collection = collect(&sources, &configuration);
-        let index = collection.index();
-        assert_eq!(index.warnings.len(), max_warnings as usize);
-        assert_eq!(
-            index.coverage.fields_omitted,
-            DocumentationFieldsOmitted {
-                limit_exceeded: 2 * SOURCES,
-                omitted_range: 0,
-            }
-        );
-        assert_eq!(index.coverage.omitted, 0);
-        assert_eq!(index.links.len() as u64, SOURCES);
+    let configuration = DocumentationConfiguration::default();
+    let collection = collect(&sources, &configuration);
+    let index = collection.index();
+    assert_eq!(index.warnings.len() as u64, SOURCES);
+    assert_eq!(
+        index.coverage.fields_omitted,
+        DocumentationFieldsOmitted {
+            limit_exceeded: 2 * SOURCES,
+            omitted_range: 0,
+        }
+    );
+    assert_eq!(index.coverage.omitted, 0);
+    assert_eq!(index.links.len() as u64, SOURCES);
 
-        let limits =
-            DocumentationLimits::from_configuration(&configuration).expect("accepted bounds");
-        let inputs = sources
-            .iter()
-            .map(|(path, text)| input(path, text))
-            .collect();
-        let set = DocumentationSourceSet::with_limits(inputs, &limits).expect("source set");
-        let next = collect_documentation_incremental(Some(&collection), &set, &[])
-            .expect("incremental collection");
-        assert_eq!(next.index(), index);
-    }
+    let limits = DocumentationLimits::from_configuration(&configuration).expect("accepted bounds");
+    let inputs = sources
+        .iter()
+        .map(|(path, text)| input(path, text))
+        .collect();
+    let set = DocumentationSourceSet::with_limits(inputs, &limits).expect("source set");
+    let next = collect_documentation_incremental(Some(&collection), &set, &[])
+        .expect("incremental collection");
+    assert_eq!(next.index(), index);
 }
 
 #[test]

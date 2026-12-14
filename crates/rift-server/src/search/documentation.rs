@@ -280,7 +280,7 @@ fn warn(
         _ => None,
     }) {
         warning.count += 1;
-    } else if warnings.len() < rift_protocol::documentation::DOCUMENTATION_WARNINGS_MAX as usize {
+    } else {
         warnings.push(ReadWarning::Documentation {
             warning: DocumentationWarning {
                 source: source.clone(),

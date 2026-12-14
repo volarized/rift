@@ -7,11 +7,10 @@ use rift_protocol::documentation::DocumentationStage;
 use rift_protocol::documentation::{
     DOCUMENTATION_BLOCKS_CEILING, DOCUMENTATION_HEADING_DEPTH_CEILING,
     DOCUMENTATION_REFERENCES_CEILING, DOCUMENTATION_SOURCES_CEILING,
-    DOCUMENTATION_TEXT_BYTES_CEILING, DOCUMENTATION_TOTAL_BYTES_CEILING,
-    DOCUMENTATION_WARNINGS_CEILING, DocumentationBlock, DocumentationBlockKind,
-    DocumentationContentIdentity, DocumentationDigest, DocumentationIndex, DocumentationLink,
-    DocumentationLinkResolution, DocumentationReference, DocumentationSource, DocumentationTarget,
-    DocumentationWarning, DocumentationWarningKind,
+    DOCUMENTATION_TEXT_BYTES_CEILING, DOCUMENTATION_TOTAL_BYTES_CEILING, DocumentationBlock,
+    DocumentationBlockKind, DocumentationContentIdentity, DocumentationDigest, DocumentationIndex,
+    DocumentationLink, DocumentationLinkResolution, DocumentationReference, DocumentationSource,
+    DocumentationTarget, DocumentationWarning, DocumentationWarningKind,
 };
 use rift_protocol::read::{Digest, SymbolFqdn, TextRange};
 
@@ -383,8 +382,7 @@ impl DocumentationCollection {
                     .field("sources")
                     .error()
             })?;
-        let warning_slots = (limits.warnings_max as usize).saturating_sub(index.warnings.len());
-        for (source, kind) in omissions.into_iter().take(warning_slots) {
+        for (source, kind) in omissions {
             index.warnings.push(DocumentationWarning {
                 source,
                 stage: DocumentationStage::Source,
@@ -677,11 +675,6 @@ fn validate_counts(
             limits.map_or(DOCUMENTATION_REFERENCES_CEILING, |limits| {
                 limits.references_max
             }),
-        ),
-        (
-            "warnings",
-            index.warnings.len(),
-            limits.map_or(DOCUMENTATION_WARNINGS_CEILING, |limits| limits.warnings_max),
         ),
     ];
     if let Some((field, _, _)) = counts
@@ -1716,19 +1709,6 @@ mod tests {
     fn candidate_count_coverage_and_source_order_refusals_are_explicit() {
         let source_record = source("README.md", "hello world");
         let base = index(vec![source_record.clone()]);
-
-        let mut over_count = base.clone();
-        over_count.warnings =
-            vec![
-                rift_protocol::documentation::DocumentationWarning {
-                    source: source_record.identity.clone(),
-                    stage: rift_protocol::documentation::DocumentationStage::Extract,
-                    kind: rift_protocol::documentation::DocumentationWarningKind::OmittedRange,
-                    count: 1,
-                };
-                rift_protocol::documentation::DOCUMENTATION_WARNINGS_CEILING as usize + 1
-            ];
-        refused_field(over_count, "warnings");
 
         let mut bad_coverage = base;
         bad_coverage.coverage.selected += 1;

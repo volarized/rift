@@ -72,7 +72,6 @@ fn configuration_changes_invalidate_documentation_extraction() {
     assert!(first.index().blocks.len() > 1);
     let lowered = rift_protocol::documentation::DocumentationConfiguration {
         max_blocks: 1,
-        max_warnings: 1,
         ..configuration
     };
     let next = configured_collection(text, &lowered, Some(&first));
