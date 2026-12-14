@@ -204,6 +204,16 @@ pub(super) fn candidates(
     request: &SymbolCandidatesParams,
     pages: Vec<ExactSymbolResult>,
 ) -> Result<SymbolCandidatesResult, RiftError> {
+    Ok(match contributions(request, pages)? {
+        Ok(candidates) => SymbolCandidatesResult::source_page(request, candidates),
+        Err(reason) => SymbolCandidatesResult::unavailable(request, reason),
+    })
+}
+
+pub(super) fn contributions(
+    request: &SymbolCandidatesParams,
+    pages: Vec<ExactSymbolResult>,
+) -> Result<Result<Vec<SymbolCandidate>, SymbolUnavailableReason>, RiftError> {
     let mut found = None;
     let mut sources = Vec::new();
     for page in pages {
@@ -215,10 +225,10 @@ pub(super) fn candidates(
                 ..
             } => (symbol, revision, declarations),
             ExactSymbolResult::Missing { .. } => {
-                return Ok(SymbolCandidatesResult::source_page(request, Vec::new()));
+                return Ok(Ok(Vec::new()));
             }
             ExactSymbolResult::Unavailable { reason, .. } => {
-                return Ok(SymbolCandidatesResult::unavailable(request, reason));
+                return Ok(Err(reason));
             }
         };
         let origin = symbol.registry.clone().map(ReleaseOrigin::from);
@@ -234,14 +244,11 @@ pub(super) fn candidates(
         found.get_or_insert(symbol);
     }
     let Some(symbol) = found else {
-        return Ok(SymbolCandidatesResult::source_page(request, Vec::new()));
+        return Ok(Ok(Vec::new()));
     };
     let unbound = request.binding.as_ref().is_none_or(SymbolBinding::is_empty);
     if sources.is_empty() || !unbound {
-        return Ok(SymbolCandidatesResult::unavailable(
-            request,
-            SymbolUnavailableReason::Selection,
-        ));
+        return Ok(Err(SymbolUnavailableReason::Selection));
     }
     let candidate = SymbolCandidate {
         symbol: CandidateSymbol {
@@ -253,10 +260,7 @@ pub(super) fn candidates(
         binding: None,
         sources,
     };
-    Ok(SymbolCandidatesResult::source_page(
-        request,
-        vec![candidate],
-    ))
+    Ok(Ok(vec![candidate]))
 }
 
 /// One released declaration as a candidate source with the metadata `request` includes.
