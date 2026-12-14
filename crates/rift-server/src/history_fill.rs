@@ -355,7 +355,7 @@ impl HistoryAnalysis {
     }
 
     /// Analyzes one pending commit into the rows it writes. `cancelled` is
-    /// asked before and after the bounded comparison; cancellation publishes no record.
+    /// asked before and after the comparison; cancellation publishes no record.
     ///
     /// A history boundary records its commit facts without inventing prior evidence.
     ///

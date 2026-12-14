@@ -174,7 +174,5 @@ The history store keeps each contribution's before and after symbol and Source i
 captured from the compared commits. A `renamed_from` edge names the declaration's previous
 path. Co-change counts captured owners without resolving them through the served tree.
 
-The walk is bounded by the configured history depth. A commit that changed more than 256
-declarations counts toward no `co_changes` edge, and one history answers at most 32 of them.
-The server records history boundaries, missing source evidence and either bound in its operator logs. The history rides a [`symbols`](/docs/mcp#tool-symbols) result when the
-request asks for it.
+Co-change counts every captured partner across the selected commits. The server records
+history boundaries and missing source evidence in its operator logs.

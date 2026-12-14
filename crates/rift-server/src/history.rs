@@ -181,8 +181,7 @@ pub(crate) struct SymbolTimelines {
 impl SymbolTimelines {
     /// Opens the workspace repository and resolves where timelines start:
     /// the served commit for a revision read, `HEAD` for a current-tree
-    /// read. The walk budget is the configured history depth under the
-    /// protocol's hard bound. An attached contribution store supplies every comparison.
+    /// read. An attached contribution store supplies every comparison.
     ///
     /// # Errors
     ///
@@ -233,13 +232,8 @@ impl SymbolTimelines {
     /// Composes one symbol's history over every file its declarations live in: one
     /// timeline per distinct path and qualified name among `bindings`, its commit edges
     /// merged newest first, edges of one time keeping their binding order, then the
-    /// symbol's `co_changes` edges over every commit those timelines list. The history is
-    /// complete when every merged timeline is.
-    ///
-    /// Work is one timeline per distinct path;
-    /// `bindings` is the index's bounded page of the symbol's declarations. Co-change
-    /// reads at most [`256`] declarations past one per
-    /// listed commit, using the owners captured by that comparison.
+    /// symbol's `co_changes` edges over every commit those timelines list, using the
+    /// owners captured by each comparison.
     ///
     /// # Errors
     ///
@@ -389,7 +383,7 @@ impl StoredTimelines {
     }
 
     /// Follows captured contribution owners and paths through the selected commit chain.
-    /// Missing commits, incomplete comparisons and examination bounds stop coverage.
+    /// Missing commits and incomplete comparisons end the timeline.
     fn timeline(
         &self,
         matched: SymbolMatch<'_>,

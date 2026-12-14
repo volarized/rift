@@ -751,8 +751,7 @@ mod tests {
         assert!(changed.blobs().is_empty());
     }
 
-    /// The path bound counts the paths that pass `includes`, and a
-    /// comparison that reaches it answers what fit and says so.
+    /// Every path that passes `includes` is collected.
     #[test]
     fn test_changed_blobs_collects_every_selected_path() {
         let directory = repository_fixture();
@@ -774,10 +773,9 @@ mod tests {
         assert_eq!(changed.blobs().len(), 4);
     }
 
-    /// The predicate drops paths before the budget is spent, so a pair
-    /// differing only in excluded files answers empty and untruncated.
+    /// A comparison differing only in excluded files answers no changed path.
     #[test]
-    fn test_changed_blobs_applies_includes_before_the_path_bound() {
+    fn test_changed_blobs_filters_excluded_paths() {
         let directory = repository_fixture();
         let root = directory.path();
         git(root, &["tag", "baseline"]);
