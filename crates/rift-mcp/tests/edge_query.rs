@@ -91,8 +91,8 @@ async fn test_static_usage_records_keep_kind_and_enclosing_symbol_together() -> 
 }
 
 #[tokio::test]
-async fn test_static_inventory_projects_repeated_occurrences_with_dataset_bounds() -> TestResult {
-    let count = 10_001;
+async fn test_static_inventory_projects_every_repeated_occurrence() -> TestResult {
+    let count = 3;
     let source = format!(
         "function leaf() {{}}\nexport function root() {{ {} }}\n",
         "leaf();".repeat(count)
@@ -168,8 +168,7 @@ async fn test_typescript_static_facts_are_read_through_sparql() -> TestResult {
 
 #[tokio::test]
 async fn test_edge_static_calls_agree_in_both_directions_and_with_flows() -> TestResult {
-    let source =
-        "export function root() { leaf(); return 'zebraquartz'; }\nfunction leaf() { return 1; }\n";
+    let source = "export function root() { leaf(); }\nfunction leaf() { return 'zebraquartz'; }\n";
     let (_directory, client, task) = served_workspace(&[("entry.mjs", source)], None).await?;
     let root = captured_seed(&client, "root", "entry.mjs").await?;
     let leaf = captured_seed(&client, "leaf", "entry.mjs").await?;
@@ -258,7 +257,7 @@ done
 
 #[cfg(unix)]
 #[tokio::test]
-async fn test_edge_readiness_budget_reports_a_typed_warning_for_calls_and_struct_usages()
+async fn test_edge_readiness_budget_returns_a_typed_failure_for_calls_and_struct_usages()
 -> TestResult {
     let engine = tempfile::tempdir()?;
     let script = engine.path().join("edges.sh");
@@ -292,20 +291,22 @@ async fn test_edge_readiness_budget_reports_a_typed_warning_for_calls_and_struct
             max_results: 10,
             revision: None,
         };
-        let (answer, warnings) =
-            workspace_client::populated_answer(&client, "search", &serde_json::to_value(&params)?)
-                .await?;
-        assert!(answer.get("warnings").is_none());
-        assert!(
-            warnings
-                .iter()
-                .any(|warning| warning["code"] == "engine_analysis_unavailable"
-                    && warning["detail"]
-                        .as_str()
-                        .is_some_and(|detail| detail.contains("readiness_timeout"))),
-            "{answer}"
+        let failure = workspace_client::failed_call(
+            client
+                .call_tool(workspace_client::tool_request(
+                    "search",
+                    &serde_json::to_value(params)?,
+                ))
+                .await,
+        )?;
+        assert_eq!(
+            failure.code,
+            rift_protocol::error::ErrorCode::TemporarilyUnavailable,
+            "{failure:?}"
         );
+        assert!(failure.text.contains("indexing progress:"), "{failure:?}");
     }
+
     client.cancel().await?;
     task.await?;
     Ok(())
@@ -943,16 +944,20 @@ async fn test_python_rebindings_share_the_existing_symbol_contributions() -> Tes
             json!({"result":"boolean", "value":true}),
             "{answer}"
         );
-        let params = rift_protocol::read::SymbolSyntaxParams::of(
-            rift_protocol::read::SymbolFqdn::parse(expected).expect("canonical symbol FQDN"),
-        );
-        let request = workspace_client::tool_request("symbols", &serde_json::to_value(params)?);
-        let contributions = workspace_client::call_retrying_acceptance(&client, request).await?;
-        let contributions = &contributions["symbols"][0];
+        let request =
+            workspace_client::tool_request("symbols", &workspace_client::symbol_request(expected)?);
+        let read = workspace_client::call_retrying_acceptance(&client, request).await?;
+        let candidates = read["symbols"][0]["candidates"]
+            .as_array()
+            .ok_or("symbol candidates")?;
         assert_eq!(
-            contributions["pagination"]["total"],
-            json!(2),
-            "{contributions}"
+            candidates
+                .iter()
+                .filter_map(|candidate| candidate["sources"].as_array())
+                .map(Vec::len)
+                .sum::<usize>(),
+            2,
+            "{read}"
         );
     }
     let params = QueryParams {
@@ -1076,24 +1081,27 @@ async fn test_python_declarations_include_locals_empty_modules_and_project_files
     };
     let answer = query_after_population(&client, &params).await?;
     assert_eq!(answer["answer"], json!({"result":"boolean", "value":true}));
-    let symbol = rift_protocol::read::SymbolFqdn::parse("rift://symbol/local/~/python/pkg/empty")
-        .expect("canonical symbol FQDN");
-    let params = rift_protocol::read::SymbolSyntaxParams::of(symbol);
-    let request = workspace_client::tool_request("symbols", &serde_json::to_value(params)?);
-    let contributions = workspace_client::call_retrying_acceptance(&client, request).await?;
-    let contributions = &contributions["symbols"][0];
+    let request = workspace_client::tool_request(
+        "symbols",
+        &workspace_client::symbol_request("rift://symbol/local/~/python/pkg/empty")?,
+    );
+    let read = workspace_client::call_retrying_acceptance(&client, request).await?;
+    let read = &read["symbols"][0];
+    assert_eq!(read["pagination"]["total"], json!(1), "{read}");
+    let source = rift_protocol::identity::SourceAddress::parse(
+        read["candidates"][0]["sources"][0]["uri"]
+            .as_str()
+            .ok_or("candidate source")?,
+    )?;
     assert_eq!(
-        contributions["pagination"]["total"],
-        json!(1),
-        "{contributions}"
+        source.target(),
+        &rift_protocol::identity::SourceTarget::Path("pkg/empty.py".into()),
+        "{read}"
     );
     assert_eq!(
-        contributions["declarations"][0]["source"]["text"],
-        json!("")
-    );
-    assert_eq!(
-        contributions["declarations"][0]["source"]["span"],
-        json!({"unit":"rift://source/project/pkg/empty.py","range":{"start":0,"end":0}})
+        source.range().map(|range| (range.start, range.end)),
+        Some((0, 0)),
+        "{read}"
     );
     client.cancel().await?;
     task.await?;

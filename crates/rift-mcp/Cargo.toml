@@ -39,6 +39,7 @@ rift-history-store.workspace = true
 rift-index.workspace = true
 rift-tracing.workspace = true
 rift-protocol.workspace = true
+rift-provider.workspace = true
 rift-ranking.workspace = true
 rift-search.workspace = true
 rift-server.workspace = true

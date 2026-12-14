@@ -12,13 +12,6 @@ use crate::{
 
 use super::{SYMBOL_MAX_RESULTS, SymbolUnavailableReason};
 
-/// Most resolver facts in one candidate binding.
-pub const SYMBOL_BINDING_FACTS_MAX: usize = 64;
-/// Most encoded bytes in one candidate binding.
-pub const SYMBOL_BINDING_BYTES_MAX: usize = 65_536;
-/// Most selected contributions admitted before candidate paging.
-pub const SYMBOL_SOURCES_MAX: usize = 10_000;
-
 /// Complete resolver facts distinguishing candidates that can share source bytes.
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(
@@ -28,21 +21,18 @@ pub const SYMBOL_SOURCES_MAX: usize = 10_000;
 pub struct SymbolBinding(BTreeMap<String, String>);
 
 impl SymbolBinding {
-    /// Accepts bounded, nonempty resolver fact names and values.
+    /// Accepts nonempty resolver fact names and values.
     ///
     /// # Errors
-    /// Refuses excessive counts, encoded bytes, empty values or control characters.
+    /// Refuses empty names or values and control characters.
     pub fn new(facts: BTreeMap<String, String>) -> Result<Self, &'static str> {
-        let valid = facts.len() <= SYMBOL_BINDING_FACTS_MAX
-            && facts.iter().all(|(key, value)| {
-                [key, value]
-                    .iter()
-                    .all(|value| !value.is_empty() && !value.chars().any(char::is_control))
-            });
-        let bytes = crate::message::encode_bounded(&facts, SYMBOL_BINDING_BYTES_MAX)
-            .map_err(|_| "invalid candidate binding")?;
-        if !valid || bytes.len() > SYMBOL_BINDING_BYTES_MAX {
-            return Err("candidate binding exceeds its count or byte bound, or has invalid facts");
+        let valid = facts.iter().all(|(key, value)| {
+            [key, value]
+                .iter()
+                .all(|value| !value.is_empty() && !value.chars().any(char::is_control))
+        });
+        if !valid {
+            return Err("candidate binding has an empty fact or a control character");
         }
         Ok(Self(facts))
     }
@@ -79,9 +69,7 @@ impl JsonSchema for SymbolBinding {
     }
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        let mut schema = <BTreeMap<String, String>>::json_schema(generator);
-        crate::schema::restrict_symbol_binding(&mut schema);
-        schema
+        <BTreeMap<String, String>>::json_schema(generator)
     }
 }
 
@@ -97,7 +85,7 @@ pub enum SymbolSourceInclude {
     Documentation,
 }
 
-/// Selects contributions before grouping, result bounds and candidate paging.
+/// Selects contributions before grouping and source paging.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolCandidatesParams {
@@ -115,11 +103,11 @@ pub struct SymbolCandidatesParams {
     /// Source metadata to include. Omitted requests addresses and language alone.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub include: BTreeSet<SymbolSourceInclude>,
-    /// Candidate count per page, at most 10,000.
+    /// Sources per page, at most 10,000.
     #[serde(default = "super::default_max_results")]
     #[schemars(range(min = 1_u64, max = SYMBOL_MAX_RESULTS))]
     pub max_results: u64,
-    /// One-based candidate page. Selection and bounds precede paging.
+    /// One-based source page. Selection and bounds precede paging.
     #[serde(default = "super::default_page")]
     #[schemars(range(min = 1_u64))]
     pub page: u64,
@@ -130,6 +118,27 @@ impl SymbolCandidatesParams {
     #[must_use]
     pub fn accepts_source(&self, source: &SourceAddress) -> bool {
         self.source_matches(source, false)
+    }
+
+    /// Whether a source retained by a candidate answer agrees with the source selector.
+    #[must_use]
+    pub fn accepts_retained_source(&self, source: &SourceAddress) -> bool {
+        self.source_matches(source, true)
+    }
+
+    /// Whether `count` items under `pagination` form exactly the page this request selects.
+    #[must_use]
+    pub fn accepts_page(&self, pagination: &Pagination, count: usize) -> bool {
+        self.page > 0
+            && (1..=SYMBOL_MAX_RESULTS).contains(&self.max_results)
+            && pagination == &Pagination::new(self.page, self.max_results, pagination.total)
+            && u64::try_from(count).ok()
+                == Some(
+                    pagination
+                        .total
+                        .saturating_sub(u64::try_from(pagination.offset()).unwrap_or(u64::MAX))
+                        .min(self.max_results),
+                )
     }
 
     /// Whether a selected source agrees with a retained source.
@@ -235,7 +244,6 @@ pub struct SymbolCandidate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<SymbolBinding>,
     /// Selected contributions, including metadata for fileless origins.
-    #[schemars(length(max = SYMBOL_SOURCES_MAX))]
     pub sources: Vec<SymbolSource>,
 }
 
@@ -247,7 +255,7 @@ pub enum SymbolCandidatesResult {
     Unavailable {
         /// Requested public symbol address.
         fqdn: SymbolAddress,
-        /// Typed selection, coverage or result-bound failure.
+        /// Typed selection, coverage or page failure.
         reason: SymbolUnavailableReason,
     },
     /// The selection is established. Empty candidates prove absence only on the first page.
@@ -258,13 +266,13 @@ pub enum SymbolCandidatesResult {
         /// Independent candidates in deterministic order.
         #[schemars(length(max = SYMBOL_MAX_RESULTS))]
         candidates: Vec<SymbolCandidate>,
-        /// Candidate page and total after source and full binding selection.
+        /// Source page and source total after source and full binding selection.
         pagination: Pagination,
     },
 }
 
 impl SymbolCandidatesResult {
-    /// Checks the selected address, complete binding, source metadata and candidate page.
+    /// Checks the selected address, complete binding, source metadata and source page.
     #[must_use]
     pub fn is_valid_for_request(&self, request: &SymbolCandidatesParams) -> bool {
         match self {
@@ -275,19 +283,13 @@ impl SymbolCandidatesResult {
                 pagination,
             } => {
                 fqdn == &request.fqdn
-                    && request.page > 0
-                    && (1..=SYMBOL_MAX_RESULTS).contains(&request.max_results)
-                    && pagination
-                        == &Pagination::new(request.page, request.max_results, pagination.total)
-                    && u64::try_from(candidates.len()).ok()
-                        == Some(
-                            pagination
-                                .total
-                                .saturating_sub(
-                                    u64::try_from(pagination.offset()).unwrap_or(u64::MAX),
-                                )
-                                .min(request.max_results),
-                        )
+                    && request.accepts_page(
+                        pagination,
+                        candidates
+                            .iter()
+                            .map(|candidate| candidate.sources.len())
+                            .sum(),
+                    )
                     && candidates.iter().all(|candidate| {
                         candidate.symbol.fqdn == request.fqdn
                             && request.binding.as_ref().is_none_or(|binding| {
@@ -298,9 +300,8 @@ impl SymbolCandidatesResult {
                                     == binding
                             })
                             && !candidate.sources.is_empty()
-                            && candidate.sources.len() <= SYMBOL_SOURCES_MAX
                             && candidate.sources.iter().all(|source| {
-                                request.source_matches(&source.uri, true)
+                                request.accepts_retained_source(&source.uri)
                                     && (request.include.contains(&SymbolSourceInclude::Signatures)
                                         || source.signatures.is_empty())
                                     && (request
@@ -310,6 +311,46 @@ impl SymbolCandidatesResult {
                             })
                     })
             }
+        }
+    }
+
+    /// Pages the sources of `candidates`, in order, by the request's page and
+    /// `max_results`. A candidate whose sources span two pages appears on both with the
+    /// sources of each page; the total counts sources.
+    #[must_use]
+    pub fn source_page(request: &SymbolCandidatesParams, candidates: Vec<SymbolCandidate>) -> Self {
+        let total = candidates
+            .iter()
+            .map(|candidate| candidate.sources.len())
+            .sum::<usize>();
+        let pagination = Pagination::new(request.page, request.max_results, total as u64);
+        let mut skipped = pagination.offset();
+        let mut remaining = usize::try_from(request.max_results).unwrap_or(usize::MAX);
+        let mut page = Vec::new();
+        for mut candidate in candidates {
+            let count = candidate.sources.len();
+            if skipped >= count {
+                skipped -= count;
+                continue;
+            }
+            if remaining == 0 {
+                break;
+            }
+            let taken = (count - skipped).min(remaining);
+            candidate.sources = candidate
+                .sources
+                .into_iter()
+                .skip(skipped)
+                .take(taken)
+                .collect();
+            skipped = 0;
+            remaining -= taken;
+            page.push(candidate);
+        }
+        Self::Candidates {
+            fqdn: request.fqdn.clone(),
+            candidates: page,
+            pagination,
         }
     }
 
@@ -357,31 +398,73 @@ mod tests {
         assert!(serde_json::from_value::<SymbolCandidatesResult>(mixed).is_err());
     }
 
+    /// A candidate of `count` sources, each one byte of `path`.
+    fn candidate(name: &str, path: &str, count: u64) -> SymbolCandidate {
+        serde_json::from_value(serde_json::json!({
+            "symbol": {"fqdn": "rift://symbol/typescript/app#parse", "name": name, "kind": "function"},
+            "sources": (0..count).map(|start| serde_json::json!({
+                "uri": format!("rift://source?namespace=local&path={path}#{start}-{}", start + 1),
+                "language": "typescript",
+                "origin": {"source_kind": "authored"}
+            })).collect::<Vec<_>>()
+        }))
+        .expect("candidate")
+    }
+
     #[test]
-    fn full_binding_validation_enforces_count_bytes_and_nonempty_facts() {
-        let facts = (0..SYMBOL_BINDING_FACTS_MAX)
-            .map(|index| (format!("input{index}"), "selected".into()))
+    fn source_pages_continue_over_candidates_without_overlap() {
+        let mut request: SymbolCandidatesParams = serde_json::from_value(
+            serde_json::json!({"fqdn": "rift://symbol/typescript/app#parse", "max_results": 4}),
+        )
+        .expect("request");
+        let candidates = vec![
+            candidate("first", "a.ts", 3),
+            candidate("second", "b.ts", 3),
+        ];
+        let mut read = Vec::new();
+        for page in 1..=3 {
+            request.page = page;
+            let answer = SymbolCandidatesResult::source_page(&request, candidates.clone());
+            assert!(answer.is_valid_for_request(&request), "{answer:?}");
+            let SymbolCandidatesResult::Candidates {
+                candidates: paged,
+                pagination,
+                ..
+            } = answer
+            else {
+                panic!("source page");
+            };
+            assert_eq!(pagination, Pagination::new(page, 4, 6));
+            read.push(
+                paged
+                    .iter()
+                    .map(|candidate| (candidate.symbol.name.clone(), candidate.sources.len()))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(
+            read,
+            [
+                vec![("first".to_owned(), 3), ("second".to_owned(), 1)],
+                vec![("second".to_owned(), 2)],
+                Vec::new(),
+            ]
+        );
+    }
+
+    #[test]
+    fn binding_validation_accepts_complete_fact_maps_and_refuses_empty_facts() {
+        let facts = (0..1_000)
+            .map(|index| (format!("input{index}"), "x".repeat(100)))
             .collect::<BTreeMap<_, _>>();
-        let accepted = SymbolBinding::new(facts.clone()).expect("exact count");
+        let accepted = SymbolBinding::new(facts).expect("complete fact map");
         let json = serde_json::to_value(&accepted).expect("wire binding");
         assert_eq!(
             serde_json::from_value::<SymbolBinding>(json).expect("binding round trip"),
             accepted
         );
-        let mut excessive = facts;
-        excessive.insert("extra".into(), "value".into());
-        assert!(SymbolBinding::new(excessive).is_err());
         for (key, value) in [("", "value"), ("key", ""), ("key", "line\nfeed")] {
             assert!(SymbolBinding::new(BTreeMap::from([(key.into(), value.into())])).is_err());
         }
-        assert!(
-            SymbolBinding::new(BTreeMap::from([(
-                "key".into(),
-                "x".repeat(SYMBOL_BINDING_BYTES_MAX)
-            )]))
-            .is_err()
-        );
-        let schema = schemars::schema_for!(SymbolBinding);
-        assert_eq!(schema.as_value()["maxProperties"], SYMBOL_BINDING_FACTS_MAX);
     }
 }

@@ -3327,7 +3327,7 @@ mod tests {
                     if pattern == "refused" {
                         let answer = rift_protocol::search_read::SearchReadResult::Unavailable(
                             rift_protocol::search_read::SearchUnavailable::Unavailable {
-                                reason: rift_protocol::symbol_read::SymbolUnavailableReason::InsufficientCoverage,
+                                reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
                                 view: None,
                                 warnings: vec![rift_protocol::read::ReadWarning::GlobalAccessDisabled],
                             },
@@ -3793,7 +3793,10 @@ mod tests {
     -> TestResult {
         use rmcp::ServiceExt as _;
         let primary = tempfile::tempdir()?;
-        crate::server::hermetic_workspace(primary.path(), "")?;
+        crate::server::hermetic_workspace(
+            primary.path(),
+            "[server]\nreadiness_timeout = \"1s\"\n",
+        )?;
         let preparing = crate::server::RiftMcp::build_settled(
             primary.path(),
             rift_index::WorkspaceIndexLimits::default(),
@@ -3870,13 +3873,13 @@ mod tests {
             }
             previous = Some(value);
             assert_project_reads(&proxy, known).await?;
-            // Control: the root itself is preparing, so its own read answers unavailable.
+            // Control: the root itself is preparing, so its own read fails once its
+            // readiness timeout ends.
             let value = root_search(&proxy).await?;
             if again {
                 assert_eq!(
-                    value,
-                    json!({"outcome": "unavailable", "reason": "index_preparing"}),
-                    "the root reads its preparation while the registered project answers"
+                    value["identity"], "rift.server.read_unavailable",
+                    "the root waits for its preparation while the registered project answers"
                 );
             } else {
                 assert_ne!(value["outcome"], "unavailable", "{value}");
@@ -4019,6 +4022,17 @@ mod tests {
                 "search",
                 json!({"query": "SELECT ?symbol { SERVICE :search { ?hit :query 'known'; :scope 'local@sample'; :symbol ?symbol } }"}),
             ),
+            // The source endpoint names the project; the symbol endpoint reads there too.
+            (
+                "flows",
+                json!({
+                    "from": "rift://symbol/typescript/index#known",
+                    "to": {
+                        "fqdn": "rift://symbol/typescript/index#known",
+                        "source": "rift://source?namespace=local&project=sample&worktree=local&path=index.ts"
+                    }
+                }),
+            ),
         ] {
             let request =
                 CallToolRequestParams::new(tool).with_arguments(serde_json::from_value(arguments)?);
@@ -4031,7 +4045,15 @@ mod tests {
             let value = answer
                 .structured_content
                 .ok_or("structured project answer")?;
-            if tool == "edges" {
+            if tool == "flows" {
+                assert_eq!(
+                    value["to"]["source"]
+                        .as_str()
+                        .map(|source| source.contains("project=sample")),
+                    Some(true),
+                    "the answer echoes the requested endpoint: {value}"
+                );
+            } else if tool == "edges" {
                 let candidate = &value["symbols"][0]["candidates"][0];
                 assert_eq!(
                     candidate["sources"][0]
@@ -4056,6 +4078,7 @@ mod tests {
     }
 
     /// The structured answer the proxy's root gives a local search for `known`.
+    /// The root's structured answer, or the `rift/error` metadata of its failure.
     async fn root_search(proxy: &RiftProxy) -> TestResult<serde_json::Value> {
         let request = CallToolRequestParams::new("search").with_arguments(
             serde_json::from_value(json!({
@@ -4067,7 +4090,11 @@ mod tests {
         else {
             return Err("complete root answer".into());
         };
-        Ok(answer.structured_content.ok_or("structured root answer")?)
+        let failure = answer.meta.and_then(|mut meta| meta.0.remove("rift/error"));
+        Ok(answer
+            .structured_content
+            .or(failure)
+            .ok_or("structured root answer")?)
     }
 
     fn profile_proxy(root: &std::path::Path) -> TestResult<RiftProxy> {
@@ -4200,11 +4227,11 @@ mod tests {
         };
         assert_eq!(
             answer.structured_content,
-            Some(json!({"outcome": "unavailable", "reason": "insufficient_coverage"})),
+            Some(json!({"outcome": "unavailable", "reason": "no_results_found"})),
         );
         assert_eq!(
             answer.content[0].as_text().ok_or("text answer")?.text,
-            "unavailable | InsufficientCoverage\n",
+            "unavailable | NoResultsFound\n",
         );
         assert!(drain.queued_records().iter().any(|record| {
             record.message() == "read warning" && record.fields().contains("global_access_disabled")
@@ -4305,7 +4332,7 @@ mod tests {
                 proxy.call_backend(&request)?,
                 &raw const proxy
             ));
-            let upstream = super::candidates::dispatch_symbols_request(&request, "global")?;
+            let upstream = super::candidates::dispatch_symbols_request(&request)?;
             assert_eq!(upstream.arguments, request.arguments);
         }
         Ok(())
@@ -4323,7 +4350,7 @@ mod tests {
         )?);
 
         let backend = proxy.call_backend(&request)?;
-        let upstream = super::candidates::dispatch_symbols_request(&request, "sample:docs")?;
+        let upstream = super::candidates::dispatch_symbols_request(&request)?;
 
         assert_eq!(
             backend.root.as_ref(),
@@ -4346,15 +4373,15 @@ mod tests {
         let position = CallToolRequestParams::new("symbols").with_arguments(
             serde_json::from_value(json!({"path": "lib.rs", "position": 0}))?,
         );
-        assert!(super::candidates::dispatch_symbols_request(&position, "sample:docs").is_err());
+        assert!(super::candidates::dispatch_symbols_request(&position).is_err());
         assert_eq!(
-            super::candidates::dispatch_symbols_request(&primary_request, "sample:docs")?.name,
+            super::candidates::dispatch_symbols_request(&primary_request)?.name,
             "symbols"
         );
         let malformed = CallToolRequestParams::new("symbols").with_arguments(
             serde_json::from_value(json!({"fqdn": id, "position": "zero"}))?,
         );
-        let error = super::candidates::dispatch_symbols_request(&malformed, "sample:docs")
+        let error = super::candidates::dispatch_symbols_request(&malformed)
             .expect_err("arguments outside the contributions form refuse");
         assert_eq!(error.slug(), errors::mcp::parameter_invalid::SLUG);
         Ok(())

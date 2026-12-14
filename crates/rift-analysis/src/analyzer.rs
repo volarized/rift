@@ -402,6 +402,24 @@ impl PackageAnalyzer {
         module::symbol_address(namespace, language, path)
     }
 
+    /// Projects an established owner to its public symbol address, as
+    /// [`Self::symbol_address`] does for the owner's namespace under any registry.
+    ///
+    /// # Errors
+    /// Returns [`RiftError`] when the owner's language cannot address its path.
+    pub fn owner_address(
+        owner: &rift_protocol::identity::SymbolFqdn,
+    ) -> Result<rift_protocol::identity::SymbolAddress, RiftError> {
+        module::owner_address(owner)
+    }
+
+    /// Whether an established owner has a public symbol address. A document key, such as
+    /// a Markdown heading or a TOML table keyed by its file, has none.
+    #[must_use]
+    pub fn has_public_address(owner: &rift_protocol::identity::SymbolFqdn) -> bool {
+        module::has_public_address(owner)
+    }
+
     /// Analyzes one exact package's selected files.
     ///
     /// Each file retains its original path under the exact package or runtime source
@@ -1272,7 +1290,9 @@ fn primary_retained_source_max(file: &AnalyzedFile, record_limit: u32) -> u64 {
     bytes
 }
 
-pub(crate) fn edge_kind(kind: rift_core::EdgeKind) -> rift_protocol::read::EdgeKind {
+/// The portable kind of a provider contribution edge.
+#[must_use]
+pub fn edge_kind(kind: rift_core::EdgeKind) -> rift_protocol::read::EdgeKind {
     match kind {
         rift_core::EdgeKind::Reference => rift_protocol::read::EdgeKind::References,
         rift_core::EdgeKind::Definition => rift_protocol::read::EdgeKind::Declares,

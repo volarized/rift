@@ -206,9 +206,7 @@ impl RiftProxy {
                 .iter()
                 .any(|service| service.flow_limit.is_some())
         {
-            return Ok(render(unavailable(
-                SymbolUnavailableReason::InsufficientCoverage,
-            )));
+            return Ok(render(unavailable(SymbolUnavailableReason::NoResultsFound)));
         }
         tokio::time::timeout_at(deadline, self.evaluate_retrieval(request, query, limits))
             .await
@@ -362,7 +360,7 @@ impl RiftProxy {
             let producer = if request.pattern.is_some() && request.scope == SearchScope::All {
                 self.combined_pattern(request, limits).await
             } else {
-                collect_retrieval(request.clone(), limits, ProducerFailure::from, |request| {
+                collect_retrieval(request.clone(), ProducerFailure::from, |request| {
                     self.query_producer(request)
                 })
                 .await
@@ -449,7 +447,7 @@ impl RiftProxy {
                 dispatched.scope = SearchScope::Local;
                 dispatched.packages.clear();
             }
-            let collected = collect_retrieval(dispatched, limits, ProducerFailure::from, |page| {
+            let collected = collect_retrieval(dispatched, ProducerFailure::from, |page| {
                 backend.direct_producer(page, name)
             })
             .await?;

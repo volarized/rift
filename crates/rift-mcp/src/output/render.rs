@@ -26,8 +26,6 @@ use super::warnings::{record_documentation, record_warnings};
 use layout::Page;
 
 pub(crate) use query::{QueryDisplay, QueryOutput};
-#[cfg(test)]
-pub(crate) use unavailable::INDEXING_MESSAGE;
 
 /// An answer that writes itself as text.
 pub(crate) trait Render {
@@ -200,16 +198,13 @@ impl Render for rift_protocol::mcp_edges::EdgesResult {
     }
 
     /// Writes the candidate edges of each requested address in request order, a blank line
-    /// between two addresses, then a line when analysis left the read incomplete.
+    /// between two addresses.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         for (index, symbol) in self.symbols.iter().enumerate() {
             if index > 0 {
                 out.blank_line()?;
             }
             symbol::edges(out, symbol)?;
-        }
-        if !self.complete {
-            out.raw_line(0, "incomplete: analysis did not cover every edge kind")?;
         }
         Ok(())
     }
@@ -231,24 +226,14 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
         match self {
             FlowsToolResult::Unavailable {
                 reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
-                revision,
                 ..
-            } => {
-                out.raw_line(0, &format!("no flow from {from} to {to}"))?;
-                layout::selected_revision(out, Some(revision))
-            }
-            FlowsToolResult::Unavailable {
-                reason, revision, ..
-            } => {
+            } => out.raw_line(0, &format!("no flow from {from} to {to}"))?,
+            FlowsToolResult::Unavailable { reason, .. } => {
                 out.raw_line(0, &format!("flows from {from} to {to}"))?;
                 out.raw_line(0, &unavailable::line(*reason))?;
-                layout::selected_revision(out, Some(revision))
             }
             FlowsToolResult::Flows {
-                revision,
-                flows,
-                unresolved,
-                ..
+                flows, next_cursor, ..
             } => {
                 for (index, candidate) in flows.iter().enumerate() {
                     if index > 0 {
@@ -256,17 +241,22 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
                     }
                     flow::candidate(out, index.saturating_add(1), candidate)?;
                 }
-                for edge in unresolved {
-                    let line = format!(
-                        "unresolved: {} [{}] {}",
-                        edge.from,
-                        edge.kind.0,
-                        edge.to.as_str()
-                    );
-                    out.raw_line(0, &line)?;
+                if let Some(cursor) = next_cursor {
+                    out.raw_line(0, &format!("next_cursor {cursor}"))?;
                 }
-                layout::selected_revision(out, Some(revision))
             }
         }
+        for edge in self.unresolved() {
+            let line = format!(
+                "unresolved: {} [{}] {}",
+                edge.from,
+                edge.kind.0,
+                edge.to.as_str()
+            );
+            out.raw_line(0, &line)?;
+        }
+        let (FlowsToolResult::Unavailable { revision, .. }
+        | FlowsToolResult::Flows { revision, .. }) = self;
+        layout::selected_revision(out, Some(revision))
     }
 }

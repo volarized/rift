@@ -1,7 +1,16 @@
 pub use rift_analysis::{EDGES_MAX, Edge, EdgeStore};
 
 mod occurrences;
-pub use occurrences::{AddressChoices, StaticFlowEvidence};
+pub use occurrences::{AddressChoices, OccurrenceFlowEvidence};
+
+/// Claims of language engines and servers for one read, with the coverage each established.
+#[derive(Clone, Debug, Default)]
+pub struct ProviderClaims {
+    /// Original rows, each at its physical occurrence.
+    pub rows: Vec<rift_protocol::index::StoredEdge>,
+    /// Whether each provider answered every selected declaration.
+    pub coverage: std::collections::BTreeMap<rift_protocol::read::EdgeProvider, bool>,
+}
 
 impl crate::WorkspaceIndex {
     /// Reads admitted occurrence records through this publication's selected candidate members.
@@ -17,7 +26,7 @@ impl crate::WorkspaceIndex {
         Result<rift_provider::OccurrenceRead, rift_protocol::symbol_read::SymbolUnavailableReason>,
         rift_error::RiftError,
     > {
-        let catalog = self.symbol_candidates(&request.symbol.fqdn)?;
+        let catalog = self.symbol_candidates(&request.symbol)?;
         let evidence = match self.occurrence_evidence() {
             Ok(evidence) => evidence,
             Err(reason) => return Ok(Err(reason)),
@@ -43,7 +52,7 @@ impl crate::WorkspaceIndex {
             self.normalized_graph().index_revision().get()
         );
         rift_protocol::context::PublicationEvidence::new(&rift_analysis::analyzer_digest(), &corpus)
-            .map_err(|_| rift_protocol::symbol_read::SymbolUnavailableReason::InsufficientCoverage)
+            .map_err(|_| rift_protocol::symbol_read::SymbolUnavailableReason::ResultBound)
     }
 }
 

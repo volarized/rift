@@ -291,6 +291,22 @@ impl NormalizedGraph {
         self.records.len()
     }
 
+    /// The record segments this graph reads: its root, then one layer per later
+    /// publication that added records, oldest first. A segment is shared by every graph
+    /// that still reads it, so a directory over one holds for each of them. Record keys
+    /// can name an earlier provider revision; identities are current.
+    #[must_use]
+    pub fn record_segments(&self) -> &[Arc<Vec<SymbolRecord>>] {
+        self.records.segments()
+    }
+
+    /// Current position of the record at `offset` in segment `segment` of
+    /// [`Self::record_segments`], absent when this graph no longer holds it.
+    #[must_use]
+    pub fn record_position(&self, segment: usize, offset: usize) -> Option<usize> {
+        self.records.position_of(segment, offset)
+    }
+
     /// The resolution and established identity at one current record position.
     #[must_use]
     pub fn record_state(&self, position: usize) -> Option<(SymbolResolution, Option<&SymbolFqdn>)> {

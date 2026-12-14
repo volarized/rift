@@ -1,58 +1,22 @@
-//! RDF projection of flows walked from ranked symbols and the call sites that reached each step.
-
-use std::collections::BTreeSet;
+//! RDF projection of acquired paths of call edges and their call sites.
 
 use oxrdf::{BlankNode, Literal, NamedNode, Triple, vocab::rdf};
 use rift_error::RiftError;
-use rift_protocol::edge_read::QueryOccurrence;
-use rift_protocol::read::{EdgeKind, EdgeProvider, SourceUnitId, SourceUnitSpan, SymbolFqdn};
+use rift_protocol::identity::SourceAddress;
+use rift_protocol::occurrence::StoredOccurrence;
+use rift_provider::traversal::{RankedFlow, RankedFlows};
 
-use super::{GraphDatasetBuilder, GraphFact, TripleWriter, content_blank_node};
+use super::{GraphDatasetBuilder, TripleWriter, content_blank_node};
 use crate::sparql::{
-    RetrievalSelection, VOCABULARY_NAMESPACE, VocabularyProperty, retrieval::FLOW_CLASS,
+    RetrievalSelection, VOCABULARY_NAMESPACE, VocabularyClass, VocabularyProperty,
+    retrieval::FLOW_CLASS,
 };
 
-/// One physical use that reached a flow step, with the portable kind it established.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct FlowCallSite {
-    /// Portable kind the use established.
-    pub kind: EdgeKind,
-    /// Physical source unit and half-open byte range of the use.
-    pub unit: SourceUnitId,
-    /// First byte of the use.
-    pub start: u64,
-    /// Byte after the use.
-    pub end: u64,
-    /// Analyses that established the use.
-    pub providers: BTreeSet<EdgeProvider>,
-}
-
-/// One step of a flow: the candidate it stands at and the uses that reached it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct QueryFlowStep {
-    /// Owner-qualified identity of the step's candidate.
-    pub symbol: SymbolFqdn,
-    /// Candidate, contribution and callable scope of the step. Flows through different
-    /// candidates of one symbol stay distinct.
-    pub visit: String,
-    /// Uses in the previous step that reached this one. Empty on the first step.
-    pub sites: Vec<FlowCallSite>,
-}
-
-/// A flow walked from ranked symbols, scored by the ranked symbols it passes.
-#[derive(Clone, Debug, PartialEq)]
-pub struct QueryFlow {
-    /// Steps from the ranked start to the last established step.
-    pub steps: Vec<QueryFlowStep>,
-    /// The strongest ranked score on the flow plus a quarter of the second distinct one.
-    pub score: f64,
-}
-
-/// The flows one ranked retrieval selects, strongest first.
-pub type QueryFlows = Vec<QueryFlow>;
+/// Candidate-bound ranked flow page and its original claims.
+pub type QueryFlows = RankedFlows;
 
 impl GraphDatasetBuilder {
-    /// Projects walked flows into their service's named graph.
+    /// Projects complete flow records into their service's named graph.
     ///
     /// # Errors
     /// Refuses invalid endpoint identities or a projection past the dataset bounds.
@@ -61,94 +25,163 @@ impl GraphDatasetBuilder {
         selection: &RetrievalSelection,
         flows: &QueryFlows,
     ) -> Result<(), RiftError> {
-        for flow in flows {
+        for path in &flows.paths {
             let mut writer = TripleWriter::default();
-            write_flow(&mut writer, flow)?;
+            write_path(&mut writer, path)?;
             self.insert_triples(writer.0, (&selection.graph).into())?;
         }
         Ok(())
     }
 }
 
-fn write_flow(writer: &mut TripleWriter, flow: &QueryFlow) -> Result<(), RiftError> {
-    let parts: Vec<_> = std::iter::once("flow")
-        .chain(flow.steps.iter().map(|step| step.visit.as_str()))
-        .collect();
-    let node = content_blank_node(&parts);
+fn write_path(writer: &mut TripleWriter, path: &RankedFlow) -> Result<(), RiftError> {
+    let identity = serde_json::to_string(
+        &path
+            .steps
+            .iter()
+            .map(|step| (&step.visit, &step.kind))
+            .collect::<Vec<_>>(),
+    )
+    .map_err(|error| {
+        rift_error::errors::server::read_task()
+            .operation("flow identity")
+            .detail(error.to_string())
+            .error()
+    })?;
+    let flow = content_blank_node(&["flow", &identity]);
     writer.0.extend([
-        Triple::new(node.clone(), rdf::TYPE, term(FLOW_CLASS)),
-        Triple::new(node.clone(), term("score"), Literal::from(flow.score)),
+        Triple::new(flow.clone(), rdf::TYPE, term(FLOW_CLASS)),
+        Triple::new(flow.clone(), term("score"), Literal::from(path.score)),
     ]);
-    let mut previous = None;
-    for (index, step) in (0_u64..).zip(&flow.steps) {
-        let step_node = content_blank_node(&[node.as_str(), &index.to_string()]);
-        let value = writer.symbol(&step.symbol)?;
+    for (index, selected) in (0_u64..).zip(&path.steps) {
+        let step = content_blank_node(&[flow.as_str(), &index.to_string()]);
+        let value = writer.symbol(&selected.visit.candidate.owner)?;
         writer.0.extend([
-            Triple::new(node.clone(), term("steps"), step_node.clone()),
+            Triple::new(flow.clone(), term("steps"), step.clone()),
             Triple::new(
-                step_node.clone(),
+                step.clone(),
                 VocabularyProperty::Index.iri(),
                 Literal::from(index),
             ),
-            Triple::new(step_node.clone(), term("value"), value),
+            Triple::new(step.clone(), term("value"), value),
         ]);
-        if let Some(caller) = previous {
-            write_sites(writer, &step_node, caller, step)?;
+        if let Some(previous) = index
+            .checked_sub(1)
+            .and_then(|index| usize::try_from(index).ok())
+        {
+            for claim in &path.claims[previous] {
+                write_site(writer, &step, claim)?;
+            }
         }
-        previous = Some(&step.symbol);
     }
     Ok(())
 }
 
-fn write_sites(
+fn write_site(
     writer: &mut TripleWriter,
-    node: &BlankNode,
-    caller: &SymbolFqdn,
-    step: &QueryFlowStep,
+    step: &BlankNode,
+    claim: &StoredOccurrence,
 ) -> Result<(), RiftError> {
-    for site in &step.sites {
-        for provider in &site.providers {
-            writer.0.push(Triple::new(
-                node.clone(),
-                term("provider"),
-                Literal::from(provider.as_ref()),
-            ));
-        }
-        let key = format!(
-            "{} {} {} {}",
-            step.symbol.as_str(),
-            site.unit.as_str(),
-            site.start,
-            site.end
-        );
-        let occurrence = QueryOccurrence {
-            target_source: None,
-            target_revision: None,
-            target: step.symbol.clone(),
-            enclosing: Some(caller.clone()),
-            source: SourceUnitSpan {
-                unit: site.unit.clone(),
-                range: rift_protocol::read::TextRange {
-                    start: site.start,
-                    end: site.end,
-                },
-            },
-            kind: site.kind,
-        };
-        GraphFact::Occurrence {
-            key: &key,
-            occurrence: &occurrence,
-            source: None,
-        }
-        .write_triples(writer)?;
-        let evidence = content_blank_node(&["occurrence", &key]);
-        writer
-            .0
-            .push(Triple::new(node.clone(), term("evidence"), evidence));
+    writer.0.push(Triple::new(
+        step.clone(),
+        term("provider"),
+        Literal::from(claim.provider.as_ref()),
+    ));
+    let key = format!(
+        "{} {} {}",
+        claim.target.candidate.owner, claim.source, claim.key
+    );
+    let site = writer.typed(
+        content_blank_node(&["occurrence", &key]),
+        VocabularyClass::Occurrence,
+    );
+    let target = writer.symbol(&claim.target.candidate.owner)?;
+    writer.link(&target, VocabularyProperty::Usages, site.clone());
+    if let Some(owner) = &claim.owner {
+        let owner = writer.symbol(&owner.candidate.owner)?;
+        writer.link(&site, VocabularyProperty::Of, owner);
     }
+    write_origin(writer, &site, &claim.source);
+    writer.0.extend([
+        Triple::new(step.clone(), term("evidence"), site.clone()),
+        Triple::new(site, term("kind"), Literal::from(claim.kind.0.as_str())),
+    ]);
     Ok(())
+}
+
+fn write_origin(writer: &mut TripleWriter, site: &BlankNode, source: &SourceAddress) {
+    let unit = writer.typed(
+        NamedNode::new_unchecked(source.without_range().to_string()),
+        VocabularyClass::SourceUnit,
+    );
+    let location = if let Some(range) = source.range() {
+        let location = content_blank_node(&[site.as_str(), &source.to_string()]);
+        writer.link(site, VocabularyProperty::Range, location.clone());
+        writer.link(
+            &location,
+            VocabularyProperty::Start,
+            Literal::from(range.start),
+        );
+        writer.link(&location, VocabularyProperty::End, Literal::from(range.end));
+        location
+    } else {
+        site.clone()
+    };
+    writer.link(&location, VocabularyProperty::Unit, unit);
 }
 
 fn term(local: &str) -> NamedNode {
     NamedNode::new_unchecked(format!("{VOCABULARY_NAMESPACE}{local}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_origins_keep_namespaces_selectors_ranges_and_fileless_keys() {
+        for address in [
+            "rift://source?namespace=local&project=app&worktree=main&path=src/lib.rs#2-8",
+            "rift://source?namespace=cargo&package=demo&revision=1.0&path=src/lib.rs#2-8",
+            "rift://source?namespace=stdlib&runtime=python&revision=3.12&key=builtins.print",
+            "rift://source?namespace=url&url=https://example.com/api",
+        ] {
+            let source = SourceAddress::parse(address).expect("source address");
+            let site = BlankNode::new_unchecked("site");
+            let mut writer = TripleWriter::default();
+            write_origin(&mut writer, &site, &source);
+            let unit = NamedNode::new_unchecked(source.without_range().to_string());
+            assert!(writer.0.contains(&Triple::new(
+                unit.clone(),
+                rdf::TYPE,
+                VocabularyClass::SourceUnit.iri()
+            )));
+            let location = if let Some(range) = source.range() {
+                let location = content_blank_node(&[site.as_str(), address]);
+                assert!(writer.0.contains(&Triple::new(
+                    site.clone(),
+                    VocabularyProperty::Range.iri(),
+                    location.clone()
+                )));
+                assert!(writer.0.contains(&Triple::new(
+                    location.clone(),
+                    VocabularyProperty::Start.iri(),
+                    Literal::from(range.start)
+                )));
+                assert!(writer.0.contains(&Triple::new(
+                    location.clone(),
+                    VocabularyProperty::End.iri(),
+                    Literal::from(range.end)
+                )));
+                location
+            } else {
+                site.clone()
+            };
+            assert!(writer.0.contains(&Triple::new(
+                location,
+                VocabularyProperty::Unit.iri(),
+                unit
+            )));
+        }
+    }
 }

@@ -207,7 +207,7 @@ async fn assert_list_reads_across_projects(
     );
     let answer = proxied_call(client, "search", &json!({"query":query})).await?;
     assert_eq!(answer["outcome"], "unavailable", "{answer}");
-    assert_eq!(answer["reason"], "insufficient_coverage", "{answer}");
+    assert_eq!(answer["reason"], "no_results_found", "{answer}");
     // Each syntax read selects one project's publication; a VALUES list does not
     // select a combined graph of registered projects.
     let mut rows = Vec::new();

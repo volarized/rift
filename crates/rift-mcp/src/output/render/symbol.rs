@@ -8,7 +8,7 @@ use rift_protocol::read::{
     SymbolLookupHit,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
-use rift_protocol::symbol_read::SymbolCandidatesResult;
+use rift_protocol::symbol_read::{SymbolBinding, SymbolCandidatesResult};
 
 use super::facts::{
     Facts, author_of, block_of, cut_hash, date_of, describe, location, spaced_name,
@@ -292,6 +292,39 @@ pub(super) fn canonical(
     }
 }
 
+/// Appends the resolver facts of `binding`, one `key: value` fact each.
+fn push_binding(facts: &mut Facts, binding: &SymbolBinding) {
+    for (key, value) in binding.facts() {
+        facts.push(&format!("{key}: {}", super::facts::quoted_value(value)));
+    }
+}
+
+/// Appends how an occurrence was established and the exact target it binds.
+fn push_evidence(
+    facts: &mut Facts,
+    entry: &rift_protocol::mcp_edges::EdgeEntry,
+) -> Result<(), TextError> {
+    facts.push(&super::facts::wire_name(&entry.derivation)?);
+    if let Some(confidence) = entry.confidence {
+        facts.push(&format!("confidence {confidence}"));
+    }
+    if let Some(binding) = &entry.target_binding {
+        if let Some(range) = &binding.range {
+            facts.push(&format!("scope {}-{}", range.start, range.end));
+        }
+        if let Some(source) = &binding.source {
+            facts.push_value(&format!("scope {source}"));
+        }
+        if let Some(target) = &binding.facts {
+            push_binding(facts, target);
+        }
+    }
+    if let Some(producer) = &entry.producer {
+        facts.push_value(&format!("{} {}", producer.name, producer.revision));
+    }
+    Ok(())
+}
+
 /// Writes the candidate edges of one address: each candidate's binding and sources, then one
 /// line per edge with its kind, target and providers, and one indented line per occurrence.
 pub(super) fn edges(
@@ -309,6 +342,7 @@ pub(super) fn edges(
             fqdn,
             candidates,
             pagination,
+            next_cursor,
         } => {
             out.raw_line(0, fqdn.as_str())?;
             if pagination.pages > 1 || pagination.page > 1 {
@@ -316,6 +350,9 @@ pub(super) fn edges(
                     0,
                     &format!("candidates {}/{}:", pagination.page, pagination.pages),
                 )?;
+            }
+            if let Some(cursor) = next_cursor {
+                out.raw_line(0, &format!("next_cursor: {cursor}"))?;
             }
             for candidate in candidates {
                 out.raw_line(0, "candidate:")?;
@@ -334,6 +371,9 @@ pub(super) fn edges(
                     match &edge.from_symbol {
                         Some(caller) => facts.push_value(caller.as_str()),
                         None => facts.push_value(&edge.from.to_string()),
+                    }
+                    if let Some(binding) = &edge.from_binding {
+                        push_binding(&mut facts, binding);
                     }
                     facts.push_value(edge.to.as_str());
                     for provider in &edge.providers {
@@ -355,6 +395,7 @@ pub(super) fn edges(
                         if let Some(target) = &entry.target_source {
                             facts.push_value(&target.to_string());
                         }
+                        push_evidence(&mut facts, entry)?;
                         Lines::new(out, 0, 1).line(1, facts.as_str())?;
                     }
                 }

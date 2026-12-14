@@ -51,7 +51,7 @@ async fn edge_inventories_keep_identified_pairs_beside_unestablished_captures() 
             answer.warnings
         );
     }
-    let input = published.reads.local_search_view_input(true)?;
+    let input = published.reads.local_search_view_input()?;
     assert!(!input.semantic_seeds(100)?.is_empty());
     assert!(input.semantic_seeds(1).is_err(), "seed bounds still apply");
     let (seeds, coverage) = input.inventory_seeds()?;
@@ -60,8 +60,8 @@ async fn edge_inventories_keep_identified_pairs_beside_unestablished_captures() 
     Ok(())
 }
 
-/// An inventory that left a capture out answers its rows, but an absence or an aggregate over
-/// it is a claim the left-out capture may contradict, so those refuse.
+/// An inventory that left a capture out answers absences and aggregates from its established
+/// rows and names the left-out capture in its warnings.
 #[tokio::test]
 async fn edge_inventories_answer_absences_and_aggregates_beside_unestablished_captures()
 -> TestResult {

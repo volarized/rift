@@ -41,7 +41,7 @@ async fn cached_edge_capability_does_not_retry_an_unsupported_operation() {
 
 #[tokio::test]
 async fn missing_edge_coverage_keeps_its_typed_reason() {
-    let value = json!({"outcome":"unavailable", "reason":"insufficient_coverage"});
+    let value = json!({"outcome":"unavailable", "reason":"no_results_found"});
     let (server, client) = operation_client(OperationFixture::EdgeRefusal {
         value: value.clone(),
         problem: false,
@@ -78,11 +78,7 @@ fn symbol(id: &str, name: &str) -> Value {
 }
 
 fn limits() -> crate::edges::EdgeReadLimits {
-    crate::edges::EdgeReadLimits {
-        requests_max: 8,
-        records_max: 100,
-        bytes_max: 1_048_576,
-    }
+    crate::edges::EdgeReadLimits { requests_max: 8 }
 }
 
 #[tokio::test]
@@ -282,27 +278,17 @@ async fn raw_edge_bound_and_capability_refusals_are_explicit() {
             .iter()
             .any(|request| request.path.ends_with("/edges"))
     );
-    for bound in [
-        crate::edges::EdgeReadLimits {
-            requests_max: 0,
-            ..limits()
-        },
-        crate::edges::EdgeReadLimits {
-            records_max: 0,
-            ..limits()
-        },
-        crate::edges::EdgeReadLimits {
-            bytes_max: 1,
-            ..limits()
-        },
-    ] {
-        let (_server, client) = operation_client(OperationFixture::Edges {
-            pages: vec![page(0, true, None)],
-            advertised: true,
-        })
-        .await;
-        assert!(client.edge_pages(&request(), bound).await.is_err());
-    }
+    let (_server, client) = operation_client(OperationFixture::Edges {
+        pages: vec![page(0, true, None)],
+        advertised: true,
+    })
+    .await;
+    assert!(
+        client
+            .edge_pages(&request(), crate::edges::EdgeReadLimits { requests_max: 0 })
+            .await
+            .is_err()
+    );
     let mut invalid = request();
     invalid.packages.clear();
     let (server, client) = operation_client(OperationFixture::Edges {
@@ -520,4 +506,27 @@ async fn raw_edge_pages_refuse_unmerged_edges_and_singular_wire_provider() {
         .await;
         assert!(client.edge_pages(&request(), limits()).await.is_err());
     }
+}
+
+#[tokio::test]
+async fn raw_edge_pages_retain_every_original_record() {
+    let mut answer = page(0, true, None);
+    answer["groups"][0]["edges"] = Value::Array(
+        (0..101)
+            .map(|start| page(start, true, None)["groups"][0]["edges"][0].clone())
+            .collect(),
+    );
+    let (_server, client) = operation_client(OperationFixture::Edges {
+        pages: vec![answer],
+        advertised: true,
+    })
+    .await;
+    let EdgeSearchResult::Page(answer) = client
+        .edge_pages(&request(), limits())
+        .await
+        .expect("all original records")
+    else {
+        panic!("a raw edge page");
+    };
+    assert_eq!(answer.groups[0].edges.len(), 101);
 }

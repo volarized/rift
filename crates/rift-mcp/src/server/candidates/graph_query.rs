@@ -9,7 +9,7 @@ use rift_error::{RiftError, errors};
 use rift_protocol::query::{
     QueryAnswer, QueryConfiguration, QueryParams, QueryReadResult, QueryResult,
 };
-use rift_protocol::read::{Pagination, ReadWarning, SearchHitTarget, SearchResult};
+use rift_protocol::read::{Pagination, ReadWarning, SearchResult};
 use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::{CapturedView, SymbolUnavailableReason};
 use rift_search::sparql::{
@@ -73,21 +73,9 @@ impl RiftMcp {
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
         .map_err(read_failure)?;
-        let resolved = match self
+        let resolved = self
             .published_workspace(super::super::wire::ErrorPhase::Read, deadline)
-            .await
-        {
-            Ok(resolved) => resolved,
-            Err(failure) => {
-                if let Some(preparing) = self.preparing_refusal(&failure).await
-                    && let Some(preparation) = &preparing.published.preparation
-                {
-                    let unavailable = QueryReadResult::Unavailable(preparation.unavailable());
-                    return Ok(Json(unavailable.into()));
-                }
-                return Err(failure);
-            }
-        };
+            .await?;
         let resolved = self.with_known_dependency_context(resolved, deadline).await;
         let Some(revision) = selected_query_revision(&resolved, &query, params.revision.as_ref())
             .map_err(read_failure)?
@@ -206,9 +194,6 @@ impl RiftMcp {
         deadline: RequestDeadline,
         requested_revision: Option<&rift_protocol::revision::Revision>,
     ) -> Result<Result<AcquiredGraph, SearchUnavailable>, ToolFailure> {
-        if let Some(preparation) = &resolved.published.preparation {
-            return Ok(Err(preparation.unavailable()));
-        }
         let mut selected = query.adjacency_selection();
         let local_semantics = if selected.is_none() || query.names_local_graph() {
             query.semantic_inventory()
@@ -237,7 +222,6 @@ impl RiftMcp {
                 query,
                 selected.as_ref(),
                 local_semantics,
-                limits,
                 deadline,
             )
             .await?
@@ -255,15 +239,13 @@ impl RiftMcp {
             Ok(Ok(exact)) => exact,
             Ok(Err(reason)) => return Ok(Err(reason)),
             Err(error) if lacks_coverage(&error) => {
-                return Ok(Err(unavailable(
-                    SymbolUnavailableReason::InsufficientCoverage,
-                )));
+                return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
             }
             Err(error) => return Err(read_failure(error)),
         };
         let retrieved = match tokio::time::timeout_at(
             deadline.at(),
-            Box::pin(self.prepare_retrievals(&resolved, query, limits)),
+            Box::pin(self.prepare_retrievals(&resolved, query, deadline)),
         )
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))??
@@ -272,9 +254,7 @@ impl RiftMcp {
             Err(reason) => return Ok(Err(reason)),
         };
         if !retrieved.is_empty() && !self.engine_tree_matches(&resolved.published).await? {
-            return Ok(Err(unavailable(
-                SymbolUnavailableReason::InsufficientCoverage,
-            )));
+            return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
         }
         if let Err(reason) = accept_acquired_publications(&acquired, exact.as_ref(), &retrieved) {
             return Ok(Err(unavailable(reason.reason())));
@@ -308,21 +288,39 @@ impl RiftMcp {
         &self,
         resolved: &super::super::ResolvedWorkspace,
         query: &GraphQuery,
-        limits: GraphLimits,
+        deadline: RequestDeadline,
     ) -> Result<Result<Vec<AcquiredRetrieval>, SearchUnavailable>, ToolFailure> {
+        use edges::FlowAcquisition;
+
         let mut retrieved = Vec::new();
+        let acquisition = FlowAcquisition::new(self, resolved, deadline);
         for selection in query.retrieval_requests() {
-            let (result, publication) =
-                match Box::pin(self.query_retrieval(selection, limits)).await? {
-                    Ok(result) => result,
-                    Err(reason) => return Ok(Err(reason)),
-                };
-            let flows = match selection.flow_limit {
-                Some(limit) => match Box::pin(self.ranked_flows(resolved, &result, limit)).await? {
+            let (result, publication) = match Box::pin(self.query_retrieval(selection)).await? {
+                Ok(result) => result,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            let flows = if let Some(limit) = selection.flow_limit {
+                let ranked = result.as_ref();
+                let ranked_rows = ranked.results.len();
+                let flow_acquisition = &acquisition;
+                let acquired = rift_tracing::traced!(
+                    component = "search",
+                    operation = "search.flows.acquire",
+                    ranked_rows = ranked_rows,
+                    async move {
+                        Box::pin(flow_acquisition.acquire(ranked, limit, selection.flow_page)).await
+                    }
+                )
+                .await;
+                match acquired {
                     Ok(flows) => Some(flows),
-                    Err(reason) => return Ok(Err(unavailable(reason))),
-                },
-                None => None,
+                    Err(error) if lacks_coverage(&error) => {
+                        return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
+                    }
+                    Err(error) => return Err(read_failure(error)),
+                }
+            } else {
+                None
             };
             retrieved.push(AcquiredRetrieval {
                 result,
@@ -332,55 +330,17 @@ impl RiftMcp {
         }
         Ok(Ok(retrieved))
     }
-
-    /// Walks forward from the ranked symbols of one flow retrieval over the served snapshot.
-    async fn ranked_flows(
-        &self,
-        resolved: &super::super::ResolvedWorkspace,
-        ranked: &SearchResult,
-        limit: usize,
-    ) -> Result<Result<rift_search::sparql::QueryFlows, SymbolUnavailableReason>, ToolFailure> {
-        let mut seeds = Vec::new();
-        for hit in &ranked.results {
-            if let SearchHitTarget::Symbol { symbol } = &hit.hit
-                && let (Some(owner), Some(score)) = (&symbol.fqdn, hit.score)
-                && score.is_finite()
-                && score >= 0.0
-            {
-                seeds.push((owner.clone(), score));
-            }
-        }
-        if seeds.len() > rift_search::sparql::FLOW_SEEDS_MAX {
-            rift_tracing::warn!(
-                component = "search",
-                ranked = seeds.len(),
-                seeds = rift_search::sparql::FLOW_SEEDS_MAX,
-                "ranked flow walk admits only the strongest ranked symbols"
-            );
-            seeds.truncate(rift_search::sparql::FLOW_SEEDS_MAX);
-        }
-        let reads = Arc::clone(&resolved.published.reads);
-        self.blocking
-            .run("ranked flow walk", move || {
-                let (_, context) = super::symbol::local_scope(&reads)?;
-                Ok(reads.ranked_flows_in_context(&seeds, limit, &context))
-            })
-            .await
-            .map_err(read_failure)
-    }
     async fn prepare_edges(
         &self,
         resolved: &super::super::ResolvedWorkspace,
         query: &GraphQuery,
         selected: Option<&AdjacencySelection>,
         local_semantics: Option<SemanticInventory>,
-        limits: GraphLimits,
         deadline: RequestDeadline,
     ) -> Result<Result<AcquiredAdjacency, SearchUnavailable>, ToolFailure> {
         let acquire = async {
             if let Some(selected) = selected {
-                self.acquire_adjacency(resolved, selected, limits, deadline)
-                    .await
+                self.acquire_adjacency(resolved, selected, deadline).await
             } else if let Some(required) = local_semantics {
                 Ok(Ok(self
                     .acquire_semantic_inventory(resolved, required, deadline)
@@ -396,14 +356,17 @@ impl RiftMcp {
                 Err(edges::coverage_failure())
             }
         };
-        let result = tokio::time::timeout_at(deadline.at(), Box::pin(acquire))
-            .await
-            .map_err(|_| read_failure(deadline_failure(deadline.budget())))?;
+        let Ok(result) = tokio::time::timeout_at(deadline.at(), Box::pin(acquire)).await else {
+            return Err(read_failure(self.readiness_failure(deadline).await));
+        };
         match result {
+            Err(error) if error.slug() == errors::lsp::engine_analyzing::SLUG => {
+                Err(read_failure(self.readiness_failure(deadline).await))
+            }
             Ok(acquired) => Ok(acquired),
-            Err(error) if lacks_coverage(&error) => Ok(Err(unavailable(
-                SymbolUnavailableReason::InsufficientCoverage,
-            ))),
+            Err(error) if lacks_coverage(&error) => {
+                Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)))
+            }
             Err(error) => Err(read_failure(error)),
         }
     }
@@ -473,7 +436,7 @@ struct AcquiredGraph {
 
 struct AcquiredRetrieval {
     result: Box<SearchResult>,
-    flows: Option<rift_search::sparql::QueryFlows>,
+    flows: Option<edges::AcquiredFlows>,
     publication: rift_protocol::context::PublicationAgreement,
 }
 
@@ -493,18 +456,24 @@ fn accept_acquired_publications(
     Ok(())
 }
 
+/// Projects the retrieved hits and flows; answers whether a flow walk left claims out.
 fn project_retrievals(
     query: &GraphQuery,
-    retrieved: &[AcquiredRetrieval],
+    retrieved: &mut [AcquiredRetrieval],
     dataset: &mut rift_search::sparql::GraphDatasetBuilder,
-) -> Result<(), RiftError> {
+    warnings: &mut Vec<ReadWarning>,
+) -> Result<bool, RiftError> {
+    let mut partial = false;
     for (selection, entry) in query.retrieval_requests().iter().zip(retrieved) {
-        match &entry.flows {
-            Some(flows) => dataset.insert_flows(selection, flows)?,
-            None => dataset.insert_retrieval(selection, &entry.result)?,
-        }
+        let Some(flows) = entry.flows.take() else {
+            dataset.insert_retrieval(selection, &entry.result)?;
+            continue;
+        };
+        let (flows, gap) = flows.finish(warnings);
+        partial |= gap;
+        dataset.insert_flows(selection, &flows)?;
     }
-    Ok(())
+    Ok(partial)
 }
 
 fn project_local_endpoints(
@@ -713,12 +682,12 @@ impl AcquiredGraph {
             local_semantics,
             acquired,
             exact,
-            retrieved,
+            mut retrieved,
             configuration,
             mut warnings,
         } = self;
         log_acquired_edge_gap(&acquired, &mut warnings);
-        let input = reads.local_search_view_input(true)?;
+        let input = reads.local_search_view_input()?;
         let mut dataset = local_graph(query, limits, &reads, cancellation)?;
         let mut inventory = InventoryCoverage::Complete;
         if let Some(selected) = &selected {
@@ -730,9 +699,7 @@ impl AcquiredGraph {
                 query.edge_reification(),
             ) {
                 if lacks_coverage(&error) {
-                    return Ok(
-                        query_unavailable(SymbolUnavailableReason::InsufficientCoverage).into(),
-                    );
+                    return Ok(query_unavailable(SymbolUnavailableReason::NoResultsFound).into());
                 }
                 return Err(error);
             }
@@ -764,9 +731,10 @@ impl AcquiredGraph {
                 extend_warnings(&mut warnings, input.warnings()?);
             }
         }
-        project_retrievals(query, &retrieved, &mut dataset)?;
+        let flows_partial = project_retrievals(query, &mut retrieved, &mut dataset, &mut warnings)?;
         let partial = exact.as_ref().is_some_and(exact::ExactFacts::is_partial)
             || acquired.leaves_facts_out()
+            || flows_partial
             || inventory == InventoryCoverage::Partial;
         if partial {
             rift_tracing::warn!(
@@ -776,7 +744,7 @@ impl AcquiredGraph {
         }
         if query.names_local_graph() {
             if selected.is_some() {
-                return Ok(query_unavailable(SymbolUnavailableReason::InsufficientCoverage).into());
+                return Ok(query_unavailable(SymbolUnavailableReason::NoResultsFound).into());
             }
             dataset.publish_local_graph()?;
         }
@@ -1017,7 +985,7 @@ fn query_unavailable(reason: SymbolUnavailableReason) -> QueryReadResult {
 
 fn coverage_unavailable(warnings: Vec<ReadWarning>) -> SearchUnavailable {
     SearchUnavailable::Unavailable {
-        reason: SymbolUnavailableReason::InsufficientCoverage,
+        reason: SymbolUnavailableReason::NoResultsFound,
         view: None,
         warnings,
     }
@@ -1714,7 +1682,7 @@ mod tests {
                         ROOT => (A, 1_u64),
                         A => (B, 2),
                         B => (C, 3),
-                        _ => return json_response(&json!({"outcome":"unavailable","reason":"insufficient_coverage"})),
+                        _ => return json_response(&json!({"outcome":"unavailable","reason":"no_results_found"})),
                     };
                     let source = request["include"]["source"] == json!(true);
                     let (seed_symbol, seed_source) = graph_fixture_symbol(seed, source);
@@ -1768,7 +1736,7 @@ mod tests {
                         assert_eq!(request["view"], VIEW);
                         (PACKAGE_ENTRY, PACKAGE_OUTER, 3)
                     }
-                    _ => return json_response(&json!({"outcome":"unavailable","reason":"insufficient_coverage"})),
+                    _ => return json_response(&json!({"outcome":"unavailable","reason":"no_results_found"})),
                 };
                 let symbol = |id: &str| json!({
                     "symbol": {"fqdn":id,"registry":"pypi.org","name":id.split_once('#').expect("declaration").1,"language":"python",
@@ -2184,7 +2152,7 @@ mod tests {
             matches!(
                 metadata,
                 QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::InsufficientCoverage,
+                    reason: SymbolUnavailableReason::NoResultsFound,
                     ..
                 })
             ),
@@ -2515,7 +2483,7 @@ pub fn beta() {}
             matches!(
                 unsupported,
                 QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::InsufficientCoverage,
+                    reason: SymbolUnavailableReason::NoResultsFound,
                     ..
                 })
             ),

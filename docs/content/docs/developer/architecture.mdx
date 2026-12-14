@@ -488,9 +488,9 @@ declarations and syntax elements from the files the workspace's source policy in
 <VersionBadge version="v0.0.47" />
 
 The server starts with an empty publication, then publishes discovered paths, the first bounded
-batch of prepared files, and the complete index. Reads answer from prepared source. The server
-logs [`local_index_preparing`](/docs/mcp#reads) while the selected local scope
-is incomplete. A syntax query returns unavailable while source preparation is incomplete. Static edges are
+batch of prepared files, and the complete index. A read waits for the complete index within
+`[server] readiness_timeout`; when the wait ends first, it fails with `read_unavailable` and the
+indexing progress, through the same gate for every read. Static edges are
 resolved by the publication that completes preparation: an earlier publication holds none and
 reports its static call coverage as unavailable.
 

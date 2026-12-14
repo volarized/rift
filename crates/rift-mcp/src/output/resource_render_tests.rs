@@ -15,8 +15,8 @@ fn workspace_map_renders_indexed_totals_and_language_settings_together() {
             "execution": false, "syntax": true,
             "lsp": {"process": "typescript:tsx", "state": "ready"}
         }],
-        "warnings": [{"code": "local_index_preparing", "prepared": 1,
-                      "detail": "selected local files are still being prepared"}],
+        "warnings": [{"code": "pattern_index_preparing", "prepared": 1, "total": 2,
+                      "detail": "rows of file text are still entering the trigram index"}],
     }))
     .expect("the map fixture deserializes");
     assert_eq!(

@@ -101,14 +101,6 @@ impl IndexedFile {
         self.executable
     }
 
-    /// Records the executable bit captured from the source file's metadata.
-    pub fn set_executable(&mut self, executable: bool) {
-        if self.executable != executable {
-            self.executable = executable;
-            self.state_digest = self.digest.file_state(executable);
-        }
-    }
-
     /// Returns syntax facts without the complete syntax element table.
     #[must_use]
     pub fn syntax(&self) -> &SyntaxFacts {

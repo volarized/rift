@@ -577,3 +577,40 @@ async fn live_rust_analyzer_adds_facts_to_the_static_answer() -> TestResult {
     }
     Ok(())
 }
+
+/// An inferred receiver reaches its method through engine claims at the public flows tool.
+#[cfg(unix)]
+#[tokio::test]
+async fn flows_follow_an_engine_only_call() -> TestResult {
+    let mut files = TYPESCRIPT_SOURCES.to_vec();
+    files.push(TYPESCRIPT_PACKAGE);
+    let engine_directory = tempfile::tempdir()?;
+    let configuration = recorded_engine(
+        engine_directory.path(),
+        TYPESCRIPT_RECORDED,
+        &["typescript"],
+    )?;
+    let arguments = serde_json::json!({
+        "from": "rift://symbol/typescript/src/main#total",
+        "to": "rift://symbol/typescript/src/shapes#Square/area"
+    });
+    let (_directory, client, server_task) = served_workspace(&files, Some(configuration)).await?;
+    let (answer, _) = workspace_client::populated_answer(&client, "flows", &arguments).await?;
+    client.cancel().await?;
+    server_task.await?;
+    let flows = answer["flows"]
+        .as_array()
+        .ok_or_else(|| format!("engine-only flow: {answer:#}"))?;
+    assert!(
+        flows.iter().any(|flow| {
+            let Some(steps) = flow["steps"].as_array() else {
+                return false;
+            };
+            steps.len() == 2
+                && steps[0]["symbol"] == arguments["from"]
+                && steps[1]["symbol"] == arguments["to"]
+        }),
+        "{answer:#}"
+    );
+    Ok(())
+}

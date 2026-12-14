@@ -73,8 +73,6 @@ impl From<&rift_protocol::query::QueryConfiguration> for RetainedViewLimits {
 #[derive(Debug)]
 pub struct LocalSymbolViewInput {
     material: Arc<LocalSymbolMaterial>,
-    /// Whether the publication completed its bounded discovery and assembly.
-    pub ready: bool,
     /// Owning material charge, including retained source, facts and admitted caches.
     retained_bytes: usize,
     query: Option<HeldQuery>,
@@ -202,7 +200,6 @@ impl LocalSymbolViewInput {
             ..local_view_input(
                 Arc::new(self.material.index.with_sources(sources)?),
                 self.material.metadata.to_vec(),
-                self.ready,
             )
         })
     }
@@ -236,7 +233,7 @@ impl LocalSymbolViewInput {
         Ok(Self {
             query: self.query,
             expires: self.expires,
-            ..local_view_input(Arc::clone(&self.material.index), metadata, self.ready)
+            ..local_view_input(Arc::clone(&self.material.index), metadata)
         })
     }
 
@@ -263,7 +260,7 @@ impl LocalSymbolViewInput {
                 .error()
         };
         let index = &self.material.index;
-        if !self.ready || !index.objects_complete() {
+        if !index.objects_complete() {
             return Err(unavailable());
         }
         let mut seeds = Vec::new();
@@ -296,7 +293,7 @@ impl LocalSymbolViewInput {
         &self,
     ) -> Result<(Vec<rift_protocol::read::SymbolFqdn>, InventoryCoverage), RiftError> {
         let index = &self.material.index;
-        let coverage = if self.ready && index.objects_complete() {
+        let coverage = if index.objects_complete() {
             InventoryCoverage::Complete
         } else {
             InventoryCoverage::Partial
@@ -327,11 +324,6 @@ impl LocalSymbolViewInput {
     ) -> Result<InventoryCoverage, RiftError> {
         use rift_search::sparql::{GraphFact, RevisionIri, SymbolAddress, SymbolSelection};
 
-        if !self.ready {
-            return errors::server::search_coverage_unavailable()
-                .operation("graph query acquisition")
-                .fail();
-        }
         let metadata: CapturedMetadata = serde_json::from_slice(&self.material.metadata)
             .map_err(|error| material_error("decode captured metadata", &error))?;
         let revision = RevisionIri::parse(&metadata.revision.to_string())?;
@@ -407,7 +399,6 @@ impl LocalSymbolViewInput {
         cancellation: &rift_search::sparql::QueryCancellation,
         deadline: std::time::Instant,
     ) -> Result<InventoryCoverage, RiftError> {
-        use rift_protocol::read::SymbolSyntaxParams;
         use rift_search::sparql::{RevisionIri, SymbolAddress};
 
         let coverage = self.project_symbols(selection.symbols, dataset, cancellation, deadline)?;
@@ -420,28 +411,25 @@ impl LocalSymbolViewInput {
             ) {
                 continue;
             }
-            let mut request = SymbolSyntaxParams::of(id.clone());
-            loop {
-                check_graph_projection(cancellation, deadline)?;
-                let page = reads.symbol_syntax(&request)?;
-                let revision = RevisionIri::parse(&page.revision.to_string())?;
-                for syntax_element in page
-                    .declarations
-                    .into_iter()
-                    .flat_map(|declaration| declaration.syntax)
-                {
-                    dataset.insert_declared_syntax_element(
-                        id,
-                        &revision,
-                        &syntax_element,
-                        selection.source,
-                    )?;
+            let revision = RevisionIri::parse(&reads.served_revision()?.to_string())?;
+            let batches = if rift_analysis::PackageAnalyzer::has_public_address(id) {
+                candidate_sources(reads, id, cancellation, deadline)?
+            } else {
+                vec![file_scoped_sources(&self.material.index, id)?]
+            };
+            for sources in batches {
+                let mut remaining = rift_protocol::read::SOURCE_READ_BYTES_MAX;
+                for declaration in reads.selected_source_syntax(&sources, &mut remaining)? {
+                    check_graph_projection(cancellation, deadline)?;
+                    for syntax_element in declaration.syntax {
+                        dataset.insert_declared_syntax_element(
+                            id,
+                            &revision,
+                            &syntax_element,
+                            selection.source,
+                        )?;
+                    }
                 }
-                if request.page >= page.pagination.pages {
-                    break;
-                }
-                request.revision = Some(page.revision);
-                request.page += 1;
             }
         }
         Ok(coverage)
@@ -457,6 +445,85 @@ impl LocalSymbolViewInput {
     #[must_use]
     pub fn namespace(&self) -> &SymbolNamespace {
         self.material.index.namespace()
+    }
+}
+
+/// The candidate sources of `id`'s public address, one batch per candidate page.
+fn candidate_sources(
+    reads: &ReadService,
+    id: &SymbolFqdn,
+    cancellation: &rift_search::sparql::QueryCancellation,
+    deadline: std::time::Instant,
+) -> Result<Vec<Vec<rift_protocol::identity::SourceAddress>>, RiftError> {
+    use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult};
+    let mut request = SymbolCandidatesParams {
+        fqdn: rift_analysis::PackageAnalyzer::owner_address(id)?,
+        revision: Some(reads.served_revision()?),
+        source: None,
+        binding: None,
+        include: BTreeSet::default(),
+        page: 1,
+        max_results: rift_protocol::read::MAX_RESULTS_DEFAULT,
+    };
+    let context = reads.local_context()?;
+    let mut batches = Vec::new();
+    loop {
+        check_graph_projection(cancellation, deadline)?;
+        let SymbolCandidatesResult::Candidates {
+            candidates,
+            pagination,
+            ..
+        } = reads.symbol_candidates(&request, &context)?
+        else {
+            return errors::server::read_unavailable()
+                .operation("source syntax")
+                .detail("selected symbol sources are unavailable")
+                .fail();
+        };
+        batches.push(
+            candidates
+                .into_iter()
+                .flat_map(|candidate| candidate.sources)
+                .map(|source| (source.uri.to_string(), source.uri))
+                .collect::<BTreeMap<_, _>>()
+                .into_values()
+                .collect(),
+        );
+        if request.page >= pagination.pages {
+            return Ok(batches);
+        }
+        request.page += 1;
+    }
+}
+
+/// The local sources declaring `id`, a file-scoped document key with no public address.
+fn file_scoped_sources(
+    index: &rift_index::WorkspaceSymbolView,
+    id: &SymbolFqdn,
+) -> Result<Vec<rift_protocol::identity::SourceAddress>, RiftError> {
+    use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
+    let mut sources = Vec::new();
+    loop {
+        let (page, total) =
+            index.symbols_by_identity_page(id, sources.len(), index.results_max())?;
+        if page.is_empty() {
+            return Ok(sources);
+        }
+        for matched in page {
+            let path = SourceTarget::Path(matched.file.path().as_str().to_owned());
+            let range = matched.symbol.item_range;
+            sources.push(
+                SourceAddress::builder(SourceNamespace::Local, path)
+                    .range(rift_protocol::read::TextRange {
+                        start: range.start,
+                        end: range.end,
+                    })
+                    .build()?,
+            );
+        }
+        if sources.len() >= total {
+            return Ok(sources);
+        }
     }
 }
 
@@ -481,7 +548,6 @@ struct HeldQuery {
 #[derive(Debug, Clone)]
 struct HeldView {
     material: Arc<LocalSymbolMaterial>,
-    ready: bool,
     retained_bytes: usize,
     view: CapturedView,
     expires: SystemTime,
@@ -863,9 +929,8 @@ impl LocalSymbolViews {
             });
         let retained_bytes = input.retained_bytes;
         let index_bytes = input.material.index.retained_material_bytes();
-        let ready = input.ready;
         if retained_bytes == 0 {
-            refuse_material(&state, limits, retained_bytes, index_bytes, ready, 0);
+            refuse_material(&state, limits, retained_bytes, index_bytes, 0);
             return Ok(None);
         }
         let id = self.next_key(&mut state)?;
@@ -881,7 +946,6 @@ impl LocalSymbolViews {
         };
         let held = HeldView {
             material: input.material,
-            ready,
             retained_bytes,
             view: view.clone(),
             expires,
@@ -890,14 +954,14 @@ impl LocalSymbolViews {
         };
         let alone = state.single_view_bytes(&id, &held, limits.bytes_max);
         if alone == usize::MAX || alone > limits.bytes_max {
-            refuse_material(&state, limits, retained_bytes, index_bytes, ready, alone);
+            refuse_material(&state, limits, retained_bytes, index_bytes, alone);
             return Ok(None);
         }
         let (released, fits) = Self::admit_material(&mut state, &id, held, limits);
         if !fits {
             // Every other view is released; the released keys alone push past the bound.
             state.views.remove(&id);
-            refuse_material(&state, limits, retained_bytes, index_bytes, ready, alone);
+            refuse_material(&state, limits, retained_bytes, index_bytes, alone);
             return Ok(None);
         }
         if released > 0 {
@@ -940,7 +1004,7 @@ impl LocalSymbolViews {
         // The configured view bound caps this lookup at `retained_views` entries.
         state.views.values_mut().find_map(|held| {
             let query = held.query.as_ref()?;
-            let selected = held.ready && &query.key == key;
+            let selected = &query.key == key;
             selected.then(|| {
                 held.used = used;
                 (held.view.clone(), Arc::clone(&query.bytes))
@@ -1045,9 +1109,6 @@ impl LocalSymbolViews {
         if held.material.index.root() != root || held.material.index.namespace() != owner {
             return Err(SymbolUnavailableReason::ViewContext);
         }
-        if !held.ready {
-            return Err(SymbolUnavailableReason::IndexPreparing);
-        }
         held.used = used;
         Ok(held.clone())
     }
@@ -1058,7 +1119,6 @@ fn refuse_material(
     limits: RetainedViewLimits,
     incoming_bytes: usize,
     index_bytes: usize,
-    ready: bool,
     view_bytes: usize,
 ) {
     rift_tracing::warn!(
@@ -1068,7 +1128,6 @@ fn refuse_material(
         view_bytes,
         incoming_bytes,
         index_bytes,
-        ready,
         bytes_max = limits.bytes_max,
         "retained read material exceeds the byte bound"
     );
@@ -1119,9 +1178,9 @@ impl ReadService {
     ///
     /// # Errors
     /// Returns the original captured index or read failure.
-    pub fn local_search_view_input(&self, ready: bool) -> Result<LocalSymbolViewInput, RiftError> {
+    pub fn local_search_view_input(&self) -> Result<LocalSymbolViewInput, RiftError> {
         let (index, metadata) = self.local_view_material()?;
-        Ok(local_view_input(index, metadata, ready))
+        Ok(local_view_input(index, metadata))
     }
 
     fn local_view_material(
@@ -1147,7 +1206,6 @@ fn material_error(operation: &str, error: &impl std::fmt::Display) -> RiftError 
 fn local_view_input(
     index: Arc<rift_index::WorkspaceSymbolView>,
     metadata: Vec<u8>,
-    ready: bool,
 ) -> LocalSymbolViewInput {
     let material = Arc::new(LocalSymbolMaterial {
         index,
@@ -1158,7 +1216,6 @@ fn local_view_input(
         .saturating_add(material.metadata.len());
     LocalSymbolViewInput {
         material,
-        ready,
         retained_bytes,
         query: None,
         expires: None,

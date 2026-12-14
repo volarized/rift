@@ -105,26 +105,11 @@ pub(super) fn sites(
             reference.target.end,
         )? && seeds.contains(&caller)
         {
-            insert(
-                &mut sites,
-                file,
-                &lines,
-                caller,
-                reference.target,
-                kinds,
-                selection.records_max,
-            )?;
+            insert(&mut sites, file, &lines, caller, reference.target, kinds)?;
         }
     }
     if selection.references {
-        reference_sites(
-            reads,
-            file,
-            seeds,
-            selection.records_max,
-            &lines,
-            &mut sites,
-        )?;
+        reference_sites(reads, file, seeds, &lines, &mut sites)?;
     }
     let mut headers = BTreeMap::new();
     for seed in seeds {
@@ -164,7 +149,6 @@ pub(super) fn sites(
                 caller,
                 header.target,
                 [header.kind],
-                selection.records_max,
             )?;
         }
     }
@@ -175,7 +159,6 @@ fn reference_sites(
     reads: &ReadService,
     file: &rift_index::IndexedFile,
     seeds: &BTreeSet<SymbolFqdn>,
-    maximum: usize,
     lines: &LineIndex,
     sites: &mut BTreeMap<(SymbolFqdn, u64, u64), Site>,
 ) -> Result<(), RiftError> {
@@ -206,15 +189,7 @@ fn reference_sites(
             super::super::edge_enclosing_symbol(reads, file, range.start, range.end)?
             && seeds.contains(&caller)
         {
-            insert(
-                sites,
-                file,
-                lines,
-                caller,
-                range,
-                [EdgeKind::References],
-                maximum,
-            )?;
+            insert(sites, file, lines, caller, range, [EdgeKind::References])?;
         }
     }
     Ok(())
@@ -227,15 +202,11 @@ fn insert(
     caller: SymbolFqdn,
     range: rift_syntax::ByteRange,
     kinds: impl IntoIterator<Item = EdgeKind>,
-    maximum: usize,
 ) -> Result<(), RiftError> {
     let key = (caller.clone(), range.start, range.end);
     if let Some(site) = sites.get_mut(&key) {
         site.kinds.extend(kinds);
         return Ok(());
-    }
-    if sites.len() == maximum {
-        return Err(graph_call_coverage());
     }
     let start = usize::try_from(range.start).map_err(|_| graph_call_coverage())?;
     let end = usize::try_from(range.end).map_err(|_| graph_call_coverage())?;
@@ -294,7 +265,6 @@ pub(super) async fn read(
             .collect::<Vec<_>>();
         let answers = session.definition_batch(&positions).await?;
         for (site, locations) in chunk.iter().zip(answers) {
-            report.charge(locations.len().saturating_add(site.kinds.len()))?;
             report.targets.push(Answer {
                 site: site.clone(),
                 locations,

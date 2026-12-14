@@ -3,9 +3,8 @@
 use rift_core::{ContributionReference, PortableSymbolFacts};
 use rift_protocol::{
     identity::{SourceAddress, SymbolAddress, SymbolFqdn},
-    read::{Pagination, SOURCE_READ_BYTES_MAX},
     symbol_read::{
-        CandidateSymbol, SYMBOL_MAX_RESULTS, SYMBOL_SOURCES_MAX, SymbolBinding, SymbolCandidate,
+        CandidateSymbol, SYMBOL_MAX_RESULTS, SymbolBinding, SymbolCandidate,
         SymbolCandidatesParams, SymbolCandidatesResult, SymbolSource, SymbolSourceInclude,
         SymbolUnavailableReason,
     },
@@ -129,6 +128,11 @@ impl CandidateContribution {
     pub fn matches_source(&self, source: &SourceAddress) -> bool {
         SymbolCandidatesParams::accepts_selected_source(source, &self.source.uri)
     }
+    /// Portable categories of the candidate this contribution belongs to.
+    #[must_use]
+    pub fn source_kinds(&self) -> &[rift_protocol::read::SymbolKind] {
+        &self.symbol.kinds
+    }
     /// Public symbol address established by the language provider.
     #[must_use]
     pub const fn address(&self) -> &SymbolAddress {
@@ -166,131 +170,91 @@ impl SymbolCandidateCatalog {
         }
         Ok(self)
     }
-    /// Pins local source metadata to the commit selected by the source-state reader.
-    ///
-    /// # Errors
-    /// Refuses a source address whose state cannot carry the selected commit.
-    pub fn at_local_revision(mut self, revision: &str) -> Result<Self, rift_error::RiftError> {
-        use rift_protocol::identity::SourceNamespace;
-        for row in &mut self.contributions {
-            if row.source.uri.namespace() != SourceNamespace::Local {
-                continue;
-            }
-            let uri = &row.source.uri;
-            if uri.selector("cached").is_some()
-                || uri
-                    .selector("revision")
-                    .is_some_and(|selected| selected != revision)
-            {
-                return rift_error::errors::server::read_unavailable()
-                    .operation("symbols")
-                    .detail("the source state conflicts with the selected revision")
-                    .fail();
-            }
-            let mut selected = SourceAddress::builder(SourceNamespace::Local, uri.target().clone());
-            for key in ["project", "worktree", "submodule", "profile"] {
-                if let Some(value) = uri.selector(key) {
-                    selected = selected.selector(key, value);
-                }
-            }
-            selected = selected.selector("revision", revision);
-            if let Some(range) = uri.range() {
-                selected = selected.range(range.clone());
-            }
-            row.source.uri = selected.build()?;
-        }
-        Ok(self)
+    /// Whether every declaration of the address's language has identity, so the
+    /// candidates found are all of them.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        self.complete
     }
-    /// Retained locator metadata. Response cuts never remove entries from this inventory.
+    /// Every retained contribution, before selection.
     pub fn contributions(&self) -> impl Iterator<Item = &CandidateContribution> {
         self.contributions.iter()
-    }
-    /// Original provider members belonging to this exact candidate, without address deduplication.
-    pub fn candidate_contributions<'catalog>(
-        &'catalog self,
-        identity: &'catalog SymbolCandidateIdentity,
-    ) -> impl Iterator<Item = &'catalog CandidateContribution> {
-        self.contributions
-            .iter()
-            .filter(move |row| &row.identity == identity)
-    }
-    /// Resolves selected candidate identities for later graph reads.
-    ///
-    /// # Errors
-    /// Refuses a source or complete binding that selects no contribution, or incomplete coverage.
-    pub fn identities(
-        &self,
-        request: &SymbolCandidatesParams,
-    ) -> Result<Vec<&SymbolCandidateIdentity>, SymbolUnavailableReason> {
-        Ok(self.selected(request, None)?.keys().copied().collect())
     }
     /// Retains selected original members before candidate paging, under the symbol source bound.
     ///
     /// # Errors
-    /// Refuses the same source, binding, coverage and source-count failures as candidate reads.
+    /// Refuses the same source, binding and source-count failures as candidate reads.
     pub fn selected_contributions(
         &self,
         request: &SymbolCandidatesParams,
     ) -> Result<Vec<&CandidateContribution>, SymbolUnavailableReason> {
-        Ok(self
-            .selected(request, Some(SYMBOL_SOURCES_MAX))?
-            .into_values()
-            .flatten()
-            .collect())
+        Ok(self.selected(request)?.into_values().flatten().collect())
     }
     /// Reads selected candidates without dropping retained locator metadata.
     #[must_use]
     pub fn read(&self, request: &SymbolCandidatesParams) -> SymbolCandidatesResult {
-        self.read_selected(request)
+        self.read_selected(request, project)
             .unwrap_or_else(|reason| SymbolCandidatesResult::unavailable(request, reason))
     }
     fn read_selected(
         &self,
         request: &SymbolCandidatesParams,
+        mut project: impl FnMut(
+            &SymbolCandidateIdentity,
+            &[Vec<&CandidateContribution>],
+            &SymbolCandidatesParams,
+        ) -> Result<SymbolCandidate, SymbolUnavailableReason>,
     ) -> Result<SymbolCandidatesResult, SymbolUnavailableReason> {
         let valid_page =
             request.page > 0 && (1..=SYMBOL_MAX_RESULTS).contains(&request.max_results);
         if !valid_page {
             return Err(SymbolUnavailableReason::ResultBound);
         }
-        let selected = self.selected(request, Some(SYMBOL_SOURCES_MAX))?;
-        let pagination = Pagination::new(request.page, request.max_results, selected.len() as u64);
-        let mut candidates = Vec::new();
-        let byte_limit = usize::try_from(SOURCE_READ_BYTES_MAX)
-            .map_err(|_| SymbolUnavailableReason::ResultBound)?;
-        let page_limit = usize::try_from(request.max_results)
-            .map_err(|_| SymbolUnavailableReason::ResultBound)?;
-        let mut remaining = byte_limit;
-        for (identity, contributions) in selected
+        let candidates = self
+            .selected(request)?
             .into_iter()
-            .skip(pagination.offset())
-            .take(page_limit)
-        {
-            let candidate = project(identity, &contributions, request)?;
-            let bytes = rift_protocol::message::encode_bounded(&candidate, remaining)
-                .map_err(|_| SymbolUnavailableReason::ResultBound)?;
-            remaining -= bytes.len();
-            candidates.push(candidate);
+            .map(|(identity, contributions)| (identity, source_groups(contributions)))
+            .collect::<Vec<_>>();
+        let total = candidates
+            .iter()
+            .map(|(_, sources)| sources.len())
+            .sum::<usize>();
+        let pagination =
+            rift_protocol::read::Pagination::new(request.page, request.max_results, total as u64);
+        let mut skipped = pagination.offset();
+        let mut remaining = usize::try_from(request.max_results).unwrap_or(usize::MAX);
+        let mut page = Vec::new();
+        for (identity, sources) in candidates {
+            if skipped >= sources.len() {
+                skipped -= sources.len();
+                continue;
+            }
+            if remaining == 0 {
+                break;
+            }
+            let taken = (sources.len() - skipped).min(remaining);
+            page.push(project(
+                identity,
+                &sources[skipped..skipped + taken],
+                request,
+            )?);
+            skipped = 0;
+            remaining -= taken;
         }
-        let answer = SymbolCandidatesResult::Candidates {
+        Ok(SymbolCandidatesResult::Candidates {
             fqdn: request.fqdn.clone(),
-            candidates,
+            candidates: page,
             pagination,
-        };
-        rift_protocol::message::encode_bounded(&answer, byte_limit)
-            .map_err(|_| SymbolUnavailableReason::ResultBound)?;
-        Ok(answer)
+        })
     }
     fn selected<'catalog>(
         &'catalog self,
         request: &SymbolCandidatesParams,
-        max_sources: Option<usize>,
     ) -> Result<
         BTreeMap<&'catalog SymbolCandidateIdentity, Vec<&'catalog CandidateContribution>>,
         SymbolUnavailableReason,
     > {
         let mut selected = BTreeMap::<_, Vec<_>>::new();
-        let mut count = 0_usize;
         for contribution in &self.contributions {
             if contribution.symbol.fqdn != request.fqdn {
                 continue;
@@ -305,10 +269,6 @@ impl SymbolCandidateCatalog {
             if !request.accepts_source(&contribution.source.uri) {
                 continue;
             }
-            if max_sources.is_some_and(|max| count >= max) {
-                return Err(SymbolUnavailableReason::ResultBound);
-            }
-            count = count.saturating_add(1);
             selected
                 .entry(&contribution.identity)
                 .or_default()
@@ -318,83 +278,73 @@ impl SymbolCandidateCatalog {
         if selected.is_empty() && explicit {
             return Err(SymbolUnavailableReason::Selection);
         }
-        if !self.complete {
-            return Err(SymbolUnavailableReason::InsufficientCoverage);
+        // Found candidates are positive evidence; incomplete coverage refuses only absence.
+        if selected.is_empty() && !self.complete {
+            return Err(SymbolUnavailableReason::NoResultsFound);
         }
         if selected.values().any(|rows| {
             rows.split_first()
                 .is_some_and(|(first, rest)| rest.iter().any(|row| row.symbol != first.symbol))
         }) {
-            return Err(SymbolUnavailableReason::InsufficientCoverage);
+            return Err(SymbolUnavailableReason::NoResultsFound);
         }
         Ok(selected)
     }
 }
 
-fn project(
-    identity: &SymbolCandidateIdentity,
-    contributions: &[&CandidateContribution],
-    request: &SymbolCandidatesParams,
-) -> Result<SymbolCandidate, SymbolUnavailableReason> {
-    let mut sources = BTreeMap::<(String, String), (SymbolSource, usize)>::new();
-    let mut bytes = 0_usize;
-    let byte_limit =
-        usize::try_from(SOURCE_READ_BYTES_MAX).map_err(|_| SymbolUnavailableReason::ResultBound)?;
+fn source_groups(contributions: Vec<&CandidateContribution>) -> Vec<Vec<&CandidateContribution>> {
+    let mut sources = BTreeMap::<_, Vec<_>>::new();
     for contribution in contributions {
         let source = &contribution.source;
-        let signatures = if request.include.contains(&SymbolSourceInclude::Signatures) {
-            source.signatures.as_slice()
-        } else {
-            &[]
+        sources
+            .entry((
+                source.uri.without_range().to_string(),
+                source.uri.range().map(|range| (range.start, range.end)),
+                source.language.identity_segment(),
+            ))
+            .or_default()
+            .push(contribution);
+    }
+    sources.into_values().collect()
+}
+
+fn project(
+    identity: &SymbolCandidateIdentity,
+    sources: &[Vec<&CandidateContribution>],
+    request: &SymbolCandidatesParams,
+) -> Result<SymbolCandidate, SymbolUnavailableReason> {
+    let signatures = request.include.contains(&SymbolSourceInclude::Signatures);
+    let documentation = request
+        .include
+        .contains(&SymbolSourceInclude::Documentation);
+    let mut projected = Vec::with_capacity(sources.len());
+    for contributions in sources {
+        let source = &contributions[0].source;
+        let mut selected = SymbolSource {
+            uri: source.uri.clone(),
+            language: source.language.clone(),
+            origin: source.origin.clone(),
+            signatures: Vec::new(),
+            documentation: Vec::new(),
         };
-        let documentation = if request
-            .include
-            .contains(&SymbolSourceInclude::Documentation)
-        {
-            source.documentation.as_slice()
-        } else {
-            &[]
-        };
-        rift_protocol::message::encode_bounded(&(signatures, documentation), byte_limit)
-            .map_err(|_| SymbolUnavailableReason::ResultBound)?;
-        let (selected, size) = sources
-            .entry((source.uri.to_string(), source.language.identity_segment()))
-            .or_insert_with(|| {
-                (
-                    SymbolSource {
-                        uri: source.uri.clone(),
-                        language: source.language.clone(),
-                        origin: source.origin.clone(),
-                        signatures: Vec::new(),
-                        documentation: Vec::new(),
-                    },
-                    0,
-                )
-            });
-        if selected.origin != source.origin {
-            return Err(SymbolUnavailableReason::InsufficientCoverage);
+        for contribution in contributions {
+            let source = &contribution.source;
+            if selected.origin != source.origin {
+                return Err(SymbolUnavailableReason::NoResultsFound);
+            }
+            if signatures {
+                append_unique(&mut selected.signatures, &source.signatures);
+            }
+            if documentation {
+                append_unique(&mut selected.documentation, &source.documentation);
+            }
         }
-        if request.include.contains(&SymbolSourceInclude::Signatures) {
-            append_unique(&mut selected.signatures, &source.signatures);
-        }
-        if request
-            .include
-            .contains(&SymbolSourceInclude::Documentation)
-        {
-            append_unique(&mut selected.documentation, &source.documentation);
-        }
-        let encoded = rift_protocol::message::encode_bounded(selected, byte_limit)
-            .map_err(|_| SymbolUnavailableReason::ResultBound)?;
-        bytes = bytes.saturating_sub(*size).saturating_add(encoded.len());
-        *size = encoded.len();
-        if bytes > byte_limit {
-            return Err(SymbolUnavailableReason::ResultBound);
-        }
+        projected.push(selected);
     }
     Ok(SymbolCandidate {
-        symbol: contributions[0].symbol.clone(),
+        symbol: sources[0][0].symbol.clone(),
         binding: (!identity.binding.is_empty()).then(|| identity.binding.clone()),
-        sources: sources.into_values().map(|(source, _)| source).collect(),
+        sources: projected,
     })
 }
 fn append_unique<T: Clone + PartialEq>(selected: &mut Vec<T>, values: &[T]) {

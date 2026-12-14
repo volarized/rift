@@ -59,9 +59,8 @@ mod tests;
 pub const LOCAL_GRAPH: &str = "urn:rift:graph:local";
 
 pub use dataset::{
-    FlowCallSite, GraphDataset, GraphDatasetBuilder, GraphFact, HistoryEvent, QueryFlow,
-    QueryFlowStep, QueryFlows, RevisionIri, SymbolAddress, SymbolRelation, SyntaxAddress,
-    SyntaxFact, SyntaxLocation,
+    GraphDataset, GraphDatasetBuilder, GraphFact, HistoryEvent, QueryFlows, RevisionIri,
+    SymbolAddress, SymbolRelation, SyntaxAddress, SyntaxFact, SyntaxLocation,
 };
 pub use evaluation::{GraphAnswer, GraphTerm, QueryCancellation, SolutionTable};
 pub use inventory::{
@@ -78,7 +77,7 @@ pub use query::GraphQuery;
 pub use requirements::{
     AdjacencySelection, AdjacencyStep, ReachedContributions, SymbolSelection, SyntaxSelection,
 };
-pub use retrieval::{FLOW_SEEDS_MAX, RetrievalSelection};
+pub use retrieval::RetrievalSelection;
 pub use vocabulary::{
     PropertyDefinition, VOCABULARY_NAMESPACE, VocabularyClass, VocabularyProperty,
     VocabularyResource, VocabularyValue,

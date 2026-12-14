@@ -498,7 +498,7 @@ async fn anchored_call_usages_keep_exact_invocation_ranges() -> TestResult {
     assert_eq!(empty["answer"], calls["answer"], "{empty}");
     assert_eq!(empty["reason"], calls["reason"], "{empty}");
     if empty["answer"].is_null() {
-        assert_eq!(empty["reason"], "insufficient_coverage", "{empty}");
+        assert_eq!(empty["reason"], "no_results_found", "{empty}");
     } else {
         assert_eq!(empty["answer"], json!({"result":"boolean", "value": false}));
     }
@@ -509,7 +509,7 @@ async fn anchored_call_usages_keep_exact_invocation_ranges() -> TestResult {
          :usages ?u . ?u :kind 'calls' }",
     )
     .await?;
-    assert_eq!(uncovered["reason"], "insufficient_coverage", "{uncovered}");
+    assert_eq!(uncovered["reason"], "no_results_found", "{uncovered}");
     client.cancel().await?;
     Ok(())
 }
@@ -543,10 +543,7 @@ async fn retrieval_projections_keep_ranked_and_regex_results_and_refuse_missing_
     ] {
         let unavailable = statement(&client, text).await?;
         assert_eq!(unavailable["outcome"], "unavailable", "{unavailable}");
-        assert_eq!(
-            unavailable["reason"], "insufficient_coverage",
-            "{unavailable}"
-        );
+        assert_eq!(unavailable["reason"], "no_results_found", "{unavailable}");
     }
     client.cancel().await?;
     Ok(())
@@ -782,9 +779,9 @@ async fn captured_calls_answer_an_inventory_beside_a_dependency_context() -> Tes
     Ok(())
 }
 
-/// A failed engine keeps the captured call inventory and names the missing analysis (#760).
+/// A failed engine refuses the inventory with a typed tool error.
 #[tokio::test]
-async fn captured_calls_answer_an_inventory_when_the_engine_is_unavailable() -> TestResult {
+async fn an_unavailable_engine_returns_a_typed_inventory_failure() -> TestResult {
     let mut source = String::from("def bound_leaf() -> int:\n    return 1\n");
     for index in 0..80 {
         source.push_str(
@@ -801,28 +798,31 @@ async fn captured_calls_answer_an_inventory_when_the_engine_is_unavailable() -> 
         Some("[languages.python.lsp]\ncommand = ['rift-test-missing-engine']\n".to_owned()),
     )
     .await?;
-    let (answer, diagnostics) = populated_query(
-        &client,
-        &QueryParams {
-            query: "SELECT ?from ?to WHERE { ?s :calls ?t . ?s :name ?from . ?t :name ?to }"
-                .to_owned(),
+    for (text, expected) in [
+        (
+            "SELECT ?from ?to WHERE { ?s :calls ?t . ?s :name ?from . ?t :name ?to }",
+            rift_protocol::error::ErrorCode::CapabilityUnavailable,
+        ),
+        (
+            "SELECT (COUNT(?t) AS ?n) WHERE { ?s :calls ?t }",
+            rift_protocol::error::ErrorCode::TemporarilyUnavailable,
+        ),
+    ] {
+        let params = QueryParams {
+            query: text.to_owned(),
             max_results: 100,
             ..Default::default()
-        },
-    )
-    .await?;
-    let pairs = named_pairs(&answer, "from", "to")?;
-    assert_eq!(pairs.len(), 80, "{answer}");
-    assert!(
-        pairs.contains(&("bound_caller_79", "bound_leaf")),
-        "{answer}"
-    );
-    assert_logged_warning(&answer, &diagnostics, "engine_analysis_unavailable");
-    let (count, diagnostics) =
-        statement_with_diagnostics(&client, "SELECT (COUNT(?t) AS ?n) WHERE { ?s :calls ?t }")
-            .await?;
-    assert_eq!(query::rows(&count)?.len(), 1, "{count}");
-    assert_logged_warning(&count, &diagnostics, "engine_analysis_unavailable");
+        };
+        let failure = crate::workspace_client::failed_call(
+            client
+                .call_tool(crate::workspace_client::tool_request(
+                    "search",
+                    &serde_json::to_value(params)?,
+                ))
+                .await,
+        )?;
+        assert_eq!(failure.code, expected, "{failure:?}");
+    }
     client.cancel().await?;
     Ok(())
 }
@@ -857,10 +857,7 @@ async fn disabled_local_symbol_inventory_refuses_absence_and_keeps_package_reads
     ] {
         let (answer, diagnostics) = statement_with_diagnostics(&client, text).await?;
         assert_eq!(answer["outcome"], "unavailable", "{text}: {answer}");
-        assert_eq!(
-            answer["reason"], "insufficient_coverage",
-            "{text}: {answer}"
-        );
+        assert_eq!(answer["reason"], "no_results_found", "{text}: {answer}");
         assert_logged_warning(&answer, &diagnostics, "local_symbol_inventory_unavailable");
         assert!(answer.get("answer").is_none(), "{text}: {answer}");
         assert!(answer.get("pagination").is_none(), "{text}: {answer}");

@@ -8,7 +8,6 @@ use rift_protocol::read::{
 };
 
 use crate::ReadService;
-use crate::traversal::TRAVERSAL_SYMBOLS_MAX;
 
 use super::{CallCorroboration, CallDestination, CallProvider, GraphCalls};
 
@@ -85,7 +84,7 @@ pub(super) async fn confirm_reference_sites(
     if pending.is_empty() {
         return calls;
     }
-    'targets: for (target, records) in pending {
+    for (target, records) in pending {
         if tokio::time::Instant::now() >= deadline {
             break;
         }
@@ -106,9 +105,6 @@ pub(super) async fn confirm_reference_sites(
         }
         let positions = &report.positions;
         for position in records {
-            if calls.corroboration.len() == TRAVERSAL_SYMBOLS_MAX {
-                break 'targets;
-            }
             let record = &calls.corroboration[position];
             let Some(observed) = reference_witness(positions, record) else {
                 continue;
@@ -158,7 +154,6 @@ pub(super) struct CapturedCalls<'read> {
     reads: &'read ReadService,
     direction: TraversalDirection,
     edges: Vec<&'read rift_index::Edge>,
-    truncated: bool,
     edge_complete: bool,
 }
 
@@ -173,10 +168,10 @@ impl<'read> CapturedCalls<'read> {
             TraversalDirection::In => store.incoming(seed),
             TraversalDirection::Out => store.outgoing(seed),
         };
-        let mut calls = adjacent
+        let calls = adjacent
             .iter()
             .filter(|edge| edge.kind() == EdgeKind::Calls && edge.static_callee().is_some());
-        let edges = calls.by_ref().take(TRAVERSAL_SYMBOLS_MAX).collect();
+        let edges = calls.collect();
         let edge_complete = super::edge_declarations(reads, seed).is_ok_and(|declarations| {
             !declarations.is_empty()
                 && declarations.iter().all(|declaration| {
@@ -194,13 +189,12 @@ impl<'read> CapturedCalls<'read> {
             reads,
             direction,
             edges,
-            truncated: calls.next().is_some(),
             edge_complete,
         }
     }
 
     pub(super) const fn is_complete(&self) -> bool {
-        self.edge_complete && !self.truncated
+        self.edge_complete
     }
 
     pub(super) fn answer(self) -> Option<GraphCalls> {
@@ -237,7 +231,6 @@ impl<'read> CapturedCalls<'read> {
         for (neighbor, ranges) in std::mem::take(&mut engine.local) {
             local.entry(neighbor).or_default().extend(ranges);
         }
-        engine.complete &= !self.truncated;
         for edge in self.edges {
             let neighbor = match self.direction {
                 TraversalDirection::In => edge.from(),
@@ -362,21 +355,14 @@ fn rust_trait_method(
         crate::read::source_unit_id(declaration.file.path()).as_str(),
     )
     .ok()?;
-    Some(
-        reads
-            .edges()
-            .outgoing(&owner)
-            .iter()
-            .take(TRAVERSAL_SYMBOLS_MAX)
-            .any(|edge| {
-                let location = edge.occurrence();
-                edge.kind() == EdgeKind::Implements
-                    && edge.to().as_str() == trait_id
-                    && location.unit() == &unit
-                    && implementation.range.start <= location.range().start()
-                    && location.range().end() <= implementation.type_path.start
-            }),
-    )
+    Some(reads.edges().outgoing(&owner).iter().any(|edge| {
+        let location = edge.occurrence();
+        edge.kind() == EdgeKind::Implements
+            && edge.to().as_str() == trait_id
+            && location.unit() == &unit
+            && implementation.range.start <= location.range().start()
+            && location.range().end() <= implementation.type_path.start
+    }))
 }
 
 fn caller_contains(
@@ -496,9 +482,6 @@ impl CallEvidence {
             for (provider, destination) in destinations {
                 let agrees = agrees_with(destination);
                 conflict |= !agrees;
-                if records.len() == TRAVERSAL_SYMBOLS_MAX {
-                    return true;
-                }
                 records.push(CallCorroboration {
                     authored: span.clone(),
                     callee: TextRange {

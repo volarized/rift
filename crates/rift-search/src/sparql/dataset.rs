@@ -16,7 +16,7 @@ mod flows;
 mod reified_edges;
 mod retrieval;
 
-pub use flows::{FlowCallSite, QueryFlow, QueryFlowStep, QueryFlows};
+pub use flows::QueryFlows;
 
 /// IRI prefix of a symbol FQDN.
 const SYMBOL_PREFIX: &str = "rift://symbol/";

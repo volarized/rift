@@ -112,10 +112,7 @@ async fn proxy_keeps_dependency_call_paths_and_original_source_bytes() -> TestRe
     await_workspace_ready(&client).await?;
     let unadmitted = proxied_call(&client, "search", &json!({"query":statement})).await?;
     assert_eq!(unadmitted["outcome"], "unavailable", "{unadmitted}");
-    assert_eq!(
-        unadmitted["reason"], "insufficient_coverage",
-        "{unadmitted}"
-    );
+    assert_eq!(unadmitted["reason"], "no_results_found", "{unadmitted}");
     assert!(!fixture.requests().await.iter().any(|request| {
         request.uri.ends_with("/sources")
             && request

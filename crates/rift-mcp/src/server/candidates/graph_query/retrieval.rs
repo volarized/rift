@@ -1,4 +1,4 @@
-//! Retains the selected producer pages, up to the retrieval bounds, before graph evaluation.
+//! Retains every selected producer page before graph evaluation.
 
 use rift_error::RiftError;
 use rift_protocol::context::PublicationAgreement;
@@ -9,18 +9,14 @@ use rift_search::sparql::RetrievalSelection;
 
 use super::{RiftMcp, ToolFailure, edges::coverage_failure, read_failure};
 
-const PRODUCER_PAGES_MAX: usize = 64;
-
 impl RiftMcp {
     pub(super) async fn query_retrieval(
         &self,
         selection: &RetrievalSelection,
-        limits: rift_search::sparql::GraphLimits,
     ) -> Result<Result<(Box<SearchResult>, PublicationAgreement), SearchUnavailable>, ToolFailure>
     {
         Box::pin(collect_retrieval(
             selection.request.clone(),
-            limits,
             read_failure,
             |request| self.graph_search(request, true),
         ))
@@ -28,19 +24,9 @@ impl RiftMcp {
     }
 }
 
-/// Acquires the producer pages one query service selects, up to the retrieval's bounds.
-///
-/// A producer bound never refuses the retrieval: a page that reports a producer bound
-/// (`results_truncated`, `lexical_ranking_truncated`, `pattern_matches_truncated`,
-/// `query_narrowed`, `change_truncated`) is held as the producer answered it, and the
-/// acquisition stops at `solutions_max` rows, at `literal_bytes_max` bytes, or after
-/// [`PRODUCER_PAGES_MAX`] pages with what it holds. The evaluation then answers and pages
-/// over those rows, so `pagination.total` counts what the producer returned. Each cut is
-/// written to the log once per retrieval and never reaches the answer. Missing facts (a
-/// preparing index, a stale view, an absent package, a failed global read) still refuse.
+/// Acquires every selected producer page at one publication before graph evaluation.
 pub(crate) async fn collect_retrieval<E, F>(
     mut request: SearchParams,
-    limits: rift_search::sparql::GraphLimits,
     map_error: impl Fn(RiftError) -> E,
     mut read: impl FnMut(SearchParams) -> F,
 ) -> Result<Result<(Box<SearchResult>, PublicationAgreement), SearchUnavailable>, E>
@@ -54,8 +40,7 @@ where
     let mut held: Option<Box<SearchResult>> = None;
     let mut publication = PublicationAgreement::default();
     let mut cuts = ProducerCuts::default();
-    let mut bytes_left = limits.literal_bytes_max();
-    for _ in 0..PRODUCER_PAGES_MAX {
+    loop {
         let (result, observed) = read(request.clone()).await?;
         if let Err(reason) = publication.join(&observed) {
             return Ok(Err(SearchUnavailable::Unavailable {
@@ -79,32 +64,12 @@ where
         let more = !one_page && next <= page.pagination.pages;
         if more && (page.view.is_none() || page.results.is_empty()) {
             return Ok(Err(unavailable(
-                SymbolUnavailableReason::InsufficientCoverage,
+                SymbolUnavailableReason::NoResultsFound,
                 page,
             )));
         }
-        let room = limits
-            .solutions_max()
-            .saturating_sub(held.as_ref().map_or(0, |held| held.results.len()));
-        if page.results.len() > room {
-            page.results.truncate(room);
-            cuts.note(ProducerCut::Solutions {
-                max: limits.solutions_max(),
-            });
-        }
-        let fitting = fitting_results(&page, bytes_left).map_err(&map_error)?;
-        if fitting < page.results.len() {
-            page.results.truncate(fitting);
-            cuts.note(ProducerCut::Bytes {
-                max: limits.literal_bytes_max(),
-            });
-        }
-        let bytes = crate::proxy::encode_bounded(&page, bytes_left)
-            .map_err(|_| map_error(coverage_failure()))?;
-        bytes_left -= bytes.len();
-        let stopped = cuts.stops_acquisition();
         hold_page(&mut held, &mut request, page);
-        if !more || stopped {
+        if !more {
             cuts.record(&request);
             return held
                 .map(|held| Ok((held, publication)))
@@ -112,12 +77,6 @@ where
         }
         request.page = next;
     }
-    cuts.note(ProducerCut::Pages {
-        max: PRODUCER_PAGES_MAX,
-    });
-    cuts.record(&request);
-    held.map(|held| Ok((held, publication)))
-        .ok_or_else(|| map_error(coverage_failure()))
 }
 
 /// Why one acquired page cannot join the held ones: it answers another page or another
@@ -233,8 +192,6 @@ enum ProducerCut {
     Solutions { max: usize },
     /// The held rows reached `max` encoded bytes, the graph's literal byte bound.
     Bytes { max: usize },
-    /// The retrieval read `max` producer pages, [`PRODUCER_PAGES_MAX`].
-    Pages { max: usize },
 }
 
 /// The cuts one retrieval met, each once, written to the log when it ends.
@@ -279,7 +236,6 @@ impl ProducerCuts {
                 ),
                 ProducerCut::Solutions { max } => ("solutions_max", max.to_string()),
                 ProducerCut::Bytes { max } => ("literal_bytes_max", max.to_string()),
-                ProducerCut::Pages { max } => ("producer_pages_max", max.to_string()),
             };
             let target = &request.target;
             rift_tracing::warn!(
@@ -333,19 +289,14 @@ pub(crate) fn retrieval_coverage_for<'warning>(
         if !incomplete_retrieval(warning) {
             continue;
         }
-        if current
-            && matches!(
-                warning,
-                ReadWarning::LocalIndexPreparing { .. } | ReadWarning::PatternIndexPreparing { .. }
-            )
-        {
+        if current && matches!(warning, ReadWarning::PatternIndexPreparing { .. }) {
             preparing = true;
         } else {
             incomplete = true;
         }
     }
     if incomplete {
-        Some(SymbolUnavailableReason::InsufficientCoverage)
+        Some(SymbolUnavailableReason::NoResultsFound)
     } else {
         preparing.then_some(SymbolUnavailableReason::IndexPreparing)
     }
@@ -373,7 +324,6 @@ fn incomplete_retrieval(warning: &ReadWarning) -> bool {
     matches!(
         warning,
         ReadWarning::StaleIndex { .. }
-            | ReadWarning::LocalIndexPreparing { .. }
             | ReadWarning::LexicalRankingUnavailable { .. }
             | ReadWarning::PatternIndexPreparing { .. }
             | ReadWarning::HistoryStoreFilling { .. }
@@ -401,7 +351,7 @@ mod tests {
         );
         assert_eq!(
             retrieval_coverage(std::slice::from_ref(&preparing), false),
-            Some(SymbolUnavailableReason::InsufficientCoverage)
+            Some(SymbolUnavailableReason::NoResultsFound)
         );
         // D37: a producer bound is no missing fact, so preparation beside it stays
         // retryable, and preparation beside a missing fact still refuses.
@@ -417,7 +367,7 @@ mod tests {
         );
         assert_eq!(
             retrieval_coverage(&[preparing, ReadWarning::GlobalAccessDisabled], true),
-            Some(SymbolUnavailableReason::InsufficientCoverage)
+            Some(SymbolUnavailableReason::NoResultsFound)
         );
     }
 
@@ -479,7 +429,7 @@ mod tests {
                 ],
                 true,
             ),
-            Some(SymbolUnavailableReason::InsufficientCoverage),
+            Some(SymbolUnavailableReason::NoResultsFound),
             "an absent package still leaves its hits out"
         );
     }
@@ -548,20 +498,14 @@ mod tests {
         result
     }
 
-    /// Runs one retrieval over `pages` producer pages of `rows` hits each, under a graph
-    /// solution bound of `solutions_max`, and returns the held rows and the cut records.
+    /// Reads all producer pages and retains their original warning records.
     fn retrieve(
         pages: u64,
         rows: usize,
-        solutions_max: usize,
     ) -> (
         Result<Box<rift_protocol::read::SearchResult>, String>,
         Vec<serde_json::Value>,
     ) {
-        let limits = rift_search::sparql::GraphLimits::builder()
-            .solutions_max(solutions_max)
-            .build()
-            .expect("graph limits");
         let request: rift_protocol::read::SearchParams =
             serde_json::from_value(serde_json::json!({"query": "load_config"})).expect("a search");
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
@@ -573,7 +517,6 @@ mod tests {
             .expect("runtime");
         let collected = runtime.block_on(super::collect_retrieval(
             request,
-            limits,
             |error| error.to_string(),
             |params: rift_protocol::read::SearchParams| async move {
                 Ok::<_, String>((
@@ -603,55 +546,15 @@ mod tests {
         (held, records)
     }
 
-    fn bounds(records: &[serde_json::Value]) -> Vec<&str> {
-        records
-            .iter()
-            .map(|record| record["bound"].as_str().expect("bound"))
-            .collect()
-    }
-
-    /// D37 (#713): the graph solution bound at its edges. Below and at it every producer row
-    /// is held; above it the retrieval holds `solutions_max` rows and stops, and the answer
-    /// carries no warning for either cut, which the log records once each.
     #[test]
-    fn the_solution_bound_holds_up_to_its_value_and_logs_the_cut() {
-        for (pages, rows, solutions_max, held_rows, logged) in [
-            (2_u64, 3_usize, 7_usize, 6_usize, vec!["producer"]),
-            (2, 3, 6, 6, vec!["producer"]),
-            (3, 3, 7, 7, vec!["producer", "solutions_max"]),
-            (40, 3, 7, 7, vec!["producer", "solutions_max"]),
-        ] {
-            let (held, records) = retrieve(pages, rows, solutions_max);
-            let held = held.expect("a producer bound answers");
-            assert_eq!(held.results.len(), held_rows, "pages={pages}");
-            assert!(
-                held.warnings
-                    .iter()
-                    .all(|warning| !super::is_producer_bound(warning)),
-                "the answer carries nothing for the cut: {:?}",
-                held.warnings
-            );
-            assert_eq!(bounds(&records), logged, "pages={pages}");
-        }
-    }
-
-    /// D37 (#713): the page bound ends the acquisition with every row it read, and the log
-    /// records it once, whatever the number of pages left unread.
-    #[test]
-    fn the_page_bound_holds_what_it_read_and_logs_one_record() {
-        let pages_max = u64::try_from(super::PRODUCER_PAGES_MAX).expect("fits");
-        for (pages, logged) in [
-            (pages_max, vec!["producer"]),
-            (pages_max + 1, vec!["producer", "producer_pages_max"]),
-            (pages_max * 4, vec!["producer", "producer_pages_max"]),
-        ] {
-            let (held, records) = retrieve(pages, 1, 10_000);
-            let held = held.expect("a producer bound answers");
+    fn producer_pages_preserve_every_ranked_input() {
+        for (pages, rows) in [(3_u64, 3_usize), (65, 1), (129, 2)] {
+            let (held, _records) = retrieve(pages, rows);
+            let held = held.expect("complete producer publication");
             assert_eq!(
                 held.results.len(),
-                usize::try_from(pages.min(pages_max)).expect("fits")
+                usize::try_from(pages).expect("fits") * rows
             );
-            assert_eq!(bounds(&records), logged, "pages={pages}");
         }
     }
 }
@@ -676,7 +579,6 @@ mod publication_tests {
         ] {
             let result = super::collect_retrieval(
                 serde_json::from_value(serde_json::json!({"pattern":"beacon"})).expect("selection"),
-                rift_search::sparql::GraphLimits::default(),
                 |error| error,
                 |request| async move {
                     let (analyzer, corpus) = if request.page == 1 {

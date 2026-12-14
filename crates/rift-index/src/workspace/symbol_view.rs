@@ -9,6 +9,8 @@ use super::{
 mod candidates;
 mod retained_size;
 
+pub(super) use candidates::CandidateReads;
+
 #[cfg(test)]
 mod tests;
 
@@ -85,18 +87,12 @@ impl SymbolDeclarations {
         identity: &SymbolFqdn,
         offset: usize,
         limit: usize,
-        source_order: bool,
     ) -> (impl Iterator<Item = &(ProjectPath, usize)>, usize) {
         let bindings = self.canonical.get(identity).map_or(&[][..], Vec::as_slice);
         let total = bindings.len();
         let start = offset.min(total);
         let end = start.saturating_add(limit).min(total);
-        let order = self
-            .contribution_order
-            .get(identity)
-            .filter(|_| source_order);
-        let page = (start..end)
-            .map(move |position| &bindings[order.map_or(position, |order| order[position])]);
+        let page = bindings[start..end].iter();
         (page, total)
     }
 }
@@ -356,30 +352,6 @@ impl WorkspaceSymbolView {
         self.identity_complete && self.declarations.exact_complete(identity)
     }
 
-    /// Selects one page from immutable binding order and returns the complete binding count.
-    ///
-    /// # Errors
-    /// Returns the existing result-limit refusal or missing captured binding failure.
-    pub fn declarations_by_identity_page(
-        &self,
-        identity: &SymbolFqdn,
-        offset: usize,
-        limit: usize,
-    ) -> Result<(Vec<rift_protocol::symbol_read::SymbolContribution>, usize), RiftError> {
-        self.validate_result_limit(limit)?;
-        let (bindings, total) = self.declarations.page(identity, offset, limit, true);
-        let page = bindings
-            .map(|binding| {
-                self.declarations
-                    .facts
-                    .get(binding)
-                    .cloned()
-                    .ok_or_else(|| errors::index::workspace_provider().error())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((page, total))
-    }
-
     /// Selects physical facts from the same immutable binding page.
     ///
     /// # Errors
@@ -390,33 +362,8 @@ impl WorkspaceSymbolView {
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
-        self.symbol_matches_page(identity, offset, limit, false)
-    }
-
-    /// Selects one page of contributions in source unit and byte range order.
-    ///
-    /// # Errors
-    /// Returns the existing result-limit refusal.
-    pub fn contributions_by_identity_page(
-        &self,
-        identity: &SymbolFqdn,
-        offset: usize,
-        limit: usize,
-    ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
-        self.symbol_matches_page(identity, offset, limit, true)
-    }
-
-    fn symbol_matches_page(
-        &self,
-        identity: &SymbolFqdn,
-        offset: usize,
-        limit: usize,
-        source_order: bool,
-    ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
         self.validate_result_limit(limit)?;
-        let (bindings, total) = self
-            .declarations
-            .page(identity, offset, limit, source_order);
+        let (bindings, total) = self.declarations.page(identity, offset, limit);
         let page = bindings
             .filter_map(|(path, index)| {
                 let file = self.file(path)?;
