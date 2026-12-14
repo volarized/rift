@@ -9,7 +9,7 @@ mod assigned_literals;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
     ByteRange, JavaScriptSyntaxProvider, ScopedIdentityAnchors, StaticBindingKind,
@@ -54,7 +54,7 @@ enum Scope {
 /// at any callback depth, or for a module name the module.
 pub(in crate::analyzer::module::typescript) fn private_local_identities(
     file: &SelectedFile<'_>,
-    anchors: &BTreeMap<String, SymbolFqdn>,
+    anchors: &BTreeMap<String, SymbolAddress>,
     one_function: bool,
 ) -> ScopedIdentityAnchors {
     if file.syntax.has_errors() || file.syntax.left_out_declaration_count() != 0 {
@@ -172,7 +172,7 @@ fn overload_signature(kind: Option<&str>) -> bool {
 /// Separates the static and instance declarations of one written class member name.
 pub(in crate::analyzer::module::typescript) fn class_member_identities(
     file: &SelectedFile<'_>,
-    anchors: &BTreeMap<String, SymbolFqdn>,
+    anchors: &BTreeMap<String, SymbolAddress>,
 ) -> ScopedIdentityAnchors {
     if file.syntax.has_errors() || file.syntax.left_out_declaration_count() != 0 {
         return BTreeMap::new();
@@ -284,15 +284,15 @@ fn private_variable_declaration(symbol: &SyntaxSymbol) -> bool {
         && !symbol.kinds.contains(&SymbolKind::Callable)
 }
 
-fn local_group_identity(original: &SymbolFqdn, ordinal: usize) -> Option<SymbolFqdn> {
-    let original = SymbolFqdn::parse(original.as_str()).ok()?;
+fn local_group_identity(original: &SymbolAddress, ordinal: usize) -> Option<SymbolAddress> {
+    let original = SymbolAddress::parse(original.as_str()).ok()?;
     let mut path = original.path().declarations().to_vec();
     let name = path.last_mut()?;
     *name = format!("{name}#{ordinal}");
     let identity = original
         .with_path(&original.path().with_declarations(path))
         .ok()?;
-    SymbolFqdn::parse(identity.as_str()).ok()
+    SymbolAddress::parse(identity.as_str()).ok()
 }
 
 pub(super) struct FileScopes<'source> {
@@ -468,7 +468,7 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         repeated: &mut BTreeSet<&'source str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         commonjs: bool,
     ) -> ScopedIdentityAnchors {
         let Some(facts) = file.syntax.static_facts().filter(|_| {
@@ -576,7 +576,7 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         repeated: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
     ) -> ScopedIdentityAnchors {
         let language = file.syntax.language().name.as_str();
         let typed = language == EcmaScriptLanguage::TypeScript.as_str();
@@ -685,8 +685,8 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         repeated: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
-        occupied: &mut BTreeSet<SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
+        occupied: &mut BTreeSet<SymbolAddress>,
         scoped: &mut ScopedIdentityAnchors,
         mut placed_parents: Option<&mut BTreeSet<ByteRange>>,
     ) {
@@ -755,7 +755,7 @@ impl<'source> FileScopes<'source> {
                         .then(|| anchors.get(&parent.qualified_name))
                         .flatten()
                 });
-            let Some(owner) = identity.and_then(|id| SymbolFqdn::parse(id.as_str()).ok()) else {
+            let Some(owner) = identity.and_then(|id| SymbolAddress::parse(id.as_str()).ok()) else {
                 continue;
             };
             let id = literal_property_identity(&owner, &child.name).and_then(|id| {
@@ -785,9 +785,9 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         facts: &StaticFacts,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         owners: &LiteralOwners<'source>,
-        occupied: &mut BTreeSet<SymbolFqdn>,
+        occupied: &mut BTreeSet<SymbolAddress>,
         scoped: &mut ScopedIdentityAnchors,
     ) {
         let captured = facts
@@ -838,7 +838,7 @@ impl<'source> FileScopes<'source> {
                 {
                     return false;
                 }
-                let Some(owner) = SymbolFqdn::parse(identity.as_str()).ok() else {
+                let Some(owner) = SymbolAddress::parse(identity.as_str()).ok() else {
                     return false;
                 };
                 for &(property, member) in properties {
@@ -915,7 +915,7 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         withheld: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         scoped: &mut ScopedIdentityAnchors,
     ) {
         let Some(facts) = file.syntax.static_facts().filter(|_| {
@@ -956,7 +956,7 @@ impl<'source> FileScopes<'source> {
                 let identity = scoped
                     .get(&symbol.qualified_name)?
                     .get(&symbol.declaration_ordinal)?;
-                let owner = SymbolFqdn::parse(identity.as_str()).ok()?;
+                let owner = SymbolAddress::parse(identity.as_str()).ok()?;
                 Some((
                     (symbol.qualified_name.as_str(), body.end),
                     (body, callee_end, owner),
@@ -1020,7 +1020,7 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'_>,
         withheld: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
     ) -> ScopedIdentityAnchors {
         let language = file.syntax.language().name.as_str();
         let typed = language == EcmaScriptLanguage::TypeScript.as_str();
@@ -1105,7 +1105,7 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'_>,
         withheld: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
     ) -> ScopedIdentityAnchors {
         if file.syntax.language().name != EcmaScriptLanguage::TypeScript.as_str()
             || file.syntax.has_errors()
@@ -1275,7 +1275,7 @@ impl<'source> FileScopes<'source> {
     pub(super) fn unplaced_lexical_bindings(
         &self,
         file: &SelectedFile<'_>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         earlier: &ScopedIdentityAnchors,
     ) -> ScopedIdentityAnchors {
         if file.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str()
@@ -1286,7 +1286,7 @@ impl<'source> FileScopes<'source> {
         }
         let Some(module) = anchors
             .get(".")
-            .and_then(|id| SymbolFqdn::parse(id.as_str()).ok())
+            .and_then(|id| SymbolAddress::parse(id.as_str()).ok())
         else {
             return BTreeMap::new();
         };
@@ -1358,7 +1358,7 @@ impl<'source> FileScopes<'source> {
                 .child(format!("$scope#{ordinal}"))
                 .child(symbol.name.clone());
             if let Ok(identity) = module.with_path(&path)
-                && let Ok(id) = SymbolFqdn::parse(identity.as_str())
+                && let Ok(id) = SymbolAddress::parse(identity.as_str())
             {
                 placed
                     .entry(symbol.qualified_name.clone())
@@ -1519,7 +1519,7 @@ impl<'source> LiteralOwners<'source> {
     fn new(
         file: &SelectedFile<'source>,
         facts: &'source StaticFacts,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
     ) -> Self {
         use EcmaScriptNodeKind as Kind;
         let symbols = file.syntax.symbols();
@@ -1719,7 +1719,7 @@ fn invoked_initializer_owners<'source>(
     file: &SelectedFile<'source>,
     facts: &StaticFacts,
     unique: &BTreeMap<&'source str, Option<&'source SyntaxSymbol>>,
-    anchors: &BTreeMap<String, SymbolFqdn>,
+    anchors: &BTreeMap<String, SymbolAddress>,
 ) -> BTreeMap<ByteRange, &'source str> {
     let expressions = facts
         .function_values()
@@ -1766,7 +1766,7 @@ fn invoked_initializer_owners<'source>(
 fn array_literal_owners<'source>(
     file: &SelectedFile<'source>,
     unique: &BTreeMap<&'source str, Option<&'source SyntaxSymbol>>,
-    anchors: &BTreeMap<String, SymbolFqdn>,
+    anchors: &BTreeMap<String, SymbolAddress>,
 ) -> BTreeMap<&'source str, ByteRange> {
     let assigned_exports = file
         .syntax
@@ -1823,7 +1823,7 @@ fn written_array(source: &str, range: ByteRange) -> bool {
 fn literal_callable_owners<'source>(
     unique: &BTreeMap<&'source str, Option<&'source SyntaxSymbol>>,
     facts: &StaticFacts,
-    anchors: &BTreeMap<String, SymbolFqdn>,
+    anchors: &BTreeMap<String, SymbolAddress>,
     values: &BTreeMap<ByteRange, ByteRange>,
 ) -> BTreeMap<ByteRange, &'source SyntaxSymbol> {
     let classes = unique
@@ -1890,7 +1890,7 @@ fn closed_callable_scope(facts: &StaticFacts, symbol: &SyntaxSymbol) -> Option<B
 /// Matches a placed callable variable to the parser's exact receiver-bearing initializer.
 fn literal_receiver_initializers<'source>(
     unique: &BTreeMap<&'source str, Option<&'source SyntaxSymbol>>,
-    anchors: &BTreeMap<String, SymbolFqdn>,
+    anchors: &BTreeMap<String, SymbolAddress>,
     scopes: &BTreeSet<ByteRange>,
 ) -> BTreeMap<ByteRange, &'source SyntaxSymbol> {
     unique
@@ -1918,7 +1918,7 @@ fn callable_variable(symbol: &SyntaxSymbol) -> bool {
 fn literal_object_method_owners<'source>(
     unique: &BTreeMap<&'source str, Option<&'source SyntaxSymbol>>,
     facts: &StaticFacts,
-    anchors: &BTreeMap<String, SymbolFqdn>,
+    anchors: &BTreeMap<String, SymbolAddress>,
 ) -> BTreeMap<ByteRange, &'source SyntaxSymbol> {
     let mut holders = BTreeMap::new();
     for declaration in unique.values().flatten() {
@@ -2012,11 +2012,11 @@ fn returned_literal_owners<'source>(
     owners
 }
 
-fn literal_property_identity(owner: &SymbolFqdn, name: &str) -> Option<SymbolFqdn> {
+fn literal_property_identity(owner: &SymbolAddress, name: &str) -> Option<SymbolAddress> {
     let identity = owner
         .with_path(&owner.path().clone().child(name.to_owned()))
         .ok()?;
-    SymbolFqdn::parse(identity.as_str()).ok()
+    SymbolAddress::parse(identity.as_str()).ok()
 }
 
 fn ordinary_private_property(symbol: &SyntaxSymbol, source: &str) -> bool {

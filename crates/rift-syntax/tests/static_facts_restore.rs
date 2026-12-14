@@ -597,8 +597,8 @@ fn placement_digest_covers_every_alias_field() {
         target_source: None,
         name: "Job".to_owned(),
         qualified_name: "Job".to_owned(),
-        identity: rift_protocol::identity::SymbolFqdn::parse(
-            "rift://symbol/local/~/rust/fixture/facade/Job",
+        identity: rift_protocol::identity::SymbolAddress::parse(
+            "rift://symbol/rust/fixture/facade/Job",
         )
         .expect("alias identity"),
         target_identity: rift_core::declaration_address(

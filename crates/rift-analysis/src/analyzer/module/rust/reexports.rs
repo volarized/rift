@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ProjectPath;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_syntax::{ByteRange, RustKeyword, StaticRustUse};
 
 use super::{
@@ -41,7 +41,7 @@ impl Globs {
 pub(super) fn collect(
     file: &SelectedFile<'_>,
     namespace: &[String],
-    anchors: &BTreeMap<String, SymbolFqdn>,
+    anchors: &BTreeMap<String, SymbolAddress>,
     requested: &mut Vec<Request>,
     globs: &mut Globs,
 ) {

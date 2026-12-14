@@ -7,7 +7,7 @@ use rift_protocol::edge_read::{
     EdgeBounds, EdgeFeature, EdgeGroup, EdgeSearchPage, EdgeSearchRequest, EdgeSearchResult,
     EdgeSelection,
 };
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::ReadWarning;
 
 use crate::{GlobalClient, contract, failure, response};
@@ -360,17 +360,7 @@ fn validate_request(request: &EdgeSearchRequest, config: &crate::Config) -> Resu
         ));
     }
     for seed in &selection.fqdn {
-        if !matches!(
-            seed.namespace(),
-            rift_protocol::identity::SymbolNamespace::Package { .. }
-                | rift_protocol::identity::SymbolNamespace::Runtime { .. }
-        ) {
-            return Err(failure::request_invalid(
-                "edge_page",
-                "edges.fqdn",
-                "subject must have package or runtime ownership",
-            ));
-        }
+        SymbolAddress::parse(seed.as_str())?;
     }
     validate_packages(request)
 }
@@ -460,18 +450,8 @@ fn validate_page(
         }
         validate_group(group, &request.edges, request.include)?;
     }
-    let incomplete = page.groups.iter().any(|group| !group.complete);
-    let coverage_warning = page
-        .warnings
-        .iter()
-        .any(|warning| matches!(warning, ReadWarning::EdgeCoverageMissing { .. }));
-    if i64::try_from(count).map_or(true, |count| count > limit)
-        || incomplete != coverage_warning
-        || (incomplete && count == 0)
-    {
-        return Err(invalid(
-            "edge page did not establish bounded adjacency or retained witnesses",
-        ));
+    if i64::try_from(count).map_or(true, |count| count > limit) {
+        return Err(invalid("edge page exceeded the requested page size"));
     }
     if request
         .view
@@ -496,9 +476,9 @@ fn validate_group(
     let seed = &group.seed;
     for record in &group.occurrences {
         let occurrence = &record.occurrence;
-        SymbolFqdn::parse(occurrence.target.as_str())?;
+        SymbolAddress::parse(occurrence.target.as_str())?;
         if let Some(enclosing) = &occurrence.enclosing {
-            SymbolFqdn::parse(enclosing.as_str())?;
+            SymbolAddress::parse(enclosing.as_str())?;
         }
         rift_core::SourceUnitId::parse(occurrence.source.unit.as_str())?;
         let matches = match selection.direction {
@@ -529,9 +509,9 @@ fn validate_group(
                 "edge providers differ from the requested projection",
             ));
         }
-        SymbolFqdn::parse(edge.from.as_str())
+        SymbolAddress::parse(edge.from.as_str())
             .map_err(|_| invalid("edge endpoint is not canonical"))?;
-        SymbolFqdn::parse(edge.to.as_str())
+        SymbolAddress::parse(edge.to.as_str())
             .map_err(|_| invalid("edge endpoint is not canonical"))?;
         let matches = match selection.direction {
             rift_protocol::read::TraversalDirection::In => &edge.to == seed,

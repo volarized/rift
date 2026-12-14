@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use rift_analysis::{PackageImportRoot, PackageImportRootOrigin};
 use rift_error::RiftError;
-use rift_protocol::read::{SourceAddress, SourceUnitSpan, Symbol, SymbolFqdn};
+use rift_protocol::read::{SourceAddress, SourceUnitSpan, Symbol, SymbolAddress};
 use rift_protocol::revision::Revision;
 use rift_search::sparql::{
-    GraphDatasetBuilder, GraphFact, RevisionIri, SymbolAddress, SyntaxAddress, SyntaxFact,
+    GraphDatasetBuilder, GraphFact, RevisionIri, SymbolNode, SyntaxAddress, SyntaxFact,
     SyntaxLocation,
 };
 use rift_server::{CalleePackage, CalleeRoots, PackageCallee};
@@ -191,7 +191,7 @@ impl InstalledTarget {
         })
     }
 
-    pub(super) fn id(&self) -> Result<&SymbolFqdn, RiftError> {
+    pub(super) fn id(&self) -> Result<&SymbolAddress, RiftError> {
         self.symbol.fqdn.as_ref().ok_or_else(coverage_failure)
     }
 
@@ -221,7 +221,7 @@ impl InstalledTarget {
         let id = self.id()?;
         let revision = RevisionIri::parse(&self.revision.to_string())?;
         dataset.insert(GraphFact::SymbolDetails {
-            address: SymbolAddress::Established(id),
+            address: SymbolNode::Established(id),
             name: &self.symbol.name,
             kind: &self.symbol.kind.0,
             language: &self.symbol.language,

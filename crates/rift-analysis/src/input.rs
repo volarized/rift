@@ -1560,11 +1560,14 @@ mod tests {
         .expect("registry selection is independent of the source address length");
 
         let encoded_path = "é".repeat(1_000);
-        let error = rift_protocol::identity::SourceAddress::released_file(
+        let address = rift_protocol::identity::SourceAddress::released_file(
             &long_owner.address_namespace(),
             &encoded_path,
         )
-        .expect_err("the package name and percent-encoded path exceed the source address bound");
-        assert_eq!(error.slug().as_str(), "rift.core.source_unit_id_too_long");
+        .expect("long released source address");
+        assert_eq!(
+            rift_protocol::identity::SourceAddress::parse(address.as_str()).expect("replay"),
+            address
+        );
     }
 }

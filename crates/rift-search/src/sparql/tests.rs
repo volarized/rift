@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use rift_error::{ErrorSlug, RiftError, errors};
 use rift_protocol::read::{
-    Edge, EdgeKind, Language, SourceAddress, SourceUnitSpan, SymbolFqdn, TextRange,
+    Edge, EdgeKind, Language, SourceAddress, SourceUnitSpan, SymbolAddress, TextRange,
     TraversalDirection,
 };
 use rift_protocol::revision::Revision;
@@ -13,16 +13,16 @@ use super::{
     SymbolSelection, SyntaxAddress, SyntaxFact, SyntaxLocation,
 };
 
-const MAIN: &str = "rift://symbol/local/~/rust/app/main";
-const PARSE: &str = "rift://symbol/local/~/rust/app/parser/parse";
-const LOAD: &str = "rift://symbol/local/~/rust/app/config/load";
+const MAIN: &str = "rift://symbol/rust/app/main";
+const PARSE: &str = "rift://symbol/rust/app/parser/parse";
+const LOAD: &str = "rift://symbol/rust/app/config/load";
 const UNIT: &str = "rift://source?namespace=local&path=src/main.rs";
 const COMMIT: &str = "rift://revision/git/0123456789abcdef0123456789abcdef01234567";
 const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
 const TREE: &str = "rift://revision/tree/9f86d081884c7d65.1";
 
-fn symbol(id: &str) -> SymbolFqdn {
-    SymbolFqdn::parse(id).expect("canonical symbol FQDN")
+fn symbol(id: &str) -> SymbolAddress {
+    SymbolAddress::parse(id).expect("canonical symbol FQDN")
 }
 
 fn rust() -> Language {
@@ -99,7 +99,7 @@ fn model(limits: GraphLimits) -> Result<GraphDataset, RiftError> {
 /// A file syntax element holding `main`'s declaration syntax element, which holds a call that uses `parse`.
 fn insert_syntax_elements(
     graph: &mut GraphDatasetBuilder,
-    main: &SymbolFqdn,
+    main: &SymbolAddress,
     unit: &SourceAddress,
     revision: &RevisionIri,
     language: &Language,
@@ -194,7 +194,7 @@ fn refusal(result: Result<impl std::fmt::Debug, RiftError>) -> ErrorSlug {
 fn edge_use(from: &str, provider: &str, occurrence_start: u64) -> Edge {
     serde_json::from_value(serde_json::json!({
         "from": from,
-        "to": "rift://symbol/cargo/demo/~/rust/demo#parse",
+        "to": "rift://symbol/rust/demo#parse",
         "kind": "calls",
         "kinds": ["calls"],
         "occurrence": {"unit": UNIT, "range": {
@@ -398,7 +398,7 @@ fn a_contribution_at_the_same_bytes_in_two_revisions_has_two_graph_addresses() {
             &dataset,
             "SELECT ?revision WHERE {
                 ?item :index 0 ; :contribution ?contribution .
-                ?contribution :of <rift://symbol/local/~/rust/app/main> ; :revision ?revision
+                ?contribution :of <rift://symbol/rust/app/main> ; :revision ?revision
             }"
         ),
         vec![vec![COMMIT.to_owned()], vec![TREE.to_owned()]]
@@ -419,7 +419,7 @@ fn test_graph_dataset_answers_symbol_syntax_element_and_edge_vocabulary() {
     assert_eq!(
         rows(
             &dataset,
-            "SELECT ?target { <rift://symbol/local/~/rust/app/main> (:calls/:references) ?target }"
+            "SELECT ?target { <rift://symbol/rust/app/main> (:calls/:references) ?target }"
         ),
         vec![vec![LOAD.to_owned()]]
     );
@@ -470,12 +470,12 @@ fn test_graph_dataset_answers_symbol_syntax_element_and_edge_vocabulary() {
             vec!["source_file", "0", "30"],
         ]
     );
-    let usages = "SELECT ?user ?start { <rift://symbol/local/~/rust/app/parser/parse> :usages ?n . ?n :of ?user ; :range/:start ?start }";
+    let usages = "SELECT ?user ?start { <rift://symbol/rust/app/parser/parse> :usages ?n . ?n :of ?user ; :range/:start ?start }";
     assert_eq!(rows(&dataset, usages), vec![vec![MAIN, "16"]]);
     assert_eq!(
         rows(
             &dataset,
-            "SELECT ?from { <rift://symbol/local/~/rust/app/config/load> :renamedFrom ?from }"
+            "SELECT ?from { <rift://symbol/rust/app/config/load> :renamedFrom ?from }"
         ),
         vec![vec![PARSE.to_owned()]]
     );
@@ -833,11 +833,11 @@ fn test_graph_dataset_refuses_identity_outside_its_form() {
         "not an iri",
     ] {
         assert_eq!(
-            refusal(SymbolFqdn::parse(case)),
+            refusal(SymbolAddress::parse(case)),
             errors::core::symbol_fqdn_invalid::SLUG,
             "{case:?}"
         );
-        assert!(serde_json::from_value::<SymbolFqdn>(serde_json::json!(case)).is_err());
+        assert!(serde_json::from_value::<SymbolAddress>(serde_json::json!(case)).is_err());
     }
     assert_eq!(
         refusal(RevisionIri::parse(UNIT)),
@@ -1022,7 +1022,7 @@ fn structure_refusal(text: &str, limits: &GraphLimits) -> String {
 #[test]
 fn anchored_usage_acquisition_selects_a_single_local_call_kind() {
     let limits = GraphLimits::default();
-    let package = "rift://symbol/cargo/demo/~/rust/demo#parse";
+    let package = "rift://symbol/rust/demo#parse";
     for (anchor, constraint, expected) in [
         (PARSE, r#"?usage :kind "calls" ."#, EdgeKind::Calls),
         (
@@ -1068,7 +1068,7 @@ fn anchored_usage_acquisition_selects_a_single_local_call_kind() {
 #[test]
 fn anchored_acquisition_keeps_row_expressions_and_refuses_graph_subqueries() {
     let limits = GraphLimits::default();
-    let anchor = "<rift://symbol/local/~/python/fixture/beacon>";
+    let anchor = "<rift://symbol/python/fixture/beacon>";
     let rows_only = GraphQuery::parse(
         &format!(
             "SELECT (COUNT(?usage) AS ?n) {{ {anchor} :usages ?usage FILTER (ISBLANK(?usage)) }}"
@@ -1282,7 +1282,7 @@ fn semantic_inventory_requests_engine_types_and_heritage() {
 #[test]
 fn history_queries_select_their_symbols_and_revision_facts() {
     let limits = GraphLimits::default();
-    let id = "rift://symbol/local/~/rust/app/beacon";
+    let id = "rift://symbol/rust/app/beacon";
     for predicate in ["introducedIn", "changedIn", "removedIn"] {
         let text =
             format!("SELECT ?revision {{ <{id}> :{predicate} ?revision . ?revision a :Revision }}");
@@ -1349,11 +1349,9 @@ fn history_projection_preserves_commit_and_release_events() {
             },
             HistoryEdge::RemovedIn { commit },
         ],
-        complete: true,
-        co_changes_truncated: None,
     };
     let released = SymbolHistory {
-        symbol: symbol("rift://symbol/cargo/demo/~/rust/demo#main"),
+        symbol: symbol("rift://symbol/rust/demo#main"),
         edges: vec![
             HistoryEdge::IntroducedInRelease {
                 revision: release.clone(),
@@ -1364,8 +1362,6 @@ fn history_projection_preserves_commit_and_release_events() {
             },
             HistoryEdge::RemovedInRelease { revision: release },
         ],
-        complete: true,
-        co_changes_truncated: None,
     };
     let mut dataset = GraphDataset::builder(GraphLimits::default());
     dataset.insert_history(&history).expect("history projects");
@@ -1414,7 +1410,7 @@ fn lamp_read(text: &str) -> rift_protocol::source_bytes::SourceRead {
 fn contribution_syntax_renumbers_parents_from_the_item_and_slices_read_bytes()
 -> Result<(), RiftError> {
     let lamp = symbol(MAIN);
-    let unit = SourceAddress::local_file("lib.rs");
+    let unit = SourceAddress::local_file("lib.rs").expect("local file");
     let span = TextRange { start: 4, end: 8 };
     let location = SyntaxLocation {
         unit: &unit,

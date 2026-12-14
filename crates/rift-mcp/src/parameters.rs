@@ -55,7 +55,7 @@ pub(crate) struct Parameters<P>(pub P);
 
 /// Established project identities captured before parameter decoding.
 #[derive(Clone, Debug)]
-pub(crate) struct SymbolExamples(pub(crate) Vec<rift_protocol::identity::SymbolFqdn>);
+pub(crate) struct SymbolExamples(pub(crate) Vec<rift_protocol::identity::SymbolAddress>);
 
 impl SymbolExamples {
     fn requests(&self) -> Option<String> {
@@ -99,7 +99,7 @@ where
         let field = named_member(&steps[..shape.followed()]);
         let canonical = tool == "symbols" && field.as_deref() == Some("fqdn");
         let accepted = if canonical {
-            Some("rift://symbol/<namespace>/~/<language>/<module>[#<fragment>]".to_owned())
+            Some("rift://symbol/<language>[/<module>][#<member>]".to_owned())
         } else {
             (!shape.accepted().is_empty()).then(|| shape.accepted().join(", "))
         };
@@ -120,7 +120,7 @@ where
             .mcp();
         if canonical {
             failure = failure.with_message(
-                "Invalid `fqdn`. Pass a symbol FQDN in the form rift://symbol/<namespace>/~/<language>/<module>[#<fragment>].",
+                "Invalid `fqdn`. Pass a symbol address in the form rift://symbol/<language>[/<module>][#<member>].",
             );
         }
         let error = failure.tool_error(wire::ErrorPhase::Read);

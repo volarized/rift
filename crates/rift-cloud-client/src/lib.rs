@@ -1847,7 +1847,7 @@ fn validate_search_traversal_request(request: &PackageSearchRequest) -> Result<(
         ("traversal.to", traversal.to.as_deref()),
     ] {
         let Some(value) = value else { continue };
-        let identity = rift_protocol::identity::SymbolFqdn::parse(value).map_err(|source| {
+        rift_protocol::identity::SymbolAddress::parse(value).map_err(|source| {
             failure::request_invalid_source(
                 "validate_search_request",
                 field,
@@ -1855,17 +1855,6 @@ fn validate_search_traversal_request(request: &PackageSearchRequest) -> Result<(
                 source,
             )
         })?;
-        if !matches!(
-            identity.namespace(),
-            rift_protocol::identity::SymbolNamespace::Package { .. }
-                | rift_protocol::identity::SymbolNamespace::Runtime { .. }
-        ) {
-            return Err(failure::request_invalid(
-                "validate_search_request",
-                field,
-                "field failed validation",
-            ));
-        }
     }
     Ok(())
 }
@@ -2314,7 +2303,7 @@ fn validate_canonical_hit(
         )
     };
     let id = symbol.fqdn.as_deref().ok_or_else(invalid)?;
-    let identity = rift_protocol::identity::SymbolFqdn::parse(id).map_err(|source| {
+    let identity = rift_protocol::identity::SymbolAddress::parse(id).map_err(|source| {
         failure::response_source(
             "validate_canonical_hit",
             "symbol.fqdn",
@@ -2328,7 +2317,7 @@ fn validate_canonical_hit(
         .map_err(|_| invalid())?;
     let language = rift_protocol::read::Language::from_identity_segment(&symbol.language)
         .map_err(|_| invalid())?;
-    if !identity.matches_namespace(&owner) || identity.language() != language {
+    if identity.language() != language {
         return Err(invalid());
     }
     let registry_error = || {
@@ -2448,10 +2437,7 @@ fn package_source_path(package: &PackageIdentity, unit: &str) -> Result<String, 
 }
 
 fn validate_ranked_qualified_name(name: &str) -> Result<(), RiftError> {
-    if name.is_empty()
-        || name.len() > rift_protocol::identity::SYMBOL_FQDN_BYTES_MAX
-        || name.chars().any(char::is_control)
-    {
+    if name.is_empty() || name.chars().any(char::is_control) {
         return Err(failure::response_invalid(
             "validate_search_page",
             "qualified_name",
@@ -2657,7 +2643,7 @@ fn search_hit_identity(hit: &PackageSearchItem) -> Result<String, RiftError> {
     match hit {
         PackageSearchItem::Search(hit) => {
             if let Some(id) = hit.symbol.fqdn.as_deref() {
-                return rift_protocol::identity::SymbolFqdn::parse(id)
+                return rift_protocol::identity::SymbolAddress::parse(id)
                     .map(|identity| identity.as_str().to_owned())
                     .map_err(|source| {
                         failure::response_source(

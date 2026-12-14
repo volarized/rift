@@ -15,7 +15,7 @@ use rift_protocol::mcp_symbol::{
 };
 use rift_protocol::read::{
     ExactKind, PackageIdentity, ProjectPath, RuntimeIdentity, SOURCE_READ_BYTES_MAX, SourceAddress,
-    SourceExcerpt, SourceUnitSpan, SymbolFqdn, SymbolHistory, SymbolInclude, TextRange,
+    SourceExcerpt, SourceUnitSpan, SymbolAddress, SymbolHistory, SymbolInclude, TextRange,
     TraversalDirection,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
@@ -28,9 +28,6 @@ use rift_server::ReadService;
 use super::{super::ToolFailure, within_deadline};
 use crate::server::RequestDeadline;
 
-/// Most declaration pages read when the accepted contributions page is smaller than the symbol page.
-const SOURCE_PAGES_MAX: usize = 64;
-
 pub(super) fn project_symbol(
     reads: &ReadService,
     params: &ExactSymbolParams,
@@ -42,7 +39,7 @@ pub(super) fn project_symbol(
     let mut answer = SymbolResult::from_exact(exact, sections);
     if let SymbolResult::Found(found) = &mut answer {
         if sections.contains(&SymbolSection::Source) {
-            project_sources(reads, &mut found.declarations);
+            project_sources(reads, &found.revision, &mut found.declarations)?;
         }
         project_contribution_edges(reads, params, &mut found.declarations);
         if sections.contains(&SymbolSection::History) {
@@ -62,10 +59,11 @@ pub(super) fn project_symbol(
 /// names, if any.
 pub(super) fn project_symbol_edges(
     reads: &ReadService,
-    id: &SymbolFqdn,
+    id: &SymbolAddress,
     revision: Option<&Revision>,
 ) -> Result<SymbolEdges, RiftError> {
     let exact = ExactSymbolParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         fqdn: id.clone(),
         registry: None,
         include: SymbolInclude::default(),
@@ -100,41 +98,50 @@ pub(super) fn project_symbol_edges(
     })
 }
 
-fn project_sources(reads: &ReadService, declarations: &mut [SymbolContribution]) {
+/// Attaches each declaration's source at the publication's revision. The answer carries
+/// every declaration's source or the read fails.
+fn project_sources(
+    reads: &ReadService,
+    revision: &Revision,
+    declarations: &mut [SymbolContribution],
+) -> Result<(), RiftError> {
     let mut remaining = SOURCE_READ_BYTES_MAX;
-    let mut omitted = false;
     for declaration in declarations {
         let binding = &declaration.binding;
-        declaration.source = binding.path.as_ref().and_then(|path| {
-            let text = reads.declaration_source(binding)?;
-            excerpt(
-                SourceAddress::local_file(path.0.clone()),
-                &binding.range,
-                text,
-                &mut remaining,
-            )
-        });
-        omitted |= declaration.source.is_none();
+        let Some(span) = binding.span() else {
+            continue;
+        };
+        let text = reads
+            .declaration_source(binding)
+            .ok_or_else(|| sources_unavailable("the publication holds no declaration source"))?;
+        let uri = rift_protocol::source_bytes::selected_source_address(&span, revision, None)?;
+        declaration.source = Some(excerpt(&uri, text, &mut remaining)?);
     }
-    if omitted {
-        section_warning(
-            "source",
-            "some declaration source was unavailable within the source byte bound",
-        );
-    }
+    Ok(())
 }
 
+fn sources_unavailable(detail: &'static str) -> RiftError {
+    rift_error::errors::server::read_unavailable()
+        .operation("sources")
+        .detail(detail)
+        .error()
+}
+
+/// The source text at `uri`, the address of the selected state that holds it, charged to
+/// the answer's source byte bound.
 fn excerpt(
-    unit: SourceAddress,
-    range: &TextRange,
+    uri: &SourceAddress,
     text: &str,
     remaining: &mut u64,
-) -> Option<SourceExcerpt> {
-    *remaining = remaining.checked_sub(u64::try_from(text.len()).ok()?)?;
-    Some(SourceExcerpt {
+) -> Result<SourceExcerpt, RiftError> {
+    let exceeded = || sources_unavailable("declaration sources exceed the source byte bound");
+    let length = u64::try_from(text.len()).map_err(|_| exceeded())?;
+    *remaining = remaining.checked_sub(length).ok_or_else(exceeded)?;
+    let range = uri.range().cloned().ok_or_else(exceeded)?;
+    Ok(SourceExcerpt {
         span: SourceUnitSpan {
-            unit,
-            range: range.clone(),
+            unit: uri.without_range(),
+            range,
         },
         text: text.to_owned(),
     })
@@ -171,7 +178,7 @@ fn local_endpoint(direction: TraversalDirection, record: &rift_analysis::Edge) -
     (direction, record.kind().into(), symbol.as_str())
 }
 
-fn project_edges(reads: &ReadService, id: &SymbolFqdn) -> Vec<SymbolEdge> {
+fn project_edges(reads: &ReadService, id: &SymbolAddress) -> Vec<SymbolEdge> {
     let store = reads.edges();
     if !store.is_complete() {
         section_warning("edges", "the captured index omits some edges");
@@ -240,7 +247,7 @@ fn edge_endpoints(edges: BTreeSet<EdgeEndpoint<'_>>) -> Vec<SymbolEdge> {
         .map(|(direction, kind, symbol)| SymbolEdge {
             direction,
             kind: ExactKind(kind.to_owned()),
-            symbol: SymbolFqdn::parse(symbol).expect("canonical symbol FQDN"),
+            symbol: SymbolAddress::parse(symbol).expect("canonical symbol FQDN"),
         })
         .collect()
 }
@@ -338,7 +345,7 @@ impl<'a> SymbolContributionEdges<'a> {
     fn attach(
         &self,
         declarations: &mut [SymbolContribution],
-        locate: &mut impl FnMut(&SymbolFqdn) -> Option<Place>,
+        locate: &mut impl FnMut(&SymbolAddress) -> Option<Place>,
     ) {
         let arriving = direction_edges(TraversalDirection::In, &self.incoming, locate);
         for (declaration, leaving) in declarations.iter_mut().zip(&self.outgoing) {
@@ -361,7 +368,7 @@ fn shown_max() -> usize {
 fn direction_edges(
     direction: TraversalDirection,
     edges: &BTreeSet<EdgeEndpoint<'_>>,
-    locate: &mut impl FnMut(&SymbolFqdn) -> Option<Place>,
+    locate: &mut impl FnMut(&SymbolAddress) -> Option<Place>,
 ) -> Option<ContributionEdges> {
     if edges.is_empty() {
         return None;
@@ -370,7 +377,7 @@ fn direction_edges(
         .iter()
         .take(shown_max())
         .map(|&(_, kind, symbol)| {
-            let fqdn = SymbolFqdn::parse(symbol).expect("canonical symbol FQDN");
+            let fqdn = SymbolAddress::parse(symbol).expect("canonical symbol FQDN");
             let (path, unit, line) = match locate(&fqdn) {
                 Some((path, unit, line)) => (path, unit, Some(line)),
                 None => (None, None, None),
@@ -432,16 +439,13 @@ fn project_contribution_edges(
         )
     });
     let selected = SymbolContributionEdges::select(&scopes, declarations.len(), incoming, outgoing);
-    let owner = id.namespace();
-    let mut places: BTreeMap<SymbolFqdn, Option<Place>> = BTreeMap::new();
-    let mut locate = |fqdn: &SymbolFqdn| {
+    let mut places: BTreeMap<SymbolAddress, Option<Place>> = BTreeMap::new();
+    let mut locate = |fqdn: &SymbolAddress| {
         places
             .entry(fqdn.clone())
             .or_insert_with(|| {
-                if fqdn.namespace() != owner {
-                    return None;
-                }
                 let exact = ExactSymbolParams {
+                    context: params.context.clone(),
                     fqdn: fqdn.clone(),
                     registry: None,
                     include: SymbolInclude::default(),
@@ -470,25 +474,17 @@ pub(super) async fn release_sections(
     client: &GlobalClient,
     deadline: RequestDeadline,
     sections: &SymbolSections,
-    id: &SymbolFqdn,
+    id: &SymbolAddress,
     found: &mut FoundSymbol,
-) {
+) -> Result<(), ToolFailure> {
     let revision = &found.revision;
     let registry = found.symbol.registry.as_ref();
-    let offset = found.pagination.offset();
     let declarations = &mut found.declarations;
     let sources = async {
-        if sections.contains(&SymbolSection::Source) && !declarations.is_empty() {
-            attach_release_sources(
-                client,
-                deadline,
-                id,
-                revision,
-                registry,
-                offset,
-                declarations,
-            )
-            .await;
+        if sections.contains(&SymbolSection::Source) {
+            release_sources(client, deadline, revision, registry, declarations).await
+        } else {
+            Ok(())
         }
     };
     let history = async {
@@ -498,8 +494,9 @@ pub(super) async fn release_sections(
             None
         }
     };
-    let ((), history) = tokio::join!(sources, history);
+    let (sources, history) = tokio::join!(sources, history);
     found.history = history;
+    sources
 }
 
 /// The edges of each package or runtime symbol of `ids` at one collected `revision`, in
@@ -522,72 +519,53 @@ pub(super) async fn release_symbol_edges(
         })
 }
 
-async fn attach_release_sources(
-    client: &GlobalClient,
-    deadline: RequestDeadline,
-    id: &SymbolFqdn,
-    revision: &Revision,
-    registry: Option<&Registry>,
-    offset: usize,
-    declarations: &mut [SymbolContribution],
-) {
-    let result = release_sources(
-        client,
-        deadline,
-        id,
-        revision,
-        registry,
-        offset,
-        declarations,
-    )
-    .await;
-    if let Err(error) = result {
-        section_warning("source", &format!("{error:?}"));
-    } else if declarations
-        .iter()
-        .any(|declaration| declaration.source.is_none())
-    {
-        section_warning(
-            "source",
-            "some released declaration source was unavailable within the source bounds",
-        );
-    }
-}
-
+/// Attaches each released declaration's source, read at its selected release. A global API
+/// that does not advertise sources answers none; otherwise the answer carries every
+/// declaration's source or the read fails.
 async fn release_sources(
     client: &GlobalClient,
     deadline: RequestDeadline,
-    _id: &SymbolFqdn,
     revision: &Revision,
     registry: Option<&Registry>,
-    _offset: usize,
     declarations: &mut [SymbolContribution],
 ) -> Result<(), ToolFailure> {
     use rift_protocol::source_bytes::{
         ReadSourceParams, ReadSourceResult, SourceContent, selected_source_address,
     };
+    let failure = crate::server::candidates::read_failure;
+    let origin = registry.cloned().map(ReleaseOrigin::from);
     let mut remaining = SOURCE_READ_BYTES_MAX;
-    for declaration in declarations.iter_mut().take(SOURCE_PAGES_MAX) {
+    for declaration in declarations.iter_mut() {
         let Some(span) = declaration.binding.span() else {
             continue;
         };
-        let uri = selected_source_address(
-            &span,
-            revision,
-            registry.cloned().map(ReleaseOrigin::from).as_ref(),
-        )
-        .map_err(crate::server::candidates::read_failure)?;
+        let uri = selected_source_address(&span, revision, origin.as_ref()).map_err(failure)?;
         let request = ReadSourceParams::bytes(uri);
-        let answer = within_deadline(deadline, "sources", client.read_source(&request)).await?;
-        let ReadSourceResult::Read(read) = answer else {
-            continue;
+        let read = async { Ok(client.read_source(&request).await) };
+        let answer = match within_deadline(deadline, "sources", read).await? {
+            Ok(answer) => answer,
+            Err(error) => {
+                let Some(feature) = crate::global::unadvertised_feature(&error) else {
+                    return Err(failure(error));
+                };
+                section_warning(
+                    "source",
+                    &format!("the global API does not advertise the `{feature}` feature"),
+                );
+                return Ok(());
+            }
         };
-        if let [SourceContent::Text { text, .. }] = read.contents.as_slice() {
-            declaration.source = excerpt(span.unit, &span.range, text, &mut remaining);
-        }
-        if remaining == 0 {
-            break;
-        }
+        let ReadSourceResult::Read(read) = answer else {
+            return Err(failure(sources_unavailable(
+                "the selected release holds no declaration source",
+            )));
+        };
+        let [SourceContent::Text { uri, text, .. }] = read.contents.as_slice() else {
+            return Err(failure(sources_unavailable(
+                "the selected release holds no declaration text",
+            )));
+        };
+        declaration.source = Some(excerpt(uri, text, &mut remaining).map_err(failure)?);
     }
     Ok(())
 }
@@ -595,11 +573,12 @@ async fn release_sources(
 async fn release_history(
     client: &GlobalClient,
     deadline: RequestDeadline,
-    id: &SymbolFqdn,
+    id: &SymbolAddress,
     revision: &Revision,
     registry: Option<&Registry>,
 ) -> Option<SymbolHistory> {
     let request = ExactSymbolParams {
+        context: revision.owner()?.with_registry(registry).ok()?,
         registry: registry.cloned(),
         fqdn: id.clone(),
         revision: Some(revision.clone()),
@@ -790,15 +769,13 @@ pub(super) async fn attach_release_symbol_edges<'a>(
                 )
             })
             .collect();
-        let owner = revision.point();
-        let listed: BTreeSet<SymbolFqdn> = selections
+        let listed: BTreeSet<SymbolAddress> = selections
             .iter()
             .flat_map(SymbolContributionEdges::shown_symbols)
-            .filter_map(|symbol| SymbolFqdn::parse(symbol).ok())
-            .filter(|fqdn| matches!(owner, RevisionPoint::Release(namespace, _) if fqdn.namespace() == *namespace))
+            .filter_map(|symbol| SymbolAddress::parse(symbol).ok())
             .collect();
         let places = release_places(client, deadline, listed, &revision, registry.as_ref()).await;
-        let mut locate = |fqdn: &SymbolFqdn| places.get(fqdn).cloned();
+        let mut locate = |fqdn: &SymbolAddress| places.get(fqdn).cloned();
         for (symbol, selected) in members.into_iter().zip(&selections) {
             selected.attach(&mut symbol.declarations, &mut locate);
         }
@@ -810,17 +787,24 @@ pub(super) async fn attach_release_symbol_edges<'a>(
 async fn release_places(
     client: &GlobalClient,
     deadline: RequestDeadline,
-    fqdns: BTreeSet<SymbolFqdn>,
+    fqdns: BTreeSet<SymbolAddress>,
     revision: &Revision,
     registry: Option<&Registry>,
-) -> BTreeMap<SymbolFqdn, Place> {
+) -> BTreeMap<SymbolAddress, Place> {
     let mut places = BTreeMap::new();
+    let Some(context) = revision
+        .owner()
+        .and_then(|owner| owner.with_registry(registry).ok())
+    else {
+        return places;
+    };
     let fqdns: Vec<_> = fqdns.into_iter().collect();
     for chunk in fqdns.chunks(SYMBOL_FQDNS_MAX) {
         let Ok(ids) = SymbolFqdns::new(chunk.to_vec()) else {
             continue;
         };
         let request = ExactSymbolsParams {
+            context: context.clone(),
             fqdn: ids,
             registry: registry.cloned(),
             include: SymbolInclude::default(),
@@ -935,8 +919,8 @@ mod tests {
     use rift_protocol::symbol_read::SYMBOL_MAX_RESULTS;
     use serde_json::json;
 
-    const SYMBOL: &str = "rift://symbol/local/~/rust/app/known";
-    const NEIGHBOR: &str = "rift://symbol/local/~/rust/app/helper";
+    const SYMBOL: &str = "rift://symbol/rust/app/known";
+    const NEIGHBOR: &str = "rift://symbol/rust/app/helper";
 
     /// An edge store the edge bound cut short still answers what it holds, and each section
     /// that reads it records that the captured index omits some edges.
@@ -970,7 +954,7 @@ mod tests {
             .find(|hit| hit.symbol.name == "helper")
             .and_then(|hit| hit.symbol.fqdn.clone())
             .ok_or("an identified helper")?;
-        let key = rift_protocol::identity::SymbolFqdn::parse(target.as_str())?;
+        let key = rift_protocol::identity::SymbolAddress::parse(target.as_str())?;
 
         let edges = project_edges(&reads, &target);
         assert_eq!(
@@ -998,8 +982,25 @@ mod tests {
     }
 
     #[test]
+    fn excerpts_keep_the_selected_address_and_refuse_past_the_byte_bound() -> Result<(), RiftError>
+    {
+        let uri = SourceAddress::parse(
+            "rift://source?namespace=local&revision=0123456789abcdef0123456789abcdef01234567&path=lib.rs#7-13",
+        )?;
+        let mut remaining = 8;
+        let selected = excerpt(&uri, "beacon", &mut remaining)?;
+        assert_eq!(selected.span.unit, uri.without_range());
+        assert_eq!(selected.span.range, TextRange { start: 7, end: 13 });
+        assert_eq!(selected.text, "beacon");
+        assert_eq!(remaining, 2);
+        assert!(excerpt(&uri, "beacon", &mut remaining).is_err());
+        assert!(excerpt(&uri.without_range(), "", &mut 8).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn a_declaration_without_edges_lists_no_direction() {
-        let mut locate = |_: &SymbolFqdn| -> Option<Place> { None };
+        let mut locate = |_: &SymbolAddress| -> Option<Place> { None };
         let empty = BTreeSet::new();
         assert!(direction_edges(TraversalDirection::In, &empty, &mut locate).is_none());
         let scopes = ContributionScopes::<String>::new(std::iter::once(None));
@@ -1070,7 +1071,7 @@ mod tests {
 
     #[test]
     fn occurrences_outside_a_contribution_do_not_spend_its_budget() {
-        let unit = SourceAddress::local_file("lib.rs");
+        let unit = SourceAddress::local_file("lib.rs").expect("local file");
         let scopes = ContributionScopes::new(std::iter::once(Some((
             unit.clone(),
             TextRange { start: 0, end: 2 },
@@ -1103,7 +1104,7 @@ mod tests {
     fn a_release_page_from_another_corpus_does_not_join_the_answer() -> Result<(), serde_json::Error>
     {
         let outgoing: EdgeSearchPage = serde_json::from_value(json!({
-            "groups":[{"seed":SYMBOL,"complete":true,"edges":[
+            "groups":[{"seed":SYMBOL,"edges":[
                 {"id":"a".repeat(8),"edge":{"from":SYMBOL,"to":NEIGHBOR,
                     "kind":"calls","kinds":["calls"],"derivation":"resolution"}}
             ]}],

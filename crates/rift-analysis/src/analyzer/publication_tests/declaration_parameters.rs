@@ -209,7 +209,7 @@ fn declaration_keyof_index_recovers_every_checked_nested_member() {
                     let expected = ["Routes".to_owned(), route.to_owned(), member.to_owned()];
                     assert!(
                         references.iter().any(|target| {
-                            rift_protocol::identity::SymbolFqdn::parse(target)
+                            rift_protocol::identity::SymbolAddress::parse(target)
                                 .expect("checked member identity")
                                 .qualified_path()
                                 .ends_with(&expected)

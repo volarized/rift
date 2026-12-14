@@ -7,7 +7,7 @@ use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{ReferenceRole, SourceLocation, SourceRange};
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_provider::NormalizedTarget;
 use rift_syntax::EcmaScriptLanguage;
@@ -399,7 +399,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         range: ByteRange,
         work: &mut Work,
-    ) -> Option<SymbolFqdn> {
+    ) -> Option<SymbolAddress> {
         let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
         let callable = scopes.callable(file, range.start, range.end);
         let value = scopes.function_values.resolve(range.start, range.end);
@@ -811,7 +811,7 @@ impl<'source> Index<'source> {
         range: ByteRange,
         role: ReferenceRole,
         work: &mut Work,
-    ) -> Option<SymbolFqdn> {
+    ) -> Option<SymbolAddress> {
         if !matches!(role, ReferenceRole::Read | ReferenceRole::Write) {
             return None;
         }
@@ -881,7 +881,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         range: ByteRange,
         work: &mut Work,
-    ) -> Option<SymbolFqdn> {
+    ) -> Option<SymbolAddress> {
         let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
         if scopes.definition(file, range.start, range.end).is_some() {
             return None;
@@ -955,7 +955,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         child: Target<'source>,
         work: &mut Work,
-    ) -> Option<SymbolFqdn> {
+    ) -> Option<SymbolAddress> {
         if child.symbol.syntax_element_kind != Some(EcmaScriptNodeKind::PropertySignature.as_str())
         {
             return None;
@@ -1074,7 +1074,7 @@ impl<'source> Index<'source> {
     fn javascript_alias_edges(
         &self,
         file: &File<'source>,
-        module: Option<&SymbolFqdn>,
+        module: Option<&SymbolAddress>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
@@ -1134,7 +1134,7 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         target: Target<'source>,
-        from: SymbolFqdn,
+        from: SymbolAddress,
         kind: EdgeKind,
     ) -> Option<StaticOccurrence> {
         let range = target.symbol.name_range.unwrap_or(target.symbol.item_range);
@@ -1274,7 +1274,7 @@ impl<'source> Index<'source> {
         })
     }
 
-    pub(super) fn javascript_identity(&self, target: Target<'source>) -> Option<SymbolFqdn> {
+    pub(super) fn javascript_identity(&self, target: Target<'source>) -> Option<SymbolAddress> {
         let file = self.files.get(target.file.path.as_str())?;
         let range = target.symbol.name_range.unwrap_or(target.symbol.item_range);
         match self
@@ -1290,7 +1290,7 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         work: &mut Work,
-    ) -> Option<SymbolFqdn> {
+    ) -> Option<SymbolAddress> {
         if let Some(identity) = file.document.placement.logical_identity(".") {
             return Some(identity.clone());
         }
@@ -1322,8 +1322,8 @@ impl<'source> Index<'source> {
             // A package names a module by its entry or package path, never by `./`.
             return None;
         }
-        SymbolFqdn::new(
-            self.javascript.owner.clone(),
+        crate::PackageAnalyzer::symbol_address(
+            &(self.javascript.owner.clone()),
             file.document.facts.language(),
             &rift_protocol::identity::SymbolPath::file(file.document.path.as_str(), Vec::new()),
         )

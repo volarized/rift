@@ -192,13 +192,8 @@ fn canonical_text_states(text: &str, structured: &serde_json::Value) -> Result<(
             }
         }
         if let Some(history) = structured.get("history") {
-            let label = if history["complete"] == true {
-                "history:"
-            } else {
-                "history (incomplete):"
-            };
-            if !text.contains(label) {
-                return Err("$.history.complete".to_owned());
+            if !text.contains("history:") {
+                return Err("$.history".to_owned());
             }
             for edge in history["edges"].as_array().ok_or("$.history.edges")? {
                 let spaced = edge["edge"].as_str().map(|name| name.replace('_', " "));
@@ -642,9 +637,9 @@ mod tests {
         assert!(text_states(SYMBOLS_TOOL, &search).is_err());
         assert!(text_states(EDGES_TOOL, &search).is_err());
         let syntax_elements = result_of(
-            "rift://symbol/local/~/rust/app#beacon\nNo declaration source available.\n",
+            "rift://symbol/rust/app#beacon\nNo declaration source available.\n",
             json!({"symbols": [{
-                "symbol": {"fqdn": "rift://symbol/local/~/rust/app#beacon"},
+                "symbol": {"fqdn": "rift://symbol/rust/app#beacon"},
                 "declarations": [],
                 "revision": "rift://revision/tree/aaaaaaaaaaaaaaaa.1"
             }]}),

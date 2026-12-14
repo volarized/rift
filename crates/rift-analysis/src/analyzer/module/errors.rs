@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{ByteRange, SyntaxLimits};
 
@@ -10,8 +10,8 @@ use crate::ModulePlacementInput;
 pub(super) fn retain_valid_declarations(
     input: &ModulePlacementInput<'_>,
     file: &SelectedFile<'_>,
-    mut anchors: BTreeMap<String, SymbolFqdn>,
-) -> BTreeMap<String, SymbolFqdn> {
+    mut anchors: BTreeMap<String, SymbolAddress>,
+) -> BTreeMap<String, SymbolAddress> {
     if !file.syntax.has_errors() {
         return anchors;
     }

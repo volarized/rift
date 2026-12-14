@@ -37,6 +37,7 @@ async fn engine_inventory_resolves_inferred_calls_past_sixty_four_declarations()
     let answer = query_after_population(
         &client,
         &QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: "SELECT ?from ?to WHERE { ?s :calls ?t . ?s :name ?from . ?t :name ?to FILTER(?to = 'perform') }".to_owned(),
             max_results: 100,
             ..Default::default()
@@ -45,6 +46,7 @@ async fn engine_inventory_resolves_inferred_calls_past_sixty_four_declarations()
     .await?;
     assert_eq!(named_pairs(&answer, "from", "to")?.len(), 80, "{answer}");
     let occurrences = query_after_population(&client, &QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
         query: "SELECT ?caller ?u { ?caller :calls ?target . ?target :name 'perform'; :usages ?u . ?u :of ?caller; :kind 'calls' }".to_owned(),
         max_results: 100,
         ..Default::default()
@@ -68,6 +70,7 @@ async fn statement_with_diagnostics(
     populated_query(
         client,
         &QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             include: rift_protocol::query::QueryInclude::default(),
             max_results: 2,
             query: text.into(),
@@ -124,7 +127,7 @@ async fn an_anchored_call_read_keeps_local_edges_beside_unaddressed_callees() ->
         format!("SELECT (COUNT(?t) AS ?n) {{ <{root}> :calls ?t }}"),
     )
     .await?;
-    assert_eq!(count["reason"], "insufficient_coverage", "{count}");
+    assert_eq!(count["reason"], "no_results_found", "{count}");
     client.cancel().await?;
     Ok(())
 }
@@ -292,7 +295,7 @@ async fn rust_analyzer_supplies_a_call_on_an_inferred_receiver() -> TestResult {
             &rift_core::TextFileInclusion::default(),
             rift_protocol::configuration::HistoryConfiguration::default(),
         )?;
-        let seed = rift_protocol::identity::SymbolFqdn::parse(root.as_str())?;
+        let seed = rift_protocol::identity::SymbolAddress::parse(root.as_str())?;
         let outgoing = captured.edges().outgoing(&seed);
         assert!(
             outgoing
@@ -330,7 +333,7 @@ async fn rust_analyzer_supplies_a_call_on_an_inferred_receiver() -> TestResult {
             );
         } else {
             assert_eq!(composed["outcome"], "unavailable", "{composed}");
-            assert_eq!(composed["reason"], "insufficient_coverage", "{composed}");
+            assert_eq!(composed["reason"], "no_results_found", "{composed}");
         }
         client.cancel().await?;
     }
@@ -431,6 +434,7 @@ async fn graph_paths_and_physical_usages_select_exact_pages() -> TestResult {
     let first = statement(&client, format!("SELECT ?u ?start ?source {{ <{leaf}> :usages ?u . ?u :range/:start ?start; :source ?source }} ORDER BY ?start")).await?;
     assert_eq!(first["pagination"]["pages"], 2);
     let parameters = QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         query: format!(
             "SELECT ?u ?start ?source {{ <{leaf}> :usages ?u . ?u :range/:start ?start; :source ?source }} ORDER BY ?start"
@@ -505,18 +509,18 @@ async fn anchored_call_usages_keep_exact_invocation_ranges() -> TestResult {
     assert_eq!(empty["answer"], calls["answer"], "{empty}");
     assert_eq!(empty["reason"], calls["reason"], "{empty}");
     if empty["answer"].is_null() {
-        assert_eq!(empty["reason"], "insufficient_coverage", "{empty}");
+        assert_eq!(empty["reason"], "no_results_found", "{empty}");
     } else {
         assert_eq!(empty["answer"], json!({"result":"boolean", "value": false}));
     }
 
     let uncovered = statement(
         &client,
-        "ASK { <rift://symbol/pypi/otherpkg/~/python/otherpkg#entry> \
+        "ASK { <rift://symbol/python/otherpkg#entry> \
          :usages ?u . ?u :kind 'calls' }",
     )
     .await?;
-    assert_eq!(uncovered["reason"], "insufficient_coverage", "{uncovered}");
+    assert_eq!(uncovered["reason"], "no_results_found", "{uncovered}");
     client.cancel().await?;
     Ok(())
 }
@@ -550,10 +554,7 @@ async fn retrieval_projections_keep_ranked_and_regex_results_and_refuse_missing_
     ] {
         let unavailable = statement(&client, text).await?;
         assert_eq!(unavailable["outcome"], "unavailable", "{unavailable}");
-        assert_eq!(
-            unavailable["reason"], "insufficient_coverage",
-            "{unavailable}"
-        );
+        assert_eq!(unavailable["reason"], "no_results_found", "{unavailable}");
     }
     client.cancel().await?;
     Ok(())
@@ -592,6 +593,7 @@ async fn static_edge_provider_filters_captured_calls() -> TestResult {
     let mut revision = None;
     for included in [false, true, false] {
         let request = rift_protocol::query::QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: text.clone(),
             include: included
                 .then_some(rift_protocol::query::QuerySection::Providers)
@@ -633,7 +635,7 @@ async fn embedded_edge_provider_filters_inferred_python_calls() -> TestResult {
         &rift_core::TextFileInclusion::default(),
         rift_protocol::configuration::HistoryConfiguration::default(),
     )?;
-    let root = rift_protocol::identity::SymbolFqdn::parse(&identity(&client, "root").await?)?;
+    let root = rift_protocol::identity::SymbolAddress::parse(&identity(&client, "root").await?)?;
     let outgoing = captured.edges().outgoing(&root);
     assert!(
         outgoing
@@ -720,6 +722,7 @@ async fn an_unresolved_framework_reports_a_warning_beside_the_symbol_inventory()
     let (inventory, diagnostics) = populated_query(
         &client,
         &QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: "SELECT ?name WHERE { ?s a :Symbol; :name ?name }".to_owned(),
             max_results: 100,
             ..Default::default()
@@ -774,6 +777,7 @@ async fn captured_calls_answer_an_inventory_beside_a_dependency_context() -> Tes
         let answer = query_after_population(
             &client,
             &QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 query: statement.to_owned(),
                 max_results: 100,
                 ..Default::default()
@@ -811,6 +815,7 @@ async fn captured_calls_answer_an_inventory_when_the_engine_is_unavailable() -> 
     let (answer, diagnostics) = populated_query(
         &client,
         &QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: "SELECT ?from ?to WHERE { ?s :calls ?t . ?s :name ?from . ?t :name ?to }"
                 .to_owned(),
             max_results: 100,
@@ -829,7 +834,7 @@ async fn captured_calls_answer_an_inventory_when_the_engine_is_unavailable() -> 
         statement_with_diagnostics(&client, "SELECT (COUNT(?t) AS ?n) WHERE { ?s :calls ?t }")
             .await?;
     assert_eq!(count["outcome"], "unavailable", "{count}");
-    assert_eq!(count["reason"], "insufficient_coverage", "{count}");
+    assert_eq!(count["reason"], "no_results_found", "{count}");
     assert_logged_warning(&count, &diagnostics, "engine_analysis_unavailable");
     client.cancel().await?;
     Ok(())
@@ -865,10 +870,7 @@ async fn disabled_local_symbol_inventory_refuses_absence_and_keeps_package_reads
     ] {
         let (answer, diagnostics) = statement_with_diagnostics(&client, text).await?;
         assert_eq!(answer["outcome"], "unavailable", "{text}: {answer}");
-        assert_eq!(
-            answer["reason"], "insufficient_coverage",
-            "{text}: {answer}"
-        );
+        assert_eq!(answer["reason"], "no_results_found", "{text}: {answer}");
         assert_logged_warning(&answer, &diagnostics, "local_symbol_inventory_unavailable");
         assert!(answer.get("answer").is_none(), "{text}: {answer}");
         assert!(answer.get("pagination").is_none(), "{text}: {answer}");
@@ -904,7 +906,7 @@ async fn disabled_local_symbol_inventory_keeps_an_exact_local_symbol() -> TestRe
     .await?;
     let answer = statement(
         &client,
-        "SELECT ?name { <rift://symbol/local/~/python/graph#beacon> :name ?name }",
+        "SELECT ?name { <rift://symbol/python/graph#beacon> :name ?name }",
     )
     .await?;
     let [row] = query::rows(&answer)? else {
@@ -973,10 +975,7 @@ async fn a_left_out_file_makes_the_symbol_inventory_partial_but_answered() -> Te
         "SELECT (COUNT(?s) AS ?n) WHERE { ?s a :Symbol }",
     ] {
         let (answer, diagnostics) = statement_with_diagnostics(&client, absent).await?;
-        assert_eq!(
-            answer["reason"], "insufficient_coverage",
-            "{absent}: {answer}"
-        );
+        assert_eq!(answer["reason"], "no_results_found", "{absent}: {answer}");
         assert_logged_warning(&answer, &diagnostics, "source_unavailable");
     }
     let witness = statement(&client, "ASK { ?s a :Symbol; :name 'graph_leaf' }").await?;
@@ -1007,6 +1006,7 @@ async fn statement_page(
     query_after_population(
         client,
         &QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             max_results,
             query: text.to_owned(),
             language: QueryLanguage::Sparql,

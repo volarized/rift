@@ -62,25 +62,20 @@ impl GlobalClient {
 /// Accepts the one form the global API serves: two package or runtime symbols of one owner,
 /// no `revision` other than a release of that owner, and a bounded `max_results`.
 fn validate_request(request: &FlowsParams) -> Result<(), RiftError> {
-    let from = crate::symbol::validate_release_selector(
+    crate::symbol::validate_release_selector(
         &request.from,
         "from",
         request.registry.as_ref(),
         request.revision.as_ref(),
+        &request.context,
     )?;
-    let to = crate::symbol::validate_release_selector(
+    crate::symbol::validate_release_selector(
         &request.to,
         "to",
         request.registry.as_ref(),
         request.revision.as_ref(),
+        &request.context,
     )?;
-    if from.namespace() != to.namespace() {
-        return Err(failure::request_invalid(
-            "validate_request",
-            "to",
-            "a flow joins symbols of one owner",
-        ));
-    }
     if !(1..=FLOWS_MAX_RESULTS).contains(&request.max_results) {
         return Err(failure::request_invalid(
             "validate_request",

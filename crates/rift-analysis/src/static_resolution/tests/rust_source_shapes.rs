@@ -8,7 +8,7 @@ const MANIFEST: (&str, &str) = (
     "Cargo.toml",
     "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n[features]\noff=[]\n",
 );
-const ROOT: &str = "rift://symbol/local/~/rust/fixture";
+const ROOT: &str = "rift://symbol/rust/fixture";
 
 fn rust(source: &str) -> StaticResolution {
     let result = resolution("rust", &[("src/lib.rs", source)], &[MANIFEST], WORK_MAX);
@@ -760,7 +760,7 @@ fn rust_formatting_trait_paths_and_long_runtime_paths() {
     let result = rust(source);
     assert_eq!(
         external(&result, source, "fmt::UpperHex::fmt(&self.0, f)"),
-        ["rift://symbol/stdlib/rust/~/rust/std/fmt#UpperHex/fmt"]
+        ["rift://symbol/rust/std/fmt#UpperHex/fmt"]
     );
     // Four segments name no module boundary unless the trait is a formatting trait.
     assert!(external(&result, source, "std::sync::Arc::new(1)").is_empty());
@@ -836,7 +836,7 @@ fn rust_extern_aliases_skip_conditional_and_crate_relative_calls() {
     let result = rust(source);
     assert_eq!(
         external(&result, source, "platform::thread::yield_now()"),
-        ["rift://symbol/stdlib/rust/~/rust/std/thread#yield_now"]
+        ["rift://symbol/rust/std/thread#yield_now"]
     );
     assert!(external(&result, source, "platform::thread::park()").is_empty());
     assert!(external(&result, source, "crate::missing()").is_empty());

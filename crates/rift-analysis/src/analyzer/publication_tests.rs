@@ -152,10 +152,10 @@ fn declaration_bound_keeps_original_units_and_reports_incomplete_coverage() {
             ..rift_protocol::configuration::PackageConfiguration::default()
         },
     );
-    let id = "rift://symbol/pypi/click/~/python/click/core";
+    let id = "rift://symbol/python/click/core";
     assert_eq!(result.objects.len(), 1);
     assert_eq!(
-        result.objects[0].fqdn.as_ref().map(SymbolFqdn::as_str),
+        result.objects[0].fqdn.as_ref().map(SymbolAddress::as_str),
         Some(id)
     );
     assert_eq!(result.declarations.len(), 1);
@@ -213,7 +213,7 @@ fn same_module_keeps_implementation_and_stub_bindings_on_one_object() {
         Some("src"),
         &["click"],
     );
-    let id = "rift://symbol/pypi/click/~/python/click/core#echo";
+    let id = "rift://symbol/python/click/core#echo";
     let objects = result
         .objects
         .iter()
@@ -314,7 +314,7 @@ fn malformed_and_omitted_declarations_cannot_prove_complete_coverage() {
             assert_eq!(result.declarations.len(), 1);
             assert_eq!(
                 result.declarations[0].symbol.as_str(),
-                "rift://symbol/pypi/click/~/python/click/core"
+                "rift://symbol/python/click/core"
             );
             let range = result
                 .warnings
@@ -448,9 +448,8 @@ fn logical_runtime_object_keeps_released_physical_binding() {
         .find(|object| object.name == "open")
         .expect("logical object");
     let id = object.fqdn.as_ref().expect("established runtime identity");
-    let parsed =
-        rift_protocol::identity::SymbolFqdn::parse(id.as_str()).expect("canonical identity");
-    assert!(parsed.matches_namespace(&owner));
+
+    rift_protocol::identity::SymbolAddress::parse(id.as_str()).expect("canonical identity");
     assert_eq!(object.origin.runtime, Some(runtime));
     assert!(object.origin.package.is_none());
     assert_eq!(
@@ -569,7 +568,7 @@ fn assert_archive_script_facts(publication: &PackagePublication, text: &str) {
         .iter()
         .find(|row| row.symbol.as_str().ends_with("#greet"))
         .expect("script declaration");
-    let identity = SymbolFqdn::parse(greet.symbol.as_str()).expect("file-based identity");
+    let identity = SymbolAddress::parse(greet.symbol.as_str()).expect("file-based identity");
     assert_eq!(
         identity.path(),
         rift_protocol::identity::SymbolPath::file("bin/demo", vec!["greet".into()],)
@@ -648,7 +647,7 @@ fn a_selected_python_script_under_an_import_root_retains_its_written_path() {
                 .iter()
                 .find(|row| row.unit == unit.unit && row.symbol.as_str().ends_with(name))
                 .expect("written function declaration");
-            let identity = SymbolFqdn::parse(row.symbol.as_str()).expect("function identity");
+            let identity = SymbolAddress::parse(row.symbol.as_str()).expect("function identity");
             assert_eq!(
                 identity.path().specifier(),
                 if owner.starts_with("./") {
@@ -774,12 +773,7 @@ fn python_qualified_member_calls_keep_class_and_runtime_reads() {
             "/demo/parents#Base/make",
             "Tone",
         ),
-        (
-            "time.time()",
-            "/cpython/~/python/time",
-            "/cpython/~/python/time#time",
-            "time",
-        ),
+        ("time.time()", "/python/time", "/python/time#time", "time"),
     ] {
         let start =
             u64::try_from(SOURCE.find(written).expect("written call")).expect("call offset");
@@ -958,8 +952,8 @@ fn python_annotations_keep_their_checked_root_module_tokens() {
         "    return demo.members.Item()\n",
         "def shadowed(demo):\n    item: demo.members.Item\n    return item\n",
     );
-    const ROOT: &str = "rift://symbol/pypi/click/~/python/demo";
-    const TYPE: &str = "rift://symbol/pypi/click/~/python/demo/members#Item";
+    const ROOT: &str = "rift://symbol/python/demo";
+    const TYPE: &str = "rift://symbol/python/demo/members#Item";
     let files = [
         ("demo/__init__.py", ""),
         ("demo/members.py", "class Item: pass\n"),

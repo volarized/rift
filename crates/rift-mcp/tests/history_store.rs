@@ -76,11 +76,7 @@ async fn travelled_history(
     let id = row["hit"]["symbol"]["fqdn"]
         .as_str()
         .ok_or("travelled has an established identity")?;
-    let identity = rift_protocol::identity::SymbolFqdn::parse(id)?;
-    assert!(matches!(
-        identity.namespace(),
-        rift_protocol::identity::SymbolNamespace::Local
-    ));
+    let identity = rift_protocol::identity::SymbolAddress::parse(id)?;
     assert_eq!(identity.as_str(), id);
     let structured = call_retrying_acceptance(
         client,
@@ -115,7 +111,10 @@ async fn complete_history(
     let deadline = tokio::time::Instant::now() + FILL_WAIT_MAX;
     loop {
         let history = travelled_history(client).await?;
-        if history["complete"] == json!(true) {
+        if history["edges"]
+            .as_array()
+            .is_some_and(|edges| !edges.is_empty())
+        {
             return Ok(history);
         }
         if tokio::time::Instant::now() >= deadline {
@@ -205,7 +204,7 @@ async fn a_symbol_history_answers_from_the_store_with_authors_across_a_move() ->
         co_changes.iter().all(|edge| edge["edge"] == "co_changes"
             && edge["symbol"]
                 .as_str()
-                .is_some_and(|symbol| symbol.starts_with("rift://symbol/local/~/toml/"))),
+                .is_some_and(|symbol| symbol.starts_with("rift://symbol/toml/"))),
         "only the fixture's TOML documents change with it: {history}"
     );
     let edges: Vec<(String, String)> = commits
@@ -264,11 +263,6 @@ async fn a_second_worktree_reads_the_store_the_first_filled() -> TestResult {
     let (second, _second_task) = served_root(&linked).await?;
     let history = travelled_history(&second).await?;
 
-    assert_eq!(
-        history["complete"],
-        json!(true),
-        "the store already holds every shared commit: {history}"
-    );
     let commits = history["edges"].as_array().map(|edges| {
         edges
             .iter()

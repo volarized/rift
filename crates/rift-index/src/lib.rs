@@ -48,9 +48,7 @@ pub use producer::{
     accept_producer_facts,
 };
 pub use revision::{HistoryFill, RevisionPaths};
-pub use rift_analysis::documentation::{
-    DocumentationCollection, documentation_context, documentation_context_with_budget,
-};
+pub use rift_analysis::documentation::{DocumentationCollection, documentation_context};
 pub use rift_analysis::documentation::{
     DocumentationLayer, DocumentationProjection, DocumentationProjectionTarget,
 };

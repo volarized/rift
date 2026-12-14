@@ -899,7 +899,7 @@ fn package_json(name: &str) -> serde_json::Value {
 
 fn symbol_json(package: &str, suffix: &str) -> serde_json::Value {
     serde_json::json!({
-        "fqdn":format!("rift://symbol/cargo/{package}/~/rust/{package}/{suffix}#demo"),
+        "fqdn":format!("rift://symbol/rust/{package}/{suffix}#demo"),
         "kind":"function",
         "language":"rust",
         "registry":"crates.io",
@@ -1789,8 +1789,8 @@ async fn operation_failure(
         Endpoint::Flows => client
             .flows(
                 &serde_json::from_value(serde_json::json!({
-                    "from": "rift://symbol/cargo/demo/~/rust/demo#entry",
-                    "to": "rift://symbol/cargo/demo/~/rust/demo#helper",
+                    "from": "rift://symbol/rust/demo#entry",
+                    "to": "rift://symbol/rust/demo#helper",
                     "registry": "crates.io",
                     "revision": "rift://revision/cargo/demo@1.0.0"
                 }))
@@ -2297,7 +2297,7 @@ fn traversal_request() -> PackageSearchRequest {
         target: None,
         view: None,
         traversal: Some(SearchTraversal {
-            seed: Some("rift://symbol/stdlib/node/~/javascript/fs/readFile".to_owned()),
+            seed: Some("rift://symbol/javascript/fs/readFile".to_owned()),
             to: None,
             depth: Some(1),
             direction: None,
@@ -2316,7 +2316,7 @@ fn traversal_request_preserves_runtime_seed_without_lexical_fields() {
     }
     assert_eq!(
         value["traversal"]["seed"],
-        "rift://symbol/stdlib/node/~/javascript/fs/readFile"
+        "rift://symbol/javascript/fs/readFile"
     );
 }
 
@@ -2324,16 +2324,8 @@ fn traversal_request_preserves_runtime_seed_without_lexical_fields() {
 fn traversal_request_refuses_missing_seed_local_owner_and_excess_depth() {
     for (seed, depth, field) in [
         (None, 1, "traversal.seed"),
-        (
-            Some("rift://symbol/local/~/rust/demo/beacon"),
-            1,
-            "traversal.seed",
-        ),
-        (
-            Some("rift://symbol/stdlib/node/~/javascript/fs/readFile"),
-            3,
-            "traversal",
-        ),
+        (Some("rift://symbol/rust/demo/beacon"), 1, "traversal.seed"),
+        (Some("rift://symbol/javascript/fs/readFile"), 3, "traversal"),
     ] {
         let mut request = traversal_request();
         let traversal = request.traversal.as_mut().expect("traversal");
@@ -2398,7 +2390,8 @@ fn search_request() -> PackageSearchRequest {
 
 fn symbol_request() -> ExactSymbolParams {
     serde_json::from_value(serde_json::json!({
-        "fqdn": "rift://symbol/cargo/demo/~/rust/demo"
+        "fqdn": "rift://symbol/rust/demo",
+        "context":{"kind":"package","manager":"cargo","registry":"crates.io","name":"demo"}
     }))
     .expect("canonical symbol request")
 }
@@ -2406,7 +2399,7 @@ fn symbol_request() -> ExactSymbolParams {
 fn symbol_result_json(package: &str, suffix: &str) -> serde_json::Value {
     serde_json::json!({
         "outcome": "found", "symbol": {
-            "fqdn": format!("rift://symbol/cargo/{package}/~/rust/{package}"),
+            "fqdn": format!("rift://symbol/rust/{package}"),
             "language": "rust", "name": package, "kind": "function", "registry": "crates.io",
             "origin": {"location": "dependency", "package": package_json(package), "source_kind": "authored"}
         },
@@ -2519,7 +2512,7 @@ async fn source_declaration_batch_preserves_runtime_and_stub_owners_in_request_o
     .expect("position request");
     let value = serde_json::json!({"results":[
         {"outcome":"found","position":positions[0],"fqdn":"rift://symbol/python/pathlib#Path","kind":"class","target_source":"rift://source?namespace=stdlib&runtime=cpython&revision=3.12.9&path=Lib/pathlib.py#0-20"},
-        {"outcome":"unavailable","position":positions[1],"reason":"insufficient_coverage"}
+        {"outcome":"unavailable","position":positions[1],"reason":"no_results_found"}
     ],"warnings":[]});
     let (server, client) = operation_client(OperationFixture::SourceDeclarations(
         value.clone(),
@@ -2583,10 +2576,9 @@ async fn source_declaration_batch_refuses_reordering_views_and_whole_batch_missi
 
 #[tokio::test]
 async fn exact_symbol_request_carries_one_immutable_id_and_no_query_selectors() {
-    use rift_protocol::read::SymbolFqdn;
+    use rift_protocol::read::SymbolAddress;
     use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult};
-    let id =
-        SymbolFqdn::parse("rift://symbol/cargo/demo/~/rust/demo#Thing").expect("canonical fixture");
+    let id = SymbolAddress::parse("rift://symbol/rust/demo#Thing").expect("canonical fixture");
     let request: ExactSymbolParams =
         serde_json::from_value(serde_json::json!({"fqdn":id})).expect("request");
     for answer in [
@@ -2960,7 +2952,7 @@ async fn test_symbol_lookup_keeps_original_names() {
     }
     let request = symbol_request();
     let malformed = format!(" \t{}\n ", request.fqdn.as_str());
-    assert!(rift_protocol::identity::SymbolFqdn::parse(&malformed).is_err());
+    assert!(rift_protocol::identity::SymbolAddress::parse(&malformed).is_err());
     assert!(serde_json::from_value::<ExactSymbolParams>(json!({"fqdn": malformed})).is_err());
 }
 
@@ -2985,14 +2977,14 @@ async fn test_hits_accept_the_symbol_fqdn_package_analysis_mints() {
         value["symbol"]["fqdn"] = serde_json::json!(id);
         serde_json::from_value::<PackageSearchHit>(value).expect("search hit fixture")
     };
-    let minted = "rift://symbol/cargo/demo/~/rust/demo/surface/demo";
+    let minted = "rift://symbol/rust/demo/surface/demo";
     let candidate = PackageSearchCandidate::try_from(&hit(minted));
     assert!(candidate.is_ok(), "{minted}: {candidate:?}");
     let refused = [
-        "rift://symbol/local/~/rust/demo/demo",
-        "rift://symbol/cargo/other/~/rust/demo/demo",
-        "rift://symbol/npm/demo/~/typescript/demo/demo",
-        "rift://symbol/cargo/demo/~/python/demo/demo",
+        "rift://symbol/rust/demo/demo",
+        "rift://symbol/rust/demo/demo",
+        "rift://symbol/typescript/demo/demo",
+        "rift://symbol/python/demo/demo",
         "rift://symbol/rust/cargo/demo/src/first.rs/demo",
     ];
     for id in refused {
@@ -3204,7 +3196,7 @@ fn generated_read_warning_preserves_bound_and_source_evidence() {
 #[test]
 fn generated_exact_symbol_shapes_keep_shared_requests_and_typed_outcomes() {
     use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult, ExactSymbolsParams};
-    const ID: &str = "rift://symbol/cargo/tokio/~/rust/tokio#Beacon";
+    const ID: &str = "rift://symbol/rust/tokio#Beacon";
     let request: ExactSymbolParams = serde_json::from_value(json!({
         "fqdn": ID, "include": {"history": true, "documentation": true}, "max_results": 5,
     }))
@@ -3212,7 +3204,8 @@ fn generated_exact_symbol_shapes_keep_shared_requests_and_typed_outcomes() {
     let wire = serde_json::to_value(ExactSymbolsParams::from(request.clone()))
         .expect("shared request encoding");
     let generated = crate::generated::ExactSymbolsParams {
-        fqdn: crate::generated::ExactSymbolsParamsFqdn::SymbolFqdn(
+        context: Some(crate::generated::SymbolNamespace::kind("local".to_owned())),
+        fqdn: crate::generated::ExactSymbolsParamsFqdn::SymbolAddress(
             request.fqdn.as_str().to_owned(),
         ),
         include: Some(crate::generated::SymbolInclude {
@@ -3230,7 +3223,7 @@ fn generated_exact_symbol_shapes_keep_shared_requests_and_typed_outcomes() {
     );
     assert_eq!(
         generated.fqdn,
-        crate::generated::ExactSymbolsParamsFqdn::SymbolFqdn(request.fqdn.as_str().to_owned())
+        crate::generated::ExactSymbolsParamsFqdn::SymbolAddress(request.fqdn.as_str().to_owned())
     );
     assert_eq!(generated.max_results, Some(5));
     assert_eq!(
@@ -3261,7 +3254,7 @@ fn generated_exact_symbol_shapes_keep_shared_requests_and_typed_outcomes() {
                     symbol
                         .fqdn
                         .as_ref()
-                        .map(rift_protocol::read::SymbolFqdn::as_str)
+                        .map(rift_protocol::read::SymbolAddress::as_str)
                 );
                 assert!(result.declarations.is_empty());
             }
@@ -3350,7 +3343,6 @@ fn edge_response(pages: &[serde_json::Value]) -> Response {
                     .expect("group records")
                     .extend(values);
             }
-            answer["groups"][index]["complete"] = group["complete"].clone();
         }
     }
     json_response(&answer, None)

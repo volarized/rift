@@ -28,6 +28,7 @@ struct RecordingUpstream {
     received: Arc<Mutex<Vec<ReceivedCall>>>,
     /// The revision its pattern search names, as a served project names its own.
     revision: Option<String>,
+    symbol: Option<String>,
 }
 
 impl RecordingUpstream {
@@ -56,10 +57,13 @@ impl rmcp::ServerHandler for RecordingUpstream {
             .push((request.name.to_string(), arguments));
         let mut retrieval = json!({
             "results": [{"hit":{"target":"symbol", "symbol":{
-                "fqdn":"rift://symbol/local/~/rust/app/beacon", "language":"rust", "name":"beacon", "kind":"function"
+                "fqdn":"rift://symbol/rust/app/beacon", "language":"rust", "name":"beacon", "kind":"function"
             }}, "path":"lib.rs", "source":"fn beacon() {}", "range":{"start":0,"end":14}, "line":1}],
             "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 10}
         });
+        if let Some(symbol) = &self.symbol {
+            retrieval["results"][0]["hit"]["symbol"]["fqdn"] = json!(symbol);
+        }
         if let Some(revision) = &self.revision {
             retrieval["revision"] = json!(revision);
         }
@@ -261,6 +265,7 @@ async fn test_a_combined_query_pins_later_pages_by_its_revision() -> TestResult 
     let proxy = proxy_with_api(primary.path(), registered.path())?;
     let revised = |digit: &str| RecordingUpstream {
         revision: Some(format!("rift://revision/tree/{}.1", digit.repeat(16))),
+        symbol: Some(format!("rift://symbol/rust/app#beacon_{digit}")),
         ..RecordingUpstream::default()
     };
     let (local, _local_connection) = connect_upstream(&proxy, revised("a")).await?;

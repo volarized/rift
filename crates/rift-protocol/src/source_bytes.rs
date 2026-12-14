@@ -194,28 +194,51 @@ pub fn selected_source_address(
             RevisionPoint::Release(..) | RevisionPoint::Reference(_) => return Err(invalid()),
         }
     } else {
-        let (owner, path) = span.unit.released_path().ok_or_else(invalid)?;
-        let RevisionPoint::Release(selected, version) = revision.point() else {
+        let SourceTarget::Path(path) = span.unit.target() else {
             return Err(invalid());
         };
-        if &owner != selected {
+        let RevisionPoint::Release(owner, version) = revision.point() else {
+            return Err(invalid());
+        };
+        if span
+            .unit
+            .selector("revision")
+            .is_some_and(|held| held != version)
+        {
             return Err(invalid());
         }
         let target = SourceTarget::Path(path.to_owned());
         match owner {
-            SymbolNamespace::Runtime { runtime } => {
+            SymbolNamespace::Runtime { runtime }
+                if span.unit.namespace() == SourceNamespace::Stdlib
+                    && span.unit.selector("runtime") == Some(runtime.as_str()) =>
+            {
                 SourceAddress::builder(SourceNamespace::Stdlib, target)
                     .selector("runtime", runtime)
                     .selector("revision", version)
             }
-            SymbolNamespace::Package { name, .. } => {
+            SymbolNamespace::Package { manager, name, .. }
+                if span.unit.namespace().as_str() == manager
+                    && span.unit.selector("package") == Some(name.as_str()) =>
+            {
                 let registry = origin
                     .and_then(crate::identity::ReleaseOrigin::registry)
                     .ok_or_else(invalid)?;
-                SourceAddress::builder(span.unit.namespace(), target)
+                if span
+                    .unit
+                    .selector("registry")
+                    .is_some_and(|held| held != registry.as_str())
+                {
+                    return Err(invalid());
+                }
+                let builder = SourceAddress::builder(span.unit.namespace(), target)
                     .selector("registry", registry.as_str())
                     .selector("package", name)
-                    .selector("revision", version)
+                    .selector("revision", version);
+                match span.unit.selector("artifact") {
+                    Some(artifact) => builder.selector("artifact", artifact),
+                    None => builder,
+                }
             }
             _ => return Err(invalid()),
         }
@@ -266,6 +289,43 @@ mod tests {
         read::{SourceAddress, SourceUnitSpan},
         revision::Revision,
     };
+
+    #[test]
+    fn selected_artifacts_retain_distinct_replayable_addresses() {
+        let revision = Revision::parse("rift://revision/pypi/demo@1.0.0").expect("release");
+        let origin = Registry::parse("pypi.org").expect("registry").into();
+        let mut selected = Vec::new();
+        for artifact in ["demo-py3-none-any.whl", "demo-cp313-manylinux.whl"] {
+            let uri = SourceAddress::parse(&format!(
+                "rift://source?namespace=pypi&registry=pypi.org&package=demo&revision=1.0.0&artifact={artifact}&path=demo/__init__.py"
+            )).expect("selected artifact");
+            let span = SourceUnitSpan {
+                unit: uri,
+                range: TextRange { start: 2, end: 9 },
+            };
+            let uri =
+                selected_source_address(&span, &revision, Some(&origin)).expect("selected bytes");
+            assert_eq!(uri.selector("artifact"), Some(artifact));
+            assert_eq!(uri.range(), Some(&span.range));
+            assert_eq!(
+                SourceAddress::parse(uri.as_str()).expect("replay address"),
+                uri
+            );
+            selected.push(uri);
+        }
+        assert_ne!(selected[0], selected[1]);
+        let span = SourceUnitSpan {
+            unit: selected.remove(0),
+            range: TextRange { start: 3, end: 8 },
+        };
+        let other_revision =
+            Revision::parse("rift://revision/pypi/demo@2.0.0").expect("other release");
+        assert!(selected_source_address(&span, &other_revision, Some(&origin)).is_err());
+        let other_origin = Registry::parse("mirror.example.com")
+            .expect("mirror")
+            .into();
+        assert!(selected_source_address(&span, &revision, Some(&other_origin)).is_err());
+    }
 
     #[test]
     fn selected_addresses_require_matching_owner_and_exact_state() {

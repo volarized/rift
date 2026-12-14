@@ -11,7 +11,7 @@ use std::path::Path;
 
 use global_api::{FixtureOptions, GlobalFixture, NAMED_POSITIONS, SymbolFixture};
 use rift_history::fixture::{commit_all_at, git, init};
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::revision::Revision;
 use rmcp::{RoleClient, model::ReadResourceRequestParams, service::RunningService};
 use serde_json::{Map, Value, json};
@@ -242,7 +242,7 @@ fn check_search_examples(examples: &Map<String, Value>) -> TestResult<()> {
     assert_eq!(rows.len(), 5, "{table}");
     assert!(
         rows.iter()
-            .any(|row| row.contains("<rift://symbol/local/~/rust/example_project/config#Config>")),
+            .any(|row| row.contains("<rift://symbol/rust/example_project/config#Config>")),
         "{table}"
     );
     assert!(
@@ -413,17 +413,19 @@ async fn capture_routed_examples(examples: &mut Map<String, Value>) -> TestResul
             "global-symbol-documentation",
             json!({
                 "fqdn": collected,
+                "context": {"kind":"package","manager":"cargo","registry":"crates.io","name":"demo"},
                 "revision": "rift://revision/cargo/demo@1.0.0",
             }),
         ),
         (
             "global-symbol-history",
-            json!({"fqdn": collected, "registry": "crates.io", "include": ["history"]}),
+            json!({"fqdn": collected, "context": {"kind":"package","manager":"cargo","registry":"crates.io","name":"demo"}, "registry": "crates.io", "include": ["history"]}),
         ),
         (
             "runtime-symbol",
             json!({
                 "fqdn": global_api::named_identity(&NAMED_POSITIONS[0]),
+                "context": global_api::named_owner(&NAMED_POSITIONS[0]),
                 "revision": global_api::named_release(&NAMED_POSITIONS[0]),
             }),
         ),
@@ -505,7 +507,7 @@ async fn capture_missing_examples(
     workspace: &Path,
     examples: &mut Map<String, Value>,
 ) -> TestResult<()> {
-    let identity = SymbolFqdn::parse(anchor)?;
+    let identity = SymbolAddress::parse(anchor)?;
     let missing_id = identity
         .with_path(&identity.path().with_declarations(vec!["beacn".to_owned()]))?
         .as_str()
@@ -708,7 +710,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
         .as_array()
         .ok_or("local symbol edges")?;
     for (direction, endpoint) in [("in", "load_default_config"), ("out", "parse_config")] {
-        let id = format!("rift://symbol/local/~/rust/example_project/config#{endpoint}");
+        let id = format!("rift://symbol/rust/example_project/config#{endpoint}");
         assert!(
             edges.iter().any(|edge| {
                 edge["direction"] == direction && edge["kind"] == "calls" && edge["symbol"] == id
@@ -744,11 +746,11 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
     );
     assert!(!text.contains("code:"));
     assert!(
-        listing.contains("contains | rift://symbol/local/~/rust/example_project/config"),
+        listing.contains("contains | rift://symbol/rust/example_project/config"),
         "{edges_example}"
     );
     assert!(
-        listing.contains("calls | rift://symbol/local/~/rust/example_project/config#parse_config"),
+        listing.contains("calls | rift://symbol/rust/example_project/config#parse_config"),
         "{edges_example}"
     );
     assert!(!text.contains("visibility_modifier"), "{source_example}");

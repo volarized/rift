@@ -50,17 +50,14 @@ impl RiftMcp {
 
 /// The symbol the examples of a server reading the global scope by default name: a trait of a
 /// crates.io release the global index holds.
-const GLOBAL_EXAMPLE_SYMBOL: &str =
-    "rift://symbol/cargo/serde_core/~/rust/serde_core/ser#Serialize";
+const GLOBAL_EXAMPLE_SYMBOL: &str = "rift://symbol/rust/serde_core/ser#Serialize";
 
 /// The caller the flow example of a server reading the global scope by default starts at, in
 /// the package of [`GLOBAL_EXAMPLE_SYMBOL`].
-const GLOBAL_EXAMPLE_CALLER: &str =
-    "rift://symbol/cargo/serde_core/~/rust/serde_core/ser#Serialize/serialize";
+const GLOBAL_EXAMPLE_CALLER: &str = "rift://symbol/rust/serde_core/ser#Serialize/serialize";
 
 /// The callee the flow example of a server reading the global scope by default ends at.
-const GLOBAL_EXAMPLE_CALLEE: &str =
-    "rift://symbol/cargo/serde_core/~/rust/serde_core/ser#Serializer/serialize_str";
+const GLOBAL_EXAMPLE_CALLEE: &str = "rift://symbol/rust/serde_core/ser#Serializer/serialize_str";
 
 /// The release of [`GLOBAL_EXAMPLE_SYMBOL`]'s package the pinned examples read.
 const GLOBAL_EXAMPLE_REVISION: &str = "rift://revision/cargo/serde_core@1.0.229";
@@ -88,7 +85,7 @@ pub(crate) fn serve_global_examples(tools: &mut [rmcp::model::Tool]) {
         }
     }
     for tool in tools {
-        let examples = match tool.name.as_ref() {
+        let mut examples = match tool.name.as_ref() {
             "search" => json!([{ "query": GLOBAL_EXAMPLE_SEARCH }]),
             "symbols" => json!([
                 { "fqdn": GLOBAL_EXAMPLE_SYMBOL },
@@ -104,6 +101,11 @@ pub(crate) fn serve_global_examples(tools: &mut [rmcp::model::Tool]) {
             ]),
             _ => continue,
         };
+        if tool.name != "search" {
+            for example in examples.as_array_mut().expect("tool examples") {
+                example["context"] = json!({"kind":"package", "manager":"cargo", "registry":"crates.io", "name":"serde_core"});
+            }
+        }
         Arc::make_mut(&mut tool.input_schema).insert("examples".to_owned(), examples);
     }
 }
@@ -131,10 +133,10 @@ fn drop_local_examples_in(value: &mut serde_json::Value) {
 }
 
 /// Whether `example` names what only a project index answers: a project path, a symbol whose
-/// owner is neither a package nor a runtime, a `@file` module, a revision other than a release,
+/// owner is neither a package nor a runtime, a revision other than a release,
 /// or a project source unit.
 fn names_a_project(example: &serde_json::Value) -> bool {
-    use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+    use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
     use rift_protocol::revision::{Revision, RevisionPoint};
 
     if has_path_field(example) {
@@ -144,13 +146,11 @@ fn names_a_project(example: &serde_json::Value) -> bool {
     example_addresses(example, &mut addresses);
     addresses.iter().any(|address| {
         if address.starts_with("rift://symbol/") {
-            address.contains("/@file/")
-                || !SymbolFqdn::parse(address).is_ok_and(|identity| {
-                    matches!(
-                        identity.namespace(),
-                        SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
-                    )
-                })
+            SymbolAddress::parse(address).is_err()
+                || example
+                    .get("context")
+                    .and_then(|value| serde_json::from_value::<SymbolNamespace>(value.clone()).ok())
+                    .is_none_or(|context| context.is_local())
         } else if address.starts_with("rift://revision/") {
             !Revision::parse(address)
                 .is_ok_and(|revision| matches!(revision.point(), RevisionPoint::Release(..)))
@@ -376,7 +376,7 @@ mod tests {
 
     /// Under `[search] default_scope = "global"` no example of any tool names a local index,
     /// at any depth of its input or output schema: every symbol address names a package or
-    /// runtime namespace and no `@file` module, every revision names a release, and no example
+    /// runtime namespace, every revision names a release, and no example
     /// names a project path or source unit.
     #[test]
     fn global_examples_name_package_or_runtime_namespaces_alone() {

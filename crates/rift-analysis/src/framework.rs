@@ -616,7 +616,9 @@ impl<'source> FrameworkInputs<'source> {
 
 fn warning(path: &ProjectPath, framework: SyntaxFramework, detail: &str) -> ReadWarning {
     ReadWarning::FrameworkContextUnresolved {
-        unit: SourceAddress::local_file(path.as_str()),
+        unit: SourceAddress::local_file(path.as_str()).unwrap_or_else(|error| {
+            panic!("a nonempty validated project file path must form a source address: {error}")
+        }),
         framework,
         detail: detail.to_owned(),
     }

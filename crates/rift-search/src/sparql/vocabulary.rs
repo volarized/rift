@@ -186,7 +186,7 @@ impl VocabularyClass {
         match self {
             Self::Edge => "One directed edge between symbols, with its provider and derivation.",
             Self::Symbol => {
-                "A logical, timeless unit of code: `rift://symbol/<namespace>/~/<language>/<module>[#<fragment>]`. Several declarations of one path are several contributions of one symbol."
+                "A logical, timeless unit of code: `rift://symbol/<language>/<module>[#<fragment>]`. Several declarations of one path are several contributions of one symbol."
             }
             Self::Namespace => {
                 "A source namespace, such as `rift://namespace/local` or `rift://namespace/npm/@types/node`."

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     documentation::DocumentationContext,
-    identity::{Registry, SymbolFqdn},
+    identity::{Registry, SymbolAddress},
     read::{
         PAGE_LIMIT_MAX, ProjectPath, ReadWarning, SourceAddress, Symbol, SymbolHistory,
         SymbolInclude, SymbolOrigin, TextRange,
@@ -117,15 +117,19 @@ pub struct CapturedView {
 #[schemars(extend("rift:since" = "v0.0.4"))]
 #[schemars(extend("examples" = [
     {
-        "fqdn": "rift://symbol/local/~/rust/app/parser#parse",
+        "fqdn": "rift://symbol/rust/app/parser#parse",
         "include": {
             "documentation": true
         }
     }
 ]))]
 pub struct ExactSymbolParams {
+    /// Source owner selected for this read. Omitted selects the served project.
+    #[serde(default)]
+    pub context: crate::identity::SymbolNamespace,
+
     /// Canonical symbol address.
-    pub fqdn: SymbolFqdn,
+    pub fqdn: SymbolAddress,
     /// Selects the defining registry of a package symbol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<Registry>,
@@ -157,20 +161,24 @@ pub struct ExactSymbolParams {
 #[schemars(extend("rift:since" = "v0.0.109"))]
 #[schemars(extend("examples" = [
     {
-        "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
+        "fqdn": "rift://symbol/rust/itoa#Buffer",
         "registry": "crates.io",
         "revision": "rift://revision/cargo/itoa@1.0.18"
     },
     {
         "fqdn": [
-            "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
-            "rift://symbol/cargo/itoa/~/rust/itoa#Integer"
+            "rift://symbol/rust/itoa#Buffer",
+            "rift://symbol/rust/itoa#Integer"
         ],
         "registry": "crates.io",
         "revision": "rift://revision/cargo/itoa@1.0.18"
     }
 ]))]
 pub struct ExactSymbolsParams {
+    /// Source owner selected for this read. Omitted selects the served project.
+    #[serde(default)]
+    pub context: crate::identity::SymbolNamespace,
+
     /// Canonical symbol address, or a list of distinct addresses. The answer holds one entry
     /// per address, in request order.
     pub fqdn: SymbolFqdns,
@@ -197,8 +205,9 @@ pub struct ExactSymbolsParams {
 impl ExactSymbolsParams {
     /// The read of the one symbol `fqdn` of this request.
     #[must_use]
-    pub fn exact(&self, fqdn: &SymbolFqdn) -> ExactSymbolParams {
+    pub fn exact(&self, fqdn: &SymbolAddress) -> ExactSymbolParams {
         ExactSymbolParams {
+            context: self.context.clone(),
             fqdn: fqdn.clone(),
             registry: self.registry.clone(),
             include: self.include,
@@ -212,6 +221,7 @@ impl ExactSymbolsParams {
 impl From<ExactSymbolParams> for ExactSymbolsParams {
     fn from(request: ExactSymbolParams) -> Self {
         Self {
+            context: request.context,
             fqdn: SymbolFqdns::one(request.fqdn),
             registry: request.registry,
             include: request.include,
@@ -263,12 +273,12 @@ impl std::error::Error for SymbolFqdnsViolation {}
 /// One symbol FQDN or a list of distinct symbol FQDNs, at most [`SYMBOL_FQDNS_MAX`]. A single FQDN
 /// and a one-element list name the same request; it serializes as the single FQDN.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SymbolFqdns(Vec<SymbolFqdn>);
+pub struct SymbolFqdns(Vec<SymbolAddress>);
 
 impl SymbolFqdns {
     /// Selects one symbol.
     #[must_use]
-    pub fn one(fqdn: SymbolFqdn) -> Self {
+    pub fn one(fqdn: SymbolAddress) -> Self {
         Self(vec![fqdn])
     }
 
@@ -277,7 +287,7 @@ impl SymbolFqdns {
     /// # Errors
     ///
     /// Returns the [`SymbolFqdnsViolation`] `fqdns` breaks.
-    pub fn new(fqdns: Vec<SymbolFqdn>) -> Result<Self, SymbolFqdnsViolation> {
+    pub fn new(fqdns: Vec<SymbolAddress>) -> Result<Self, SymbolFqdnsViolation> {
         if fqdns.is_empty() {
             return Err(SymbolFqdnsViolation::Empty);
         }
@@ -293,19 +303,19 @@ impl SymbolFqdns {
 
     /// The selected FQDNs in request order.
     #[must_use]
-    pub fn as_slice(&self) -> &[SymbolFqdn] {
+    pub fn as_slice(&self) -> &[SymbolAddress] {
         &self.0
     }
 
     /// The selected FQDNs in request order.
-    pub fn iter(&self) -> std::slice::Iter<'_, SymbolFqdn> {
+    pub fn iter(&self) -> std::slice::Iter<'_, SymbolAddress> {
         self.0.iter()
     }
 }
 
 impl<'a> IntoIterator for &'a SymbolFqdns {
-    type Item = &'a SymbolFqdn;
-    type IntoIter = std::slice::Iter<'a, SymbolFqdn>;
+    type Item = &'a SymbolAddress;
+    type IntoIter = std::slice::Iter<'a, SymbolAddress>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.iter()
@@ -322,7 +332,7 @@ impl Serialize for SymbolFqdns {
 }
 
 /// One canonical symbol FQDN inside a list.
-struct ListedSymbolFqdn(SymbolFqdn);
+struct ListedSymbolFqdn(SymbolAddress);
 
 impl<'de> Deserialize<'de> for ListedSymbolFqdn {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -335,7 +345,7 @@ impl<'de> Deserialize<'de> for ListedSymbolFqdn {
             }
 
             fn visit_str<E: serde::de::Error>(self, fqdn: &str) -> Result<ListedSymbolFqdn, E> {
-                SymbolFqdn::parse(fqdn)
+                SymbolAddress::parse(fqdn)
                     .map(ListedSymbolFqdn)
                     .map_err(E::custom)
             }
@@ -355,7 +365,7 @@ impl<'de> Deserialize<'de> for SymbolFqdns {
             }
 
             fn visit_str<E: serde::de::Error>(self, fqdn: &str) -> Result<SymbolFqdns, E> {
-                SymbolFqdn::parse(fqdn)
+                SymbolAddress::parse(fqdn)
                     .map(SymbolFqdns::one)
                     .map_err(E::custom)
             }
@@ -388,7 +398,7 @@ impl JsonSchema for SymbolFqdns {
     }
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        let fqdn = generator.subschema_for::<SymbolFqdn>();
+        let fqdn = generator.subschema_for::<SymbolAddress>();
         schemars::json_schema!({
             "oneOf": [
                 fqdn,
@@ -443,7 +453,7 @@ impl SymbolContribution {
     #[must_use]
     pub fn span(&self) -> Option<crate::read::SourceUnitSpan> {
         let unit = match (&self.path, &self.unit) {
-            (Some(path), None) => SourceAddress::local_file(path.0.clone()),
+            (Some(path), None) => SourceAddress::local_file(path.0.clone()).ok()?,
             (None, Some(unit)) => unit.clone(),
             _ => return None,
         };
@@ -497,7 +507,7 @@ pub enum SymbolMatchContext {
 #[serde(deny_unknown_fields)]
 pub struct SymbolAlternative {
     /// The candidate's actual canonical identity, including its namespace and version.
-    pub fqdn: SymbolFqdn,
+    pub fqdn: SymbolAddress,
     /// Defining registry of a package alternative.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<crate::identity::Registry>,
@@ -513,7 +523,7 @@ pub struct SymbolAlternative {
 #[serde(deny_unknown_fields)]
 pub struct SymbolNotFound {
     /// The valid exact identity requested by the caller.
-    pub fqdn: SymbolFqdn,
+    pub fqdn: SymbolAddress,
     /// Actual structural candidates, never substitutions for the requested object.
     #[schemars(length(max = 3))]
     pub alternatives: Vec<SymbolAlternative>,
@@ -535,8 +545,8 @@ pub enum SymbolUnavailableReason {
     ReadFailed,
     /// The publication failed validation.
     CorruptPublication,
-    /// Accepted facts do not cover this exact selection.
-    InsufficientCoverage,
+    /// The selected read has no answer.
+    NoResultsFound,
     /// The requested captured view expired or was explicitly removed.
     ViewExpired,
     /// The captured view belongs to another workspace or scope mapping.
@@ -549,8 +559,8 @@ pub enum SymbolUnavailableReason {
 #[schemars(extend("examples" = [
     {
         "outcome": "unavailable",
-        "fqdn": "rift://symbol/local/~/rust/app/parser#parse",
-        "reason": "insufficient_coverage"
+        "fqdn": "rift://symbol/rust/app/parser#parse",
+        "reason": "no_results_found"
     }
 ]))]
 pub enum ExactSymbolResult {
@@ -591,7 +601,7 @@ pub enum ExactSymbolResult {
     /// The exact selection cannot establish presence or absence.
     Unavailable {
         /// The requested exact canonical identity.
-        fqdn: SymbolFqdn,
+        fqdn: SymbolAddress,
         /// The revision the read selected, when it established one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<Revision>,
@@ -617,21 +627,48 @@ impl ExactSymbolResult {
     /// Checks exact identity, revision, declaration associations, and the attached history at a
     /// serving boundary.
     #[must_use]
-    pub fn is_valid_for(&self, requested: &SymbolFqdn) -> bool {
-        self.is_valid_for_selection(requested, None)
+    pub fn is_valid_for(&self, requested: &SymbolAddress) -> bool {
+        self.is_valid_for_selection(
+            requested,
+            None,
+            self.revision().and_then(Revision::owner).as_ref(),
+        )
     }
 
     /// Checks an exact answer against its requested address and defining registry.
     #[must_use]
     pub fn is_valid_for_request(&self, request: &ExactSymbolParams) -> bool {
-        self.is_valid_for_selection(&request.fqdn, request.registry.as_ref())
+        let context_registry = request.context.registry();
+        if request.context.validate().is_err()
+            || request
+                .registry
+                .as_ref()
+                .is_some_and(|registry| context_registry.as_ref() != Some(registry))
+            || request
+                .revision
+                .as_ref()
+                .zip(self.revision())
+                .is_some_and(|(requested, answered)| requested != answered)
+        {
+            return false;
+        }
+        self.is_valid_for_selection(
+            &request.fqdn,
+            request.registry.as_ref().or(context_registry.as_ref()),
+            Some(&request.context.address_namespace()),
+        )
     }
 
-    fn is_valid_for_selection(&self, requested: &SymbolFqdn, registry: Option<&Registry>) -> bool {
+    fn is_valid_for_selection(
+        &self,
+        requested: &SymbolAddress,
+        registry: Option<&Registry>,
+        context: Option<&crate::identity::SymbolAddressNamespace>,
+    ) -> bool {
         let answered = self
             .revision()
-            .is_none_or(|revision| revision.answers_for_symbol(requested));
-        let package = requested.namespace().is_package();
+            .is_none_or(|revision| context.is_none_or(|context| revision.answers_for(context)));
+        let package = context.is_some_and(crate::identity::SymbolNamespace::is_package);
         let selector_valid = package || registry.is_none();
         answered
             && selector_valid
@@ -645,9 +682,10 @@ impl ExactSymbolResult {
                     symbol.fqdn.as_ref() == Some(requested)
                         && registry
                             .is_none_or(|registry| symbol.registry.as_ref() == Some(registry))
-                        && history
-                            .as_ref()
-                            .is_none_or(|history| history.is_valid_for(requested))
+                        && history.as_ref().is_none_or(|history| {
+                            history.is_valid_for(requested)
+                                && context.is_none_or(|owner| history.is_valid_in(requested, owner))
+                        })
                         && requested.language() == symbol.language
                         && u64::try_from(declarations.len())
                             .is_ok_and(|length| length <= PAGE_LIMIT_MAX)

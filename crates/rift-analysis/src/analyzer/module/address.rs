@@ -15,10 +15,7 @@ pub(in crate::analyzer) fn symbol_address(
 ) -> Result<SymbolAddress, RiftError> {
     namespace.validate()?;
     let mut module = path.module().to_vec();
-    if path.is_file() {
-        if !matches!(language.name.as_str(), "javascript" | "typescript") {
-            return errors::analysis::package_input_identity_invalid().fail();
-        }
+    if path.is_file() && matches!(language.name.as_str(), "javascript" | "typescript") {
         let file = module
             .last_mut()
             .expect("file modules contain a filename segment");
@@ -40,10 +37,9 @@ pub(in crate::analyzer) fn symbol_address(
         *file = extension
             .ok_or_else(|| errors::analysis::package_input_identity_invalid().error())?
             .to_owned();
-        if let SymbolNamespace::Package { manager, name, .. } = namespace {
-            if manager != "npm" {
-                return errors::analysis::package_input_identity_invalid().fail();
-            }
+        if let SymbolNamespace::Package { manager, name, .. } = namespace
+            && manager == "npm"
+        {
             module.splice(0..0, name.split('/').map(str::to_owned));
         }
     }
@@ -70,7 +66,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn producer_keeps_lookup_owners_distinct_at_one_logical_address() {
+    fn producer_keeps_owner_selection_outside_logical_address() {
         let language = Language::from_identity_segment("rust").expect("language");
         let path = SymbolPath::declaration(vec!["demo".into()], vec!["load".into()]);
         let owners = [
@@ -83,11 +79,11 @@ mod tests {
         let identities = owners
             .iter()
             .map(|owner| {
-                rift_protocol::identity::SymbolFqdn::new(owner.clone(), &language, &path)
+                crate::PackageAnalyzer::symbol_address(&(owner.clone()), &language, &path)
                     .expect("lookup identity")
             })
             .collect::<BTreeSet<_>>();
-        assert_eq!(identities.len(), 3);
+        assert_eq!(identities.len(), 1);
         for owner in owners {
             assert_eq!(
                 symbol_address(&owner, &language, &path)
@@ -165,26 +161,35 @@ mod tests {
     }
 
     #[test]
-    fn producer_refuses_file_modules_without_language_module_evidence() {
-        for (language, path) in [
-            ("java", "src/Main.java"),
-            ("python", "scripts/run.py"),
-            ("typescript", "src/Button.unknown"),
-        ] {
+    fn producer_keeps_file_placement_and_validates_ecmascript_extensions() {
+        for (language, path) in [("java", "src/Main.java"), ("python", "scripts/run.py")] {
             let language = Language::from_identity_segment(language).expect("source language");
-            assert!(
-                symbol_address(
-                    &SymbolNamespace::Local,
-                    &language,
-                    &SymbolPath::file(path, vec!["run".into()])
-                )
-                .is_err()
+            let address = symbol_address(
+                &SymbolNamespace::Local,
+                &language,
+                &SymbolPath::file(path, vec!["run".into()]),
+            )
+            .expect("file symbol");
+            assert_eq!(
+                address.as_str(),
+                format!("rift://symbol/{}/{path}#run", language.name)
             );
         }
         let language = Language::from_identity_segment("typescript").expect("language");
-        let owner = SymbolNamespace::registry_package("cargo", "crates.io", "demo").expect("owner");
         assert!(
-            symbol_address(&owner, &language, &SymbolPath::file("src/main.ts", vec![])).is_err()
+            symbol_address(
+                &SymbolNamespace::Local,
+                &language,
+                &SymbolPath::file("src/Button.unknown", vec!["run".into()])
+            )
+            .is_err()
+        );
+        let owner = SymbolNamespace::registry_package("cargo", "crates.io", "demo").expect("owner");
+        assert_eq!(
+            symbol_address(&owner, &language, &SymbolPath::file("src/main.ts", vec![]))
+                .expect("file module")
+                .as_str(),
+            "rift://symbol/typescript/src/main"
         );
         let owner = SymbolNamespace::NamedLocal {
             name: "INVALID".into(),

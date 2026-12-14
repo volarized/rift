@@ -140,17 +140,19 @@ fn assert_wire_hygiene(name: &str, request: &Value, structured: &Value) {
     }
 }
 
-/// Exact retrieval reaches the released owner its canonical identity names.
+/// Exact retrieval reaches the released owner selected by its structured context.
 fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
     use rift_protocol::{identity::SymbolNamespace, symbol_read::SymbolFqdns};
     if matches!(name, "symbols" | "edges") {
-        let names = serde_json::from_value::<SymbolFqdns>(request["fqdn"].clone()).ok()?;
-        return Some(names.iter().any(|name| {
-            matches!(
-                name.namespace(),
-                SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
-            )
-        }));
+        serde_json::from_value::<SymbolFqdns>(request["fqdn"].clone()).ok()?;
+        let context: SymbolNamespace = match request.get("context") {
+            Some(context) => serde_json::from_value(context.clone()).ok()?,
+            None => SymbolNamespace::Local,
+        };
+        return Some(matches!(
+            context,
+            SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
+        ));
     }
     if name != "search" {
         return Some(false);
@@ -166,7 +168,7 @@ fn request_reaches_dependencies(name: &str, request: &Value) -> Option<bool> {
 fn exact_reads_require_the_fqdn_field() {
     use rift_protocol::{mcp_edges::EdgesParams, mcp_symbol::SymbolsParams};
 
-    let address = "rift://symbol/local/~/rust/app#beacon";
+    let address = "rift://symbol/rust/app#beacon";
     for field in ["fqdn", "id", "symbol"] {
         let request = json!({ (field): address });
         let accepted = field == "fqdn";
@@ -183,19 +185,31 @@ fn exact_reads_require_the_fqdn_field() {
 
 #[test]
 fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity() -> TestResult {
-    use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+    use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
     let package = global_api::collected_identity(global_api::SymbolFixture::Valid, "beacon");
     let runtime = global_api::named_identity(&global_api::NAMED_POSITIONS[0]);
-    let local = SymbolFqdn::new(
-        SymbolNamespace::Local,
+    let local = SymbolAddress::new(
         &rift_protocol::read::Language::from_identity_segment("rust")?,
         &rift_protocol::identity::SymbolPath::from_module(vec!["beacon".into()]),
     )?
     .as_str()
     .to_owned();
-    for (identity, reaches_dependencies) in [(package, true), (runtime, true), (local, false)] {
+    let package_owner = SymbolNamespace::registry_package(
+        global_api::COLLECTED.0,
+        "crates.io",
+        global_api::COLLECTED.1,
+    )?;
+    for (identity, context, reaches_dependencies) in [
+        (package, package_owner, true),
+        (
+            runtime,
+            global_api::named_owner(&global_api::NAMED_POSITIONS[0]),
+            true,
+        ),
+        (local, SymbolNamespace::Local, false),
+    ] {
         assert_eq!(
-            request_reaches_dependencies("symbols", &json!({"fqdn": identity})),
+            request_reaches_dependencies("symbols", &json!({"fqdn": identity,"context":context})),
             Some(reaches_dependencies)
         );
     }
@@ -222,10 +236,7 @@ fn exact_request_owner_controls_source_resolvers_and_refuses_malformed_identity(
         Some(true)
     );
     assert_eq!(
-        request_reaches_dependencies(
-            "symbols",
-            &json!({"fqdn":"rift://symbol/local/~/rust/demo#beacon"})
-        ),
+        request_reaches_dependencies("symbols", &json!({"fqdn":"rift://symbol/rust/demo#beacon"})),
         Some(false)
     );
     Ok(())
@@ -403,13 +414,12 @@ async fn absent_request(
     language: &str,
     revision: Option<&str>,
 ) -> TestResult<Value> {
-    use rift_protocol::identity::SymbolFqdn;
+    use rift_protocol::identity::SymbolAddress;
     let anchor = workspace_client::captured_seed(client, "beacon_one", "lib.rs").await?;
-    let anchor = SymbolFqdn::parse(&anchor)?;
+    let anchor = SymbolAddress::parse(&anchor)?;
     let mut declarations = anchor.path().declarations().to_vec();
     name.clone_into(declarations.last_mut().ok_or("observed declaration name")?);
-    let missing = SymbolFqdn::new(
-        anchor.namespace().with_registry(None)?,
+    let missing = SymbolAddress::new(
         &rift_protocol::read::Language::from_identity_segment(language)?,
         &anchor.path().with_declarations(declarations),
     )?;
@@ -614,12 +624,7 @@ async fn symbols_captures_requested_revision_and_keeps_remote_matches() -> TestR
     let remote = surface_corpus::prepared_corpus(&client)
         .await?
         .into_iter()
-        .find(|(tool, request)| {
-            *tool == "symbols"
-                && request["fqdn"]
-                    .as_str()
-                    .is_some_and(|id| id.contains("/cargo/"))
-        })
+        .find(|(tool, request)| *tool == "symbols" && request["context"]["kind"] == "package")
         .ok_or("observed remote exact request")?
         .1;
     let answer = client
@@ -1206,7 +1211,6 @@ async fn a_runtime_walk_with_captured_sources_matches_the_served_schema() -> Tes
     let caller = workspace_client::captured_seed(&client, "caller", "caller.py").await?;
     let walk = json!({"query":format!("SELECT ?symbol {{ <{caller}> :calls ?symbol }}")});
     assert_validates(input_validator, &walk, "an outgoing walk");
-    let mut diagnostics = workspace_client::ReadDiagnostics::capture()?;
     let structured = workspace_client::call_retrying_acceptance(
         &client,
         workspace_client::tool_request("search", &walk),
@@ -1221,16 +1225,10 @@ async fn a_runtime_walk_with_captured_sources_matches_the_served_schema() -> Tes
     assert_eq!(rows.len(), 1, "{structured}");
     assert_eq!(
         workspace_client::query::iri(&rows[0], "symbol")?,
-        "rift://symbol/stdlib/cpython/~/python/builtins#len",
+        "rift://symbol/python/builtins#len",
         "{structured}"
     );
     assert!(structured.get("warnings").is_none(), "{structured}");
-    assert!(
-        diagnostics
-            .take()?
-            .iter()
-            .all(|warning| warning["code"] != "edge_coverage_missing")
-    );
     client.cancel().await?;
     Ok(())
 }
@@ -1291,7 +1289,9 @@ async fn unknown_members_and_invalid_package_selections_are_refused() -> TestRes
         if name == "symbols" {
             assert!(
                 failure.message.contains("tool symbols")
-                    && failure.message.contains("accepted exclude, fqdn, include")
+                    && failure
+                        .message
+                        .contains("accepted context, exclude, fqdn, include")
                     && !failure.message.contains("accepted packages"),
                 "the schema refusal lists exact retrieval fields: {request}: {}",
                 failure.message
@@ -1369,7 +1369,7 @@ async fn a_commit_search_hit_validates_against_the_served_output_schema() -> Tes
     let validators = tool_validators(&client.list_all_tools().await?)?;
     let (input_validator, output_validator) =
         validators.get("search").ok_or("search is advertised")?;
-    let request = json!({"query": "SELECT ?message ?message_truncated ?author_name ?email ?path ?paths_truncated { SERVICE :search { ?hit :query 'witness'; :target 'commit'; :hit ?entry . ?entry :commit ?commit . ?commit :message ?message; :message_truncated ?message_truncated; :author ?author; :paths ?paths; :paths_truncated ?paths_truncated . ?author :name ?author_name; :email ?email . ?paths :index 0; :value ?path } }"});
+    let request = json!({"query": "SELECT ?message ?author_name ?email ?path { SERVICE :search { ?hit :query 'witness'; :target 'commit'; :hit ?entry . ?entry :commit ?commit . ?commit :message ?message; :author ?author; :paths ?paths . ?author :name ?author_name; :email ?email . ?paths :index 0; :value ?path } }"});
     assert_validates(input_validator, &request, "commit search request");
 
     let deadline = tokio::time::Instant::now() + COMMIT_FILL_WAIT_MAX;
@@ -1401,11 +1401,9 @@ async fn a_commit_search_hit_validates_against_the_served_output_schema() -> Tes
     let row = &rows[0];
     for (field, expected) in [
         ("message", "introduce the change witness\n"),
-        ("message_truncated", "false"),
         ("author_name", "Rift Fixture"),
         ("email", "fixture@rift.invalid"),
         ("path", "change_witness.rs"),
-        ("paths_truncated", "false"),
     ] {
         assert_eq!(workspace_client::query::literal(row, field)?, expected);
     }

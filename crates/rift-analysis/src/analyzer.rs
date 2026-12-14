@@ -35,7 +35,7 @@ use rift_protocol::documentation::{
     DocumentationSource, DocumentationSourceFormat, DocumentationSourceIdentity,
     DocumentationWarningKind, NotebookCellKind,
 };
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::index::{
     PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning, PackageCoverage, PackageDocument,
     PackageDocumentKind, PackageOccurrence, PackagePublication, PackageSourceUnit, PackageSymbol,
@@ -493,7 +493,7 @@ impl PackageAnalyzer {
 /// Names the invocation and selected definition on each statically expanded Rust macro object.
 fn attach_rust_macro_expansions(
     publication: &mut PackagePublication,
-    expansions: &BTreeMap<SymbolFqdn, module::RustMacroExpansion>,
+    expansions: &BTreeMap<SymbolAddress, module::RustMacroExpansion>,
 ) {
     if expansions.is_empty() {
         return;
@@ -602,9 +602,7 @@ fn assemble_package_graph(
                 if work > external_work_max {
                     return None;
                 }
-                let parsed =
-                    rift_protocol::identity::SymbolFqdn::parse(export.target.as_str()).ok()?;
-                if parsed.matches_namespace(input.namespace()) {
+                if export.target_owner == input.namespace().address_namespace() {
                     return None;
                 }
                 let target =
@@ -1452,8 +1450,8 @@ fn complete_module_bytes(file: &AnalyzedFile, maximum: u64) -> Option<u64> {
         .then_some(source)
 }
 
-fn place_rust_library_root(held: &mut AnalyzedFile, root: &SymbolFqdn) {
-    let Ok(identity) = SymbolFqdn::parse(root.as_str()) else {
+fn place_rust_library_root(held: &mut AnalyzedFile, root: &SymbolAddress) {
+    let Ok(identity) = SymbolAddress::parse(root.as_str()) else {
         return;
     };
     let qualified_path = identity.qualified_path();
@@ -1471,8 +1469,8 @@ fn place_rust_library_root(held: &mut AnalyzedFile, root: &SymbolFqdn) {
     held.placed_syntax = Some(Box::new(syntax));
 }
 
-fn place_rust_module_source(held: &mut AnalyzedFile, module: &SymbolFqdn) {
-    let Ok(identity) = SymbolFqdn::parse(module.as_str()) else {
+fn place_rust_module_source(held: &mut AnalyzedFile, module: &SymbolAddress) {
+    let Ok(identity) = SymbolAddress::parse(module.as_str()) else {
         return;
     };
     let qualified_path = identity.qualified_path();
@@ -1524,7 +1522,7 @@ fn publish(
     let retained_syntax_complete = records.retained_syntax(analyzed);
     records.edges(package, semantics, analyzed, limits.edges_max())?;
     let revision = input.release()?;
-    records.static_occurrences(semantics, analyzed, &revision, limits.edges_max());
+    records.static_occurrences(semantics, analyzed, &revision);
     let (documentation, notebook_cells) = package_documentation(
         package,
         input.language(),
@@ -1566,7 +1564,7 @@ fn publish(
         .objects
         .iter()
         .filter_map(|object| object.fqdn.as_ref())
-        .filter(|id| revision.answers_for_symbol(id))
+        .filter(|_| revision.answers_for(package))
         .collect::<BTreeSet<_>>();
     for edge in &mut records.edges {
         if edge.occurrence.is_some()
@@ -2489,7 +2487,6 @@ impl Records {
         semantics: &WorkspaceSemantics,
         analyzed: &[AnalyzedFile],
         revision: &rift_protocol::revision::Revision,
-        limit: usize,
     ) {
         let sources = self
             .units
@@ -2521,9 +2518,6 @@ impl Records {
                 continue;
             }
             let key = (unit, range.start, range.end, target);
-            if occurrences.len() == limit && !occurrences.contains_key(&key) {
-                break;
-            }
             self.occurrence_languages
                 .insert(language.identity_segment());
             let contribution = occurrence.target_binding.as_ref();
@@ -2537,8 +2531,9 @@ impl Records {
             .map(
                 |((unit, start, end, symbol), contribution)| PackageOccurrence {
                     target_source: contribution.map(Into::into),
-                    target_revision: revision
-                        .answers_for_symbol(symbol)
+                    target_revision: contribution
+                        .and_then(|binding| binding.unit().source_owner())
+                        .is_some_and(|owner| revision.answers_for(owner))
                         .then(|| revision.clone()),
                     symbol: symbol.clone(),
                     unit,
@@ -2701,8 +2696,8 @@ impl Records {
                     ));
                     return Ok(());
                 }
-                if SymbolFqdn::parse(edge.from().as_str()).is_err()
-                    || SymbolFqdn::parse(edge.to().as_str()).is_err()
+                if SymbolAddress::parse(edge.from().as_str()).is_err()
+                    || SymbolAddress::parse(edge.to().as_str()).is_err()
                 {
                     self.identity_incomplete = true;
                     continue;
@@ -2748,13 +2743,13 @@ impl Records {
         owner: &SymbolNamespace,
         semantics: &WorkspaceSemantics,
         objects: &BTreeSet<String>,
-        modules: &BTreeMap<&SymbolFqdn, Option<&AnalyzedFile>>,
+        modules: &BTreeMap<&SymbolAddress, Option<&AnalyzedFile>>,
         limit: usize,
     ) {
         let checked = modules
             .iter()
             .filter_map(|(&module, &held)| Some((module, held?)));
-        let javascript = |(_, held): &(&SymbolFqdn, &AnalyzedFile)| {
+        let javascript = |(_, held): &(&SymbolAddress, &AnalyzedFile)| {
             held.file.syntax().language().name == "javascript"
         };
         // Existing TypeScript and Rust imports retain their place under the package caps.
@@ -2774,14 +2769,14 @@ impl Records {
         let mut published = BTreeSet::new();
         for ((module, held), supplemental) in passes {
             let language = held.file.syntax().language();
-            let Ok(identity) = SymbolFqdn::parse(module.as_str()) else {
+            let Ok(identity) = SymbolAddress::parse(module.as_str()) else {
                 continue;
             };
             if !identity.path().declarations().is_empty() {
                 continue;
             }
             let name = identity.path().specifier();
-            if !identity.matches_namespace(owner) || identity.language() != *language {
+            if !unit_has_owner(held.placement.unit(), owner) || identity.language() != *language {
                 continue;
             }
             let direct_roles: &[EdgeKind] = match (language.name.as_str(), supplemental) {
@@ -2818,10 +2813,10 @@ impl Records {
                     continue;
                 }
                 let external = !local
-                    && SymbolFqdn::parse(edge.to().as_str()).is_ok_and(|target| {
-                        !target.matches_namespace(owner)
+                    && edge.target_owner().is_some_and(|target| {
+                        target != owner.address_namespace()
                             && matches!(
-                                target.namespace(),
+                                target,
                                 SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
                             )
                     });
@@ -2922,7 +2917,7 @@ impl Records {
             candidates.remove(identity);
         }
         for (module, language) in candidates {
-            let (Some(language), Ok(identity)) = (language, SymbolFqdn::parse(module.as_str()))
+            let (Some(language), Ok(identity)) = (language, SymbolAddress::parse(module.as_str()))
             else {
                 continue;
             };
@@ -2930,8 +2925,7 @@ impl Records {
                 continue;
             }
             let name = identity.path().specifier();
-            if identity.matches_namespace(owner)
-                && identity.language() == *language
+            if identity.language() == *language
                 && !self.publish_file_module(owner, language, &name, module)
             {
                 return;
@@ -2944,7 +2938,7 @@ impl Records {
         owner: &SymbolNamespace,
         language: &Language,
         name: &str,
-        module: &SymbolFqdn,
+        module: &SymbolAddress,
     ) -> bool {
         if self.objects.len() >= bound(self.publication.symbols) {
             self.symbols_truncated = true;
@@ -2957,7 +2951,7 @@ impl Records {
         let origin = ContributionOrigin::new(None, SourceKind::Synthetic)
             .expect("source-less module origin");
         let mut object = rift_provider::AssembledSymbol::wire_facts(&facts, &origin);
-        object.fqdn = Some(SymbolFqdn::parse(module.as_str()).expect("canonical symbol FQDN"));
+        object.fqdn = Some(SymbolAddress::parse(module.as_str()).expect("canonical symbol FQDN"));
         object.registry = owner.registry();
         self.object_unavailable(&object, name, None);
         self.objects.push(object);
@@ -3031,12 +3025,12 @@ impl Records {
                 target_source: edge.target_source().map(Into::into),
                 target_revision: None,
                 producer: None,
-                from: SymbolFqdn::parse(from.as_str()).map_err(|_| {
+                from: SymbolAddress::parse(from.as_str()).map_err(|_| {
                     errors::analysis::package_provider_failed()
                         .package(package_label(owner))
                         .error()
                 })?,
-                to: SymbolFqdn::parse(to.as_str()).map_err(|_| {
+                to: SymbolAddress::parse(to.as_str()).map_err(|_| {
                     errors::analysis::package_provider_failed()
                         .package(package_label(owner))
                         .error()
@@ -3122,7 +3116,7 @@ impl Records {
                 let Some(_) = object
                     .fqdn
                     .as_ref()
-                    .filter(|id| SymbolFqdn::parse(id.as_str()).is_ok())
+                    .filter(|id| SymbolAddress::parse(id.as_str()).is_ok())
                 else {
                     self.identity_incomplete = true;
                     self.warn(PackageAnalysisWarning::IdentityUnresolved {
@@ -3220,11 +3214,12 @@ impl Records {
             .as_ref()
             .zip(registry.as_ref())
             .is_some_and(|(actual, expected)| actual != expected);
-        let valid_identity = |id: &rift_protocol::read::SymbolFqdn| {
+        let valid_owner = origin_has_owner(origin, owner);
+        let object_language = object.language.clone();
+        let valid_identity = |id: &rift_protocol::read::SymbolAddress| {
             !foreign_registry
-                && rift_protocol::identity::SymbolFqdn::parse(id.as_str()).is_ok_and(|identity| {
-                    identity.matches_namespace(owner) && identity.language() == object.language
-                })
+                && rift_protocol::identity::SymbolAddress::parse(id.as_str())
+                    .is_ok_and(|identity| valid_owner && identity.language() == object_language)
         };
         if object.fqdn.as_ref().is_some_and(|id| !valid_identity(id)) {
             object.fqdn = None;
@@ -3539,6 +3534,39 @@ fn identifier_terms_with_limit(names: &[&str], maximum: u32) -> Vec<String> {
 }
 
 /// The origin every declaration of one analyzed package carries.
+pub(crate) fn unit_has_owner(unit: &rift_core::SourceUnitId, owner: &SymbolNamespace) -> bool {
+    match unit.source_owner() {
+        Some(selected) => selected == &owner.address_namespace(),
+        None => owner.is_local(),
+    }
+}
+
+pub(crate) fn object_has_owner(object: &Symbol, owner: &SymbolNamespace) -> bool {
+    origin_has_owner(&object.origin, owner)
+}
+
+fn origin_has_owner(origin: &SymbolOrigin, owner: &SymbolNamespace) -> bool {
+    match owner {
+        SymbolNamespace::Package { .. } => {
+            origin
+                .package
+                .as_ref()
+                .and_then(|package| package.namespace().ok())
+                .as_ref()
+                == Some(owner)
+        }
+        SymbolNamespace::Runtime { .. } => {
+            origin
+                .runtime
+                .as_ref()
+                .and_then(|runtime| runtime.namespace().ok())
+                .as_ref()
+                == Some(owner)
+        }
+        _ => owner.is_local() && origin.package.is_none() && origin.runtime.is_none(),
+    }
+}
+
 fn symbol_origin(
     owner: &SymbolNamespace,
     origin: &ContributionOrigin,
@@ -4870,7 +4898,7 @@ mod tests {
         assert_eq!(public, ["spawn"], "the export rule keeps `pub` alone");
         assert_eq!(
             document_identities(&publication, PackageDocumentKind::Symbol),
-            ["rift://symbol/cargo/beacon/~/rust/beacon#spawn"],
+            ["rift://symbol/rust/beacon#spawn"],
             "a document stands for every public declaration and no other"
         );
         assert_eq!(
@@ -4914,7 +4942,7 @@ mod tests {
                 ("Task/Ready", true),
                 ("Run/execute", true),
             ] {
-                let symbol = format!("rift://symbol/cargo/beacon/~/rust/beacon#{name}");
+                let symbol = format!("rift://symbol/rust/beacon#{name}");
                 let declaration = publication
                     .declarations
                     .iter()
@@ -4980,10 +5008,10 @@ mod tests {
         let index = &analysis.publication().documentation;
         let block = index.blocks.first().expect("attached comment block");
         let expected_end = u64::try_from("/// Spawns a task.\n".len()).expect("fixture length");
-        let expected_symbol = rift_protocol::identity::SymbolFqdn::new(
-            super::fixture::identity()
+        let expected_symbol = crate::PackageAnalyzer::symbol_address(
+            &(super::fixture::identity()
                 .namespace()
-                .expect("fixture owner"),
+                .expect("fixture owner")),
             &ShippedLanguage::Rust.language(),
             &rift_protocol::identity::SymbolPath::declaration(
                 vec!["beacon".to_owned()],
@@ -5014,7 +5042,7 @@ mod tests {
             block
                 .symbol
                 .as_ref()
-                .map(rift_protocol::identity::SymbolFqdn::as_str),
+                .map(rift_protocol::identity::SymbolAddress::as_str),
             Some(expected_symbol.as_str())
         );
         assert_eq!(
@@ -5569,8 +5597,8 @@ class _Hidden(_Alone):
         assert_eq!(
             changed_symbols,
             [
-                "rift://symbol/cargo/beacon/~/rust/beacon/a",
-                "rift://symbol/cargo/beacon/~/rust/beacon/a#alpha",
+                "rift://symbol/rust/beacon/a",
+                "rift://symbol/rust/beacon/a#alpha",
             ]
         );
         let added = after
@@ -5586,7 +5614,7 @@ class _Hidden(_Alone):
         let [parameter] = added.as_slice() else {
             panic!("the new formal parameter is the sole addition: {added:?}");
         };
-        let parsed = rift_protocol::identity::SymbolFqdn::parse(parameter.symbol.as_str())
+        let parsed = rift_protocol::identity::SymbolAddress::parse(parameter.symbol.as_str())
             .expect("parameter identity");
         assert_eq!(
             parsed.qualified_path(),
@@ -5613,7 +5641,7 @@ class _Hidden(_Alone):
         assert_eq!(
             changed_documents,
             [
-                "rift://symbol/cargo/beacon/~/rust/beacon/a#alpha",
+                "rift://symbol/rust/beacon/a#alpha",
                 "rift://source?namespace=cargo&package=beacon&path=src/a.rs",
             ],
             "the changed declaration's own document and its file's document move"
@@ -5669,9 +5697,9 @@ class _Hidden(_Alone):
         assert_eq!(
             added,
             [
-                "rift://symbol/cargo/beacon/~/rust/beacon/b",
-                "rift://symbol/cargo/beacon/~/rust/beacon/b",
-                "rift://symbol/cargo/beacon/~/rust/beacon/b#beta"
+                "rift://symbol/rust/beacon/b",
+                "rift://symbol/rust/beacon/b",
+                "rift://symbol/rust/beacon/b#beta"
             ]
         );
         let unchanged: Vec<&str> = arrived
@@ -5682,9 +5710,9 @@ class _Hidden(_Alone):
         assert_eq!(
             unchanged,
             [
-                "rift://symbol/cargo/beacon/~/rust/beacon/a",
-                "rift://symbol/cargo/beacon/~/rust/beacon/a",
-                "rift://symbol/cargo/beacon/~/rust/beacon/a#alpha"
+                "rift://symbol/rust/beacon/a",
+                "rift://symbol/rust/beacon/a",
+                "rift://symbol/rust/beacon/a#alpha"
             ],
             "an untouched declaration and source contribution keep their digests"
         );

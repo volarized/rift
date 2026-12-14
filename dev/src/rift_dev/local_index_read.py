@@ -52,9 +52,9 @@ def preparing_local(
 
     >>> preparing_local({"outcome": "unavailable", "reason": "index_preparing"}, selection="current")
     True
-    >>> preparing_local({"fqdn": "rift://symbol/local/~/rust/lib#a", "reason": "index_preparing"}, selection="current")
+    >>> preparing_local({"fqdn": "rift://symbol/rust/lib#a", "reason": "index_preparing"}, selection="current")
     True
-    >>> preparing_local({"outcome": "unavailable", "reason": "insufficient_coverage"}, selection="current")
+    >>> preparing_local({"outcome": "unavailable", "reason": "no_results_found"}, selection="current")
     False
     >>> preparing_local({"warnings": [{"code": "local_index_preparing"}]}, selection="current")
     True
@@ -171,7 +171,7 @@ async def settled_local(
     >>> answer, count = asyncio.run(read([pending], request={"query": "SELECT ?symbol { ?symbol a :Symbol }", "page": 2}))
     >>> answer is pending, count
     (True, 1)
-    >>> refused = {"outcome": "unavailable", "reason": "insufficient_coverage"}
+    >>> refused = {"outcome": "unavailable", "reason": "no_results_found"}
     >>> answer, count = asyncio.run(read([refused], selection="current"))
     >>> answer is refused, count
     (True, 1)

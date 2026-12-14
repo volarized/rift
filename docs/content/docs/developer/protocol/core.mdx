@@ -39,12 +39,16 @@ can name a registry endpoint, a Git repository and exact commit, or a local dire
 A project source address uses `rift://source?namespace=local&path=` followed by its
 project-relative path.
 
-A symbol's **FQDN** is its fully qualified name, such as `rift://symbol/local/~/rust/app#parse`.
-The server reads the first `/~/` as the end of the namespace. The language and module follow
-that boundary, with `#` before the fragment when a symbol names a declaration in that module.
-For example, `rift://symbol/npm/@types/node/~/typescript/node:buffer#Buffer` names `Buffer` in
-`node:buffer` under the `npm/@types/node` namespace. The package name keeps its canonical
-spelling, with one extra `~` in each slash-separated element that consists only of tildes.
+A symbol address is its language-qualified logical name, such as
+`rift://symbol/rust/app#parse`. The path before `#` names the module; the fragment names
+members in that module. Both the module and an exported member may be empty. A Java entry
+point can therefore use `rift://symbol/java#Main/main`, and an ECMAScript empty export can
+use `rift://symbol/javascript/demo#`.
+
+Project, profile, package, registry and release selection travel in structured request context
+and source addresses. The same logical symbol address remains unchanged across those selections.
+For example, `rift://symbol/typescript/node:buffer#Buffer` names the logical `Buffer` member;
+its source context selects the package that declares it.
 
 A Rust method's fragment names the type, then the method: `Slot/written`. Every `impl`
 block of a type is a contribution of the type's symbol, and a method of the same name in two

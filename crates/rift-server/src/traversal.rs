@@ -10,7 +10,7 @@ use rift_index::TraversalWalk;
 use rift_index::{
     Edge as IndexedEdge, EdgeStore, IndexedFile, PathMatcher, SymbolMatch, WorkspaceIndex,
 };
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::{
     Edge, EdgeKind, GraphHop, HopDirection, MatchedField, ReadWarning, SEARCH_TRAVERSAL_DEPTH_MAX,
     SEARCH_TRAVERSAL_DEPTH_MIN, SEARCH_TRAVERSAL_KINDS_MAX, SearchHit, SearchHitTarget,
@@ -85,7 +85,7 @@ pub(crate) fn collect_traversal_hits(
     reads: &ReadService,
     matcher: Option<&PathMatcher>,
     root: &Path,
-    (traversal, seed): (&SearchTraversal, &SymbolFqdn),
+    (traversal, seed): (&SearchTraversal, &SymbolAddress),
     references: &EngineReferences,
     payloads: HitPayloads,
     results: &mut Vec<SearchHit>,
@@ -135,7 +135,7 @@ pub(crate) fn collect_traversal_hits(
 pub(crate) struct WalkMerge<'merge> {
     pub(crate) matcher: Option<&'merge PathMatcher>,
     pub(crate) root: &'merge Path,
-    pub(crate) to: Option<&'merge SymbolFqdn>,
+    pub(crate) to: Option<&'merge SymbolAddress>,
     pub(crate) payloads: HitPayloads,
     pub(crate) references: &'merge EngineReferences,
 }
@@ -153,7 +153,7 @@ pub(crate) struct WalkMerge<'merge> {
 /// Returns [`RiftError`] when a reached declaration cannot be assembled into a hit.
 pub(crate) fn merge_walk_hits(
     reads: &ReadService,
-    discovered: Vec<(SymbolFqdn, Vec<GraphHop>)>,
+    discovered: Vec<(SymbolAddress, Vec<GraphHop>)>,
     merge: WalkMerge<'_>,
     results: &mut Vec<SearchHit>,
 ) -> Result<(), RiftError> {
@@ -183,7 +183,7 @@ pub(crate) fn merge_walk_hits(
 /// Whether this snapshot can start a walk at `identity`: an edge-store syntax element, or a
 /// lexical declaration the store simply holds no edge for. A real, isolated declaration is
 /// walkable; its walk finds nothing.
-pub(crate) fn walkable(reads: &ReadService, identity: &SymbolFqdn) -> Result<bool, RiftError> {
+pub(crate) fn walkable(reads: &ReadService, identity: &SymbolAddress) -> Result<bool, RiftError> {
     let store = reads.edges();
     Ok(!store.outgoing(identity).is_empty()
         || !store.incoming(identity).is_empty()
@@ -261,7 +261,10 @@ fn kind_gap_clause(kinds: &[EdgeKind]) -> Option<String> {
 
 /// Resolves a traversal's `seed`, refusing `not_found` naming it when the identity exists
 /// neither as an edge-store syntax element nor as a lexical declaration.
-fn resolve_traversal_seed(reads: &ReadService, seed: &SymbolFqdn) -> Result<SymbolFqdn, RiftError> {
+fn resolve_traversal_seed(
+    reads: &ReadService,
+    seed: &SymbolAddress,
+) -> Result<SymbolAddress, RiftError> {
     if walkable(reads, seed)? {
         Ok(seed.clone())
     } else {
@@ -277,7 +280,7 @@ fn resolve_traversal_seed(reads: &ReadService, seed: &SymbolFqdn) -> Result<Symb
 /// Returns [`RiftError`] when captured declarations cannot be assembled.
 pub(crate) fn resolve_graph_symbol<'a>(
     index: &'a WorkspaceIndex,
-    identity: &SymbolFqdn,
+    identity: &SymbolAddress,
 ) -> Result<Option<(&'a IndexedFile, &'a SyntaxSymbol)>, RiftError> {
     Ok(index
         .symbols_by_identity(identity, 1)?
@@ -302,7 +305,7 @@ pub(crate) fn traversal_truncation_warning() -> ReadWarning {
 #[cfg(test)]
 fn walk_traversal_capped(
     store: &EdgeStore,
-    seed: &SymbolFqdn,
+    seed: &SymbolAddress,
     traversal: &SearchTraversal,
     symbols_max: usize,
 ) -> TraversalWalk {
@@ -323,7 +326,7 @@ fn walk_traversal_capped(
 /// never a hit. One `symbols_max` budget covers the whole walk.
 pub(crate) fn walk_traversal_with_references(
     store: &EdgeStore,
-    seed: &SymbolFqdn,
+    seed: &SymbolAddress,
     traversal: &SearchTraversal,
     symbols_max: usize,
     references: &EngineReferences,
@@ -353,7 +356,7 @@ impl TraversalEdge<'_> {
         }
     }
 
-    fn next(&self) -> Option<SymbolFqdn> {
+    fn next(&self) -> Option<SymbolAddress> {
         match self {
             Self::Indexed(edge, HopDirection::Out) => Some(edge.to().clone()),
             Self::Indexed(edge, HopDirection::In) => Some(edge.from().clone()),
@@ -367,7 +370,7 @@ impl TraversalEdge<'_> {
                     HopDirection::Out => &hop.edge.to,
                     HopDirection::In => &hop.edge.from,
                 };
-                SymbolFqdn::parse(next.as_str()).ok()
+                SymbolAddress::parse(next.as_str()).ok()
             }
         }
     }
@@ -398,7 +401,7 @@ impl TraversalEdge<'_> {
 /// A store edge an engine also named is reported once, as the engine's confirmation of it.
 fn combined_edges<'edge>(
     store: &'edge EdgeStore,
-    current: &SymbolFqdn,
+    current: &SymbolAddress,
     references: &'edge EngineReferences,
     direction: TraversalDirection,
 ) -> Vec<TraversalEdge<'edge>> {
@@ -558,7 +561,8 @@ pub(crate) mod tests {
     use tempfile::TempDir;
 
     use super::{
-        Edge, EngineReferences, GraphHop, SymbolFqdn, TRAVERSAL_SYMBOLS_MAX, walk_traversal_capped,
+        Edge, EngineReferences, GraphHop, SymbolAddress, TRAVERSAL_SYMBOLS_MAX,
+        walk_traversal_capped,
     };
     use crate::read::ReadService;
     use crate::search::StoreAnswer;
@@ -636,7 +640,7 @@ pub(crate) mod tests {
         )
         .source(graph_binding("lib.rs", range.0, range.1))
         .identity_anchor(
-            rift_protocol::identity::SymbolFqdn::parse(identity).expect("fixture identity"),
+            rift_protocol::identity::SymbolAddress::parse(identity).expect("fixture identity"),
         )
         .build()
         .expect("fixture definition contribution")
@@ -694,8 +698,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn graph_identity(name: &str) -> String {
-        rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolNamespace::Local,
+        rift_protocol::identity::SymbolAddress::new(
             &rift_protocol::read::Language::from_identity_segment("rust")
                 .expect("fixture language"),
             &rift_protocol::identity::SymbolPath::declaration(
@@ -708,8 +711,8 @@ pub(crate) mod tests {
         .to_owned()
     }
 
-    fn graph_symbol_fqdn(text: &str) -> SymbolFqdn {
-        SymbolFqdn::parse(text).expect("fixture symbol FQDN")
+    fn graph_symbol_fqdn(text: &str) -> SymbolAddress {
+        SymbolAddress::parse(text).expect("fixture symbol FQDN")
     }
 
     /// `root` calls `branch_a` and `branch_b`, each of which calls `leaf`; `root` also
@@ -777,10 +780,14 @@ pub(crate) mod tests {
         EdgeStore::build(&graph_normalized(contributions))
     }
 
-    fn traversal_request(seed: &SymbolFqdn, depth: u64, kinds: Vec<EdgeKind>) -> SearchTraversal {
+    fn traversal_request(
+        seed: &SymbolAddress,
+        depth: u64,
+        kinds: Vec<EdgeKind>,
+    ) -> SearchTraversal {
         SearchTraversal {
             seed: Some(
-                rift_protocol::identity::SymbolFqdn::parse(seed.as_str())
+                rift_protocol::identity::SymbolAddress::parse(seed.as_str())
                     .expect("canonical symbol FQDN"),
             ),
             direction: TraversalDirection::In,
@@ -1061,10 +1068,11 @@ pub(crate) mod tests {
                 target_source: None,
                 target_revision: None,
                 producer: None,
-                from: rift_protocol::read::SymbolFqdn::parse(from).expect("canonical symbol FQDN"),
+                from: rift_protocol::read::SymbolAddress::parse(from)
+                    .expect("canonical symbol FQDN"),
                 kind: ExactKind(EdgeKind::References.as_ref().to_owned()),
                 kinds: vec![EdgeKind::References],
-                to: rift_protocol::read::SymbolFqdn::parse(to).expect("canonical symbol FQDN"),
+                to: rift_protocol::read::SymbolAddress::parse(to).expect("canonical symbol FQDN"),
                 occurrence: None,
                 providers: std::collections::BTreeSet::from([
                     rift_protocol::read::EdgeProvider::Static,
@@ -1120,7 +1128,7 @@ pub(crate) mod tests {
         let symbol = graph_identity;
         let entry = |name: &str, callers: &[&str]| {
             Ok::<_, Box<dyn Error>>((
-                SymbolFqdn::parse(&symbol(name))?,
+                SymbolAddress::parse(&symbol(name))?,
                 callers
                     .iter()
                     .map(|caller| engine_hop(&symbol(caller), &symbol(name)))

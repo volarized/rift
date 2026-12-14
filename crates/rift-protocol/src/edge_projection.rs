@@ -2,19 +2,19 @@
 
 use std::collections::BTreeMap;
 
-use crate::read::{Edge, ExactKind, SourceAddress, SourceUnitSpan, SymbolFqdn};
+use crate::read::{Edge, ExactKind, SourceAddress, SourceUnitSpan, SymbolAddress};
 use crate::revision::Revision;
 
 type EdgeIdentity = (
-    SymbolFqdn,
+    SymbolAddress,
     ExactKind,
-    SymbolFqdn,
+    SymbolAddress,
     Option<(SourceAddress, u64, u64)>,
     Option<Revision>,
 );
 
 pub(crate) fn valid_target_evidence(
-    target: &SymbolFqdn,
+    _target: &SymbolAddress,
     contribution: Option<&SourceUnitSpan>,
     release: Option<&Revision>,
 ) -> bool {
@@ -22,7 +22,14 @@ pub(crate) fn valid_target_evidence(
         contribution.range.start <= contribution.range.end
             && contribution.range.end <= 9_007_199_254_740_991
     }) && release.is_none_or(|release| {
-        release.release_version().is_some() && release.answers_for_symbol(target)
+        release.release_version().is_some()
+            && contribution.is_none_or(|span| {
+                release.owner().is_some_and(|owner| {
+                    span.unit
+                        .released_path()
+                        .is_some_and(|(source_owner, _)| source_owner == owner)
+                })
+            })
     })
 }
 

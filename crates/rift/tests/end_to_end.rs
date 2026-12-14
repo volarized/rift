@@ -166,27 +166,27 @@ const DECLARATION_READS: &[(&str, &str, Option<&str>)] = &[
     ),
     ("rust/rift_live_fixture#Round", "export", None),
     (
-        "javascript/@file/main.js#outer/local",
+        "javascript/main.js#outer/local",
         "variable",
-        Some("javascript/@file/main.js#outer"),
+        Some("javascript/main.js#outer"),
     ),
     (
-        "javascript/@file/main.js#obj/method",
+        "javascript/main.js#obj/method",
         "method",
-        Some("javascript/@file/main.js#obj"),
+        Some("javascript/main.js#obj"),
     ),
     (
-        "javascript/@file/main.js#default/anon",
+        "javascript/main.js#default/anon",
         "method",
-        Some("javascript/@file/main.js#default"),
+        Some("javascript/main.js#default"),
     ),
     (
-        "javascript/@file/main.js#Widget/count",
+        "javascript/main.js#Widget/count",
         "property",
-        Some("javascript/@file/main.js#Widget"),
+        Some("javascript/main.js#Widget"),
     ),
-    ("javascript/@file/main.js#major", "variable", None),
-    ("javascript/@file/main.js#mi", "variable", None),
+    ("javascript/main.js#major", "variable", None),
+    ("javascript/main.js#mi", "variable", None),
     ("python/pkg", "module", None),
     ("python/pkg#Model", "export", None),
     ("python/pkg/models#A", "variable", None),
@@ -287,7 +287,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         "the server probed this machine's own toolchain: {map:#}"
     );
     for &(path, kind, container) in DECLARATION_READS {
-        let id = format!("rift://symbol/local/~/{path}");
+        let id = format!("rift://symbol/{path}");
         let answer = proxied_call(
             &client,
             "symbols",
@@ -296,7 +296,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         .await?;
         assert_eq!(answer["symbol"]["fqdn"], id, "{answer}");
         assert_eq!(answer["symbol"]["kind"], kind, "{answer}");
-        let expected = container.map(|path| format!("rift://symbol/local/~/{path}"));
+        let expected = container.map(|path| format!("rift://symbol/{path}"));
         assert_eq!(
             answer["symbol"]["container"].as_str(),
             expected.as_deref(),
@@ -322,7 +322,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
 async fn declaration_pages(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
 ) -> TestResult {
-    let id = "rift://symbol/local/~/rust/rift_live_fixture#Point/x";
+    let id = "rift://symbol/rust/rift_live_fixture#Point/x";
     let request = json!({"fqdn":id, "page":1, "max_results":1});
     let symbol = proxied_call(client, "symbols", &request).await?;
     let revision = symbol["revision"].as_str().ok_or("symbol revision")?;

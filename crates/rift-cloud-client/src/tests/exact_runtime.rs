@@ -2,7 +2,7 @@ use super::{OperationFixture, StatusCode, assert_registered_field, operation_cli
 use rift_protocol::symbol_read::ExactSymbolParams;
 use serde_json::{Value, json};
 
-const ID: &str = "rift://symbol/stdlib/cpython/~/python/json/dumps";
+const ID: &str = "rift://symbol/python/json/dumps";
 const RELEASE: &str = "rift://revision/stdlib/cpython@3.13.0";
 const IMPLEMENTATION: &str = "rift://source?namespace=stdlib&runtime=cpython&path=json/__init__.py";
 const STUB: &str = "rift://source?namespace=stdlib&runtime=cpython&path=typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/json/__init__.pyi";
@@ -70,10 +70,7 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
             expected["symbol"]["origin"].clone(),
         ),
         ("/revision", json!("rift://revision/stdlib/cpython@3.12.0")),
-        (
-            "/symbol/fqdn",
-            json!("rift://symbol/stdlib/pypy/~/python/json/dumps"),
-        ),
+        ("/symbol/fqdn", json!("rift://symbol/python/json/dumps")),
     ] {
         let mut invalid = expected.clone();
         *invalid.pointer_mut(field).expect("fixture field") = value;
@@ -83,7 +80,7 @@ async fn runtime_declarations_include_only_the_pinned_typeshed_stub() {
         assert_registered_field(&error, "rift.client.response_invalid", "body");
     }
 
-    let other_id = "rift://symbol/stdlib/pypy/~/python/json/dumps";
+    let other_id = "rift://symbol/python/json/dumps";
     let other_release = "rift://revision/stdlib/pypy@3.13.0";
     let other_request: ExactSymbolParams =
         serde_json::from_value(json!({"fqdn":other_id,"revision":other_release}))

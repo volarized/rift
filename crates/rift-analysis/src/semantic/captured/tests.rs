@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use rift_core::{FileDigest, ProjectPath};
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::read::Language;
 use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
 
@@ -452,10 +452,9 @@ fn external_targets_keep_their_physical_usages_and_omissions_by_unit() {
     let load = source_file("load.mjs", text);
     let other = source_file("other.mjs", "export function other() {}");
     let view = static_project(&[&load, &other], 7, None);
-    let target = rift_protocol::identity::SymbolFqdn::parse(
-        "rift://symbol/stdlib/node/~/javascript/fs#readFileSync",
-    )
-    .expect("runtime identity");
+    let target =
+        rift_protocol::identity::SymbolAddress::parse("rift://symbol/javascript/fs#readFileSync")
+            .expect("runtime identity");
     let usages = view
         .static_usages(&target)
         .map(|(binding, range, digest, role)| {
@@ -474,9 +473,8 @@ fn external_targets_keep_their_physical_usages_and_omissions_by_unit() {
         assert!(usages.contains(&("readFileSync", role)), "{usages:?}");
     }
     assert_eq!(usages.len(), 3, "{usages:?}");
-    let absent =
-        rift_protocol::identity::SymbolFqdn::parse("rift://symbol/stdlib/node/~/javascript/fs")
-            .expect("runtime identity");
+    let absent = rift_protocol::identity::SymbolAddress::parse("rift://symbol/javascript/fs")
+        .expect("runtime identity");
     assert_eq!(view.static_usages(&absent).count(), 0);
 
     let omitted = |path: &str| {
@@ -713,8 +711,8 @@ fn changed_captured_metadata_changes_identity_without_changing_source_or_history
             .semantics
             .assembled("rift://declaration/rust/src/lib.rs/start")
             .expect("retained declaration");
-        let expected = SymbolFqdn::new(
-            owner.clone(),
+        let expected = crate::PackageAnalyzer::symbol_address(
+            &(owner.clone()),
             &language,
             &rift_protocol::identity::SymbolPath::declaration(
                 vec![name.to_owned()],
@@ -779,9 +777,9 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
             .semantics
             .assembled("rift://declaration/rust/src/lib.rs/start")
             .expect("declaration");
-        let logical = SymbolFqdn::parse(assembled.identity().expect("canonical identity").as_str())
+
+        SymbolAddress::parse(assembled.identity().expect("canonical identity").as_str())
             .expect("shared codec");
-        assert!(logical.matches_namespace(&owner));
         for key in assembled.contributions() {
             let contribution = built
                 .semantics

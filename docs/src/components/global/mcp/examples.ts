@@ -27,7 +27,7 @@ type Package = { manager: string; registry: string; name: string; version?: stri
 
 const ITOA: Package = { manager: "cargo", registry: "crates.io", name: "itoa", version: "1.0.18" };
 const ITOA_REVISION = "rift://revision/cargo/itoa@1.0.18";
-const ITOA_BUFFER = "rift://symbol/cargo/itoa/~/rust/itoa#Buffer";
+const ITOA_BUFFER = "rift://symbol/rust/itoa#Buffer";
 
 /**
  * A ranked search of one package's symbols. The global index answers a search
@@ -110,14 +110,14 @@ export const GLOBAL_EXAMPLES: Record<string, ToolExample[]> = {
     {
       label: "Python class",
       arguments: {
-        fqdn: "rift://symbol/pypi/requests/~/python/requests/sessions#Session",
+        fqdn: "rift://symbol/python/requests/sessions#Session",
         registry: "pypi.org",
         include: ["documentation"],
       },
     },
     {
       label: "Node runtime",
-      arguments: { fqdn: "rift://symbol/stdlib/node/~/javascript/fs#readFile" },
+      arguments: { fqdn: "rift://symbol/javascript/fs#readFile" },
     },
   ],
 };

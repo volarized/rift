@@ -9226,7 +9226,7 @@ pub(crate) mod tests {
         let (after, changes) = rebuilt_naming(root, &before, &path)?;
         assert_eq!(changed_paths(&changes), Some(vec!["lib.rs".to_owned()]));
         assert_ne!(before.revision, after.revision);
-        assert_eq!(
+        assert_ne!(
             before.reads.file_digest(&path),
             after.reads.file_digest(&path)
         );

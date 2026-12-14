@@ -13,7 +13,7 @@ use rift_protocol::documentation::{
     DocumentationDigest, DocumentationSource, DocumentationSourceFormat,
     DocumentationSourceIdentity,
 };
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::TextRange;
 use rift_ranking::{DocumentIdentity, RankedIdentity, RankingInput};
 
@@ -568,7 +568,7 @@ impl<'layer> DocumentationProjection<'layer> {
     ///
     /// # Errors
     ///
-    /// Refuses a projected ranking identity past ranking's identity bound, or a mapped
+    /// Refuses an invalid projected ranking identity, or a mapped
     /// block no joined layer holds.
     pub fn project<F>(
         &self,
@@ -941,7 +941,7 @@ fn owner_identities(block: &DocumentationBlock) -> Result<Vec<DocumentIdentity>,
                 .source(error)
                 .error()
         })?;
-        let symbol = SymbolFqdn::parse(symbol.as_str()).map_err(|error| {
+        let symbol = SymbolAddress::parse(symbol.as_str()).map_err(|error| {
             errors::analysis::documentation_identity_invalid()
                 .field("block.symbol")
                 .source(error)
@@ -1106,7 +1106,7 @@ mod tests {
         DocumentationSourceFormat, DocumentationSourceIdentity,
     };
     use rift_protocol::read::{
-        ProjectPath, SourceKind, SourceLocationKind, SymbolFqdn, SymbolOrigin, TextRange,
+        ProjectPath, SourceKind, SourceLocationKind, SymbolAddress, SymbolOrigin, TextRange,
     };
     use rift_ranking::{
         DocumentIdentity, FieldSet, RankedIdentity, RankingInput, RankingInputKind,
@@ -1156,7 +1156,7 @@ mod tests {
         range: TextRange,
         chunks: Vec<(&str, TextRange)>,
         headings: &[&str],
-        symbol: Option<SymbolFqdn>,
+        symbol: Option<SymbolAddress>,
     ) -> rift_protocol::documentation::DocumentationBlock {
         rift_protocol::documentation::DocumentationBlock {
             identity: content_digest(identity.as_bytes()),
@@ -1748,7 +1748,7 @@ mod tests {
 
     #[test]
     fn all_keeps_symbol_owner_and_suppresses_answered_attached_comment() {
-        let symbol = SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Beacon")
+        let symbol = SymbolAddress::parse("rift://symbol/rust/src/lib.rs#Beacon")
             .expect("canonical symbol FQDN");
         let source = source(
             "src/lib.rs",
@@ -1791,7 +1791,7 @@ mod tests {
     #[test]
     fn attached_package_block_uses_the_symbol_address_and_source_unit() {
         let unit = "rift://source?namespace=cargo&package=beacon&path=src/lib.rs";
-        let symbol = "rift://symbol/cargo/beacon/~/rust/beacon#Beacon/new";
+        let symbol = "rift://symbol/rust/beacon#Beacon/new";
         let mut source = source(
             "src/lib.rs",
             "attached",
@@ -1806,7 +1806,7 @@ mod tests {
             TextRange { start: 0, end: 8 },
             Vec::new(),
             &[],
-            Some(SymbolFqdn::parse(symbol).expect("canonical package symbol")),
+            Some(SymbolAddress::parse(symbol).expect("canonical package symbol")),
         );
         let identities = owner_identities(&block).expect("package documentation owners");
         assert_eq!(identities[0].as_str(), symbol);
@@ -1815,7 +1815,7 @@ mod tests {
 
     #[test]
     fn package_owner_association_targets_attached_comment_block() {
-        let symbol = SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Beacon")
+        let symbol = SymbolAddress::parse("rift://symbol/rust/src/lib.rs#Beacon")
             .expect("canonical symbol FQDN");
         let source = source(
             "src/lib.rs",
@@ -1960,10 +1960,8 @@ mod tests {
                 Vec::new(),
                 &[],
                 Some(
-                    SymbolFqdn::parse(&format!(
-                        "rift://symbol/local/~/rust/@file/src/lib.rs#{name}"
-                    ))
-                    .expect("canonical symbol FQDN"),
+                    SymbolAddress::parse(&format!("rift://symbol/rust/src/lib.rs#{name}"))
+                        .expect("canonical symbol FQDN"),
                 ),
             )
         };
@@ -1998,7 +1996,7 @@ mod tests {
             )
         };
         let package = |name: &str| DocumentIdentity::new(name).expect("package identity");
-        let guide = "rift://symbol/local/~/rust/@file/src/lib.rs#guide".to_string();
+        let guide = "rift://symbol/rust/src/lib.rs#guide".to_string();
         // Repeated pairs, identities out of order, one identity over several blocks, and
         // an identity the layer already maps to its own block.
         let accepted = vec![
@@ -2057,7 +2055,7 @@ mod tests {
             "guide",
             DocumentationSourceFormat::AttachedComment,
         );
-        let symbol = SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Guide")
+        let symbol = SymbolAddress::parse("rift://symbol/rust/src/lib.rs#Guide")
             .expect("canonical symbol FQDN");
         let block = block(
             &source,
@@ -2111,7 +2109,7 @@ mod tests {
     }
 
     #[test]
-    fn encoded_heading_identity_refusal_retains_ranking_source() {
+    fn long_encoded_heading_keeps_its_document_identity() {
         let source = source_named("guide.md");
         let heading =
             "#".repeat(rift_protocol::documentation::DOCUMENTATION_TEXT_BYTES_MAX as usize);
@@ -2124,38 +2122,7 @@ mod tests {
             None,
         );
         let collection = collection(vec![source], vec![block]);
-        let error = DocumentationLayer::borrowed(&[&collection])
-            .expect_err("percent-encoded heading exceeds document identity bound");
-        assert_eq!(
-            error.slug().as_str(),
-            "rift.analysis.documentation_identity_invalid"
-        );
-        assert_eq!(
-            crate::documentation::failure::context_value(&error, "field").as_deref(),
-            Some("heading.identity")
-        );
-        assert_eq!(
-            error.action(),
-            "correct documentation field heading.identity and retry"
-        );
-        let source = std::error::Error::source(&error).expect("ranking refusal preserved");
-        let source = source
-            .downcast_ref::<RiftError>()
-            .expect("registered ranking refusal");
-        assert_eq!(source.slug().as_str(), "rift.ranking.document_field_length");
-        assert_eq!(
-            crate::documentation::failure::context_value(source, "field").as_deref(),
-            Some("document.identity")
-        );
-        assert_eq!(
-            crate::documentation::failure::context_value(source, "limit").as_deref(),
-            Some("8192")
-        );
-        let required = rift_core::declaration_address("markdown", "guide.md", &heading, 0).len();
-        assert_eq!(
-            crate::documentation::failure::context_value(source, "required"),
-            Some(required.to_string())
-        );
+        DocumentationLayer::borrowed(&[&collection]).expect("long heading identity");
     }
 
     /// #362: a candidate set past the collection block bound projects; the search is not
