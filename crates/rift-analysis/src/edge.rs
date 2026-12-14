@@ -42,7 +42,7 @@ use crate::static_resolution::{ExternalOccurrence, OccurrenceRange, StaticResolu
 /// [`PublicationLimits`](rift_provider::PublicationLimits), so this cap sits above what any
 /// accepted publication can carry. It bounds the store's own construction work and memory
 /// against a graph built outside those limits.
-pub const EDGES_MAX: usize = 10_000_000;
+pub(crate) const EDGES_MAX: usize = 10_000_000;
 
 mod incremental;
 type Adjacency = Arc<BTreeMap<SymbolFqdn, Arc<Vec<Edge>>>>;
@@ -83,7 +83,7 @@ impl TargetEvidence {
 /// One resolved reference edge: the enclosing definition a reference occurred in, the
 /// established symbol it resolved to, and the reference's portable category.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Edge {
+pub(crate) struct Edge {
     from: SymbolFqdn,
     to: SymbolFqdn,
     kind: EdgeKind,
@@ -160,7 +160,7 @@ impl Edge {
 
     /// Projects this resolved reference with its physical occurrence.
     #[must_use]
-    pub fn to_protocol(&self) -> rift_protocol::index::StoredEdge {
+    pub(crate) fn to_protocol(&self) -> rift_protocol::index::StoredEdge {
         rift_protocol::index::StoredEdge {
             producer: None,
             from: self.from.clone(),
@@ -178,31 +178,31 @@ impl Edge {
     }
     /// The enclosing definition the edge starts at.
     #[must_use]
-    pub const fn from(&self) -> &SymbolFqdn {
+    pub(crate) const fn from(&self) -> &SymbolFqdn {
         &self.from
     }
 
     /// The established symbol the edge points at.
     #[must_use]
-    pub const fn to(&self) -> &SymbolFqdn {
+    pub(crate) const fn to(&self) -> &SymbolFqdn {
         &self.to
     }
 
     /// The edge's portable category, derived from the reference's role.
     #[must_use]
-    pub const fn kind(&self) -> EdgeKind {
+    pub(crate) const fn kind(&self) -> EdgeKind {
         self.kind
     }
 
     /// Where the reference occurred: source unit and byte range.
     #[must_use]
-    pub const fn occurrence(&self) -> &DeclarationBinding {
+    pub(crate) const fn occurrence(&self) -> &DeclarationBinding {
         &self.occurrence
     }
 
     /// The physical contribution established by resolution.
     #[must_use]
-    pub fn target_source(&self) -> Option<&DeclarationBinding> {
+    pub(crate) fn target_source(&self) -> Option<&DeclarationBinding> {
         self.target
             .as_ref()
             .and_then(|target| target.contribution.as_ref())
@@ -210,7 +210,7 @@ impl Edge {
 
     /// The package or runtime release selected for the target.
     #[must_use]
-    pub fn target_revision(&self) -> Option<&rift_protocol::revision::Revision> {
+    pub(crate) fn target_revision(&self) -> Option<&rift_protocol::revision::Revision> {
         self.target
             .as_ref()
             .and_then(|target| target.revision.as_deref())
@@ -218,7 +218,7 @@ impl Edge {
 
     /// The authored static callee range used to compare independently resolved call sites.
     #[must_use]
-    pub const fn static_callee(&self) -> Option<rift_syntax::ByteRange> {
+    pub(crate) const fn static_callee(&self) -> Option<rift_syntax::ByteRange> {
         self.static_callee
     }
 }
@@ -580,7 +580,7 @@ fn edge_order(left: &Edge, right: &Edge) -> Ordering {
 /// See the module doc for what an edge carries and how `from`, `kind`, and truncation are
 /// derived.
 #[derive(Debug, PartialEq, Eq)]
-pub struct EdgeStore {
+pub(crate) struct EdgeStore {
     outgoing: Adjacency,
     incoming: Adjacency,
     dropped_edges: u64,
@@ -988,15 +988,17 @@ impl EdgeStore {
 
     /// Builds the adjacency from every reference in `graph`, capped at
     /// [`EDGES_MAX`].
+    #[cfg(test)]
     #[must_use]
-    pub fn build(graph: &NormalizedGraph) -> Self {
+    pub(crate) fn build(graph: &NormalizedGraph) -> Self {
         Self::build_capped(graph, EDGES_MAX)
     }
 
     /// Builds adjacency under the caller's edge cap, reporting every omitted edge.
     /// A zero cap publishes no edges.
+    #[cfg(test)]
     #[must_use]
-    pub fn build_capped(graph: &NormalizedGraph, edges_max: usize) -> Self {
+    pub(crate) fn build_capped(graph: &NormalizedGraph, edges_max: usize) -> Self {
         Self::build_placed(graph, BTreeMap::new(), edges_max)
     }
 
@@ -1188,7 +1190,7 @@ impl EdgeStore {
 
     /// Canonical source module used by references outside every declaration.
     #[must_use]
-    pub fn edge_module(&self, unit: &SourceUnitId) -> Option<&SymbolFqdn> {
+    pub(crate) fn edge_module(&self, unit: &SourceUnitId) -> Option<&SymbolFqdn> {
         self.edge_modules.get(unit)
     }
 
@@ -1217,39 +1219,41 @@ impl EdgeStore {
     }
 
     /// Every captured edge, ordered by source and target.
-    pub fn edges(&self) -> impl Iterator<Item = &Edge> {
+    pub(crate) fn edges(&self) -> impl Iterator<Item = &Edge> {
         self.outgoing.values().flat_map(|edges| edges.iter())
     }
 
     /// Edges starting at `from`, in deterministic order. Empty when `from` has none.
     #[must_use]
-    pub fn outgoing(&self, from: &SymbolFqdn) -> &[Edge] {
+    pub(crate) fn outgoing(&self, from: &SymbolFqdn) -> &[Edge] {
         self.outgoing.get(from).map_or(&[], |rows| rows.as_slice())
     }
 
     /// Edges pointing at `to`, in deterministic order. Empty when `to` has none.
+    #[cfg(test)]
     #[must_use]
-    pub fn incoming(&self, to: &SymbolFqdn) -> &[Edge] {
+    pub(crate) fn incoming(&self, to: &SymbolFqdn) -> &[Edge] {
         self.incoming.get(to).map_or(&[], |rows| rows.as_slice())
     }
 
     /// Whether every eligible reference became an edge. `false` once building stopped at
     /// the configured edge cap, or static resolution ended on a work budget.
     #[must_use]
-    pub const fn is_complete(&self) -> bool {
+    pub(crate) const fn is_complete(&self) -> bool {
         self.dropped_edges == 0 && !self.resolution_ended
     }
 
     /// Whether this store holds no edges at all. `outgoing` and `incoming` always gain an
     /// entry together per edge, so one map empty means both are.
+    #[cfg(test)]
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.outgoing.is_empty()
     }
 
     /// Edges building skipped once the cap was crossed.
     #[must_use]
-    pub const fn dropped_edges(&self) -> u64 {
+    pub(crate) const fn dropped_edges(&self) -> u64 {
         self.dropped_edges
     }
 }

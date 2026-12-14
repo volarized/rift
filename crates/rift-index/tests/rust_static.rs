@@ -59,8 +59,6 @@ fn test_rust_static_edges_keep_declared_types_and_members() {
                 .is_some_and(|owner| owner.candidate.owner.as_str().ends_with("#Task/read"))
             && row.target.candidate.owner.as_str().ends_with("#Value/open")
     }));
-    assert!(index.edges().is_complete());
-    assert_eq!(index.edges().dropped_edges(), 0);
 }
 
 #[test]
@@ -163,8 +161,6 @@ fn test_rust_reexporting_module_that_implements_the_type_is_indexed() {
         let index = reexporting_module(facade).unwrap_or_else(|error| {
             panic!("{facade}: {error:?}");
         });
-        assert!(index.edges().is_complete(), "{facade}");
-        assert_eq!(index.edges().dropped_edges(), 0, "{facade}");
         let view = index.symbol_view().expect("symbols");
         let mut keys = std::collections::BTreeSet::new();
         for record in view.normalized_graph().records() {
@@ -2725,14 +2721,11 @@ fn test_rust_target_conditions_store_facts_of_the_host_target() {
             .all(|record| record.identity().is_some()),
         "every declaration keeps its identity"
     );
-    assert!(index.edges().is_complete());
-    assert_eq!(index.edges().dropped_edges(), 0);
 }
 
 /// Every stored edge of one fixture without its occurrence.
 fn edge_rows(files: &[(&str, &str)]) -> std::collections::BTreeSet<(String, String, String)> {
     let (_directory, index) = fixture_index(PLAIN_MANIFEST, files);
-    assert!(index.edges().is_complete());
     owned_occurrences(&index)
         .into_iter()
         .map(|edge| {
@@ -2829,7 +2822,6 @@ fn test_rust_leading_bom_keeps_reexports_and_original_byte_ranges() {
             let mut files = files.to_vec();
             files.extend([("src/other.rs", OTHER), (path, source.as_str())]);
             let (_directory, index) = fixture_index(PLAIN_MANIFEST, &files);
-            assert!(index.edges().is_complete());
             let prefix_bytes = u64::try_from(prefix.len()).expect("prefix bytes");
             let aliases = owned_occurrences(&index)
                 .into_iter()

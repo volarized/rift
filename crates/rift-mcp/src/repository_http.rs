@@ -1646,9 +1646,14 @@ mod tests {
         .await??;
         assert_eq!(index.file_count(), cold.file_count());
         assert_eq!(
-            index.edges(),
-            cold.edges(),
-            "the index beside a peer holds the edges a cold build of the worktree holds"
+            index
+                .static_uses()
+                .map(|used| format!("{used:?}"))
+                .collect::<Vec<_>>(),
+            cold.static_uses()
+                .map(|used| format!("{used:?}"))
+                .collect::<Vec<_>>(),
+            "the index beside a peer holds the uses a cold build of the worktree holds"
         );
         assert_eq!(
             index.index_documents(),

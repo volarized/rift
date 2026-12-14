@@ -462,7 +462,7 @@ impl WorkspaceSemantics {
         Self::build_project_facts_with_edges(
             documents,
             declarations_max,
-            crate::EDGES_MAX,
+            crate::edge::EDGES_MAX,
             revision,
             previous,
         )
@@ -519,7 +519,7 @@ impl WorkspaceSemantics {
         Self::build_facts_placed_with_edges(
             documents,
             declarations_max,
-            crate::EDGES_MAX,
+            crate::edge::EDGES_MAX,
             revision,
             previous,
         )
@@ -709,10 +709,15 @@ impl WorkspaceSemantics {
         self.edges.bind_package_release(revision, targets);
     }
 
-    /// Returns the symbol reference adjacency built from this revision's graph.
-    #[must_use]
-    pub const fn edges(&self) -> &EdgeStore {
+    /// The adjacency the package analyzer reads for file module publication.
+    pub(crate) const fn edges(&self) -> &EdgeStore {
         &self.edges
+    }
+
+    /// Whether static resolution finished and kept every edge it found.
+    #[must_use]
+    pub const fn static_edges_complete(&self) -> bool {
+        self.edges.is_complete()
     }
 
     fn hold_static_resolution(

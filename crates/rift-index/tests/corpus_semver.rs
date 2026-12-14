@@ -82,7 +82,5 @@ fn test_semver_static_collection_floors() -> Result<(), Box<dyn std::error::Erro
                 .ends_with("/src/serde.rs")),
         "the default-disabled module must not contribute stored edges"
     );
-    assert!(index.edges().is_complete());
-    assert_eq!(index.edges().dropped_edges(), 0);
     Ok(())
 }

@@ -1,9 +1,9 @@
 use super::{
     Arc, BTreeMap, DocumentationCollection, DocumentationContentIdentity,
-    DocumentationSourceIdentity, EdgeStore, IdentifierMatcher, IndexDocument, IndexedFile,
-    Language, NormalizedGraph, NotebookFiles, Path, PathBuf, ProjectPath, ReadableSymbol,
-    RiftError, SymbolDeclarations, SymbolFqdn, SymbolMatch, SymbolNamespace, TextSourceFile,
-    WorkspaceIndex, WorkspaceIndexLimits, WorkspaceSemantics, errors, symbol_rank,
+    DocumentationSourceIdentity, IdentifierMatcher, IndexDocument, IndexedFile, Language,
+    NormalizedGraph, NotebookFiles, Path, PathBuf, ProjectPath, ReadableSymbol, RiftError,
+    SymbolDeclarations, SymbolFqdn, SymbolMatch, SymbolNamespace, TextSourceFile, WorkspaceIndex,
+    WorkspaceIndexLimits, WorkspaceSemantics, errors, symbol_rank,
 };
 
 mod candidates;
@@ -248,12 +248,6 @@ impl WorkspaceSymbolView {
     #[must_use]
     pub fn normalized_graph(&self) -> &NormalizedGraph {
         self.semantics.graph()
-    }
-
-    /// Captured reference adjacency, shared with the original publication.
-    #[must_use]
-    pub fn edges(&self) -> &EdgeStore {
-        self.semantics.edges()
     }
 
     /// Ranking documents derived from the captured source and declaration facts.

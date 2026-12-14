@@ -503,7 +503,7 @@ impl ReadService {
     /// # Errors
     /// Returns the captured identity directory failure.
     pub fn static_edges_complete(&self) -> Result<bool, RiftError> {
-        Ok(self.index.edges().is_complete() && self.index.symbol_view()?.objects_complete())
+        Ok(self.index.static_edges_complete() && self.index.symbol_view()?.objects_complete())
     }
 
     /// Captured objects whose identities are unestablished, which edge inventories omit.

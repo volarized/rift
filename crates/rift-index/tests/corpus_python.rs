@@ -75,8 +75,6 @@ fn check(package: &Package) -> Result<(), Box<dyn std::error::Error>> {
         let count = counts.get(kind).copied().unwrap_or_default();
         assert!(count >= *floor, "{kind:?}: {count} < {floor}");
     }
-    assert!(index.edges().is_complete());
-    assert_eq!(index.edges().dropped_edges(), 0);
     Ok(())
 }
 

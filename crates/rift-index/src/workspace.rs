@@ -72,7 +72,6 @@ use crate::content_cache::WorkspaceContentCache;
 use crate::documentation::{
     AcceptedDeclarations, AttachmentSelection, DeclarationFiles, NotebookFiles,
 };
-use crate::edge::EdgeStore;
 use crate::language::{ClassifiedPath, WorkspaceLanguagePolicy};
 use crate::semantic::{BuiltSemantics, WorkspaceSemantics};
 use rift_analysis::{DocumentationSelection, ForceIncludeReach, PathMatcher, PathVerdict};
@@ -2027,7 +2026,7 @@ impl PreparationProgress {
             Ordering::Relaxed,
         );
         self.edges
-            .store(wide(index.edges().edges().count()), Ordering::Relaxed);
+            .store(wide(index.static_uses().count()), Ordering::Relaxed);
     }
 }
 
@@ -5617,10 +5616,10 @@ impl WorkspaceIndex {
         self.semantics.graph()
     }
 
-    /// Returns the symbol reference adjacency built from this index's normalized graph.
+    /// Whether static resolution finished and kept every edge it found.
     #[must_use]
-    pub fn edges(&self) -> &EdgeStore {
-        self.semantics.edges()
+    pub fn static_edges_complete(&self) -> bool {
+        self.semantics.static_edges_complete()
     }
 
     /// Sites the static pass left without a target, counted per edge kind.
@@ -10230,7 +10229,7 @@ mod tests {
             let index = preparation.advance_to(target, &|| false).expect("prepared");
             assert_eq!(progress.files(), target);
             let symbols = u64::try_from(index.normalized_graph().record_count()).expect("count");
-            let edges = u64::try_from(index.edges().edges().count()).expect("count");
+            let edges = u64::try_from(index.static_uses().count()).expect("count");
             assert!(symbols > 0);
             assert_eq!(progress.symbols(), Some(symbols), "true counts at {target}");
             assert_eq!(progress.edges(), Some(edges), "true counts at {target}");

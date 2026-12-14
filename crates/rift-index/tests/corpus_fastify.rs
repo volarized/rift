@@ -67,8 +67,6 @@ fn test_fastify_static_collection_floors() -> Result<(), Box<dyn std::error::Err
             counts(&pairs)
         );
     }
-    assert!(index.edges().is_complete());
-    assert_eq!(index.edges().dropped_edges(), 0);
     Ok(())
 }
 

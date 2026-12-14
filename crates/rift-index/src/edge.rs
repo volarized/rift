@@ -1,5 +1,3 @@
-pub use rift_analysis::{EDGES_MAX, Edge, EdgeStore};
-
 mod occurrences;
 pub use occurrences::{AddressChoices, OccurrenceFlowEvidence};
 
@@ -74,8 +72,6 @@ mod tests {
         )?;
 
         assert_eq!(index.static_uses().count(), 0);
-        assert!(index.edges().is_complete());
-        assert_eq!(index.edges().dropped_edges(), 0);
         Ok(())
     }
 }

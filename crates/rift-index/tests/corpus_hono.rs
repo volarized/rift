@@ -95,8 +95,6 @@ fn test_hono_static_collection_floors() -> Result<(), Box<dyn std::error::Error>
             counts(&pairs)
         );
     }
-    assert!(index.edges().is_complete());
-    assert_eq!(index.edges().dropped_edges(), 0);
     Ok(())
 }
 

@@ -38,7 +38,7 @@ pub use analyzer::{
 };
 pub use chunk::{TextChunk, text_chunks};
 #[cfg(feature = "collector")]
-pub use edge::{EDGES_MAX, Edge, EdgeStore};
+pub(crate) use edge::Edge;
 pub use enclosing::EnclosingDefinitions;
 #[cfg(feature = "collector")]
 pub use framework::{FrameworkContext, ResolvedFramework};

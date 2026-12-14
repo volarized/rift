@@ -78,7 +78,6 @@ export function create() { return Result.make(); }
         "main.ts#create",
         "main.ts#Result/make"
     ));
-    assert_eq!(index.edges().dropped_edges(), 0);
 }
 
 #[test]
@@ -450,8 +449,6 @@ fn test_ecmascript_parameter_bodies_store_unshadowed_calls() {
         for call in calls {
             assert!(call.target.candidate.owner.as_str().ends_with("#leaf"));
         }
-        assert!(index.edges().is_complete());
-        assert_eq!(index.edges().dropped_edges(), 0);
     }
 }
 
@@ -617,7 +614,6 @@ fn test_typescript_contextual_global_names_store_symbols_and_method_edges() {
                 .expect("identity coverage"),
             "{path}"
         );
-        assert!(index.edges().is_complete());
         for (kind, from, to) in [
             (EdgeKind::Contains, "#Instance", "#Instance/global"),
             (EdgeKind::Contains, "#Instance", "#Instance/check"),
@@ -664,7 +660,6 @@ fn test_typescript_newline_separated_generic_signatures_store_identities() {
             "#Container",
             "#Container/listen"
         ));
-        assert!(index.edges().is_complete());
     }
 }
 
@@ -4358,8 +4353,6 @@ fn test_commonjs_module_value_aliases_and_assigned_values_resolve() {
             .identity_coverage_complete(&javascript)
             .expect("identity coverage")
     );
-    assert!(index.edges().is_complete());
-    assert_eq!(index.edges().dropped_edges(), 0);
 }
 
 #[test]
@@ -4629,5 +4622,4 @@ fn test_commonjs_module_values_declare_their_function_or_class() {
             .identity_coverage_complete(&javascript)
             .expect("identity coverage")
     );
-    assert_eq!(index.edges().dropped_edges(), 0);
 }

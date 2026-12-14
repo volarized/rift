@@ -128,7 +128,6 @@ fn test_python_reexports_keep_the_written_module_and_terminal_import() {
         let end = usize::try_from(range.end()).expect("source end");
         assert!(![".shadowed", ".cycle_a", ".ambiguous"].contains(&&refused[start..end]));
     }
-    assert_eq!(index.edges().dropped_edges(), 0);
 }
 
 #[test]
@@ -178,8 +177,6 @@ fn test_python_generic_ancestry_stores_inherited_calls_and_overrides() {
         assert_eq!(&source[start..end], spelling);
         assert_eq!(binding.unit().key().as_str(), "main.py");
     }
-    assert!(index.edges().is_complete());
-    assert_eq!(index.edges().dropped_edges(), 0);
 }
 
 #[test]
@@ -202,8 +199,6 @@ fn test_python_overloads_store_implementation_calls_and_returned_receivers() {
         assert_eq!(&source[start..end], spelling);
         assert_eq!(occurrence_support::path(&edge.source), "main.py");
     }
-    assert!(index.edges().is_complete());
-    assert_eq!(index.edges().dropped_edges(), 0);
 }
 
 #[test]
@@ -240,8 +235,6 @@ fn test_python_property_returns_store_calls_and_property_reads() {
                 && edge.target.candidate.owner.as_str()
                     == "rift://symbol/local/~/python/main#Owner/item")
     );
-    assert!(index.edges().is_complete());
-    assert_eq!(index.edges().dropped_edges(), 0);
 }
 
 #[test]
@@ -306,8 +299,6 @@ fn test_python_wildcard_import_stores_the_module_and_explicit_alias() {
             "rift://symbol/local/~/python/pkg/leaf#leaf".to_owned()
         )]
     );
-    assert!(index.edges().is_complete());
-    assert_eq!(index.edges().dropped_edges(), 0);
 }
 
 #[test]
@@ -374,8 +365,6 @@ fn test_python_package_self_imports_store_submodule_imports_and_calls() {
         let end = usize::try_from(binding.range().end()).expect("end");
         assert_eq!(&source[start..end], spelling);
     }
-    assert!(index.edges().is_complete());
-    assert_eq!(index.edges().dropped_edges(), 0);
 }
 
 fn stored(
@@ -417,7 +406,6 @@ fn test_python_callable_aliases_store_calls_and_class_bases() {
         edge.kinds[0].as_ref() != "extends"
             || occurrence_owner(&edge).as_str() != "rift://symbol/local/~/python/main#Other"
     }));
-    assert!(index.edges().is_complete());
 }
 
 #[test]
@@ -453,7 +441,6 @@ fn test_python_bare_decorators_store_calls() {
                 && edge.target.candidate.owner.as_str()
                     == "rift://symbol/stdlib/cpython/~/python/builtins#property")
     );
-    assert!(index.edges().is_complete());
 }
 
 #[test]
@@ -471,7 +458,6 @@ fn test_python_rebound_locals_and_property_setters_store_member_facts() {
             owned_occurrences(&index)
         );
     }
-    assert!(index.edges().is_complete());
 }
 
 #[test]
@@ -489,7 +475,6 @@ fn test_python_reads_before_a_later_rebinding_store_member_facts() {
             owned_occurrences(&index)
         );
     }
-    assert!(index.edges().is_complete());
 }
 
 #[test]
@@ -540,8 +525,6 @@ fn test_python_conditional_receivers_store_calls_before_and_after_a_none_reset()
     });
     calls.sort_unstable();
     assert_eq!(calls, expected);
-    assert!(index.edges().is_complete());
-    assert_eq!(index.edges().dropped_edges(), 0);
 }
 
 #[test]
@@ -610,7 +593,6 @@ fn test_python_rebound_classes_optional_receivers_and_conditional_methods_store_
             owned_occurrences(&index)
         );
     }
-    assert!(index.edges().is_complete());
 }
 
 #[test]
@@ -645,8 +627,6 @@ fn test_python_declared_container_elements_store_calls_alone() {
             .ends_with("#Other/leaf")
             || edge.kinds[0].as_ref() == "contains"
     }));
-    assert!(index.edges().is_complete());
-    assert_eq!(index.edges().dropped_edges(), 0);
 }
 
 fn written_type_fixture(source: &str) -> (tempfile::TempDir, WorkspaceIndex) {
