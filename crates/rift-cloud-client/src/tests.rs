@@ -48,6 +48,7 @@ mod documentation;
 mod exact_runtime;
 mod pages;
 mod pattern;
+mod search_response;
 mod sources;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -64,6 +65,7 @@ use tokio::{net::TcpListener, sync::Mutex as AsyncMutex, task::JoinHandle};
 #[derive(Clone)]
 enum FixtureMode {
     Catalog(serde_json::Value),
+    SearchRefusal(serde_json::Value, Option<&'static str>),
     Capabilities,
     CapabilitiesDelay(Duration),
     Redirect,
@@ -270,6 +272,17 @@ async fn fixture_handler(
         operation_response(&mode, &path, query.as_deref(), request_number, &body).await
     } else {
         match &state.mode {
+            FixtureMode::SearchRefusal(value, media) => {
+                let mut response = json_response(value, None);
+                *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                response.headers_mut().remove(header::CONTENT_TYPE);
+                if let Some(media) = media {
+                    response
+                        .headers_mut()
+                        .insert(header::CONTENT_TYPE, HeaderValue::from_static(media));
+                }
+                response
+            }
             FixtureMode::Catalog(value) => json_response(value, Some("max-age=60")),
             FixtureMode::Capabilities | FixtureMode::CapabilitiesDelay(_) => {
                 if let FixtureMode::CapabilitiesDelay(delay) = &state.mode {

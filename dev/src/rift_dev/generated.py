@@ -75,6 +75,37 @@ def write_client(destination: Path) -> None:
         + "pub type RegistryFilter = rift_protocol::identity::RegistryFilter;"
         + source[end:]
     )
+    # The generated search operation returns the same typed refusal as local reads.
+    unavailable = source.index("pub enum SearchUnavailable {")
+    start = source.rindex("#[derive(", 0, unavailable)
+    end = source.index("\n}", source.index("impl SearchUnavailable {", unavailable)) + 2
+    source = (
+        source[:start]
+        + "pub use rift_protocol::search_read::SearchUnavailable;"
+        + source[end:]
+    )
+    start = source.index(
+        "/// Presence or absence cannot be established in the requested selection."
+    )
+    end = (
+        source.index("\n}", source.index("pub struct SearchUnavailableObject {", start))
+        + 2
+    )
+    source = source[:start] + source[end:]
+    # oas3-gen 0.28 tests both JSON media types with contains("json"), so the
+    # problem branch otherwise consumes a typed search refusal.
+    start = source.index("impl SearchPackagesRequest {")
+    end = source.index("/// Response types for searchPackages", start)
+    operation = source[start:end]
+    operation = operation.replace('.unwrap_or("application/json")', '.unwrap_or("")')
+    for media in ("application/problem+json", "application/json"):
+        operation = operation.replace(
+            'content_type_str.contains("json")',
+            "content_type_str.split(';').next().is_some_and(|media| "
+            f'media.trim().eq_ignore_ascii_case("{media}"))',
+            1,
+        )
+    source = source[:start] + operation + source[end:]
     # Requests reuse the authored context model and its owner validation.
     context = source.index("pub struct ReadContext {")
     start = source.rindex("#[serde_with::skip_serializing_none]", 0, context)

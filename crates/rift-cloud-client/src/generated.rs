@@ -3251,22 +3251,7 @@ pub struct EdgeInclude {
     pub source: Option<bool>,
 }
 /// The captured selection cannot serve this search or pattern request.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(untagged)]
-pub enum SearchUnavailable {
-    /// Presence or absence cannot be established in the requested selection.
-    #[default]
-    Object(SearchUnavailableObject),
-}
-impl SearchUnavailable {
-    /// Presence or absence cannot be established in the requested selection.
-    pub fn object(reason: SymbolUnavailableReason) -> Self {
-        Self::Object(SearchUnavailableObject {
-            reason,
-            ..Default::default()
-        })
-    }
-}
+pub use rift_protocol::search_read::SearchUnavailable;
 /// The immutable serving view and the expiry promised by its namespace.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
@@ -4302,8 +4287,8 @@ impl SearchPackagesRequest {
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
-                .unwrap_or("application/json");
-            if content_type_str.contains("json") {
+                .unwrap_or("");
+            if content_type_str.split(';').next().is_some_and(|media| media.trim().eq_ignore_ascii_case("application/problem+json")) {
                 let data = oas3_gen_support::Diagnostics::<
                     ProblemDetails,
                 >::json_with_diagnostics(req)
@@ -4312,7 +4297,7 @@ impl SearchPackagesRequest {
                     SearchPackagesResponse::ServiceUnavailableProblemDetails(data),
                 );
             }
-            if content_type_str.contains("json") {
+            if content_type_str.split(';').next().is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json")) {
                 let data = oas3_gen_support::Diagnostics::<
                     SearchUnavailable,
                 >::json_with_diagnostics(req)
@@ -5230,19 +5215,7 @@ pub struct SymbolEdgesResultObject2 {
     /// The requested page and the size of its complete result set.
     pub pagination: Pagination,
 }
-/// Presence or absence cannot be established in the requested selection.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-#[serde(deny_unknown_fields, default)]
-pub struct SearchUnavailableObject {
-    #[default("unavailable".to_string())]
-    pub outcome: String,
-    /// Why an exact selection cannot establish presence or definite absence.
-    pub reason: SymbolUnavailableReason,
-    /// The immutable serving view and the expiry promised by its namespace.
-    pub view: Option<CapturedView>,
-    /// Details and partial-read warnings.
-    pub warnings: Option<Vec<ReadWarning>>,
-}
+
 /// Stable warning code.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum WarningCode {
