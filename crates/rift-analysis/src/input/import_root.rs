@@ -6,14 +6,6 @@ use rift_protocol::{identity::SymbolNamespace, index::python_identifier_is_valid
 
 use super::PackageSource;
 
-/// Maximum retained import roots and module entries for one selected artifact.
-///
-/// [`PACKAGE_IMPORT_BYTES_MAX`] leaves 16 bytes for each entry, so it bounds a package of
-/// longer names first. Module placement compares each source path with every entry.
-pub const PACKAGE_IMPORT_ENTRIES_MAX: usize = 4_096;
-/// Maximum aggregate UTF-8 bytes in retained import roots and module names.
-pub const PACKAGE_IMPORT_BYTES_MAX: usize = 65_536;
-
 /// Runtime names accepted for a selected Python standard library.
 const PYTHON_RUNTIME_NAMES: [&str; 2] = ["python", "cpython"];
 
@@ -51,12 +43,12 @@ pub struct PackageImportRoot {
 }
 
 impl PackageImportRoot {
-    /// Validates a bounded, unique module set and its original source prefix.
+    /// Validates a unique module set and its original source prefix.
     ///
     /// # Errors
     ///
     /// Returns an identity error for empty or invalid modules, duplicate modules, or an empty
-    /// explicit prefix, and a limit error that names an exceeded count or byte bound.
+    /// explicit prefix.
     pub fn new(
         prefix: Option<ProjectPath>,
         modules: Vec<String>,
@@ -70,16 +62,11 @@ impl PackageImportRoot {
         {
             return invalid();
         }
-        within_entries(modules.len())?;
-        let mut bytes = prefix.as_ref().map_or(0, |path| path.as_str().len());
-        for module in &modules {
-            bytes = bytes
-                .checked_add(module.len())
-                .ok_or_else(|| errors::analysis::package_input_identity_invalid().error())?;
-            within_bytes(bytes)?;
-            if !module.split('.').all(python_identifier_is_valid) {
-                return invalid();
-            }
+        if !modules
+            .iter()
+            .all(|module| module.split('.').all(python_identifier_is_valid))
+        {
+            return invalid();
         }
         let unique = modules.iter().collect::<BTreeSet<_>>();
         if unique.len() != modules.len() {
@@ -118,8 +105,6 @@ impl PackageImportRoot {
         root.py_module_count = root.modules.len();
         root.modules.extend(packages.modules);
         root.origin = PackageImportRootOrigin::Setuptools;
-        within_entries(root.modules.len())?;
-        within_bytes(root.bytes())?;
         Ok(root)
     }
 
@@ -158,7 +143,7 @@ impl PackageImportRoot {
     ///
     /// # Errors
     /// Returns the existing identity refusal for a different runtime, invalid version, or empty
-    /// explicit prefix, and a limit error that names an exceeded byte bound.
+    /// explicit prefix.
     pub fn runtime(owner: SymbolNamespace, prefix: Option<ProjectPath>) -> Result<Self, RiftError> {
         owner.validate().map_err(|source| {
             errors::analysis::package_input_identity_invalid()
@@ -170,15 +155,13 @@ impl PackageImportRoot {
         {
             return invalid();
         }
-        let root = Self {
+        Ok(Self {
             prefix,
             modules: Vec::new(),
             py_module_count: 0,
             origin: PackageImportRootOrigin::Runtime,
             runtime: Some(owner),
-        };
-        within_bytes(root.bytes())?;
-        Ok(root)
+        })
     }
 
     /// Original artifact-relative prefix, or the artifact root.
@@ -198,31 +181,9 @@ impl PackageImportRoot {
     pub const fn origin(&self) -> PackageImportRootOrigin {
         self.origin
     }
-
-    pub(super) fn bytes(&self) -> usize {
-        self.prefix.as_ref().map_or(0, |path| path.as_str().len())
-            + self.modules.iter().map(String::len).sum::<usize>()
-            + self.runtime.as_ref().map_or(0, |owner| match owner {
-                SymbolNamespace::Runtime { runtime } => runtime.len(),
-                _ => 0,
-            })
-    }
 }
 
 pub(crate) fn validate_roots(roots: &[PackageImportRoot]) -> Result<(), RiftError> {
-    within_entries(roots.len())?;
-    let mut modules = 0_usize;
-    let mut bytes = 0_usize;
-    for root in roots {
-        modules = modules
-            .checked_add(root.modules.len())
-            .ok_or_else(|| errors::analysis::package_input_identity_invalid().error())?;
-        bytes = bytes
-            .checked_add(root.bytes())
-            .ok_or_else(|| errors::analysis::package_input_identity_invalid().error())?;
-        within_entries(modules)?;
-        within_bytes(bytes)?;
-    }
     let mut prefixes = BTreeSet::new();
     for root in roots {
         if !prefixes.insert(root.prefix.as_ref()) {
@@ -230,33 +191,6 @@ pub(crate) fn validate_roots(roots: &[PackageImportRoot]) -> Result<(), RiftErro
         }
     }
     Ok(())
-}
-
-fn within_entries(observed: usize) -> Result<(), RiftError> {
-    within(
-        "package_import_entries_max",
-        observed,
-        PACKAGE_IMPORT_ENTRIES_MAX,
-    )
-}
-
-fn within_bytes(observed: usize) -> Result<(), RiftError> {
-    within(
-        "package_import_bytes_max",
-        observed,
-        PACKAGE_IMPORT_BYTES_MAX,
-    )
-}
-
-fn within(field: &str, observed: usize, bound: usize) -> Result<(), RiftError> {
-    if observed <= bound {
-        return Ok(());
-    }
-    errors::analysis::package_input_import_limit_exceeded()
-        .field(field)
-        .bound(bound as u64)
-        .observed(observed as u64)
-        .fail()
 }
 
 fn invalid<T>() -> Result<T, RiftError> {

@@ -143,13 +143,7 @@ fn collect_source_facts(
     let extracted = extract_sources(previous, sources.sources(), attached);
     for (input, extracted) in sources.sources().iter().zip(extracted) {
         let (key, facts) = extracted?;
-        if merge_source(input, &mut output, &facts)
-            && cache
-                .warning_count
-                .checked_add(facts.warnings.len())
-                .is_some_and(|count| count <= sources.limits().warnings_max as usize)
-        {
-            cache.warning_count += facts.warnings.len();
+        if merge_source(input, &mut output, &facts) {
             let prepared = input
                 .prepared(PREPARED_PARTITIONS_BYTES_MAX.saturating_sub(cache.prepared_bytes))
                 .map(|(prepared, bytes)| {
@@ -320,7 +314,6 @@ impl CollectedBlock {
 pub(super) struct ExtractionCache {
     pub(super) sources:
         BTreeMap<rift_protocol::documentation::DocumentationContentIdentity, CachedSource>,
-    warning_count: usize,
     prepared_bytes: usize,
 }
 
@@ -1250,9 +1243,6 @@ fn warn<B>(
             && warning.kind == kind
     }) {
         existing.count = existing.count.saturating_add(count);
-        return;
-    }
-    if output.warnings.len() >= output.limits.warnings_max as usize {
         return;
     }
     output.warnings.push(DocumentationWarning {

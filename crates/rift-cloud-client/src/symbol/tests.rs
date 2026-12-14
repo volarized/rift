@@ -294,7 +294,7 @@ fn documented_result() -> Value {
         json!({"source": {"kind": "package", "unit": "rift://source/cargo/tokio/~/README.md"}});
     let mut result = serde_json::to_value(found(vec![declaration(18)])).expect("found");
     result["documentation"] = json!({
-        "documentation_revision": "0123abcd", "truncated": false,
+        "documentation_revision": "0123abcd",
         "references": [{
             "reference": {"identity": "5".repeat(64), "block": "1".repeat(64),
                 "target": ID, "range": {"start": 1, "end": 7},

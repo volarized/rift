@@ -633,8 +633,8 @@ For example, a guide containing the inline code `Compass` can contribute context
 `symbols` with that symbol's established `fqdn`. Documentation is selected by default.
 The reference resolves when the selected declaration set establishes one exact target.
 Ambiguous names remain unresolved.
-The read returns at most 32 references per symbol and 16 KiB of documentation excerpts across the
-page. The server logs missing bytes and reached bounds.
+The read returns every reference to the symbol with its whole excerpt. The server logs missing
+bytes.
 
 A package's documentation comes from the global index. Global documentation requests use the
 package REST client only after the service advertises the corresponding feature. Workspace

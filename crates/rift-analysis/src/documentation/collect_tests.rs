@@ -692,30 +692,19 @@ fn aggregate_block_limit_omits_source_and_keeps_later_source() {
 }
 
 #[test]
-fn context_shares_excerpt_budget_and_reports_utf8_cut_and_missing_source() {
+fn context_returns_whole_excerpts_and_reports_missing_source() {
     let text = "αβγδ `Compass`.\n";
     let (collection, symbol) = compass_collection(text);
-    let mut bytes_left = 7;
-    let first =
-        documentation_context_with_budget(&collection, &symbol, |_| Some(text), &mut bytes_left);
-    assert_eq!(first.references[0].excerpt.as_deref(), Some("αβγ"));
-    assert_eq!(bytes_left, 1);
-    assert!(first.truncated);
-    assert_eq!(
-        first.warnings[0].kind,
-        DocumentationWarningKind::LimitExceeded
-    );
-    let second =
-        documentation_context_with_budget(&collection, &symbol, |_| Some(text), &mut bytes_left);
-    assert!(second.references[0].excerpt.is_none());
+    let whole = documentation_context(&collection, &symbol, |_| Some(text));
+    assert_eq!(whole.references[0].excerpt.as_deref(), Some(text));
+    assert!(whole.warnings.is_empty());
     let missing = documentation_context(&collection, &symbol, |_| None);
     assert_eq!(missing.references.len(), 1);
     assert_eq!(
         missing.warnings[0].kind,
         DocumentationWarningKind::SourceUnavailable
     );
-    validate_documentation_context(&first, &symbol).expect("valid bounded context");
-    validate_documentation_context(&second, &symbol).expect("valid context without excerpt");
+    validate_documentation_context(&whole, &symbol).expect("valid context");
     validate_documentation_context(&missing, &symbol).expect("valid missing-source context");
 }
 
@@ -786,23 +775,14 @@ fn attached_comment_without_matching_syntax_is_omitted_with_warning() {
 }
 
 #[test]
-fn context_reference_bound_returns_deterministic_prefix_and_warning() {
-    let text = "`Compass`\n\n".repeat(DOCUMENTATION_SYMBOL_REFERENCES_MAX as usize + 1);
+fn context_returns_every_reference_in_order() {
+    let text = "`Compass`\n\n".repeat(100);
     let (collection, symbol) = compass_collection(&text);
     let context = documentation_context(&collection, &symbol, |_| Some(&text));
-    assert_eq!(
-        context.references.len(),
-        DOCUMENTATION_SYMBOL_REFERENCES_MAX as usize
-    );
-    assert!(context.truncated);
-    assert_eq!(context.warnings.len(), 1);
-    assert_eq!(
-        context.warnings[0].kind,
-        DocumentationWarningKind::LimitExceeded
-    );
+    assert_eq!(context.references.len(), 100);
+    assert!(context.warnings.is_empty());
     let expected: Vec<_> = collection
         .references_to(&symbol)
-        .take(DOCUMENTATION_SYMBOL_REFERENCES_MAX as usize)
         .map(|reference| &reference.identity)
         .collect();
     let observed: Vec<_> = context
@@ -811,7 +791,7 @@ fn context_reference_bound_returns_deterministic_prefix_and_warning() {
         .map(|hit| &hit.reference.identity)
         .collect();
     assert_eq!(observed, expected);
-    validate_documentation_context(&context, &symbol).expect("valid bounded reference context");
+    validate_documentation_context(&context, &symbol).expect("valid reference context");
     let subset = DocumentationCollection::from_candidate_blocks(
         collection.index().documentation_revision.clone(),
         collection.index().sources.clone(),

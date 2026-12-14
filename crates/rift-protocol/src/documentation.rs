@@ -51,12 +51,6 @@ pub const DOCUMENTATION_HEADING_DEPTH_CEILING: u32 = 65_536;
 pub const DOCUMENTATION_TEXT_BYTES_MAX: u32 = 4_096;
 /// Supported bytes one authored documentation spelling retains.
 pub const DOCUMENTATION_TEXT_BYTES_CEILING: u32 = 1 << 20;
-/// Warnings one collection retains.
-pub const DOCUMENTATION_WARNINGS_MAX: u32 = 256;
-/// Supported warnings one documentation collection retains.
-pub const DOCUMENTATION_WARNINGS_CEILING: u32 = 65_536;
-/// References one symbol read retains.
-pub const DOCUMENTATION_SYMBOL_REFERENCES_MAX: u32 = 32;
 /// Bytes one documentation excerpt retains.
 pub const DOCUMENTATION_EXCERPT_BYTES_MAX: u32 = 16 << 10;
 /// License files one selected source may name.
@@ -534,20 +528,17 @@ pub struct DocumentationReferenceHit {
     pub excerpt: Option<String>,
 }
 
-/// Bounded documentation context requested for one exact declaration.
+/// Documentation context requested for one exact declaration.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationContext {
     /// Documentation revision used for the reverse reference lookup.
     pub documentation_revision: Digest,
-    /// References ordered by evidence, source, block range, and identity.
-    #[schemars(length(max = 32))]
+    /// Every reference to the declaration, ordered by evidence, source, block range, and
+    /// identity.
     pub references: Vec<DocumentationReferenceHit>,
-    /// Whether the reference count or total excerpt bytes reached its bound.
-    pub truncated: bool,
     /// Incomplete source conditions for requested excerpts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = 65_536))]
     pub warnings: Vec<DocumentationWarning>,
 }
 
@@ -593,9 +584,6 @@ pub struct DocumentationConfiguration {
     /// Heading levels one documentation block retains.
     #[schemars(range(min = 1, max = 65_536))]
     pub max_heading_depth: u32,
-    /// Warnings one documentation collection retains.
-    #[schemars(range(min = 1, max = 65_536))]
-    pub max_warnings: u32,
     /// Syntax syntax elements one documentation parser accepts.
     #[schemars(range(min = 1, max = 100_000_000))]
     pub max_syntax_elements: u32,
@@ -626,7 +614,6 @@ impl Default for DocumentationConfiguration {
             max_references: DOCUMENTATION_REFERENCES_MAX,
             max_text: ByteSize::from_bytes(u64::from(DOCUMENTATION_TEXT_BYTES_MAX)),
             max_heading_depth: DOCUMENTATION_HEADING_DEPTH_MAX,
-            max_warnings: DOCUMENTATION_WARNINGS_MAX,
             max_syntax_elements: u32::try_from(crate::configuration::SYNTAX_ELEMENTS_DEFAULT)
                 .expect("syntax element default fits u32"),
             max_depth: u32::try_from(crate::configuration::SYNTAX_DEPTH_DEFAULT)
@@ -693,12 +680,6 @@ impl DocumentationConfiguration {
                 u64::from(self.max_heading_depth),
                 1,
                 u64::from(DOCUMENTATION_HEADING_DEPTH_CEILING),
-            ),
-            (
-                "documentation.max_warnings",
-                u64::from(self.max_warnings),
-                1,
-                u64::from(DOCUMENTATION_WARNINGS_CEILING),
             ),
             (
                 "documentation.max_syntax_elements",

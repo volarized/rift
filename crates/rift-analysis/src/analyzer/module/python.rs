@@ -488,9 +488,6 @@ fn captured_root(
             continue;
         }
         modules.insert(module.to_owned());
-        if modules.len() > crate::PACKAGE_IMPORT_ENTRIES_MAX {
-            return None;
-        }
     }
     PackageImportRoot::new(
         (!root.as_str().is_empty()).then_some(root),
@@ -543,27 +540,12 @@ pub(super) fn import_roots(input: &ModulePlacementInput<'_>) -> Vec<PackageImpor
     let Some(paths) = input.build_paths() else {
         return Vec::new();
     };
-    let mut roots = Vec::new();
-    let mut modules = 0_usize;
-    let mut bytes = 0_usize;
-    for metadata in input.files().iter().chain(input.context_sources()) {
-        let Some(root) = captured_root(*metadata, input.files(), input.syntax(), paths) else {
-            continue;
-        };
-        modules = modules.saturating_add(root.modules().len());
-        bytes = bytes.saturating_add(root.prefix().map_or(0, |path| path.as_str().len()));
-        for module in root.modules() {
-            bytes = bytes.saturating_add(module.len());
-        }
-        if roots.len() >= crate::PACKAGE_IMPORT_ENTRIES_MAX
-            || modules > crate::PACKAGE_IMPORT_ENTRIES_MAX
-            || bytes > crate::PACKAGE_IMPORT_BYTES_MAX
-        {
-            return Vec::new();
-        }
-        roots.push(root);
-    }
-    roots
+    input
+        .files()
+        .iter()
+        .chain(input.context_sources())
+        .filter_map(|metadata| captured_root(*metadata, input.files(), input.syntax(), paths))
+        .collect()
 }
 
 #[cfg(test)]

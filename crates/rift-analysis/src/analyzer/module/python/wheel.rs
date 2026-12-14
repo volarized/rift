@@ -42,10 +42,7 @@ pub(in crate::analyzer::module) fn stub_wheel_root(
             .filter(|name| !name.is_empty())
         {
             let logical = physical.strip_suffix(STUB_SUFFIX)?;
-            if !python_identifier_is_valid(logical)
-                || !roots.insert(logical)
-                || roots.len() > crate::PACKAGE_IMPORT_ENTRIES_MAX
-            {
+            if !python_identifier_is_valid(logical) || !roots.insert(logical) {
                 return None;
             }
         }

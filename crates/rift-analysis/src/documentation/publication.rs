@@ -7,11 +7,10 @@ use rift_protocol::documentation::DocumentationStage;
 use rift_protocol::documentation::{
     DOCUMENTATION_BLOCKS_CEILING, DOCUMENTATION_HEADING_DEPTH_CEILING,
     DOCUMENTATION_REFERENCES_CEILING, DOCUMENTATION_SOURCES_CEILING,
-    DOCUMENTATION_TEXT_BYTES_CEILING, DOCUMENTATION_TOTAL_BYTES_CEILING,
-    DOCUMENTATION_WARNINGS_CEILING, DocumentationBlock, DocumentationBlockKind,
-    DocumentationContentIdentity, DocumentationDigest, DocumentationIndex, DocumentationLink,
-    DocumentationLinkResolution, DocumentationReference, DocumentationSource, DocumentationTarget,
-    DocumentationWarning, DocumentationWarningKind,
+    DOCUMENTATION_TEXT_BYTES_CEILING, DOCUMENTATION_TOTAL_BYTES_CEILING, DocumentationBlock,
+    DocumentationBlockKind, DocumentationContentIdentity, DocumentationDigest, DocumentationIndex,
+    DocumentationLink, DocumentationLinkResolution, DocumentationReference, DocumentationSource,
+    DocumentationTarget, DocumentationWarning, DocumentationWarningKind,
 };
 use rift_protocol::read::{Digest, SymbolFqdn, TextRange};
 
@@ -38,30 +37,24 @@ pub fn validate_documentation_hit(
     validate_block(&hit.block, &hit.source, None)
 }
 
-/// Validates exact-symbol context, source facts, reference ordering, and total excerpt bytes.
+/// Validates exact-symbol context, source facts, reference ordering, and excerpt ranges.
 ///
 /// # Errors
 ///
-/// Refuses mismatched references, revisions, duplicate identities, and output bounds.
+/// Refuses mismatched references, revisions, duplicate identities, and excerpts longer than
+/// their block.
 pub fn validate_documentation_context(
     context: &rift_protocol::documentation::DocumentationContext,
     symbol: &SymbolFqdn,
 ) -> Result<(), RiftError> {
-    use rift_protocol::documentation::{
-        DOCUMENTATION_EXCERPT_BYTES_MAX, DOCUMENTATION_SYMBOL_REFERENCES_MAX,
-    };
-    if !is_revision_digest(&context.documentation_revision)
-        || context.references.len() > DOCUMENTATION_SYMBOL_REFERENCES_MAX as usize
-        || context.warnings.len() > DOCUMENTATION_WARNINGS_CEILING as usize
-    {
-        return errors::analysis::documentation_limit_exceeded()
+    if !is_revision_digest(&context.documentation_revision) {
+        return errors::analysis::documentation_identity_invalid()
             .field("documentation")
             .fail();
     }
     let mut identities = BTreeSet::new();
     let mut sources = BTreeMap::new();
     let mut previous = None;
-    let mut excerpt_bytes = 0_usize;
     for hit in &context.references {
         validate_documentation_hit(&hit.documentation)?;
         let reference = &hit.reference;
@@ -101,21 +94,12 @@ pub fn validate_documentation_context(
         }
         previous = Some(order);
         let bytes = hit.excerpt.as_ref().map_or(0, String::len);
-        excerpt_bytes = excerpt_bytes
-            .checked_add(bytes)
-            .filter(|total| *total <= DOCUMENTATION_EXCERPT_BYTES_MAX as usize)
-            .ok_or_else(|| {
-                errors::analysis::documentation_limit_exceeded()
-                    .field("excerpt")
-                    .error()
-            })?;
         if bytes as u64 > block.range.end - block.range.start {
             return errors::analysis::documentation_range_invalid()
                 .field("excerpt")
                 .fail();
         }
     }
-    // A bounded read may warn about the first reference outside its returned prefix.
     validate_warnings(&context.warnings, &sources, false)
 }
 
@@ -398,8 +382,7 @@ impl DocumentationCollection {
                     .field("sources")
                     .error()
             })?;
-        let warning_slots = (limits.warnings_max as usize).saturating_sub(index.warnings.len());
-        for (source, kind) in omissions.into_iter().take(warning_slots) {
+        for (source, kind) in omissions {
             index.warnings.push(DocumentationWarning {
                 source,
                 stage: DocumentationStage::Source,
@@ -692,11 +675,6 @@ fn validate_counts(
             limits.map_or(DOCUMENTATION_REFERENCES_CEILING, |limits| {
                 limits.references_max
             }),
-        ),
-        (
-            "warnings",
-            index.warnings.len(),
-            limits.map_or(DOCUMENTATION_WARNINGS_CEILING, |limits| limits.warnings_max),
         ),
     ];
     if let Some((field, _, _)) = counts
@@ -1186,46 +1164,26 @@ mod tests {
     }
 
     #[test]
-    fn context_refuses_invalid_revision_symbol_and_reference_count() {
+    fn context_refuses_invalid_revision_and_returns_whole_excerpts() {
         assert!(SymbolFqdn::parse("invalid").is_err());
         let (collection, symbol) = reference_collection("Thing Thing");
         let context = crate::documentation::documentation_context(&collection, &symbol, |_| None);
-        let mut bad_revision = context.clone();
+        let mut bad_revision = context;
         bad_revision.documentation_revision = Digest("invalid".to_owned());
-        let mut too_many = context.clone();
-        too_many.references =
-            vec![
-                context.references[0].clone();
-                rift_protocol::documentation::DOCUMENTATION_SYMBOL_REFERENCES_MAX as usize + 1
-            ];
-        for (refused, target) in [(&bad_revision, &symbol), (&too_many, &symbol)] {
-            let error = super::validate_documentation_context(refused, target)
-                .expect_err("invalid context bounds");
-            assert_refusal(
-                &error,
-                DocumentationViolation::LimitExceeded,
-                "documentation",
-            );
-        }
-    }
-
-    #[test]
-    fn context_accepts_exact_excerpt_budget_and_refuses_one_more_byte() {
-        let text =
-            "x".repeat(rift_protocol::documentation::DOCUMENTATION_EXCERPT_BYTES_MAX as usize);
+        let error = super::validate_documentation_context(&bad_revision, &symbol)
+            .expect_err("invalid revision");
+        assert_refusal(&error, DocumentationViolation::Identity, "documentation");
+        let text = "x".repeat(100_000);
         let (collection, symbol) = reference_collection(&text);
-        let mut context =
+        let context =
             crate::documentation::documentation_context(&collection, &symbol, |_| Some(&text));
-        assert_eq!(
-            context.references[0].excerpt.as_deref(),
-            Some(text.as_str())
+        assert!(
+            context
+                .references
+                .iter()
+                .all(|hit| hit.excerpt.as_deref() == Some(text.as_str()))
         );
-        assert!(context.references[1].excerpt.is_none());
-        super::validate_documentation_context(&context, &symbol).expect("exact excerpt budget");
-        context.references[1].excerpt = Some("x".to_owned());
-        let error = super::validate_documentation_context(&context, &symbol)
-            .expect_err("total excerpt budget exceeded");
-        assert_refusal(&error, DocumentationViolation::LimitExceeded, "excerpt");
+        super::validate_documentation_context(&context, &symbol).expect("whole excerpts");
     }
 
     #[cfg(feature = "collector")]
@@ -1751,19 +1709,6 @@ mod tests {
     fn candidate_count_coverage_and_source_order_refusals_are_explicit() {
         let source_record = source("README.md", "hello world");
         let base = index(vec![source_record.clone()]);
-
-        let mut over_count = base.clone();
-        over_count.warnings =
-            vec![
-                rift_protocol::documentation::DocumentationWarning {
-                    source: source_record.identity.clone(),
-                    stage: rift_protocol::documentation::DocumentationStage::Extract,
-                    kind: rift_protocol::documentation::DocumentationWarningKind::OmittedRange,
-                    count: 1,
-                };
-                rift_protocol::documentation::DOCUMENTATION_WARNINGS_CEILING as usize + 1
-            ];
-        refused_field(over_count, "warnings");
 
         let mut bad_coverage = base;
         bad_coverage.coverage.selected += 1;

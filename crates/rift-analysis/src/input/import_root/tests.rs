@@ -3,10 +3,7 @@ use rift_protocol::identity::SourceDigest;
 use rift_protocol::index::PackageArtifact;
 use rift_protocol::read::{Language, PackageIdentity};
 
-use super::{
-    PACKAGE_IMPORT_BYTES_MAX, PACKAGE_IMPORT_ENTRIES_MAX, PackageImportRoot,
-    PackageImportRootOrigin, validate_roots,
-};
+use super::{PackageImportRoot, PackageImportRootOrigin, validate_roots};
 use crate::{ExactPackageInput, ExactPackageLimits, PackageSource};
 
 fn root(prefix: Option<&str>, modules: &[&str]) -> PackageImportRoot {
@@ -102,111 +99,36 @@ fn module_grammar_and_unique_prefixes_are_validated() {
 }
 
 #[test]
-fn module_and_root_counts_stop_at_the_aggregate_bound() {
-    let modules = (0..PACKAGE_IMPORT_ENTRIES_MAX)
+fn every_module_and_root_is_retained() {
+    let modules = (0..10_000)
         .map(|index| format!("m{index}"))
-        .collect::<Vec<_>>();
-    let exact = PackageImportRoot::new(None, modules.clone(), PackageImportRootOrigin::Wheel)
-        .expect("module entries at the bound");
-    assert!(validate_roots(std::slice::from_ref(&exact)).is_ok());
-    let mut overflow = modules;
-    overflow.push("extra".to_owned());
-    assert!(PackageImportRoot::new(None, overflow, PackageImportRootOrigin::Wheel).is_err());
-    assert!(validate_roots(&[exact, root(Some("src"), &["extra"])]).is_err());
-    let mut roots = (0..PACKAGE_IMPORT_ENTRIES_MAX)
-        .map(|index| root(Some(&format!("root{index}")), &["module"]))
-        .collect::<Vec<_>>();
-    assert!(validate_roots(&roots).is_ok());
-    roots.push(root(Some("overflow"), &["module"]));
-    assert!(validate_roots(&roots).is_err());
-}
-
-#[test]
-fn import_limits_name_the_observed_quantity_and_its_bound() {
-    let modules = (0..1_000)
-        .map(|index| format!("module_{index}"))
         .collect::<Vec<_>>();
     let wheel = PackageImportRoot::new(None, modules, PackageImportRootOrigin::Wheel)
-        .expect("a wheel with 1,000 top-level modules");
-    assert!(validate_roots(std::slice::from_ref(&wheel)).is_ok());
-
-    let refused = |error: &rift_error::RiftError, field: &str, bound: usize| {
-        assert_eq!(
-            error.slug().as_str(),
-            "rift.analysis.package_input_import_limit_exceeded"
-        );
-        let message = error.to_string();
-        for part in [field.to_owned(), bound.to_string(), (bound + 1).to_string()] {
-            assert!(message.contains(&part), "{message}");
-        }
-    };
-    let field = "package_import_entries_max";
-    let entries = (0..=PACKAGE_IMPORT_ENTRIES_MAX)
-        .map(|index| format!("m{index}"))
-        .collect::<Vec<_>>();
-    let error = PackageImportRoot::new(None, entries.clone(), PackageImportRootOrigin::Wheel)
-        .expect_err("one module over the bound");
-    refused(&error, field, PACKAGE_IMPORT_ENTRIES_MAX);
-    let exact = PackageImportRoot::new(
-        None,
-        entries[..PACKAGE_IMPORT_ENTRIES_MAX].to_vec(),
-        PackageImportRootOrigin::Wheel,
-    )
-    .expect("modules at the bound");
-    let error = validate_roots(&[exact, root(Some("src"), &["extra"])])
-        .expect_err("one aggregate module over the bound");
-    refused(&error, field, PACKAGE_IMPORT_ENTRIES_MAX);
-    let error = PackageImportRoot::new(
-        None,
-        vec!["x".repeat(PACKAGE_IMPORT_BYTES_MAX + 1)],
-        PackageImportRootOrigin::Wheel,
-    )
-    .expect_err("one byte over the bound");
-    refused(&error, "package_import_bytes_max", PACKAGE_IMPORT_BYTES_MAX);
-}
-
-#[test]
-fn aggregate_bytes_are_checked_before_retaining_roots() {
-    let exact = PackageImportRoot::new(
-        None,
-        vec!["x".repeat(PACKAGE_IMPORT_BYTES_MAX)],
+        .expect("a wheel with 10,000 top-level modules");
+    assert_eq!(wheel.modules().len(), 10_000);
+    let long = PackageImportRoot::new(
+        Some(ProjectPath::new("src").expect("prefix")),
+        vec!["x".repeat(100_000)],
         PackageImportRootOrigin::PyModules,
     )
-    .expect("exact byte bound");
-    assert_eq!(exact.bytes(), PACKAGE_IMPORT_BYTES_MAX);
-    assert!(validate_roots(std::slice::from_ref(&exact)).is_ok());
-    assert!(validate_roots(&[exact, root(Some("src"), &["a"])]).is_err());
-    assert!(
-        PackageImportRoot::new(
-            None,
-            vec!["x".repeat(PACKAGE_IMPORT_BYTES_MAX + 1)],
-            PackageImportRootOrigin::PyModules,
-        )
-        .is_err()
-    );
+    .expect("a long module name");
+    let mut roots = (0..10_000)
+        .map(|index| root(Some(&format!("root{index}")), &["module"]))
+        .collect::<Vec<_>>();
+    roots.extend([wheel, long]);
+    assert!(validate_roots(&roots).is_ok());
 }
 
 #[test]
-fn setuptools_lists_share_one_bounded_root() {
-    let modules = (0..PACKAGE_IMPORT_ENTRIES_MAX - 1)
+fn setuptools_lists_share_one_root() {
+    let modules = (0..10_000)
         .map(|index| format!("module_{index}"))
         .collect::<Vec<_>>();
-    let exact = PackageImportRoot::setuptools(None, modules.clone(), vec!["sample".to_owned()])
-        .expect("combined entry bound");
-    assert!(validate_roots(std::slice::from_ref(&exact)).is_ok());
-    assert_eq!(exact.modules().len(), PACKAGE_IMPORT_ENTRIES_MAX);
-    assert!(
+    let combined =
         PackageImportRoot::setuptools(None, modules, vec!["sample".to_owned(), "other".to_owned()])
-            .is_err()
-    );
-    assert!(
-        PackageImportRoot::setuptools(
-            None,
-            vec!["x".repeat(PACKAGE_IMPORT_BYTES_MAX)],
-            vec!["sample".to_owned()]
-        )
-        .is_err()
-    );
+            .expect("every module and package");
+    assert!(validate_roots(std::slice::from_ref(&combined)).is_ok());
+    assert_eq!(combined.modules().len(), 10_002);
     for package in ["sample", "sample.sub"] {
         assert!(
             PackageImportRoot::setuptools(

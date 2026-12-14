@@ -14,7 +14,6 @@ use rift_syntax::{
     StaticMemberCallback,
 };
 
-use super::javascript_members::DECLARED_TYPE_DEPTH_MAX;
 use super::{File, Index, StaticOccurrence, StaticResolution, Target, Work};
 
 /// One entry of a declared return type: the member of an inline object type, or none for
@@ -441,15 +440,16 @@ impl<'source> Index<'source> {
         self.javascript_named_function_type(file, annotation, work)
     }
 
-    /// The function type a named type writes, through at most
-    /// `DECLARED_TYPE_DEPTH_MAX` aliases.
+    /// The function type a named type writes, through its aliases. An alias cycle writes
+    /// none.
     fn javascript_named_function_type<'index>(
         &'index self,
         mut file: &'index File<'source>,
         mut annotation: ByteRange,
         work: &mut Work,
     ) -> Option<(&'index File<'source>, ByteRange)> {
-        for _ in 0..DECLARED_TYPE_DEPTH_MAX {
+        let mut visited = BTreeSet::new();
+        while visited.insert((file.document.path.as_str(), annotation)) {
             if !work.charge() {
                 return None;
             }

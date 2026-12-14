@@ -66,24 +66,12 @@ fn text_section(lines: &mut Lines<'_>, text: &str) -> Result<(), TextError> {
 
 /// Writes each documentation reference with its excerpt.
 fn context_section(lines: &mut Lines<'_>, context: &DocumentationContext) -> Result<(), TextError> {
-    let DocumentationContext {
-        documentation_revision: _,
-        references,
-        truncated,
-        ..
-    } = context;
-    if references.is_empty() && !truncated {
+    let DocumentationContext { references, .. } = context;
+    if references.is_empty() {
         return Ok(());
     }
     lines.blank()?;
-    lines.line(
-        0,
-        if *truncated {
-            "documentation (truncated):"
-        } else {
-            "documentation:"
-        },
-    )?;
+    lines.line(0, "documentation:")?;
     for reference in references {
         reference_entry(lines, reference)?;
     }

@@ -14,7 +14,8 @@ mod references;
 mod returns;
 mod value_reads;
 
-// Exhausting initializer lookup depth leaves the authored site unresolved.
+/// Nested receiver lookups one site recurses through. The recursion follows initializers,
+/// calls and returns, so a recursive function would recurse forever without it.
 const RECEIVER_DEPTH_MAX: usize = 64;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -928,9 +929,10 @@ impl<'source> Namespaces<'source> {
         }
         let source = self.module(file, range.start, work)?;
         let mut current = path;
-        // A bounded local re-export chain can end at an authored external import.
-        // Only the actual written local module is emitted as an endpoint.
-        for _ in 0..RECEIVER_DEPTH_MAX {
+        // A local re-export chain can end at an authored external import. Only the actual
+        // written local module is emitted as an endpoint; a re-export cycle ends nowhere.
+        let mut visited = BTreeSet::new();
+        while visited.insert(current.clone()) {
             if !work.charge() {
                 return None;
             }

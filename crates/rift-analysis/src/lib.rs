@@ -46,8 +46,8 @@ pub use framework::{FrameworkContext, ResolvedFramework};
 #[cfg(feature = "collector")]
 pub use glob::{ForceIncludeReach, PathMatcher, PathVerdict};
 pub use input::{
-    ArchiveMemberKind, ExactPackageInput, ExactPackageLimits, PACKAGE_IMPORT_BYTES_MAX,
-    PACKAGE_IMPORT_ENTRIES_MAX, PackageImportRoot, PackageImportRootOrigin, PackageSource,
+    ArchiveMemberKind, ExactPackageInput, ExactPackageLimits, PackageImportRoot,
+    PackageImportRootOrigin, PackageSource,
 };
 #[cfg(feature = "collector")]
 pub use input::{ModuleObservation, ModulePlacementInput, PackageDependency, RustTarget};

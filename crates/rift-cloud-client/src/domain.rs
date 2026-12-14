@@ -1016,7 +1016,6 @@ mod tests {
                 documentation: documentation(),
                 excerpt: Some("guide".to_owned()),
             }],
-            truncated: false,
             warnings: Vec::new(),
         };
         (context, target)

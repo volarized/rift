@@ -1045,7 +1045,7 @@ impl<'source> Index<'source> {
 
     /// Whether the binding's declared type states that its value can be called or constructed.
     ///
-    /// The annotation must name, through at most `DECLARED_TYPE_DEPTH_MAX` aliases, a type
+    /// The annotation must name, through its aliases, a type
     /// declaration whose own shape is the signature: a function or constructor type alias,
     /// or an interface with a call or construct signature. The call then targets the
     /// binding itself; no function body is chosen for it.
@@ -1077,9 +1077,9 @@ impl<'source> Index<'source> {
         self.javascript_written_signature(file, annotation, constructs, work)
     }
 
-    /// Whether the written type `annotation` names, through at most
-    /// `DECLARED_TYPE_DEPTH_MAX` aliases, a type whose own shape is a call or construct
-    /// signature, or the global `Function` type.
+    /// Whether the written type `annotation` names, through its aliases, a type whose own
+    /// shape is a call or construct signature, or the global `Function` type. An alias cycle
+    /// names none.
     pub(super) fn javascript_written_signature<'index>(
         &'index self,
         mut file: &'index File<'source>,
@@ -1090,7 +1090,8 @@ impl<'source> Index<'source> {
         let declared = |file: &File<'source>, name: rift_syntax::ByteRange| {
             file.declared_types.get(&name).copied().flatten()
         };
-        for _ in 0..super::javascript_members::DECLARED_TYPE_DEPTH_MAX {
+        let mut visited = BTreeSet::new();
+        while visited.insert((file.document.path.as_str(), annotation)) {
             if !work.charge() {
                 return false;
             }
