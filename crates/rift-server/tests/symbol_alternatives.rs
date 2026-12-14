@@ -210,24 +210,21 @@ fn exact_prefix_and_substring_matches_and_exhausted_pages_have_no_alternatives()
 }
 
 #[test]
-fn lookup_name_enforces_its_advertised_character_bound() -> TestResult {
+fn lookup_name_accepts_any_nonempty_length() -> TestResult {
     let (_directory, service) = fixture("pub fn beacon() {}\n")?;
-    let maximum = rift_protocol::read::SYMBOL_NAME_CHARACTERS_MAX;
     lookup(
         &service,
-        json!({"name": "é".repeat(maximum), "language": "rust"}),
+        json!({"name": "é".repeat(5000), "language": "rust"}),
     )?;
-    for name in [String::new(), "é".repeat(maximum + 1)] {
-        let params: SymbolLookupParams = serde_json::from_value(json!({"name": name}))?;
-        let error = service
-            .lookup_symbol(&params)
-            .expect_err("a name outside its bound must refuse");
-        assert_eq!(error.slug(), rift_error::errors::server::read_invalid::SLUG);
-        assert!(
-            error
-                .context()
-                .any(|(key, value)| key == "field" && value == "name")
-        );
-    }
+    let params: SymbolLookupParams = serde_json::from_value(json!({"name": ""}))?;
+    let error = service
+        .lookup_symbol(&params)
+        .expect_err("an empty name must refuse");
+    assert_eq!(error.slug(), rift_error::errors::server::read_invalid::SLUG);
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| key == "field" && value == "name")
+    );
     Ok(())
 }

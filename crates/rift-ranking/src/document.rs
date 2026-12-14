@@ -29,15 +29,6 @@ use rift_error::{RiftError, errors};
 /// A shorter ceiling here would refuse a document for a legal path, which is
 /// why it reads the wire's own constant rather than restating its value.
 pub const IDENTITY_BYTES_MAX: usize = SOURCE_UNIT_ID_BYTES_MAX;
-/// Bytes the `name` and `qualified_name` fields may hold, matching the wire's
-/// symbol-name maximum.
-pub const NAME_BYTES_MAX: usize = 4_096;
-/// Bytes the derived `identifier_terms` field may hold.
-pub const IDENTIFIER_TERMS_BYTES_MAX: usize = 8_192;
-/// Bytes the `signature` field may hold.
-pub const SIGNATURE_BYTES_MAX: usize = 8_192;
-/// Bytes the `documentation` field may hold.
-pub const DOCUMENTATION_BYTES_MAX: usize = 16_384;
 
 /// The FTS tokenizer every Rift corpus is built with.
 ///
@@ -128,26 +119,6 @@ impl SearchableField {
             Self::Signature => 2.0,
             Self::Documentation => 1.5,
             Self::FileContent => 1.0,
-        }
-    }
-
-    /// The byte bound this field's value may reach, or `None` for a field the
-    /// shape does not bound.
-    ///
-    /// A name, a derived term list, a signature, and a doc comment have a
-    /// ceiling no source reasonably reaches, and a value past it is a defect
-    /// in whatever produced it. The content field has none here: the store
-    /// the document is published into carries the operator's own byte bound,
-    /// and restating it as a second ceiling would mean neither could ever
-    /// trip.
-    #[must_use]
-    pub const fn bytes_max(self) -> Option<usize> {
-        match self {
-            Self::Name | Self::QualifiedName => Some(NAME_BYTES_MAX),
-            Self::IdentifierTerms => Some(IDENTIFIER_TERMS_BYTES_MAX),
-            Self::Signature => Some(SIGNATURE_BYTES_MAX),
-            Self::Documentation => Some(DOCUMENTATION_BYTES_MAX),
-            Self::FileContent => None,
         }
     }
 
@@ -512,15 +483,6 @@ impl DocumentFields {
         }
         HEXLOWER.encode(&hasher.finalize())[..DIGEST_WIRE_CHARS].to_owned()
     }
-
-    /// Refuses a field whose value runs past its own byte bound.
-    fn violation(&self) -> Option<(SearchableField, usize, usize)> {
-        SearchableField::ALL.into_iter().find_map(|field| {
-            let bound = field.bytes_max()?;
-            let observed = self.get(field)?.len();
-            (observed > bound).then_some((field, bound, observed))
-        })
-    }
 }
 
 /// One document every Rift index publishes and ranks.
@@ -542,26 +504,14 @@ impl IndexDocument {
     /// `digest` addresses the content the document was derived from, so a
     /// refresh can tell an unchanged declaration from a rewritten one without
     /// comparing every field.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when a field runs past its own byte bound.
     pub fn new(
         identity: DocumentIdentity,
         location: DocumentLocation,
         kind: DocumentKind,
         digest: impl Into<String>,
         fields: DocumentFields,
-    ) -> Result<Self, RiftError> {
-        if let Some((field, bound, observed)) = fields.violation() {
-            return errors::ranking::document_field_length()
-                .subject(field.column())
-                .field("document.field")
-                .limit(bound)
-                .required(observed)
-                .fail();
-        }
-        Ok(Self {
+    ) -> Self {
+        Self {
             identity,
             location,
             kind,
@@ -570,7 +520,7 @@ impl IndexDocument {
             digest: digest.into(),
             fields,
             byte_offset: None,
-        })
+        }
     }
 
     /// Records where the document's content starts in its file, so a position inside
@@ -718,12 +668,11 @@ impl std::fmt::Display for CorpusRevision {
 mod tests {
     use super::{
         CorpusRevision, DocumentFields, DocumentIdentity, DocumentKind, DocumentLocation, FieldSet,
-        IDENTITY_BYTES_MAX, IndexDocument, NAME_BYTES_MAX, SearchableField,
+        IDENTITY_BYTES_MAX, IndexDocument, SearchableField,
     };
     use rift_core::constants::DIGEST_WIRE_CHARS;
     use rift_core::{Language, PackageIdentity, ProjectPath};
     use rift_error::ErrorSlug;
-    use rift_error::RiftError;
 
     fn identity(value: &str) -> DocumentIdentity {
         DocumentIdentity::new(value).expect("identity must be accepted")
@@ -733,7 +682,7 @@ mod tests {
         DocumentLocation::Project(ProjectPath::new("src/lib.rs").expect("path must be accepted"))
     }
 
-    fn document(fields: DocumentFields) -> Result<IndexDocument, RiftError> {
+    fn document(fields: DocumentFields) -> IndexDocument {
         IndexDocument::new(
             identity("rift://declaration/rust/src%2Flib.rs/beacon"),
             location(),
@@ -912,37 +861,11 @@ mod tests {
     }
 
     #[test]
-    fn test_a_field_past_its_byte_bound_is_refused() {
-        let fields =
-            DocumentFields::empty().with(SearchableField::Name, "n".repeat(NAME_BYTES_MAX + 1));
-        assert_eq!(
-            document(fields)
-                .expect_err("an overlong field must be refused")
-                .slug(),
-            ErrorSlug::new("rift.ranking.document_field_length")
-        );
-    }
-
-    #[test]
-    fn test_a_content_field_carries_what_the_store_will_bound() {
-        let fields = DocumentFields::empty()
-            .with(SearchableField::FileContent, "c".repeat(2 * NAME_BYTES_MAX));
-        assert!(
-            document(fields).is_ok(),
-            "the shape states no content ceiling: the store the document lands in \
-             carries the operator's own byte bound, and two ceilings would leave \
-             neither able to trip"
-        );
-        assert_eq!(SearchableField::FileContent.bytes_max(), None);
-    }
-
-    #[test]
     fn test_every_kind_carries_content_in_the_file_field_alone() {
         for kind in [DocumentKind::Symbol, DocumentKind::TextFile] {
             assert_eq!(kind.content_field(), SearchableField::FileContent);
         }
-        let symbol = document(DocumentFields::empty().with(SearchableField::Name, "beacon"))
-            .expect("document must be accepted");
+        let symbol = document(DocumentFields::empty().with(SearchableField::Name, "beacon"));
         assert_eq!(symbol.content(), "", "a symbol document stores no source");
         assert_eq!(symbol.byte_offset(), None);
         assert_eq!(symbol.at_byte_offset(4_096).byte_offset(), Some(4_096));
@@ -950,8 +873,7 @@ mod tests {
 
     #[test]
     fn test_a_document_carries_its_location_kind_digest_and_fields() {
-        let built = document(DocumentFields::empty().with(SearchableField::Name, "beacon"))
-            .expect("document must be accepted");
+        let built = document(DocumentFields::empty().with(SearchableField::Name, "beacon"));
         assert_eq!(built.kind(), DocumentKind::Symbol);
         assert_eq!(built.digest(), "0f1e2d3c");
         assert_eq!(built.location(), &location());
@@ -973,7 +895,6 @@ mod tests {
             version: "0.1.0".to_owned(),
         };
         let built = document(DocumentFields::empty())
-            .expect("document must be accepted")
             .in_language(language.clone())
             .in_package(package.clone());
         assert_eq!(built.language(), Some(&language));

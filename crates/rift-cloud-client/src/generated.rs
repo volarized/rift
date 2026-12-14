@@ -231,7 +231,7 @@ pub struct Symbol {
     pub language: String,
     /// The human-readable name, as written in the source: `parseConfig`. Rendered
     /// signatures live in `signatures`.
-    #[validate(length(max = 4_096u64))]
+    #[validate(length(min = 1u64))]
     pub name: String,
     /// A provider-local kind preserving the construct name used by that language implementation.
     #[validate(length(min = 1u64), regex(path = "REGEX_SYMBOL_KIND"))]

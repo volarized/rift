@@ -1,9 +1,8 @@
-//! Body matches on the read path: the declarations inside the first file rows of one
-//! ranked list, answered in place of those rows.
+//! Body matches on the read path: the declarations inside the file rows of one ranked
+//! list, answered in place of those rows.
 //!
 //! A symbol row stores no source, so a query word only a declaration's body holds ranks
-//! the row holding its file's text. For each of the first
-//! [`BODY_MATCH_FILE_ROWS_MAX`] file rows, this finds where the query's terms sit in the
+//! the row holding its file's text. For each file row, this finds where the query's terms sit in the
 //! bytes the row holds, maps each position to its smallest containing declaration through
 //! [`IndexedFile::enclosing_symbol`], and scores every declaration found together
 //! ([`BodyMatchPool`]). [`RankedCandidates::with_body_matches`] then places them at the
@@ -15,8 +14,8 @@ use std::ops::Range;
 use rift_index::{IndexedFile, WorkspaceIndex, declaration_identity};
 use rift_protocol::read::SearchParamsTarget;
 use rift_ranking::{
-    BODY_MATCH_FILE_ROWS_MAX, BodyMatchPool, BodyTerms, DocumentIdentity, FileRowAnswer,
-    FileRowFrequencies, FusedCandidate, ParsedQuery, RankedCandidates,
+    BodyMatchPool, BodyTerms, DocumentIdentity, FileRowAnswer, FileRowFrequencies, FusedCandidate,
+    ParsedQuery, RankedCandidates,
 };
 use rift_syntax::SyntaxSymbol;
 
@@ -58,7 +57,7 @@ impl<'store> BodyMatching<'store> {
         })
     }
 
-    /// `ranked` with the declarations found inside its first file rows placed at the first
+    /// `ranked` with the declarations found inside its file rows placed at the first
     /// file row's place, and its file rows dropped when the request names declarations
     /// alone. The joined answer stays within `keep_max`.
     pub(super) fn placed(
@@ -71,8 +70,7 @@ impl<'store> BodyMatching<'store> {
         let file_rows = ranked
             .candidates()
             .iter()
-            .filter_map(|candidate| Some((candidate, candidate.file_range()?)))
-            .take(BODY_MATCH_FILE_ROWS_MAX);
+            .filter_map(|candidate| Some((candidate, candidate.file_range()?)));
         for (row, range) in file_rows {
             self.pool_row(index, row, range, &mut pool);
         }

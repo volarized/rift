@@ -107,12 +107,7 @@ impl AdjacencyWalk<'_> {
         lookup_details: bool,
     ) -> Result<Vec<Option<NamedTarget>>, RiftError> {
         let client = self.server.global.client(&self.configuration).await?;
-        let declarations = crate::global::callee_declarations_bounded(
-            &client,
-            callees,
-            &mut self.remaining.requests_max,
-        )
-        .await?;
+        let declarations = crate::global::callee_declarations(&client, callees).await?;
         self.acquired
             .publication
             .join(&declarations.publication)

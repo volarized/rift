@@ -26,9 +26,9 @@ use rift_protocol::dependencies::{
 };
 use rift_protocol::identity::{Registry, ReleaseOrigin};
 use rift_protocol::read::{
-    DEPENDENCY_WARNINGS_MAX, ExactKind, GlobalFailureClass, GlobalPageWarningCode, PackageIdentity,
-    Pagination, ReadWarning, ResultOrder, SearchHit, SearchHitTarget, SearchParams,
-    SearchParamsTarget, SearchResult, SearchScope, SourceUnitSpan, SymbolFqdn,
+    ExactKind, GlobalFailureClass, GlobalPageWarningCode, PackageIdentity, Pagination, ReadWarning,
+    ResultOrder, SearchHit, SearchHitTarget, SearchParams, SearchParamsTarget, SearchResult,
+    SearchScope, SourceUnitSpan, SymbolFqdn,
 };
 use rift_ranking::{
     DocumentIdentity, FieldSet, ParsedQuery, QueryPhase, RankedIdentity, RankingInput,
@@ -480,8 +480,6 @@ impl GlobalState {
 /// names, since a position belongs to one version of a file. A runtime callee is asked
 /// only when its source root establishes an exact runtime version. Unversioned standard
 /// library positions remain unasked. Each position is answered at the release it names.
-/// Past [`DECLARATION_POSITIONS_MAX`] distinct positions in one encoding the rest are left
-/// unasked too.
 ///
 /// # Errors
 ///
@@ -490,31 +488,12 @@ impl GlobalState {
 pub(crate) async fn callee_declarations(
     client: &GlobalClient,
     callees: &[PackageCallee],
-    _served: &[WirePackageIdentity],
-) -> Result<CalleeDeclarations, RiftError> {
-    let mut requests = u64::try_from(
-        declaration_requests(callees)
-            .len()
-            .saturating_add(callees.len()),
-    )
-    .unwrap_or(u64::MAX);
-    callee_declarations_bounded(client, callees, &mut requests).await
-}
-
-/// Names every position the accepted HTTP request budget can verify; other positions stay unnamed.
-pub(crate) async fn callee_declarations_bounded(
-    client: &GlobalClient,
-    callees: &[PackageCallee],
-    requests: &mut u64,
 ) -> Result<CalleeDeclarations, RiftError> {
     use rift_protocol::source_read::DeclarationPositionResult;
     let mut named = HashMap::new();
     let mut verified = HashMap::new();
     let mut publication = rift_protocol::context::PublicationAgreement::default();
     for request in declaration_requests(callees) {
-        if !claim_declaration_request(requests) {
-            break;
-        }
         let answer = client.find_declarations_with_evidence(&request).await?;
         publication
             .observe(&answer.evidence)
@@ -550,7 +529,6 @@ pub(crate) async fn callee_declarations_bounded(
                 &position,
                 &id,
                 &mut verified,
-                requests,
                 &mut publication,
             )
             .await?
@@ -638,7 +616,6 @@ async fn captured_callee_source(
     position: &rift_protocol::source_read::SourcePosition,
     id: &SymbolFqdn,
     verified: &mut HashMap<String, bool>,
-    requests: &mut u64,
     publication: &mut rift_protocol::context::PublicationAgreement,
 ) -> Result<bool, RiftError> {
     let Some(selected) = released_source_lookup(&position.unit) else {
@@ -683,9 +660,6 @@ async fn captured_callee_source(
         request
             .include
             .insert(rift_protocol::source_bytes::SourceInclude::Syntax);
-        if !claim_declaration_request(requests) {
-            return Ok(false);
-        }
         let answer = client.read_source_with_evidence(&request).await?;
         publication
             .observe(&answer.evidence)
@@ -700,14 +674,6 @@ async fn captured_callee_source(
         return Ok(matched);
     }
     Ok(true)
-}
-
-fn claim_declaration_request(requests: &mut u64) -> bool {
-    let Some(remaining) = requests.checked_sub(1) else {
-        return false;
-    };
-    *requests = remaining;
-    true
 }
 
 /// Verifies exact runtime bytes and declaration metadata at the selected source address.
@@ -744,8 +710,8 @@ fn captured_source_matches(
     })
 }
 
-/// The requests asking for `callees`' positions: one per position encoding, each within
-/// the positions bound, every position once.
+/// The requests asking for `callees`' positions: consecutive requests per position
+/// encoding, each within the positions one request carries, every position once.
 fn declaration_requests(
     callees: &[PackageCallee],
 ) -> Vec<rift_protocol::source_read::FindDeclarationsParams> {
@@ -767,9 +733,9 @@ const fn wire_encoding(callee: &PackageCallee) -> PackageDeclarationRequestPosit
 // it never names more packages than the client's own packages bound.
 const _: () = assert!(DECLARATION_POSITIONS_MAX <= PACKAGES_MAX);
 
-/// `positions` batched into one request per encoding, each position once, in the order
-/// met. A request stops taking positions at [`DECLARATION_POSITIONS_MAX`]; the positions
-/// past it stay unasked.
+/// `positions` batched by encoding, each position once, in the order met. A request holds
+/// at most [`DECLARATION_POSITIONS_MAX`] positions; the next position of a full request's
+/// encoding opens another request.
 fn batched_positions(
     positions: impl IntoIterator<Item = (PackageDeclarationRequestPositionEncoding, CalleePosition)>,
 ) -> Vec<rift_protocol::source_read::FindDeclarationsParams> {
@@ -789,10 +755,14 @@ fn batched_positions(
             PackageDeclarationRequestPositionEncoding::Utf8 => Encoding::Utf8,
             PackageDeclarationRequestPositionEncoding::Utf16 => Encoding::Utf16,
         };
-        let held = requests
-            .iter()
-            .position(|request| request.position_encoding == encoding);
-        let index = held.unwrap_or_else(|| {
+        if !asked.insert((position_encoding, key.clone())) {
+            continue;
+        }
+        let open = requests.iter().position(|request| {
+            request.position_encoding == encoding
+                && request.positions.len() < DECLARATION_POSITIONS_MAX
+        });
+        let index = open.unwrap_or_else(|| {
             requests.push(FindDeclarationsParams {
                 position_encoding: encoding,
                 positions: Vec::new(),
@@ -800,11 +770,6 @@ fn batched_positions(
             requests.len() - 1
         });
         let request = &mut requests[index];
-        if request.positions.len() >= DECLARATION_POSITIONS_MAX
-            || !asked.insert((position_encoding, key.clone()))
-        {
-            continue;
-        }
         let span = rift_protocol::read::SourceUnitSpan {
             unit,
             range: rift_protocol::read::TextRange { start: 0, end: 0 },
@@ -1048,9 +1013,6 @@ fn page_warnings(warnings: Vec<Warning>) -> Vec<ReadWarning> {
 
 fn extend_page_warnings(target: &mut Vec<ReadWarning>, warnings: Vec<Warning>) {
     for warning in warnings {
-        if target.len() == rift_cloud_client::WARNINGS_MAX {
-            break;
-        }
         let warning = ReadWarning::GlobalPageWarning {
             warning_code: match warning.code {
                 WarningCode::QueryNarrowed => GlobalPageWarningCode::QueryNarrowed,
@@ -1551,9 +1513,8 @@ impl GlobalRoute {
 
     /// The warnings a read whose `scope` reaches packages carries: the typed global
     /// warning when the global API did not answer, or `feature_unavailable` when it
-    /// does not advertise the feature the read needs, then at most
-    /// `DEPENDENCY_WARNINGS_MAX` package and dependency-context warnings together. Those
-    /// name each degraded resolver in resolver order, each context entry no public registry
+    /// does not advertise the feature the read needs, then every package and
+    /// dependency-context warning. Those name each degraded resolver in resolver order, each context entry no public registry
     /// serves with the missing capability its kind names, each entry the global publication
     /// holds no release for, and each entry a release other than the requested one answers,
     /// in that order.
@@ -1597,13 +1558,7 @@ impl GlobalRoute {
                     .as_deref()
                     .map(unadvertised_feature_warning),
             )
-            .chain(
-                degraded
-                    .chain(unavailable)
-                    .chain(absent)
-                    .chain(substituted)
-                    .take(DEPENDENCY_WARNINGS_MAX),
-            )
+            .chain(degraded.chain(unavailable).chain(absent).chain(substituted))
             .collect()
     }
 
@@ -3064,24 +3019,25 @@ mod tests {
         assert!(super::batched_positions([]).is_empty());
     }
 
-    /// A request stops taking positions at the positions bound.
+    /// Positions past one request's size open the next request; every position is asked.
     #[test]
-    fn positions_past_the_bound_stay_unasked() {
+    fn positions_past_one_request_open_the_next() {
         use rift_cloud_client::PackageDeclarationRequestPositionEncoding as Encoding;
 
-        let lines = 0..=u64::try_from(rift_cloud_client::DECLARATION_POSITIONS_MAX)
-            .expect("the bound fits a line");
+        let per_request = rift_cloud_client::DECLARATION_POSITIONS_MAX;
+        let lines = 0..=u64::try_from(per_request).expect("the size fits a line");
         let requests = super::batched_positions(
             lines.map(|line| (Encoding::Utf8, position("greeting", line))),
         );
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].positions.len(), per_request);
         assert_eq!(
-            requests[0].positions.len(),
-            rift_cloud_client::DECLARATION_POSITIONS_MAX
-        );
-        assert_eq!(
-            requests[0].positions.last().map(|position| position.line),
-            u64::try_from(rift_cloud_client::DECLARATION_POSITIONS_MAX - 1).ok()
+            requests[1]
+                .positions
+                .iter()
+                .map(|position| position.line)
+                .collect::<Vec<_>>(),
+            vec![u64::try_from(per_request).expect("the size fits a line")]
         );
     }
 
@@ -3491,12 +3447,11 @@ mod tests {
         );
     }
 
-    /// The package warnings stop at `DEPENDENCY_WARNINGS_MAX`; the global warning rides
-    /// beside them and is never the one cut.
+    /// Every package warning rides the answer, behind the global warning.
     #[test]
-    fn route_warnings_stop_at_the_dependency_warnings_bound() {
-        let bound = rift_protocol::read::DEPENDENCY_WARNINGS_MAX;
-        let context = context_with_path_dependencies(bound + 2);
+    fn route_warnings_carry_every_dependency_warning() {
+        let count = 12;
+        let context = context_with_path_dependencies(count);
         let answered =
             GlobalRoute::unanswered(&context, RouteState::Available, Arc::new(Mutex::new(None)));
         let refused = GlobalRoute::unanswered(
@@ -3509,10 +3464,17 @@ mod tests {
         );
 
         let answered_codes = warning_codes(&answered);
-        assert_eq!(answered_codes.len(), bound, "{answered_codes:?}");
+        assert_eq!(
+            answered_codes
+                .iter()
+                .filter(|code| *code == "package_unavailable")
+                .count(),
+            count,
+            "{answered_codes:?}"
+        );
         assert_eq!(answered_codes[0], "package_context_degraded");
         let refused_codes = warning_codes(&refused);
-        assert_eq!(refused_codes.len(), bound + 1, "{refused_codes:?}");
+        assert_eq!(refused_codes.len(), answered_codes.len() + 1);
         assert_eq!(refused_codes[0], "global_api_unavailable");
         assert_eq!(refused_codes[1..], answered_codes[..]);
     }

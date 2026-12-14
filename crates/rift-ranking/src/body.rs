@@ -2,10 +2,9 @@
 //!
 //! A symbol document carries no source, so a word that sits only inside a declaration's
 //! body matches the row holding its file's text. The read path still answers with the
-//! declaration: it finds where the query's terms sit in the first file rows of the ranked
-//! list, maps each position to its smallest containing declaration, scores every
-//! declaration found by BM25 over its own span, and places them together at the first
-//! file row's place ([`crate::RankedCandidates::with_body_matches`]).
+//! declaration: it finds where the query's terms sit in every file row of the ranked list,
+//! maps each position to its smallest containing declaration, scores every declaration
+//! found by BM25 over its own span, and places them together at the first file row's place ([`crate::RankedCandidates::with_body_matches`]).
 //!
 //! BM25 here runs with `k1` 0.9, `b` 0.4, and a fixed 2,000-byte average declaration
 //! length. Known-item search over the Rift, Bun, and Next.js repositories ranked body
@@ -17,9 +16,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::query::ParsedQuery;
 use crate::tokenizer::{token_spans, tokenize};
-
-/// File rows at the head of a ranked list whose declarations join one pool.
-pub const BODY_MATCH_FILE_ROWS_MAX: usize = 20;
 
 /// BM25 term-frequency saturation for one declaration's term count.
 const BODY_MATCH_K1: f64 = 0.9;

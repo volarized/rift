@@ -491,11 +491,6 @@ impl ReadService {
         // Either bound reaching `results_max` costs the caller the same hits, so the two
         // carry one warning: the candidate pool cut before resolution, and the hit set
         // cut after it.
-        retain_public_symbol_hits(
-            &mut results,
-            &mut warnings,
-            &[Some(self.index()), selected.force_include.as_ref()],
-        )?;
         let results_max_reached =
             order_and_bound_hits(&mut results, params.order, fetch_limit).or(ranked_truncated_at);
         let (output, payload_warnings) = finish(results, &selected, payloads, limit)?;
@@ -1289,7 +1284,7 @@ impl CandidateScreen<'_> {
         )
     }
 
-    /// `ranked` with the declarations its first file rows hold placed at the first file
+    /// `ranked` with the declarations its file rows hold placed at the first file
     /// row's place, when this request matches bodies; `ranked` unchanged otherwise.
     fn with_body_matches(&self, ranked: RankedCandidates, keep_max: usize) -> RankedCandidates {
         match self.body {
@@ -1860,98 +1855,6 @@ pub(crate) fn hit_symbol_fqdn(hit: &SearchHit) -> Option<&SymbolFqdn> {
         | SearchHitTarget::Documentation { .. }
         | SearchHitTarget::Commit { .. } => None,
     }
-}
-
-fn retained_hit_qualified_name(
-    hit: &SearchHit,
-    symbol: &Symbol,
-    indices: &[Option<&WorkspaceIndex>],
-) -> Result<String, RiftError> {
-    let mut qualified = None;
-    if let (Some(path), Some(range)) = (&hit.path, hit.range.as_ref()) {
-        let path = rift_core::ProjectPath::new(path.0.clone())?;
-        for index in indices.iter().flatten() {
-            if let Some(file) = index.file(&path) {
-                for facts in file
-                    .syntax()
-                    .symbols()
-                    .iter()
-                    .chain(file.syntax().left_out_symbols())
-                {
-                    if facts.name == symbol.name
-                        && facts.range.start == range.start
-                        && facts.range.end == range.end
-                        && file.syntax().language() == &symbol.language
-                    {
-                        match &qualified {
-                            Some(previous) if previous != &facts.qualified_name => {
-                                return errors::server::read_unavailable()
-                                    .operation("search")
-                                    .detail("retained declaration qualification is ambiguous")
-                                    .fail();
-                            }
-                            _ => qualified = Some(facts.qualified_name.clone()),
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(qualified) = qualified {
-        return Ok(qualified);
-    }
-    if let Some(id) = &symbol.fqdn {
-        let id = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
-        for index in indices.iter().flatten() {
-            if let Some(readable) = index.object_by_identity(&id)? {
-                return Ok(readable.facts().qualified_name().to_owned());
-            }
-        }
-    }
-    errors::server::read_unavailable()
-        .operation("search")
-        .detail("retained declaration qualification is unavailable")
-        .fail()
-}
-
-pub(crate) fn retain_public_symbol_hits(
-    results: &mut Vec<SearchHit>,
-    warnings: &mut Vec<ReadWarning>,
-    indices: &[Option<&WorkspaceIndex>],
-) -> Result<(), RiftError> {
-    if results.iter().all(
-        |hit| !matches!(&hit.hit, SearchHitTarget::Symbol { symbol } if !symbol.name_is_public()),
-    ) {
-        return Ok(());
-    }
-    let mut retained = Vec::with_capacity(results.len());
-    for hit in std::mem::take(results) {
-        if let SearchHitTarget::Symbol { symbol } = &hit.hit
-            && !symbol.name_is_public()
-        {
-            let unit = match (&hit.unit, &hit.path) {
-                (Some(unit), _) => Some(unit.clone()),
-                (None, Some(path)) => Some(crate::read::source_unit_id(
-                    &rift_core::ProjectPath::new(path.0.clone())?,
-                )),
-                (None, None) => None,
-            };
-            let qualified_name = retained_hit_qualified_name(&hit, symbol, indices)?;
-            let (unit, range) = match (unit, hit.range) {
-                (Some(unit), Some(range)) => (Some(unit), Some(range)),
-                _ => (None, None),
-            };
-            warnings.push(crate::read::object_unavailable_at(
-                &qualified_name,
-                unit,
-                range,
-            ));
-        } else {
-            retained.push(hit);
-        }
-    }
-    *results = retained;
-    Ok(())
 }
 
 /// Orders the whole pool, then cuts it to `results_max`, answering that bound when the

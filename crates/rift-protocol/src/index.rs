@@ -480,13 +480,6 @@ mod tests {
                 );
             }
         }
-        let public = serde_json::to_value(schemars::schema_for!(crate::read::Symbol))
-            .expect("public symbol schema");
-        assert_eq!(
-            public["properties"]["name"]["maxLength"],
-            json!(crate::read::SYMBOL_NAME_CHARACTERS_MAX),
-            "public object names retain the public character bound"
-        );
         assert!(
             schema["properties"]["objects"]["items"]["properties"]["name"]["maxLength"].is_null(),
             "artifact complete-record byte bounds remain independent of public character bounds"

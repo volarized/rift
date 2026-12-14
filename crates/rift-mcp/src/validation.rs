@@ -37,7 +37,7 @@ use rift_protocol::configuration::{
 };
 use rift_protocol::dependencies::DependenciesConfiguration;
 use rift_protocol::error as wire;
-use rift_protocol::map::{LspState, MAP_LANGUAGES_MAX, MapLanguage, MapLsp, WorkspaceMap};
+use rift_protocol::map::{LspState, MapLanguage, MapLsp, WorkspaceMap};
 use rift_protocol::read::{Digest as WireDigest, Language, PathPattern, ReadWarning};
 use rift_protocol::source::SourceConfiguration;
 use rift_ranking::IndexDocument;
@@ -650,7 +650,7 @@ fn update_map_configuration(
                 state: LspState::Stopped,
             });
         }
-        map.languages = totals.into_values().take(MAP_LANGUAGES_MAX).collect();
+        map.languages = totals.into_values().collect();
         map.languages
             .sort_by_key(|language| !language.has_indexed_content());
     }
@@ -12942,7 +12942,7 @@ pub(crate) mod tests {
             DocumentKind::TextFile,
             fields.digest(),
             fields,
-        )?;
+        );
         Ok(document.at_byte_offset(0))
     }
 

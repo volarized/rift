@@ -412,7 +412,7 @@ mod store_error_tests {
             DocumentKind::Symbol,
             digest,
             fields,
-        )?)
+        ))
     }
 
     async fn refusal() -> Result<RiftError, Box<dyn std::error::Error>> {

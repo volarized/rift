@@ -442,7 +442,7 @@ async fn a_row_recording_no_offset_selects_no_file() -> TestResult {
         DocumentKind::TextFile,
         fields.digest(),
         fields,
-    )?;
+    );
     index.replace_all(&[cell], "revision-1").await?;
     assert_trigram_index_matches_rows(&index, &database_path(&directory)).await?;
     let found = candidates(&index, "revision-1", "beacon", ROWS_MAX).await?;

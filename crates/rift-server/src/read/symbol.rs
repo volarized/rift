@@ -120,7 +120,7 @@ impl ReadService {
         self.accept_revision(revision)?;
         let served = self.served_revision()?;
         let found = match self.index.object_by_identity(id)? {
-            Some(readable) => readable.to_protocol_symbol().name_is_public(),
+            Some(_) => true,
             None if covers_exact_identity(&*self.index.symbol_view()?, id) => {
                 return Ok(SymbolPresence::Missing(served));
             }

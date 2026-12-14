@@ -11,10 +11,7 @@ use rift_lsp::JvmLanguageServer;
 use rift_protocol::configuration::{
     CONFIGURATION_FILE_BYTES_MAX, EmbeddedEngine, LspPackageManager, WorkspaceConfiguration,
 };
-use rift_protocol::map::{
-    MAP_RECOMMENDATION_COMMAND_CHARS_MAX, MAP_RECOMMENDATION_COMMANDS_MAX,
-    MAP_RECOMMENDATION_ROOT_CHARS_MAX, MAP_RECOMMENDATIONS_MAX,
-};
+use rift_protocol::map::MAP_RECOMMENDATION_COMMANDS_MAX;
 use rift_protocol::read::SearchScope;
 
 /// One detected language and project, with the existing selection or an apply command.
@@ -111,15 +108,6 @@ impl LspRecommendationStatus {
     }
 }
 
-/// Available map recommendations retained within the protocol and byte bounds.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LspRecommendationBatch {
-    /// Available apply commands, in project folder and language order.
-    pub items: Vec<LspRecommendation>,
-    /// More available commands were omitted by a count, character, or byte bound.
-    pub truncated: bool,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecommendationSelection {
     Complete,
@@ -197,19 +185,14 @@ impl LspRecommendationInputs {
             RecommendationSelection::Complete,
             std::env::var_os("PATH").as_deref(),
         )
-        .map(|batch| batch.items)
     }
 
-    /// Retains available commands for a map, without charging configured languages to its bounds.
-    ///
-    /// At most the map's recommendation count, root characters, and command characters are
-    /// stored. Total language, root, and command bytes stay within the configuration byte bound.
-    /// The batch records when a bound omits an available command.
+    /// Every available apply command for a map, in project folder and language order.
     ///
     /// # Errors
     ///
     /// Returns an error when a nested project's configuration cannot be read.
-    pub fn finish_available(self) -> Result<LspRecommendationBatch, RiftError> {
+    pub fn finish_available(self) -> Result<Vec<LspRecommendation>, RiftError> {
         let projects = grouped(&self.root, self.projects, &self.registered);
         decisions(
             &self.root,
@@ -640,7 +623,7 @@ fn decisions(
     registered: &BTreeMap<String, PathBuf>,
     selection: RecommendationSelection,
     search: Option<&OsStr>,
-) -> Result<LspRecommendationBatch, RiftError> {
+) -> Result<Vec<LspRecommendation>, RiftError> {
     let mut registrations = registered
         .iter()
         .filter_map(|(name, project)| {
@@ -648,10 +631,7 @@ fn decisions(
                 .map(|name| (name.to_owned(), project_name(root, project)))
         })
         .collect();
-    let mut recommendations = LspRecommendationBatch {
-        items: Vec::new(),
-        truncated: false,
-    };
+    let mut recommendations = Vec::new();
     let mut pending = Vec::new();
     for ((project, language), origin) in projects {
         let relative = project_name(root, &project);
@@ -734,12 +714,12 @@ fn written_folder(root: &Path, directory: &Path) -> String {
         .map_or_else(|_| directory.to_string_lossy().into_owned(), slash)
 }
 
-/// Builds each pending row's commands and appends the rows within the batch bounds. A profile
-/// the configuration does not register yet gets its root set before its language.
+/// Builds each pending row's commands and appends the rows. A profile the configuration does
+/// not register yet gets its root set before its language.
 fn append_pending(
     pending: Vec<Pending>,
     registered: &BTreeMap<String, PathBuf>,
-    recommendations: &mut LspRecommendationBatch,
+    recommendations: &mut Vec<LspRecommendation>,
     selection: RecommendationSelection,
     root: &Path,
 ) -> Result<(), RiftError> {
@@ -784,71 +764,46 @@ fn append_pending(
             origin: item.origin,
             status,
         };
-        if !append_recommendation(recommendations, &mut bytes, recommendation, selection, root)? {
-            break;
-        }
+        append_recommendation(recommendations, &mut bytes, recommendation, selection, root)?;
     }
     Ok(())
 }
 
 fn append_recommendation(
-    batch: &mut LspRecommendationBatch,
+    recommendations: &mut Vec<LspRecommendation>,
     bytes: &mut u64,
     recommendation: LspRecommendation,
     selection: RecommendationSelection,
     root: &Path,
-) -> Result<bool, RiftError> {
+) -> Result<(), RiftError> {
     let command_bytes = match &recommendation.status {
         status @ (LspRecommendationStatus::Available { .. }
         | LspRecommendationStatus::Embedded { .. }
         | LspRecommendationStatus::Missing { .. }) => {
-            let steps = status.steps();
-            if selection == RecommendationSelection::Available
-                && (recommendation.root.chars().count() > MAP_RECOMMENDATION_ROOT_CHARS_MAX
-                    || steps
-                        .iter()
-                        .any(|step| step.chars().count() > MAP_RECOMMENDATION_COMMAND_CHARS_MAX))
-            {
-                batch.truncated = true;
-                return Ok(true);
-            }
-            steps.iter().map(|step| step.len()).sum()
+            status.steps().iter().map(|step| step.len()).sum()
         }
-        _ if selection == RecommendationSelection::Available => return Ok(true),
+        _ if selection == RecommendationSelection::Available => return Ok(()),
         _ => 0,
     };
-    if selection == RecommendationSelection::Available
-        && batch.items.len() == MAP_RECOMMENDATIONS_MAX
-    {
-        batch.truncated = true;
-        return Ok(false);
-    }
-    let origin_bytes = if selection == RecommendationSelection::Complete {
-        recommendation.origin.len()
-    } else {
-        0
-    };
-    *bytes = bytes.saturating_add(
-        u64::try_from(
-            recommendation.language.len()
-                + recommendation.root.len()
-                + origin_bytes
-                + command_bytes,
-        )
-        .unwrap_or(u64::MAX),
-    );
-    if *bytes > CONFIGURATION_FILE_BYTES_MAX {
-        if selection == RecommendationSelection::Available {
-            batch.truncated = true;
-            return Ok(false);
+    if selection == RecommendationSelection::Complete {
+        *bytes = bytes.saturating_add(
+            u64::try_from(
+                recommendation.language.len()
+                    + recommendation.root.len()
+                    + recommendation.origin.len()
+                    + command_bytes,
+            )
+            .unwrap_or(u64::MAX),
+        );
+        if *bytes > CONFIGURATION_FILE_BYTES_MAX {
+            return Err(invalid(
+                &root.join("rift.toml"),
+                "recommendations exceed the configuration byte limit; narrow source.include and retry",
+            ));
         }
-        return Err(invalid(
-            &root.join("rift.toml"),
-            "recommendations exceed the configuration byte limit; narrow source.include and retry",
-        ));
     }
-    batch.items.push(recommendation);
-    Ok(true)
+    recommendations.push(recommendation);
+    Ok(())
 }
 
 fn configured(configuration: &WorkspaceConfiguration, language: &str) -> bool {
@@ -1112,10 +1067,7 @@ mod tests {
                     }
                 })
                 .collect();
-            let mut batch = LspRecommendationBatch {
-                items: Vec::new(),
-                truncated: false,
-            };
+            let mut batch = Vec::new();
             append_pending(
                 pending,
                 &BTreeMap::new(),
@@ -1123,8 +1075,8 @@ mod tests {
                 RecommendationSelection::Complete,
                 root.path(),
             )?;
-            assert_eq!(batch.items.len(), 4);
-            for item in batch.items {
+            assert_eq!(batch.len(), 4);
+            for item in batch {
                 for step in item.status.steps() {
                     assert!(!step.contains('"'), "{step}");
                     if step.starts_with("rift config set") {
@@ -1316,44 +1268,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_available_batches_retain_below_exact_and_over_count_bounds_without_launching()
+    fn test_available_batches_retain_every_project_without_launching()
     -> Result<(), Box<dyn std::error::Error>> {
-        for count in [
-            MAP_RECOMMENDATIONS_MAX - 1,
-            MAP_RECOMMENDATIONS_MAX,
-            MAP_RECOMMENDATIONS_MAX + 1,
-        ] {
-            let root = tempfile::tempdir()?;
-            let batch = available_inputs(root.path(), count)?.finish_available()?;
-            assert_eq!(batch.items.len(), count.min(MAP_RECOMMENDATIONS_MAX));
-            assert_eq!(batch.truncated, count > MAP_RECOMMENDATIONS_MAX);
-            assert!(
-                batch
-                    .items
-                    .iter()
-                    .all(|item| matches!(item.status, LspRecommendationStatus::Available { .. }))
-            );
-            assert!(!root.path().join("engine-executed").exists());
-        }
+        let root = tempfile::tempdir()?;
+        let batch = available_inputs(root.path(), 150)?.finish_available()?;
+        assert_eq!(batch.len(), 150);
+        assert!(
+            batch
+                .iter()
+                .all(|item| matches!(item.status, LspRecommendationStatus::Available { .. }))
+        );
+        assert!(!root.path().join("engine-executed").exists());
         Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn test_configured_projects_do_not_use_available_batch_capacity()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn test_configured_projects_are_not_recommended() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
-        let inputs = available_inputs(root.path(), MAP_RECOMMENDATIONS_MAX + 1)?;
-        for index in 0..MAP_RECOMMENDATIONS_MAX {
+        let inputs = available_inputs(root.path(), 101)?;
+        for index in 0..100 {
             std::fs::write(
                 root.path().join(format!("project-{index:03}/rift.toml")),
                 "[languages.typescript]\nlsp.command = 'selected-server'\n",
             )?;
         }
         let batch = inputs.finish_available()?;
-        assert_eq!(batch.items.len(), 1);
-        assert_eq!(batch.items[0].root, "project-100");
-        assert!(!batch.truncated);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].root, "project-100");
         assert!(!root.path().join("engine-executed").exists());
         Ok(())
     }
@@ -1372,71 +1314,22 @@ mod tests {
     }
 
     #[test]
-    fn test_available_batch_character_bounds_report_omitted_commands()
+    fn test_available_batch_keeps_long_roots_and_commands_past_the_configuration_size()
     -> Result<(), Box<dyn std::error::Error>> {
-        for (root_chars, command_chars, retained) in [
-            (
-                MAP_RECOMMENDATION_ROOT_CHARS_MAX - 1,
-                MAP_RECOMMENDATION_COMMAND_CHARS_MAX - 1,
-                true,
-            ),
-            (
-                MAP_RECOMMENDATION_ROOT_CHARS_MAX,
-                MAP_RECOMMENDATION_COMMAND_CHARS_MAX,
-                true,
-            ),
-            (MAP_RECOMMENDATION_ROOT_CHARS_MAX + 1, 1, false),
-            (1, MAP_RECOMMENDATION_COMMAND_CHARS_MAX + 1, false),
-        ] {
-            let mut batch = LspRecommendationBatch {
-                items: Vec::new(),
-                truncated: false,
-            };
-            let mut bytes = 0;
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        let length = usize::try_from(CONFIGURATION_FILE_BYTES_MAX)?;
+        for _ in 0..2 {
             append_recommendation(
                 &mut batch,
                 &mut bytes,
-                available_item("r".repeat(root_chars), "c".repeat(command_chars)),
+                available_item("r".repeat(length), "c".repeat(length)),
                 RecommendationSelection::Available,
                 Path::new("."),
             )?;
-            assert_eq!(batch.items.len(), usize::from(retained));
-            assert_eq!(batch.truncated, !retained);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn test_available_batch_byte_bound_retains_existing_commands()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let maximum = usize::try_from(CONFIGURATION_FILE_BYTES_MAX)?;
-        for total in [maximum - 1, maximum, maximum + 1] {
-            let mut batch = LspRecommendationBatch {
-                items: Vec::new(),
-                truncated: false,
-            };
-            let mut bytes = 0;
-            // Thirty-two rows contribute five bytes each for language and root.
-            let command_bytes = total - 32 * 5;
-            for index in 0..32 {
-                let length = if index == 31 {
-                    command_bytes - 31 * MAP_RECOMMENDATION_COMMAND_CHARS_MAX
-                } else {
-                    MAP_RECOMMENDATION_COMMAND_CHARS_MAX
-                };
-                if !append_recommendation(
-                    &mut batch,
-                    &mut bytes,
-                    available_item(".".to_owned(), "c".repeat(length)),
-                    RecommendationSelection::Available,
-                    Path::new("."),
-                )? {
-                    break;
-                }
-            }
-            assert_eq!(batch.items.len(), if total > maximum { 31 } else { 32 });
-            assert_eq!(batch.truncated, total > maximum);
-        }
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].root.len(), length);
         Ok(())
     }
 
@@ -1566,7 +1459,6 @@ mod tests {
             search,
         )?;
         let steps: Vec<_> = complete
-            .items
             .iter()
             .map(|item| {
                 (
@@ -1607,7 +1499,7 @@ mod tests {
             ]
         );
         assert!(matches!(
-            &complete.items[1].status,
+            &complete[1].status,
             LspRecommendationStatus::Missing { program, scope: SearchScope::Local, .. }
                 if program == "typescript-language-server"
         ));
@@ -1619,8 +1511,7 @@ mod tests {
             RecommendationSelection::Available,
             search,
         )?;
-        assert_eq!(available.items, complete.items);
-        assert!(!available.truncated);
+        assert_eq!(available, complete);
         Ok(())
     }
 
@@ -1724,7 +1615,6 @@ mod tests {
             Some(OsStr::new("/missing")),
         )?;
         let steps: Vec<_> = batch
-            .items
             .iter()
             .map(|item| {
                 (
@@ -1781,7 +1671,7 @@ mod tests {
             Some(OsStr::new("/missing")),
         )?;
         assert_eq!(
-            batch.items[0].status,
+            batch[0].status,
             LspRecommendationStatus::Embedded {
                 engine: EmbeddedEngine::Ty,
                 commands: vec!["rift config set languages.python.lsp.embedded ty".to_owned()],
@@ -1796,10 +1686,7 @@ mod tests {
             RecommendationSelection::Available,
             Some(OsStr::new("/missing")),
         )?;
-        assert_eq!(
-            available.items, batch.items,
-            "the map lists the embedded command"
-        );
+        assert_eq!(available, batch, "the map lists the embedded command");
         Ok(())
     }
 
@@ -1869,9 +1756,8 @@ mod tests {
             RecommendationSelection::Available,
             Some(bin.as_os_str()),
         )?;
-        assert_eq!(batch.items.len(), 2);
+        assert_eq!(batch.len(), 2);
         for (item, server) in batch
-            .items
             .into_iter()
             .zip([JvmLanguageServer::Java, JvmLanguageServer::Kotlin])
         {

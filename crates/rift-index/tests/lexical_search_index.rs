@@ -14,9 +14,8 @@ use rift_index::{
     LexicalStamp, RevisionScoped,
 };
 use rift_ranking::{
-    DocumentFields, DocumentIdentity, DocumentKind, DocumentLocation, FieldSet,
-    IDENTIFIER_TERMS_BYTES_MAX, IndexDocument, ParsedQuery, QueryPhase, SearchableField,
-    identifier_terms,
+    DocumentFields, DocumentIdentity, DocumentKind, DocumentLocation, FieldSet, IndexDocument,
+    ParsedQuery, QueryPhase, SearchableField, identifier_terms,
 };
 use tempfile::TempDir;
 use toasty::Db;
@@ -98,7 +97,7 @@ fn document(
         kind,
         digest,
         fields,
-    )?)
+    ))
 }
 
 /// Builds one text-file document under an explicit identity: the final path segment with
@@ -112,10 +111,7 @@ fn text_chunk(
     let name = path.rsplit('/').next().unwrap_or(path);
     let fields = DocumentFields::empty()
         .with(SearchableField::Name, name)
-        .with(
-            SearchableField::IdentifierTerms,
-            identifier_terms([name], IDENTIFIER_TERMS_BYTES_MAX),
-        )
+        .with(SearchableField::IdentifierTerms, identifier_terms([name]))
         .with(SearchableField::FileContent, content);
     document(identity, path, DocumentKind::TextFile, fields)
 }
@@ -135,10 +131,7 @@ fn symbol_document(
 ) -> Result<IndexDocument, Box<dyn std::error::Error>> {
     let fields = DocumentFields::empty()
         .with(SearchableField::Name, name)
-        .with(
-            SearchableField::IdentifierTerms,
-            identifier_terms([name], IDENTIFIER_TERMS_BYTES_MAX),
-        )
+        .with(SearchableField::IdentifierTerms, identifier_terms([name]))
         .with(SearchableField::Signature, signature);
     document(identity, path, DocumentKind::Symbol, fields)
 }
@@ -571,7 +564,7 @@ async fn test_lexical_search_index_replace_all_refuses_a_document_addressed_by_a
         DocumentKind::Symbol,
         digest,
         fields,
-    )?;
+    );
 
     let error = index
         .replace_all(&[packaged], "revision-2")

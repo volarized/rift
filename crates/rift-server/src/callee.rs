@@ -34,13 +34,6 @@ use crate::read::ReadService;
 /// stub's path below typeshed's `stdlib` folder.
 const VENDORED_STDLIB_PREFIX: &str = "vendored://stdlib/";
 
-/// Most registry source folders below `$CARGO_HOME/registry/src` the roots read. Cargo
-/// keeps one per registry the machine fetched from, so a machine holds a handful.
-const REGISTRY_SOURCES_MAX: usize = 64;
-
-/// Bytes one `typescript` `package.json` may hold before the roots leave it unread.
-const PACKAGE_MANIFEST_BYTES_MAX: u64 = 1 << 20;
-
 /// The npm package whose `lib.*.d.ts` files declare the ECMAScript built-ins.
 const TYPESCRIPT_PACKAGE: &str = "typescript";
 
@@ -182,7 +175,7 @@ impl CalleeRoots {
             Some(capture_admitted_text(
                 &root,
                 PACKAGE_MANIFEST_FILE_NAME,
-                PACKAGE_MANIFEST_BYTES_MAX,
+                bytes_max,
             )?)
         } else {
             None
@@ -389,19 +382,10 @@ fn engine_registry_sources(engines: &EnginePool) -> Vec<PathBuf> {
     }
     sources.sort();
     sources.dedup();
-    if sources.len() > REGISTRY_SOURCES_MAX {
-        rift_tracing::warn!(
-            component = "engine",
-            folders = sources.len(),
-            bound = REGISTRY_SOURCES_MAX,
-            "Cargo registry source folders past the bound address no target"
-        );
-        sources.truncate(REGISTRY_SOURCES_MAX);
-    }
     registry_spellings(sources)
 }
 
-/// Retains the configured and canonical spelling of each bounded registry root.
+/// Retains the configured and canonical spelling of each registry root.
 fn registry_spellings(sources: Vec<PathBuf>) -> Vec<PathBuf> {
     let canonical = sources
         .iter()
@@ -422,8 +406,7 @@ fn cargo_home() -> Option<PathBuf> {
         .or_else(|| std::env::home_dir().map(|home| home.join(".cargo")))
 }
 
-/// The registry source folders below `cargo_home`, in name order, at most
-/// `REGISTRY_SOURCES_MAX`. Cargo unpacks a registry package below one per registry,
+/// The registry source folders below `cargo_home`, in name order. Cargo unpacks a registry package below one per registry,
 /// `registry/src/index.crates.io-<hash>` for crates.io.
 fn registry_sources(cargo_home: Option<&Path>) -> Vec<PathBuf> {
     let Some(sources) = cargo_home.map(|home| home.join("registry").join("src")) else {
@@ -438,16 +421,6 @@ fn registry_sources(cargo_home: Option<&Path>) -> Vec<PathBuf> {
         .map(|entry| entry.path())
         .collect();
     folders.sort();
-    let listed = folders.len();
-    if listed > REGISTRY_SOURCES_MAX {
-        rift_tracing::warn!(
-            component = "engine",
-            folders = listed,
-            bound = REGISTRY_SOURCES_MAX,
-            "Cargo registry source folders past the bound address no callee"
-        );
-        folders.truncate(REGISTRY_SOURCES_MAX);
-    }
     folders
 }
 
@@ -494,17 +467,9 @@ fn node_package_root(module: &Path, name: &str, known: &[PackageRoot]) -> Option
     })
 }
 
-/// The `version` one `package.json` names, when it is a file of at most
-/// `PACKAGE_MANIFEST_BYTES_MAX` bytes naming one.
+/// The `version` one `package.json` names, when it is a file naming one.
 fn package_version(manifest: &Path) -> Option<String> {
-    let file = fs::File::open(manifest).ok()?;
-    let mut bytes = Vec::new();
-    file.take(PACKAGE_MANIFEST_BYTES_MAX + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if u64::try_from(bytes.len()).ok()? > PACKAGE_MANIFEST_BYTES_MAX {
-        return None;
-    }
+    let bytes = fs::read(manifest).ok()?;
     let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let version = manifest.get("version")?.as_str()?;
     (!version.is_empty()).then(|| version.to_owned())
@@ -1108,15 +1073,15 @@ mod tests {
     }
 
     #[test]
-    fn registry_sources_stop_at_their_bound() -> TestResult {
+    fn registry_sources_list_every_folder() -> TestResult {
         let home = tempfile::tempdir()?;
         let sources = home.path().join("registry").join("src");
-        for index in 0..=super::REGISTRY_SOURCES_MAX {
+        for index in 0..100 {
             std::fs::create_dir_all(sources.join(format!("registry-{index:03}")))?;
         }
         let listed = registry_sources(Some(home.path()));
-        assert_eq!(listed.len(), super::REGISTRY_SOURCES_MAX);
-        assert_eq!(listed[0], sources.join("registry-000"));
+        assert_eq!(listed.len(), 100);
+        assert_eq!(listed[99], sources.join("registry-099"));
         Ok(())
     }
 
@@ -1148,7 +1113,7 @@ mod tests {
     }
 
     #[test]
-    fn a_package_version_is_read_from_a_bounded_manifest_naming_one() -> TestResult {
+    fn a_package_version_is_read_from_a_complete_manifest_naming_one() -> TestResult {
         let directory = tempfile::tempdir()?;
         let manifest = directory.path().join("package.json");
         std::fs::write(&manifest, r#"{"name": "typescript", "version": "5.9.3"}"#)?;
@@ -1157,9 +1122,9 @@ mod tests {
             std::fs::write(&manifest, text)?;
             assert_eq!(package_version(&manifest), None, "{text}");
         }
-        let padding = " ".repeat(usize::try_from(super::PACKAGE_MANIFEST_BYTES_MAX)?);
+        let padding = " ".repeat(2 << 20);
         std::fs::write(&manifest, format!(r#"{{"version": "1.0.0"}}{padding}"#))?;
-        assert_eq!(package_version(&manifest), None, "past the bound");
+        assert_eq!(package_version(&manifest), Some("1.0.0".to_owned()));
         assert_eq!(package_version(&directory.path().join("absent.json")), None);
         Ok(())
     }
@@ -1235,7 +1200,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn installed_capture_refuses_a_manifest_outside_the_admitted_root() -> TestResult {
         use std::fs;

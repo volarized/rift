@@ -44,10 +44,9 @@ use rift_provider::{
     AssembledSymbol, Component, CompositionBuilder, NormalizedGraph, ProviderComposition,
 };
 use rift_ranking::{
-    DOCUMENTATION_BYTES_MAX, DocumentFields, DocumentIdentity, DocumentKind, DocumentLocation,
-    IDENTIFIER_TERMS_BYTES_MAX, IdentifierMatch, IdentifierMatcher, IdentifierRanking,
-    IndexDocument, ParsedQuery, RankingInput, SIGNATURE_BYTES_MAX, SearchableField,
-    identifier_terms,
+    DocumentFields, DocumentIdentity, DocumentKind, DocumentLocation, IdentifierMatch,
+    IdentifierMatcher, IdentifierRanking, IndexDocument, ParsedQuery, RankingInput,
+    SearchableField, identifier_terms,
 };
 use rift_syntax::{
     ByteRange, SyntaxDocument, SyntaxLimits, SyntaxMatch, SyntaxProvider, SyntaxSource,
@@ -1428,71 +1427,28 @@ impl<File> IndexRead<File> {
     }
 }
 
-/// Files one build names in the log, one record each, before it counts the rest.
-///
-/// A tree whose every file breaches a bound would otherwise write one record per file and
-/// evict everything else the build recorded from the bounded log store.
-const OMITTED_FILE_RECORDS_MAX: u32 = 64;
-
-/// The log records one build writes for the files it leaves out or holds unparsed.
-///
-/// The first [`OMITTED_FILE_RECORDS_MAX`] files read get one record each, naming the path and
-/// the reason with its bound and measured value; each publication of the contents then writes
-/// one record counting the files past them, so a build writes at most
-/// `OMITTED_FILE_RECORDS_MAX` named records and one count per publication, whatever the number
-/// of files a bound left out. Answers carry
-/// nothing for these files: a file a bound left out is outside the indexed set, as a file
-/// the source policy excludes is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct OmittedFileRecords {
-    named: u32,
-    counted: u64,
-}
-
-impl OmittedFileRecords {
-    /// Names one file this build read and did not parse, or counts it past the bound.
-    fn record(&mut self, warning: &WorkspaceIndexWarning) {
-        if self.named >= OMITTED_FILE_RECORDS_MAX {
-            self.counted = self.counted.saturating_add(1);
-            return;
-        }
-        self.named += 1;
-        let path = warning.path().as_str();
-        let reason = warning.reason();
-        if warning.holds_text() {
-            rift_tracing::info!(
-                component = "index",
-                operation = "index.build",
-                path = path,
-                reason = %reason,
-                "file held unparsed in the index"
-            );
-        } else {
-            rift_tracing::info!(
-                component = "index",
-                operation = "index.build",
-                path = path,
-                reason = %reason,
-                "file left out of the index"
-            );
-        }
-    }
-
-    /// Writes the one record counting the files past the named ones since these contents
-    /// last wrote it, or none when every file was named.
-    fn publish(&mut self) {
-        if self.counted == 0 {
-            return;
-        }
-        let counted = self.counted;
+/// Writes the log record naming one file a build read and did not parse, with the reason,
+/// its bound and measured value. Answers carry nothing for these files: a file a bound left
+/// out is outside the indexed set, as a file the source policy excludes is.
+fn record_omitted(warning: &WorkspaceIndexWarning) {
+    let path = warning.path().as_str();
+    let reason = warning.reason();
+    if warning.holds_text() {
         rift_tracing::info!(
             component = "index",
             operation = "index.build",
-            counted = counted,
-            named_max = OMITTED_FILE_RECORDS_MAX,
-            "more files left out of the index or held unparsed than one build names"
+            path = path,
+            reason = %reason,
+            "file held unparsed in the index"
         );
-        self.counted = 0;
+    } else {
+        rift_tracing::info!(
+            component = "index",
+            operation = "index.build",
+            path = path,
+            reason = %reason,
+            "file left out of the index"
+        );
     }
 }
 
@@ -1562,7 +1518,6 @@ pub(crate) struct IndexContents {
     raw_syntax: BTreeMap<ProjectPath, FrameworkFileFacts>,
     left_out: BTreeMap<ProjectPath, LeftOutFileState>,
     warnings: Vec<WorkspaceIndexWarning>,
-    omitted: OmittedFileRecords,
     /// Whether these contents are a part of the sources a preparation is still reading.
     /// Their publication leaves the static pass to the one that holds every source.
     partial: bool,
@@ -2840,7 +2795,6 @@ impl IndexContents {
             raw_syntax: index.raw_syntax.clone(),
             left_out: index.left_out.clone(),
             warnings: index.warnings.clone(),
-            omitted: OmittedFileRecords::default(),
             partial: false,
         }
     }
@@ -2863,7 +2817,6 @@ impl IndexContents {
                 .filter(|warning| !touched.contains(warning.path()))
                 .cloned()
                 .collect(),
-            omitted: OmittedFileRecords::default(),
             partial: false,
         };
         for path in changes.paths() {
@@ -3005,13 +2958,13 @@ impl IndexContents {
             }
             IndexRead::Skipped(warning) if warning.holds_text() => {
                 self.hold_text_file(text_file);
-                self.omitted.record(&warning);
+                record_omitted(&warning);
                 self.warnings.push(warning);
             }
             IndexRead::Skipped(warning) => {
                 self.left_out
                     .insert(text_file.path().clone(), LeftOutFileState::of(&text_file));
-                self.omitted.record(&warning);
+                record_omitted(&warning);
                 self.warnings.push(warning);
             }
         }
@@ -3264,7 +3217,7 @@ impl IndexContents {
 
     /// Records one file the catalog read left out.
     pub(crate) fn leave_out(&mut self, warning: WorkspaceIndexWarning) {
-        self.omitted.record(&warning);
+        record_omitted(&warning);
         self.warnings.push(warning);
     }
 
@@ -3280,7 +3233,7 @@ impl IndexContents {
             |text_file| LeftOutFileState::of(&text_file),
         );
         self.left_out.insert(path.clone(), state);
-        self.omitted.record(&warning);
+        record_omitted(&warning);
         self.warnings.push(warning);
         self.sort_warnings();
         true
@@ -3289,7 +3242,6 @@ impl IndexContents {
     /// The same contents with the warnings in project-path order.
     fn sorted(mut self) -> Self {
         self.sort_warnings();
-        self.omitted.publish();
         self
     }
 
@@ -5908,9 +5860,6 @@ impl WorkspaceIndex {
             return None;
         }
         let readable = ReadableSymbol::new(self.semantics.assembled_record(&record)?)?;
-        if !rift_protocol::read::symbol_name_is_public(readable.facts().name()) {
-            return None;
-        }
         let starts = rift_core::line::line_starts(file.source());
         let declaration = self
             .declaration_facts(matched, &provider, &readable, &starts)
@@ -7376,12 +7325,8 @@ fn built_contents_with_owner(
                             raw_syntax,
                             left_out,
                             warnings,
-                            mut omitted,
                             partial: _,
                         } = contents;
-                        // The admission passes above can leave declarations out after the
-                        // contents were sorted; their count belongs to this publication.
-                        omitted.publish();
                         return Ok(BuiltContents {
                             files,
                             text_files,
@@ -9826,7 +9771,6 @@ pub(crate) fn declaration_fields(symbol: &SyntaxSymbol) -> DocumentFields {
         [symbol.name.as_str(), symbol.qualified_name.as_str()]
             .into_iter()
             .chain(containers),
-        IDENTIFIER_TERMS_BYTES_MAX,
     );
     DocumentFields::empty()
         .with(SearchableField::Name, symbol.name.clone())
@@ -9847,50 +9791,26 @@ pub(crate) fn declaration_fields(symbol: &SyntaxSymbol) -> DocumentFields {
 /// A declaration the grammar marks callable in several forms renders each of them, so a
 /// caller searching for a parameter name reaches the form that declares it.
 fn rendered_signatures(symbol: &SyntaxSymbol) -> String {
-    bounded_field(
-        &symbol
-            .signatures
-            .iter()
-            .map(|signature| signature.display.as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        SIGNATURE_BYTES_MAX,
-    )
+    symbol
+        .signatures
+        .iter()
+        .map(|signature| signature.display.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The doc comments the grammar attached, one per line, comment syntax already stripped.
 fn attached_documentation(symbol: &SyntaxSymbol) -> String {
-    bounded_field(
-        &symbol
-            .documentation
-            .iter()
-            .map(|documentation| documentation.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        DOCUMENTATION_BYTES_MAX,
-    )
+    symbol
+        .documentation
+        .iter()
+        .map(|documentation| documentation.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-/// Cuts one short field to its byte bound at a character boundary, so a truncated field is
-/// still text and never a broken code point.
-///
-/// Only the fields the document shape bounds go through this. A declaration's source and
-/// a text file's content do not: the store carries the operator's own byte bound over
-/// those, and a document past it is left out of the index and recorded rather than
-/// silently shortened.
-fn bounded_field(value: &str, bytes_max: usize) -> String {
-    if value.len() <= bytes_max {
-        return value.to_owned();
-    }
-    let mut end = bytes_max;
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_owned()
-}
-
-/// Assembles one project document, or leaves it out when its address or one of its short
-/// fields runs past what the document shape accepts.
+/// Assembles one project document, or leaves it out when its address runs past what the
+/// document shape accepts.
 ///
 /// Percent-encoding can widen a path or a qualified name past the wire's own address
 /// ceiling, so this is reachable from a legal workspace rather than a programmer error.
@@ -9904,7 +9824,7 @@ pub(crate) fn document(
     left_out: &mut LeftOut,
 ) -> Option<IndexDocument> {
     let digest = fields.digest();
-    let built = DocumentIdentity::new(identity).and_then(|identity| {
+    let built = DocumentIdentity::new(identity).map(|identity| {
         IndexDocument::new(
             identity,
             DocumentLocation::Project(path.clone()),
@@ -10058,9 +9978,7 @@ fn text_document(
     content: &str,
     left_out: &mut LeftOut,
 ) -> Option<IndexDocument> {
-    let terms = name.map_or_else(String::new, |name| {
-        identifier_terms([name], IDENTIFIER_TERMS_BYTES_MAX)
-    });
+    let terms = name.map_or_else(String::new, |name| identifier_terms([name]));
     let fields = DocumentFields::empty()
         .with_optional(SearchableField::Name, name)
         .with(SearchableField::IdentifierTerms, terms)
@@ -10090,16 +10008,6 @@ mod tests {
         error
             .context()
             .find_map(|(key, value)| (key == "path").then(|| PathBuf::from(value)))
-    }
-
-    #[test]
-    fn a_bounded_field_is_cut_back_to_a_character_boundary() {
-        assert_eq!(bounded_field("open", 4), "open");
-        assert_eq!(bounded_field("opens", 4), "open");
-        // `é` takes bytes 1 and 2, so a 2-byte bound would split it.
-        assert_eq!(bounded_field("aéb", 2), "a");
-        assert_eq!(bounded_field("aéb", 3), "aé");
-        assert_eq!(bounded_field("é", 1), "");
     }
 
     fn warning_matches(
@@ -10439,11 +10347,11 @@ mod tests {
         // per declaration would fill the bounded log store from a workspace
         // whose declarations all breach the shape, and evict everything else
         // the pass recorded.
-        let overlong = "n".repeat(rift_ranking::NAME_BYTES_MAX + 1);
+        let overlong = "n".repeat(rift_ranking::IDENTITY_BYTES_MAX + 1);
         let mut left_out = LeftOut::default();
         for name in ["first", "second", "third"] {
             let path = ProjectPath::new(format!("src/{name}.rs")).expect("a legal path");
-            let fields = DocumentFields::empty().with(SearchableField::QualifiedName, &overlong);
+            let fields = DocumentFields::empty().with(SearchableField::Name, name);
             assert!(
                 document(
                     format!("rift://declaration/rust/src/{name}.rs#{overlong}"),
@@ -10453,7 +10361,7 @@ mod tests {
                     &mut left_out,
                 )
                 .is_none(),
-                "a field past the shape leaves the declaration out"
+                "an address past the shape leaves the declaration out"
             );
         }
         assert_eq!(left_out.count, 3, "the pass counts every refusal");
@@ -17649,7 +17557,7 @@ mod tests {
             assert_eq!(object.identity(), Some(identity));
             assert_eq!(object.facts(), readable.facts());
             let wire = object.assembled().to_protocol_symbol(object.facts());
-            assert_eq!(wire.name_is_public(), name == "kept");
+            assert_eq!(wire.name, name);
             let bindings = index.symbols_by_identity(identity, 1).expect("bindings");
             assert_eq!(bindings.len(), 1);
             assert_eq!(bindings[0].file.path().as_str(), "src/lib.rs");

@@ -786,7 +786,7 @@ mod tests {
                 DocumentKind::TextFile,
                 fields.digest(),
                 fields,
-            )?);
+            ));
             recorded.push((project.clone(), crate::FileDigest::of(text.as_bytes())));
             paths.push(project);
         }
@@ -972,7 +972,7 @@ mod tests {
             DocumentKind::TextFile,
             "digest",
             DocumentFields::empty().with(SearchableField::FileContent, text),
-        )?;
+        );
         let metadata = collection(text);
         store
             .replace_all_with_documentation(std::slice::from_ref(&document), "tree1", &metadata)
@@ -1447,6 +1447,6 @@ mod tests {
             DocumentKind::TextFile,
             digest,
             DocumentFields::empty().with(SearchableField::FileContent, text),
-        )?)
+        ))
     }
 }

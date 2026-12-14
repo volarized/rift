@@ -1074,12 +1074,7 @@ fn decode_document(record: LexicalDocumentRecord) -> Result<IndexDocument, RiftE
         kind,
         record.digest,
         fields,
-    )
-    .map_err(|source| {
-        errors::index::lexical_stored_kind_invalid()
-            .source(source)
-            .error()
-    })?;
+    );
     Ok(match record.byte_offset {
         Some(offset) => document.at_byte_offset(stored_byte_offset(offset)?),
         None => document,
@@ -2360,7 +2355,6 @@ mod tests {
             digest,
             fields,
         )
-        .expect("fixture document must construct")
         .at_byte_offset(0)
     }
 
@@ -2413,7 +2407,6 @@ mod tests {
             digest,
             fields,
         )
-        .expect("fixture document must construct")
     }
 
     #[test]
@@ -2555,8 +2548,7 @@ mod tests {
             DocumentKind::Symbol,
             digest,
             fields,
-        )
-        .expect("fixture document must construct");
+        );
         let error = project_location(&document).expect_err("a unit location must refuse");
         assert_eq!(
             error.slug(),
@@ -2875,17 +2867,6 @@ mod tests {
     }
 
     #[test]
-    fn test_a_stored_row_with_a_field_past_its_bound_refuses() {
-        let overlong = "n".repeat(rift_ranking::NAME_BYTES_MAX + 1);
-        let error = decode_document(chunk_record(overlong, 0))
-            .expect_err("a name past its bound is no document");
-        assert_eq!(
-            error.slug().as_str(),
-            "rift.index.lexical_stored_kind_invalid"
-        );
-    }
-
-    #[test]
     fn test_lexical_document_record_debug_formats_declared_fields() {
         let record = LexicalDocumentRecord {
             identity: "crate::a".to_owned(),
@@ -3089,7 +3070,6 @@ mod tests {
             digest,
             fields,
         )
-        .expect("fixture document must construct")
     }
 
     /// One symbol document under `path`: its name, qualified name, derived terms, signature,

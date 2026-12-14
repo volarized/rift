@@ -7,8 +7,7 @@ use rift_ranking::{QueryPhase, RankedCandidates, RankedIdentity, RankingInputKin
 use super::{
     BodyMatching, CandidateScreen, HitPayloads, IdentifierSources, ReadService, Resolution,
     SearchCriteria, SearchDocumentation, StoreAnswer, accepted_query, identifier_input,
-    parsed_query, populate_symbol_lines, resolve_candidate, retain_public_symbol_hits,
-    search_page_limit,
+    parsed_query, populate_symbol_lines, resolve_candidate, search_page_limit,
 };
 use crate::engine_read::EngineReferences;
 use crate::read::results_truncation_warning;
@@ -285,11 +284,6 @@ fn projected_inputs(
                 }
             };
             let mut hit = vec![hit];
-            retain_public_symbol_hits(
-                &mut hit,
-                warnings,
-                &[Some(screen.index), screen.resolution.force_include],
-            )?;
             populate_symbol_lines(&mut hit, screen.index, screen.resolution.force_include)?;
             if criteria.payloads.source {
                 warnings.extend(super::documentation::populate_sources(
