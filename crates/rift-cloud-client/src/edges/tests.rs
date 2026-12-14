@@ -41,7 +41,7 @@ async fn cached_edge_capability_does_not_retry_an_unsupported_operation() {
 
 #[tokio::test]
 async fn missing_edge_coverage_keeps_its_typed_reason() {
-    let value = json!({"outcome":"unavailable", "reason":"insufficient_coverage"});
+    let value = json!({"outcome":"unavailable", "reason":"no_results_found"});
     let (server, client) = operation_client(OperationFixture::EdgeRefusal {
         value: value.clone(),
         problem: false,

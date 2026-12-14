@@ -77,7 +77,7 @@ and index rebuilds:
 num_workers = 4
 worker_queue_timeout = "30s"
 idle_timeout = "30m"
-readiness_timeout = "30s"
+readiness_timeout = "10s"
 ```
 
 - `num_workers` caps concurrent blocking operations and sizes the parser worker pool, 1 to 64
@@ -86,9 +86,11 @@ readiness_timeout = "30s"
   stacking another waiter
 - `idle_timeout` stops the server once no request remains active and that span has passed after
   the last response completed, 1s to 1d. The next `rift mcp` or `rift server start` brings it back
-- `readiness_timeout` bounds one request's waiting, 1s to 1h. A read takes the deadline once,
-  where it enters. Workspace index validation and language-engine reference waits spend what is
-  left of that one budget. A search that meets a pending lexical commit uses identifier matching.
+- `readiness_timeout` bounds one request's waiting, 1s to 1h, and defaults to 10s. A read takes
+  the deadline once, where it enters. While the index is still being prepared, a read waits for
+  it; when the wait ends first, the read fails with `temporarily_unavailable` and reports the
+  indexing progress that `rift index info` shows. Workspace index validation and language-engine
+  reference waits spend what is left of that one budget. A search that meets a pending lexical commit uses identifier matching.
   The server logs `lexical_ranking_unavailable`
 - `port` pins the exact loopback port, 1024 or above. When `port` is omitted, the server picks
   the first free port from `port_range`, which defaults to `{ min = 12000, max = 13000 }`.
@@ -100,9 +102,8 @@ requests as soon as the file is accepted.
 
 <VersionBadge version="v0.0.47" />
 
-Initial source preparation runs in the background. A local read can return prepared files. The
-server logs [`local_index_preparing`](/docs/mcp#reads) independently of lexical readiness. A
-syntax query refuses while source preparation is incomplete.
+Initial source preparation runs in the background. Every read waits for it within
+`readiness_timeout`, then answers from the complete index or fails with the indexing progress.
 
 Three additional keys bound background validation and repository serving:
 
@@ -1211,7 +1212,7 @@ lives in the index database at `.rift/index`. `pool_slots`, `busy_timeout`, and
 
 `[search.query] local_symbol_inventory` defaults to `true`. Set it to `false` when the server
 offers package facts and does not serve a local symbol inventory. A graph query that needs the
-local inventory returns `insufficient_coverage`. Use `SERVICE :search` to select package facts.
+local inventory returns `no_results_found`. Use `SERVICE :search` to select package facts.
 
 <VersionBadge version="v0.0.73" />
 

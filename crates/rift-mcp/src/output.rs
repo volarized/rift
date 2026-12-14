@@ -20,8 +20,6 @@ use text::TextError;
 
 pub(crate) use failure::{ToolFailure, completed_failure};
 pub use policy::OutputPolicy;
-#[cfg(test)]
-pub(crate) use render::INDEXING_MESSAGE;
 pub(crate) use render::{QueryDisplay, QueryOutput};
 pub(crate) use warnings::{log_warnings, record_warnings};
 

@@ -276,7 +276,7 @@ impl RiftMcp {
         let (seeds, coverage) = self
             .blocking
             .run("semantic inventory seeds", move || {
-                capture.local_search_view_input(true)?.inventory_seeds()
+                capture.local_search_view_input()?.inventory_seeds()
             })
             .await?;
         acquired.partial |= coverage == rift_server::InventoryCoverage::Partial;
@@ -691,7 +691,7 @@ impl RiftMcp {
         let seeds = self
             .blocking
             .run("engine inventory seeds", move || {
-                Ok(capture.local_search_view_input(true)?.inventory_seeds()?.0)
+                Ok(capture.local_search_view_input()?.inventory_seeds()?.0)
             })
             .await?;
         let engines = self.engine_pool_for(&resolved.published).await;

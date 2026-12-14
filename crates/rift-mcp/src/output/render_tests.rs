@@ -3804,7 +3804,28 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
                     }],
                 }],
                 pagination: Pagination::new(1, 10, 1),
+                next_cursor: Some("second-page".to_owned()),
             },
+            serde_json::from_value(serde_json::json!({
+                "fqdn": "rift://symbol/rust/app/c#C",
+                "candidates": [{"sources": [target], "edges": [{
+                    "from": from,
+                    "from_symbol": id,
+                    "from_binding": {"cfg": "unix"},
+                    "to": "rift://symbol/rust/app/c#C",
+                    "kind": "calls", "kinds": ["calls"],
+                    "entries": [
+                        {"range": {"start": 20, "end": 23}, "derivation": "resolution",
+                         "target_source": target, "target_binding": {"range": {"start": 4, "end": 9}}},
+                        {"range": {"start": 20, "end": 23}, "derivation": "heuristic",
+                         "confidence": 0.5, "target_source": target,
+                         "target_binding": {"facts": {"cfg": "unix"}, "range": {"start": 11, "end": 19}},
+                         "producer": {"name": "demo-indexer", "revision": "0.6.1"}}
+                    ]
+                }]}],
+                "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
+            }))
+            .expect("incoming edges"),
             SymbolEdgesResult::Candidates {
                 fqdn: address(lonely),
                 candidates: vec![CandidateEdges {
@@ -3813,13 +3834,13 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
                     edges: Vec::new(),
                 }],
                 pagination: Pagination::new(1, 10, 1),
+                next_cursor: None,
             },
             SymbolEdgesResult::Unavailable {
                 fqdn: address(unread),
-                reason: SymbolUnavailableReason::InsufficientCoverage,
+                reason: SymbolUnavailableReason::NoResultsFound,
             },
         ],
-        complete: false,
         warnings: Vec::new(),
     };
     let text = rendered(&answer);
@@ -3834,15 +3855,11 @@ fn edges_render_each_candidate_with_its_edges_and_occurrences() {
         .collect::<Vec<_>>()
         .join("\n")
         + "\n";
-    assert!(
-        text.starts_with(&format!(
-            "{id}\ncandidate:\n{from}\ncalls | {from} | rift://symbol/rust/app/b#B | static\n20-23 | {target}\n\n{lonely}\ncandidate:\n{from}\n\n{unread}\nunavailable | InsufficientCoverage\n"
-        )),
-        "{text}"
-    );
-    assert!(
-        text.ends_with("incomplete: analysis did not cover every edge kind\n"),
-        "{text}"
+    assert_eq!(
+        text,
+        format!(
+            "{id}\nnext_cursor: second-page\ncandidate:\n{from}\ncalls | {from} | rift://symbol/rust/app/b#B | static\n20-23 | {target} | resolution\n\nrift://symbol/rust/app/c#C\ncandidate:\n{target}\ncalls | {id} | cfg: unix | rift://symbol/rust/app/c#C\n20-23 | {target} | resolution | scope 4-9\n20-23 | {target} | heuristic | confidence 0.5 | scope 11-19 | cfg: unix | demo-indexer 0.6.1\n\n{lonely}\ncandidate:\n{from}\n\n{unread}\nunavailable | NoResultsFound\n"
+        )
     );
 }
 
@@ -3866,15 +3883,6 @@ fn canonical_read_render_keeps_missing_and_unavailable_distinct() {
     let text = rendered(&unavailable);
     assert!(text.contains("Indexing in progress, please try again in several seconds."));
     assert!(!text.contains("revision "));
-}
-
-fn local_preparation(prepared: u64, total: Option<u64>) -> ReadWarning {
-    ReadWarning::LocalIndexPreparing {
-        prepared,
-        total,
-        ready_in: None,
-        detail: "selected local files are still being prepared".to_owned(),
-    }
 }
 
 fn pattern_preparation(prepared: u64, total: u64) -> ReadWarning {
@@ -3909,7 +3917,7 @@ fn a_preparing_symbol_read_keeps_the_reason_and_clears_progress_warnings() {
         ],
         warnings: vec![
             ReadWarning::GlobalAccessDisabled,
-            local_preparation(2048, Some(3951)),
+            pattern_preparation(2048, 3951),
         ],
     };
     unavailable.log_warnings();
@@ -3922,7 +3930,7 @@ fn a_preparing_symbol_read_keeps_the_reason_and_clears_progress_warnings() {
 fn a_preparing_search_renders_the_typed_outcome() {
     use rift_protocol::symbol_read::SymbolUnavailableReason;
     let reason = SymbolUnavailableReason::IndexPreparing;
-    let mut unavailable = unavailable_search(reason, vec![local_preparation(17, None)]);
+    let mut unavailable = unavailable_search(reason, vec![pattern_preparation(17, 40)]);
     unavailable.log_warnings();
     let text = rendered(&unavailable);
     assert_eq!(
@@ -3936,10 +3944,7 @@ fn a_preparing_query_leaves_progress_in_the_logs() {
     use rift_protocol::query::QueryReadResult;
     use rift_protocol::symbol_read::SymbolUnavailableReason;
     let reason = SymbolUnavailableReason::IndexPreparing;
-    let warnings = vec![
-        local_preparation(9, Some(12)),
-        pattern_preparation(12_000, 17_500),
-    ];
+    let warnings = vec![pattern_preparation(12_000, 17_500)];
     let answer = QueryReadResult::Unavailable(unavailable_search(reason, warnings));
     let mut output = super::QueryOutput::from(answer);
     output.log_warnings();
@@ -3964,13 +3969,10 @@ fn a_preparing_read_without_counts_still_says_indexing_is_in_progress() {
 fn another_unavailable_reason_keeps_its_name_and_no_progress() {
     use rift_protocol::search_read::SearchUnavailable;
     use rift_protocol::symbol_read::SymbolUnavailableReason;
-    let reason = SymbolUnavailableReason::InsufficientCoverage;
-    let mut unavailable = unavailable_search(reason, vec![local_preparation(1, Some(2))]);
+    let reason = SymbolUnavailableReason::NoResultsFound;
+    let mut unavailable = unavailable_search(reason, vec![pattern_preparation(1, 2)]);
     unavailable.log_warnings();
-    assert_eq!(
-        rendered(&unavailable),
-        "unavailable | InsufficientCoverage\n"
-    );
+    assert_eq!(rendered(&unavailable), "unavailable | NoResultsFound\n");
     let SearchUnavailable::Unavailable { warnings, .. } = unavailable;
     assert!(
         warnings.is_empty(),

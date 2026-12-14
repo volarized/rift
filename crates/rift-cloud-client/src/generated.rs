@@ -2950,12 +2950,6 @@ pub struct ReadWarning {
     /// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
     /// lowercase hex characters, and the serial moves on each publication that changes a file.
     pub captured_tree_revision: Option<String>,
-    /// Selected workspace files whose capture and analysis have finished.
-    pub prepared: Option<u64>,
-    /// Selected workspace files, once discovery has finished.
-    pub total: Option<u64>,
-    /// A duration: an integer magnitude with a required unit suffix `ms`, `s`, `m`, `h`, or `d`.
-    pub ready_in: Option<String>,
     /// Terms and quoted phrases the query was cut to: the server's bound on one
     /// parsed query.
     pub terms_max: Option<u64>,
@@ -2968,6 +2962,11 @@ pub struct ReadWarning {
     pub matches_per_file: Option<u64>,
     /// The files cut at the bound.
     pub files: Option<Vec<String>>,
+    /// Rows of stored file text the trigram index holds: one per file, or one per
+    /// chunk of a file split under `[search.text]`.
+    pub prepared: Option<u64>,
+    /// Rows of stored file text the store holds.
+    pub total: Option<u64>,
     /// The files past `max_chunk` the request's `paths` reach.
     pub skipped: Option<u64>,
     /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
@@ -3041,8 +3040,6 @@ impl<'de> serde::Deserialize<'de> for SyntaxFramework {
 /// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
 /// lowercase hex characters, and the serial moves on each publication that changes a file.
 pub type TreeRevision = String;
-/// A duration: an integer magnitude with a required unit suffix `ms`, `s`, `m`, `h`, or `d`.
-pub type Duration = String;
 /// Bounded classes a global API failure can carry in a read warning.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum GlobalFailureClass {
@@ -3298,8 +3295,8 @@ pub enum SymbolUnavailableReason {
     ReadFailed,
     /// The publication failed validation.
     CorruptPublication,
-    /// Accepted facts do not cover this exact selection.
-    InsufficientCoverage,
+    /// The read found nothing it can answer for this exact selection.
+    NoResultsFound,
     /// The requested captured view expired or was explicitly removed.
     ViewExpired,
     /// The captured view belongs to another workspace or scope mapping.
@@ -3316,7 +3313,7 @@ impl core::fmt::Display for SymbolUnavailableReason {
             Self::IndexPreparing => write!(f, "index_preparing"),
             Self::ReadFailed => write!(f, "read_failed"),
             Self::CorruptPublication => write!(f, "corrupt_publication"),
-            Self::InsufficientCoverage => write!(f, "insufficient_coverage"),
+            Self::NoResultsFound => write!(f, "no_results_found"),
             Self::ViewExpired => write!(f, "view_expired"),
             Self::ViewContext => write!(f, "view_context"),
             Self::ResultBound => write!(f, "result_bound"),
@@ -3335,7 +3332,7 @@ impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
             "index_preparing" => Ok(SymbolUnavailableReason::IndexPreparing),
             "read_failed" => Ok(SymbolUnavailableReason::ReadFailed),
             "corrupt_publication" => Ok(SymbolUnavailableReason::CorruptPublication),
-            "insufficient_coverage" => Ok(SymbolUnavailableReason::InsufficientCoverage),
+            "no_results_found" => Ok(SymbolUnavailableReason::NoResultsFound),
             "view_expired" => Ok(SymbolUnavailableReason::ViewExpired),
             "view_context" => Ok(SymbolUnavailableReason::ViewContext),
             "result_bound" => Ok(SymbolUnavailableReason::ResultBound),
@@ -3349,7 +3346,7 @@ impl<'de> serde::Deserialize<'de> for SymbolUnavailableReason {
                             "index_preparing",
                             "read_failed",
                             "corrupt_publication",
-                            "insufficient_coverage",
+                            "no_results_found",
                             "view_expired",
                             "view_context",
                             "result_bound",
@@ -4853,7 +4850,7 @@ pub enum SearchPackagesResponse {
     ///default: Unknown response
     Unknown,
 }
-/// Reads one exact logical symbol, or each of a list of distinct symbols, obtained from discovery or another read. The answer holds one entry per requested address, in request order: `found`, `missing` when the completely searched release holds no such symbol, or `unavailable` with its reason. The caller selects each entry's declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `insufficient_coverage` when it cannot establish that history.
+/// Reads one exact logical symbol, or each of a list of distinct symbols, obtained from discovery or another read. The answer holds one entry per requested address, in request order: `found`, `missing` when the completely searched release holds no such symbol, or `unavailable` with its reason. The caller selects each entry's declarations with `page` and `max_results`, and pins later pages with `revision`. A `found` answer to a request whose `include.history` is `true` **MUST** carry `history`: the collected releases of the symbol's owner that introduced, changed, or removed its declaration, as `introduced_in_release`, `changed_in_release`, and `removed_in_release` edges, newest release first. The server answers `unavailable` with reason `no_results_found` when it cannot establish that history.
 #[derive(Debug, Clone, validator::Validate, oas3_gen_support::Default)]
 pub struct SymbolsRequest {
     /// Reads one exact logical symbol, or each of a list, obtained from discovery or another read.

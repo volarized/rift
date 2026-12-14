@@ -4,12 +4,11 @@ Generated from the served tool surface.
 
 ## edges
 
-Reads the edges of each candidate at each public `fqdn`, in request order. `source` and
-`binding` select candidates before grouping and paging, as in `symbols`. Each edge groups
-the occurrences of one source contribution reaching one target candidate under one exact
-`kind`; each entry is one physical occurrence. `direction` reads `in` or `out` alone.
-`complete` is `false` when analysis left an edge kind uncovered, so empty edges prove
-nothing. Use `search` for walks over several edges.
+Reads each candidate's edges at each public `fqdn`, in request order. `source` and
+`binding` select candidates, and `page` selects their page. `max_results` bounds
+candidates and edge entries; claims at one physical occurrence stay together.
+Continue with `edge_cursor` from `next_cursor`, keeping the selection, direction and
+`max_results`. `direction` reads `in` or `out` alone. Use `search` for walks over edges.
 
 Parameters:
 
@@ -20,7 +19,8 @@ Parameters:
 - `direction` - `in` or `out` reads one direction.
 - `include` - Projections attached to each edge.
 - `page` - One-based candidate page after selection.
-- `max_results` - Candidates per page, at most 10,000.
+- `edge_cursor` - Opaque continuation of one requested symbol's entries on the selected candidate page.
+- `max_results` - Candidates and edge entries per page, at most 10,000.
 
 ## feedback
 
@@ -58,9 +58,8 @@ and flows between them. Search supports queries in SPARQL language, and follows 
 In `SERVICE :search`, `:paths "src/**"` selects one include glob, equivalent to
 `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
 `exclude` lists for several globs.
-A query over the captured inventory answers from partly covered facts. A query whose
-answer needs every fact answers `unavailable` with `insufficient_coverage` when the
-selected coverage cannot establish that answer. A bound ends the answer with the rows
+A query whose answer needs every fact it selects answers `unavailable` with
+`no_results_found` when the server cannot establish that answer. A bound ends the answer with the rows
 it reached. The server records read warnings and bounds in its logs.
 
 Parameters:

@@ -73,8 +73,6 @@ impl From<&rift_protocol::query::QueryConfiguration> for RetainedViewLimits {
 #[derive(Debug)]
 pub struct LocalSymbolViewInput {
     material: Arc<LocalSymbolMaterial>,
-    /// Whether the publication completed its bounded discovery and assembly.
-    pub ready: bool,
     /// Owning material charge, including retained source, facts and admitted caches.
     retained_bytes: usize,
     query: Option<HeldQuery>,
@@ -202,7 +200,6 @@ impl LocalSymbolViewInput {
             ..local_view_input(
                 Arc::new(self.material.index.with_sources(sources)?),
                 self.material.metadata.to_vec(),
-                self.ready,
             )
         })
     }
@@ -236,7 +233,7 @@ impl LocalSymbolViewInput {
         Ok(Self {
             query: self.query,
             expires: self.expires,
-            ..local_view_input(Arc::clone(&self.material.index), metadata, self.ready)
+            ..local_view_input(Arc::clone(&self.material.index), metadata)
         })
     }
 
@@ -263,7 +260,7 @@ impl LocalSymbolViewInput {
                 .error()
         };
         let index = &self.material.index;
-        if !self.ready || !index.objects_complete() {
+        if !index.objects_complete() {
             return Err(unavailable());
         }
         let mut seeds = Vec::new();
@@ -296,7 +293,7 @@ impl LocalSymbolViewInput {
         &self,
     ) -> Result<(Vec<rift_protocol::read::SymbolFqdn>, InventoryCoverage), RiftError> {
         let index = &self.material.index;
-        let coverage = if self.ready && index.objects_complete() {
+        let coverage = if index.objects_complete() {
             InventoryCoverage::Complete
         } else {
             InventoryCoverage::Partial
@@ -327,11 +324,6 @@ impl LocalSymbolViewInput {
     ) -> Result<InventoryCoverage, RiftError> {
         use rift_search::sparql::{GraphFact, RevisionIri, SymbolAddress, SymbolSelection};
 
-        if !self.ready {
-            return errors::server::search_coverage_unavailable()
-                .operation("graph query acquisition")
-                .fail();
-        }
         let metadata: CapturedMetadata = serde_json::from_slice(&self.material.metadata)
             .map_err(|error| material_error("decode captured metadata", &error))?;
         let revision = RevisionIri::parse(&metadata.revision.to_string())?;
@@ -481,7 +473,6 @@ struct HeldQuery {
 #[derive(Debug, Clone)]
 struct HeldView {
     material: Arc<LocalSymbolMaterial>,
-    ready: bool,
     retained_bytes: usize,
     view: CapturedView,
     expires: SystemTime,
@@ -863,9 +854,8 @@ impl LocalSymbolViews {
             });
         let retained_bytes = input.retained_bytes;
         let index_bytes = input.material.index.retained_material_bytes();
-        let ready = input.ready;
         if retained_bytes == 0 {
-            refuse_material(&state, limits, retained_bytes, index_bytes, ready, 0);
+            refuse_material(&state, limits, retained_bytes, index_bytes, 0);
             return Ok(None);
         }
         let id = self.next_key(&mut state)?;
@@ -881,7 +871,6 @@ impl LocalSymbolViews {
         };
         let held = HeldView {
             material: input.material,
-            ready,
             retained_bytes,
             view: view.clone(),
             expires,
@@ -890,14 +879,14 @@ impl LocalSymbolViews {
         };
         let alone = state.single_view_bytes(&id, &held, limits.bytes_max);
         if alone == usize::MAX || alone > limits.bytes_max {
-            refuse_material(&state, limits, retained_bytes, index_bytes, ready, alone);
+            refuse_material(&state, limits, retained_bytes, index_bytes, alone);
             return Ok(None);
         }
         let (released, fits) = Self::admit_material(&mut state, &id, held, limits);
         if !fits {
             // Every other view is released; the released keys alone push past the bound.
             state.views.remove(&id);
-            refuse_material(&state, limits, retained_bytes, index_bytes, ready, alone);
+            refuse_material(&state, limits, retained_bytes, index_bytes, alone);
             return Ok(None);
         }
         if released > 0 {
@@ -940,7 +929,7 @@ impl LocalSymbolViews {
         // The configured view bound caps this lookup at `retained_views` entries.
         state.views.values_mut().find_map(|held| {
             let query = held.query.as_ref()?;
-            let selected = held.ready && &query.key == key;
+            let selected = &query.key == key;
             selected.then(|| {
                 held.used = used;
                 (held.view.clone(), Arc::clone(&query.bytes))
@@ -1045,9 +1034,6 @@ impl LocalSymbolViews {
         if held.material.index.root() != root || held.material.index.namespace() != owner {
             return Err(SymbolUnavailableReason::ViewContext);
         }
-        if !held.ready {
-            return Err(SymbolUnavailableReason::IndexPreparing);
-        }
         held.used = used;
         Ok(held.clone())
     }
@@ -1058,7 +1044,6 @@ fn refuse_material(
     limits: RetainedViewLimits,
     incoming_bytes: usize,
     index_bytes: usize,
-    ready: bool,
     view_bytes: usize,
 ) {
     rift_tracing::warn!(
@@ -1068,7 +1053,6 @@ fn refuse_material(
         view_bytes,
         incoming_bytes,
         index_bytes,
-        ready,
         bytes_max = limits.bytes_max,
         "retained read material exceeds the byte bound"
     );
@@ -1119,9 +1103,9 @@ impl ReadService {
     ///
     /// # Errors
     /// Returns the original captured index or read failure.
-    pub fn local_search_view_input(&self, ready: bool) -> Result<LocalSymbolViewInput, RiftError> {
+    pub fn local_search_view_input(&self) -> Result<LocalSymbolViewInput, RiftError> {
         let (index, metadata) = self.local_view_material()?;
-        Ok(local_view_input(index, metadata, ready))
+        Ok(local_view_input(index, metadata))
     }
 
     fn local_view_material(
@@ -1147,7 +1131,6 @@ fn material_error(operation: &str, error: &impl std::fmt::Display) -> RiftError 
 fn local_view_input(
     index: Arc<rift_index::WorkspaceSymbolView>,
     metadata: Vec<u8>,
-    ready: bool,
 ) -> LocalSymbolViewInput {
     let material = Arc::new(LocalSymbolMaterial {
         index,
@@ -1158,7 +1141,6 @@ fn local_view_input(
         .saturating_add(material.metadata.len());
     LocalSymbolViewInput {
         material,
-        ready,
         retained_bytes,
         query: None,
         expires: None,

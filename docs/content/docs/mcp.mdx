@@ -227,6 +227,10 @@ The answer holds one entry per address, in request order. Each entry contains in
 candidates. TypeScript overloads and merged declarations contribute sources to one candidate;
 independent declarations remain separate.
 
+`symbols` answers declarations of programming languages, which have public symbol addresses.
+Markdown headings and JSON, YAML, and TOML keys belong to their file and have no symbol
+address; find them with [`search`](#tool-search).
+
 <ReadExample name="local-symbol" />
 
 Use `include: ["signatures", "documentation"]` to request authored metadata. Each source keeps
@@ -257,8 +261,10 @@ candidate's sources. Several independent candidates can share one address, such 
 
 <ReadExample name="multi-declaration-next" />
 
-A completed selection with no candidates proves absence. An unavailable entry carries the
-requested `fqdn` and a typed `reason`, including insufficient coverage or a refused selection.
+A completed selection with no candidates proves absence and answers an empty list. When the
+server cannot prove absence and finds no candidate, the entry is unavailable with
+`no_results_found`; candidates that are found always answer. An unavailable entry carries the
+requested `fqdn` and a typed `reason`, such as `no_results_found` or a refused selection.
 A conflicting source and binding cannot establish absence.
 The result's `revision` names the publication shared by candidates and proven absence.
 
@@ -299,17 +305,21 @@ lookup by language engines.
 `fqdn`, `revision`, `source`, `binding`, `page`, and `max_results`. Rift selects candidates and
 sources first, then reads their edges.
 
+`max_results` also bounds edge entries on that candidate page; claims at one physical occurrence
+stay together, even when they exceed the limit. When the answer carries `next_cursor`, repeat the
+selection, direction and `max_results` with that value as `edge_cursor`. Continue each symbol
+separately until `next_cursor` is omitted, then advance the candidate `page`.
+
 An edge points from a source contribution to a symbol. Rift groups occurrences by owning
-contribution, target candidate, and exact `kind`. Each entry is one physical occurrence with its
-byte `range`, `derivation`, and any established `target_source`. Two calls at different ranges stay
-two entries. A use with no owning contribution is not an edge.
+contribution, target candidate, provider, and exact `kind`, for every kind a provider establishes:
+calls, imports, reads, writes, references, structural relations and the rest. Each entry is one
+physical occurrence with its byte `range`, `derivation`, and any established `target_source`. Two
+calls at different ranges stay two entries. A use with no owning contribution is not an edge.
 
 `direction` set to `in` or `out` reads one direction. Omitted, it reads both. On incoming edges,
 `from_symbol` names the caller. `include: {"providers": true}` lists the providers of each edge.
 
-`complete` is `true` when analysis covered every edge kind the answer reads. Empty `edges`
-prove absence only then. A selection Rift cannot establish answers `outcome: unavailable`
-with a typed `reason`.
+A selection Rift cannot establish answers `outcome: unavailable` with a typed `reason`.
 
 <ReadExample name="local-edges" />
 
@@ -358,6 +368,11 @@ which details to include automatically with `include`:
 As the agents edit the codebase, rift watches the project files and updates the local index
 when they change, so the next read can use the new code.
 
+While the server builds its first index, a read waits for it for up to
+[`readiness_timeout`](/docs/developer/configuration#server), 10 seconds by default. If the index
+is still being built when that time ends, the read fails with the indexing progress, and the
+agent can send the same request again later.
+
 `search` also reaches collected package and runtime facts. `symbols` selects candidates through
 their public address, source and binding. Edits to project source update the local index.
 See [Index](/docs/developer/architecture#index) for local updates.
@@ -368,10 +383,9 @@ See [Index](/docs/developer/architecture#index) for local updates.
 RDF triples for a graph query. `page` and `max_results` select answer rows. `symbols`
 reads select candidates with the same pair at the reported revision.
 
-A query over the captured inventory answers from partly covered facts. An empty result, a false
-`ASK`, a count, a negation, or an `OPTIONAL` requires complete coverage. The server returns
-`outcome: "unavailable"` with `insufficient_coverage` when that coverage is missing. Run
-`rift server logs` to inspect missing facts or preparation still in progress.
+An empty result, a false `ASK`, a count, a negation, or an `OPTIONAL` needs every fact it
+selects. When the server cannot establish such an answer, it returns `outcome: "unavailable"`
+with `no_results_found`. Run `rift server logs` to inspect the facts it lacked.
 
 The proxy returns text by default. Start `rift mcp --output=all` for structured
 results and output schemas. The map then carries both compact text and JSON.
@@ -403,8 +417,8 @@ changes and the index serves another tree, the server refuses that read with
 </Accordion>
 <Accordion title="Errors" id="errors">
 
-Text starts with a short error heading and explains the failure. If indexing is in progress,
-the message says when to try again.
+Text starts with a short error heading and explains the failure. If the index is still being
+built, the message reports how far indexing has come.
 
 The [error registry](/docs/developer/errors) describes how failures travel and lists registered
 errors.

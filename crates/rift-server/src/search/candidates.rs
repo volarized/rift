@@ -78,10 +78,9 @@ impl ReadService {
         params: &SearchParams,
         store: &StoreAnswer,
         references: &EngineReferences,
-        ready: bool,
     ) -> Result<(SearchCandidateInputs, crate::LocalSymbolViewInput), RiftError> {
         let (inputs, sources) = self.selected_candidate_inputs(params, store, references)?;
-        let material = self.local_search_view_input(ready)?;
+        let material = self.local_search_view_input()?;
         let material = match sources {
             Some(sources) if params.scope != SearchScope::Global => {
                 material.with_sources(&sources)?

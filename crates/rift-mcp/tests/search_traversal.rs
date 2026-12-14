@@ -2065,35 +2065,6 @@ fn callee_hit(structured: &Value, name: &str) -> TestResult<Value> {
         .ok_or_else(|| format!("{name} must be a hit: {structured}").into())
 }
 
-async fn read_dependency_hit(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
-    hit: &Value,
-) -> TestResult {
-    let symbol = call_retrying_acceptance(
-        client,
-        tool_request("symbols", &json!({"fqdn":hit["hit"]["symbol"]["fqdn"]})),
-    )
-    .await?;
-    let symbol = &symbol["symbols"][0];
-    assert!(symbol.get("outcome").is_none(), "{symbol}");
-    assert_eq!(
-        symbol["symbol"]["fqdn"], hit["hit"]["symbol"]["fqdn"],
-        "{symbol}"
-    );
-    let declaration = &symbol["declarations"][0];
-    assert_eq!(declaration["unit"], hit["unit"], "{symbol}");
-    assert_eq!(declaration["range"]["start"], 0, "{symbol}");
-    assert_eq!(
-        declaration["source"],
-        json!({
-            "span": {"unit": declaration["unit"], "range": declaration["range"]},
-            "text": "def greet(name: str) -> str:\n    return name",
-        }),
-        "{symbol}"
-    );
-    Ok(())
-}
-
 /// A standard library callee's position goes to the global API as `stdlib/python` at the
 /// release the resolution served, at typeshed's own path, and the answered declaration ends
 /// the edge: the callee is a hit addressed by its unit, and nothing drops.
@@ -2265,7 +2236,6 @@ async fn search_traversal_outgoing_names_a_dependency_callee_and_counts_one_answ
     .await?;
     assert_eq!(symbol_names(&hello), ["greet"], "{hello}");
     let greet = callee_hit(&hello, "greet")?;
-    read_dependency_hit(&client, &greet).await?;
     assert_eq!(
         greet["hit"]["symbol"]["fqdn"],
         json!(global_api::named_identity(&global_api::NAMED_POSITIONS[1])),
@@ -2498,10 +2468,7 @@ async fn search_calls_keep_local_and_captured_runtime_targets_without_a_global_c
         tool_request("search", &json!({"query":format!("ASK {{ <{caller}> :calls ?t FILTER NOT EXISTS {{ ?t :calls ?other }} }}")})),
     )
     .await?;
-    assert_eq!(
-        continuation["reason"], "insufficient_coverage",
-        "{continuation}"
-    );
+    assert_eq!(continuation["reason"], "no_results_found", "{continuation}");
     client.cancel().await?;
     Ok(())
 }

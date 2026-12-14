@@ -1605,12 +1605,24 @@ mod tests {
         Ok(())
     }
 
+    /// The timeline of the symbol `id` binds, absent when no declaration binds it.
+    fn read_timeline(
+        service: &ReadService,
+        id: rift_protocol::read::SymbolFqdn,
+    ) -> TestResult<Option<rift_protocol::read::SymbolHistory>> {
+        let index = service.index();
+        let (bindings, _) = index.symbols_by_identity_page(&id, 0, index.results_max())?;
+        if bindings.is_empty() {
+            return Ok(None);
+        }
+        let mut timelines = service.symbol_timelines()?;
+        Ok(Some(timelines.symbol_timeline(index, &bindings, id)?))
+    }
+
     /// A symbol declared twice in one file answers one timeline over both declarations:
     /// the edit to the second declaration is a version, and the shared path is walked once.
     #[test]
     fn a_symbol_timeline_covers_every_declaration_of_the_symbol() -> TestResult {
-        use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult};
-
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         rift_history::fixture::init(root);
@@ -1635,22 +1647,7 @@ mod tests {
             HistoryConfiguration::default(),
         )?;
         let matched = service.index().symbols("tick", 1)?[0];
-        let mut request = ExactSymbolParams {
-            fqdn: timeline_identity(&service, matched)?,
-            registry: None,
-            include: rift_protocol::read::SymbolInclude {
-                history: true,
-                ..rift_protocol::read::SymbolInclude::default()
-            },
-            revision: None,
-            max_results: 2,
-            page: 1,
-        };
-        let ExactSymbolResult::Found {
-            history: Some(history),
-            ..
-        } = service.exact_symbol(&request, true)?
-        else {
+        let Some(history) = read_timeline(&service, timeline_identity(&service, matched)?)? else {
             return Err("the read carries the symbol's history".into());
         };
         assert_eq!(
@@ -1658,14 +1655,11 @@ mod tests {
             ["changed_in body_changed lib.rs", "introduced_in lib.rs"]
         );
         assert!(history.complete);
-        request.fqdn =
+        let absent =
             rift_protocol::read::SymbolFqdn::parse("rift://symbol/local/~/rust/beacon#absent")
                 .expect("canonical symbol FQDN");
         assert!(
-            matches!(
-                service.exact_symbol(&request, true)?,
-                ExactSymbolResult::Missing { .. }
-            ),
+            read_timeline(&service, absent)?.is_none(),
             "a symbol no declaration binds reads no timeline"
         );
         Ok(())
@@ -1673,8 +1667,6 @@ mod tests {
 
     #[test]
     fn a_stored_history_answers_commit_and_co_change_edges() -> TestResult {
-        use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult};
-
         let (directory, service) = shared_path_fixture()?;
         let folder = tempfile::tempdir()?;
         let history = HistoryConfiguration::default();
@@ -1682,22 +1674,7 @@ mod tests {
         let (stored, _) = stored(&store, HistoryStrategy::Everything);
         service.attach_history_store(&stored);
         let matched = service.index().symbols("beacon_one", 1)?[0];
-        let request = ExactSymbolParams {
-            fqdn: timeline_identity(&service, matched)?,
-            registry: None,
-            include: rift_protocol::read::SymbolInclude {
-                history: true,
-                ..rift_protocol::read::SymbolInclude::default()
-            },
-            revision: None,
-            max_results: 1,
-            page: 1,
-        };
-        let ExactSymbolResult::Found {
-            history: Some(history),
-            ..
-        } = service.exact_symbol(&request, true)?
-        else {
+        let Some(history) = read_timeline(&service, timeline_identity(&service, matched)?)? else {
             return Err("the read carries the stored history".into());
         };
         assert_eq!(

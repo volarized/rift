@@ -62,7 +62,7 @@ pub const SERVER_READINESS_TIMEOUT_MS_MIN: u64 = 1_000;
 /// prove they are ready to answer, at most: one hour.
 pub const SERVER_READINESS_TIMEOUT_MS_MAX: u64 = 3_600_000;
 /// Milliseconds [`ServerConfiguration::readiness_timeout`] defaults to.
-const SERVER_READINESS_TIMEOUT_MS_DEFAULT: u64 = 30_000;
+const SERVER_READINESS_TIMEOUT_MS_DEFAULT: u64 = 10_000;
 /// Milliseconds between background filesystem validations, at least.
 pub const SERVER_VALIDATION_INTERVAL_MS_MIN: u64 = 1_000;
 /// Milliseconds between background filesystem validations, at most.
@@ -3551,7 +3551,7 @@ mod tests {
         assert_eq!(table.num_workers, 4);
         assert_eq!(table.worker_queue_timeout, Duration::from_millis(30_000));
         assert_eq!(table.idle_timeout, Duration::from_millis(1_800_000));
-        assert_eq!(table.readiness_timeout, Duration::from_millis(30_000));
+        assert_eq!(table.readiness_timeout, Duration::from_millis(10_000));
         assert_eq!(table.validation_interval, Duration::from_millis(30_000));
         assert_eq!(table.version_control_timeout, Duration::from_millis(3_000));
         assert_eq!(WorkspaceConfiguration::default().validate(), Ok(()));

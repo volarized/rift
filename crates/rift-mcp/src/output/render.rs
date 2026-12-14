@@ -26,8 +26,6 @@ use super::warnings::{record_documentation, record_warnings};
 use layout::Page;
 
 pub(crate) use query::{QueryDisplay, QueryOutput};
-#[cfg(test)]
-pub(crate) use unavailable::INDEXING_MESSAGE;
 
 /// An answer that writes itself as text.
 pub(crate) trait Render {
@@ -200,16 +198,13 @@ impl Render for rift_protocol::mcp_edges::EdgesResult {
     }
 
     /// Writes the candidate edges of each requested address in request order, a blank line
-    /// between two addresses, then a line when analysis left the read incomplete.
+    /// between two addresses.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         for (index, symbol) in self.symbols.iter().enumerate() {
             if index > 0 {
                 out.blank_line()?;
             }
             symbol::edges(out, symbol)?;
-        }
-        if !self.complete {
-            out.raw_line(0, "incomplete: analysis did not cover every edge kind")?;
         }
         Ok(())
     }

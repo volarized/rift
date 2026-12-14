@@ -132,6 +132,27 @@ impl SymbolCandidatesParams {
         self.source_matches(source, false)
     }
 
+    /// Whether a source retained by a candidate answer agrees with the source selector.
+    #[must_use]
+    pub fn accepts_retained_source(&self, source: &SourceAddress) -> bool {
+        self.source_matches(source, true)
+    }
+
+    /// Whether `count` candidates under `pagination` form exactly the page this request selects.
+    #[must_use]
+    pub fn accepts_page(&self, pagination: &Pagination, count: usize) -> bool {
+        self.page > 0
+            && (1..=SYMBOL_MAX_RESULTS).contains(&self.max_results)
+            && pagination == &Pagination::new(self.page, self.max_results, pagination.total)
+            && u64::try_from(count).ok()
+                == Some(
+                    pagination
+                        .total
+                        .saturating_sub(u64::try_from(pagination.offset()).unwrap_or(u64::MAX))
+                        .min(self.max_results),
+                )
+    }
+
     /// Whether a selected source agrees with a retained source.
     #[must_use]
     pub fn accepts_selected_source(selected: &SourceAddress, source: &SourceAddress) -> bool {
@@ -275,19 +296,7 @@ impl SymbolCandidatesResult {
                 pagination,
             } => {
                 fqdn == &request.fqdn
-                    && request.page > 0
-                    && (1..=SYMBOL_MAX_RESULTS).contains(&request.max_results)
-                    && pagination
-                        == &Pagination::new(request.page, request.max_results, pagination.total)
-                    && u64::try_from(candidates.len()).ok()
-                        == Some(
-                            pagination
-                                .total
-                                .saturating_sub(
-                                    u64::try_from(pagination.offset()).unwrap_or(u64::MAX),
-                                )
-                                .min(request.max_results),
-                        )
+                    && request.accepts_page(pagination, candidates.len())
                     && candidates.iter().all(|candidate| {
                         candidate.symbol.fqdn == request.fqdn
                             && request.binding.as_ref().is_none_or(|binding| {
@@ -300,7 +309,7 @@ impl SymbolCandidatesResult {
                             && !candidate.sources.is_empty()
                             && candidate.sources.len() <= SYMBOL_SOURCES_MAX
                             && candidate.sources.iter().all(|source| {
-                                request.source_matches(&source.uri, true)
+                                request.accepts_retained_source(&source.uri)
                                     && (request.include.contains(&SymbolSourceInclude::Signatures)
                                         || source.signatures.is_empty())
                                     && (request
