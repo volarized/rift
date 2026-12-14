@@ -1126,8 +1126,6 @@ use call_evidence::CapturedCalls;
 /// Calls established for one selected local declaration.
 #[derive(Clone, Debug, Default)]
 pub struct GraphCalls {
-    /// Admitted engine declarations reached by these calls.
-    pub contributions: Vec<rift_provider::CandidateContribution>,
     /// Canonical neighbors in the current tree.
     pub local: Vec<(SymbolFqdn, Vec<SourceUnitSpan>)>,
     /// Original edges with their analysis and physical occurrences.
@@ -1160,7 +1158,6 @@ impl GraphCalls {
     /// Adds calls and keeps both answers' coverage and observations.
     pub fn merge(&mut self, other: Self) {
         self.complete &= other.complete;
-        self.contributions.extend(other.contributions);
         self.edges.extend(other.edges);
         self.local.extend(other.local);
         self.packages.extend(other.packages);

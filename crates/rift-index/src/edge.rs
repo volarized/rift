@@ -5,8 +5,6 @@ mod occurrences;
 /// Claims of language engines and servers for one read, with the coverage each established.
 #[derive(Clone, Debug, Default)]
 pub struct ProviderClaims {
-    /// Admitted engine declarations with their established candidate identity and facts.
-    pub contributions: Vec<rift_provider::CandidateContribution>,
     /// Original rows, each at its physical occurrence.
     pub rows: Vec<rift_protocol::index::StoredEdge>,
     /// Whether each provider answered every selected declaration.

@@ -1079,39 +1079,44 @@ fn resolve_definitions(
                     encoding,
                 },
             )?;
-            match file {
-                super::CalleeFile::Project(path) => {
-                    if let Some((target, contribution)) = super::project_definition_target(
-                        reads,
-                        &path,
-                        (location.range, encoding),
-                        false,
-                    )? {
-                        let before = answer.edges.len();
-                        answer.push_local(
-                            &definition.site.caller,
-                            target,
-                            vec![definition.site.source.clone()],
-                            TraversalDirection::Out,
-                            provider,
-                        );
-                        for edge in &mut answer.edges[before..] {
-                            edge.target_source = Some(contribution.clone());
-                            edge.occurrence = Some(rift_protocol::read::SourceUnitSpan {
-                                unit: definition.site.source.unit.clone(),
-                                range: definition.site.callee.clone(),
-                            });
-                        }
-                    } else {
-                        answer.complete = false;
-                    }
-                }
+            let target = match file {
+                super::CalleeFile::Project(path) => super::project_definition_target(
+                    reads,
+                    &path,
+                    (location.range, encoding),
+                    false,
+                )?,
                 super::CalleeFile::Package(target) => {
                     answer
                         .packages
                         .push((target, vec![definition.site.source.clone()]));
+                    continue;
                 }
-                super::CalleeFile::Unaddressed => answer.complete = false,
+                super::CalleeFile::Unaddressed => None,
+            };
+            let Some((target, contribution)) = target else {
+                rift_tracing::warn!(
+                    component = "engine",
+                    caller = definition.site.caller.as_str(),
+                    uri = location.uri.as_str(),
+                    "engine definition names no established declaration"
+                );
+                continue;
+            };
+            let before = answer.edges.len();
+            answer.push_local(
+                &definition.site.caller,
+                target,
+                vec![definition.site.source.clone()],
+                TraversalDirection::Out,
+                provider,
+            );
+            for edge in &mut answer.edges[before..] {
+                edge.target_source = Some(contribution.clone());
+                edge.occurrence = Some(rift_protocol::read::SourceUnitSpan {
+                    unit: definition.site.source.unit.clone(),
+                    range: definition.site.callee.clone(),
+                });
             }
         }
     }
@@ -1131,126 +1136,6 @@ mod tests {
     use rift_core::{SourceVisibility, TextFileInclusion};
     use rift_index::WorkspaceIndexLimits;
     use rift_protocol::configuration::HistoryConfiguration;
-
-    #[test]
-    fn macro_defined_function_bindings_publish_engine_occurrence_claims()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let directory = tempfile::tempdir()?;
-        std::fs::write(
-            directory.path().join("Cargo.toml"),
-            "[package]\nname='fixture'\nversion='0.1.0'\n[lib]\npath='lib.rs'\n",
-        )?;
-        let source = "macro_rules! define { ($item:item) => { $item }; }\ndefine! { pub fn generated() {} }\npub fn caller() { generated(); }\n";
-        std::fs::write(directory.path().join("lib.rs"), source)?;
-        let reads = ReadService::build(
-            directory.path(),
-            WorkspaceIndexLimits::default(),
-            &SourceVisibility::default(),
-            &TextFileInclusion::default(),
-            HistoryConfiguration::default(),
-        )?;
-        let path = ProjectPath::new("lib.rs")?;
-        let file = reads.index().file(&path).ok_or("file")?;
-        let (seeds, _) = reads.local_search_view_input()?.inventory_seeds()?;
-        let caller = seeds
-            .iter()
-            .find(|seed| seed.as_str().ends_with("#caller"))
-            .ok_or("caller")?;
-        let sites = inventory_call_sites(&reads, file, &BTreeSet::from([caller.clone()]))?;
-        let site = sites
-            .iter()
-            .find(|site| site.name == "generated")
-            .ok_or("call site")?;
-        let target_start = u64::try_from(
-            source
-                .find("pub fn generated() {}")
-                .ok_or("target declaration")?,
-        )?;
-        let mut edge = super::super::graph_edge(
-            caller,
-            SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#generated")?,
-            EdgeKind::Calls,
-            Some(rift_protocol::read::SourceUnitSpan {
-                unit: site.source.unit.clone(),
-                range: site.callee.clone(),
-            }),
-            EdgeProvider::Lsp,
-        );
-        edge.target_source = Some(rift_protocol::read::SourceUnitSpan {
-            unit: site.source.unit.clone(),
-            range: rift_protocol::read::TextRange {
-                start: target_start,
-                end: target_start + u64::try_from("pub fn generated() {}".len())?,
-            },
-        });
-        let contribution = generated_contribution(&path, file.syntax().language(), &edge)?;
-        let answer = GraphCalls {
-            contributions: vec![contribution],
-            edges: vec![edge],
-            complete: true,
-            ..GraphCalls::default()
-        };
-        assert_definition_claims(
-            &reads,
-            &path,
-            "rift://symbol/rust/fixture#caller",
-            site,
-            &answer,
-        )?;
-        assert_eq!(
-            answer.contributions[0]
-                .identity()
-                .member()
-                .symbol()
-                .as_str(),
-            "generated-function"
-        );
-        Ok(())
-    }
-
-    fn generated_contribution(
-        path: &ProjectPath,
-        language: &rift_protocol::read::Language,
-        edge: &rift_protocol::index::StoredEdge,
-    ) -> Result<rift_provider::CandidateContribution, Box<dyn std::error::Error>> {
-        let owner = edge.to.clone();
-        Ok(rift_provider::CandidateContribution::new(
-            rift_provider::SymbolCandidateIdentity::new(
-                owner,
-                rift_protocol::symbol_read::SymbolBinding::new(BTreeMap::from([(
-                    "features".to_owned(),
-                    "generated".to_owned(),
-                )]))?,
-                rift_core::ContributionReference::new(
-                    rift_core::ProviderId::new("fixture.engine")?,
-                    rift_core::ProviderSymbolId::new("generated-function")?,
-                ),
-            ),
-            rift_protocol::identity::SymbolAddress::parse("rift://symbol/rust/fixture#generated")?,
-            rift_protocol::identity::SourceAddress::builder(
-                rift_protocol::identity::SourceNamespace::Local,
-                rift_protocol::identity::SourceTarget::Path(path.to_string()),
-            )
-            .range(
-                edge.target_source
-                    .as_ref()
-                    .ok_or("target source")?
-                    .range
-                    .clone(),
-            )
-            .build()?,
-            &rift_core::PortableSymbolFacts::new(
-                language.clone(),
-                "generated",
-                "fixture::generated",
-                rift_core::ExactKind("function".to_owned()),
-            ),
-            &rift_core::ContributionOrigin::new(
-                Some(rift_core::SourceLocation::Project { package: None }),
-                rift_core::SourceKind::Authored,
-            )?,
-        ))
-    }
 
     fn assert_definition_claims(
         reads: &ReadService,
@@ -1274,7 +1159,6 @@ mod tests {
         let request: SymbolCandidatesParams =
             serde_json::from_value(serde_json::json!({"fqdn":address}))?;
         let claims = rift_index::ProviderClaims {
-            contributions: answer.contributions.clone(),
             rows: answer.edges.clone(),
             coverage: BTreeMap::from([(EdgeProvider::Lsp, true)]),
         };

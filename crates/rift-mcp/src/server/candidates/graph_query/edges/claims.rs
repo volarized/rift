@@ -71,7 +71,6 @@ impl RiftMcp {
                     .await;
                 for answer in answers {
                     let (complete, answer) = answer?;
-                    claims.contributions.extend(answer.contributions);
                     admit(&mut coverage, complete, &answer.rows);
                     claims.rows.extend(answer.rows);
                 }
@@ -103,7 +102,6 @@ impl RiftMcp {
                     calls.complete,
                     ProviderClaims {
                         rows: calls.edges,
-                        contributions: calls.contributions,
                         ..ProviderClaims::default()
                     },
                 )

@@ -29,12 +29,10 @@ impl crate::WorkspaceIndex {
         &self,
         context: &LocalContext,
         request: &SymbolCandidatesParams,
-        claims: &super::ProviderClaims,
     ) -> Result<BTreeSet<Membership>, SymbolUnavailableReason> {
         let selection = self
             .symbol_candidates(request)
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?
-            .with_contributions(claims.contributions.clone())
             .in_local_context(context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
         Ok(selection
@@ -65,13 +63,12 @@ impl crate::WorkspaceIndex {
         let catalog = self
             .occurrence_candidates(&request.fqdn.language().name)
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?
-            .with_contributions(claims.contributions.clone())
             .in_local_context(context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
         let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
             .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
         let members = member_coordinates(catalog.contributions())?;
-        let selected = self.selected_members(context, request, claims)?;
+        let selected = self.selected_members(context, request)?;
         let provider = self
             .normalized_graph()
             .publications()
@@ -123,7 +120,6 @@ impl crate::WorkspaceIndex {
             context.clone(),
             self.occurrence_evidence()?,
         )
-        .map(|publication| publication.with_contributions(claims.contributions.clone()))
     }
 }
 
