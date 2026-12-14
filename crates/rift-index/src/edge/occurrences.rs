@@ -70,20 +70,7 @@ impl crate::WorkspaceIndex {
         }
         let mut records = Vec::new();
         for language in languages.into_values() {
-            let mut members =
-                OccurrenceMembers::new(self, language, context).inspect_err(|reason| {
-                    let reason = format!("{reason:?}");
-                    rift_tracing::warn!(
-                        component = "index",
-                        operation = "read.occurrences",
-                        language = %language,
-                        reason = %reason,
-                        "the candidates of this language are unavailable, so the read is refused"
-                    );
-                })?;
-            // A local declaration is the target of its own uses here, where a candidate read
-            // reaches it through its callable.
-            members.locals.clear();
+            let members = self.record_members(language, context)?;
             let mut repeats = BTreeMap::new();
             for row in self.static_uses() {
                 let mut found = members.static_use(&row, context)?;
@@ -101,6 +88,75 @@ impl crate::WorkspaceIndex {
             }
         }
         Ok(records)
+    }
+
+    /// Records of the language engine and server `claims`, one list per claim in order. A
+    /// static claim, a claim outside the local workspace and a claim that names no admitted
+    /// member keep an empty list.
+    ///
+    /// # Errors
+    /// Refuses a context of another workspace, unreadable candidate metadata, and a context
+    /// that admits no member of a claimed language, which the log names.
+    pub fn claim_records(
+        &self,
+        context: &LocalContext,
+        claims: &[StoredEdge],
+    ) -> Result<Vec<Vec<StoredOccurrence>>, SymbolUnavailableReason> {
+        accept_owner(self.namespace(), context)?;
+        let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
+            .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
+        let Some(provider) = self.normalized_graph().publications().provider(&syntax) else {
+            return Ok(vec![Vec::new(); claims.len()]);
+        };
+        let revision = provider.revision().get();
+        let mut languages = BTreeMap::new();
+        let mut records = Vec::with_capacity(claims.len());
+        for row in claims {
+            let local = row
+                .occurrence
+                .as_ref()
+                .and_then(span_coordinate)
+                .is_some_and(|(unit, ..)| project_unit(&unit));
+            if row.provider == EdgeProvider::Static || !local {
+                records.push(Vec::new());
+                continue;
+            }
+            let language = &row.from.language().name;
+            if !languages.contains_key(language) {
+                languages.insert(language.clone(), self.record_members(language, context)?);
+            }
+            let found = languages[language].claim_use(row, context)?;
+            records.push(
+                found
+                    .filter(Use::binds_member)
+                    .map(|found| languages[language].records(&found, revision))
+                    .unwrap_or_default(),
+            );
+        }
+        Ok(records)
+    }
+
+    /// The members of `language` a whole-workspace record read binds uses through.
+    fn record_members(
+        &self,
+        language: &str,
+        context: &LocalContext,
+    ) -> Result<OccurrenceMembers, SymbolUnavailableReason> {
+        let mut members =
+            OccurrenceMembers::new(self, language, context).inspect_err(|reason| {
+                let reason = format!("{reason:?}");
+                rift_tracing::warn!(
+                    component = "index",
+                    operation = "read.occurrences",
+                    language = %language,
+                    reason = %reason,
+                    "the candidates of this language are unavailable, so the read is refused"
+                );
+            })?;
+        // A local declaration is the target of its own uses here, where a candidate read
+        // reaches it through its callable.
+        members.locals.clear();
+        Ok(members)
     }
 
     /// Publishes the captured static uses, contribution edges and `claims` of language engines
@@ -778,13 +834,20 @@ fn owner_scopes<'a>(coordinates: impl Iterator<Item = &'a Coordinate>) -> Owners
         .collect()
 }
 
+/// Whether `unit` is a file of the local project.
+fn project_unit(unit: &SourceUnitId) -> bool {
+    rift_core::ProjectPath::new(unit.key().as_str())
+        .and_then(|path| SourceUnitId::for_project(&path))
+        .ok()
+        .as_ref()
+        == Some(unit)
+}
+
 fn local_source(
     (unit, start, end): &Coordinate,
     context: &LocalContext,
 ) -> Result<SourceAddress, SymbolUnavailableReason> {
-    let project = rift_core::ProjectPath::new(unit.key().as_str())
-        .and_then(|path| SourceUnitId::for_project(&path));
-    if project.ok().as_ref() != Some(unit) {
+    if !project_unit(unit) {
         return Err(SymbolUnavailableReason::NoResultsFound);
     }
     let source = SourceAddress::builder(

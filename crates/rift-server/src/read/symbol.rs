@@ -176,6 +176,21 @@ impl ReadService {
         Ok(self.index.occurrence_records(&self.local_context()?))
     }
 
+    /// Reads the occurrence records of language engine and server `claims`, one list per
+    /// claim in order.
+    ///
+    /// # Errors
+    /// Returns the context failure; unavailable candidate metadata remains a typed outcome.
+    pub fn claim_records(
+        &self,
+        claims: &[rift_protocol::index::StoredEdge],
+    ) -> Result<
+        Result<Vec<Vec<rift_protocol::occurrence::StoredOccurrence>>, SymbolUnavailableReason>,
+        RiftError,
+    > {
+        Ok(self.index.claim_records(&self.local_context()?, claims))
+    }
+
     /// Reads an admitted occurrence publication through exact selected candidate membership.
     ///
     /// # Errors

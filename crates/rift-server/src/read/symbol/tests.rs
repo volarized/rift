@@ -1518,6 +1518,51 @@ fn assert_dispute_pages(
     Ok(())
 }
 
+/// An engine claim at a captured use becomes a record of that use, bound to the candidates
+/// the claim names. A static claim stays with the captured records.
+#[test]
+fn claim_records_bind_engine_claims_at_their_use() -> TestResult {
+    use rift_protocol::{identity::SymbolFqdn, read::EdgeProvider};
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("index.ts"),
+        "export function first() {}\nexport function second() {}\n\
+         export function busy() { first(); }\n",
+    )?;
+    let service = build(directory.path())?;
+    let records = service
+        .occurrence_records()?
+        .map_err(|reason| format!("{reason:?}"))?;
+    let call = records
+        .iter()
+        .find(|record| record.kind.0 == "calls")
+        .ok_or("the captured call")?;
+    let owner = &call.owner.as_ref().ok_or("call owner")?.candidate.owner;
+    let first = call.target.candidate.owner.as_str();
+    let second = SymbolFqdn::parse(&first.replace("#first", "#second"))?;
+    let claim = engine_call(owner, second.clone(), &call.key)?;
+    let mut captured = claim.clone();
+    captured.provider = EdgeProvider::Static;
+    let settled = service
+        .claim_records(&[claim, captured])?
+        .map_err(|reason| format!("{reason:?}"))?;
+    let [engine, unsettled] = settled.as_slice() else {
+        return Err(format!("one list per claim: {settled:#?}").into());
+    };
+    assert!(unsettled.is_empty(), "{unsettled:#?}");
+    let [record] = engine.as_slice() else {
+        return Err(format!("one engine record: {engine:#?}").into());
+    };
+    assert_eq!(record.provider, EdgeProvider::Engine);
+    assert_eq!(record.key, call.key);
+    assert_eq!(record.target.candidate.owner, second);
+    assert_eq!(
+        record.owner.as_ref().map(|owner| &owner.candidate.owner),
+        Some(owner)
+    );
+    Ok(())
+}
+
 /// A language engine call claim from `from` to `to` at the range `key` of `index.ts`.
 fn engine_call(
     from: &SymbolFqdn,

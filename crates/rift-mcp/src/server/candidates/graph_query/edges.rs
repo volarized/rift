@@ -223,6 +223,30 @@ impl AcquiredAdjacency {
         std::mem::take(&mut self.warnings)
     }
 
+    /// Moves the engine and server claims at local occurrences into the occurrence records,
+    /// where each competes with the other claims of its use.
+    pub(super) fn settle_claims(
+        mut self,
+        reads: &rift_server::ReadService,
+    ) -> Result<Self, RiftError> {
+        if self.edge_facts.is_empty() {
+            return Ok(self);
+        }
+        let claims = std::mem::take(&mut self.edge_facts);
+        let settled = reads.claim_records(&claims)?.map_err(records_unavailable)?;
+        for (claim, records) in claims.into_iter().zip(settled) {
+            if records.is_empty() {
+                self.edge_facts.push(claim);
+            }
+            for record in records {
+                for kind in record.kinds.clone() {
+                    self.records.push((record.clone(), relation(kind)?));
+                }
+            }
+        }
+        Ok(self)
+    }
+
     pub(super) fn local_endpoints(&self) -> BTreeSet<&SymbolFqdn> {
         let records = self.records.iter().flat_map(|(record, _)| {
             let owner = record.owner.iter().map(|owner| &owner.candidate.owner);
@@ -1345,12 +1369,14 @@ fn call_occurrences(edges: &[rift_protocol::index::StoredEdge]) -> Vec<QueryOccu
 
 /// Every captured use of the snapshot as candidate-bound records.
 fn captured_records(reads: &rift_server::ReadService) -> Result<Vec<StoredOccurrence>, RiftError> {
-    reads.occurrence_records()?.map_err(|reason| {
-        errors::server::read_unavailable()
-            .operation("search")
-            .detail(format!("{reason:?}"))
-            .error()
-    })
+    reads.occurrence_records()?.map_err(records_unavailable)
+}
+
+fn records_unavailable(reason: SymbolUnavailableReason) -> RiftError {
+    errors::server::read_unavailable()
+        .operation("search")
+        .detail(format!("{reason:?}"))
+        .error()
 }
 
 /// The physical use of `record` by its owner; `None` without an owner or a project location.

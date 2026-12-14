@@ -688,6 +688,7 @@ impl AcquiredGraph {
             mut warnings,
         } = self;
         log_acquired_edge_gap(&acquired, &mut warnings);
+        let acquired = acquired.settle_claims(&reads)?;
         let input = reads.local_search_view_input()?;
         let mut dataset = local_graph(query, limits, &reads, cancellation)?;
         let mut inventory = InventoryCoverage::Complete;
