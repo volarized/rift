@@ -1111,18 +1111,12 @@ fn call_chain(functions: usize) -> TestResult<String> {
     Ok(source)
 }
 
-/// D37 (#715): a transitive walk past the graph acquisition request budget answers the
-/// callees it acquired and pages them instead of refusing. One edge read per function on
-/// the chain: a chain the budget covers answers whole, and one past it answers the
-/// acquired prefix, `LIMIT` and `COUNT` included, with no warning for the budget.
+/// A transitive walk answers every callee on the chain, one edge read per function, and
+/// pages them; `LIMIT` and `COUNT` see the same full set.
 #[tokio::test]
-async fn a_walk_past_the_request_budget_answers_the_acquired_part() -> TestResult {
-    const REQUESTS_MAX: usize = 64;
-    for (functions, acquired) in [
-        (REQUESTS_MAX, REQUESTS_MAX - 1),
-        (REQUESTS_MAX + 1, REQUESTS_MAX),
-        (REQUESTS_MAX + 16, REQUESTS_MAX),
-    ] {
+async fn a_long_walk_answers_every_reached_symbol() -> TestResult {
+    for functions in [16, 80] {
+        let acquired = functions - 1;
         let source = call_chain(functions)?;
         let (_directory, client, _server_task) = served_workspace(
             &[("pyproject.toml", METADATA), ("graph.py", &source)],

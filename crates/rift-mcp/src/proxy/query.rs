@@ -22,9 +22,7 @@ use rmcp::model::{CallToolRequestParams, CallToolResponse};
 
 use super::{RiftProxy, identity};
 use crate::output::{QueryDisplay, QueryOutput};
-use crate::server::candidates::{
-    QueryPageOptions, bound_combined_rows, collect_retrieval, query_page,
-};
+use crate::server::candidates::{QueryPageOptions, collect_retrieval, query_page};
 use crate::validation::ConfigurationState;
 
 const QUERY_WORKERS: usize = 2;
@@ -271,7 +269,7 @@ impl RiftProxy {
                     .await;
             }
         }
-        let selected = match self.collect_producers(&query, limits).await? {
+        let selected = match self.collect_producers(&query).await? {
             Ok(selected) => selected,
             Err(response) => return Ok(*response),
         };
@@ -350,22 +348,20 @@ impl RiftProxy {
     async fn collect_producers(
         &self,
         query: &GraphQuery,
-        limits: GraphLimits,
     ) -> Result<Result<Vec<Box<SearchResult>>, Box<Response>>, RiftError> {
         let mut selected = Vec::new();
         let mut publication = PublicationAgreement::default();
-        let mut bytes_left = limits.literal_bytes_max();
         for service in query.retrieval_requests() {
             let request = &service.request;
             let producer = if request.pattern.is_some() && request.scope == SearchScope::All {
-                self.combined_pattern(request, limits).await
+                self.combined_pattern(request).await
             } else {
                 collect_retrieval(request.clone(), ProducerFailure::from, |request| {
                     self.query_producer(request)
                 })
                 .await
             };
-            let (mut result, observed) = match producer {
+            let (result, observed) = match producer {
                 Ok(Ok(result)) => result,
                 Ok(Err(reason)) => {
                     return Ok(Err(Box::new(render(QueryReadResult::Unavailable(reason)))));
@@ -376,12 +372,6 @@ impl RiftProxy {
             if let Err(reason) = publication.join(&observed) {
                 return Ok(Err(Box::new(render(unavailable(reason.reason())))));
             }
-            // Each service's rows are already within the solution bound; the services
-            // together share the byte bound, and a cut keeps the rows that fit.
-            bound_combined_rows(&mut result, 0, bytes_left, limits, request)?;
-            let bytes = super::encode_bounded(&result, bytes_left)
-                .map_err(|_| query_failure("combined retrieval exceeds its byte bound"))?;
-            bytes_left -= bytes.len();
             selected.push(result);
         }
         Ok(Ok(selected))
@@ -427,7 +417,6 @@ impl RiftProxy {
     async fn combined_pattern(
         &self,
         request: &SearchParams,
-        limits: GraphLimits,
     ) -> Result<Result<(Box<SearchResult>, PublicationAgreement), SearchUnavailable>, ProducerFailure>
     {
         if request.view.is_some() {
@@ -438,7 +427,6 @@ impl RiftProxy {
         let mut warnings = Vec::new();
         let mut views = Vec::new();
         let mut revisions = Vec::new();
-        let mut bytes_left = limits.literal_bytes_max();
         for (name, backend) in self.candidate_backends(request)? {
             let mut dispatched = request.clone();
             dispatched.max_results = None;
@@ -458,11 +446,6 @@ impl RiftProxy {
             if let Err(reason) = publication.join(&observed) {
                 return Ok(Err(unavailable_read(reason.reason())));
             }
-            let stopped =
-                bound_combined_rows(&mut result, results.len(), bytes_left, limits, request)?;
-            let bytes = super::encode_bounded(&result, bytes_left)
-                .map_err(|_| query_failure("combined patterns exceed their byte bound"))?;
-            bytes_left -= bytes.len();
             results.append(&mut result.results);
             for warning in result.warnings {
                 if !warnings.contains(&warning) {
@@ -471,9 +454,6 @@ impl RiftProxy {
             }
             views.extend(result.view);
             revisions.push(result.revision);
-            if stopped {
-                break;
-            }
         }
         crate::global::order_search_hits(&mut results, request.order);
         let limit = if request.max_results.is_some() || request.page != 1 {

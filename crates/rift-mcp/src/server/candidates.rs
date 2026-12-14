@@ -2,7 +2,7 @@ mod graph_query;
 pub(crate) use graph_query::EngineInventoryCache;
 pub(crate) use graph_query::{
     QueryPageOptions, query_page,
-    retrieval::{bound_combined_rows, collect_retrieval, retrieval_coverage_for},
+    retrieval::{collect_retrieval, retrieval_coverage_for},
 };
 mod symbol;
 

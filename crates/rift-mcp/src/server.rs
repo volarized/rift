@@ -2316,9 +2316,9 @@ impl RiftMcp {
     /// `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
     /// `exclude` lists for several globs.
     ///
-    /// A query answers from the facts the selected analyses established. A bound ends the
-    /// answer with the rows it reached. The server records coverage gaps, read warnings and
-    /// bounds in its logs.
+    /// A query answers from the facts the selected analyses established, and `page` and
+    /// `max_results` page every row of the answer. A query that outlasts its deadline fails
+    /// and returns no rows. The server records coverage gaps in its logs.
     #[tool(name = "search")]
     async fn search_query(
         &self,
@@ -2972,11 +2972,7 @@ impl RiftMcp {
             references.drop_package_callees();
             return route.service_warnings();
         };
-        let asked = callee_declarations(
-            &client,
-            references.package_callees(),
-            &route.remote_packages,
-        );
+        let asked = callee_declarations(&client, references.package_callees());
         match tokio::time::timeout_at(deadline.at(), Box::pin(asked)).await {
             Ok(Ok(named)) => references.name_package_callees(|callee| named.declaration(callee)),
             Ok(Err(error)) => {

@@ -19,6 +19,9 @@ use super::limits::GraphLimits;
 use super::query::refused;
 use super::retrieval::{self, RetrievalSelection};
 
+/// Most rows the `VALUES` tables of one join may multiply to, a guard on inline input.
+const INLINE_ROWS_MAX: usize = 10_000;
+
 /// The feature a join of patterns sharing no variable is refused as.
 const CARTESIAN_PRODUCT: &str = "a cartesian product of patterns sharing no variable";
 
@@ -59,7 +62,7 @@ struct ReifierReads {
 ///
 /// spareval's hash join checks no cancellation between the rows it joins in memory, so rows
 /// written inline would join past the deadline: the product of every `VALUES` table's row count
-/// is refused past the solution bound. Rows read from the dataset reach the token at every read.
+/// is refused past the inline row bound. Rows read from the dataset reach the token at every read.
 ///
 /// The walk keeps an explicit stack, so algebra depth never deepens the call stack. Its work
 /// is one step per algebra element, bounded by the query byte bound the parser ran under,
@@ -217,7 +220,7 @@ impl Joined {
     }
 
     /// Refuses more patterns than the planner may order, or inline rows joining past the
-    /// solution bound.
+    /// inline row bound.
     fn admit(&self, limits: &GraphLimits) -> Result<(), RiftError> {
         if self.patterns > limits.patterns_max() {
             return errors::search::query_structure_limit()
@@ -226,10 +229,10 @@ impl Joined {
                 .limit(limits.patterns_max())
                 .fail();
         }
-        if self.inline_rows > limits.solutions_max() {
+        if self.inline_rows > INLINE_ROWS_MAX {
             return errors::search::query_answer_limit()
                 .bound("joined VALUES rows")
-                .limit(limits.solutions_max())
+                .limit(INLINE_ROWS_MAX)
                 .fail();
         }
         Ok(())

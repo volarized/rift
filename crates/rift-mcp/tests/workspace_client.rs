@@ -673,9 +673,8 @@ pub(crate) async fn syntax_rows(
         .map(rift_protocol::revision::Revision::parse)
         .transpose()?;
     let mut rows = Vec::new();
-    let bound = rift_search::sparql::GraphLimits::default().solutions_max();
     let mut pages = None;
-    for _ in 0..bound {
+    loop {
         let answer = query_after_population(client, &params).await?;
         let page = answer["pagination"]["page"].as_u64().ok_or("syntax page")?;
         let total_pages = answer["pagination"]["pages"]
@@ -687,10 +686,6 @@ pub(crate) async fn syntax_rows(
         }
         pages = Some(total_pages);
         rows.extend_from_slice(query::rows(&answer)?);
-        assert!(
-            rows.len() <= bound,
-            "syntax rows retain the query solution bound"
-        );
         if page >= total_pages {
             return Ok(rows);
         }
@@ -705,5 +700,4 @@ pub(crate) async fn syntax_rows(
         }
         params.revision = Some(rift_protocol::revision::Revision::parse(revision)?);
     }
-    Err("syntax pages exceed the query solution bound".into())
 }

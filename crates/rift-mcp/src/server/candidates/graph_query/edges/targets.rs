@@ -9,7 +9,7 @@ use rift_protocol::revision::Revision;
 use rift_search::sparql::RevisionIri;
 use rift_server::{CalleePackage, PackageCallee};
 
-use super::{AdjacencyWalk, claim_request, coverage_failure, exact_request};
+use super::{AdjacencyWalk, coverage_failure, exact_request};
 
 #[derive(Clone)]
 pub(super) struct NamedTarget {
@@ -76,10 +76,6 @@ impl AdjacencyWalk<'_> {
             installed
         } else {
             let installed = if self.configuration.enabled {
-                if self.remaining.requests_max == 0 {
-                    return Ok(vec![None; callees.len()]);
-                }
-                claim_request(&mut self.remaining, &mut self.reached)?;
                 let client = self.server.global.client(&self.configuration).await?;
                 let capabilities = client.capabilities().await?;
                 !capabilities
@@ -107,12 +103,7 @@ impl AdjacencyWalk<'_> {
         lookup_details: bool,
     ) -> Result<Vec<Option<NamedTarget>>, RiftError> {
         let client = self.server.global.client(&self.configuration).await?;
-        let declarations = crate::global::callee_declarations_bounded(
-            &client,
-            callees,
-            &mut self.remaining.requests_max,
-        )
-        .await?;
+        let declarations = crate::global::callee_declarations(&client, callees).await?;
         self.acquired
             .publication
             .join(&declarations.publication)
@@ -147,11 +138,6 @@ impl AdjacencyWalk<'_> {
                 continue;
             }
             if (lookup_details || type_target(kind)) && held.is_none() {
-                if self.remaining.requests_max == 0 {
-                    named.push(None);
-                    continue;
-                }
-                claim_request(&mut self.remaining, &mut self.reached)?;
                 let answer = client
                     .symbol_with_evidence(&exact_request(
                         &declaration.id,

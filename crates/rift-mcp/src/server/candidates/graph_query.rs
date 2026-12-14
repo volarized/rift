@@ -231,7 +231,7 @@ impl RiftMcp {
         };
         let mut exact = match tokio::time::timeout_at(
             deadline.at(),
-            Box::pin(self.acquire_exact_graph(&resolved, query, limits, requested_revision)),
+            Box::pin(self.acquire_exact_graph(&resolved, query, requested_revision)),
         )
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))?

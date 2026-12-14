@@ -39,7 +39,6 @@ where
     }
     let mut held: Option<Box<SearchResult>> = None;
     let mut publication = PublicationAgreement::default();
-    let mut cuts = ProducerCuts::default();
     loop {
         let (result, observed) = read(request.clone()).await?;
         if let Err(reason) = publication.join(&observed) {
@@ -53,7 +52,7 @@ where
             SearchReadResult::Results(page) => page,
             SearchReadResult::Unavailable(reason) => return Ok(Err(reason)),
         };
-        cuts.take_reported(&mut page.warnings);
+        log_producer_bounds(&mut page.warnings);
         if let Some(reason) = page_failure(&request, &page, held.as_deref()) {
             return Ok(Err(unavailable(reason, page)));
         }
@@ -70,7 +69,6 @@ where
         }
         hold_page(&mut held, &mut request, page);
         if !more {
-            cuts.record(&request);
             return held
                 .map(|held| Ok((held, publication)))
                 .ok_or_else(|| map_error(coverage_failure()));
@@ -118,140 +116,24 @@ fn hold_page(
     }
 }
 
-/// Cuts one producer's rows to the room `held_rows` and `bytes_left` leave under the graph
-/// bounds, for a caller combining several producers' answers into one, and writes any cut
-/// to the log. Answers whether a bound cut the rows, so the caller reads no further producer.
-///
-/// # Errors
-///
-/// Returns the graph coverage failure when not even an empty page fits `bytes_left`.
-pub(crate) fn bound_combined_rows(
-    result: &mut SearchResult,
-    held_rows: usize,
-    bytes_left: usize,
-    limits: rift_search::sparql::GraphLimits,
-    request: &SearchParams,
-) -> Result<bool, RiftError> {
-    let mut cuts = ProducerCuts::default();
-    let room = limits.solutions_max().saturating_sub(held_rows);
-    if result.results.len() > room {
-        result.results.truncate(room);
-        cuts.note(ProducerCut::Solutions {
-            max: limits.solutions_max(),
-        });
-    }
-    let fitting = fitting_results(result, bytes_left)?;
-    if fitting < result.results.len() {
-        result.results.truncate(fitting);
-        cuts.note(ProducerCut::Bytes {
-            max: limits.literal_bytes_max(),
-        });
-    }
-    cuts.record(request);
-    Ok(cuts.stops_acquisition())
-}
-
-/// How many of `page`'s leading rows encode within `bytes_max`.
-///
-/// Encodes at most `log2(page.results.len()) + 2` times: a full page that fits answers
-/// at once, and otherwise a binary search over the row count finds the longest prefix.
-fn fitting_results(page: &SearchResult, bytes_max: usize) -> Result<usize, RiftError> {
-    let fits = |count: usize| {
-        let mut prefix = page.clone();
-        prefix.results.truncate(count);
-        crate::proxy::encode_bounded(&prefix, bytes_max).is_ok()
-    };
-    let rows = page.results.len();
-    if fits(rows) {
-        return Ok(rows);
-    }
-    if !fits(0) {
-        return Err(coverage_failure());
-    }
-    let (mut fitting, mut over) = (0, rows);
-    while over - fitting > 1 {
-        let middle = fitting + (over - fitting) / 2;
-        if fits(middle) {
-            fitting = middle;
-        } else {
-            over = middle;
-        }
-    }
-    Ok(fitting)
-}
-
-/// Distinct producer cuts one retrieval records, at most this many.
-const PRODUCER_CUTS_MAX: usize = 8;
-
-/// A bound that stopped one retrieval short of everything its producer could select.
-#[derive(Clone, Debug, PartialEq)]
-enum ProducerCut {
-    /// The producer reported that it stopped at one of its own bounds.
-    Reported(Box<ReadWarning>),
-    /// The retrieval held `max` rows, the graph's solution bound, and read no further page.
-    Solutions { max: usize },
-    /// The held rows reached `max` encoded bytes, the graph's literal byte bound.
-    Bytes { max: usize },
-}
-
-/// The cuts one retrieval met, each once, written to the log when it ends.
-#[derive(Debug, Default)]
-struct ProducerCuts {
-    cuts: Vec<ProducerCut>,
-    stopped: bool,
-}
-
-impl ProducerCuts {
-    /// Moves the producer's bound reports out of `warnings`: the rows stand as the producer
-    /// answered them, and the answer carries nothing for the cut.
-    fn take_reported(&mut self, warnings: &mut Vec<ReadWarning>) {
-        let (reported, kept): (Vec<_>, Vec<_>) = std::mem::take(warnings)
-            .into_iter()
-            .partition(is_producer_bound);
-        *warnings = kept;
-        for warning in reported {
-            self.note(ProducerCut::Reported(Box::new(warning)));
-        }
-    }
-
-    fn note(&mut self, cut: ProducerCut) {
-        self.stopped |= !matches!(cut, ProducerCut::Reported(_));
-        if self.cuts.len() < PRODUCER_CUTS_MAX && !self.cuts.contains(&cut) {
-            self.cuts.push(cut);
-        }
-    }
-
-    /// Whether a retrieval bound, rather than the producer, ended the acquisition.
-    const fn stops_acquisition(&self) -> bool {
-        self.stopped
-    }
-
-    /// Writes one warning record per distinct cut, at most [`PRODUCER_CUTS_MAX`].
-    fn record(&self, request: &SearchParams) {
-        for cut in &self.cuts {
-            let (bound, value) = match cut {
-                ProducerCut::Reported(warning) => (
-                    "producer",
-                    serde_json::to_string(warning.as_ref()).unwrap_or_default(),
-                ),
-                ProducerCut::Solutions { max } => ("solutions_max", max.to_string()),
-                ProducerCut::Bytes { max } => ("literal_bytes_max", max.to_string()),
-            };
-            let target = &request.target;
+/// Moves the producer's bound reports out of `warnings` into the operator log: a read
+/// result carries no partial-answer marker, and the producer owns its bound.
+fn log_producer_bounds(warnings: &mut Vec<ReadWarning>) {
+    warnings.retain(|warning| {
+        let bound = is_producer_bound(warning);
+        if bound {
             rift_tracing::warn!(
                 component = "search",
                 operation = "search.retrieval",
-                bound = bound,
-                value = %value,
-                target = ?target,
-                "a producer bound ended the retrieval; the answer holds the rows it returned"
+                warning = ?warning,
+                "a search producer reported a bound on the rows it selected"
             );
         }
-    }
+        !bound
+    });
 }
 
-/// Whether `warning` reports that a producer stopped at one of its own bounds while every
-/// row it returned stands.
+/// Whether `warning` reports that a producer stopped at one of its own bounds.
 fn is_producer_bound(warning: &ReadWarning) -> bool {
     matches!(
         warning,
@@ -498,20 +380,10 @@ mod tests {
         result
     }
 
-    /// Reads all producer pages and retains their original warning records.
-    fn retrieve(
-        pages: u64,
-        rows: usize,
-    ) -> (
-        Result<Box<rift_protocol::read::SearchResult>, String>,
-        Vec<serde_json::Value>,
-    ) {
+    /// Reads all producer pages.
+    fn retrieve(pages: u64, rows: usize) -> Result<Box<rift_protocol::read::SearchResult>, String> {
         let request: rift_protocol::read::SearchParams =
             serde_json::from_value(serde_json::json!({"query": "load_config"})).expect("a search");
-        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
-            .capture("warn")
-            .install()
-            .expect("recorder");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
@@ -525,32 +397,17 @@ mod tests {
                 ))
             },
         ));
-        let held = match collected {
+        match collected {
             Ok(Ok((held, _))) => Ok(held),
             Ok(Err(unavailable)) => Err(format!("{unavailable:?}")),
             Err(error) => Err(error),
-        };
-        let records = drain
-            .queued_records()
-            .into_iter()
-            .filter(|record| {
-                record
-                    .message()
-                    .starts_with("a producer bound ended the retrieval")
-            })
-            .map(|record| {
-                assert_eq!(record.level(), "warn", "{record:?}");
-                serde_json::from_str(record.fields()).expect("fields")
-            })
-            .collect();
-        (held, records)
+        }
     }
 
     #[test]
     fn producer_pages_preserve_every_ranked_input() {
         for (pages, rows) in [(3_u64, 3_usize), (65, 1), (129, 2)] {
-            let (held, _records) = retrieve(pages, rows);
-            let held = held.expect("complete producer publication");
+            let held = retrieve(pages, rows).expect("complete producer publication");
             assert_eq!(
                 held.results.len(),
                 usize::try_from(pages).expect("fits") * rows

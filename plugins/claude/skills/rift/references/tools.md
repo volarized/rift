@@ -60,9 +60,9 @@ and flows between them. Search supports queries in SPARQL language, and follows 
 In `SERVICE :search`, `:paths "src/**"` selects one include glob, equivalent to
 `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
 `exclude` lists for several globs.
-A query answers from the facts the selected analyses established. A bound ends the
-answer with the rows it reached. The server records coverage gaps, read warnings and
-bounds in its logs.
+A query answers from the facts the selected analyses established, and `page` and
+`max_results` page every row of the answer. A query that outlasts its deadline fails
+and returns no rows. The server records coverage gaps in its logs.
 
 Parameters:
 
