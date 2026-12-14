@@ -17,8 +17,7 @@ const INVENTORY_KINDS: [EdgeKind; 3] = [EdgeKind::Extends, EdgeKind::Implements,
 impl RiftMcp {
     /// Reads the calls, references, heritage and type claims the language engine serving
     /// each of `addresses` makes in `directions` for the candidates of that address, with each original row at its
-    /// physical occurrence. A claim the engine could not establish leaves its provider
-    /// uncovered and is logged as an operator warning.
+    /// physical occurrence. Engine failures propagate through the shared read deadline.
     pub(in crate::server) async fn provider_claims(
         &self,
         resolved: &ResolvedWorkspace,
@@ -70,13 +69,9 @@ impl RiftMcp {
                     .direction_claims(resolved, (&engines, &roots), fqdn, *direction, end)
                     .await;
                 for answer in answers {
-                    match answer {
-                        Ok((complete, rows)) => {
-                            admit(&mut coverage, complete, &rows);
-                            claims.rows.extend(rows);
-                        }
-                        Err(error) => uncovered(&mut coverage, fqdn, error)?,
-                    }
+                    let (complete, rows) = answer?;
+                    admit(&mut coverage, complete, &rows);
+                    claims.rows.extend(rows);
                 }
             }
         }
@@ -170,25 +165,4 @@ fn admit(coverage: &mut BTreeMap<EdgeProvider, bool>, complete: bool, rows: &[St
     for covered in coverage.values_mut() {
         *covered &= complete;
     }
-}
-
-fn uncovered(
-    coverage: &mut BTreeMap<EdgeProvider, bool>,
-    fqdn: &SymbolFqdn,
-    error: RiftError,
-) -> Result<(), RiftError> {
-    if !super::super::lacks_coverage(&error) {
-        return Err(error);
-    }
-    rift_tracing::warn!(
-        component = "mcp",
-        operation = "read.edges",
-        symbol = %fqdn,
-        error = %error,
-        "the language engine did not answer this edges read"
-    );
-    for covered in coverage.values_mut() {
-        *covered = false;
-    }
-    Ok(())
 }

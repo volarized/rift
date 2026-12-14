@@ -754,9 +754,7 @@ fn admitted_occurrence_fixture(
         read::{EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, TextRange, TraversalDirection},
         symbol_read::SymbolCandidatesParams,
     };
-    use rift_provider::{
-        DirectFactAdapter, OccurrenceSelection, PublicationCoverage, PublicationLimits,
-    };
+    use rift_provider::OccurrenceSelection;
     let start = u64::try_from(OCCURRENCE_BODY.find("open();").ok_or("call bytes")?)?;
     let context = LocalContext::capture(
         SourceAddress::parse(
@@ -798,23 +796,16 @@ fn admitted_occurrence_fixture(
         derivation: EdgeDerivation::Resolution,
         confidence: None,
     };
-    let adapter = DirectFactAdapter::new(
-        rift_core::ProviderId::new("syntax")?,
-        rift_core::ProviderRevision::new(7)?,
-        PublicationCoverage::Workspace,
-        PublicationLimits::default(),
-    );
-    let publication = adapter
-        .publish_occurrences(
-            vec![record.clone()],
-            std::collections::BTreeMap::from([(EdgeProvider::Static, true)]),
-            context.clone(),
-            service
-                .index
-                .occurrence_evidence()
-                .map_err(|error| format!("{error:?}"))?,
-        )
-        .map_err(|error| format!("{error:?}"))?;
+    let publication = rift_provider::OccurrencePublication::new(
+        vec![record.clone()],
+        std::collections::BTreeMap::from([(EdgeProvider::Static, true)]),
+        context.clone(),
+        service
+            .index
+            .occurrence_evidence()
+            .map_err(|error| format!("{error:?}"))?,
+    )
+    .map_err(|error| format!("{error:?}"))?;
     let request = OccurrenceSelection {
         symbol,
         direction: TraversalDirection::Out,
@@ -1068,36 +1059,82 @@ fn edges_follow_candidate_and_direction_selection_over_every_use() -> TestResult
     let SymbolEdgesResult::Candidates { candidates, .. } = read("busy", outgoing, 10, None)? else {
         return Err("busy answers its candidate".into());
     };
-    assert_eq!(candidates[0].edges.len(), 1);
-    assert_eq!(candidates[0].edges[0].kind.0, "calls");
-    let full = &candidates[0].edges[0].entries;
-    assert_eq!(full.len(), 3);
-    let mut cursor = None;
-    let mut first_cursor = None;
-    let mut entries = Vec::new();
-    for (index, expected) in full.iter().enumerate() {
-        let SymbolEdgesResult::Candidates {
-            candidates,
-            next_cursor,
-            ..
-        } = read("busy", outgoing, 1, cursor.as_deref())?
-        else {
-            return Err("busy edge page".into());
-        };
-        let page = &candidates[0].edges[0].entries;
-        assert_eq!(page.as_slice(), std::slice::from_ref(expected));
-        assert!(!entries.contains(expected));
-        entries.extend_from_slice(page);
-        assert_eq!(next_cursor.is_some(), index < 2);
-        first_cursor.get_or_insert_with(|| next_cursor.clone());
-        cursor = next_cursor;
-    }
-    assert_eq!(&entries, full);
-    let first_cursor = first_cursor.flatten().ok_or("next cursor")?;
+    let first_cursor = assert_ordered_edge_pages(&candidates, |limit, cursor| {
+        read("busy", outgoing, limit, cursor)
+    })?;
     reject_edge_cursors(&first_cursor, |limit, cursor| {
         read("busy", outgoing, limit, cursor)
     })?;
     Ok(())
+}
+
+fn assert_ordered_edge_pages(
+    candidates: &[rift_protocol::mcp_edges::CandidateEdges],
+    read: impl Fn(u64, Option<&str>) -> TestResult<rift_protocol::mcp_edges::SymbolEdgesResult>,
+) -> TestResult<String> {
+    use rift_protocol::mcp_edges::SymbolEdgesResult;
+    let flatten = |candidates: &[rift_protocol::mcp_edges::CandidateEdges]| {
+        candidates[0]
+            .edges
+            .iter()
+            .flat_map(|edge| {
+                edge.entries
+                    .iter()
+                    .map(|entry| (edge.kind.clone(), edge.kinds.clone(), entry.clone()))
+            })
+            .collect::<Vec<_>>()
+    };
+    let full = flatten(candidates);
+    let ranges = full
+        .iter()
+        .filter_map(|(_, _, entry)| entry.range.as_ref().map(|range| (range.start, range.end)))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ranges.len(), 3);
+    let mut cursor = None;
+    let mut first_cursor = None;
+    let mut entries = Vec::new();
+    for (index, range) in ranges.iter().enumerate() {
+        let SymbolEdgesResult::Candidates {
+            candidates,
+            next_cursor,
+            ..
+        } = read(1, cursor.as_deref())?
+        else {
+            return Err("busy edge page".into());
+        };
+        let page = flatten(&candidates);
+        let expected = full
+            .iter()
+            .filter(|(_, _, entry)| {
+                entry
+                    .range
+                    .as_ref()
+                    .map(|range| (range.start, range.end))
+                    .as_ref()
+                    == Some(range)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(page, expected);
+        assert!(page.iter().all(|entry| !entries.contains(entry)));
+        entries.extend(page);
+        assert_eq!(next_cursor.is_some(), index + 1 < ranges.len());
+        first_cursor.get_or_insert_with(|| next_cursor.clone());
+        cursor = next_cursor;
+    }
+    let key = |entry: &(
+        rift_protocol::read::ExactKind,
+        Vec<rift_protocol::read::EdgeKind>,
+        rift_protocol::mcp_edges::EdgeEntry,
+    )| serde_json::to_string(entry).expect("entry");
+    assert_eq!(
+        entries
+            .iter()
+            .map(key)
+            .collect::<std::collections::BTreeSet<_>>(),
+        full.iter().map(key).collect()
+    );
+    first_cursor.flatten().ok_or_else(|| "next cursor".into())
 }
 
 /// Invalid encodings, positions and changed selections cannot continue an edge page.
@@ -1194,26 +1231,101 @@ fn engine_claims_compare_with_static_uses_at_one_call_site() -> TestResult {
     let second =
         rift_protocol::identity::SymbolFqdn::parse(&first.as_str().replace("#first", "#second"))?;
     let claim = |to| engine_call(&owner, to, &call.key);
+    let mut rows = vec![claim(first.clone())?, claim(second)?];
+    for kind in [EdgeKind::Reads, EdgeKind::Writes] {
+        let mut row = claim(first.clone())?;
+        row.kind = rift_protocol::read::ExactKind(kind.as_ref().to_owned());
+        row.kinds = vec![kind];
+        rows.push(row);
+    }
     let claims = rift_index::ProviderClaims {
-        rows: vec![claim(first.clone())?, claim(second)?],
+        rows,
         coverage: BTreeMap::from([(EdgeProvider::Engine, true)]),
     };
     let both = read(&claims)?;
     assert!(both.complete);
-    let candidate = &both.candidates[0];
+    assert_competing_engine_claims(&both.candidates[0], &first, &call.key)?;
+    assert_engine_claim_projections(&service, &context, &symbol, &selection, &claims, &call)?;
+    Ok(())
+}
+
+fn assert_engine_claim_projections(
+    service: &ReadService,
+    context: &rift_protocol::context::LocalContext,
+    symbol: &rift_protocol::symbol_read::SymbolCandidatesParams,
+    selection: &rift_provider::OccurrenceSelection,
+    claims: &rift_index::ProviderClaims,
+    call: &rift_protocol::occurrence::StoredOccurrence,
+) -> TestResult {
+    use rift_protocol::read::{EdgeKind, EdgeProvider, TraversalDirection};
+    use std::collections::BTreeSet;
+    let publication = service
+        .index
+        .occurrence_publication(context, symbol, &[TraversalDirection::Out], claims)
+        .map_err(|reason| format!("{reason:?}"))?;
+    let all = service
+        .occurrence_read(
+            &publication,
+            context,
+            &rift_provider::OccurrenceSelection {
+                kinds: BTreeSet::new(),
+                ..selection.clone()
+            },
+        )?
+        .map_err(|reason| format!("{reason:?}"))?;
+    for kind in [EdgeKind::Reads, EdgeKind::Writes, EdgeKind::Calls] {
+        assert!(
+            all.candidates[0]
+                .records
+                .iter()
+                .any(|row| row.provider == EdgeProvider::Engine && row.kinds.contains(&kind)),
+            "{kind:?}"
+        );
+    }
+    let edges = service.symbol_edges_in_context(
+        symbol,
+        &[TraversalDirection::Out],
+        rift_protocol::mcp_edges::EdgesInclude { providers: true },
+        None,
+        context,
+        claims,
+    )?;
+    let rift_protocol::mcp_edges::SymbolEdgesResult::Candidates { candidates, .. } = edges else {
+        return Err("candidate edges".into());
+    };
+    assert!(
+        candidates[0]
+            .edges
+            .iter()
+            .any(|edge| edge.to == call.target.symbol
+                && edge.kinds.contains(&EdgeKind::Calls)
+                && edge.providers == BTreeSet::from([EdgeProvider::Static, EdgeProvider::Engine])),
+        "{:?}",
+        candidates[0].edges
+    );
+    Ok(())
+}
+
+fn assert_competing_engine_claims(
+    candidate: &rift_provider::CandidateOccurrences,
+    first: &SymbolFqdn,
+    key: &str,
+) -> TestResult {
+    use rift_protocol::read::{EdgeKind, EdgeProvider};
+    use std::collections::BTreeSet;
     let engine = |row: &&rift_protocol::occurrence::StoredOccurrence| {
-        row.provider == EdgeProvider::Engine && row.key == call.key
+        row.provider == EdgeProvider::Engine && row.key == key
     };
     assert_eq!(candidate.records.iter().filter(engine).count(), 2);
     let calls = candidate
         .portable
         .iter()
-        .filter(|portable| portable.kind == EdgeKind::Calls)
+        .filter(|portable| portable.kind == Some(EdgeKind::Calls))
         .collect::<Vec<_>>();
     assert_eq!(calls.len(), 2, "{calls:?}");
     let agreeing = calls
         .iter()
-        .find(|portable| portable.target.candidate.owner == first)
+        .find(|portable| portable.target.candidate.owner == *first)
         .ok_or("agreeing use")?;
     let providers = agreeing
         .records
@@ -1226,16 +1338,16 @@ fn engine_claims_compare_with_static_uses_at_one_call_site() -> TestResult {
     );
     let disputed = calls
         .iter()
-        .find(|portable| portable.target.candidate.owner != first)
+        .find(|portable| portable.target.candidate.owner != *first)
         .ok_or("conflicting claim")?;
     assert_eq!(disputed.records.len(), 1);
     assert!(engine(&&candidate.records[disputed.records[0]]));
     Ok(())
 }
 
-/// A static call occurrence publishes one claim, with its most specific kind.
+/// A compound assignment retains the read, write and call evidence.
 #[test]
-fn a_static_call_publishes_one_claim_of_kind_calls() -> TestResult {
+fn a_compound_assignment_keeps_reads_writes_and_calls() -> TestResult {
     use rift_protocol::{
         context::{LocalContext, ResolverInputs},
         identity::SourceAddress,
@@ -1246,7 +1358,7 @@ fn a_static_call_publishes_one_claim_of_kind_calls() -> TestResult {
     let directory = tempfile::tempdir()?;
     std::fs::write(
         directory.path().join("index.ts"),
-        "export function parse() {}\nexport function busy() { parse(); }\n",
+        "export let count = 0;\nexport function parse() { return 1; }\nexport function busy() { count += parse(); }\n",
     )?;
     let service = build(directory.path())?;
     let context = LocalContext::capture(
@@ -1280,26 +1392,23 @@ fn a_static_call_publishes_one_claim_of_kind_calls() -> TestResult {
         .occurrence_read(&publication, &context, &selection)?
         .map_err(|reason| format!("{reason:?}"))?;
     let candidate = &read.candidates[0];
-    let parse = candidate
-        .portable
-        .iter()
-        .filter(|portable| portable.target.candidate.owner.as_str().ends_with("#parse"))
-        .collect::<Vec<_>>();
-    assert_eq!(parse.len(), 1, "{parse:?}");
-    assert_eq!(parse[0].kind, EdgeKind::Calls);
-    let claims = parse[0]
+    let kinds = candidate
         .records
         .iter()
-        .map(|index| &candidate.records[*index])
         .filter(|row| row.provider == EdgeProvider::Static)
-        .map(|row| (row.key.clone(), row.kind.clone()))
+        .flat_map(|row| row.kinds.iter().copied())
         .collect::<BTreeSet<_>>();
-    assert_eq!(claims.len(), 1, "{claims:?}");
+    assert!(
+        kinds.is_superset(&BTreeSet::from([
+            EdgeKind::Reads,
+            EdgeKind::Writes,
+            EdgeKind::Calls
+        ])),
+        "{kinds:?}"
+    );
     Ok(())
 }
 
-/// An incoming read keeps a competing claim at a use that reaches the selected candidate, as
-/// its own edge beside the selected one.
 #[test]
 fn incoming_edges_keep_competing_claims_at_a_selected_use() -> TestResult {
     use rift_protocol::{
@@ -1362,6 +1471,13 @@ fn incoming_edges_keep_competing_claims_at_a_selected_use() -> TestResult {
         assert!(answer.is_valid_for_request(&request, &incoming));
         Ok(answer)
     };
+    assert_dispute_pages(read)
+}
+
+fn assert_dispute_pages(
+    read: impl Fn(Option<&str>) -> TestResult<rift_protocol::mcp_edges::SymbolEdgesResult>,
+) -> TestResult {
+    use rift_protocol::mcp_edges::SymbolEdgesResult;
     let SymbolEdgesResult::Candidates {
         candidates,
         next_cursor,
@@ -1380,6 +1496,7 @@ fn incoming_edges_keep_competing_claims_at_a_selected_use() -> TestResult {
     let entries = candidates[0]
         .edges
         .iter()
+        .filter(|edge| edge.kind.0 == "calls")
         .flat_map(|edge| &edge.entries)
         .collect::<Vec<_>>();
     assert_eq!(entries.len(), 2);
@@ -1394,9 +1511,13 @@ fn incoming_edges_keep_competing_claims_at_a_selected_use() -> TestResult {
         return Err("incoming next page".into());
     };
     assert!(next_cursor.is_none());
-    assert_eq!(candidates[0].edges.len(), 1);
-    assert_eq!(candidates[0].edges[0].entries.len(), 1);
-    assert_ne!(candidates[0].edges[0].entries[0].range, entries[0].range);
+    assert!(
+        candidates[0]
+            .edges
+            .iter()
+            .flat_map(|edge| &edge.entries)
+            .all(|entry| entry.range != entries[0].range)
+    );
 
     Ok(())
 }

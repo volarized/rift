@@ -239,32 +239,6 @@ fn direct_fact_error(violation: DirectFactViolation, detail: impl Into<String>) 
     }
 }
 
-impl DirectFactAdapter {
-    /// Publishes original occurrence claims without requiring an owning contribution.
-    ///
-    /// # Errors
-    /// Refuses non-workspace coverage, a mismatched provider revision or invalid evidence.
-    pub fn publish_occurrences(
-        &self,
-        rows: Vec<rift_protocol::occurrence::StoredOccurrence>,
-        coverage: std::collections::BTreeMap<rift_protocol::read::EdgeProvider, bool>,
-        context: rift_protocol::context::LocalContext,
-        evidence: rift_protocol::context::PublicationEvidence,
-    ) -> Result<crate::OccurrencePublication, rift_protocol::symbol_read::SymbolUnavailableReason>
-    {
-        if self.coverage != PublicationCoverage::Workspace {
-            return Err(rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound);
-        }
-        if rows
-            .iter()
-            .any(|row| row.provider_revision != self.revision.get())
-        {
-            return Err(rift_protocol::symbol_read::SymbolUnavailableReason::CorruptPublication);
-        }
-        crate::OccurrencePublication::new(rows, coverage, context, evidence)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

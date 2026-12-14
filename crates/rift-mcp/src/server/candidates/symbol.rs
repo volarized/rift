@@ -715,7 +715,7 @@ mod tests {
         let (_directory, server) = edge_server(&source).await?;
         for direction in [TraversalDirection::In, TraversalDirection::Out] {
             let params: EdgesParams = serde_json::from_value(json!({
-                "fqdn": "rift://symbol/typescript/index#hub", "direction": direction
+                "fqdn": "rift://symbol/typescript/index#hub", "direction": direction, "max_results": 100
             }))?;
             let answer = server.read_edges(params).await?.0;
             let candidate = only_candidate(&answer, "hub")?;

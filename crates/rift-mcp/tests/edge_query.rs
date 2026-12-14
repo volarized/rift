@@ -257,7 +257,7 @@ done
 
 #[cfg(unix)]
 #[tokio::test]
-async fn test_edge_readiness_budget_reports_a_typed_warning_for_calls_and_struct_usages()
+async fn test_edge_readiness_budget_returns_a_typed_failure_for_calls_and_struct_usages()
 -> TestResult {
     let engine = tempfile::tempdir()?;
     let script = engine.path().join("edges.sh");
@@ -291,20 +291,22 @@ async fn test_edge_readiness_budget_reports_a_typed_warning_for_calls_and_struct
             max_results: 10,
             revision: None,
         };
-        let (answer, warnings) =
-            workspace_client::populated_answer(&client, "search", &serde_json::to_value(&params)?)
-                .await?;
-        assert!(answer.get("warnings").is_none());
-        assert!(
-            warnings
-                .iter()
-                .any(|warning| warning["code"] == "engine_analysis_unavailable"
-                    && warning["detail"]
-                        .as_str()
-                        .is_some_and(|detail| detail.contains("readiness_timeout"))),
-            "{answer}"
+        let failure = workspace_client::failed_call(
+            client
+                .call_tool(workspace_client::tool_request(
+                    "search",
+                    &serde_json::to_value(params)?,
+                ))
+                .await,
+        )?;
+        assert_eq!(
+            failure.code,
+            rift_protocol::error::ErrorCode::TemporarilyUnavailable,
+            "{failure:?}"
         );
+        assert!(failure.text.contains("indexing progress:"), "{failure:?}");
     }
+
     client.cancel().await?;
     task.await?;
     Ok(())
