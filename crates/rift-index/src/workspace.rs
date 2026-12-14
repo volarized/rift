@@ -4,6 +4,7 @@ mod walk;
 pub use revision::WorkspaceRevision;
 pub(crate) use revision::{BuildRead, IndexLineage, ReadProof};
 pub use symbol_view::WorkspaceSymbolView;
+pub(crate) use symbol_view::module_identity;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};

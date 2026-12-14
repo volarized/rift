@@ -1022,11 +1022,16 @@ fn edges_follow_candidate_and_direction_selection_over_every_use() -> TestResult
         else {
             return Err(format!("lonely {direction:?} answers its candidate").into());
         };
-        assert!(
-            candidates
-                .iter()
-                .all(|candidate| candidate.edges.is_empty())
-        );
+        let kinds = candidates
+            .iter()
+            .flat_map(|candidate| &candidate.edges)
+            .map(|edge| edge.kind.0.as_str())
+            .collect::<Vec<_>>();
+        let module: &[&str] = match direction {
+            TraversalDirection::In => &["contains"],
+            TraversalDirection::Out => &[],
+        };
+        assert_eq!(kinds, module, "only its module reaches an unused symbol");
     }
     let outgoing = TraversalDirection::Out;
     let SymbolEdgesResult::Candidates { candidates, .. } = read("busy", outgoing, 10, None)? else {
@@ -1454,11 +1459,26 @@ fn assert_dispute_pages(
     read: impl Fn(Option<&str>) -> TestResult<rift_protocol::mcp_edges::SymbolEdgesResult>,
 ) -> TestResult {
     use rift_protocol::mcp_edges::SymbolEdgesResult;
+    // The module's `contains` edge pages before the calls.
+    let mut page = read(None)?;
+    while let SymbolEdgesResult::Candidates {
+        candidates,
+        next_cursor: Some(next),
+        ..
+    } = &page
+        && candidates[0]
+            .edges
+            .iter()
+            .all(|edge| edge.kind.0 != "calls")
+    {
+        let next = next.clone();
+        page = read(Some(&next))?;
+    }
     let SymbolEdgesResult::Candidates {
         candidates,
         next_cursor,
         ..
-    } = read(None)?
+    } = page
     else {
         return Err("incoming candidates".into());
     };
@@ -1879,6 +1899,14 @@ fn occurrence_records_bind_file_modules_and_release_targets() -> TestResult {
     )?;
     std::fs::write(directory.path().join("tools.ts"), "export const value = 1;")?;
     std::fs::write(
+        directory.path().join("user.ts"),
+        "import * as bare from './bare.js';\nexport const held = bare;",
+    )?;
+    std::fs::write(
+        directory.path().join("bare.ts"),
+        "// Declares and uses nothing.\n",
+    )?;
+    std::fs::write(
         directory.path().join("Cargo.toml"),
         "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )?;
@@ -1933,6 +1961,19 @@ fn occurrence_records_bind_file_modules_and_release_targets() -> TestResult {
         "rift://source?namespace=local&project=local&worktree=local&path=tools.ts#0-23",
         "the file is the source of its module"
     );
+    let bare = records
+        .iter()
+        .find(|record| {
+            record
+                .target
+                .candidate
+                .owner
+                .as_str()
+                .ends_with("@file/bare.ts")
+        })
+        .ok_or_else(|| format!("an import of a module that owns no use in {ends:#?}"))?;
+    assert_eq!(bare.kind.0, "imports");
+    assert!(bare.target.source.is_none(), "the module has no member");
     let release = records
         .iter()
         .find(|record| record.target.candidate.provider == "global")

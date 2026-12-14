@@ -7,6 +7,7 @@ use super::{
 };
 
 mod candidates;
+pub(crate) use candidates::module_identity;
 mod retained_size;
 
 pub(super) use candidates::CandidateReads;

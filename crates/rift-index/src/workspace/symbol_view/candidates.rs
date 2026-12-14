@@ -90,7 +90,6 @@ impl WorkspaceIndex {
         let declared = (0..graph.record_count())
             .filter_map(|position| graph.record_state(position)?.1)
             .collect::<BTreeSet<_>>();
-        let syntax = rift_core::ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)?;
         let origin = rift_core::ContributionOrigin::new(
             Some(SourceLocation::Project { package: None }),
             rift_protocol::read::SourceKind::Authored,
@@ -111,10 +110,6 @@ impl WorkspaceIndex {
             let Some(file) = self.files.get(path) else {
                 continue;
             };
-            let member = ContributionReference::new(
-                syntax.clone(),
-                rift_core::ProviderSymbolId::for_symbol(owner.as_str())?,
-            );
             let uri =
                 SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path.to_owned()))
                     .range(TextRange {
@@ -131,7 +126,7 @@ impl WorkspaceIndex {
             )
             .kinds(vec![rift_protocol::read::SymbolKind::Module]);
             rows.push(CandidateContribution::new(
-                SymbolCandidateIdentity::new(owner.clone(), SymbolBinding::default(), member),
+                module_identity(owner)?,
                 rift_analysis::PackageAnalyzer::owner_address(owner)?,
                 uri,
                 &facts,
@@ -140,6 +135,19 @@ impl WorkspaceIndex {
         }
         Ok(SymbolCandidateCatalog::new(rows, false))
     }
+}
+
+/// The candidate of a file module no record declares: the module is its own member.
+pub(crate) fn module_identity(module: &SymbolFqdn) -> Result<SymbolCandidateIdentity, RiftError> {
+    let member = ContributionReference::new(
+        rift_core::ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)?,
+        rift_core::ProviderSymbolId::for_symbol(module.as_str())?,
+    );
+    Ok(SymbolCandidateIdentity::new(
+        module.clone(),
+        SymbolBinding::default(),
+        member,
+    ))
 }
 
 /// Candidates `request` selects among the records at `positions`, the current records its

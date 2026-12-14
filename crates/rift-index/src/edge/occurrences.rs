@@ -70,9 +70,8 @@ impl crate::WorkspaceIndex {
         }
         let mut records = Vec::new();
         for language in languages.into_values() {
-            let mut members = OccurrenceMembers::new(self, language, context)
-                .and_then(|members| members.with_modules(self, language, context))
-                .inspect_err(|reason| {
+            let mut members =
+                OccurrenceMembers::new(self, language, context).inspect_err(|reason| {
                     let reason = format!("{reason:?}");
                     rift_tracing::warn!(
                         component = "index",
@@ -210,8 +209,9 @@ pub(crate) struct Use {
     provider: EdgeProvider,
     owners: Vec<usize>,
     targets: Vec<(usize, Option<SourceAddress>)>,
-    /// The package or runtime symbol reached when the snapshot holds no member of it.
-    release: Option<SymbolFqdn>,
+    /// The package, runtime or file module symbol reached when the snapshot holds no member
+    /// of it.
+    unresolved: Option<SymbolFqdn>,
 }
 
 impl Use {
@@ -223,7 +223,7 @@ impl Use {
 
 impl OccurrenceMembers {
     /// Reads the contributions of `language` admitted in `context` that have a local file
-    /// coordinate.
+    /// coordinate, and its file modules.
     ///
     /// # Errors
     /// Refuses unreadable candidate metadata and a context that selects no admitted members.
@@ -295,7 +295,7 @@ impl OccurrenceMembers {
             }
             open.push(span);
         }
-        Ok(Self {
+        Self {
             contributions,
             coordinates,
             members,
@@ -303,7 +303,8 @@ impl OccurrenceMembers {
             by_owner,
             by_reference,
             locals,
-        })
+        }
+        .with_modules(index, language, context)
     }
 
     /// Adds the file modules of `language` as members a use names as owner or target. A
@@ -418,7 +419,7 @@ impl OccurrenceMembers {
             producer: None,
             provider: EdgeProvider::Static,
             owners,
-            release: release(&row.target, &targets),
+            unresolved: unresolved(&row.target, &targets),
             targets,
         })
     }
@@ -458,7 +459,7 @@ impl OccurrenceMembers {
                 .get(reference)
                 .cloned()
                 .unwrap_or_default(),
-            release: release(edge.target(), &targets),
+            unresolved: unresolved(edge.target(), &targets),
             targets,
         }))
     }
@@ -493,7 +494,7 @@ impl OccurrenceMembers {
             producer: row.producer.clone(),
             provider: row.provider,
             owners,
-            release: release(&named, &targets),
+            unresolved: unresolved(&named, &targets),
             targets,
         }))
     }
@@ -597,17 +598,23 @@ impl OccurrenceMembers {
                 scope: scope.clone(),
             })
         });
-        // No release publication is selected here, so the release target names no source.
-        let release = found.release.as_ref().map(|symbol| {
+        // The snapshot selects no release publication and holds no file of the module, so
+        // the target names no source.
+        let unresolved = found.unresolved.as_ref().map(|symbol| {
+            let candidate = if symbol.namespace().is_local() {
+                OccurrenceCandidate::from(&crate::workspace::module_identity(symbol).ok()?)
+            } else {
+                rift_provider::release_candidate(symbol).ok()?
+            };
             Some(OccurrenceTarget {
-                candidate: rift_provider::release_candidate(symbol).ok()?,
+                candidate,
                 symbol: rift_analysis::PackageAnalyzer::owner_address(symbol).ok()?,
                 source: None,
                 scope: None,
             })
         });
         let mut records = Vec::new();
-        for target in members.chain(release).flatten() {
+        for target in members.chain(unresolved).flatten() {
             for owner in &owners {
                 records.push(StoredOccurrence {
                     source: found.source.clone(),
@@ -667,7 +674,7 @@ impl Publication<'_> {
                 .insert(found.key.clone());
         }
         if found.provider == EdgeProvider::Static && !competing {
-            self.complete &= !found.targets.is_empty() || found.release.is_some();
+            self.complete &= !found.targets.is_empty() || found.unresolved.is_some();
         }
         for record in self.members.records(found, self.revision) {
             if !reaches
@@ -688,24 +695,24 @@ impl Publication<'_> {
     }
 }
 
-/// The package or runtime symbol `target` names when no member in `targets` holds it.
-fn release(
+/// The package, runtime or file module symbol `target` names when no member in `targets`
+/// holds it.
+fn unresolved(
     target: &NormalizedTarget,
     targets: &[(usize, Option<SourceAddress>)],
 ) -> Option<SymbolFqdn> {
     use rift_protocol::identity::SymbolNamespace;
-    match target {
-        NormalizedTarget::Symbol(symbol)
-            if targets.is_empty()
-                && matches!(
-                    symbol.namespace(),
-                    SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
-                ) =>
-        {
-            Some(symbol.clone())
-        }
-        _ => None,
-    }
+    let NormalizedTarget::Symbol(symbol) = target else {
+        return None;
+    };
+    let release = matches!(
+        symbol.namespace(),
+        SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
+    );
+    let module = symbol.namespace().is_local()
+        && symbol.path().declarations().is_empty()
+        && rift_analysis::PackageAnalyzer::has_public_address(symbol);
+    (targets.is_empty() && (release || module)).then(|| symbol.clone())
 }
 
 fn membership(member: &CandidateContribution) -> Membership {

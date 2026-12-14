@@ -1052,7 +1052,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn each_direction_lists_every_neighbour_and_empty_adjacency_keeps_its_candidate()
+    async fn each_direction_lists_every_neighbour_and_an_unused_symbol_keeps_its_module()
     -> TestResult {
         use rift_protocol::read::TraversalDirection;
         use std::fmt::Write as _;
@@ -1101,7 +1101,16 @@ mod tests {
         }
         let lonely = read_edges_of(&server, "lonely").await?;
         let candidate = only_candidate(&lonely, "lonely")?;
-        assert!(candidate.edges.is_empty());
+        let owners = candidate
+            .edges
+            .iter()
+            .map(|edge| edge.from_symbol.as_ref().map(ToString::to_string))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            owners,
+            [Some("rift://symbol/typescript/index".to_owned())],
+            "only its module reaches an unused symbol: {candidate:#?}"
+        );
         assert_eq!(candidate.sources.len(), 1);
         Ok(())
     }
@@ -1136,7 +1145,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nested_calls_stay_distinct_and_ownerless_calls_establish_no_edge() -> TestResult {
+    async fn nested_calls_stay_distinct_and_module_scope_calls_belong_to_the_module() -> TestResult
+    {
         let body = "export function f(x?: number) { return 1; }\nexport function g() { return f(f()); }\nf();\n";
         let (_directory, server) = edge_server(body).await?;
         let outgoing = read_edges_of(&server, "g").await?;
@@ -1157,19 +1167,22 @@ mod tests {
         assert_eq!((outer, inner), ("f(f())", "f()"));
         let incoming = read_edges_of(&server, "f").await?;
         let candidate = only_candidate(&incoming, "f")?;
-        assert!(
-            candidate.edges.iter().all(|edge| edge
-                .from_symbol
-                .as_ref()
-                .is_some_and(|from| from.as_str().ends_with("#g"))),
-            "a module-scope call has no owning contribution: {candidate:#?}"
-        );
+        let callers = calls(candidate)
+            .iter()
+            .map(|edge| {
+                (
+                    edge.from_symbol.as_ref().map(ToString::to_string),
+                    edge.entries.len(),
+                )
+            })
+            .collect::<Vec<_>>();
         assert_eq!(
-            calls(candidate)
-                .iter()
-                .map(|edge| edge.entries.len())
-                .sum::<usize>(),
-            2
+            callers,
+            [
+                (Some("rift://symbol/typescript/index".to_owned()), 1),
+                (Some("rift://symbol/typescript/index#g".to_owned()), 2)
+            ],
+            "the module owns its module-scope call: {candidate:#?}"
         );
         Ok(())
     }

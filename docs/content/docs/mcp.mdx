@@ -314,7 +314,7 @@ An edge points from a source contribution to a symbol. Rift groups occurrences b
 contribution, target candidate, provider, and exact `kind`, for every kind a provider establishes:
 calls, imports, reads, writes, references, structural relations and the rest. Each entry is one
 physical occurrence with its byte `range`, `derivation`, and any established `target_source`. Two
-calls at different ranges stay two entries. A use with no owning contribution is not an edge.
+calls at different ranges stay two entries. A use at module scope belongs to its module.
 
 `direction` set to `in` or `out` reads one direction. Omitted, it reads both. On incoming edges,
 `from_symbol` names the caller. `include: {"providers": true}` lists the providers of each edge.
