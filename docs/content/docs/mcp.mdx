@@ -202,6 +202,17 @@ its existing revision, history, and change bounds.
 
 <ReadExample name="changes" />
 
+`:introducedIn`, `:changedIn`, and `:removedIn` name the commits in a local symbol's history.
+`:coChanges` names each symbol changed in the same first-parent commits, and its
+`:commitCount` annotation counts those commits. This query lists the symbols that most
+often change with `load_config`:
+
+```sparql
+SELECT ?other ?count {
+  ?symbol :name "load_config" ; :coChanges ?other {| :commitCount ?count |} .
+} ORDER BY DESC(?count)
+```
+
 ### Commit messages [#search-commits]
 
 Use `:target "commit"` and `:query` inside the service. Commit records retain their message,

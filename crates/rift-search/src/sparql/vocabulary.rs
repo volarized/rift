@@ -415,12 +415,12 @@ impl VocabularyProperty {
             Self::CoChanges => (
                 &[SYMBOL],
                 Resource(SYMBOL),
-                "The two symbols changed in the same commits. The reifier linked by `rdf:reifies` carries `commitCount`.",
+                "A symbol changed in the same first-parent commits as this symbol. The reifier linked by `rdf:reifies` carries `commitCount`.",
             ),
             Self::CommitCount => (
                 &[Reifier],
                 Integer,
-                "The number of commits that changed both symbols of the reified `coChanges` triple.",
+                "The number of first-parent commits that changed both symbols of the reified `coChanges` triple.",
             ),
             Self::Uses => (
                 &[REVISION],
