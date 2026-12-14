@@ -36,7 +36,10 @@ impl RiftMcp {
                 .revision
                 .as_ref()
                 .and_then(rift_protocol::revision::Revision::git_revision);
-            let answer = if git.is_some() {
+            let answer = if let Some(selection) = git_state(params.source.as_ref(), git.as_ref()) {
+                self.read_in_source_state(selection, move |reads| candidate_read(reads, &params))
+                    .await?
+            } else if git.is_some() {
                 self.read_at(git, move |reads| candidate_read(reads, &params))
                     .await?
             } else {
@@ -560,6 +563,24 @@ fn source_revision(
             rift_protocol::revision::Revision::parse(&format!("rift://revision/git/{revision}"))
         })
         .transpose()
+}
+
+/// The Git state a local source's `cached` or `submodule` selector names, read at `git`
+/// when the request selects a revision. `None` when the source names neither, so the
+/// current tree or the revision alone serves the read.
+fn git_state(
+    source: Option<&rift_protocol::identity::SourceAddress>,
+    git: Option<&rift_protocol::read::RevisionId>,
+) -> Option<rift_server::SourceStateSelection> {
+    let source = source
+        .filter(|source| source.namespace() == rift_protocol::identity::SourceNamespace::Local)?;
+    let cached = source.selector("cached").is_some();
+    let submodule = source.selector("submodule").map(str::to_owned);
+    (cached || submodule.is_some()).then(|| rift_server::SourceStateSelection {
+        revision: git.filter(|_| !cached).cloned(),
+        cached,
+        submodule,
+    })
 }
 
 fn candidate_read(

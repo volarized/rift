@@ -603,7 +603,7 @@ impl Repository {
     /// The workspace-relative form of one repository-relative path: `None`
     /// when the path lies outside the workspace, an error when its bytes
     /// inside the workspace are not UTF-8.
-    fn workspace_relative(&self, filepath: &[u8]) -> Result<Option<String>, RiftError> {
+    pub(crate) fn workspace_relative(&self, filepath: &[u8]) -> Result<Option<String>, RiftError> {
         let Some(relative) = strip_workspace_prefix(filepath, self.prefix.as_bytes()) else {
             return Ok(None);
         };

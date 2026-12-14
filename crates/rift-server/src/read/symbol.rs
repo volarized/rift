@@ -22,7 +22,8 @@ pub enum SymbolPresence {
 
 impl ReadService {
     /// The local source context of the tree this service serves: the workspace's own
-    /// project and worktree, pinned to the served commit when the tree is one.
+    /// project and worktree, with the submodule and index selectors of the state it serves,
+    /// pinned to the served commit when the tree is one.
     ///
     /// # Errors
     /// Returns the revision failure, or `read_unavailable` when the context cannot be captured.
@@ -34,6 +35,12 @@ impl ReadService {
         )
         .selector("project", "local")
         .selector("worktree", "local");
+        if let Some(submodule) = &self.source_state.submodule {
+            address = address.selector("submodule", submodule.as_str());
+        }
+        if self.source_state.cached {
+            address = address.selector("cached", "true");
+        }
         if let rift_protocol::revision::RevisionPoint::Commit(commit) =
             self.served_revision()?.point()
         {
