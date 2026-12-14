@@ -15,10 +15,7 @@ use serde::{Deserialize, Serialize};
 
 mod artifact;
 mod record_form;
-pub use artifact::{
-    PACKAGE_ARTIFACT_BYTES_MAX, PACKAGE_ARTIFACT_TAGS_MAX, PackageArtifact, WheelTag,
-    python_identifier_is_valid,
-};
+pub use artifact::{PackageArtifact, WheelTag, python_identifier_is_valid};
 pub use record_form::{
     NamespaceSymbolPath, PackageDeclarationRecord, PackageDocumentRecord, PackageEdgeRecord,
     PackageObjectRecord, PackageOccurrenceRecord, PackageRecordCounts, PackageRecordFile,
@@ -483,13 +480,6 @@ mod tests {
                 );
             }
         }
-        let public = serde_json::to_value(schemars::schema_for!(crate::read::Symbol))
-            .expect("public symbol schema");
-        assert_eq!(
-            public["properties"]["name"]["maxLength"],
-            json!(crate::read::SYMBOL_NAME_CHARACTERS_MAX),
-            "public object names retain the public character bound"
-        );
         assert!(
             schema["properties"]["objects"]["items"]["properties"]["name"]["maxLength"].is_null(),
             "artifact complete-record byte bounds remain independent of public character bounds"

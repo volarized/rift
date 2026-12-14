@@ -357,7 +357,7 @@ pub struct SymbolLookupParams {
     /// spelling first, followed by case-insensitive exact, prefix, and qualified-name substring
     /// matches. Every tier joins the result set, so a substring match still answers after
     /// the exact and prefix matches.
-    #[schemars(length(min = 1, max = 4096))]
+    #[schemars(length(min = 1))]
     pub name: String,
     /// Narrows the answer to one language. Omitted searches every served language.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1299,11 +1299,6 @@ pub struct ProjectPath(
     pub String,
 );
 
-/// Most package and dependency-context warnings one answer carries together: degraded
-/// resolvers, then entries no public registry serves, then packages absent from the global
-/// publication, then entries a release other than the requested one answers.
-pub const DEPENDENCY_WARNINGS_MAX: usize = 8;
-
 /// Most characters the `detail` of one global API warning carries: the longest
 /// `requirement_unsatisfied` detail the global API's package fields admit,
 /// `<manager>/<name> <requirement> answered by <version>`, at 128 characters of manager and
@@ -1687,15 +1682,13 @@ pub enum ReadWarning {
         detail: Option<String>,
     },
     /// The global publication holds no release of an exact package the dependency
-    /// context names, so nothing answers for it. At most `DEPENDENCY_WARNINGS_MAX` package
-    /// and dependency-context warnings ride one answer.
+    /// context names, so nothing answers for it.
     PackageAbsent {
         /// The exact package absent from the global publication.
         package: PackageIdentity,
     },
     /// The global publication holds no release a declared requirement admits, so nothing
-    /// answers for it. At most `DEPENDENCY_WARNINGS_MAX` package and dependency-context
-    /// warnings ride one answer.
+    /// answers for it.
     PackageRequirementAbsent {
         /// The declared requirement absent from the global publication.
         entry: crate::dependencies::PackageContextEntry,
@@ -1703,8 +1696,7 @@ pub enum ReadWarning {
     /// The global publication holds no release at the exact version the dependency context
     /// names, or none inside the range a declared requirement states, so the collected
     /// release nearest it answers in its place: the package facts for `entry` come from
-    /// `package`. At most `DEPENDENCY_WARNINGS_MAX` package and dependency-context warnings
-    /// ride one answer.
+    /// `package`.
     PackageSubstituted {
         /// The dependency context entry, as the workspace's manifests and lockfiles state it.
         entry: crate::dependencies::PackageContextEntry,
@@ -1713,9 +1705,7 @@ pub enum ReadWarning {
     },
     /// The dependency context names a package no public registry serves: a path outside
     /// the workspace, a git repository, a private registry, or a URL. No global package
-    /// index answers for it, and `reason` names the capability Rift does not have yet. At
-    /// most `DEPENDENCY_WARNINGS_MAX` package and dependency-context warnings ride one
-    /// answer.
+    /// index answers for it, and `reason` names the capability Rift does not have yet.
     PackageUnavailable {
         /// The dependency context entry, as the workspace's manifests and lockfiles state
         /// it; its `availability` names the kind.
@@ -1729,8 +1719,7 @@ pub enum ReadWarning {
     /// server's own and the one the global API advertises, and its entries sorted last left:
     /// every held entry before any the request's `packages` names. The dependency context
     /// may then miss packages or name a standard library by its static reading. Rides only an answer whose `scope`
-    /// reaches packages; at most `DEPENDENCY_WARNINGS_MAX` package and dependency-context
-    /// warnings ride one answer, this one first, in resolver order.
+    /// reaches packages, ahead of the other package warnings, in resolver order.
     PackageContextDegraded {
         /// What degraded: a resolver by its manager name, `cargo`, `uv`, `npm`, or `bun`, a
         /// standard library entry, `stdlib/rust`, `stdlib/node`, or `stdlib/python`, or the
@@ -2493,7 +2482,6 @@ pub struct Symbol {
     pub language: Language,
     /// The human-readable name, as written in the source: `parseConfig`. Rendered
     /// signatures live in `signatures`.
-    #[schemars(length(max = 4096))]
     pub name: String,
     /// What this symbol is in the provider's vocabulary, such as `trait`, `function`, or
     /// `table`.

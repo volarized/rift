@@ -1524,7 +1524,7 @@ mod tests {
             DocumentKind::TextFile,
             fields.digest(),
             fields,
-        )?)
+        ))
     }
 
     fn crash_documents(old: bool) -> Result<Vec<IndexDocument>, Box<dyn std::error::Error>> {

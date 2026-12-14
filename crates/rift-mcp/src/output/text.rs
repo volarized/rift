@@ -1,18 +1,13 @@
-//! Byte-limited line sink behind every rendered answer.
+//! Line sink behind every rendered answer.
 //!
-//! [`TextWriter`] appends raw lines and refuses to grow past the byte limit given to
-//! [`TextWriter::new`]. The first failure is kept and [`TextWriter::finish`] returns it, so a
-//! failed write yields no text. [`visible`] makes control characters of a single-line fact
-//! readable.
+//! [`TextWriter`] appends raw lines and returns the complete text. [`visible`] makes control
+//! characters of a single-line fact readable.
 
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::iter;
 
 use serde::ser;
-
-/// Byte limit of one rendered answer.
-pub(crate) const OUTPUT_TEXT_BYTES_MAX: usize = 16 << 20;
 
 /// Ends every line.
 const LINE_FEED: char = '\n';
@@ -23,28 +18,9 @@ const LINE_END: &str = "\n";
 /// whitespace.
 pub(crate) const INDENT_UNIT: &str = "\t";
 
-/// Output grew past the byte limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OutputOverflow {
-    /// Byte limit the output crossed.
-    pub(crate) limit: usize,
-}
-
-impl fmt::Display for OutputOverflow {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "output exceeds the limit of {} bytes",
-            self.limit
-        )
-    }
-}
-
 /// Failure of a text write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TextError {
-    /// Output grew past the byte limit.
-    Overflow(OutputOverflow),
     /// The value has a shape compact text does not render.
     Unsupported(&'static str),
     /// A `Serialize` implementation reported its own failure.
@@ -54,7 +30,6 @@ pub(crate) enum TextError {
 impl fmt::Display for TextError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Overflow(overflow) => overflow.fmt(formatter),
             Self::Unsupported(shape) => write!(formatter, "unsupported shape in text: {shape}"),
             Self::Custom(message) => formatter.write_str(message),
         }
@@ -69,76 +44,16 @@ impl ser::Error for TextError {
     }
 }
 
-/// The output string, its byte limit, and the first failure.
-struct Sink {
-    output: String,
-    limit: usize,
-    failure: Option<TextError>,
-}
-
-impl Sink {
-    /// Keeps the first failure and returns it.
-    fn fail(&mut self, error: TextError) -> TextError {
-        self.failure.get_or_insert(error).clone()
-    }
-
-    /// Admits `extra` more output bytes, or fails with the overflow.
-    fn admit(&mut self, extra: usize) -> Result<(), TextError> {
-        if let Some(failure) = &self.failure {
-            return Err(failure.clone());
-        }
-        let fits = self
-            .output
-            .len()
-            .checked_add(extra)
-            .is_some_and(|total| total <= self.limit);
-        if fits {
-            Ok(())
-        } else {
-            Err(self.fail(TextError::Overflow(OutputOverflow { limit: self.limit })))
-        }
-    }
-
-    /// Appends `text` when it fits under the limit.
-    fn push(&mut self, text: &str) -> Result<(), TextError> {
-        self.admit(text.len())?;
-        self.output.push_str(text);
-        Ok(())
-    }
-
-    /// Appends `levels` indent units when they fit under the limit.
-    fn indent(&mut self, levels: usize) -> Result<(), TextError> {
-        self.admit(INDENT_UNIT.len().saturating_mul(levels))?;
-        self.output.extend(iter::repeat_n(INDENT_UNIT, levels));
-        Ok(())
-    }
-}
-
-/// Collects raw lines under a byte limit.
+/// Collects raw lines.
+#[derive(Default)]
 pub(crate) struct TextWriter {
-    sink: Sink,
+    output: String,
 }
 
 impl TextWriter {
-    /// Starts an empty writer that refuses to grow past `bytes_max` bytes.
-    pub(crate) fn new(bytes_max: usize) -> Self {
-        Self {
-            sink: Sink {
-                output: String::new(),
-                limit: bytes_max,
-                failure: None,
-            },
-        }
-    }
-
-    /// Bytes that still fit before the output limit.
-    pub(crate) fn remaining_bytes(&self) -> usize {
-        self.sink.limit - self.sink.output.len()
-    }
-
-    /// Checks whether a planned write fits without changing the output.
-    pub(crate) fn check_capacity(&mut self, bytes: usize) -> Result<(), TextError> {
-        self.sink.admit(bytes)
+    /// Starts an empty writer.
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
 
     /// Writes `text` as one raw line indented by `indent` levels, each one [`INDENT_UNIT`].
@@ -148,11 +63,18 @@ impl TextWriter {
     ///
     /// # Errors
     ///
-    /// Returns the first failure of this writer: the overflow of the byte limit.
+    /// Never fails; the result joins the fallible renderers that call it.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "every renderer composes lines with `?` beside its fallible writes"
+    )]
     pub(crate) fn raw_line(&mut self, indent: usize, text: &str) -> Result<(), TextError> {
-        self.sink.indent(if text.is_empty() { 0 } else { indent })?;
-        self.sink.push(text)?;
-        self.sink.push(LINE_END)
+        if !text.is_empty() {
+            self.output.extend(iter::repeat_n(INDENT_UNIT, indent));
+        }
+        self.output.push_str(text);
+        self.output.push_str(LINE_END);
+        Ok(())
     }
 
     /// Writes each line of `text` as a raw line indented by `indent` levels, bytes unchanged.
@@ -179,16 +101,9 @@ impl TextWriter {
         self.raw_line(0, "")
     }
 
-    /// Returns the text, or the first failure of any write.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first failure; no partial text is returned.
-    pub(crate) fn finish(self) -> Result<String, TextError> {
-        match self.sink.failure {
-            Some(failure) => Err(failure),
-            None => Ok(self.sink.output),
-        }
+    /// Returns the text.
+    pub(crate) fn finish(self) -> String {
+        self.output
     }
 }
 

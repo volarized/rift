@@ -367,14 +367,8 @@ fn starts_word(previous: char, character: char, next: Option<char>) -> bool {
 /// from: `search` split out of `read::search` is the word `name` already
 /// holds, and a term sitting in `name`, in `qualified_name`, and here would be
 /// counted three times over in one document's frequency.
-///
-/// The result is bounded by `bytes_max`, cut at a word boundary so a partial
-/// word never enters the corpus.
 #[must_use]
-pub fn identifier_terms<'a>(
-    sources: impl IntoIterator<Item = &'a str>,
-    bytes_max: usize,
-) -> String {
+pub fn identifier_terms<'a>(sources: impl IntoIterator<Item = &'a str>) -> String {
     let sources: Vec<&str> = sources.into_iter().collect();
     // The comparison is against every source's own whole spelling, not just the
     // one a word came from. Splitting still reads the original casing, because
@@ -390,22 +384,7 @@ pub fn identifier_terms<'a>(
             terms.push(word);
         }
     }
-    let mut rendered = String::new();
-    for term in terms {
-        let added = if rendered.is_empty() {
-            term.len()
-        } else {
-            term.len() + 1
-        };
-        if rendered.len() + added > bytes_max {
-            break;
-        }
-        if !rendered.is_empty() {
-            rendered.push(' ');
-        }
-        rendered.push_str(&term);
-    }
-    rendered
+    terms.join(" ")
 }
 
 /// Accumulates the best identifier match and candidate position for each identity.
@@ -606,18 +585,18 @@ mod tests {
 
     #[test]
     fn test_derived_terms_drop_the_whole_spelling_they_came_from() {
-        assert_eq!(identifier_terms(["SearchHit"], 128), "search hit");
+        assert_eq!(identifier_terms(["SearchHit"]), "search hit");
     }
 
     #[test]
     fn test_derived_terms_drop_a_single_word_name_entirely() {
-        assert_eq!(identifier_terms(["beacon"], 128), "");
+        assert_eq!(identifier_terms(["beacon"]), "");
     }
 
     #[test]
     fn test_derived_terms_deduplicate_across_sources() {
         assert_eq!(
-            identifier_terms(["SearchHit", "search::SearchHit"], 128),
+            identifier_terms(["SearchHit", "search::SearchHit"]),
             "search hit",
             "the case boundary still produces the words; only a word another source \
              already spells whole is dropped"
@@ -627,18 +606,13 @@ mod tests {
     #[test]
     fn test_a_word_another_source_already_spells_whole_is_dropped() {
         assert_eq!(
-            identifier_terms(["search", "read::search"], 128),
+            identifier_terms(["search", "read::search"]),
             "read",
             "the short name already sits in its own field; repeating it here would \
              count one term twice in the document's frequency"
         );
-        assert_eq!(identifier_terms(["beacon", "crate::beacon"], 128), "crate");
-        assert_eq!(identifier_terms(["run", "a::b::c::run"], 128), "a b c");
-    }
-
-    #[test]
-    fn test_derived_terms_stop_at_the_byte_bound_on_a_word_boundary() {
-        assert_eq!(identifier_terms(["getUserName"], 8), "get user");
+        assert_eq!(identifier_terms(["beacon", "crate::beacon"]), "crate");
+        assert_eq!(identifier_terms(["run", "a::b::c::run"]), "a b c");
     }
 
     #[test]

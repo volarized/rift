@@ -226,9 +226,9 @@ fn insufficient() -> SymbolPresence {
 }
 
 #[test]
-fn a_symbol_past_the_public_name_bound_answers_unavailable() -> TestResult {
+fn a_symbol_with_a_long_name_is_found() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let name = "x".repeat(rift_protocol::read::SYMBOL_NAME_CHARACTERS_MAX + 1);
+    let name = "x".repeat(4097);
     std::fs::write(
         directory.path().join("package.json"),
         r#"{"name":"beacon","version":"1.0.0","main":"index.js"}"#,
@@ -245,7 +245,10 @@ fn a_symbol_past_the_public_name_bound_answers_unavailable() -> TestResult {
         .ok_or("the long declaration has an established identity")?
         .as_str()
         .to_owned();
-    assert_eq!(presence(&service, &identity)?, insufficient());
+    assert!(matches!(
+        presence(&service, &identity)?,
+        SymbolPresence::Found(_)
+    ));
     Ok(())
 }
 

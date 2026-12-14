@@ -22,7 +22,7 @@ use strum::VariantArray;
 
 use super::facts::{cut_hash, date_of, moment_of, spaced_name, wire_name, wire_names};
 use super::{Render, text_of};
-use crate::output::text::{INDENT_UNIT, OutputOverflow, TextError, TextWriter};
+use crate::output::text::{INDENT_UNIT, TextError, TextWriter};
 
 fn rendered<T: Render>(answer: &T) -> String {
     text_of(answer).expect("answer renders")
@@ -1333,11 +1333,11 @@ fn a_root_that_is_no_hit_is_one_line_at_its_identity() {
 
 #[test]
 fn a_walk_symbol_whose_hit_is_not_a_symbol_writes_nothing() {
-    let mut out = TextWriter::new(1 << 10);
+    let mut out = TextWriter::new();
     let mut lines = super::layout::Lines::walk_symbol(&mut out, 0, None);
     super::search::walk_symbol(&mut lines, &readme_hit(), super::walk::Labels::Root)
         .expect("a hit that is not a symbol writes nothing");
-    assert_eq!(out.finish(), Ok(String::new()));
+    assert_eq!(out.finish(), String::new());
 }
 
 #[test]
@@ -3514,26 +3514,6 @@ fn identities_are_written_whole_and_hashes_are_cut() {
     assert!(by_branch.contains("\n\tmain^2 | "), "{by_branch}");
 }
 
-// Limits.
-
-#[test]
-fn an_answer_over_the_byte_limit_yields_no_text() {
-    let answer = example::<SearchResult>(0);
-    let full = rendered(&answer);
-    let mut exact = TextWriter::new(full.len());
-    answer.render(&mut exact).expect("exact fit renders");
-    assert_eq!(exact.finish(), Ok(full.clone()));
-    let mut tight = TextWriter::new(full.len() - 1);
-    let failure = answer.render(&mut tight).expect_err("one byte over");
-    assert_eq!(
-        failure,
-        TextError::Overflow(OutputOverflow {
-            limit: full.len() - 1
-        })
-    );
-    assert_eq!(tight.finish(), Err(failure));
-}
-
 /// Byte length stands in for model tokens: the repository carries no tokenizer, so this checks
 /// bytes only, and the token measurement lives in the change report.
 #[test]
@@ -3986,7 +3966,7 @@ fn config_symbol(name: &str) -> SymbolFqdn {
 
 #[test]
 fn a_flow_leads_each_step_with_the_kind_of_its_edge() {
-    let mut out = TextWriter::new(1 << 10);
+    let mut out = TextWriter::new();
     let hops = [
         (Some(EdgeKind::Calls), "rift://symbol/local/~/rust/app#run"),
         (
@@ -4011,7 +3991,7 @@ fn a_flow_leads_each_step_with_the_kind_of_its_edge() {
     )
     .expect("flow renders");
     assert_eq!(
-        out.finish().expect("flow text"),
+        out.finish(),
         text(&[
             "flow 3 (5 hops):",
             "\trift://symbol/local/~/rust/app#main",

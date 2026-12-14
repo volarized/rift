@@ -2880,11 +2880,7 @@ impl RiftMcp {
             references.drop_package_callees();
             return route.service_warnings();
         };
-        let asked = callee_declarations(
-            &client,
-            references.package_callees(),
-            &route.remote_packages,
-        );
+        let asked = callee_declarations(&client, references.package_callees());
         match tokio::time::timeout_at(deadline.at(), Box::pin(asked)).await {
             Ok(Ok(named)) => references.name_package_callees(|callee| named.declaration(callee)),
             Ok(Err(error)) => {

@@ -605,7 +605,7 @@ fn column_carriers() -> TestResult<Vec<IndexDocument>> {
             DocumentKind::Symbol,
             digest,
             fields,
-        )?)
+        ))
     };
     let mut documents = Vec::new();
     for (index, field) in SearchableField::ALL.into_iter().enumerate() {

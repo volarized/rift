@@ -98,12 +98,9 @@ fn refused(fault: AnswerFault) -> Result<CallToolResponse, ErrorData> {
 
 /// The registered error for an answer that could not be served.
 ///
-/// Crossing the text limit is `answer_text_limit`; every other fault keeps its error as source.
+/// Every fault keeps its error as source.
 fn answer_error(fault: AnswerFault) -> RiftError {
     match fault {
-        AnswerFault::Text(TextError::Overflow(overflow)) => errors::mcp::answer_text_limit()
-            .limit(overflow.limit)
-            .error(),
         AnswerFault::Text(error) => errors::mcp::answer_text_failed().source(error).error(),
         AnswerFault::Structured(error) => {
             errors::mcp::answer_structure_failed().source(error).error()

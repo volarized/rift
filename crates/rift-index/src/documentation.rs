@@ -23,8 +23,7 @@ use rift_protocol::read::{
     Language, ProjectPath, SourceKind, SourceLocationKind, SymbolFqdn, SymbolOrigin, TextRange,
 };
 use rift_ranking::{
-    DocumentFields, DocumentKind, IDENTIFIER_TERMS_BYTES_MAX, IndexDocument,
-    SearchableField as RankingField, identifier_terms,
+    DocumentFields, DocumentKind, IndexDocument, SearchableField as RankingField, identifier_terms,
 };
 
 use crate::chunk::text_chunks;
@@ -1037,9 +1036,9 @@ fn cell_documents_from<'notebooks>(
                         "validated notebook cell must have a ranking identity: error={error}"
                     )
                 });
-                let terms = name.as_deref().map_or_else(String::new, |name| {
-                    identifier_terms([name], IDENTIFIER_TERMS_BYTES_MAX)
-                });
+                let terms = name
+                    .as_deref()
+                    .map_or_else(String::new, |name| identifier_terms([name]));
                 let fields = DocumentFields::empty()
                     .with_optional(RankingField::Name, name.as_deref())
                     .with(RankingField::IdentifierTerms, terms)

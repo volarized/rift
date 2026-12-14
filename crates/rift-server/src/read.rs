@@ -456,16 +456,8 @@ impl ReadService {
             .collect::<Vec<_>>();
         let mut inputs = crate::LspRecommendationInputs::new(root, configuration.clone())?;
         inputs.include_project(root, &paths, policy)?;
-        let batch = inputs.finish_available()?;
-        if batch.truncated {
-            rift_tracing::warn!(
-                component = "index",
-                operation = "index.recommendations",
-                "language server recommendations reached the map limit"
-            );
-        }
-        Ok(batch
-            .items
+        Ok(inputs
+            .finish_available()?
             .into_iter()
             .filter_map(map_recommendation)
             .collect())
@@ -1531,18 +1523,12 @@ impl ReadService {
             candidates
                 .retain(|matched| language_selects(language, matched.file.syntax().language()));
         }
-        let mut public_candidates = Vec::with_capacity(candidates.len());
-        let mut object_warnings = Vec::new();
-        for matched in candidates {
-            let assembled = wire_symbol(&self.index, matched)?;
-            if assembled.0.name_is_public() {
-                public_candidates.push((matched, assembled));
-            } else {
-                object_warnings.push(object_unavailable(matched));
-            }
-        }
-        let absent = public_candidates.is_empty() && object_warnings.is_empty();
-        let (window, pagination) = page(public_candidates, params.page, limit);
+        let absent = candidates.is_empty();
+        let assembled = candidates
+            .into_iter()
+            .map(|matched| Ok((matched, wire_symbol(&self.index, matched)?)))
+            .collect::<Result<Vec<_>, RiftError>>()?;
+        let (window, pagination) = page(assembled, params.page, limit);
         let include_history = params.include.history;
         let include_documentation = params.include.documentation;
         let mut documentation_bytes_left =
@@ -1569,7 +1555,6 @@ impl ReadService {
             hits.push(hit);
         }
         let mut warnings = self.warnings();
-        warnings.extend(object_warnings);
         warnings.extend(disagreements);
         if absent {
             warnings.push(self.symbol_not_found(params)?);
@@ -1689,14 +1674,12 @@ impl ReadService {
     }
 }
 
-/// Accepts a nonempty lookup name within the served character bound.
+/// Accepts a nonempty lookup name.
 fn accepted_symbol_name(name: &str) -> Result<(), RiftError> {
-    let maximum = rift_protocol::read::SYMBOL_NAME_CHARACTERS_MAX;
-    let characters = name.chars().take(maximum + 1).count();
-    if characters == 0 || characters > maximum {
+    if name.is_empty() {
         return errors::server::read_invalid()
             .field("name")
-            .violation(format!("expected 1 to {maximum} characters"))
+            .violation("expected at least 1 character")
             .fail();
     }
     Ok(())
@@ -2109,30 +2092,6 @@ fn unparsed_warning(unparsed: &[&WorkspaceIndexWarning]) -> Option<ReadWarning> 
         count = unparsed.len(),
     );
     Some(ReadWarning::LargeFileUnparsed { files, detail })
-}
-
-/// The public name bound omitted this retained physical declaration.
-pub(crate) fn object_unavailable(matched: SymbolMatch<'_>) -> ReadWarning {
-    object_unavailable_at(
-        &matched.symbol.qualified_name,
-        Some(source_unit_id(matched.file.path())),
-        Some(text_range(matched.symbol.range)),
-    )
-}
-
-pub(crate) fn object_unavailable_at(
-    qualified_name: &str,
-    unit: Option<SourceUnitId>,
-    range: Option<TextRange>,
-) -> ReadWarning {
-    ReadWarning::ObjectUnavailable(rift_protocol::read::ObjectUnavailable {
-        unit,
-        range,
-        qualified_name: qualified_name.to_owned(),
-        field: "name".to_owned(),
-        bound: u64::try_from(rift_protocol::read::SYMBOL_NAME_CHARACTERS_MAX)
-            .expect("the public name bound fits u64"),
-    })
 }
 
 /// Mints the project resolver's source-unit identity: the resolver name, then the
@@ -3546,16 +3505,21 @@ pub(crate) mod tests {
     #[test]
     fn raw_four_byte_names_answer_physical_reads_without_canonical_identity() -> TestResult {
         let retained = "𐐀".repeat(3000);
-        let unavailable = "𐐀".repeat(4097);
+        let long = "𐐀".repeat(4097);
         let source = format!(
             "/// Retained declaration.\npub fn {retained}() -> u8 {{ 1 }}\n\
-             /// Unavailable declaration.\npub fn {unavailable}() -> u8 {{ 2 }}\n\
+             /// Long declaration.\npub fn {long}() -> u8 {{ 2 }}\n\
              pub fn finish() {{}}\n"
         );
         let (_directory, service) = project_fixture(&source)?;
         let request = serde_json::from_value(json!({"name": retained}))?;
         let result = service.lookup_symbol(&request)?;
-        assert_eq!(result.hits.len(), 1);
+        assert_eq!(
+            result.hits.len(),
+            2,
+            "the exact name, then the long name it prefixes"
+        );
+        assert_eq!(result.hits[1].symbol.name, long);
         let hit = &result.hits[0];
         assert_eq!(hit.symbol.name, retained);
         assert!(hit.symbol.fqdn.is_none());
@@ -3568,11 +3532,6 @@ pub(crate) mod tests {
         );
         assert!(!hit.symbol.signatures.is_empty());
         assert!(!hit.symbol.documentation.is_empty());
-        assert!(result.warnings.iter().any(|warning| matches!(
-            warning,
-            ReadWarning::ObjectUnavailable(object)
-                if object.qualified_name == unavailable && object.bound == 4096
-        )));
         assert!(
             !result
                 .warnings

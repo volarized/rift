@@ -8,9 +8,6 @@ use super::facts::{quoted_value, wire_name};
 use super::layout::{Sections, counted};
 use crate::output::text::{TextError, TextWriter};
 
-/// Most entries shown in each section of the text map.
-const ENTRIES_MAX: usize = 8;
-
 /// Languages, directories, and entry points that help locate a starting point.
 pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), TextError> {
     out.raw_line(0, "workspace map")?;
@@ -34,7 +31,7 @@ pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), Tex
     }
     if !map.modules.is_empty() {
         sections.open("directories")?;
-        for module in map.modules.iter().take(ENTRIES_MAX) {
+        for module in &map.modules {
             sections.entry(
                 0,
                 &format!("{} | {}", module.path.0, counted(module.files, "file")),
@@ -43,14 +40,14 @@ pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), Tex
     }
     if !map.entry_points.is_empty() {
         sections.open("entry points")?;
-        for symbol in map.entry_points.iter().take(ENTRIES_MAX) {
+        for symbol in &map.entry_points {
             sections.entry(0, symbol.as_str())?;
         }
     }
     let mut hubs = map.hubs.iter().filter(|hub| hub.references > 0).peekable();
     if hubs.peek().is_some() {
         sections.open("most referenced")?;
-        for hub in hubs.take(ENTRIES_MAX) {
+        for hub in hubs {
             sections.entry(
                 0,
                 &format!(
@@ -63,19 +60,19 @@ pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), Tex
     }
     if !map.docs.is_empty() {
         sections.open("documentation")?;
-        for path in map.docs.iter().take(ENTRIES_MAX) {
+        for path in &map.docs {
             sections.entry(0, &path.0)?;
         }
     }
     if !map.packages.is_empty() {
         sections.open("packages")?;
-        for package in map.packages.iter().take(ENTRIES_MAX) {
+        for package in &map.packages {
             sections.entry(0, &package_line(package))?;
         }
     }
     if !map.recommendations.is_empty() {
         sections.open("language server recommendations")?;
-        for recommendation in map.recommendations.iter().take(ENTRIES_MAX) {
+        for recommendation in &map.recommendations {
             sections.entry(
                 0,
                 &format!(

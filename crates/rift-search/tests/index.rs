@@ -29,7 +29,7 @@ fn symbol(identity: &str, path: &str, name: &str, signature: &str) -> Fallible<I
         DocumentKind::Symbol,
         digest,
         fields,
-    )?)
+    ))
 }
 
 /// The digests an apply records are what the next build compares its files against, so

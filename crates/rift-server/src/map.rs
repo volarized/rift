@@ -11,11 +11,7 @@ use rift_core::SourceUnitId as CoreSourceUnitId;
 use rift_core::{Contribution, ProviderId, SymbolRecord};
 use rift_dependency::DependencyContext;
 use rift_index::WorkspaceIndex;
-use rift_protocol::map::{
-    MAP_DOCS_MAX, MAP_ENTRY_POINTS_MAX, MAP_HUBS_MAX, MAP_LANGUAGES_MAX, MAP_MODULE_DEPTH_MAX,
-    MAP_MODULE_EDGES_MAX, MAP_MODULES_MAX, MAP_PACKAGES_MAX, MapHub, MapLanguage, MapModule,
-    MapModuleEdge, WorkspaceMap,
-};
+use rift_protocol::map::{MapHub, MapLanguage, MapModule, MapModuleEdge, WorkspaceMap};
 use rift_protocol::read::{Language, ProjectPath, SymbolFqdn, SymbolKind, TreeRevision};
 use rift_provider::{NormalizedGraph, NormalizedTarget, SymbolAssembler};
 use rift_syntax::ShippedLanguage;
@@ -83,17 +79,9 @@ pub(crate) fn build_workspace_map(
         }
     }
 
-    let mut languages: Vec<MapLanguage> = language_counts
+    let languages = language_counts
         .into_values()
         .map(|(language, counts)| MapLanguage::indexed(language, counts.files, counts.symbols))
-        .collect();
-    languages.truncate(MAP_LANGUAGES_MAX);
-
-    let packages = context
-        .entries()
-        .iter()
-        .take(MAP_PACKAGES_MAX)
-        .cloned()
         .collect();
     WorkspaceMap {
         revision,
@@ -104,7 +92,7 @@ pub(crate) fn build_workspace_map(
         entry_points: entry_points(graph),
         docs: docs(index),
         module_edges: module_edges(graph, &unit_paths, &records_by_identity),
-        packages,
+        packages: context.entries().to_vec(),
         recommendations: Vec::new(),
         warnings: Vec::new(),
     }
@@ -156,18 +144,17 @@ fn records_by_identity(graph: &NormalizedGraph) -> BTreeMap<&SymbolFqdn, &Symbol
         .collect()
 }
 
-/// The module one project path belongs to: the deepest ancestor directory the module tree
-/// lists, which is the last one [`credit_directories`] credits. `None` for a file directly at
-/// the workspace root, which credits no directory and so belongs to no listed module.
+/// The module one project path belongs to: its directory, which is the last one
+/// [`credit_directories`] credits. `None` for a file directly at the workspace root, which
+/// credits no directory and so belongs to no listed module.
 fn owning_module(path: &CoreProjectPath) -> Option<ProjectPath> {
-    let mut segments: Vec<&str> = path.as_str().split('/').collect();
-    segments.pop();
-    let depth = segments.len().min(MAP_MODULE_DEPTH_MAX);
-    (depth > 0).then(|| ProjectPath(segments[..depth].join("/")))
+    path.as_str()
+        .rsplit_once('/')
+        .map(|(directory, _)| ProjectPath(directory.to_owned()))
 }
 
 /// The modules this revision resolved a reference between, ranked by that count descending
-/// with the two paths breaking ties, capped at [`MAP_MODULE_EDGES_MAX`].
+/// with the two paths breaking ties.
 ///
 /// Every entry is a resolved reference: no heuristic and no historical correlation
 /// contributes one. A reference whose source or target is not project-located contributes
@@ -207,7 +194,6 @@ fn module_edges(
     }
     let mut ranked: Vec<((ProjectPath, ProjectPath), u64)> = counts.into_iter().collect();
     ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-    ranked.truncate(MAP_MODULE_EDGES_MAX);
     ranked
         .into_iter()
         .map(|((from, to), references)| MapModuleEdge {
@@ -218,8 +204,8 @@ fn module_edges(
         .collect()
 }
 
-/// Credits `path`'s ancestor directories, up to [`MAP_MODULE_DEPTH_MAX`] levels deep, applying
-/// `credit` to each ancestor's accumulated counts. A file directly at the workspace root - no
+/// Credits every ancestor directory of `path`, applying `credit` to each ancestor's
+/// accumulated counts. A file directly at the workspace root - no
 /// `/` in its path - credits no directory, matching [`WorkspaceMap::modules`]'s scope.
 fn credit_directories(
     directory_counts: &mut BTreeMap<ProjectPath, FileSymbolCounts>,
@@ -228,16 +214,13 @@ fn credit_directories(
 ) {
     let mut segments: Vec<&str> = path.as_str().split('/').collect();
     segments.pop();
-    let depth = segments.len().min(MAP_MODULE_DEPTH_MAX);
-    for level in 1..=depth {
+    for level in 1..=segments.len() {
         let key = ProjectPath(segments[..level].join("/"));
         credit(directory_counts.entry(key).or_default());
     }
 }
 
-/// Assembles the flat per-directory counts into the nested [`MapModule`] tree, in path order,
-/// capped at [`MAP_MODULES_MAX`] entries per level - the same cap the schema
-/// declares on `modules` and on [`MapModule::children`].
+/// Assembles the flat per-directory counts into the nested [`MapModule`] tree, in path order.
 fn module_tree(directory_counts: &BTreeMap<ProjectPath, FileSymbolCounts>) -> Vec<MapModule> {
     let mut children_of: BTreeMap<ProjectPath, Vec<ProjectPath>> = BTreeMap::new();
     let mut roots: Vec<ProjectPath> = Vec::new();
@@ -250,36 +233,26 @@ fn module_tree(directory_counts: &BTreeMap<ProjectPath, FileSymbolCounts>) -> Ve
             children_of.entry(parent).or_default().push(path.clone());
         }
     }
-    let mut modules: Vec<MapModule> = roots
+    roots
         .into_iter()
-        .map(|root| module_syntax_element(root, directory_counts, &children_of, 1))
-        .collect();
-    modules.truncate(MAP_MODULES_MAX);
-    modules
+        .map(|root| module_syntax_element(root, directory_counts, &children_of))
+        .collect()
 }
 
-/// Builds one [`MapModule`] and its children, recursing at most [`MAP_MODULE_DEPTH_MAX`]
-/// levels: `credit_directories` never inserts a directory deeper than that bound, so
-/// `children_of` never names a path recursion has not already reached by that depth.
+/// Builds one [`MapModule`] and its children, recursing once per directory level of `path`.
 fn module_syntax_element(
     path: ProjectPath,
     counts: &BTreeMap<ProjectPath, FileSymbolCounts>,
     children_of: &BTreeMap<ProjectPath, Vec<ProjectPath>>,
-    depth: usize,
 ) -> MapModule {
-    assert!(
-        depth <= MAP_MODULE_DEPTH_MAX,
-        "module tree exceeds its depth bound: depth={depth}, path={path:?}"
-    );
     let syntax_element_counts = counts.get(&path).copied().unwrap_or_default();
-    let mut children: Vec<MapModule> = children_of
+    let children = children_of
         .get(&path)
         .into_iter()
         .flatten()
         .cloned()
-        .map(|child| module_syntax_element(child, counts, children_of, depth + 1))
+        .map(|child| module_syntax_element(child, counts, children_of))
         .collect();
-    children.truncate(MAP_MODULES_MAX);
     MapModule {
         path,
         files: syntax_element_counts.files,
@@ -288,8 +261,7 @@ fn module_syntax_element(
     }
 }
 
-/// Symbols carrying the [`SymbolKind::Entrypoint`] contribution, in identity order, capped at
-/// [`MAP_ENTRY_POINTS_MAX`]. The identity string files a symbol under its language then its
+/// Symbols carrying the [`SymbolKind::Entrypoint`] contribution, in identity order. The identity string files a symbol under its language then its
 /// declaring path, so sorting it orders entries by path within each language.
 fn entry_points(graph: &NormalizedGraph) -> Vec<SymbolFqdn> {
     let mut ids: Vec<SymbolFqdn> = graph
@@ -308,12 +280,10 @@ fn entry_points(graph: &NormalizedGraph) -> Vec<SymbolFqdn> {
         })
         .collect();
     ids.sort();
-    ids.truncate(MAP_ENTRY_POINTS_MAX);
     ids
 }
 
-/// The most-referenced symbols, ranked by reference count descending with identity breaking
-/// ties, capped at [`MAP_HUBS_MAX`]. `records_by_identity` is the caller's one index over the
+/// Every symbol, ranked by reference count descending with identity breaking ties. `records_by_identity` is the caller's one index over the
 /// graph's established identities, shared with [`module_edges`]. A candidate whose
 /// record cannot be assembled - no established identity, or no provider ever contributed
 /// portable facts for it - is skipped
@@ -341,9 +311,6 @@ fn hubs(
 
     let mut hubs = Vec::new();
     for (identity, references) in ranked {
-        if hubs.len() >= MAP_HUBS_MAX {
-            break;
-        }
         let Some(kind) = records_by_identity
             .get(&identity)
             .and_then(|record| SymbolAssembler::assemble(graph, record, &precedence))
@@ -369,7 +336,7 @@ fn syntax_provider_id() -> ProviderId {
     })
 }
 
-/// Markdown-language files, in path order, capped at [`MAP_DOCS_MAX`].
+/// Markdown-language files, in path order.
 fn docs(index: &WorkspaceIndex) -> Vec<ProjectPath> {
     let markdown = ShippedLanguage::Markdown.language();
     let mut paths: Vec<ProjectPath> = index
@@ -378,7 +345,6 @@ fn docs(index: &WorkspaceIndex) -> Vec<ProjectPath> {
         .map(|file| project_path(file.path()))
         .collect();
     paths.sort();
-    paths.truncate(MAP_DOCS_MAX);
     paths
 }
 
@@ -399,7 +365,7 @@ mod tests {
     use rift_index::WorkspaceIndexLimits;
     use rift_protocol::configuration::HistoryConfiguration;
     use rift_protocol::identity::SymbolFqdn;
-    use rift_protocol::map::{MAP_HUBS_MAX, MapModuleEdge, WorkspaceMap};
+    use rift_protocol::map::{MapModuleEdge, WorkspaceMap};
     use rift_protocol::read::ProjectPath;
     use rift_provider::{
         NormalizedGraph, NormalizedReference, NormalizedTarget, Normalizer, ProviderPublication,
@@ -436,7 +402,7 @@ mod tests {
         &[("beacon_calls_helper", "src/lib.rs", (10, 20), "helper")];
 
     /// One function calling another, twice over. A file-scope `main` proves the entry-point
-    /// listing; a symbol nested four directories deep proves depth folding; `README.md` at the
+    /// listing; a symbol nested four directories deep proves the tree keeps every level; `README.md` at the
     /// root and `docs/guide.md` prove the docs filter and that a root-level file earns no module
     /// entry. No provider publishes a resolved reference, so the calls in this source reach the
     /// map as neither hub nor module edge.
@@ -730,7 +696,7 @@ mod tests {
     ];
 
     #[test]
-    fn module_tree_folds_deep_directories_and_keeps_counts_inclusive() -> TestResult {
+    fn module_tree_keeps_every_directory_level_and_counts_inclusive() -> TestResult {
         let (_directory, service) = fixture()?;
         let map = service.workspace_map();
 
@@ -739,7 +705,7 @@ mod tests {
             .iter()
             .find(|module| module.path.0 == "src")
             .expect("src is a top-level module");
-        assert_eq!(src.files, 2, "lib.rs and the folded leaf.rs");
+        assert_eq!(src.files, 2, "lib.rs and the nested leaf.rs");
         assert_eq!(src.symbols, 6, "5 functions in lib.rs plus leaf_fn");
 
         let nested = src
@@ -751,13 +717,16 @@ mod tests {
             .children
             .iter()
             .find(|module| module.path.0 == "src/nested/deep")
-            .expect("src/nested/deep is nested's child, folding away `more`");
+            .expect("src/nested/deep is nested's child");
         assert_eq!(deep.files, 1);
         assert_eq!(deep.symbols, 1);
-        assert!(
-            deep.children.is_empty(),
-            "more/leaf.rs folds into its depth-3 ancestor instead of a fourth level"
-        );
+        let more = deep
+            .children
+            .iter()
+            .find(|module| module.path.0 == "src/nested/deep/more")
+            .expect("src/nested/deep/more is listed as a fourth level");
+        assert_eq!((more.files, more.symbols), (1, 1));
+        assert!(more.children.is_empty());
         assert!(
             map.modules
                 .iter()
@@ -828,8 +797,8 @@ mod tests {
     }
 
     #[test]
-    fn hubs_stop_at_the_bound_and_skip_candidates_with_no_portable_facts() -> TestResult {
-        let callee_count = u64::try_from(MAP_HUBS_MAX)? + 2;
+    fn hubs_rank_every_callee_and_skip_candidates_with_no_portable_facts() -> TestResult {
+        let callee_count = 64;
         let callees: Vec<(String, String, String, (u64, u64))> = (0..callee_count)
             .map(|index| {
                 (
@@ -866,8 +835,8 @@ mod tests {
 
         assert_eq!(
             hubs.len(),
-            MAP_HUBS_MAX,
-            "{callee_count} referenced callees and a twice-referenced ghost exceed the bound"
+            usize::try_from(callee_count)?,
+            "every referenced callee ranks; the ghost has no portable facts"
         );
         assert!(
             hubs.iter()
@@ -1057,7 +1026,7 @@ mod tests {
     }
 
     #[test]
-    fn owning_module_folds_a_path_to_its_deepest_listed_ancestor() {
+    fn owning_module_is_the_directory_of_a_path() {
         let path = |value: &str| rift_core::ProjectPath::new(value).expect("fixture path");
         assert_eq!(super::owning_module(&path("README.md")), None);
         assert_eq!(
@@ -1066,8 +1035,7 @@ mod tests {
         );
         assert_eq!(
             super::owning_module(&path("a/b/c/d/e/deep.rs")),
-            Some(ProjectPath("a/b/c".to_owned())),
-            "a path deeper than MAP_MODULE_DEPTH_MAX folds into the deepest listed ancestor"
+            Some(ProjectPath("a/b/c/d/e".to_owned()))
         );
     }
 

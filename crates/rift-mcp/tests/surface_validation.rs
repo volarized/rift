@@ -624,7 +624,7 @@ async fn symbols_miss_bounds_matches_with_many_similar_declarations() -> TestRes
         served_canonical_miss_fixture(Some(&source), None).await?;
     let validators = tool_validators(&client.list_all_tools().await?)?;
     let (_, output) = validators.get("symbols").ok_or("symbols advertised")?;
-    let name = "x".repeat(rift_protocol::read::SYMBOL_NAME_CHARACTERS_MAX);
+    let name = "x".repeat(5000);
     let request = absent_request(&client, &name, "rust", None).await?;
     let result = client
         .call_tool(tools_call_request("symbols", &request)?)

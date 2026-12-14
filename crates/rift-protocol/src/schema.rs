@@ -2059,14 +2059,6 @@ pub fn declare_map_module_empty_defaults(schema: &mut Schema) {
     declare_empty_array_defaults(schema, &[property!(MapModule, children)]);
 }
 
-/// Limits the complete resolver facts admitted by candidate binding validation.
-pub(crate) fn restrict_symbol_binding(schema: &mut Schema) {
-    schema.insert(
-        keyword::MAX_PROPERTIES.into(),
-        json!(crate::symbol_read::SYMBOL_BINDING_FACTS_MAX),
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

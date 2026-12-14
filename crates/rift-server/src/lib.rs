@@ -43,9 +43,7 @@ pub use read::{
     ReadServiceBuild, RetainedViewLimits, SymbolPresence, accept_page, accepted_limit,
     accepted_max_results, wire_digest,
 };
-pub use recommendations::{
-    LspRecommendation, LspRecommendationBatch, LspRecommendationInputs, LspRecommendationStatus,
-};
+pub use recommendations::{LspRecommendation, LspRecommendationInputs, LspRecommendationStatus};
 pub use rift_core::CapturedStream;
 pub use rift_error::RiftError;
 pub use rift_lsp::capabilities::PositionEncoding;
