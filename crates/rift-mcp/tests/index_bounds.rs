@@ -20,7 +20,7 @@ use crate::workspace_client;
 
 use std::fs;
 
-use rift_core::constants::{FORCE_INCLUDE_FILES_MAX, READ_RESULTS_MAX_DEFAULT};
+use rift_core::constants::FORCE_INCLUDE_FILES_MAX;
 use rift_protocol::error::{ErrorCode, RetryDirective};
 use serde_json::{Value, json};
 use workspace_client::{
@@ -540,15 +540,12 @@ async fn a_force_include_past_its_file_bound_refuses_with_the_match_count_as_evi
     Ok(())
 }
 
-/// The same past-bound `force_include` beside indexed files enough to fill the index's
-/// own result bound on their own: the bound is checked on the request, so the refusal
-/// does not depend on the room the indexed hits leave.
+/// The force-include request guard applies beside a large indexed match set.
 #[tokio::test]
-async fn a_force_include_past_its_file_bound_refuses_when_the_index_fills_the_pool() -> TestResult {
+async fn a_force_include_past_its_file_bound_refuses_beside_indexed_matches() -> TestResult {
     let mut files = force_include_files();
     files.extend(
-        (0..READ_RESULTS_MAX_DEFAULT)
-            .map(|index| (format!("note-{index:04}.txt"), format!("note {index}\n"))),
+        (0..1_000).map(|index| (format!("note-{index:04}.txt"), format!("note {index}\n"))),
     );
     let (_directory, client, server_task) = served_workspace(&borrowed(&files), None).await?;
 

@@ -407,7 +407,6 @@ pub(crate) async fn populated_answer(
                 serde_json::from_value::<ReadWarning>(warning.clone())?,
                 ReadWarning::LexicalRankingUnavailable { .. }
                     | ReadWarning::StaleIndex { .. }
-                    | ReadWarning::PatternIndexPreparing { .. }
                     | ReadWarning::HistoryStoreFilling { .. }
             );
         }

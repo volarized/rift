@@ -1056,14 +1056,12 @@ impl ConfigurationState {
         let revision_tree_entries_max =
             usize::try_from(self.history_configuration().tree_entries).unwrap_or(usize::MAX);
         let directory_depth_max = usize::try_from(source.directory_depth).unwrap_or(usize::MAX);
-        let results_max =
-            usize::try_from(self.search_configuration().results).unwrap_or(usize::MAX);
         let syntax = self.syntax_configuration();
         let large_files = self.text_inclusion().large_files();
         base.with_workspace_bounds(files_max, workspace_bytes_max, declarations_max)
             .and_then(|limits| limits.with_edges(edges_max))
             .and_then(|limits| limits.with_revision_tree_entries(revision_tree_entries_max))
-            .and_then(|limits| limits.with_read_bounds(directory_depth_max, results_max))
+            .and_then(|limits| limits.with_read_bounds(directory_depth_max))
             .and_then(|limits| {
                 limits.with_symbol_alternatives_configuration(&self.search_configuration())
             })
@@ -1107,7 +1105,6 @@ impl ConfigurationState {
     /// index collects as documentation.
     fn index_configuration_differs(&self, other: &Self) -> bool {
         self.source_configuration() != other.source_configuration()
-            || self.search_configuration().results != other.search_configuration().results
             || self.search_configuration().symbol_alternatives_work
                 != other.search_configuration().symbol_alternatives_work
             || self
@@ -1136,7 +1133,6 @@ impl ConfigurationState {
             "text": configuration.search.text,
             "documentation": configuration.documentation,
             "lexical": configuration.search.lexical,
-            "results": configuration.search.results,
             "symbol_alternatives_work": configuration.search.symbol_alternatives_work,
             "symbol_alternatives_lowercase_work": configuration.search.symbol_alternatives_lowercase_work,
             "languages": configuration.languages,
@@ -3730,7 +3726,7 @@ impl LexicalQueue {
 /// Between writes the lane indexes the file rows the trigram index lacks, one transaction
 /// under the same two bounds at a time, and a held write always runs before the next one.
 /// No request waits for those transactions: a regex search verifies the rows the trigram
-/// index lacks, or answers from the rows it holds and warns `pattern_index_preparing`.
+/// index lacks before paging.
 #[derive(Clone, Debug)]
 pub(crate) struct LexicalLane {
     queue: Arc<LexicalQueue>,
@@ -7860,7 +7856,7 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir()?;
         let path = rift_core::ProjectPath::new("lib.rs")?;
         let absolute = directory.path().join(path.as_str());
-        let limits = WorkspaceIndexLimits::new(4, 60, 60, 4, 100)?;
+        let limits = WorkspaceIndexLimits::new(4, 60, 60, 4)?;
         fs::write(
             directory.path().join("rift.toml"),
             "[providers.syntax]\nmax_file = \"60b\"\n\n[search.text]\nlarge_files = \"skip\"\n",
@@ -7974,7 +7970,7 @@ pub(crate) mod tests {
             if let Some(bytes) = original {
                 fs::write(&absolute, bytes)?;
             }
-            let limits = WorkspaceIndexLimits::new(4, 60, 60, 4, 100)?;
+            let limits = WorkspaceIndexLimits::new(4, 60, 60, 4)?;
             let candidate = candidate_with_limits(directory.path(), 0, limits)?;
             let (validation, _invalidations) = IndexValidation::new(limits.files_max());
             validation.install_publication(&candidate);
@@ -12712,7 +12708,7 @@ pub(crate) mod tests {
             .prefilter()
             .ok_or("`beacon` requires its trigrams")?;
         let read = index
-            .pattern_candidates(tree_revision, prefilter, true, 10_000)
+            .pattern_candidates(tree_revision, prefilter, true)
             .await?;
         let RevisionScoped::Matched(candidates) = read else {
             return Err(format!("the store holds {tree_revision}: {read:?}").into());
@@ -14151,24 +14147,6 @@ pub(crate) mod tests {
                 assert_eq!(limits.symbol_alternatives_lowercase_work(), 24);
             }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn test_read_result_bound_change_rebuilds_index_and_changes_digest() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let before = super::ConfigurationState::accept(directory.path());
-        fs::write(
-            directory.path().join("rift.toml"),
-            "[search]\nresults = 2\n",
-        )?;
-        let after = super::ConfigurationState::accept(directory.path());
-        assert!(after.accepted.is_ok());
-        assert!(before.index_configuration_differs(&after));
-        assert_ne!(
-            before.index_configuration_digest(),
-            after.index_configuration_digest()
-        );
         Ok(())
     }
 

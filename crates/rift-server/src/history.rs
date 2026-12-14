@@ -1611,7 +1611,7 @@ mod tests {
         id: rift_protocol::read::SymbolFqdn,
     ) -> TestResult<Option<rift_protocol::read::SymbolHistory>> {
         let index = service.index();
-        let (bindings, _) = index.symbols_by_identity_page(&id, 0, index.results_max())?;
+        let (bindings, _) = index.symbols_by_identity_page(&id, 0, usize::MAX)?;
         if bindings.is_empty() {
             return Ok(None);
         }

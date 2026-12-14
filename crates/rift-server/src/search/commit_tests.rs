@@ -251,7 +251,7 @@ fn a_commit_search_retains_every_matching_commit() -> TestResult {
     let folder = tempfile::tempdir()?;
     let history = HistoryConfiguration::default();
     let store = filled_store(directory.path(), folder.path(), &history)?;
-    let limits = WorkspaceIndexLimits::new(10_000, 1 << 20, 64 << 20, 64, 1)?;
+    let limits = WorkspaceIndexLimits::new(10_000, 1 << 20, 64 << 20, 64)?;
     let service = service(directory.path(), limits, history, Some(&store))?;
 
     let answer = service.search_commits(&commit_search("the")?)?;
@@ -273,7 +273,7 @@ fn a_commit_search_retains_broad_matches_after_precise_matches() -> TestResult {
     let folder = tempfile::tempdir()?;
     let history = HistoryConfiguration::default();
     let store = filled_store(directory.path(), folder.path(), &history)?;
-    let limits = WorkspaceIndexLimits::new(10_000, 1 << 20, 64 << 20, 64, 1)?;
+    let limits = WorkspaceIndexLimits::new(10_000, 1 << 20, 64 << 20, 64)?;
     let service = service(directory.path(), limits, history, Some(&store))?;
 
     // Precise matches precede the release-notes commit carrying only `the`.
@@ -505,28 +505,6 @@ fn search_routes_a_commit_target_to_the_history_store() -> TestResult {
     let answer = service.search(&commit_search("release")?, &super::StoreAnswer::default())?;
 
     assert_eq!(summaries(&answer), ["Fix the release notes"]);
-    Ok(())
-}
-
-#[test]
-fn a_commit_query_past_the_member_bound_narrows_and_warns() -> TestResult {
-    let directory = three_commits()?;
-    let folder = tempfile::tempdir()?;
-    let service = searchable(directory.path(), folder.path())?;
-    let mut query = "release".to_owned();
-    for index in 0..40 {
-        write!(query, " filler{index:02}")?;
-    }
-
-    let answer = service.search_commits(&commit_search(&query)?)?;
-
-    assert!(
-        answer
-            .warnings
-            .iter()
-            .any(|warning| matches!(warning, ReadWarning::QueryNarrowed { .. })),
-        "{answer:?}"
-    );
     Ok(())
 }
 

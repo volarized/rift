@@ -12,7 +12,7 @@ use rift_protocol::read::{
 };
 use rift_ranking::{ParsedQuery, QueryPhase};
 
-use super::{parsed_query, query_narrowing_warning, required_query, search_page_limit};
+use super::{parsed_query, required_query, search_page_limit};
 use crate::history::StoredHistory;
 use crate::read::{ReadService, RiftError, page};
 
@@ -99,7 +99,7 @@ impl ReadService {
         let reads = stored.connect()?;
         // The filler records progress after writing its batch. Read progress first
         // so a completed batch cannot hide the warning on older search results.
-        let mut warnings: Vec<ReadWarning> = stored
+        let warnings: Vec<ReadWarning> = stored
             .filling(&reads, self.index().root())?
             .into_iter()
             .collect();
@@ -110,9 +110,6 @@ impl ReadService {
         let mut results = Vec::with_capacity(ids.len());
         for id in &ids {
             results.extend(commit_hit(&reads, id)?);
-        }
-        if parsed.is_narrowed() {
-            warnings.push(query_narrowing_warning());
         }
         Ok(SearchResult {
             view: None,

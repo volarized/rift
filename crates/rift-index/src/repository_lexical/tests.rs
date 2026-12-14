@@ -275,17 +275,12 @@ fn trigram_ranges_and_empty_projections_follow_membership_and_compaction() -> Te
             })
             .collect(),
     );
-    let same_row = view.pattern_candidates(base.id, &all, true, 1)?;
+    let same_row = view.pattern_candidates(base.id, &all, true)?;
     let candidates = same_row.candidates();
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].path(), &b);
     assert_eq!(candidates[0].spans(), std::slice::from_ref(&(0..7)));
-    assert_eq!(
-        view.pattern_candidates(base.id, &all, false, 3)?
-            .truncated_at(),
-        Some(3)
-    );
-    let cross = view.pattern_candidates(base.id, &all, false, 4)?;
+    let cross = view.pattern_candidates(base.id, &all, false)?;
     assert_eq!(
         cross
             .candidates()
@@ -306,11 +301,11 @@ fn trigram_ranges_and_empty_projections_follow_membership_and_compaction() -> Te
     }];
     let head = staged(&view, Some(base.id), "edit", &edit)?;
     assert!(
-        view.pattern_candidates(head.id, &all, true, 0)?
+        view.pattern_candidates(head.id, &all, true)?
             .candidates()
             .is_empty()
     );
-    let cross = view.pattern_candidates(head.id, &all, false, 2)?;
+    let cross = view.pattern_candidates(head.id, &all, false)?;
     assert_eq!(cross.candidates()[0].path(), &a);
     let wrong = [lexical_projection(&b, "bad", &a_bytes)];
     assert!(
@@ -330,7 +325,7 @@ fn trigram_ranges_and_empty_projections_follow_membership_and_compaction() -> Te
     })?;
     // Each live path keeps its own projection, an empty one included.
     assert_eq!(counts, (3, 2, 2, 2));
-    assert_eq!(view.pattern_candidates(head.id, &all, false, 2)?, cross);
+    assert_eq!(view.pattern_candidates(head.id, &all, false)?, cross);
     Ok(())
 }
 
@@ -390,7 +385,7 @@ fn request_snapshot_keeps_words_frequencies_and_trigrams_through_compaction() ->
         );
         assert_eq!(
             snapshot
-                .pattern_candidates(&filter, true, 1)?
+                .pattern_candidates(&filter, true)?
                 .candidates()
                 .len(),
             matches
@@ -482,7 +477,7 @@ fn each_generation_keeps_its_exact_document_range_through_compaction() -> TestRe
                 .rows_holding("searchable"),
             1
         );
-        let rows = snapshot.pattern_candidates(&filter, true, 1)?;
+        let rows = snapshot.pattern_candidates(&filter, true)?;
         assert_eq!(rows.candidates()[0].spans(), &[range]);
     }
     Ok(())

@@ -45,8 +45,8 @@ use rift_protocol::read::{
 };
 use rift_ranking::{
     DocumentIdentity, FileRowFrequencies, FusedCandidate, IdentifierMatchClass, IdentifierRanking,
-    PARSED_QUERY_MEMBERS_MAX, ParsedQuery, QueryPhase, RankedCandidates, RankedIdentity,
-    RankingInput, RankingInputKind, RankingWeights, SearchableField, fuse,
+    ParsedQuery, QueryPhase, RankedCandidates, RankedIdentity, RankingInput, RankingInputKind,
+    RankingWeights, SearchableField, fuse,
 };
 use rift_syntax::{ByteRange, SyntaxSymbol};
 
@@ -319,15 +319,6 @@ fn parsed_query(query: &str) -> Result<ParsedQuery, RiftError> {
     })
 }
 
-/// The warning a query the parser narrowed carries: the terms the bound dropped matched
-/// nothing, so the caller shortens the question rather than reading the answer as though
-/// every term had been asked for.
-fn query_narrowing_warning() -> ReadWarning {
-    ReadWarning::QueryNarrowed {
-        terms_max: u64::try_from(PARSED_QUERY_MEMBERS_MAX).unwrap_or(u64::MAX),
-    }
-}
-
 impl ReadService {
     /// Searches one publication, fusing the caller's identifiers with what the search
     /// store answered.
@@ -442,9 +433,6 @@ impl ReadService {
         let mut warnings = self.initial_search_warnings(&selected, params.target, references);
         if let Some(query) = query {
             let parsed = parsed_query(query)?;
-            if parsed.is_narrowed() {
-                warnings.push(query_narrowing_warning());
-            }
             let criteria = SearchCriteria {
                 query: &parsed,
                 target: params.target,
@@ -1952,13 +1940,11 @@ mod tests {
     use rift_index::{LexicalIndexLimits, WorkspaceIndexLimits};
     use rift_protocol::configuration::{HistoryConfiguration, RankingConfiguration};
     use rift_protocol::read::{
-        MatchedField, ReadWarning, ResultOrder, SearchParams, SearchParamsTarget, SearchResult,
-        SourceUnitId,
+        MatchedField, ResultOrder, SearchParams, SearchParamsTarget, SearchResult, SourceUnitId,
     };
     use rift_ranking::{
-        DocumentIdentity, DocumentKind, FieldSet, PARSED_QUERY_MEMBERS_MAX, ParsedQuery,
-        QueryPhase, RankedIdentity, RankingInput, RankingInputKind, RankingWeights,
-        SearchableField, fuse,
+        DocumentIdentity, DocumentKind, FieldSet, ParsedQuery, QueryPhase, RankedIdentity,
+        RankingInput, RankingInputKind, RankingWeights, SearchableField, fuse,
     };
     use rift_search::{RevisionScoped, SearchIndex};
     use serde_json::json;
@@ -2645,7 +2631,7 @@ impl Tower {
         )?;
         let service = ReadService::build(
             directory.path(),
-            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8, 2)?,
+            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8)?,
             &SourceVisibility::default(),
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
@@ -2705,7 +2691,7 @@ impl Tower {
         fs::write(directory.path().join("notes.txt"), "lookout marker")?;
         let service = ReadService::build(
             directory.path(),
-            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8, 2)?,
+            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8)?,
             &SourceVisibility::default(),
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
@@ -2745,7 +2731,7 @@ impl Tower {
         fs::write(directory.path().join("src/keep.txt"), "lookout marker")?;
         let service = ReadService::build(
             directory.path(),
-            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8, 2)?,
+            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8)?,
             &SourceVisibility::default(),
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
@@ -2772,7 +2758,7 @@ impl Tower {
         let text_inclusion = rift_core::TextFileInclusion::new(vec!["**".to_owned()], 1_024);
         let service = ReadService::build(
             directory.path(),
-            WorkspaceIndexLimits::new(10, 65_536, 131_072, 8, 2)?,
+            WorkspaceIndexLimits::new(10, 65_536, 131_072, 8)?,
             &SourceVisibility::default(),
             &text_inclusion,
             HistoryConfiguration::default(),
@@ -2808,31 +2794,6 @@ impl Tower {
             hit_identities(&result),
             ["guide.txt", "notes.txt"],
             "{result:#?}"
-        );
-        Ok(())
-    }
-
-    /// A query past the parser's member bound drops its shortest unquoted terms, and the
-    /// answer says so rather than reading as though every term had been matched.
-    #[test]
-    fn search_warns_query_narrowed_when_the_parser_dropped_terms() -> TestResult {
-        let (_directory, service) = fixture()?;
-        let query = (0..PARSED_QUERY_MEMBERS_MAX + 8)
-            .map(|index| format!("beacon{index}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let params: SearchParams = serde_json::from_value(json!({
-            "query": query,
-            "max_results": 10
-        }))?;
-        let result = service.search(&params, &StoreAnswer::identifier_only())?;
-        assert!(
-            result.warnings.iter().any(|warning| matches!(
-                warning,
-                ReadWarning::QueryNarrowed { terms_max } if *terms_max == 32
-            )),
-            "{:?}",
-            result.warnings
         );
         Ok(())
     }
@@ -3148,7 +3109,7 @@ impl Tower {
         )?;
         let service = ReadService::build(
             directory.path(),
-            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8, 1)?,
+            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8)?,
             &SourceVisibility::default(),
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
@@ -3165,23 +3126,6 @@ impl Tower {
         assert_eq!(
             value["pagination"],
             json!({"page": 1, "pages": 1, "max_results": 2, "total": 2})
-        );
-        Ok(())
-    }
-
-    /// A result set under `results_max` carries no `results_truncated` warning.
-    #[test]
-    fn search_under_the_result_bound_carries_no_results_truncated_warning() -> TestResult {
-        let (_directory, service) = fixture()?;
-        let params: SearchParams = serde_json::from_value(json!({ "query": "Beacon" }))?;
-        let result = service.search(&params, &StoreAnswer::identifier_only())?;
-        assert!(
-            !result
-                .warnings
-                .iter()
-                .any(|warning| matches!(warning, ReadWarning::ResultsTruncated { .. })),
-            "{:?}",
-            result.warnings
         );
         Ok(())
     }
@@ -3919,7 +3863,7 @@ impl Tower {
     }
 
     /// A `force_include` within its bound is built even when the persistent index alone
-    /// fills `results_max`: the request still answers, and its warnings are the ones the
+    /// selects hits: the request still answers, and its warnings are the ones the
     /// same query carries without the selector.
     #[test]
     fn search_force_include_within_bound_beside_a_full_index_still_answers() -> TestResult {
@@ -3935,7 +3879,7 @@ impl Tower {
         )?;
         let service = ReadService::build(
             directory.path(),
-            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8, 1)?,
+            WorkspaceIndexLimits::new(10, 4_096, 8_192, 8)?,
             &SourceVisibility::default(),
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
@@ -4238,7 +4182,7 @@ impl Tower {
         fs::write(directory.path().join("binary.unknown"), b"binary\0payload")?;
         fs::write(directory.path().join("invalid.unknown"), [0xff, 0xfe])?;
         fs::write(directory.path().join("oversized.unknown"), vec![b'x'; 33])?;
-        let limits = WorkspaceIndexLimits::new(10, 32, 1_024, 8, 10)?;
+        let limits = WorkspaceIndexLimits::new(10, 32, 1_024, 8)?;
         let service = ReadService::build(
             directory.path(),
             limits,

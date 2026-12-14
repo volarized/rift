@@ -32,7 +32,6 @@ const CHUNK_BYTES_MAX: u64 = 1_024;
 const SIZE_LIMIT: usize = 1 << 20;
 
 /// A row bound far above every selection this suite makes.
-const ROWS_MAX: u32 = 10_000;
 
 /// The case classes `regex-syntax` 0.8.11 builds for `(?i)`: every character's simple case
 /// folding orbit holding more than one member, as the text-search evaluation counted them.
@@ -263,12 +262,11 @@ async fn candidates(
     index: &LexicalSearchIndex,
     tree_revision: &str,
     pattern: &str,
-    rows_max: u32,
 ) -> TestResult<PatternCandidates> {
     let pattern = Pattern::parse(pattern, SIZE_LIMIT)?;
     let prefilter = pattern.prefilter().ok_or("the pattern has a prefilter")?;
     match index
-        .pattern_candidates(tree_revision, prefilter, pattern.is_line_bound(), rows_max)
+        .pattern_candidates(tree_revision, prefilter, pattern.is_line_bound())
         .await?
     {
         RevisionScoped::Matched(candidates) => Ok(candidates),
@@ -302,7 +300,7 @@ async fn a_line_bound_pattern_selects_the_rows_holding_it_with_their_spans() -> 
 
     let at = u64::try_from(long.find("Beacon").ok_or("the text holds the needle")?)?;
     for pattern in [r"Beacon\s+lantern", "(?i)beacon LANTERN"] {
-        let found = candidates(&index, "revision-1", pattern, ROWS_MAX).await?;
+        let found = candidates(&index, "revision-1", pattern).await?;
         let rows = selected(&found);
         let [("long.txt", spans)] = rows.as_slice() else {
             panic!("one file holds {pattern:?}: {rows:?}");
@@ -311,9 +309,8 @@ async fn a_line_bound_pattern_selects_the_rows_holding_it_with_their_spans() -> 
             panic!("one row holds {pattern:?}: {spans:?}");
         };
         assert!(span.start > 0 && span.contains(&at), "{span:?} holds {at}");
-        assert_eq!(found.truncated_at(), None);
     }
-    let absent = candidates(&index, "revision-1", "lighthouse", ROWS_MAX).await?;
+    let absent = candidates(&index, "revision-1", "lighthouse").await?;
     assert!(absent.candidates().is_empty());
     Ok(())
 }
@@ -342,8 +339,8 @@ async fn a_pattern_crossing_a_line_selects_whole_files_across_chunks() -> TestRe
             .find(|candidate| candidate.path().as_str() == "long.txt")
             .map(|candidate| candidate.spans().to_vec())
     };
-    let first = candidates(&index, "revision-1", "filler line 033", ROWS_MAX).await?;
-    let second = candidates(&index, "revision-1", "filler line 034", ROWS_MAX).await?;
+    let first = candidates(&index, "revision-1", "filler line 033").await?;
+    let second = candidates(&index, "revision-1", "filler line 034").await?;
     assert_ne!(
         row_of(&first),
         row_of(&second),
@@ -351,47 +348,8 @@ async fn a_pattern_crossing_a_line_selects_whole_files_across_chunks() -> TestRe
     );
 
     let crossing = "033 of plain text\\nfiller line 034";
-    let found = candidates(&index, "revision-1", crossing, ROWS_MAX).await?;
+    let found = candidates(&index, "revision-1", crossing).await?;
     assert_eq!(selected(&found), [("long.txt", Vec::new())]);
-    Ok(())
-}
-
-/// The candidate bound counts the rows the match reads, not the files they belong to:
-/// a pattern held by every chunk of one file passes a bound one row short of them, and
-/// the selection then carries no candidate at all.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_candidate_bound_counts_rows_and_refuses_a_cut_selection() -> TestResult {
-    let (_tree, workspace) = chunked_tree(&[("long.txt", long_text("marker line"))])?;
-    let directory = TempDir::new()?;
-    let index = store(&directory).await?;
-    index
-        .replace_all(&workspace.index_documents(), "revision-1")
-        .await?;
-    catch_up_trigrams(&index).await?;
-    let every_row = candidates(&index, "revision-1", "filler line", ROWS_MAX).await?;
-    let rows = u32::try_from(every_row.candidates()[0].spans().len())?;
-    assert!(rows > 1, "every chunk holds the pattern: {rows}");
-    assert_eq!(every_row.candidates().len(), 1, "one file");
-
-    let exact = candidates(&index, "revision-1", "filler line", rows).await?;
-    assert_eq!(
-        exact.truncated_at(),
-        None,
-        "a bound equal to the rows holds"
-    );
-    let cut = candidates(&index, "revision-1", "filler line", rows - 1).await?;
-    assert_eq!(cut.truncated_at(), Some(rows - 1));
-    assert!(
-        cut.candidates().is_empty(),
-        "a cut selection answers nothing"
-    );
-
-    let crossing = candidates(&index, "revision-1", "filler line\\nof plain text", rows).await?;
-    assert_eq!(
-        crossing.truncated_at(),
-        Some(rows),
-        "every literal's match counts against one bound"
-    );
     Ok(())
 }
 
@@ -418,7 +376,7 @@ async fn a_formula_past_the_depth_bound_selects_by_literal() -> TestResult {
     }
     assert_eq!(formula.row_expression(), None);
     let RevisionScoped::Matched(found) = index
-        .pattern_candidates("revision-1", &formula, true, ROWS_MAX)
+        .pattern_candidates("revision-1", &formula, true)
         .await?
     else {
         return Err("the store holds revision-1".into());
@@ -445,7 +403,7 @@ async fn a_row_recording_no_offset_selects_no_file() -> TestResult {
     )?;
     index.replace_all(&[cell], "revision-1").await?;
     assert_trigram_index_matches_rows(&index, &database_path(&directory)).await?;
-    let found = candidates(&index, "revision-1", "beacon", ROWS_MAX).await?;
+    let found = candidates(&index, "revision-1", "beacon").await?;
     assert!(found.candidates().is_empty(), "{found:?}");
     Ok(())
 }
@@ -489,9 +447,9 @@ async fn the_trigram_index_matches_its_rows_after_every_replace_and_apply() -> T
         .await?;
     assert_trigram_index_matches_rows(&index, &path).await?;
 
-    let lantern = candidates(&index, "revision-3", "second lantern", ROWS_MAX).await?;
+    let lantern = candidates(&index, "revision-3", "second lantern").await?;
     assert_eq!(lantern.candidates().len(), 1);
-    let beacon = candidates(&index, "revision-3", "beacon", ROWS_MAX).await?;
+    let beacon = candidates(&index, "revision-3", "beacon").await?;
     assert!(
         beacon.candidates().is_empty(),
         "no row holds a removed text"
@@ -500,7 +458,7 @@ async fn the_trigram_index_matches_its_rows_after_every_replace_and_apply() -> T
     let prefilter = pattern.prefilter().ok_or("a prefilter")?;
     assert_eq!(
         index
-            .pattern_candidates("revision-2", prefilter, true, ROWS_MAX)
+            .pattern_candidates("revision-2", prefilter, true)
             .await?,
         RevisionScoped::OtherRevision("revision-3".to_owned())
     );
@@ -513,7 +471,7 @@ async fn the_trigram_index_matches_its_rows_after_every_replace_and_apply() -> T
     assert_trigram_index_matches_rows(&index, &path).await?;
     assert_eq!(
         index
-            .pattern_candidates("revision-3", prefilter, true, ROWS_MAX)
+            .pattern_candidates("revision-3", prefilter, true)
             .await?,
         RevisionScoped::NoRevision
     );
@@ -525,7 +483,7 @@ async fn the_trigram_index_matches_its_rows_after_every_replace_and_apply() -> T
         )
         .await?;
     assert_trigram_index_matches_rows(&index, &path).await?;
-    let found = candidates(&index, "revision-4", "second lantern", ROWS_MAX).await?;
+    let found = candidates(&index, "revision-4", "second lantern").await?;
     assert_eq!(
         found.candidates().len(),
         1,
@@ -554,11 +512,11 @@ async fn rows_a_write_stores_wait_for_the_trigram_index_and_join_the_selection()
         .replace_all(&workspace.index_documents(), "revision-1")
         .await?;
 
-    let found = candidates(&index, "revision-1", r"Beacon\s+lantern", ROWS_MAX).await?;
+    let found = candidates(&index, "revision-1", r"Beacon\s+lantern").await?;
     assert!(found.candidates().is_empty(), "the index holds no row yet");
     let unindexed = found.unindexed().ok_or("every file row waits")?;
     assert_eq!((unindexed.prepared(), unindexed.total()), (0, rows));
-    let completed = unindexed.completed().ok_or("the rows fit the room")?;
+    let completed = unindexed.completed();
     let listed: Vec<(&str, usize)> = completed
         .iter()
         .map(|candidate| (candidate.path().as_str(), candidate.spans().len()))
@@ -568,36 +526,19 @@ async fn rows_a_write_stores_wait_for_the_trigram_index_and_join_the_selection()
         [("long.txt", usize::try_from(long_rows)?), ("short.txt", 1)]
     );
 
-    let crossing = candidates(&index, "revision-1", r"Beacon\nlantern", ROWS_MAX).await?;
+    let crossing = candidates(&index, "revision-1", r"Beacon\nlantern").await?;
     let whole = crossing
         .unindexed()
-        .and_then(UnindexedRows::completed)
-        .ok_or("the rows fit the room")?;
+        .map(UnindexedRows::completed)
+        .ok_or("pending rows are retained")?;
     assert_eq!(whole.len(), 2);
     assert!(
         whole.iter().all(|candidate| candidate.spans().is_empty()),
         "a pattern crossing a line verifies each lacking file whole: {whole:?}"
     );
 
-    let exact = candidates(&index, "revision-1", "Beacon", u32::try_from(rows)?).await?;
-    assert!(
-        exact
-            .unindexed()
-            .and_then(UnindexedRows::completed)
-            .is_some(),
-        "a bound equal to the lacking rows lists them"
-    );
-    let short = candidates(&index, "revision-1", "Beacon", u32::try_from(rows - 1)?).await?;
-    let unindexed = short.unindexed().ok_or("the rows still wait")?;
-    assert_eq!(
-        unindexed.completed(),
-        None,
-        "one row past the room lists none"
-    );
-    assert_eq!((unindexed.prepared(), unindexed.total()), (0, rows));
-
     catch_up_trigrams(&index).await?;
-    let found = candidates(&index, "revision-1", r"Beacon\s+lantern", ROWS_MAX).await?;
+    let found = candidates(&index, "revision-1", r"Beacon\s+lantern").await?;
     assert_eq!(found.unindexed(), None);
     assert_eq!(found.candidates().len(), 1);
 
@@ -609,24 +550,15 @@ async fn rows_a_write_stores_wait_for_the_trigram_index_and_join_the_selection()
     );
     let stamp = LexicalStamp::published("revision-2", "derivation-a");
     index.apply(&change, &stamp).await?;
-    let room = u32::try_from(long_rows)?;
-    let fits = candidates(&index, "revision-2", "filler line", room + 1).await?;
+    let fits = candidates(&index, "revision-2", "filler line").await?;
     let unindexed = fits.unindexed().ok_or("the edited row waits")?;
     assert_eq!((unindexed.prepared(), unindexed.total()), (rows - 1, rows));
     let paths: Vec<&str> = unindexed
         .completed()
-        .ok_or("one lacking row fits a room of one")?
         .iter()
         .map(|candidate| candidate.path().as_str())
         .collect();
     assert_eq!(paths, ["long.txt", "short.txt"]);
-    let full = candidates(&index, "revision-2", "filler line", room).await?;
-    assert_eq!(
-        full.unindexed().and_then(UnindexedRows::completed),
-        None,
-        "a selection that fills the bound leaves no room"
-    );
-    assert_eq!(full.candidates().len(), 1, "the selection itself answers");
     Ok(())
 }
 
@@ -692,10 +624,10 @@ async fn rows_rewritten_before_the_trigram_index_took_them_leave_it_valid() -> T
     let derived = |revision: &str| LexicalStamp::published(revision, "derivation-a");
     index.apply(&change, &derived("revision-2")).await?;
     assert_trigram_index_matches_rows(&index, &path).await?;
-    let lantern = candidates(&index, "revision-2", "second lantern", ROWS_MAX).await?;
+    let lantern = candidates(&index, "revision-2", "second lantern").await?;
     assert_eq!(lantern.candidates().len(), 1);
     assert_eq!(lantern.unindexed(), None);
-    let beacon = candidates(&index, "revision-2", "beacon", ROWS_MAX).await?;
+    let beacon = candidates(&index, "revision-2", "beacon").await?;
     assert!(beacon.candidates().is_empty(), "{beacon:?}");
 
     index.apply(&change, &derived("revision-3")).await?;

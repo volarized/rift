@@ -1262,7 +1262,7 @@ mod tests {
             ("src/lib.rs", "pub fn kept() {}\n"),
             ("src/grown.rs", "pub fn grown() {}\n"),
         ];
-        let limits = WorkspaceIndexLimits::new(64, 512, 262_144, 8, 1_000)?;
+        let limits = WorkspaceIndexLimits::new(64, 512, 262_144, 8)?;
         let fixture = Fixture::baseline(&base)?.under(limits);
         let root = fixture.directory.path();
         let grown = format!("pub fn grown() {{\n    // {}\n}}\n", "x".repeat(2_048));
@@ -1307,7 +1307,7 @@ mod tests {
             .collect();
         base.push((".gitattributes", "src/f*.rs filter=upper\n"));
         base.push(("src/a_grown.rs", "pub fn grown() {}\n"));
-        let limits = WorkspaceIndexLimits::new(64, 512, 262_144, 8, 1_000)?;
+        let limits = WorkspaceIndexLimits::new(64, 512, 262_144, 8)?;
         let fixture = Fixture::baseline(&base)?.under(limits);
         let root = fixture.directory.path();
         for (path, _) in &filtered {
@@ -1414,7 +1414,7 @@ mod tests {
             }
         }
 
-        let limits = WorkspaceIndexLimits::default().with_read_bounds(64, 1)?;
+        let limits = WorkspaceIndexLimits::default().with_read_bounds(64)?;
         let answer = fixture.under(limits).baseline_to_head()?;
         assert_eq!(starts(&answer.results), [0, 17]);
         Ok(())
@@ -1614,7 +1614,7 @@ mod tests {
             ("src/added.rs", "pub fn added() {}\n"),
             ("src/oversized.rs", oversized.as_str()),
         ];
-        let limits = WorkspaceIndexLimits::new(64, 512, 262_144, 8, 1_000)?;
+        let limits = WorkspaceIndexLimits::new(64, 512, 262_144, 8)?;
         let fixture = Fixture::revisions(&base, &head, &[])?.under(limits);
 
         let answer = fixture.baseline_to_head()?;
@@ -1672,7 +1672,7 @@ mod tests {
     fn change_retains_every_matching_declaration() -> TestResult {
         let base = [("src/lib.rs", "pub fn kept() {}\n")];
         let head = [("src/added.rs", "pub fn first() {}\npub fn second() {}\n")];
-        let limits = WorkspaceIndexLimits::new(64, 1_000_000, 262_144, 8, 1)?;
+        let limits = WorkspaceIndexLimits::new(64, 1_000_000, 262_144, 8)?;
         let fixture = Fixture::revisions(&base, &head, &[])?.under(limits);
 
         let answer = fixture.baseline_to_head()?;
@@ -1722,7 +1722,7 @@ mod tests {
 
     /// Index bounds tight enough that a file three folders deep crosses them.
     fn shallow_limits() -> TestResult<WorkspaceIndexLimits> {
-        let limits = WorkspaceIndexLimits::new(10_000, 1 << 20, 64 << 20, 2, 1_000)?;
+        let limits = WorkspaceIndexLimits::new(10_000, 1 << 20, 64 << 20, 2)?;
         Ok(limits)
     }
 

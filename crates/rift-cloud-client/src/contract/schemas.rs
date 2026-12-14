@@ -4,9 +4,7 @@ use rift_protocol::{
     configuration::{GLOBAL_REQUEST_BYTES_MAX, GLOBAL_RESPONSE_BYTES_MAX, GLOBAL_SOURCE_BYTES_MAX},
     read::SEARCH_PATTERN_CHARS_MAX,
 };
-use rift_ranking::{
-    IDENTIFIER_CANDIDATES_MAX, PARSED_QUERY_MEMBERS_MAX, QUERY_BYTES_MAX, QUERY_TERM_BYTES_MAX,
-};
+use rift_ranking::{QUERY_BYTES_MAX, QUERY_TERM_BYTES_MAX};
 use serde_json::{Map, Value, json};
 
 pub(super) fn schemas() -> Map<String, Value> {
@@ -45,11 +43,8 @@ fn publication() -> [(&'static str, Value); 3] {
                         "minLength": 1,
                         "maxLength": 128,
                         "enum": [
-                            "query_narrowed",
-                            "source_truncated",
                             "publication_changed",
                             "feature_unavailable",
-                            "result_truncated",
                             "requirement_unsatisfied",
                             "unknown",
                         ],
@@ -311,7 +306,6 @@ fn search() -> [(&'static str, Value); 4] {
                         "items": { "$ref": "#/components/schemas/QueryTerm" },
                         "type": "array",
                         "minItems": 1,
-                        "maxItems": PARSED_QUERY_MEMBERS_MAX,
                     },
                     "identifiers": {
                         "description": "Identifier candidates of `query`, in the order Rift extracts them. The server refuses a request whose list differs from the candidates it extracts from `query`.",
@@ -322,7 +316,6 @@ fn search() -> [(&'static str, Value); 4] {
                             "maxLength": 4096,
                         },
                         "type": "array",
-                        "maxItems": IDENTIFIER_CANDIDATES_MAX,
                     },
                     "include": {
                         "$ref": "#/components/schemas/EdgeInclude",

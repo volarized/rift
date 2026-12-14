@@ -70,10 +70,7 @@ fn policy(
             usize::try_from(source.workspace_size.bytes()).unwrap_or(usize::MAX),
             usize::try_from(source.declarations).unwrap_or(usize::MAX),
         )?
-        .with_read_bounds(
-            usize::try_from(source.directory_depth).unwrap_or(usize::MAX),
-            limits.results_max(),
-        )?;
+        .with_read_bounds(usize::try_from(source.directory_depth).unwrap_or(usize::MAX))?;
     WorkspaceSourcePolicy::build_with_languages(
         root,
         limits,

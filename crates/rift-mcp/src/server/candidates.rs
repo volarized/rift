@@ -357,11 +357,6 @@ impl RiftMcp {
         request: CallToolRequestParams,
         operation: &rift_tracing::Span,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        let current = request
-            .arguments
-            .as_ref()
-            .and_then(|arguments| arguments.get("view"))
-            .is_none_or(serde_json::Value::is_null);
         let result = self.search_candidates_request(request).await;
         match result {
             Ok(mut answer) => {
@@ -374,7 +369,7 @@ impl RiftMcp {
                                 .iter()
                                 .flat_map(|pool| &pool.inputs.warnings),
                         );
-                        let coverage = retrieval_coverage_for(warnings, current);
+                        let coverage = retrieval_coverage_for(warnings);
                         crate::output::record_warnings(&mut response.inputs.warnings);
                         if let Some(pool) = &mut response.global {
                             crate::output::record_warnings(&mut pool.inputs.warnings);

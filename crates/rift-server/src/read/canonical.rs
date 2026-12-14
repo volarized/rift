@@ -155,11 +155,10 @@ impl LocalSymbolViewInput {
             ) {
                 continue;
             }
-            let (bindings, _) = self.material.index.symbols_by_identity_page(
-                identity,
-                0,
-                reads.index.results_max(),
-            )?;
+            let (bindings, _) =
+                self.material
+                    .index
+                    .symbols_by_identity_page(identity, 0, usize::MAX)?;
             let history = timelines.symbol_timeline(&reads.index, &bindings, id)?;
             if !history.complete {
                 return errors::server::search_coverage_unavailable()
@@ -504,8 +503,7 @@ fn file_scoped_sources(
     use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
     let mut sources = Vec::new();
     loop {
-        let (page, total) =
-            index.symbols_by_identity_page(id, sources.len(), index.results_max())?;
+        let (page, total) = index.symbols_by_identity_page(id, sources.len(), usize::MAX)?;
         if page.is_empty() {
             return Ok(sources);
         }

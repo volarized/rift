@@ -19,9 +19,7 @@ use rift_protocol::documentation::{DocumentationContext, DocumentationHit};
 use rift_protocol::read::{
     PackageIdentity, SEARCH_PATTERN_CHARS_MAX, SourceUnitId, Symbol, SymbolFqdn,
 };
-use rift_ranking::{
-    IDENTIFIER_CANDIDATES_MAX, PARSED_QUERY_MEMBERS_MAX, QUERY_BYTES_MAX, QUERY_TERM_BYTES_MAX,
-};
+use rift_ranking::{QUERY_BYTES_MAX, QUERY_TERM_BYTES_MAX};
 
 pub use document::document;
 
@@ -509,12 +507,6 @@ fn validate_bounds(spec: &Spec) -> Result<(), String> {
             "FindDeclarationsResult",
             "results",
             crate::DECLARATION_POSITIONS_MAX,
-        ),
-        ("PackageSearchRequest", "terms", PARSED_QUERY_MEMBERS_MAX),
-        (
-            "PackageSearchRequest",
-            "identifiers",
-            IDENTIFIER_CANDIDATES_MAX,
         ),
     ];
     for (component, property, value) in expected_max_items {

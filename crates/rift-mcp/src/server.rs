@@ -2364,13 +2364,12 @@ impl RiftMcp {
                         .into_call_tool_result();
                 }
             };
-        let current = params.view.is_none() && params.revision.is_none();
         match self.graph_search(params, false).await {
             Ok((answer, publication)) => {
                 use rift_protocol::search_read::SearchReadResult;
                 let coverage = match &answer {
                     SearchReadResult::Results(page) => {
-                        candidates::retrieval_coverage_for(page.warnings.iter(), current)
+                        candidates::retrieval_coverage_for(page.warnings.iter())
                     }
                     SearchReadResult::Unavailable(_) => None,
                 };
@@ -3110,8 +3109,7 @@ impl RiftMcp {
     /// leave the read path to verify every held file, and the answer is complete either
     /// way. Nothing waits for a lexical commit in flight or for the lexical lane's trigram
     /// batches: the rows the trigram index lacks ride the selection, and the read path
-    /// verifies them, or answers from the rows the index holds and warns
-    /// `pattern_index_preparing`. A `global` scope verifies no project file, so the store
+    /// verifies them. A `global` scope verifies no project file, so the store
     /// is not read.
     async fn pattern_ranking(
         &self,
@@ -3131,7 +3129,6 @@ impl RiftMcp {
         };
         let line_bound = pattern.is_line_bound();
         let tree_revision = published.reads.tree_revision();
-        let rows_max = self.pattern_bounds.candidate_rows_max();
         let generation = self
             .repository_read(published)
             .await
@@ -3144,13 +3141,13 @@ impl RiftMcp {
                     return self
                         .blocking
                         .run("repository trigram query", move || {
-                            view.pattern_candidates(&prefilter, line_bound, rows_max)
+                            view.pattern_candidates(&prefilter, line_bound)
                         })
                         .await
                         .map(RevisionScoped::Matched);
                 }
                 index
-                    .pattern_candidates(tree_revision, &prefilter, line_bound, rows_max)
+                    .pattern_candidates(tree_revision, &prefilter, line_bound)
                     .await
             }
         )
@@ -3302,7 +3299,7 @@ impl RiftMcp {
     /// One phase of the store's ranking for `tree_revision`.
     ///
     /// The record this raises carries the query's shape and never its text: the
-    /// byte length, how many members the parser kept, whether it narrowed, and
+    /// byte length, how many members the parser parsed, and
     /// which phase ran. It is a `debug` record, so an operator who wants it
     /// widens the `[logs]` capture filter; the default keeps `info`.
     async fn run_phase(
@@ -3319,7 +3316,6 @@ impl RiftMcp {
             phase = phase.label(),
             query_bytes = query.source().len(),
             members = query.members().len(),
-            narrowed = query.is_narrowed(),
             "ranking the full-text store for one query phase"
         );
         if let Some(view) = generation.cloned() {
@@ -4567,7 +4563,7 @@ impl ServerHandler for RiftMcp {
                     rift_tracing::debug!("tool request started");
                     if request.name == "symbols" {
                         let (published, _) = read_published(&self.published).await.snapshot();
-                        let limit = 2.min(self.limits.results_max());
+                        let limit = 2;
                         let examples = match published.reads.canonical_examples(limit) {
                             Ok(examples) => examples,
                             Err(error) => {
@@ -11490,12 +11486,9 @@ done
             .search(params, &StoreAnswer::identifier_only())?)
     }
 
-    /// Rows the trigram index lacks are verified beside the ones it selects while they fit
-    /// the `[search]` bounds, so a search right after a write, with every trigram batch
-    /// held, answers at once and in full, warning nothing.
+    /// Every pending trigram row is verified beside the selected rows before paging.
     #[tokio::test(start_paused = true)]
-    async fn a_pattern_search_verifies_the_rows_the_trigram_index_lacks_while_they_fit()
-    -> TestResult {
+    async fn a_pattern_search_verifies_every_pending_trigram_row() -> TestResult {
         let directory = tempfile::tempdir()?;
         let (server, _double) = Box::pin(server_with_trigrams_held(directory.path(), "")).await?;
         let params: SearchParams =
@@ -11525,70 +11518,7 @@ done
             .and_then(rift_index::PatternCandidates::unindexed)
             .ok_or("every batch after the write is held, so rows still lack trigrams")?;
         assert_eq!(unindexed.prepared(), 0);
-        assert!(
-            unindexed.completed().is_some(),
-            "the lacking rows fit the default bounds"
-        );
-        Ok(())
-    }
-
-    /// Past `pattern_candidate_rows`, a search while every trigram batch is held answers at
-    /// once from the rows the index holds, and carries `pattern_index_preparing` counting
-    /// them; the answer validates against the served `search` output schema. Once the
-    /// batches land, the warning goes and the answer equals a scan of every held file.
-    #[tokio::test(start_paused = true)]
-    async fn a_pattern_search_past_the_bounds_warns_until_the_trigram_index_catches_up()
-    -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let (server, double) = Box::pin(server_with_trigrams_held(
-            directory.path(),
-            "[search]\npattern_candidate_rows = 100\n",
-        ))
-        .await?;
-        let params: SearchParams =
-            serde_json::from_value(json!({"pattern": r"harbor note 1\d\b", "target": "file"}))?;
-        let held = tokio::time::timeout(
-            UNWAITED_READ_MAX,
-            server.answered_search(Parameters(params.clone())),
-        )
-        .await
-        .map_err(|_| "a pattern search never waits for the trigram index")??
-        .0;
-        let preparing: Vec<(u64, u64)> = held
-            .warnings
-            .iter()
-            .filter_map(|warning| match warning {
-                ReadWarning::PatternIndexPreparing {
-                    prepared, total, ..
-                } => Some((*prepared, *total)),
-                _ => None,
-            })
-            .collect();
-        let [(prepared, total)] = preparing.as_slice() else {
-            return Err(format!("one preparation warning: {:?}", held.warnings).into());
-        };
-        assert_eq!(*prepared, 0, "the held batches indexed no row");
-        assert!(*total > 100, "every note and lib.rs store a row: {total}");
-        assert!(
-            held.results.is_empty(),
-            "the index holds no row to verify: {:?}",
-            held.results
-        );
-        double.release_trigrams();
-        let mut settled = server.answered_search(Parameters(params.clone())).await?.0;
-        for _attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
-            if settled.warnings.is_empty() {
-                break;
-            }
-            tokio::time::sleep(SEARCH_TIER_POLL).await;
-            settled = server.answered_search(Parameters(params.clone())).await?.0;
-        }
-        assert!(settled.warnings.is_empty(), "{:?}", settled.warnings);
-        assert_eq!(pattern_hits(&settled).len(), 10, "notes 10 to 19");
-        assert_eq!(
-            pattern_hits(&settled),
-            pattern_hits(&scanned(&server, &params).await?)
-        );
+        assert_eq!(unindexed.completed().len() as u64, unindexed.total());
         Ok(())
     }
 
@@ -12949,7 +12879,7 @@ done
         use rift_core::acceptance::{ConfigurationEnvironment, accept_configuration};
         use rift_protocol::configuration::WorkspaceConfiguration;
 
-        let document = "[source]\ndirectory_depth = 1\n[search]\nresults = 2\nsymbol_alternatives_work = 140\nsymbol_alternatives_lowercase_work = 24\n\
+        let document = "[source]\ndirectory_depth = 1\n[search]\nsymbol_alternatives_work = 140\nsymbol_alternatives_lowercase_work = 24\n\
                         [search.lexical]\nmax_content = \"2kb\"\n\
                         max_documentation = \"4kb\"\n";
         let accepted = accept_configuration::<WorkspaceConfiguration>(
@@ -12973,7 +12903,6 @@ done
         let mut configuration = crate::validation::ConfigurationState::accept(directory.path());
         configuration.accepted = Ok(accepted.configuration().clone());
         let limits = configuration.index_limits(WorkspaceIndexLimits::default())?;
-        assert_eq!(limits.results_max(), 2);
         assert_eq!(limits.symbol_alternatives_work_max(), 140);
         assert_eq!(limits.symbol_alternatives_lowercase_work(), 24);
         let visibility = rift_core::SourceVisibility::default();
@@ -12985,7 +12914,6 @@ done
 
         let environment = ConfigurationEnvironment::from_variables([
             ("RIFT_SOURCE_DIRECTORY_DEPTH", "2"),
-            ("RIFT_SEARCH_RESULTS", "4"),
             ("RIFT_SEARCH_SYMBOL_ALTERNATIVES_WORK", "327"),
             ("RIFT_SEARCH_SYMBOL_ALTERNATIVES_LOWERCASE_WORK", "12"),
             ("RIFT_SEARCH_LEXICAL_MAX_CONTENT", "8kb"),
@@ -13007,7 +12935,6 @@ done
             configuration.index_configuration_digest()
         );
         let limits = configuration.index_limits(WorkspaceIndexLimits::default())?;
-        assert_eq!(limits.results_max(), 4);
         assert_eq!(limits.symbol_alternatives_work_max(), 327);
         assert_eq!(limits.symbol_alternatives_lowercase_work(), 12);
         let index =
@@ -13029,10 +12956,7 @@ done
                 "pub fn beacon() {}\n",
             )?;
         }
-        super::hermetic_workspace(
-            directory.path(),
-            "[search]\nresults = 2\n[search.lexical]\n",
-        )?;
+        super::hermetic_workspace(directory.path(), "[search]\n[search.lexical]\n")?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let answer = search_after_population(&server, "beacon").await?;
@@ -13063,7 +12987,6 @@ done
 
         for (variable, value, field) in [
             ("RIFT_SOURCE_DIRECTORY_DEPTH", "0", "source.directory_depth"),
-            ("RIFT_SEARCH_RESULTS", "10001", "search.results"),
             (
                 "RIFT_SEARCH_LEXICAL_MAX_CONTENT",
                 "1b",

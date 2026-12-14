@@ -22,7 +22,7 @@ use rift_ranking::Prefilter;
 use toasty::Executor;
 use toasty::stmt::{Type, Value};
 
-use crate::lexical::{bound_as_usize, file_row_count, single_i64, stored_file_range};
+use crate::lexical::{file_row_count, single_i64, stored_file_range};
 
 /// The rows the trigram index holds once it has caught up: every row that stores text. A
 /// symbol row holds none, and `columnsize=0` is what lets the index skip it: under the
@@ -113,16 +113,11 @@ pub(crate) async fn candidates(
     executor: &mut dyn Executor,
     prefilter: &Prefilter,
     line_bound: bool,
-    rows_max: u32,
 ) -> Result<PatternCandidates, RiftError> {
-    let Some(selection) = selected_rows(&mut *executor, prefilter, line_bound, rows_max).await?
-    else {
-        return Ok(PatternCandidates::cut(rows_max));
-    };
-    let unindexed = unindexed_rows(executor, &selection, line_bound, rows_max).await?;
+    let selection = selected_rows(&mut *executor, prefilter, line_bound).await?;
+    let unindexed = unindexed_rows(executor, &selection, line_bound).await?;
     Ok(PatternCandidates {
         candidates: grouped(selection.rows),
-        truncated_at: None,
         unindexed,
     })
 }
@@ -166,12 +161,10 @@ impl PatternCandidate {
     }
 }
 
-/// The files one pattern's prefilter selected from the trigram index, or the bound the
-/// selection stopped at, and the stored file rows the trigram index did not hold yet.
+/// The selected files and the stored rows the trigram index does not hold yet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PatternCandidates {
     candidates: Vec<PatternCandidate>,
-    truncated_at: Option<u32>,
     unindexed: Option<UnindexedRows>,
 }
 
@@ -180,14 +173,6 @@ impl PatternCandidates {
     #[must_use]
     pub fn candidates(&self) -> &[PatternCandidate] {
         &self.candidates
-    }
-
-    /// The row bound the selection stopped at, when the index held more rows than it let
-    /// the selection read. The candidates are then a prefix of the selection, and a
-    /// caller refuses rather than answer from them.
-    #[must_use]
-    pub const fn truncated_at(&self) -> Option<u32> {
-        self.truncated_at
     }
 
     /// The stored file rows the trigram index lacked when the selection read it, or `None`
@@ -203,16 +188,6 @@ impl PatternCandidates {
     ) -> Self {
         Self {
             candidates: grouped(rows),
-            truncated_at: None,
-            unindexed: None,
-        }
-    }
-
-    /// A selection cut at `rows_max`, which carries no candidate.
-    pub(crate) const fn cut(rows_max: u32) -> Self {
-        Self {
-            candidates: Vec::new(),
-            truncated_at: Some(rows_max),
             unindexed: None,
         }
     }
@@ -224,7 +199,7 @@ impl PatternCandidates {
 pub struct UnindexedRows {
     prepared: u64,
     total: u64,
-    completed: Option<Vec<PatternCandidate>>,
+    completed: Vec<PatternCandidate>,
 }
 
 impl UnindexedRows {
@@ -242,20 +217,17 @@ impl UnindexedRows {
     }
 
     /// The selection merged with every row the index lacks, in project-path order, each of
-    /// those rows a candidate the index could not rule out; `None` when those rows numbered
-    /// more than the candidate bound left the selection room for.
+    /// those rows a candidate the index could not rule out.
     #[must_use]
-    pub fn completed(&self) -> Option<&[PatternCandidate]> {
-        self.completed.as_deref()
+    pub fn completed(&self) -> &[PatternCandidate] {
+        &self.completed
     }
 }
 
 /// What one prefilter selected: each selected row as its file and the bytes of the file
-/// it holds, or its file alone when the whole file is the candidate, and how many index
-/// rows the selection read.
+/// it holds, or its file alone when the whole file is the candidate.
 struct Selection {
     rows: Vec<(ProjectPath, Option<Range<u64>>)>,
-    rows_read: u32,
 }
 
 /// Groups rows by file, from rows in any order: each file's spans in file order, or no
@@ -288,25 +260,11 @@ fn grouped(
 /// File rows as one read answers them: each row's file and the bytes of the file it holds.
 type FileRows = Vec<(ProjectPath, Range<u64>)>;
 
-/// The rows one bounded read answered, or `None` when it answered the row past
-/// `rows_max`: every row of the read's shape is a file and the bytes of the file it holds.
-fn within_rows(rows: &[Value], rows_max: u32) -> Result<Option<FileRows>, RiftError> {
-    if rows.len() > bound_as_usize(rows_max) {
-        return Ok(None);
-    }
-    rows.iter()
-        .map(decode_trigram_row)
-        .collect::<Result<_, _>>()
-        .map(Some)
-}
-
 /// The column types of every read answering a file row as its path and the bytes of the
 /// file it holds.
 const FILE_ROW_COLUMNS: [Type; 3] = [Type::String, Type::I64, Type::I64];
 
-/// The trigram rows `expression` selects, at most `rows_max` of them: each row's file and
-/// the bytes of the file it holds. Reads one row past the bound, and answers `None` when
-/// the index held that row. The read carries no order, so the bound cuts before any sort.
+/// The trigram rows `expression` selects.
 ///
 /// Only a row whose text is the slice of its file starting at `byte_offset` answers. A
 /// notebook cell's row holds the cell's source rather than the file's bytes, records no
@@ -314,45 +272,39 @@ const FILE_ROW_COLUMNS: [Type; 3] = [Type::String, Type::I64, Type::I64];
 async fn trigram_rows(
     executor: &mut dyn Executor,
     expression: &str,
-    rows_max: u32,
-) -> Result<Option<FileRows>, RiftError> {
+) -> Result<FileRows, RiftError> {
     let rows = toasty::sql::query(
         "SELECT lexical_documents.path, lexical_documents.byte_offset, \
          lexical_documents.byte_length \
          FROM lexical_documents_trigram \
          JOIN lexical_documents ON lexical_documents.id = lexical_documents_trigram.rowid \
          WHERE lexical_documents_trigram MATCH ?1 \
-         AND lexical_documents.byte_offset IS NOT NULL LIMIT ?2",
+         AND lexical_documents.byte_offset IS NOT NULL",
     )
     .bind(expression.to_owned())
-    .bind(i64::from(rows_max) + 1)
     .column_types(FILE_ROW_COLUMNS)
     .exec(executor)
     .await
     .map_err(|source| errors::index::lexical_storage().source(source).error())?;
-    within_rows(&rows, rows_max)
+    rows.iter().map(decode_trigram_row).collect()
 }
 
-/// The file rows the trigram index lacks, at most `rows_max` of them, as [`trigram_rows`]
+/// Every file row the trigram index lacks, as [`trigram_rows`]
 /// answers the rows it selects: a notebook cell's row stays out, since a caller verifies a
 /// notebook whole whatever the index holds.
-async fn pending_rows(
-    executor: &mut dyn Executor,
-    rows_max: u32,
-) -> Result<Option<FileRows>, RiftError> {
+async fn pending_rows(executor: &mut dyn Executor) -> Result<FileRows, RiftError> {
     let rows = toasty::sql::query(
         "SELECT lexical_documents.path, lexical_documents.byte_offset, \
          lexical_documents.byte_length \
          FROM lexical_trigram_pending \
          JOIN lexical_documents ON lexical_documents.id = lexical_trigram_pending.id \
-         WHERE lexical_documents.byte_offset IS NOT NULL LIMIT ?1",
+         WHERE lexical_documents.byte_offset IS NOT NULL",
     )
-    .bind(i64::from(rows_max) + 1)
     .column_types(FILE_ROW_COLUMNS)
     .exec(executor)
     .await
     .map_err(|source| errors::index::lexical_storage().source(source).error())?;
-    within_rows(&rows, rows_max)
+    rows.iter().map(decode_trigram_row).collect()
 }
 
 /// One trigram row as its file and the bytes of the file it holds.
@@ -371,7 +323,7 @@ fn decode_trigram_row(row: &Value) -> Result<(ProjectPath, Range<u64>), RiftErro
     Ok((path, stored_file_range(*offset, *length)?))
 }
 
-/// The rows `prefilter` selects, at most `rows_max` of them, or `None` past the bound.
+/// Every row `prefilter` selects.
 ///
 /// A `line_bound` pattern matches inside one line, and a line sits inside one row, since a
 /// chunk packs whole lines: one `MATCH` of the whole formula selects the rows, each with
@@ -382,39 +334,29 @@ async fn selected_rows(
     executor: &mut dyn Executor,
     prefilter: &Prefilter,
     line_bound: bool,
-    rows_max: u32,
-) -> Result<Option<Selection>, RiftError> {
+) -> Result<Selection, RiftError> {
     let Some(expression) = prefilter.row_expression().filter(|_| line_bound) else {
-        return literal_rows(executor, prefilter, rows_max).await;
+        return literal_rows(executor, prefilter).await;
     };
-    let Some(rows) = trigram_rows(executor, &expression, rows_max).await? else {
-        return Ok(None);
-    };
-    Ok(Some(Selection {
-        rows_read: u32::try_from(rows.len()).unwrap_or(rows_max),
+    let rows = trigram_rows(executor, &expression).await?;
+    Ok(Selection {
         rows: rows
             .into_iter()
             .map(|(path, span)| (path, Some(span)))
             .collect(),
-    }))
+    })
 }
 
 /// The files `prefilter` selects when its members may sit in different rows of one file:
 /// one `MATCH` per literal, the literals' files combined as the formula combines them.
-/// Every literal's read counts against one `rows_max` budget.
 async fn literal_rows(
     executor: &mut dyn Executor,
     prefilter: &Prefilter,
-    rows_max: u32,
-) -> Result<Option<Selection>, RiftError> {
-    let mut remaining = rows_max;
+) -> Result<Selection, RiftError> {
     let mut holding: BTreeMap<&BTreeSet<String>, BTreeSet<ProjectPath>> = BTreeMap::new();
     for literal in prefilter.literals() {
         let expression = Prefilter::literal_expression(literal);
-        let Some(rows) = trigram_rows(&mut *executor, &expression, remaining).await? else {
-            return Ok(None);
-        };
-        remaining -= u32::try_from(rows.len()).unwrap_or(remaining);
+        let rows = trigram_rows(&mut *executor, &expression).await?;
         holding.insert(literal, rows.into_iter().map(|(path, _)| path).collect());
     }
     let files: BTreeSet<&ProjectPath> = holding.values().flatten().collect();
@@ -429,36 +371,29 @@ async fn literal_rows(
         })
         .map(|path| (path.clone(), None))
         .collect();
-    Ok(Some(Selection {
-        rows,
-        rows_read: rows_max - remaining,
-    }))
+    Ok(Selection { rows })
 }
 
 /// The file rows the trigram index lacks, or `None` when it holds every one.
 ///
-/// The rows are listed while they fit the room `rows_max` leaves past the rows the
-/// selection read, and each joins the selection as a candidate the index could not rule
-/// out: its span for a `line_bound` pattern, its whole file for one that may cross a line.
-/// A caller that verifies them answers every match the stored text holds.
+/// Every pending row joins the selection for verification.
 async fn unindexed_rows(
     executor: &mut dyn Executor,
     selection: &Selection,
     line_bound: bool,
-    rows_max: u32,
 ) -> Result<Option<UnindexedRows>, RiftError> {
     let pending = pending_trigram_count(&mut *executor).await?;
     if pending == 0 {
         return Ok(None);
     }
     let total = file_row_count(&mut *executor).await?;
-    let room = rows_max.saturating_sub(selection.rows_read);
-    let completed = pending_rows(executor, room).await?.map(|listed| {
+    let listed = pending_rows(executor).await?;
+    let completed = {
         let pending = listed
             .into_iter()
             .map(|(path, span)| (path, line_bound.then_some(span)));
         grouped(selection.rows.iter().cloned().chain(pending))
-    });
+    };
     Ok(Some(UnindexedRows {
         prepared: total.saturating_sub(pending),
         total,

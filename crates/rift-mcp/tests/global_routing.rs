@@ -578,7 +578,7 @@ async fn remote_reads_report_locally_unserved_entries() -> TestResult {
         [json!(COLLECTED_UNIT)],
         "the helper outside the workspace is analyzed nowhere: {answer:#}"
     );
-    let (warnings, page_warnings): (Vec<&Value>, Vec<&Value>) = logged_warnings
+    let (warnings, _page_warnings): (Vec<&Value>, Vec<&Value>) = logged_warnings
         .iter()
         .filter(|warning| warning["code"] != "lexical_ranking_unavailable")
         .partition(|warning| warning["code"] != "global_page_warning");
@@ -587,13 +587,6 @@ async fn remote_reads_report_locally_unserved_entries() -> TestResult {
         .filter_map(|warning| warning["code"].as_str())
         .collect();
     assert_eq!(codes, ["package_unavailable"], "{answer:#}");
-    assert_eq!(
-        page_warnings
-            .iter()
-            .map(|warning| &warning["warning_code"])
-            .collect::<Vec<_>>(),
-        [&json!("query_narrowed")]
-    );
     assert_eq!(
         *warnings[0],
         json!({
@@ -625,11 +618,11 @@ async fn successful_search_uses_remote_phases_without_local_request_fields() -> 
     );
     let workspace = served_dependent_workspace(Some(&configuration)).await?;
     let (directory, client, server_task) = workspace.served;
-    let (answer, logged_warnings) = ReadDiagnostics::observe(call_tool(
+    let answer = call_tool(
         &client,
         "search",
         json!({"query":"helper_beacon demo","scope":"global"}),
-    ))
+    )
     .await?;
     assert!(
         answer["results"]
@@ -637,9 +630,6 @@ async fn successful_search_uses_remote_phases_without_local_request_fields() -> 
             .is_some_and(|results| { results.iter().any(|hit| hit["unit"] == COLLECTED_UNIT) }),
         "{answer:#}"
     );
-    assert!(logged_warnings.iter().any(|warning| {
-        warning["code"] == "global_page_warning" && warning["warning_code"] == "query_narrowed"
-    }));
 
     let requests = fixture.requests().await;
     let selection = requests
@@ -840,13 +830,13 @@ async fn a_search_asks_one_page_per_phase_at_the_advertised_limit() -> TestResul
     Ok(())
 }
 
-/// A search page the service stopped at its response body bound answers what fit, with the
-/// page's `result_truncated` as a `global_page_warning`:
+/// A search page carries a publication change warning with the
+/// page's `publication_changed` as a `global_page_warning`:
 /// search stays at one request per phase.
 #[tokio::test]
 async fn a_page_warning_preserves_the_answer() -> TestResult {
     let fixture = GlobalFixture::start_with(FixtureOptions {
-        stopped_at_body_bound: true,
+        publication_changed: true,
         ..FixtureOptions::default()
     })
     .await?;
@@ -873,15 +863,15 @@ async fn a_page_warning_preserves_the_answer() -> TestResult {
         .iter()
         .filter(|warning| {
             warning["code"] == "global_page_warning"
-                && warning["warning_code"] == "result_truncated"
+                && warning["warning_code"] == "publication_changed"
         })
         .collect();
     assert_eq!(
         truncated,
         [&json!({
             "code": "global_page_warning",
-            "warning_code": "result_truncated",
-            "detail": "the page stopped at response_body_bytes_max"
+            "warning_code": "publication_changed",
+            "detail": "the publication changed during the read"
         })],
         "{answer:#}"
     );
@@ -2437,7 +2427,6 @@ async fn pattern_graph_acquisitions_preserve_publications_for_hits_and_misses() 
             let second = if empty { "missing_pattern" } else { "beacon" };
             let fixture = GlobalFixture::start_with(FixtureOptions {
                 changed_pattern: changed.then_some(second),
-                query_narrowed: false,
                 edges: EdgeFixture::Outgoing,
                 ..Default::default()
             })

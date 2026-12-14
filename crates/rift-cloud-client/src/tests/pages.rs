@@ -68,18 +68,15 @@ fn test_advertised_page_limit_cuts_the_caller_limit() {
     assert_eq!(advertised_page_limit(20, &capabilities), 20);
 }
 
-/// Returns the requested fixture page; the first carries `result_truncated` at the body bound.
+/// Returns the requested fixture page.
 pub(super) fn body_bound_page(
-    mut first: serde_json::Value,
+    first: serde_json::Value,
     second: serde_json::Value,
     page: Option<&str>,
 ) -> serde_json::Value {
     if page.is_some() {
         return second;
     }
-    first["warnings"] = serde_json::json!([
-        {"code": "result_truncated", "detail": "the page stopped at the response body bound"}
-    ]);
     first
 }
 

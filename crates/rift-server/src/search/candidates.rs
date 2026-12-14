@@ -127,9 +127,6 @@ impl ReadService {
             warnings: self.initial_search_warnings(&selected, params.target, references),
             ..SearchCandidateInputs::default()
         };
-        if query.is_narrowed() {
-            answer.warnings.push(super::query_narrowing_warning());
-        }
         if let Some(documentation) = &documentation {
             answer
                 .warnings

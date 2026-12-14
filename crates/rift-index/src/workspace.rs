@@ -94,7 +94,6 @@ pub struct WorkspaceIndexLimits {
     edges_max: usize,
     revision_tree_entries_max: usize,
     directory_depth_max: usize,
-    results_max: usize,
     symbol_alternatives_work_max: usize,
     symbol_alternatives_lowercase_work: usize,
     syntax: SyntaxLimits,
@@ -116,7 +115,6 @@ impl WorkspaceIndexLimits {
         file_bytes_max: usize,
         workspace_bytes_max: usize,
         directory_depth_max: usize,
-        results_max: usize,
     ) -> Result<Self, RiftError> {
         Self {
             files_max,
@@ -130,7 +128,6 @@ impl WorkspaceIndexLimits {
             )
             .unwrap_or(usize::MAX),
             directory_depth_max,
-            results_max,
             symbol_alternatives_work_max: usize::try_from(
                 rift_protocol::configuration::SEARCH_SYMBOL_ALTERNATIVES_WORK_DEFAULT,
             )
@@ -187,7 +184,7 @@ impl WorkspaceIndexLimits {
         Ok(self)
     }
 
-    const fn bounds(self) -> [usize; 10] {
+    const fn bounds(self) -> [usize; 9] {
         [
             self.files_max,
             self.file_bytes_max,
@@ -196,7 +193,6 @@ impl WorkspaceIndexLimits {
             self.edges_max,
             self.revision_tree_entries_max,
             self.directory_depth_max,
-            self.results_max,
             self.symbol_alternatives_work_max,
             self.symbol_alternatives_lowercase_work,
         ]
@@ -223,28 +219,17 @@ impl WorkspaceIndexLimits {
         .validated()
     }
 
-    /// Sets directory scan depth and collected read results.
+    /// Sets directory scan depth.
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when either bound is zero.
-    pub fn with_read_bounds(
-        self,
-        directory_depth_max: usize,
-        results_max: usize,
-    ) -> Result<Self, RiftError> {
+    /// Returns [`RiftError`] when the depth is zero.
+    pub fn with_read_bounds(self, directory_depth_max: usize) -> Result<Self, RiftError> {
         Self {
             directory_depth_max,
-            results_max,
             ..self
         }
         .validated()
-    }
-
-    /// Returns maximum result count accepted per query.
-    #[must_use]
-    pub const fn results_max(self) -> usize {
-        self.results_max
     }
 
     /// Applies accepted optional symbol ranking work and lowercase reservation bounds.
@@ -399,12 +384,12 @@ impl WorkspaceIndexLimits {
 }
 
 impl WorkspaceIndexLimits {
-    fn validate_result_limit(self, limit: usize) -> Result<(), RiftError> {
-        if limit == 0 || limit > self.results_max {
+    fn validate_result_limit(limit: usize) -> Result<(), RiftError> {
+        if limit == 0 {
             return errors::index::workspace_result_limit()
                 .field("results")
                 .observed(limit as u64)
-                .maximum(self.results_max as u64)
+                .maximum(usize::MAX as u64)
                 .fail();
         }
         Ok(())
@@ -430,8 +415,6 @@ impl Default for WorkspaceIndexLimits {
                 rift_protocol::source::SOURCE_DIRECTORY_DEPTH_DEFAULT,
             )
             .unwrap_or(usize::MAX),
-            results_max: usize::try_from(rift_protocol::configuration::SEARCH_RESULTS_DEFAULT)
-                .unwrap_or(usize::MAX),
             symbol_alternatives_work_max: usize::try_from(
                 rift_protocol::configuration::SEARCH_SYMBOL_ALTERNATIVES_WORK_DEFAULT,
             )
@@ -5780,19 +5763,13 @@ impl WorkspaceIndex {
         &self.warnings
     }
 
-    /// Returns the maximum result count accepted per query against this index.
-    #[must_use]
-    pub const fn results_max(&self) -> usize {
-        self.limits.results_max()
-    }
-
     /// Finds declarations by exact, prefix, or substring name.
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when limit exceeds configured maximum.
+    /// Returns [`RiftError`] when the page size is zero.
     pub fn symbols(&self, query: &str, limit: usize) -> Result<Vec<SymbolMatch<'_>>, RiftError> {
-        self.validate_result_limit(limit)?;
+        WorkspaceIndexLimits::validate_result_limit(limit)?;
         Ok(symbol_matches(self.files(), query, limit))
     }
 
@@ -5801,13 +5778,13 @@ impl WorkspaceIndex {
     /// These matches carry physical facts, without an established canonical identity.
     ///
     /// # Errors
-    /// Returns [`RiftError`] when the result limit exceeds the configured maximum.
+    /// Returns [`RiftError`] when the page size is zero.
     pub fn left_out_symbols(
         &self,
         query: &str,
         limit: usize,
     ) -> Result<Vec<SymbolMatch<'_>>, RiftError> {
-        self.validate_result_limit(limit)?;
+        WorkspaceIndexLimits::validate_result_limit(limit)?;
         Ok(matching_symbols(self.files(), query, true)
             .into_iter()
             .take(limit)
@@ -5822,7 +5799,7 @@ impl WorkspaceIndex {
     /// # Errors
     /// Returns [`RiftError`] for an invalid result limit.
     pub fn canonical_examples(&self, limit: usize) -> Result<Vec<SymbolFqdn>, RiftError> {
-        self.validate_result_limit(limit)?;
+        WorkspaceIndexLimits::validate_result_limit(limit)?;
         Ok(self
             .canonical_examples
             .iter()
@@ -5858,7 +5835,7 @@ impl WorkspaceIndex {
         identity: &str,
         limit: usize,
     ) -> Result<Vec<SymbolMatch<'_>>, RiftError> {
-        self.validate_result_limit(limit)?;
+        WorkspaceIndexLimits::validate_result_limit(limit)?;
         let declarations = self
             .symbol_declarations
             .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
@@ -5937,7 +5914,7 @@ impl WorkspaceIndex {
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
-        self.validate_result_limit(limit)?;
+        WorkspaceIndexLimits::validate_result_limit(limit)?;
         let declarations = self
             .symbol_declarations
             .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
@@ -6167,13 +6144,13 @@ impl WorkspaceIndex {
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when limit exceeds configured maximum.
+    /// Returns [`RiftError`] when the page size is zero.
     pub fn source_matches(
         &self,
         query: &str,
         limit: usize,
     ) -> Result<Vec<(&IndexedFile, usize, String)>, RiftError> {
-        self.validate_result_limit(limit)?;
+        WorkspaceIndexLimits::validate_result_limit(limit)?;
         Ok(source_line_matches(self.files(), query, limit))
     }
 
@@ -6182,13 +6159,13 @@ impl WorkspaceIndex {
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when limit exceeds configured maximum.
+    /// Returns [`RiftError`] when the page size is zero.
     pub fn text_matches(
         &self,
         query: &str,
         limit: usize,
     ) -> Result<Vec<(&TextSourceFile, usize, String)>, RiftError> {
-        self.validate_result_limit(limit)?;
+        WorkspaceIndexLimits::validate_result_limit(limit)?;
         Ok(text_line_matches(self.text_files(), query, limit))
     }
 
@@ -6626,10 +6603,6 @@ impl WorkspaceIndex {
             ),
             None,
         )
-    }
-
-    fn validate_result_limit(&self, limit: usize) -> Result<(), RiftError> {
-        self.limits.validate_result_limit(limit)
     }
 }
 
@@ -9795,7 +9768,7 @@ fn text_document(
 
 #[cfg(test)]
 mod tests {
-    use rift_core::constants::{READ_RESULTS_MAX_DEFAULT, WORKSPACE_DIRECTORY_DEPTH_MAX_DEFAULT};
+    use rift_core::constants::WORKSPACE_DIRECTORY_DEPTH_MAX_DEFAULT;
     use std::fmt::Write as _;
 
     use super::*;
@@ -9968,11 +9941,6 @@ mod tests {
             assert!(page.is_empty());
         }
         assert!(index.symbols_by_identity_page(identity, 0, 0).is_err());
-        assert!(
-            index
-                .symbols_by_identity_page(identity, 0, index.results_max() + 1)
-                .is_err()
-        );
     }
 
     /// Commits every one of `files` below `root` with modification times a minute back, so
@@ -10089,7 +10057,6 @@ mod tests {
             limits.file_bytes_max(),
             limits.workspace_bytes_max(),
             limits.directory_depth_max(),
-            limits.results_max(),
         )
         .expect("one-file bound");
         let final_index = build(final_root.path(), final_limits, &cache);
@@ -11642,7 +11609,6 @@ mod tests {
             1_048_576,
             indexed_bytes + 4,
             16,
-            READ_RESULTS_MAX_DEFAULT,
         )
         .expect("a bound just above the indexed bytes is positive");
         let bounded = WorkspaceIndex::build(
@@ -11691,7 +11657,6 @@ mod tests {
             1_048_576,
             WORKSPACE_BYTES_MAX_DEFAULT,
             WORKSPACE_DIRECTORY_DEPTH_MAX_DEFAULT,
-            READ_RESULTS_MAX_DEFAULT,
         )
         .expect("every bound is positive");
         let index = WorkspaceIndex::build(
@@ -12336,7 +12301,7 @@ mod tests {
             "pub fn deep() {}\n",
         )
         .expect("nested source");
-        let limits = WorkspaceIndexLimits::new(5, 1_000, 2_000, 1, 5).expect("positive limits");
+        let limits = WorkspaceIndexLimits::new(5, 1_000, 2_000, 1).expect("positive limits");
         let shallow = WorkspaceIndex::build(
             directory.path(),
             limits,
@@ -12784,7 +12749,7 @@ mod tests {
         }
         assert!(!exclude.exists());
         let path = root.join(".gitignore");
-        let limits = WorkspaceIndexLimits::new(10, 8, 80, 4, 100).expect("bounds");
+        let limits = WorkspaceIndexLimits::new(10, 8, 80, 4).expect("bounds");
         WorkspaceSourcePolicy::build(
             &root,
             limits,
@@ -13022,7 +12987,7 @@ mod tests {
         let directory = fixture();
         let bounded = WorkspaceIndex::build(
             directory.path(),
-            WorkspaceIndexLimits::new(2, 4, 100, 4, 5).expect("positive limits"),
+            WorkspaceIndexLimits::new(2, 4, 100, 4).expect("positive limits"),
             &SourceVisibility::default(),
             &rift_core::TextFileInclusion::default(),
         )
@@ -13043,10 +13008,7 @@ mod tests {
         )
         .expect("workspace index");
         assert_eq!(
-            index
-                .symbols("Rift", index.limits.results_max() + 1)
-                .expect_err("result bound")
-                .slug(),
+            index.symbols("Rift", 0).expect_err("result bound").slug(),
             errors::index::workspace_result_limit::SLUG,
         );
         assert_eq!(
@@ -13061,7 +13023,7 @@ mod tests {
     #[test]
     fn test_index_enforces_scan_bounds_and_root_contract() {
         assert_eq!(
-            WorkspaceIndexLimits::new(0, 1, 1, 1, 1)
+            WorkspaceIndexLimits::new(0, 1, 1, 1)
                 .expect_err("zero bound")
                 .slug(),
             errors::index::workspace_zero_limit::SLUG,
@@ -13100,7 +13062,7 @@ mod tests {
         assert_eq!(
             WorkspaceIndex::build(
                 directory.path(),
-                WorkspaceIndexLimits::new(1, 1_000, 2_000, 4, 5).expect("limits"),
+                WorkspaceIndexLimits::new(1, 1_000, 2_000, 4).expect("limits"),
                 &SourceVisibility::default(),
                 &rift_core::TextFileInclusion::default(),
             )
@@ -13111,7 +13073,7 @@ mod tests {
         assert_eq!(
             WorkspaceIndex::build(
                 directory.path(),
-                WorkspaceIndexLimits::new(5, 1_000, 8, 4, 5).expect("limits"),
+                WorkspaceIndexLimits::new(5, 1_000, 8, 4).expect("limits"),
                 &SourceVisibility::default(),
                 &rift_core::TextFileInclusion::default(),
             )
@@ -13126,7 +13088,7 @@ mod tests {
         assert_eq!(
             WorkspaceIndex::build(
                 directory.path(),
-                WorkspaceIndexLimits::new(5, 1_000, 2_000, 1, 5).expect("limits"),
+                WorkspaceIndexLimits::new(5, 1_000, 2_000, 1).expect("limits"),
                 &SourceVisibility::default(),
                 &rift_core::TextFileInclusion::default(),
             )
@@ -13517,7 +13479,7 @@ mod tests {
 
     #[test]
     fn file_byte_reads_stop_after_the_oversize_marker() {
-        let limits = WorkspaceIndexLimits::new(5, 4, 100, 4, 5).expect("limits");
+        let limits = WorkspaceIndexLimits::new(5, 4, 100, 4).expect("limits");
         let mut reader = std::io::Cursor::new(b"123456789".as_slice());
         let bytes = super::read_file_bytes(&mut reader, Path::new("large.rs"), limits)
             .expect("the bounded prefix reads");
@@ -13545,7 +13507,7 @@ mod tests {
             }
         }
 
-        let limits = WorkspaceIndexLimits::new(5, 4, 100, 4, 5).expect("limits");
+        let limits = WorkspaceIndexLimits::new(5, 4, 100, 4).expect("limits");
         let directory = tempfile::tempdir().expect("workspace");
         let path = directory.path().join("failed.rs");
         fs::write(&path, "source").expect("existing source file");
@@ -13573,7 +13535,7 @@ mod tests {
     fn test_capture_paths_counts_reused_lengths_against_the_workspace_bound() {
         let directory = tempfile::tempdir().expect("workspace");
         let root = fs::canonicalize(directory.path()).expect("canonical root");
-        let limits = WorkspaceIndexLimits::new(5, 8, 10, 4, 5).expect("limits");
+        let limits = WorkspaceIndexLimits::new(5, 8, 10, 4).expect("limits");
         let first = root.join("first.rs");
         let oversized = root.join("oversized.rs");
         fs::write(&first, b"123456").expect("first source");
@@ -13627,7 +13589,7 @@ mod tests {
         if crate::capture::supports_stat_reuse(&root) {
             advance_capture_clock(&root, &paths);
         }
-        let limits = WorkspaceIndexLimits::new(10, 8, 10, 4, 100).expect("bounds");
+        let limits = WorkspaceIndexLimits::new(10, 8, 10, 4).expect("bounds");
         let capture = |limits, last: &mut LastCapture, cancelled: &(dyn Fn() -> bool + Sync)| {
             capture_visible_file_states_retaining_with_languages_cancellable(
                 &root,
@@ -13669,7 +13631,7 @@ mod tests {
             }
         );
 
-        let raised = WorkspaceIndexLimits::new(10, 8, 12, 4, 100).expect("raised bound");
+        let raised = WorkspaceIndexLimits::new(10, 8, 12, 4).expect("raised bound");
         assert!(capture(raised, &mut last, &|| false).is_ok());
         assert_eq!(
             last.read_paths(),
@@ -13705,7 +13667,7 @@ mod tests {
     fn test_capture_paths_preserves_bound_and_path_failures() {
         let directory = tempfile::tempdir().expect("workspace");
         let root = fs::canonicalize(directory.path()).expect("canonical root");
-        let limits = WorkspaceIndexLimits::new(5, 8, 10, 4, 5).expect("limits");
+        let limits = WorkspaceIndexLimits::new(5, 8, 10, 4).expect("limits");
 
         let missing = root.join("missing.rs");
         let error =
@@ -13761,7 +13723,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("workspace");
         let root = fs::canonicalize(directory.path()).expect("canonical root");
         // file_bytes_max is 4. Every file class shares this bound.
-        let limits = WorkspaceIndexLimits::new(5, 4, 1_000, 4, 5).expect("limits");
+        let limits = WorkspaceIndexLimits::new(5, 4, 1_000, 4).expect("limits");
         let big_text = root.join("big.md");
         fs::write(&big_text, b"much larger than four bytes").expect("big text file");
         let paths = DiscoveredPaths {
@@ -13774,7 +13736,7 @@ mod tests {
             .expect("a text file over file_bytes_max is omitted");
         assert!(digests.is_current());
 
-        let tight = WorkspaceIndexLimits::new(5, 4, 10, 4, 5).expect("limits");
+        let tight = WorkspaceIndexLimits::new(5, 4, 10, 4).expect("limits");
         let over_workspace = root.join("over.md");
         fs::write(&over_workspace, b"still more than ten bytes total").expect("oversized text");
         let paths = DiscoveredPaths {
@@ -13835,7 +13797,7 @@ mod tests {
         let directory = fixture();
         fs::write(directory.path().join(".gitignore"), "target\n").expect("root ignore");
         fs::write(directory.path().join("src/.gitignore"), "generated\n").expect("nested ignore");
-        let tight = WorkspaceIndexLimits::new(1, 4_096, 65_536, 8, 10).expect("bounds");
+        let tight = WorkspaceIndexLimits::new(1, 4_096, 65_536, 8).expect("bounds");
         let error = WorkspaceSourcePolicy::build(
             directory.path(),
             tight,
@@ -14242,7 +14204,7 @@ mod tests {
         fs::write(directory.path().join("binary.rs"), b"fn hidden() {}\0").expect("binary");
         fs::write(directory.path().join("large.rs"), vec![b'x'; 33]).expect("oversized");
         fs::write(directory.path().join("valid.rs"), "pub fn kept() {}\n").expect("valid");
-        let limits = WorkspaceIndexLimits::new(3, 32, 1_024, 4, 5).expect("limits");
+        let limits = WorkspaceIndexLimits::new(3, 32, 1_024, 4).expect("limits");
         let index = WorkspaceIndex::build(
             directory.path(),
             limits,
@@ -14454,7 +14416,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();
         fs::write(root.join("kept.rs"), "pub fn kept() {}\n").expect("baseline source");
-        let limits = WorkspaceIndexLimits::new(16, 16_384, 131_072, 8, 8).expect("bounds");
+        let limits = WorkspaceIndexLimits::new(16, 16_384, 131_072, 8).expect("bounds");
         let index = WorkspaceIndex::build(
             root,
             limits,
@@ -15264,7 +15226,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary workspace");
         fs::write(directory.path().join("a.rs"), "pub fn a() {}\n").expect("source");
         fs::write(directory.path().join("b.txt"), "text body").expect("text");
-        let limits = WorkspaceIndexLimits::new(1, 1_000, 2_000, 4, 5).expect("limits");
+        let limits = WorkspaceIndexLimits::new(1, 1_000, 2_000, 4).expect("limits");
         let error = WorkspaceIndex::build(
             directory.path(),
             limits,
@@ -15497,7 +15459,7 @@ mod tests {
 
     #[test]
     fn test_included_text_file_over_limit_without_overflow_reports_workspace_too_large() {
-        let limits = WorkspaceIndexLimits::new(5, 1_000, 10, 4, 5).expect("limits");
+        let limits = WorkspaceIndexLimits::new(5, 1_000, 10, 4).expect("limits");
         let mut workspace_bytes = 6_usize;
         let project_path = ProjectPath::new("big.md").expect("fixture path");
         let error = included_text_file(
@@ -15525,7 +15487,7 @@ mod tests {
 
     #[test]
     fn test_included_file_over_limit_without_overflow_reports_workspace_too_large() {
-        let limits = WorkspaceIndexLimits::new(5, 1_000, 10, 4, 5).expect("limits");
+        let limits = WorkspaceIndexLimits::new(5, 1_000, 10, 4).expect("limits");
         let mut workspace_bytes = 6_usize;
         let project_path = ProjectPath::new("big.rs").expect("fixture path");
         let error = included_file(
@@ -15590,7 +15552,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("workspace");
         fs::write(directory.path().join("small.txt"), "kept\n").expect("small file");
         fs::write(directory.path().join("large.txt"), "x".repeat(64)).expect("large file");
-        let limits = WorkspaceIndexLimits::new(8, 16, 1_024, 8, 8).expect("bounds");
+        let limits = WorkspaceIndexLimits::new(8, 16, 1_024, 8).expect("bounds");
         let policy = WorkspaceSourcePolicy::build(
             directory.path(),
             limits,
@@ -15638,7 +15600,7 @@ mod tests {
 
     #[test]
     fn test_with_workspace_bounds_replaces_the_three_source_bounds_alone() {
-        let base = WorkspaceIndexLimits::new(8, 16, 1_024, 4, 32).expect("bounds");
+        let base = WorkspaceIndexLimits::new(8, 16, 1_024, 4).expect("bounds");
         assert_eq!(
             base.declarations_max(),
             WORKSPACE_DECLARATIONS_MAX_DEFAULT,
@@ -15652,7 +15614,6 @@ mod tests {
         assert_eq!(bounded.declarations_max(), 64);
         assert_eq!(bounded.file_bytes_max(), 16);
         assert_eq!(bounded.directory_depth_max(), 4);
-        assert_eq!(bounded.results_max(), 32);
         for zero in [
             base.with_workspace_bounds(0, 4_096, 64),
             base.with_workspace_bounds(2_000, 4_096, 0),
@@ -15664,13 +15625,12 @@ mod tests {
 
     #[test]
     fn test_read_bounds_replace_depth_and_results_and_refuse_zero() {
-        let base = WorkspaceIndexLimits::new(8, 16, 1_024, 4, 32).expect("bounds");
-        let bounded = base.with_read_bounds(2, 3).expect("positive bounds");
+        let base = WorkspaceIndexLimits::new(8, 16, 1_024, 4).expect("bounds");
+        let bounded = base.with_read_bounds(2).expect("positive bounds");
         assert_eq!(bounded.directory_depth_max(), 2);
-        assert_eq!(bounded.results_max(), 3);
         assert_eq!(bounded.files_max(), base.files_max());
         assert_eq!(bounded.declarations_max(), base.declarations_max());
-        for error in [base.with_read_bounds(0, 3), base.with_read_bounds(2, 0)] {
+        for error in [base.with_read_bounds(0)] {
             assert_eq!(
                 error.expect_err("zero bound").slug(),
                 errors::index::workspace_zero_limit::SLUG
@@ -15683,7 +15643,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("workspace");
         fs::write(directory.path().join("one.rs"), "pub fn one() {}\n").expect("source");
         fs::write(directory.path().join("two.rs"), "pub fn two() {}\n").expect("source");
-        let one_file = WorkspaceIndexLimits::new(1, 1_000, 2_000, 4, 5).expect("limits");
+        let one_file = WorkspaceIndexLimits::new(1, 1_000, 2_000, 4).expect("limits");
         let files = WorkspaceIndex::build(
             directory.path(),
             one_file,
@@ -15702,7 +15662,7 @@ mod tests {
             Some("source.files".to_owned())
         );
 
-        let ten_bytes = WorkspaceIndexLimits::new(5, 1_000, 10, 4, 5).expect("limits");
+        let ten_bytes = WorkspaceIndexLimits::new(5, 1_000, 10, 4).expect("limits");
         let bytes = WorkspaceIndex::build(
             directory.path(),
             ten_bytes,
@@ -16656,11 +16616,6 @@ mod tests {
             1
         );
         assert!(index.symbols_by_identity(id, 0).is_err());
-        assert!(
-            index
-                .symbols_by_identity(id, index.results_max() + 1)
-                .is_err()
-        );
     }
 
     #[test]
@@ -17056,7 +17011,6 @@ mod tests {
             examples[..1]
         );
         assert!(index.canonical_examples(0).is_err());
-        assert!(index.canonical_examples(index.results_max() + 1).is_err());
         let (_, foreign) = crate::documentation::declarations(
             &index.files,
             &index.semantics,
@@ -17863,7 +17817,7 @@ mod tests {
             .expect("removed path requests discovery")
             .is_none()
         );
-        let smaller = WorkspaceIndexLimits::new(1, 1024, 4096, 4, 10).expect("smaller bounds");
+        let smaller = WorkspaceIndexLimits::new(1, 1024, 4096, 4).expect("smaller bounds");
         assert!(
             next.recapture_selected_cancellable(&root, smaller, empty_publication(), &|| false)
                 .expect("new limits request discovery")
@@ -18451,7 +18405,7 @@ mod tests {
             )
         };
         let limits = |files, file_bytes, total_bytes| {
-            WorkspaceIndexLimits::new(files, file_bytes, total_bytes, 16, 100).expect("bounds")
+            WorkspaceIndexLimits::new(files, file_bytes, total_bytes, 16).expect("bounds")
         };
         let error = capture(limits(1, 4, 8), &|| false)
             .expect_err("visible raw files retain the file-count bound");
@@ -19536,7 +19490,7 @@ mod tests {
         let root = fs::canonicalize(directory.path()).expect("canonical root");
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n").expect("source");
         fs::write(root.join("Cargo.lock"), "version = 4\n").expect("lockfile");
-        let limits = WorkspaceIndexLimits::new(8, 1_024, 24, 8, 8).expect("bounds");
+        let limits = WorkspaceIndexLimits::new(8, 1_024, 24, 8).expect("bounds");
         let visibility = SourceVisibility::default();
         let text = TextFileInclusion::default();
         let built = WorkspaceIndex::build(&root, limits, &visibility, &text)
@@ -20505,7 +20459,7 @@ mod source_policy_depth_tests {
     }
 
     fn shallow_limits() -> WorkspaceIndexLimits {
-        WorkspaceIndexLimits::new(10, 1_024, 4_096, 1, 100).expect("bounds")
+        WorkspaceIndexLimits::new(10, 1_024, 4_096, 1).expect("bounds")
     }
 
     fn excluding_build(respect_gitignore: bool) -> SourceVisibility {
@@ -20612,7 +20566,7 @@ mod source_policy_depth_tests {
         let beyond_file = beyond.join("refused.rs");
         fs::write(&at_bound_file, "pub fn kept() {}\n").expect("source at depth bound");
         fs::write(&beyond_file, "pub fn refused() {}\n").expect("source beyond depth bound");
-        let limits = WorkspaceIndexLimits::new(10, 1_024, 4_096, 2, 100).expect("bounds");
+        let limits = WorkspaceIndexLimits::new(10, 1_024, 4_096, 2).expect("bounds");
         let policy = WorkspaceSourcePolicy::build(
             &root,
             limits,

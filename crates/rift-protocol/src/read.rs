@@ -382,8 +382,7 @@ pub struct SymbolLookupParams {
     #[serde(default, skip_serializing_if = "SymbolInclude::is_empty")]
     pub include: SymbolInclude,
     /// Most hits to return in one page, at most 10,000; the server refuses a larger
-    /// `max_results` naming the field. The server's result bound caps the set itself, and an
-    /// answer whose set reached it warns `results_truncated`.
+    /// `max_results` naming the field. Every match is available through paging.
     #[serde(default = "default_max_results")]
     #[schemars(range(min = 1_u64, max = PAGE_LIMIT_MAX))]
     pub max_results: u64,
@@ -1201,52 +1200,6 @@ pub enum ReadWarning {
         #[schemars(length(max = 4096))]
         detail: String,
     },
-    /// The query carried more terms and quoted phrases than `terms_max`, so the server
-    /// dropped the shortest unquoted terms and ranked the answer by the rest. Every
-    /// quoted phrase is kept. Shorten `query`, or quote the terms that must be matched.
-    QueryNarrowed {
-        /// Terms and quoted phrases the query was cut to: the server's bound on one
-        /// parsed query.
-        terms_max: u64,
-    },
-
-    /// The server reached `results_max`, its result bound, before ordering and paging:
-    /// what the bound cut never reaches any page, and `pages` counts only what fit.
-    /// The bound cuts the ranked candidates and the hit set alike. The warning means the
-    /// bound was reached; a set of exactly `results_max` hits carries it too. Narrow
-    /// `query` or `paths`.
-    ResultsTruncated {
-        /// The bound the read stopped at: the server's limit on both the candidates one
-        /// read ranks and the hits it returns.
-        results_max: u64,
-    },
-    /// A file held more matches of `pattern` than `matches_per_file`, so its later matches
-    /// are missing from this answer while every other file answers in full. `files` names
-    /// the cut files in project-path order, at most `SOURCE_WARNINGS_MAX` of them. Narrow
-    /// `pattern` or `paths`, or raise the `[search]` key `pattern_matches_per_file`.
-    PatternMatchesTruncated {
-        /// Matches one file contributes at most: the server's bound on one file's matches.
-        matches_per_file: u64,
-        /// The files cut at the bound.
-        #[schemars(length(max = 8))]
-        files: Vec<SourceUnitId>,
-    },
-    /// The trigram index `pattern` selects its files through lacks rows of stored file
-    /// text, and verifying those rows beside the selected ones would pass the `[search]`
-    /// key `pattern_candidate_rows` or `pattern_verified_size`, so the answer covers the
-    /// rows the index holds and a match in the other rows is missing from it. The server
-    /// indexes those rows in the background after each write; `prepared` and `total` state
-    /// how far it has got. Resend the request once the index has caught up.
-    PatternIndexPreparing {
-        /// Rows of stored file text the trigram index holds: one per file, or one per
-        /// chunk of a file split under `[search.text]`.
-        prepared: u64,
-        /// Rows of stored file text the store holds.
-        total: u64,
-        /// Why the warning was raised - prose for a reader; nothing keys on it.
-        #[schemars(length(max = 4096))]
-        detail: String,
-    },
     /// A file answers nothing from its bytes. Either the index left the claimed file out -
     /// its bytes are not valid UTF-8, or, for a file the request names through
     /// `paths.force_include` or a comparison, it crosses a per-file bound - so it answers no
@@ -1533,16 +1486,10 @@ pub enum GlobalFailureClass {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum GlobalPageWarningCode {
-    /// The service narrowed a query before ranking.
-    QueryNarrowed,
-    /// The service omitted source content at its source bound.
-    SourceTruncated,
     /// The publication changed while pages were assembled.
     PublicationChanged,
     /// A requested feature was unavailable.
     FeatureUnavailable,
-    /// The service stopped before its result bound.
-    ResultTruncated,
     /// The service returned a code this client does not know.
     Unknown,
 }
@@ -2785,7 +2732,7 @@ mod tests {
         Digest, EdgeKind, GLOBAL_WARNING_DETAIL_CHARS_MAX, GlobalFailureClass,
         GlobalPageWarningCode, LANGUAGE_IDENTITY_PATTERN, Language, PAGE_DEFAULT, PAGE_LIMIT_MAX,
         PackageIdentity, REVISION_ID_BYTES_MAX, ReadWarning, RevisionId, RevisionIdViolation,
-        SOURCE_WARNINGS_MAX, SearchScope, SourceUnitId, Symbol, SymbolFqdn, SymbolLookupParams,
+        SearchScope, SourceUnitId, Symbol, SymbolFqdn, SymbolLookupParams,
     };
     use schemars::schema_for;
     use serde_json::json;
@@ -3674,12 +3621,12 @@ mod tests {
             ),
             (
                 ReadWarning::GlobalPageWarning {
-                    warning_code: GlobalPageWarningCode::SourceTruncated,
+                    warning_code: GlobalPageWarningCode::PublicationChanged,
                     detail: Some("source exceeded the active bound".to_owned()),
                 },
                 json!({
                     "code": "global_page_warning",
-                    "warning_code": "source_truncated",
+                    "warning_code": "publication_changed",
                     "detail": "source exceeded the active bound",
                 }),
             ),
@@ -3797,15 +3744,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_query_narrowing_warning_round_trips_under_its_code_tag() {
-        let warning = ReadWarning::QueryNarrowed { terms_max: 32 };
-        let wire = json!({ "code": "query_narrowed", "terms_max": 32 });
-        assert_eq!(serde_json::to_value(&warning).expect("serialize"), wire);
-        let parsed: ReadWarning = serde_json::from_value(wire).expect("deserialize");
-        assert_eq!(parsed, warning);
-    }
-
     /// An empty kind list is omitted, so absence is the signal a caller reads.
     #[test]
     fn the_edge_coverage_warning_omits_an_empty_kind_list() {
@@ -3840,54 +3778,6 @@ mod tests {
     }
 
     #[test]
-    fn the_pattern_matches_truncation_warning_round_trips_and_bounds_its_files() {
-        let warning = ReadWarning::PatternMatchesTruncated {
-            matches_per_file: 1_000,
-            files: vec![SourceUnitId("rift://source/project/src/many.rs".to_owned())],
-        };
-        let wire = json!({
-            "code": "pattern_matches_truncated",
-            "matches_per_file": 1_000,
-            "files": ["rift://source/project/src/many.rs"],
-        });
-        assert_eq!(serde_json::to_value(&warning).expect("serialize"), wire);
-        let parsed: ReadWarning = serde_json::from_value(wire).expect("deserialize");
-        assert_eq!(parsed, warning);
-        let schema = serde_json::to_value(schema_for!(ReadWarning)).expect("warning schema");
-        let arm = schema["oneOf"]
-            .as_array()
-            .and_then(|arms| {
-                arms.iter().find(|arm| {
-                    arm["properties"]["code"]["const"] == json!("pattern_matches_truncated")
-                })
-            })
-            .expect("the schema advertises the match-bound warning");
-        assert_eq!(
-            arm["properties"]["files"]["maxItems"],
-            json!(SOURCE_WARNINGS_MAX),
-            "the advertised bound is the one the server cuts at"
-        );
-    }
-
-    #[test]
-    fn the_pattern_index_preparation_warning_round_trips_under_its_code_tag() {
-        let warning = ReadWarning::PatternIndexPreparing {
-            prepared: 12_000,
-            total: 17_500,
-            detail: "12000 of 17500 rows of file text are in the trigram index".to_owned(),
-        };
-        let wire = json!({
-            "code": "pattern_index_preparing",
-            "prepared": 12_000,
-            "total": 17_500,
-            "detail": "12000 of 17500 rows of file text are in the trigram index",
-        });
-        assert_eq!(serde_json::to_value(&warning).expect("serialize"), wire);
-        let parsed: ReadWarning = serde_json::from_value(wire).expect("deserialize");
-        assert_eq!(parsed, warning);
-    }
-
-    #[test]
     fn the_large_file_warnings_round_trip_under_their_code_tags() {
         let cases = [
             (
@@ -3917,15 +3807,6 @@ mod tests {
     }
 
     #[test]
-    fn the_results_truncation_warning_round_trips_under_its_code_tag() {
-        let warning = ReadWarning::ResultsTruncated { results_max: 1_000 };
-        let wire = json!({ "code": "results_truncated", "results_max": 1_000 });
-        assert_eq!(serde_json::to_value(&warning).expect("serialize"), wire);
-        let parsed: ReadWarning = serde_json::from_value(wire).expect("deserialize");
-        assert_eq!(parsed, warning);
-    }
-
-    #[test]
     fn the_read_warning_schema_advertises_every_tier_warning() {
         let schema = serde_json::to_value(schema_for!(ReadWarning)).expect("warning schema");
         let arms = schema["oneOf"].as_array().cloned().unwrap_or_default();
@@ -3936,10 +3817,6 @@ mod tests {
         for code in [
             "stale_index",
             "lexical_ranking_unavailable",
-            "query_narrowed",
-            "results_truncated",
-            "pattern_matches_truncated",
-            "pattern_index_preparing",
             "source_unavailable",
             "large_file_skipped",
             "large_file_unparsed",

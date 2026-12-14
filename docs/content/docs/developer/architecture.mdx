@@ -654,11 +654,9 @@ paths and source bytes remain local.
 
 A caller's text is parsed once, into quoted phrases and unquoted terms, and every member is
 rendered as a quoted string literal, so an FTS operator a caller typed cannot become an
-operator the store executes. The parse is bounded: 4,096 bytes of query, 32 members, 256 bytes
-per member. A question carrying more terms than the bound narrows rather than failing - every
-quoted phrase survives and the longest remaining terms fill what is left - because a long
-question deserves an answer, not a refusal. More quoted phrases than the bound is still
-refused: dropping one would answer a question nobody asked.
+operator the store executes. The parser accepts up to 4,096 bytes of query, 256 bytes per
+member, and 32 quoted phrases. Every unquoted term is retained. Queries past an input guard
+are refused.
 
 Two expressions come out of one parse. The **precise** phase requires every member, which is
 what answers a multi-term question exactly. The **broad** phase keeps every phrase required and
@@ -715,9 +713,8 @@ the rows holding them. The pattern's matcher then verifies those rows over the t
 published index holds, line by line as ripgrep reads it.
 
 The trigram index is filled in the background after the rows it covers are written, so no search
-waits for it. A row it doesn't hold yet is verified beside the rows it selects, and when those rows
-pass the search's bounds, the answer covers the rows the index holds. The server logs
-[`pattern_index_preparing`](/docs/mcp#search-pattern).
+waits for it. Every row it doesn't hold yet is verified beside the rows it selects before
+[display paging](/docs/mcp#search-pattern).
 
 The plan never rules out a row that could hold a match: a class too large to expand, a
 repetition that can match nothing, and a literal shorter than three characters each require

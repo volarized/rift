@@ -37,6 +37,11 @@ async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {
         ("settings.yaml", "yaml_beacon: 1\n", "yaml_beacon"),
         ("settings.toml", "toml_beacon = 1\n", "toml_beacon"),
         ("src/lib.rs", "pub fn rust_beacon() {}", "rust_beacon"),
+        (
+            "pkg/bad.py",
+            "def valid_beacon():\n    pass\ndef broken(: pass\n",
+            "valid_beacon",
+        ),
     ];
     let mut files = cases
         .iter()
@@ -71,23 +76,6 @@ async fn local_symbol_fqdns_answer_reads_for_each_language() -> TestResult {
             "{elements:?}"
         );
     }
-    client.cancel().await?;
-    task.await?;
-    let (_directory, client, task) = served_workspace(
-        &[(
-            "pkg/bad.py",
-            "def valid_beacon():\n    pass\ndef broken(: pass\n",
-        )],
-        None,
-    )
-    .await?;
-    let id = captured_seed(&client, "valid_beacon", "pkg/bad.py").await?;
-    let request = workspace_client::symbol_source_request(&id, "pkg/bad.py")?;
-    let answer = call_retrying_acceptance(&client, tool_request("symbols", &request)).await?;
-    assert_eq!(
-        answer["symbols"][0]["outcome"], "unavailable",
-        "a malformed source cannot establish the candidate set: {answer}"
-    );
     client.cancel().await?;
     task.await?;
     Ok(())

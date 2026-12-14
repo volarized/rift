@@ -3938,7 +3938,7 @@ mod tests {
             app.join("index.ts"),
             "export function known() { return 1; }\n",
         )?;
-        std::fs::write(app.join("rift.toml"), "[search]\nresults = false\n")?;
+        std::fs::write(app.join("rift.toml"), "[server]\nport = 65536\n")?;
         let mut saved = rift_protocol::configuration::ProjectsConfiguration::default();
         saved.insert("app".to_owned(), "app".to_owned());
         let registrations =
@@ -3978,7 +3978,7 @@ mod tests {
             }))?);
         // The file as connected, then edited to refuse another key after the client connected.
         for (document, location) in [
-            ("[search]\nresults = false\n", "app/rift.toml:2:11"),
+            ("[server]\nport = 65536\n", "app/rift.toml:2:8"),
             (
                 "[search]\n\n[server]\nunknown_key = 1\n",
                 "app/rift.toml:4:1",

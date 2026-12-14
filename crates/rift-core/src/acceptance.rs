@@ -603,7 +603,6 @@ mod tests {
             None,
             &[
                 ("RIFT_SOURCE_EXCLUDE", r#"["docs/**", "vendor/**"]"#),
-                ("RIFT_SEARCH_RESULTS", "42"),
                 ("RIFT_SERVER_PORT_RANGE_MIN", "41000"),
                 ("RIFT_SERVER_PORT_RANGE_MAX", "41999"),
             ],
@@ -617,7 +616,6 @@ mod tests {
             .map(|pattern| pattern.0.as_str())
             .collect();
         assert_eq!(excluded, ["docs/**", "vendor/**"]);
-        assert_eq!(configuration.search.results, 42);
         assert_eq!(
             configuration.server.port_range.map(|range| range.min),
             Some(41_000)
@@ -830,7 +828,6 @@ mod tests {
         for (raw, key) in [
             ("[search.vector]\ndisabled = false\n", "search.vector"),
             ("[telemetry]\nmisspelled = false\n", "telemetry.misspelled"),
-            ("[search]\nresults = false\n", "search.results"),
         ] {
             let error = accept(Some(raw), &[]).expect_err("invalid shape");
             assert_eq!(context_value(&error, "key").as_deref(), Some(key));

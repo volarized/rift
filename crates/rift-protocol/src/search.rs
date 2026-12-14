@@ -624,8 +624,7 @@ pub struct SearchParams {
     #[serde(default, skip_serializing_if = "SearchInclude::is_empty")]
     pub include: SearchInclude,
     /// Most hits to return in one page, at most 10,000; the server refuses a larger
-    /// `max_results` naming the field. The server's result bound caps the set itself, and an
-    /// answer whose set reached it warns `results_truncated`.
+    /// `max_results` naming the field. Every match is available through paging.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1_u64, max = PAGE_LIMIT_MAX))]
     pub max_results: Option<u64>,

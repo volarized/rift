@@ -90,10 +90,7 @@ fn page_failure(
     if moved {
         return Some(SymbolUnavailableReason::ViewContext);
     }
-    retrieval_coverage_for(
-        page.warnings.iter(),
-        request.view.is_none() && request.revision.is_none(),
-    )
+    retrieval_coverage_for(page.warnings.iter())
 }
 
 /// Adds `page` to the held rows, pinning later pages to the view the first one names.
@@ -117,13 +114,7 @@ fn hold_page(
 
 /// Whether a producer reports facts omitted from its answer.
 fn is_producer_bound(warning: &ReadWarning) -> bool {
-    matches!(
-        warning,
-        ReadWarning::ResultsTruncated { .. }
-            | ReadWarning::PatternMatchesTruncated { .. }
-            | ReadWarning::QueryNarrowed { .. }
-            | ReadWarning::ChangeTruncated { .. }
-    )
+    matches!(warning, ReadWarning::ChangeTruncated { .. })
 }
 
 fn unavailable(reason: SymbolUnavailableReason, mut page: Box<SearchResult>) -> SearchUnavailable {
@@ -147,15 +138,13 @@ fn unavailable(reason: SymbolUnavailableReason, mut page: Box<SearchResult>) -> 
 }
 
 #[cfg(test)]
-fn retrieval_coverage(warnings: &[ReadWarning], current: bool) -> Option<SymbolUnavailableReason> {
-    retrieval_coverage_for(warnings.iter(), current)
+fn retrieval_coverage(warnings: &[ReadWarning]) -> Option<SymbolUnavailableReason> {
+    retrieval_coverage_for(warnings.iter())
 }
 
 pub(crate) fn retrieval_coverage_for<'warning>(
     warnings: impl Iterator<Item = &'warning ReadWarning>,
-    current: bool,
 ) -> Option<SymbolUnavailableReason> {
-    let mut preparing = false;
     let mut incomplete = false;
     for warning in warnings {
         if failed_retrieval(warning) {
@@ -164,16 +153,12 @@ pub(crate) fn retrieval_coverage_for<'warning>(
         if !incomplete_retrieval(warning) {
             continue;
         }
-        if current && matches!(warning, ReadWarning::PatternIndexPreparing { .. }) {
-            preparing = true;
-        } else {
-            incomplete = true;
-        }
+        incomplete = true;
     }
     if incomplete {
         Some(SymbolUnavailableReason::NoResultsFound)
     } else {
-        preparing.then_some(SymbolUnavailableReason::IndexPreparing)
+        None
     }
 }
 
@@ -201,7 +186,6 @@ fn incomplete_retrieval(warning: &ReadWarning) -> bool {
             warning,
             ReadWarning::StaleIndex { .. }
                 | ReadWarning::LexicalRankingUnavailable { .. }
-                | ReadWarning::PatternIndexPreparing { .. }
                 | ReadWarning::HistoryStoreFilling { .. }
                 | ReadWarning::GlobalAccessDisabled
                 | ReadWarning::GlobalPageWarning { .. }
@@ -213,67 +197,6 @@ fn incomplete_retrieval(warning: &ReadWarning) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{ReadWarning, SymbolUnavailableReason, incomplete_retrieval, retrieval_coverage};
-
-    #[test]
-    fn pattern_preparation_is_retryable_only_for_current_reads() {
-        let preparing = ReadWarning::PatternIndexPreparing {
-            prepared: 1,
-            total: 2,
-            detail: "fixture".to_owned(),
-        };
-        assert_eq!(
-            retrieval_coverage(std::slice::from_ref(&preparing), true),
-            Some(SymbolUnavailableReason::IndexPreparing)
-        );
-        assert_eq!(
-            retrieval_coverage(std::slice::from_ref(&preparing), false),
-            Some(SymbolUnavailableReason::NoResultsFound)
-        );
-        // Omitted facts refuse the read even when an index is also preparing.
-        assert_eq!(
-            retrieval_coverage(
-                &[
-                    preparing.clone(),
-                    ReadWarning::ResultsTruncated { results_max: 1 }
-                ],
-                true,
-            ),
-            Some(SymbolUnavailableReason::NoResultsFound)
-        );
-        assert_eq!(
-            retrieval_coverage(&[preparing, ReadWarning::GlobalAccessDisabled], true),
-            Some(SymbolUnavailableReason::NoResultsFound)
-        );
-    }
-
-    /// A producer that omits selected facts cannot answer a graph read.
-    #[test]
-    fn producer_omission_refuses_search() {
-        for bound in [
-            ReadWarning::ResultsTruncated { results_max: 1000 },
-            ReadWarning::QueryNarrowed { terms_max: 4 },
-        ] {
-            let mut page = page_of(1, 1, 1);
-            page.warnings = vec![bound.clone()];
-            let super::SearchUnavailable::Unavailable {
-                reason, warnings, ..
-            } = super::unavailable(SymbolUnavailableReason::NoResultsFound, Box::new(page));
-            assert_eq!(reason, SymbolUnavailableReason::NoResultsFound);
-            assert!(warnings.is_empty());
-            assert!(super::is_producer_bound(&bound), "{bound:?}");
-            assert!(incomplete_retrieval(&bound), "{bound:?}");
-            assert_eq!(
-                retrieval_coverage(std::slice::from_ref(&bound), true),
-                Some(SymbolUnavailableReason::NoResultsFound),
-                "{bound:?}"
-            );
-            assert_eq!(
-                retrieval_coverage(std::slice::from_ref(&bound), false),
-                Some(SymbolUnavailableReason::NoResultsFound),
-                "{bound:?}"
-            );
-        }
-    }
 
     fn substituted() -> ReadWarning {
         ReadWarning::PackageSubstituted {
@@ -294,22 +217,19 @@ mod tests {
 
     #[test]
     fn a_substituted_release_answers_completely() {
-        assert_eq!(retrieval_coverage(&[substituted()], true), None);
+        assert_eq!(retrieval_coverage(&[substituted()]), None);
         assert_eq!(
-            retrieval_coverage(
-                &[
-                    substituted(),
-                    ReadWarning::PackageAbsent {
-                        package: rift_protocol::read::PackageIdentity {
-                            manager: "cargo".to_owned(),
-                            registry: "crates.io".to_owned(),
-                            name: "missing-helper".to_owned(),
-                            version: "0.1.0".to_owned(),
-                        },
+            retrieval_coverage(&[
+                substituted(),
+                ReadWarning::PackageAbsent {
+                    package: rift_protocol::read::PackageIdentity {
+                        manager: "cargo".to_owned(),
+                        registry: "crates.io".to_owned(),
+                        name: "missing-helper".to_owned(),
+                        version: "0.1.0".to_owned(),
                     },
-                ],
-                true,
-            ),
+                },
+            ],),
             Some(SymbolUnavailableReason::NoResultsFound),
             "an absent package still leaves its hits out"
         );
@@ -330,13 +250,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                retrieval_coverage(
-                    &[
-                        ReadWarning::ResultsTruncated { results_max: 1 },
-                        failed.clone()
-                    ],
-                    true,
-                ),
+                retrieval_coverage(&[ReadWarning::GlobalAccessDisabled, failed.clone()]),
                 Some(SymbolUnavailableReason::ReadFailed),
                 "{failed:?}"
             );

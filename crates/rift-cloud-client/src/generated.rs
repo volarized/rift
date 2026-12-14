@@ -2800,23 +2800,10 @@ pub struct ReadWarning {
     /// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
     /// lowercase hex characters, and the serial moves on each publication that changes a file.
     pub captured_tree_revision: Option<String>,
-    /// Terms and quoted phrases the query was cut to: the server's bound on one
-    /// parsed query.
-    pub terms_max: Option<u64>,
-    /// The bound the read stopped at: the server's limit on both the candidates one
-    /// read ranks and the hits it returns.
-    pub results_max: Option<u64>,
-    /// Matches one file contributes at most: the server's bound on one file's matches.
-    pub matches_per_file: Option<u64>,
-    /// The files cut at the bound.
-    pub files: Option<Vec<String>>,
-    /// Rows of stored file text the trigram index holds: one per file, or one per
-    /// chunk of a file split under `[search.text]`.
-    pub prepared: Option<u64>,
-    /// Rows of stored file text the store holds.
-    pub total: Option<u64>,
     /// The files past `max_chunk` the request's `paths` reach.
     pub skipped: Option<u64>,
+    /// The files held as text alone.
+    pub files: Option<Vec<String>>,
     /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
     pub symbol: Option<String>,
     /// Providers whose Contribution carries a differing value for at least one
@@ -2834,6 +2821,8 @@ pub struct ReadWarning {
     pub processes: Option<Vec<String>>,
     /// Commits the history store holds of the ones its latest fill selects.
     pub analyzed: Option<u64>,
+    /// Commits the history store's latest fill selects.
+    pub total: Option<u64>,
     /// Changed paths the comparison stopped at, equal to the bound it reached.
     pub paths_max: Option<u64>,
     /// Bounded classes a global API failure can carry in a read warning.
@@ -2972,28 +2961,19 @@ impl<'de> serde::Deserialize<'de> for GlobalFailureClass {
 /// Stable conditions a global package page can report while returning valid items.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum GlobalPageWarningCode {
-    /// The service narrowed a query before ranking.
-    #[default]
-    QueryNarrowed,
-    /// The service omitted source content at its source bound.
-    SourceTruncated,
     /// The publication changed while pages were assembled.
+    #[default]
     PublicationChanged,
     /// A requested feature was unavailable.
     FeatureUnavailable,
-    /// The service stopped before its result bound.
-    ResultTruncated,
     /// The service returned a code this client does not know.
     Unknown,
 }
 impl core::fmt::Display for GlobalPageWarningCode {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::QueryNarrowed => write!(f, "query_narrowed"),
-            Self::SourceTruncated => write!(f, "source_truncated"),
             Self::PublicationChanged => write!(f, "publication_changed"),
             Self::FeatureUnavailable => write!(f, "feature_unavailable"),
-            Self::ResultTruncated => write!(f, "result_truncated"),
             Self::Unknown => write!(f, "unknown"),
         }
     }
@@ -3005,11 +2985,8 @@ impl<'de> serde::Deserialize<'de> for GlobalPageWarningCode {
     {
         let s = String::deserialize(deserializer)?;
         match s.to_ascii_lowercase().as_str() {
-            "query_narrowed" => Ok(GlobalPageWarningCode::QueryNarrowed),
-            "source_truncated" => Ok(GlobalPageWarningCode::SourceTruncated),
             "publication_changed" => Ok(GlobalPageWarningCode::PublicationChanged),
             "feature_unavailable" => Ok(GlobalPageWarningCode::FeatureUnavailable),
-            "result_truncated" => Ok(GlobalPageWarningCode::ResultTruncated),
             "unknown" => Ok(GlobalPageWarningCode::Unknown),
             _ => Ok(GlobalPageWarningCode::Unknown),
         }
@@ -3244,10 +3221,9 @@ pub struct PackageSearchRequest {
     #[validate(length(min = 1u64, max = 4_096u64))]
     pub query: Option<String>,
     /// Ordered members of `query`, as Rift parses it. The server refuses a request whose members differ from the ones it parses from `query`.
-    #[validate(length(min = 1u64, max = 32u64), nested)]
+    #[validate(length(min = 1u64), nested)]
     pub terms: Option<Vec<QueryTerm>>,
     /// Identifier candidates of `query`, in the order Rift extracts them. The server refuses a request whose list differs from the candidates it extracts from `query`.
-    #[validate(length(max = 16u64))]
     pub identifiers: Option<Vec<String>>,
     /// The optional projections of read records. An omitted member is `false`.
     pub include: Option<EdgeInclude>,
@@ -4480,22 +4456,16 @@ pub struct SymbolEdgesResultObject2 {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum WarningCode {
     #[default]
-    QueryNarrowed,
-    SourceTruncated,
     PublicationChanged,
     FeatureUnavailable,
-    ResultTruncated,
     RequirementUnsatisfied,
     Unknown,
 }
 impl core::fmt::Display for WarningCode {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::QueryNarrowed => write!(f, "query_narrowed"),
-            Self::SourceTruncated => write!(f, "source_truncated"),
             Self::PublicationChanged => write!(f, "publication_changed"),
             Self::FeatureUnavailable => write!(f, "feature_unavailable"),
-            Self::ResultTruncated => write!(f, "result_truncated"),
             Self::RequirementUnsatisfied => write!(f, "requirement_unsatisfied"),
             Self::Unknown => write!(f, "unknown"),
         }
@@ -4508,11 +4478,8 @@ impl<'de> serde::Deserialize<'de> for WarningCode {
     {
         let s = String::deserialize(deserializer)?;
         match s.to_ascii_lowercase().as_str() {
-            "query_narrowed" => Ok(WarningCode::QueryNarrowed),
-            "source_truncated" => Ok(WarningCode::SourceTruncated),
             "publication_changed" => Ok(WarningCode::PublicationChanged),
             "feature_unavailable" => Ok(WarningCode::FeatureUnavailable),
-            "result_truncated" => Ok(WarningCode::ResultTruncated),
             "requirement_unsatisfied" => Ok(WarningCode::RequirementUnsatisfied),
             "unknown" => Ok(WarningCode::Unknown),
             _ => Ok(WarningCode::Unknown),

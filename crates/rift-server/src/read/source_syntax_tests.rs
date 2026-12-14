@@ -55,7 +55,7 @@ fn rust_service() -> TestResult<(tempfile::TempDir, ReadService)> {
 fn identity(service: &ReadService, name: &str) -> TestResult<SymbolFqdn> {
     let matched = *service
         .index()
-        .symbols(name, service.index().limits().results_max().min(10))?
+        .symbols(name, 10)?
         .iter()
         .find(|matched| matched.symbol.name == name)
         .ok_or("fixture declares the name")?;
@@ -142,7 +142,7 @@ fn declaration_pages_keep_every_syntax_tree() -> TestResult {
         writeln!(source, "pub fn tick() -> u8 {{ {value} }}")?;
     }
     fs::write(directory.path().join("src/lib.rs"), &source)?;
-    let limits = WorkspaceIndexLimits::default().with_read_bounds(32, 4)?;
+    let limits = WorkspaceIndexLimits::default().with_read_bounds(32)?;
     let service = service_with_limits(directory.path(), limits)?;
     let id = identity(&service, "tick")?;
     let first = read(&service, &id, 1, 4, None)?;

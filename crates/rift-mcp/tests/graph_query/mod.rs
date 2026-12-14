@@ -835,7 +835,6 @@ const SYMBOL_EXISTS: &str = "ASK { ?s a :Symbol }";
 #[tokio::test]
 async fn disabled_local_symbol_inventory_refuses_absence_and_keeps_package_reads() -> TestResult {
     let global = GlobalFixture::start_with(FixtureOptions {
-        query_narrowed: false,
         ..FixtureOptions::default()
     })
     .await?;

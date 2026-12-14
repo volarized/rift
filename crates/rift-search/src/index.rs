@@ -325,10 +325,9 @@ impl SearchIndex {
         tree_revision: &str,
         prefilter: &Prefilter,
         line_bound: bool,
-        rows_max: u32,
     ) -> Result<RevisionScoped<PatternCandidates>, RiftError> {
         self.lexical
-            .pattern_candidates(tree_revision, prefilter, line_bound, rows_max)
+            .pattern_candidates(tree_revision, prefilter, line_bound)
             .await
     }
 

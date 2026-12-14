@@ -4,9 +4,7 @@ use std::fs;
 
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::{LexicalIndexLimits, WorkspaceIndexLimits};
-use rift_protocol::configuration::{
-    ByteSize, HistoryConfiguration, LargeFileStrategy, SearchConfiguration,
-};
+use rift_protocol::configuration::{HistoryConfiguration, LargeFileStrategy};
 use rift_protocol::read::{
     MatchedField, ReadWarning, SEARCH_PATTERN_CHARS_MAX, SearchHitTarget, SearchParams,
     SearchResult,
@@ -110,12 +108,7 @@ async fn store_answer(
         return Ok(answer);
     };
     let scoped = store
-        .pattern_candidates(
-            service.tree_revision(),
-            prefilter,
-            pattern.is_line_bound(),
-            bounds.candidate_rows_max(),
-        )
+        .pattern_candidates(service.tree_revision(), prefilter, pattern.is_line_bound())
         .await?;
     let RevisionScoped::Matched(candidates) = scoped else {
         return Err("the store holds the revision it was just stamped with".into());
@@ -586,60 +579,9 @@ fn packages_beside_a_pattern_refuse_only_where_the_argument_cannot_answer() -> T
     Ok(())
 }
 
-/// The bounds the default `[search]` table sets, with the one key `adjust` changes.
-fn bounds_with(adjust: impl FnOnce(&mut SearchConfiguration)) -> PatternBounds {
-    let mut search = SearchConfiguration::default();
-    adjust(&mut search);
-    PatternBounds::from(&search)
-}
-
+/// Pending rows are verified beside indexed rows before display paging.
 #[tokio::test]
-async fn a_selection_past_the_candidate_rows_refuses_naming_the_bound() -> TestResult {
-    let (directory, service) = fixture()?;
-    let store = published_store(&directory, &service).await?;
-    let request = params(json!({"pattern": "filler line"}))?;
-    let bounds = bounds_with(|search| search.pattern_candidate_rows = 2);
-    let answer = store_answer(&store, &service, &request, bounds).await?;
-    assert_eq!(
-        answer
-            .pattern_candidates()
-            .and_then(rift_index::PatternCandidates::truncated_at),
-        Some(2),
-        "every chunk of the long file holds the pattern"
-    );
-    let error = service
-        .search(&request, &answer)
-        .expect_err("a cut selection refuses");
-    let message = error.to_string();
-    assert!(
-        message.contains("more than 2 candidate rows, the [search] pattern_candidate_rows bound"),
-        "{message}"
-    );
-    Ok(())
-}
-
-/// The one `pattern_index_preparing` warning an answer carries, as its two counts.
-fn preparing(result: &SearchResult) -> Option<(u64, u64)> {
-    let mut found = result.warnings.iter().filter_map(|warning| match warning {
-        ReadWarning::PatternIndexPreparing {
-            prepared, total, ..
-        } => Some((*prepared, *total)),
-        _ => None,
-    });
-    let first = found.next();
-    assert!(found.next().is_none(), "one warning at most: {result:?}");
-    first
-}
-
-/// Before the trigram index takes the rows a write stored, a search verifies them beside
-/// the rows the index selects while both fit the `[search]` bounds, and answers exactly
-/// what a scan of every held file answers. Past `pattern_candidate_rows` or
-/// `pattern_verified_size`, it answers from the rows the index holds and warns
-/// `pattern_index_preparing`, counting them; once the index catches up, the answer is the
-/// scan's again and carries no warning.
-#[tokio::test]
-async fn rows_the_trigram_index_lacks_are_verified_within_the_bounds_and_warned_past_them()
--> TestResult {
+async fn rows_the_trigram_index_lacks_are_verified_before_paging() -> TestResult {
     let (directory, service) = fixture()?;
     let store = written_store(&directory, &service).await?;
     let request = params(json!({"pattern": "NEEDLE|TODO", "target": "file"}))?;
@@ -656,20 +598,6 @@ async fn rows_the_trigram_index_lacks_are_verified_within_the_bounds_and_warned_
     assert!(total > 4, "the long file splits into several rows: {total}");
     let result = service.search(&request, &complete)?;
     assert_eq!(located(&result), located(&scanned));
-    assert_eq!(preparing(&result), None, "the lacking rows were verified");
-
-    for bounds in [
-        bounds_with(|search| search.pattern_candidate_rows = 1),
-        bounds_with(|search| search.pattern_verified_size = ByteSize::from_bytes(64)),
-    ] {
-        let answer = store_answer(&store, &service, &request, bounds).await?;
-        let result = service.search(&request, &answer)?;
-        assert_eq!(preparing(&result), Some((0, total)), "{bounds:?}");
-        assert!(
-            result.results.is_empty(),
-            "the index holds no row, so nothing is verified: {result:?}"
-        );
-    }
 
     catch_up_trigrams(&store).await?;
     let caught_up = store_answer(&store, &service, &request, PatternBounds::default()).await?;
@@ -681,65 +609,6 @@ async fn rows_the_trigram_index_lacks_are_verified_within_the_bounds_and_warned_
     );
     let result = service.search(&request, &caught_up)?;
     assert_eq!(located(&result), located(&scanned));
-    assert_eq!(preparing(&result), None);
-    Ok(())
-}
-
-#[test]
-fn a_scan_past_the_verified_bytes_refuses_naming_the_bound() -> TestResult {
-    let (_directory, service) = fixture()?;
-    let bounds = bounds_with(|search| {
-        search.pattern_verified_size = ByteSize::from_bytes(1 << 20);
-    });
-    let within = service.search(
-        &params(json!({"pattern": "[0-9]{3}"}))?,
-        &StoreAnswer::identifier_only().with_pattern_bounds(bounds),
-    )?;
-    assert!(!within.results.is_empty(), "the fixture fits the bound");
-
-    let directory = tempfile::tempdir()?;
-    let line = format!("{}\n", "x".repeat(1_000));
-    fs::write(directory.path().join("big.txt"), line.repeat(1_100))?;
-    let service = service_over(directory.path())?;
-    let request = params(json!({"pattern": "y{3}"}))?;
-    let error = service
-        .search(
-            &request,
-            &StoreAnswer::identifier_only().with_pattern_bounds(bounds),
-        )
-        .expect_err("a scan past the bound refuses");
-    assert!(
-        error
-            .to_string()
-            .contains("more than 1048576 bytes to verify, the [search] pattern_verified_size"),
-        "{error}"
-    );
-    Ok(())
-}
-
-#[test]
-fn a_file_past_the_matches_bound_is_cut_and_warned_apart_from_the_result_bound() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    fs::write(directory.path().join("many.txt"), "x;\n".repeat(30))?;
-    fs::write(directory.path().join("once.txt"), "x;\n")?;
-    let service = service_over(directory.path())?;
-    let bounds = bounds_with(|search| search.pattern_matches_per_file = 20);
-    let request = params(json!({"pattern": "x;", "max_results": 10}))?;
-    let result = service.search(
-        &request,
-        &StoreAnswer::identifier_only().with_pattern_bounds(bounds),
-    )?;
-    assert_eq!(result.pagination.pages, 3, "20 cut matches and one whole");
-    assert_eq!(
-        result.warnings,
-        [ReadWarning::PatternMatchesTruncated {
-            matches_per_file: 20,
-            files: vec![rift_protocol::read::SourceUnitId(
-                "rift://source/project/many.txt".to_owned()
-            )],
-        }],
-        "the cut is its own warning, never results_truncated"
-    );
     Ok(())
 }
 
@@ -752,7 +621,7 @@ fn verification_retains_matches_from_every_file() -> TestResult {
     let include = TextFileInclusion::default().include().to_vec();
     let service = ReadService::build(
         directory.path(),
-        WorkspaceIndexLimits::new(10, 4_096, 8_192, 8, 2)?,
+        WorkspaceIndexLimits::new(10, 4_096, 8_192, 8)?,
         &SourceVisibility::default(),
         &TextFileInclusion::new(include, CHUNK_BYTES),
         HistoryConfiguration::default(),
@@ -971,6 +840,33 @@ fn skip_counts_the_selected_files_text_search_leaves_out() -> TestResult {
         symbol.hits.len(),
         1,
         "a skipped file's declaration still answers"
+    );
+    Ok(())
+}
+
+/// Every match in a file reaches a display page.
+#[test]
+fn every_pattern_match_reaches_a_page() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    fs::write(directory.path().join("many.txt"), "x;\n".repeat(1_005))?;
+    let service = service_over(directory.path())?;
+    let mut ranges = Vec::new();
+    for number in 1..=11 {
+        let request =
+            params(json!({"pattern": "x;", "target": "file", "max_results": 100, "page": number}))?;
+        let answer = service.search(&request, &StoreAnswer::identifier_only())?;
+        assert_eq!(answer.pagination.total, 1_005);
+        assert_eq!(answer.pagination.pages, 11);
+        ranges.extend(
+            answer
+                .results
+                .into_iter()
+                .map(|hit| hit.range.expect("match range").start),
+        );
+    }
+    assert_eq!(
+        ranges,
+        (0..1_005).map(|index| index * 3).collect::<Vec<_>>()
     );
     Ok(())
 }

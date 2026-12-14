@@ -987,11 +987,8 @@ fn extend_page_warnings(target: &mut Vec<ReadWarning>, warnings: Vec<Warning>) {
         }
         let warning = ReadWarning::GlobalPageWarning {
             warning_code: match warning.code {
-                WarningCode::QueryNarrowed => GlobalPageWarningCode::QueryNarrowed,
-                WarningCode::SourceTruncated => GlobalPageWarningCode::SourceTruncated,
                 WarningCode::PublicationChanged => GlobalPageWarningCode::PublicationChanged,
                 WarningCode::FeatureUnavailable => GlobalPageWarningCode::FeatureUnavailable,
-                WarningCode::ResultTruncated => GlobalPageWarningCode::ResultTruncated,
                 WarningCode::RequirementUnsatisfied | WarningCode::Unknown => {
                     GlobalPageWarningCode::Unknown
                 }
@@ -2261,24 +2258,12 @@ mod tests {
 
         let codes = [
             (
-                WarningCode::QueryNarrowed,
-                GlobalPageWarningCode::QueryNarrowed,
-            ),
-            (
-                WarningCode::SourceTruncated,
-                GlobalPageWarningCode::SourceTruncated,
-            ),
-            (
                 WarningCode::PublicationChanged,
                 GlobalPageWarningCode::PublicationChanged,
             ),
             (
                 WarningCode::FeatureUnavailable,
                 GlobalPageWarningCode::FeatureUnavailable,
-            ),
-            (
-                WarningCode::ResultTruncated,
-                GlobalPageWarningCode::ResultTruncated,
             ),
             (
                 WarningCode::RequirementUnsatisfied,
@@ -2796,7 +2781,7 @@ mod tests {
                 publication: None,
                 matches: vec![matched(4), matched(14)],
                 warnings: vec![ReadWarning::GlobalPageWarning {
-                    warning_code: rift_protocol::read::GlobalPageWarningCode::ResultTruncated,
+                    warning_code: rift_protocol::read::GlobalPageWarningCode::PublicationChanged,
                     detail: None,
                 }],
             };

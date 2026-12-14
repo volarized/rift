@@ -800,7 +800,7 @@ path = "src/lib.rs"
         let error = WorkspaceIndex::at_revision_with_selection(
             &repository,
             &head,
-            WorkspaceIndexLimits::new(2, 1024, 4096, 8, 5).expect("bounded sources"),
+            WorkspaceIndexLimits::new(2, 1024, 4096, 8).expect("bounded sources"),
             &SourceVisibility::default(),
             &rift_core::TextFileInclusion::default(),
             &rift_core::LanguageFileSelections::default(),
@@ -1020,7 +1020,7 @@ path = "src/lib.rs"
         let directory = committed_workspace();
         fs::write(directory.path().join("extra.rs"), "pub fn extra() {}\n").expect("source");
         commit_all(directory.path(), "second source file");
-        let one_file = WorkspaceIndexLimits::new(1, 1_000, 2_000, 4, 5).expect("limits");
+        let one_file = WorkspaceIndexLimits::new(1, 1_000, 2_000, 4).expect("limits");
         let count_error = revision_index(directory.path(), one_file, &SourceVisibility::default())
             .expect_err("two committed sources must refuse a one-file bound");
         assert_eq!(
@@ -1035,7 +1035,7 @@ path = "src/lib.rs"
         )
         .expect("source");
         commit_all(directory.path(), "deeply nested source");
-        let shallow = WorkspaceIndexLimits::new(5, 1_000, 4_000, 1, 5).expect("limits");
+        let shallow = WorkspaceIndexLimits::new(5, 1_000, 4_000, 1).expect("limits");
         let depth_error = revision_index(directory.path(), shallow, &SourceVisibility::default())
             .expect_err("deep/nest/lowest.rs must refuse a one-level depth bound");
         assert_eq!(depth_error.slug(), errors::index::workspace_too_deep::SLUG);
@@ -1044,7 +1044,7 @@ path = "src/lib.rs"
     #[test]
     fn test_at_revision_skips_oversized_blob_without_hiding_valid_text() {
         let directory = committed_workspace();
-        let tight = WorkspaceIndexLimits::new(5, 8, 2_000, 4, 5).expect("limits");
+        let tight = WorkspaceIndexLimits::new(5, 8, 2_000, 4).expect("limits");
         let index = revision_index(directory.path(), tight, &SourceVisibility::default())
             .expect("oversized blob must not hide valid revision text");
         assert!(

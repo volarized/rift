@@ -3940,10 +3940,8 @@ fn canonical_read_render_keeps_missing_and_unavailable_distinct() {
 }
 
 fn pattern_preparation(prepared: u64, total: u64) -> ReadWarning {
-    ReadWarning::PatternIndexPreparing {
-        prepared,
-        total,
-        detail: "rows of file text are still entering the trigram index".to_owned(),
+    ReadWarning::LexicalRankingUnavailable {
+        detail: format!("{prepared} of {total} file rows indexed"),
     }
 }
 

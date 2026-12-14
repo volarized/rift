@@ -172,11 +172,9 @@ pub(crate) struct FixtureOptions {
     pub(crate) page_limit_max: u64,
     /// The `dependency_entries_max` the capabilities advertise.
     pub(crate) dependency_entries_max: u64,
-    /// Whether the precise search page stops at the response body bound: it answers its
-    /// declarations with a `result_truncated` warning.
-    pub(crate) stopped_at_body_bound: bool,
-    /// Whether precise search answers carry the incomplete-query warning.
-    pub(crate) query_narrowed: bool,
+    /// Whether the precise search page stops after a publication change: it answers its
+    /// declarations with a `publication_changed` warning.
+    pub(crate) publication_changed: bool,
     /// The features the capabilities leave out of `supported_features`. Without both
     /// documentation features they carry no `documentation_revision` either.
     pub(crate) withheld_features: &'static [&'static str],
@@ -197,8 +195,7 @@ impl Default for FixtureOptions {
             hold: None,
             page_limit_max: PAGE_LIMIT_ADVERTISED,
             dependency_entries_max: DEPENDENCY_ENTRIES_ADVERTISED,
-            stopped_at_body_bound: false,
-            query_narrowed: true,
+            publication_changed: false,
             withheld_features: &[],
             edges: EdgeFixture::Unavailable,
             edge_ids_max: 16,
@@ -414,12 +411,7 @@ async fn global_handler(
     }
     if path.ends_with("/search") {
         state.hold_read().await;
-        let mut page = search_page(
-            options.symbol,
-            &body,
-            options.stopped_at_body_bound,
-            options.query_narrowed,
-        );
+        let mut page = search_page(options.symbol, &body, options.publication_changed);
         page = numbered_result(page, "items", page_number, max_results);
         return state.response(page);
     }
@@ -1036,17 +1028,12 @@ fn runtime_syntax_fixture(request: &Value) -> Value {
 }
 
 /// The search page for `request`: in the precise phase, each collected declaration one of
-/// its identifiers matches, at the best class any of them reaches, with a `query_narrowed`
-/// page warning; the broad phase answers no further declaration unless the query is
+/// its identifiers matches, at the best class any of them reaches. The broad phase
+/// answers no further declaration unless the query is
 /// [`BROAD_BODY_MATCH_QUERY`]. That query answers every declaration as a body match in
-/// source order. [`BODY_MATCH_QUERY`] answers `beacon` as a body match. A page stopped
-/// at the response body bound adds `result_truncated`.
-fn search_page(
-    fixture: SymbolFixture,
-    request: &Value,
-    stopped_at_body_bound: bool,
-    query_narrowed: bool,
-) -> Value {
+/// source order. [`BODY_MATCH_QUERY`] answers `beacon` as a body match. A publication
+/// change adds `publication_changed`.
+fn search_page(fixture: SymbolFixture, request: &Value, publication_changed: bool) -> Value {
     if request
         .pointer("/context/packages")
         .and_then(Value::as_array)
@@ -1093,20 +1080,13 @@ fn search_page(
             canonical_search_hit(fixture, declaration, with_source, field)
         })
         .collect();
-    let narrowed = json!({
-        "code": "query_narrowed",
-        "detail": "query exceeded the active term bound"
-    });
     let mut warnings = Vec::new();
-    if query_narrowed {
-        warnings.push(narrowed);
-    }
-    if !stopped_at_body_bound {
+    if !publication_changed {
         return page(&items, &json!(warnings));
     }
     let truncated = json!({
-        "code": "result_truncated",
-        "detail": "the page stopped at response_body_bytes_max"
+        "code": "publication_changed",
+        "detail": "the publication changed during the read"
     });
     warnings.push(truncated);
     page(&items, &json!(warnings))
