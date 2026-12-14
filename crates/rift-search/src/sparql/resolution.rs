@@ -8,10 +8,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use super::dataset::candidate_iri;
 use oxrdf::dataset::CanonicalizationAlgorithm;
 use oxrdf::{Graph, GraphName, NamedNode, Triple};
 use rift_protocol::occurrence::OccurrenceCandidate;
-use rift_protocol::read::SymbolFqdn;
 use rift_protocol::symbol_read::SymbolUnavailableReason;
 use spargebra::Query;
 
@@ -20,7 +20,7 @@ use super::query::GraphQuery;
 
 type Row = Vec<Option<GraphTerm>>;
 /// The candidate kept per shared IRI; `None` where the resolver facts admit none.
-type Picks<'a> = BTreeMap<&'a SymbolFqdn, Option<&'a OccurrenceCandidate>>;
+type Picks<'a> = BTreeMap<String, Option<&'a OccurrenceCandidate>>;
 
 /// Every viable resolution of one dataset, and the graphs each evaluates over.
 pub(super) struct Resolutions<'a> {
@@ -38,10 +38,10 @@ impl<'a> Resolutions<'a> {
         choices: &'a BTreeMap<BTreeSet<OccurrenceCandidate>, NamedNode>,
         resolutions_max: usize,
     ) -> Result<Self, SymbolUnavailableReason> {
-        let mut shared = BTreeMap::<&SymbolFqdn, BTreeSet<&OccurrenceCandidate>>::new();
+        let mut shared = BTreeMap::<String, BTreeSet<&OccurrenceCandidate>>::new();
         for candidate in choices.keys().flatten() {
             shared
-                .entry(&candidate.owner)
+                .entry(candidate_iri(candidate))
                 .or_default()
                 .insert(candidate);
         }
@@ -59,7 +59,7 @@ impl<'a> Resolutions<'a> {
         }
         let mut worlds = vec![BTreeMap::new()];
         for (name, values) in facts {
-            worlds = extended(&worlds, name, &values, resolutions_max)?;
+            worlds = extended(&worlds, &name, &values, resolutions_max)?;
         }
         let mut viable = BTreeMap::<Vec<&NamedNode>, Picks<'a>>::new();
         for world in &worlds {
@@ -78,7 +78,7 @@ impl<'a> Resolutions<'a> {
                 } else {
                     admitted
                 };
-                picks = extended(&picks, *symbol, &admitted, resolutions_max)?;
+                picks = extended(&picks, symbol, &admitted, resolutions_max)?;
             }
             for picks in picks {
                 let held = choices.iter().filter(|(set, _)| holds(set, &picks));
@@ -199,9 +199,9 @@ impl<'a> Resolutions<'a> {
             let (picks, _) = &self.viable[*resolution];
             picks
                 .iter()
-                .filter_map(|(symbol, pick)| Some((*symbol, (*pick)?)))
+                .filter_map(|(symbol, pick)| Some((symbol, (*pick)?)))
         };
-        let named = |symbol: &SymbolFqdn| {
+        let named = |symbol: &String| {
             row.iter()
                 .any(|term| matches!(term, Some(GraphTerm::Iri(iri)) if iri == symbol.as_str()))
         };
@@ -225,9 +225,9 @@ impl<'a> Resolutions<'a> {
 }
 
 /// Every map in `partial`, once per value of `key`.
-fn extended<K: Copy + Ord, V: Copy>(
+fn extended<K: Clone + Ord, V: Copy>(
     partial: &[BTreeMap<K, V>],
-    key: K,
+    key: &K,
     values: &[V],
     most: usize,
 ) -> Result<Vec<BTreeMap<K, V>>, SymbolUnavailableReason> {
@@ -239,7 +239,7 @@ fn extended<K: Copy + Ord, V: Copy>(
         .flat_map(|held| {
             values.iter().map(move |value| {
                 let mut next = held.clone();
-                next.insert(key, *value);
+                next.insert(key.clone(), *value);
                 next
             })
         })
@@ -250,7 +250,7 @@ fn extended<K: Copy + Ord, V: Copy>(
 fn holds(set: &BTreeSet<OccurrenceCandidate>, picks: &Picks<'_>) -> bool {
     set.iter().all(|candidate| {
         picks
-            .get(&candidate.owner)
+            .get(&candidate_iri(candidate))
             .is_none_or(|pick| *pick == Some(candidate))
     })
 }

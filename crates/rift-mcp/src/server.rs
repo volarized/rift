@@ -7646,7 +7646,7 @@ done
         assert_eq!(structured["answer"]["result"], "bindings");
         assert_eq!(
             structured["answer"]["bindings"],
-            json!([{"symbol": {"type":"iri", "value":id}}])
+            json!([{"symbol": {"type":"iri", "value":symbol_request(&id)?["fqdn"]}}])
         );
 
         let source_uri = source_uri.to_string();
@@ -7663,7 +7663,7 @@ done
         assert_eq!(uri, &source_uri);
         assert_eq!(text, "pub fn beacon() {}");
         let syntax = client.call_tool(CallToolRequestParams::new("search").with_arguments(arguments(&json!({
-            "query": format!("SELECT ?index ?kind ?source {{ ?element a :SyntaxElement; :of <{id}>; :index ?index; :kind ?kind; :source ?source }} ORDER BY ?index")
+            "query": format!("SELECT ?index ?kind ?source {{ ?element a :SyntaxElement; :of <{}>; :index ?index; :kind ?kind; :source ?source }} ORDER BY ?index", symbol_request(&id)?["fqdn"].as_str().ok_or("public address")?)
         }))?)).await?;
         let structured = syntax
             .structured_content
@@ -8485,7 +8485,12 @@ done
         });
         for query in [
             "SELECT ?s ?t { ?s :calls ?t }".to_owned(),
-            format!("SELECT ?usage {{ <{worker}> :usages ?usage }}"),
+            format!(
+                "SELECT ?usage {{ <{}> :usages ?usage }}",
+                symbol_request(&worker)?["fqdn"]
+                    .as_str()
+                    .ok_or("public address")?
+            ),
         ] {
             let result = server
                 .graph_query(QueryParams {
@@ -12120,7 +12125,7 @@ done
             .scope(
                 RequestDeadline::starting(Duration::from_secs(1)),
                 server.graph_query(serde_json::from_value(json!({
-                    "query": format!("SELECT ?name {{ <{beacon}> :name ?name }}")
+                    "query": format!("SELECT ?name {{ <{}> :name ?name }}", symbol_request(&beacon)?["fqdn"].as_str().ok_or("public address")?)
                 }))?),
             )
             .await?

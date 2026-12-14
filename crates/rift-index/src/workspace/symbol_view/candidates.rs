@@ -44,7 +44,91 @@ impl WorkspaceIndex {
                 .semantic_language_complete(&address.language());
         let graph = self.normalized_graph();
         let positions = self.candidate_reads.positions(graph, address)?;
-        catalog(graph, request, &positions, complete, &self.files)
+        let catalog = catalog(graph, request, &positions, complete, &self.files)?;
+        let mut rows = catalog.contributions().cloned().collect::<Vec<_>>();
+        for row in self.file_module_contributions(address)? {
+            if selects_coordinates(request, &row.source().uri)
+                && request
+                    .binding
+                    .as_ref()
+                    .is_none_or(|selected| selected == row.identity().binding())
+                && !rows
+                    .iter()
+                    .any(|held| held.identity().owner() == row.identity().owner())
+            {
+                rows.push(row);
+            }
+        }
+        Ok(SymbolCandidateCatalog::new(rows, catalog.is_complete()))
+    }
+
+    /// Reads the finite file spellings of an ECMAScript module without walking other files.
+    fn file_module_contributions(
+        &self,
+        address: &rift_protocol::identity::SymbolAddress,
+    ) -> Result<Vec<CandidateContribution>, RiftError> {
+        use rift_syntax::{EcmaScriptExtension as Ext, ShippedLanguage};
+        let language = address.language();
+        if !address.path().declarations().is_empty()
+            || ![ShippedLanguage::JavaScript, ShippedLanguage::TypeScript]
+                .iter()
+                .any(|shipped| shipped.language() == language)
+        {
+            return Ok(Vec::new());
+        }
+        let module = address.path().specifier();
+        let origin = rift_core::ContributionOrigin::new(
+            Some(SourceLocation::Project { package: None }),
+            rift_protocol::read::SourceKind::Authored,
+        )?;
+        let mut rows = Vec::new();
+        for extension in [
+            Ext::Dmts,
+            Ext::Dcts,
+            Ext::Dts,
+            Ext::Mts,
+            Ext::Cts,
+            Ext::Tsx,
+            Ext::Ts,
+            Ext::Jsx,
+            Ext::Mjs,
+            Ext::Cjs,
+            Ext::Js,
+        ] {
+            let path = format!("{module}{}", extension.as_str());
+            let Some(file) = self.files.get(path.as_str()) else {
+                continue;
+            };
+            if file.syntax().language().name != language.name {
+                continue;
+            }
+            let owner = SymbolFqdn::new(
+                rift_protocol::identity::SymbolNamespace::Local,
+                file.syntax().language(),
+                &rift_protocol::identity::SymbolPath::file(&path, Vec::new()),
+            )?;
+            let source = SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path))
+                .range(TextRange {
+                    start: 0,
+                    end: file.source().len() as u64,
+                })
+                .build()?;
+            let facts = rift_core::PortableSymbolFacts::new(
+                file.syntax().language().clone(),
+                &module,
+                &module,
+                rift_protocol::read::ExactKind("module".into()),
+            )
+            .kinds(vec![rift_protocol::read::SymbolKind::Module]);
+            rows.push(CandidateContribution::new(
+                module_identity(&owner)?,
+                address.clone(),
+                source,
+                &facts,
+                &origin,
+            ));
+        }
+        Ok(rows)
     }
 
     /// Candidates of every symbol in `language`, the targets a static use can reach.

@@ -26,7 +26,7 @@ use crate::output::text::{INDENT_UNIT, OutputOverflow, TextError, TextWriter};
 
 #[derive(serde::Serialize)]
 struct SyntaxFixture {
-    fqdn: SymbolFqdn,
+    fqdn: rift_protocol::identity::SymbolAddress,
     declarations: Vec<rift_protocol::contributions_read::ContributionDeclaration>,
     pagination: Pagination,
     revision: Revision,
@@ -76,7 +76,8 @@ fn syntax_fixture() -> SyntaxFixture {
         })
         .expect("selected source syntax");
     SyntaxFixture {
-        fqdn: SymbolFqdn::parse("rift://symbol/local/~/rust/app/config#Config").expect("symbol"),
+        fqdn: rift_protocol::identity::SymbolAddress::parse("rift://symbol/rust/app/config#Config")
+            .expect("symbol address"),
         declarations: vec![declaration],
         pagination: Pagination::new(1, 10, 1),
         revision: tree_revision(),
@@ -3177,6 +3178,12 @@ fn syntax_query(page: &SyntaxFixture) -> super::QueryOutput {
     let limits = GraphLimits::default();
     let mut dataset = GraphDataset::builder(limits);
     let revision = RevisionIri::parse(&page.revision.to_string()).expect("syntax revision");
+    let owner = SymbolFqdn::new(
+        rift_protocol::identity::SymbolNamespace::Local,
+        &page.fqdn.language(),
+        &page.fqdn.path(),
+    )
+    .expect("fixture owner");
     let count = page
         .declarations
         .iter()
@@ -3188,7 +3195,7 @@ fn syntax_query(page: &SyntaxFixture) -> super::QueryOutput {
         .flat_map(|declaration| &declaration.syntax)
     {
         dataset
-            .insert_declared_syntax_element(&page.fqdn, &revision, element, true)
+            .insert_declared_syntax_element(&owner, &revision, element, true)
             .expect("syntax facts");
     }
     let query = GraphQuery::parse(
@@ -3224,13 +3231,8 @@ fn source_symbols(page: &SyntaxFixture) -> rift_protocol::mcp_symbol::SymbolsRes
         identity::{SourceAddress, SourceNamespace, SourceTarget},
         symbol_read::{CandidateSymbol, SymbolCandidate, SymbolCandidatesResult, SymbolSource},
     };
-    let logical = symbol(Some(page.fqdn.as_str()), "load_config");
-    let fqdn = rift_analysis::PackageAnalyzer::symbol_address(
-        &page.fqdn.namespace().with_registry(None).expect("owner"),
-        &page.fqdn.language(),
-        &page.fqdn.path(),
-    )
-    .expect("public address");
+    let logical = symbol(None, "load_config");
+    let fqdn = page.fqdn.clone();
     let sources = page.declarations.iter().map(|declaration| SymbolSource {
         uri: SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(declaration.span.unit.project_path().expect("fixture file")))
             .range(declaration.span.range.clone()).build().expect("source address"),
@@ -3501,7 +3503,10 @@ fn identities_are_written_whole_and_hashes_are_cut() {
         "{symbols}"
     );
     let mut answer = syntax_fixture();
-    answer.fqdn = SymbolFqdn::parse(symbol_fqdn).expect("canonical symbol FQDN");
+    answer.fqdn = rift_protocol::identity::SymbolAddress::parse(
+        "rift://symbol/rust/rift_server/read#ReadService/read_source",
+    )
+    .expect("symbol address");
     let contributions = rendered(&source_symbols(&answer));
     assert!(
         contributions.lines().next().is_some_and(

@@ -417,13 +417,12 @@ async fn absent_request(
     language: &str,
     revision: Option<&str>,
 ) -> TestResult<Value> {
-    use rift_protocol::identity::SymbolFqdn;
+    use rift_protocol::identity::SymbolAddress;
     let anchor = workspace_client::captured_seed(client, "beacon_one", "lib.rs").await?;
-    let anchor = SymbolFqdn::parse(&anchor)?;
+    let anchor = SymbolAddress::parse(&anchor)?;
     let mut declarations = anchor.path().declarations().to_vec();
     name.clone_into(declarations.last_mut().ok_or("observed declaration name")?);
-    let missing = SymbolFqdn::new(
-        anchor.namespace().with_registry(None)?,
+    let missing = SymbolAddress::new(
         &rift_protocol::read::Language::from_identity_segment(language)?,
         &anchor.path().with_declarations(declarations),
     )?;
@@ -1225,7 +1224,7 @@ async fn a_runtime_walk_with_captured_sources_matches_the_served_schema() -> Tes
     assert_eq!(rows.len(), 1, "{structured}");
     assert_eq!(
         workspace_client::query::iri(&rows[0], "symbol")?,
-        "rift://symbol/stdlib/cpython/~/python/builtins#len",
+        "rift://symbol/python/builtins#len",
         "{structured}"
     );
     assert!(structured.get("warnings").is_none(), "{structured}");

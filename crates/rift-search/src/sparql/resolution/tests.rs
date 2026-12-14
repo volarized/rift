@@ -10,19 +10,25 @@ use super::super::{
     SymbolRelation,
 };
 
-const PARSER: &str = "rift://symbol/local/~/java/com/acme/util#Parser";
-const PARSE: &str = "rift://symbol/local/~/java/com/acme/util#Parser/parse";
-const READER: &str = "rift://symbol/local/~/java/com/acme/reader#Main";
-const WRITER: &str = "rift://symbol/local/~/java/com/acme/writer#Main";
-const DECODE: &str = "rift://symbol/local/~/java/com/acme/codec#decode";
-const ENCODE: &str = "rift://symbol/local/~/java/com/acme/codec#encode";
+const PARSER: &str = "rift://symbol/java/com/acme/util#Parser";
+const PARSE: &str = "rift://symbol/java/com/acme/util#Parser/parse";
+const READER: &str = "rift://symbol/java/com/acme/reader#Main";
+const WRITER: &str = "rift://symbol/java/com/acme/writer#Main";
+const DECODE: &str = "rift://symbol/java/com/acme/codec#decode";
+const ENCODE: &str = "rift://symbol/java/com/acme/codec#encode";
 
 type Outcome = Result<GraphAnswer, SymbolUnavailableReason>;
 /// The IRIs of one row and the modules it holds under.
 type Observed = (Vec<String>, Vec<String>);
 
 fn symbol(id: &str) -> SymbolFqdn {
-    SymbolFqdn::parse(id).expect("canonical symbol FQDN")
+    let address = rift_protocol::identity::SymbolAddress::parse(id).expect("symbol address");
+    SymbolFqdn::new(
+        rift_protocol::identity::SymbolNamespace::Local,
+        &address.language(),
+        &address.path(),
+    )
+    .expect("internal fixture identity")
 }
 
 /// The candidate of `id` that `module` compiles, told apart by `member` inside one module.
@@ -273,5 +279,54 @@ fn test_resolutions_past_the_bound_refuse_the_read() -> Result<(), RiftError> {
     let configured = GraphLimits::default().with_resolutions_max(128);
     let dataset = shared(7, &["reader"], &["0", "1"], configured)?;
     assert_eq!(rows(&dataset, text)?, [row(&[DECODE], &[])]);
+    Ok(())
+}
+
+#[test]
+fn candidate_metadata_of_distinct_owners_shares_one_public_iri() -> Result<(), RiftError> {
+    let mut graph = GraphDataset::builder(GraphLimits::default());
+    let java = Language {
+        name: "java".into(),
+        dialect: None,
+    };
+    for (owner, module, kind) in [
+        ("local", "reader", "class"),
+        ("local:docs", "writer", "interface"),
+    ] {
+        let mut candidate = choice(PARSER, module, "Parser");
+        candidate.owner = SymbolFqdn::parse(&format!(
+            "rift://symbol/{owner}/~/java/com/acme/util#Parser"
+        ))?;
+        graph.insert_under(BTreeSet::from([candidate.clone()]), |graph| {
+            graph.insert(GraphFact::Symbol {
+                symbol: &candidate.owner,
+                kind,
+                language: &java,
+            })
+        })?;
+    }
+    let graph = graph.build();
+    let query = format!("SELECT ?kind {{ <{PARSER}> :kind ?kind }} ORDER BY ?kind");
+    let Ok(GraphAnswer::Solutions(table)) = outcome(&graph, &query)? else {
+        panic!("candidate metadata answers rows");
+    };
+    assert_eq!(table.rows.len(), 2);
+    assert_eq!(table.candidates.len(), 2);
+    for (row, module) in table.rows.iter().zip(["reader", "writer"]) {
+        let position = table
+            .rows
+            .iter()
+            .position(|selected| selected == row)
+            .expect("row position");
+        assert_eq!(
+            table.candidates[&position]
+                .iter()
+                .map(|candidate| candidate.binding.facts()["module"].as_str())
+                .collect::<Vec<_>>(),
+            [module]
+        );
+    }
+    let query = format!("ASK {{ <{PARSER}> :kind 'class'; :kind 'interface' }}");
+    assert_eq!(outcome(&graph, &query)?, Ok(GraphAnswer::Boolean(false)));
     Ok(())
 }

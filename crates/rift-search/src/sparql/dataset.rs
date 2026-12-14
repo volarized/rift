@@ -388,13 +388,15 @@ impl GraphDatasetBuilder {
     /// Moves the facts written under candidates that are each alone at their symbol into the
     /// default graph: no choice changes them.
     fn settle_sole_candidates(&mut self) {
-        let mut held = BTreeMap::<&SymbolFqdn, BTreeSet<&OccurrenceCandidate>>::new();
+        let mut held = BTreeMap::<String, BTreeSet<&OccurrenceCandidate>>::new();
         for candidate in self.choices.keys().flatten() {
-            held.entry(&candidate.owner).or_default().insert(candidate);
+            held.entry(candidate_iri(candidate))
+                .or_default()
+                .insert(candidate);
         }
         let sole = |set: &BTreeSet<OccurrenceCandidate>| {
             set.iter()
-                .all(|candidate| held[&candidate.owner].len() == 1)
+                .all(|candidate| held[&candidate_iri(candidate)].len() == 1)
         };
         let settled = self.choices.keys().filter(|set| sole(set)).cloned();
         for set in settled.collect::<Vec<_>>() {
@@ -709,7 +711,7 @@ impl TripleWriter {
     }
 
     fn symbol(&mut self, symbol: &SymbolFqdn) -> Result<NamedNode, RiftError> {
-        let iri = identity_iri(symbol.as_str(), SYMBOL_PREFIX)?;
+        let iri = identity_iri(&symbol_iri(symbol)?, SYMBOL_PREFIX)?;
         Ok(self.typed(iri, VocabularyClass::Symbol))
     }
 
@@ -863,4 +865,18 @@ fn identity_iri(value: &str, prefix: &str) -> Result<NamedNode, RiftError> {
             .expected(format!("{prefix}..."))
             .fail(),
     }
+}
+
+/// The public symbol IRI, or the internal key of a document without a public address.
+pub(super) fn symbol_iri(symbol: &SymbolFqdn) -> Result<String, RiftError> {
+    if rift_analysis::PackageAnalyzer::has_public_address(symbol) {
+        Ok(rift_analysis::PackageAnalyzer::owner_address(symbol)?.to_string())
+    } else {
+        Ok(symbol.to_string())
+    }
+}
+
+/// Choice graph owners have already passed symbol IRI admission when their facts were written.
+pub(super) fn candidate_iri(candidate: &OccurrenceCandidate) -> String {
+    symbol_iri(&candidate.owner).expect("choice graph owners have admitted symbol IRIs")
 }

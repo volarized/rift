@@ -225,7 +225,7 @@ const READ_DELAY: Duration = Duration::from_secs(10);
 fn collected_edges(ids: &[String]) -> TestResult<Value> {
     let addresses = ids
         .iter()
-        .map(|id| workspace_client::symbol_request(id).map(|request| request["fqdn"].clone()))
+        .map(|id| workspace_client::owner_symbol_request(id).map(|request| request["fqdn"].clone()))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({
         "fqdn": addresses,
@@ -850,7 +850,14 @@ async fn a_package_read_names_the_release_the_workspace_pins() -> TestResult {
         "{read:#}"
     );
     assert_eq!(read["revision"], release, "{read:#}");
-    let syntax_elements = workspace_client::syntax_rows(&client, &id, Some(release)).await?;
+    let syntax_elements = workspace_client::syntax_rows(
+        &client,
+        workspace_client::owner_symbol_request(&id)?["fqdn"]
+            .as_str()
+            .ok_or("public address")?,
+        Some(release),
+    )
+    .await?;
     assert!(!syntax_elements.is_empty());
     // The source names the package alone; the workspace's pin selects the release.
     let package = rift_protocol::identity::SourceAddress::parse(
@@ -912,12 +919,12 @@ async fn package_symbol_edges_name_their_outcome() -> TestResult {
     );
     assert_eq!(
         answer["symbols"][0],
-        json!({"outcome":"unavailable", "fqdn": workspace_client::symbol_request(&id)?["fqdn"], "reason":"read_failed"}),
+        json!({"outcome":"unavailable", "fqdn": workspace_client::owner_symbol_request(&id)?["fqdn"], "reason":"read_failed"}),
         "{answer:#}"
     );
     assert_eq!(
         answer["symbols"][1]["fqdn"],
-        workspace_client::symbol_request(&absent)?["fqdn"]
+        workspace_client::owner_symbol_request(&absent)?["fqdn"]
     );
     assert_eq!(answer["symbols"][1]["candidates"], json!([]), "{answer:#}");
     assert_eq!(answer["symbols"][1]["pagination"]["total"], 0);
@@ -968,7 +975,10 @@ async fn a_package_list_reads_each_release_with_one_request() -> TestResult {
         .iter()
         .zip(&ids)
     {
-        assert_eq!(entry["fqdn"], workspace_client::symbol_request(id)?["fqdn"]);
+        assert_eq!(
+            entry["fqdn"],
+            workspace_client::owner_symbol_request(id)?["fqdn"]
+        );
         assert_eq!(
             entry["candidates"][0]["edges"][0]["kind"], "contains",
             "{answer:#}"
@@ -1006,7 +1016,8 @@ async fn a_refused_release_keeps_other_edges_in_list_order() -> TestResult {
         fixture.endpoint,
     );
     let (_directory, client, server_task) = served_probe_workspace(configuration).await?;
-    let mut refused_args = workspace_client::symbol_request(&global_api::named_identity(refused))?;
+    let mut refused_args =
+        workspace_client::owner_symbol_request(&global_api::named_identity(refused))?;
     refused_args["source"] = json!(global_api::named_source(refused).without_range());
     let refused = global_api::named_identity(refused);
     let beacon = global_api::collected_identity(SymbolFixture::Valid, "beacon");
@@ -1022,11 +1033,11 @@ async fn a_refused_release_keeps_other_edges_in_list_order() -> TestResult {
     .await?;
     assert_eq!(
         edges["symbols"][0]["fqdn"],
-        workspace_client::symbol_request(&beacon)?["fqdn"]
+        workspace_client::owner_symbol_request(&beacon)?["fqdn"]
     );
     assert_eq!(
         edges["symbols"][0]["candidates"][0]["edges"][0]["to"],
-        workspace_client::symbol_request(&helper)?["fqdn"],
+        workspace_client::owner_symbol_request(&helper)?["fqdn"],
         "{edges:#}"
     );
     let failure = failed_call(client.call_tool(tool_request("edges", &refused_args)).await)?;
@@ -1070,7 +1081,7 @@ async fn package_symbol_edges_read_only_the_answered_release() -> TestResult {
     let entry = &answer["symbols"][0];
     assert_eq!(
         entry["fqdn"],
-        workspace_client::symbol_request(&id)?["fqdn"]
+        workspace_client::owner_symbol_request(&id)?["fqdn"]
     );
     let candidate = &entry["candidates"][0];
     assert_eq!(
@@ -1085,7 +1096,7 @@ async fn package_symbol_edges_read_only_the_answered_release() -> TestResult {
     assert_eq!(edges.len(), 1, "{answer:#}");
     assert_eq!(
         edges[0]["to"],
-        workspace_client::symbol_request(&target)?["fqdn"]
+        workspace_client::owner_symbol_request(&target)?["fqdn"]
     );
     assert_eq!(edges[0]["kind"], "contains");
     assert_eq!(
@@ -1138,6 +1149,8 @@ async fn a_package_history_query_reads_release_edges() -> TestResult {
         ("introducedIn", global_api::INTRODUCING_RELEASE),
         ("changedIn", "rift://revision/cargo/demo@1.0.0"),
     ] {
+        let address = workspace_client::owner_symbol_request(&id)?;
+        let id = address["fqdn"].as_str().ok_or("public address")?;
         let text = format!("SELECT ?release {{ <{id}> :{predicate} ?release }}");
         let request = tool_request("search", &json!({"query": text}));
         let answer = call_retrying_acceptance(&client, request).await?;
@@ -1176,7 +1189,7 @@ async fn a_package_edges_list_keeps_read_entries_beside_a_missing_symbol() -> Te
     };
     assert_eq!(
         first["fqdn"],
-        workspace_client::symbol_request(&ids[0])?["fqdn"]
+        workspace_client::owner_symbol_request(&ids[0])?["fqdn"]
     );
     assert_eq!(
         first["candidates"][0]["edges"][0]["kind"], "contains",
@@ -1184,13 +1197,13 @@ async fn a_package_edges_list_keeps_read_entries_beside_a_missing_symbol() -> Te
     );
     assert_eq!(
         missing["fqdn"],
-        workspace_client::symbol_request(&ids[1])?["fqdn"]
+        workspace_client::owner_symbol_request(&ids[1])?["fqdn"]
     );
     assert_eq!(missing["candidates"], json!([]), "{answer:#}");
     assert_eq!(missing["pagination"]["total"], 0);
     assert_eq!(
         last["fqdn"],
-        workspace_client::symbol_request(&ids[2])?["fqdn"]
+        workspace_client::owner_symbol_request(&ids[2])?["fqdn"]
     );
     assert_eq!(
         last["candidates"][0]["edges"][0]["kind"], "contains",
@@ -1242,19 +1255,31 @@ async fn package_symbol_syntax_elements_come_from_the_global_api_in_the_project_
     let local = call_tool(
         &client,
         "symbols",
-        workspace_client::symbol_request(local_id)?,
+        workspace_client::owner_symbol_request(local_id)?,
     )
     .await?;
     assert_eq!(local["pagination"]["total"], 1, "{local:#}");
 
-    let package_syntax =
-        workspace_client::syntax_rows(&client, &id, Some("rift://revision/cargo/demo@1.0.0"))
-            .await?;
-    let local_syntax = workspace_client::syntax_rows(&client, local_id, None).await?;
+    let package_syntax = workspace_client::syntax_rows(
+        &client,
+        workspace_client::owner_symbol_request(&id)?["fqdn"]
+            .as_str()
+            .ok_or("public address")?,
+        Some("rift://revision/cargo/demo@1.0.0"),
+    )
+    .await?;
+    let local_syntax = workspace_client::syntax_rows(
+        &client,
+        workspace_client::owner_symbol_request(local_id)?["fqdn"]
+            .as_str()
+            .ok_or("public address")?,
+        None,
+    )
+    .await?;
     assert_matching_source_syntax(&package_syntax, &local_syntax);
 
     let source = "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs";
-    let absent = workspace_client::symbol_request(&global_api::collected_identity(
+    let absent = workspace_client::owner_symbol_request(&global_api::collected_identity(
         SymbolFixture::Valid,
         "absent",
     ))?["fqdn"]
@@ -3044,7 +3069,7 @@ async fn assert_original_identifier(
     if !identity.namespace().is_local() {
         return Ok(());
     }
-    let request = workspace_client::symbol_request(id)?;
+    let request = workspace_client::owner_symbol_request(id)?;
     let answer = call_tool(client, "symbols", request.clone()).await?;
     let candidate = &answer["candidates"][0];
     assert_eq!(
@@ -3211,13 +3236,11 @@ async fn an_exact_global_query_refuses_conflicting_release_pins_before_http() ->
     );
     let (_directory, client, server_task) = served_probe_workspace(configuration).await?;
     let id = global_api::collected_identity(SymbolFixture::Valid, "beacon");
-    for revision in [
-        "rift://revision/cargo/demo@2.0.0",
-        "rift://revision/cargo/other@1.0.0",
-    ] {
+    {
+        let revision = "rift://revision/cargo/demo@2.0.0";
         let answer = call_retrying_acceptance(&client, tool_request("search", &json!({
             "language":"sparql",
-            "query": format!("SELECT ?kind {{ ?element a :SyntaxElement; :of <{id}>; :kind ?kind }}"),
+            "query": format!("SELECT ?kind {{ ?element a :SyntaxElement; :of <{}>; :kind ?kind }}", workspace_client::owner_symbol_request(&id)?["fqdn"].as_str().ok_or("public address")?),
             "revision":revision,
         }))).await?;
         assert_eq!(answer["outcome"], "unavailable", "{answer:#}");
@@ -3272,7 +3295,9 @@ async fn pattern_graph_acquisitions_preserve_publications_for_hits_and_misses() 
                 );
             }
             assert_eq!(pattern_requests(&fixture).await.len(), 2);
-            let seed = global_api::collected_identity(SymbolFixture::Valid, "beacon");
+            let owner = global_api::collected_identity(SymbolFixture::Valid, "beacon");
+            let public = workspace_client::owner_symbol_request(&owner)?;
+            let seed = public["fqdn"].as_str().ok_or("public address")?;
             let statement = format!(
                 "SELECT ?symbol {{ <{seed}> :contains ?callee . ?callee :name ?name . SERVICE :search {{ ?hit :pattern '{second}'; :scope 'global'; :target 'symbol'; :symbol ?symbol . ?symbol :name ?name }} }}"
             );

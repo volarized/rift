@@ -97,6 +97,35 @@ impl RiftMcp {
         }))
     }
 
+    /// Reads candidate owners through the same complete release pages as `symbols`.
+    pub(in crate::server::candidates) async fn graph_release_candidates(
+        &self,
+        owner: &rift_protocol::identity::SymbolAddressNamespace,
+        source: &rift_protocol::identity::SourceAddress,
+        address: &rift_protocol::identity::SymbolAddress,
+        requested: Option<&rift_protocol::revision::Revision>,
+        deadline: crate::server::RequestDeadline,
+    ) -> Result<Vec<SymbolFqdn>, super::ToolFailure> {
+        let read = self
+            .release_read(
+                owner,
+                Some(source),
+                std::slice::from_ref(address),
+                requested,
+                deadline,
+            )
+            .await?;
+        let mut owners = Vec::new();
+        for (identity, first) in read.exact.fqdn.iter().zip(read.answer.value.symbols) {
+            let pages =
+                release_symbol_pages(&read.client, deadline, &read.exact, identity, first).await?;
+            if pages.iter().any(|page| matches!(page, ExactSymbolResult::Found { symbol, .. } if symbol.fqdn.as_ref() == Some(identity))) {
+                owners.push(identity.clone());
+            }
+        }
+        Ok(owners)
+    }
+
     async fn release_read(
         &self,
         owner: &rift_protocol::identity::SymbolAddressNamespace,

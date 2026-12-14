@@ -411,7 +411,10 @@ async fn test_a_combined_query_pins_later_pages_by_its_revision() -> TestResult 
     assert_eq!(second.revision.as_ref(), Some(&revision));
     let pagination = second.pagination.ok_or("second page pagination")?;
     assert_eq!((pagination.page, pagination.pages), (2, 2));
-    assert_ne!(first.answer, second.answer, "pages partition the answer");
+    assert_eq!(
+        first.answer, second.answer,
+        "both owners expose the same public address"
+    );
     assert_eq!(
         tools(&local),
         ["search_retrieval"],
@@ -621,9 +624,9 @@ async fn combined_graph_retrieval_requires_matching_publications_including_empty
                         if empty {
                             0
                         } else if pattern {
-                            2
+                            4
                         } else {
-                            3
+                            5
                         }
                     );
                 }

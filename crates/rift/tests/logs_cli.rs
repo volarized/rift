@@ -593,12 +593,7 @@ async fn repository_beacon(
     let Some(RdfTerm::Iri { value: identity }) = row.get("symbol") else {
         return Err("captured canonical identity".into());
     };
-    let parsed = rift_protocol::identity::SymbolFqdn::parse(identity)?;
-    assert_eq!(
-        parsed.namespace(),
-        rift_protocol::identity::SymbolNamespace::Local,
-        "fixture owner: {answer}"
-    );
+    let parsed = rift_protocol::identity::SymbolAddress::parse(identity)?;
     assert_eq!(parsed.as_str(), identity.as_str());
     assert_eq!(parsed.language().name, "rust", "{answer}");
     assert!(
@@ -615,44 +610,42 @@ async fn repository_beacon(
     )
     .await?;
     assert!(lookup.get("outcome").is_none(), "{lookup}");
-    assert_eq!(lookup["symbol"]["fqdn"], identity.as_str(), "{lookup}");
-    assert_eq!(lookup["symbol"]["name"], "beacon", "{lookup}");
-    assert_eq!(lookup["revision"], revision.as_str(), "{lookup}");
-    let declarations = lookup["declarations"]
-        .as_array()
-        .ok_or("source declarations")?;
-    let mut matching = declarations
-        .iter()
-        .filter(|declaration| declaration["path"] == "lib.rs");
-    let declaration = matching.next().ok_or("original source path")?;
-    assert!(
-        matching.next().is_none(),
-        "one original seed binding: {lookup}"
+    let candidate = &lookup["candidates"][0];
+    assert_eq!(candidate["symbol"]["fqdn"], identity.as_str(), "{lookup}");
+    assert_eq!(candidate["symbol"]["name"], "beacon", "{lookup}");
+    let source = rift_protocol::identity::SourceAddress::parse(
+        candidate["sources"][0]["uri"]
+            .as_str()
+            .ok_or("candidate source")?,
+    )?;
+    assert_eq!(
+        source.target(),
+        &rift_protocol::identity::SourceTarget::Path("lib.rs".into())
     );
-    for field in ["start", "end"] {
+    let range = source.range().ok_or("captured declaration range")?;
+    for (field, actual) in [("start", range.start), ("end", range.end)] {
         let Some(RdfTerm::Literal { value, .. }) = row.get(field) else {
             return Err("captured byte range".into());
         };
-        assert_eq!(
-            declaration["range"][field],
-            value.parse::<u64>()?,
-            "{lookup}"
-        );
+        assert_eq!(actual, value.parse::<u64>()?, "{lookup}");
     }
-    let Some(RdfTerm::Literal { value: source, .. }) = row.get("source") else {
+    let Some(RdfTerm::Literal {
+        value: expected, ..
+    }) = row.get("source")
+    else {
         return Err("captured source bytes".into());
     };
-    let syntax_elements = proxied_call(
-        client,
-        "symbols",
-        &serde_json::json!({"fqdn":identity,"revision":revision}),
-    )
-    .await?;
-    assert_eq!(
-        syntax_elements["declarations"][0]["source"]["text"],
-        source.as_str(),
-        "{syntax_elements}"
-    );
+    let bytes = client
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(
+            source.to_string(),
+        ))
+        .await?;
+    let [rmcp::model::ResourceContents::TextResourceContents { text, .. }] =
+        bytes.contents.as_slice()
+    else {
+        return Err("candidate source bytes".into());
+    };
+    assert_eq!(text, expected);
     Ok(())
 }
 

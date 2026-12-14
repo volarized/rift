@@ -81,7 +81,7 @@ async fn travelled_identity(
         identity.namespace(),
         rift_protocol::identity::SymbolNamespace::Local
     ));
-    Ok(id.to_owned())
+    Ok(rift_analysis::PackageAnalyzer::owner_address(&identity)?.to_string())
 }
 
 /// The revisions each history predicate of `id` names.

@@ -8,6 +8,50 @@ use std::fmt::Write as _;
 use workspace_client::{TestResult, captured_seed, query_after_population, served_workspace};
 
 #[tokio::test]
+async fn public_symbol_constants_join_and_replay_through_symbols() -> TestResult {
+    let (_directory, client, task) = served_workspace(
+        &[(
+            "entry.ts",
+            "export function leaf() {}\nexport function root() { leaf(); }\n",
+        )],
+        None,
+    )
+    .await?;
+    let answer = query_after_population(
+        &client,
+        &QueryParams {
+            query: "SELECT ?symbol { ?symbol a :Symbol; :name 'root' }".into(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let rows = workspace_client::query::rows(&answer)?;
+    let address = workspace_client::query::iri(&rows[0], "symbol")?;
+    rift_protocol::identity::SymbolAddress::parse(address)?;
+    let answer = query_after_population(&client, &QueryParams {
+        query: format!("SELECT ?name {{ <{address}> :calls ?callee . ?callee :name ?name FILTER(sameTerm(<{address}>, <{address}>)) }}"),
+        ..Default::default()
+    }).await?;
+    let rows = workspace_client::query::rows(&answer)?;
+    assert_eq!(rows.len(), 1, "{answer}");
+    assert_eq!(workspace_client::query::literal(&rows[0], "name")?, "leaf");
+    let request = workspace_client::symbol_request(address)?;
+    let answer = workspace_client::call_retrying_acceptance(
+        &client,
+        workspace_client::tool_request("symbols", &request),
+    )
+    .await?;
+    assert_eq!(answer["symbols"][0]["fqdn"], address);
+    assert_eq!(
+        answer["symbols"][0]["candidates"][0]["symbol"]["name"],
+        "root"
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_typescript_deferred_calls_and_declared_receivers_are_queryable() -> TestResult {
     let (_directory, client, task) = served_workspace(
         &[
@@ -69,11 +113,8 @@ async fn test_static_usage_records_keep_kind_and_enclosing_symbol_together() -> 
     let rows = workspace_client::query::rows(&answer)?;
     assert_eq!(rows.len(), 2, "{answer}");
     for (row, (source, kind)) in rows.iter().zip([
-        ("rift://symbol/local/~/typescript/@file/entry.ts", "imports"),
-        (
-            "rift://symbol/local/~/typescript/@file/entry.ts#tools",
-            "aliases",
-        ),
+        ("rift://symbol/typescript/entry", "imports"),
+        ("rift://symbol/typescript/entry#tools", "aliases"),
     ]) {
         assert_eq!(workspace_client::query::iri(row, "source")?, source);
         assert_eq!(workspace_client::query::literal(row, "kind")?, kind);
@@ -904,9 +945,9 @@ async fn test_python_reexports_keep_imports_and_aliases() -> TestResult {
     ];
     let (_directory, client, task) = served_workspace(&files, None).await?;
     for query in [
-        "ASK { <rift://symbol/local/~/python/pkg> :imports <rift://symbol/local/~/python/pkg/models#Value> }",
-        "ASK { <rift://symbol/local/~/python/pkg#Value> :aliases <rift://symbol/local/~/python/pkg/models#Value> }",
-        "ASK { <rift://symbol/local/~/python/main#build> :calls <rift://symbol/local/~/python/pkg/models#Value> }",
+        "ASK { <rift://symbol/python/pkg> :imports <rift://symbol/python/pkg/models#Value> }",
+        "ASK { <rift://symbol/python/pkg#Value> :aliases <rift://symbol/python/pkg/models#Value> }",
+        "ASK { <rift://symbol/python/main#build> :calls <rift://symbol/python/pkg/models#Value> }",
     ] {
         let params = QueryParams {
             query: query.to_owned(),
@@ -930,8 +971,8 @@ async fn test_python_rebindings_share_the_existing_symbol_contributions() -> Tes
     let source = "shared = 0\ndef root():\n    active = False\n    def finish():\n        nonlocal active\n        active = True\n    def publish():\n        global shared\n        shared = 1\n";
     let (_directory, client, task) = served_workspace(&[("main.py", source)], None).await?;
     for expected in [
-        "rift://symbol/local/~/python/main#root/active",
-        "rift://symbol/local/~/python/main#shared",
+        "rift://symbol/python/main#root/active",
+        "rift://symbol/python/main#shared",
     ] {
         let query = QueryParams {
             query: format!("ASK {{ <{expected}> a :Symbol }}"),
@@ -961,15 +1002,14 @@ async fn test_python_rebindings_share_the_existing_symbol_contributions() -> Tes
         );
     }
     let params = QueryParams {
-        query: "ASK { <rift://symbol/local/~/python/main#root/finish/active> a :Symbol }"
-            .to_owned(),
+        query: "ASK { <rift://symbol/python/main#root/finish/active> a :Symbol }".to_owned(),
         language: QueryLanguage::Sparql,
         ..Default::default()
     };
     let answer = query_after_population(&client, &params).await?;
     assert_eq!(
-        answer["answer"],
-        json!({"result":"boolean", "value":false}),
+        answer,
+        json!({"outcome":"unavailable", "reason":"no_results_found"}),
         "{answer}"
     );
     client.cancel().await?;
@@ -990,21 +1030,21 @@ async fn test_python_static_member_edges_are_read_through_sparql() -> TestResult
     let (_directory, client, task) = served_workspace(&files, None).await?;
     captured_seed(&client, "Child", "main.py").await?;
     for query in [
-        "ASK { <rift://symbol/local/~/python/main#alias> :writes <rift://symbol/local/~/python/models#Value/item> }",
-        "ASK { <rift://symbol/local/~/python/main#alias> :reads <rift://symbol/local/~/python/models#Value/item> }",
-        "ASK { <rift://symbol/local/~/python/main#alias> :writes <rift://symbol/local/~/python/models#current> }",
-        "ASK { <rift://symbol/local/~/python/main#checked> :writes <rift://symbol/local/~/python/models#Value/item> }",
-        "ASK { <rift://symbol/local/~/python/main#typed> :calls <rift://symbol/local/~/python/models#Value/run> }",
-        "ASK { <rift://symbol/local/~/python/main#typed> :reads <rift://symbol/local/~/python/models#Value/item> }",
-        "ASK { <rift://symbol/local/~/python/main#typed> :writes <rift://symbol/local/~/python/models#Value/item> }",
-        "ASK { <rift://symbol/local/~/python/main#typed> :writes <rift://symbol/local/~/python/models#current> }",
-        "ASK { <rift://symbol/local/~/python/main> :contains <rift://symbol/local/~/python/main#Child> }",
-        "ASK { <rift://symbol/local/~/python/main#Child> :contains <rift://symbol/local/~/python/main#Child/run> }",
-        "ASK { <rift://symbol/local/~/python/main#Child/run> :overrides <rift://symbol/local/~/python/main#Base/run> }",
-        "ASK { <rift://symbol/local/~/python/main#Child/run> :reads <rift://symbol/local/~/python/models#current> }",
-        "ASK { <rift://symbol/local/~/python/main#Child/run> :writes <rift://symbol/local/~/python/main#Base/value> }",
-        "ASK { <rift://symbol/local/~/python/main#Child/run> :hasType <rift://symbol/local/~/python/models#Value> }",
-        "ASK { <rift://symbol/local/~/python/main> :imports <rift://symbol/local/~/python/models> }",
+        "ASK { <rift://symbol/python/main#alias> :writes <rift://symbol/python/models#Value/item> }",
+        "ASK { <rift://symbol/python/main#alias> :reads <rift://symbol/python/models#Value/item> }",
+        "ASK { <rift://symbol/python/main#alias> :writes <rift://symbol/python/models#current> }",
+        "ASK { <rift://symbol/python/main#checked> :writes <rift://symbol/python/models#Value/item> }",
+        "ASK { <rift://symbol/python/main#typed> :calls <rift://symbol/python/models#Value/run> }",
+        "ASK { <rift://symbol/python/main#typed> :reads <rift://symbol/python/models#Value/item> }",
+        "ASK { <rift://symbol/python/main#typed> :writes <rift://symbol/python/models#Value/item> }",
+        "ASK { <rift://symbol/python/main#typed> :writes <rift://symbol/python/models#current> }",
+        "ASK { <rift://symbol/python/main> :contains <rift://symbol/python/main#Child> }",
+        "ASK { <rift://symbol/python/main#Child> :contains <rift://symbol/python/main#Child/run> }",
+        "ASK { <rift://symbol/python/main#Child/run> :overrides <rift://symbol/python/main#Base/run> }",
+        "ASK { <rift://symbol/python/main#Child/run> :reads <rift://symbol/python/models#current> }",
+        "ASK { <rift://symbol/python/main#Child/run> :writes <rift://symbol/python/main#Base/value> }",
+        "ASK { <rift://symbol/python/main#Child/run> :hasType <rift://symbol/python/models#Value> }",
+        "ASK { <rift://symbol/python/main> :imports <rift://symbol/python/models> }",
     ] {
         let params = QueryParams {
             query: query.to_owned(),
@@ -1061,18 +1101,18 @@ async fn test_python_declarations_include_locals_empty_modules_and_project_files
         (
             "Item",
             "docs_src/tutorial.py",
-            "rift://symbol/local/~/python/docs_src/tutorial#Item",
+            "rift://symbol/python/docs_src/tutorial#Item",
         ),
         (
             "visited",
             "docs_src/tutorial.py",
-            "rift://symbol/local/~/python/docs_src/tutorial#build/visited",
+            "rift://symbol/python/docs_src/tutorial#build/visited",
         ),
     ] {
         assert_eq!(captured_seed(&client, name, path).await?, identity);
     }
     let params = QueryParams {
-        query: "ASK { <rift://symbol/local/~/python/pkg/empty> a :Symbol }".to_owned(),
+        query: "ASK { <rift://symbol/python/pkg/empty> a :Symbol }".to_owned(),
         language: QueryLanguage::Sparql,
         page: 1,
         max_results: 10,
@@ -1083,7 +1123,7 @@ async fn test_python_declarations_include_locals_empty_modules_and_project_files
     assert_eq!(answer["answer"], json!({"result":"boolean", "value":true}));
     let request = workspace_client::tool_request(
         "symbols",
-        &workspace_client::symbol_request("rift://symbol/local/~/python/pkg/empty")?,
+        &workspace_client::symbol_request("rift://symbol/python/pkg/empty")?,
     );
     let read = workspace_client::call_retrying_acceptance(&client, request).await?;
     let read = &read["symbols"][0];
@@ -1216,7 +1256,7 @@ async fn test_candidates_of_one_address_merge_rows_and_count_per_resolution() ->
         None,
     )
     .await?;
-    let unit = "rift://symbol/local/~/typescript/@file/entry.ts#Unit";
+    let unit = "rift://symbol/typescript/entry#Unit";
     let params = QueryParams {
         query: format!("SELECT ?source {{ ?source :references <{unit}> }} ORDER BY ?source"),
         ..QueryParams::default()
@@ -1229,8 +1269,8 @@ async fn test_candidates_of_one_address_merge_rows_and_count_per_resolution() ->
     assert_eq!(
         sources,
         [
-            "rift://symbol/local/~/typescript/@file/entry.ts#typed",
-            "rift://symbol/local/~/typescript/@file/entry.ts#valued",
+            "rift://symbol/typescript/entry#typed",
+            "rift://symbol/typescript/entry#valued",
         ],
         "{answer}"
     );

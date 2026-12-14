@@ -4614,6 +4614,7 @@ dependencies = [
  "data-encoding",
  "oxrdf",
  "oxttl",
+ "rift-analysis",
  "rift-core",
  "rift-error",
  "rift-index",

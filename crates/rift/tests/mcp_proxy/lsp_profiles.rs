@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::workspace_client::query;
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolAddress};
 use rift_protocol::query::{QueryLanguage, QueryParams};
 use rift_protocol::symbol_read::SymbolCandidatesResult;
 use serde_json::{Value, json};
@@ -94,14 +94,14 @@ async fn configure_engine(root: &Path, profile: Option<&str>, script: &str) -> T
 fn search() -> TestResult<Value> {
     let selected = |scope: &str| {
         format!(
-            r#"{{ SERVICE <{}> {{ ?hit :query "beacon"; :target "symbol"; :scope "{scope}"; :paths '{{"include":["lib.rs"]}}'^^rdf:JSON; :order "path"; :include '["source"]'^^rdf:JSON; :symbol ?symbol; :source ?source; :path ?path . ?symbol :name ?name . }} }}"#,
+            r#"{{ SERVICE <{}> {{ ?hit :query "beacon"; :target "symbol"; :scope "{scope}"; :paths '{{"include":["lib.rs"]}}'^^rdf:JSON; :order "path"; :include '["source"]'^^rdf:JSON; :symbol ?symbol; :source ?source; :path ?path . ?symbol :name ?name . }} BIND("{scope}" AS ?scope) }}"#,
             "urn:rift:vocabulary:search",
         )
     };
     Ok(serde_json::to_value(QueryParams {
         include: rift_protocol::query::QueryInclude::default(),
         query: format!(
-            "PREFIX : <{}> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> SELECT ?symbol ?source ?path ?name WHERE {{ {} UNION {} }} ORDER BY ?path ?symbol",
+            "PREFIX : <{}> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> SELECT ?symbol ?source ?path ?name ?scope WHERE {{ {} UNION {} }} ORDER BY ?path ?symbol",
             rift_search::sparql::VOCABULARY_NAMESPACE,
             selected("local"),
             selected("local:docs"),
@@ -113,24 +113,41 @@ fn search() -> TestResult<Value> {
 
 #[derive(Debug)]
 struct ProfileSymbol {
-    id: SymbolFqdn,
+    id: SymbolAddress,
+    scope: String,
     source: String,
 }
 
-fn hit(answer: &Value) -> TestResult<ProfileSymbol> {
+fn hit(answer: &Value, scope: Option<&str>) -> TestResult<ProfileSymbol> {
     let rows = query::rows(answer)?;
     assert_eq!(rows.len(), 1, "one projected symbol: {answer}");
     Ok(ProfileSymbol {
         id: serde_json::from_value(json!(query::iri(&rows[0], "symbol")?))?,
         source: query::literal(&rows[0], "source")?.to_owned(),
+        scope: scope.map(str::to_owned).unwrap_or(
+            query::literal(&rows[0], "scope")
+                .unwrap_or("local")
+                .to_owned(),
+        ),
     })
+}
+
+fn source_request(hit: &ProfileSymbol, id: &SymbolAddress, path: &str) -> TestResult<Value> {
+    let mut source =
+        SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path.into()))
+            .selector("project", "local")
+            .selector("worktree", "local");
+    if hit.scope == "local:docs" {
+        source = source.selector("profile", "docs");
+    }
+    Ok(json!({"fqdn":id,"source":source.build()?}))
 }
 
 async fn symbol_read(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
     hit: &ProfileSymbol,
 ) -> TestResult<Value> {
-    let request = crate::workspace_client::symbol_source_request(hit.id.as_str(), "lib.rs")?;
+    let request = source_request(hit, &hit.id, "lib.rs")?;
     let answer = proxied_call(client, "symbols", &request).await?;
     let result: SymbolCandidatesResult = serde_json::from_value(answer.clone())?;
     let SymbolCandidatesResult::Candidates {
@@ -152,12 +169,17 @@ async fn symbol_read(
         &rift_protocol::identity::SourceTarget::Path("lib.rs".into()),
         "{answer}"
     );
-    let syntax = crate::workspace_client::syntax_rows(client, hit.id.as_str(), None).await?;
-    let root = syntax
-        .iter()
-        .find(|row| row["index"]["value"] == "0")
-        .ok_or("source syntax root")?;
-    assert_eq!(query::literal(root, "source")?, hit.source.as_str());
+    let bytes = client
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(
+            source.to_string(),
+        ))
+        .await?;
+    let [rmcp::model::ResourceContents::TextResourceContents { text, .. }] =
+        bytes.contents.as_slice()
+    else {
+        return Err("candidate source bytes".into());
+    };
+    assert_eq!(text, &hit.source);
     Ok(answer)
 }
 
@@ -166,12 +188,15 @@ async fn named_missing_read(
     hit: &ProfileSymbol,
 ) -> TestResult {
     let found = &hit.id;
-    let identity = SymbolFqdn::parse(found.as_str())?;
+    let identity = found;
     let mut declarations = identity.path().declarations().to_vec();
     "beacpn".clone_into(declarations.last_mut().ok_or("symbol declaration absent")?);
-    let missing = identity.with_path(&identity.path().with_declarations(declarations))?;
+    let missing = SymbolAddress::new(
+        &identity.language(),
+        &identity.path().with_declarations(declarations),
+    )?;
     for _ in 0..2 {
-        let arguments = crate::workspace_client::symbol_source_request(missing.as_str(), "lib.rs")?;
+        let arguments = source_request(hit, &missing, "lib.rs")?;
         let response = within(
             "named missing symbol",
             client.call_tool(
@@ -206,45 +231,31 @@ async fn caller_read(
     hit: &ProfileSymbol,
     logs: &Path,
 ) -> TestResult {
-    let seed = oxrdf::NamedNodeRef::new(hit.id.as_str())?;
-    // Module imports also reference the symbol; select the calling function.
-    let arguments = json!({"query":format!(
-        "SELECT DISTINCT ?symbol {{ ?symbol :references {seed}; :kind 'function' }}"
-    )});
-    let answer = match proxied_call(client, "search", &arguments).await {
-        Ok(answer) => answer,
-        Err(error) => {
-            let main_requests = fs::read_to_string(logs.join("main.requests"));
-            let docs_requests = fs::read_to_string(logs.join("docs.requests"));
-            return Err(format!("profile query failed: {error}; main requests: {main_requests:?}; docs requests: {docs_requests:?}").into());
-        }
-    };
-    let rows = query::rows(&answer)?;
-    assert_eq!(rows.len(), 1, "{answer}");
-    let caller = query::iri(&rows[0], "symbol")?;
-    let request = crate::workspace_client::symbol_source_request(caller, "caller.rs")?;
-    let candidates = proxied_call(client, "symbols", &request).await?;
-    assert_eq!(
-        candidates["candidates"]
-            .as_array()
-            .ok_or("caller candidates")?
-            .len(),
-        1
-    );
-    let syntax = crate::workspace_client::syntax_rows(client, caller, None).await?;
-    let root = syntax
+    let mut arguments = source_request(hit, &hit.id, "lib.rs")?;
+    arguments["direction"] = json!("in");
+    arguments["include"] = json!({"providers":true});
+    let answer = proxied_call(client, "edges", &arguments).await?;
+    let edges = answer["symbols"][0]["candidates"][0]["edges"]
+        .as_array()
+        .ok_or_else(|| format!("candidate edges: {answer}"))?;
+    let caller = edges
         .iter()
-        .find(|row| row["index"]["value"] == "0")
-        .ok_or("caller syntax root")?;
+        .find(|edge| {
+            edge["from_symbol"]
+                .as_str()
+                .is_some_and(|id| id.ends_with("#caller"))
+        })
+        .ok_or_else(|| format!("caller edge: {answer}"))?;
+    let source = SourceAddress::parse(caller["from"].as_str().ok_or("caller source")?)?;
     assert_eq!(
-        query::literal(root, "source")?,
-        "pub fn caller() -> u32 {\n    beacon()\n}"
+        source.selector("profile"),
+        if hit.scope == "local:docs" {
+            Some("docs")
+        } else {
+            None
+        }
     );
-    assert_eq!(
-        SymbolFqdn::parse(query::iri(&rows[0], "symbol")?)?.namespace(),
-        SymbolFqdn::parse(hit.id.as_str())?.namespace(),
-        "{answer}"
-    );
+    let _ = logs;
     Ok(())
 }
 
@@ -292,10 +303,10 @@ async fn require_profile_scope(
     }))?)?;
     let scoped = proxied_call(client, "search", &serde_json::to_value(arguments)?).await?;
     assert!(
-        hit(&scoped)?
+        hit(&scoped, Some("local:docs"))?
             .id
             .as_str()
-            .starts_with("rift://symbol/local:docs/~/"),
+            .starts_with("rift://symbol/rust/"),
         "profile identities retain their owner: {scoped}"
     );
     require_profile_pattern(client).await?;
@@ -328,13 +339,8 @@ async fn require_profile_pattern(
         "paths":{"include":["lib.rs"]}, "include":{"source": true},
     }))?)?;
     let patterned = proxied_call(client, "search", &serde_json::to_value(arguments)?).await?;
-    let symbol = hit(&patterned)?;
-    assert_eq!(
-        SymbolFqdn::parse(symbol.id.as_str())?.namespace(),
-        SymbolNamespace::ProfileLocal {
-            name: "docs".to_owned()
-        }
-    );
+    let symbol = hit(&patterned, Some("local:docs"))?;
+    assert_eq!(symbol.scope, "local:docs");
     symbol_read(client, &symbol).await?;
     Ok(())
 }
@@ -345,22 +351,17 @@ async fn require_original_profile_hit(
     hit: &ProfileSymbol,
     owners: &mut BTreeSet<&'static str>,
 ) -> TestResult {
-    let id = &hit.id;
-    let identity = SymbolFqdn::parse(id.as_str())?;
-    let expected = match identity.namespace() {
-        SymbolNamespace::Local => {
-            owners.insert("main");
-            MAIN_SOURCE.trim()
-        }
-        SymbolNamespace::ProfileLocal { name } if name == "docs" => {
-            owners.insert("docs");
-            DOCS_SOURCE.trim()
-        }
-        owner => return Err(format!("unexpected profile owner: {owner:?}").into()),
+    let expected = if hit.scope == "local:docs" {
+        owners.insert("docs");
+        DOCS_SOURCE.trim()
+    } else {
+        assert_eq!(hit.scope, "local");
+        owners.insert("main");
+        MAIN_SOURCE.trim()
     };
     assert_eq!(hit.source.as_str(), expected, "{hit:?}");
     symbol_read(client, hit).await?;
-    if matches!(identity.namespace(), SymbolNamespace::ProfileLocal { .. }) {
+    if hit.scope == "local:docs" {
         named_missing_read(client, hit).await?;
     }
     Ok(())
@@ -413,7 +414,7 @@ async fn cli_profiles_combine_search_preserve_views_and_select_each_project_engi
         .map_err(|error| format!("merged search view absent or invalid: {error}; {first}"))?;
     request["page"] = json!(2);
     let second = proxied_call(&client, "search", &request).await?;
-    let hits = [hit(&first)?, hit(&second)?];
+    let hits = [hit(&first, None)?, hit(&second, None)?];
     let mut owners = BTreeSet::new();
     for hit in &hits {
         require_original_profile_hit(&client, hit, &mut owners).await?;

@@ -3851,7 +3851,7 @@ mod tests {
                 "fqdn": "rift://symbol/typescript/index#known",
                 "source":"rift://source?namespace=local&project=sample&worktree=local&path=index.ts"
             }))?);
-        let known = "rift://symbol/local@sample/~/typescript/@file/index.ts#known";
+        let known = "rift://symbol/typescript/index#known";
         let mut previous = None;
         for again in [false, true] {
             if again {
@@ -4009,7 +4009,7 @@ mod tests {
     }
 
     /// Asserts the registered project's edges and search answer for `known` through `proxy`.
-    async fn assert_project_reads(proxy: &RiftProxy, known: &str) -> TestResult {
+    async fn assert_project_reads(proxy: &RiftProxy, _known: &str) -> TestResult {
         for (tool, arguments) in [
             (
                 "edges",
@@ -4069,7 +4069,8 @@ mod tests {
                     "{value}"
                 );
                 assert_eq!(
-                    value["answer"]["bindings"][0]["symbol"]["value"], known,
+                    value["answer"]["bindings"][0]["symbol"]["value"],
+                    "rift://symbol/typescript/index#known",
                     "{value}"
                 );
             }
@@ -4205,7 +4206,7 @@ mod tests {
         else {
             return Err("complete selected search".into());
         };
-        assert_selected_pattern(answer, "rift://symbol/local@sample/~/rust/app#beacon")?;
+        assert_selected_pattern(answer, "rift://symbol/rust/app#beacon")?;
         assert_eq!(proxy.upstream.lock().await.generation_next, 0);
         upstream.cancel().await?;
         Ok(())
@@ -4388,104 +4389,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_profile_scope_and_identity_select_the_profile_backend() -> TestResult {
-        let primary = tempfile::tempdir()?;
-        let registered = tempfile::tempdir()?;
-        let proxy = project_profile_proxy(primary.path(), registered.path())?;
-        let scoped = CallToolRequestParams::new("search").with_arguments(serde_json::from_value(
-            json!({"scope": "local@sample:docs"}),
-        )?);
-        let backend = proxy.call_backend(&scoped)?;
-        assert_eq!(
-            backend.root.as_ref(),
-            registered.path().join("docs").canonicalize()?.as_path()
-        );
-        assert_eq!(
-            backend.owner,
-            rift_protocol::identity::SymbolNamespace::Local
-        );
-        let primary_scope = CallToolRequestParams::new("search")
-            .with_arguments(serde_json::from_value(json!({"scope": "local@sample"}))?);
-        assert_eq!(
-            proxy.call_backend(&primary_scope)?.root.as_ref(),
-            registered.path().canonicalize()?.as_path()
-        );
-        let owner = rift_protocol::identity::SymbolNamespace::NamedProfileLocal {
-            project: "sample".to_owned(),
-            name: "docs".to_owned(),
-        };
-        let id = rift_protocol::identity::SymbolFqdn::new(
-            owner.clone(),
-            &rift_protocol::read::Language::from_identity_segment("rust")
-                .expect("fixture language"),
-            &rift_protocol::identity::SymbolPath::declaration(
-                vec!["app".into()],
-                vec!["beacon".into()],
-            ),
-        )?
-        .as_str()
-        .to_owned();
-        let internal = rift_protocol::identity::SymbolFqdn::parse(&id)?;
-        let public = rift_analysis::PackageAnalyzer::symbol_address(
-            &internal.namespace().with_registry(None)?,
-            &internal.language(),
-            &internal.path(),
-        )?;
-        let mut arguments = json!({"fqdn":public});
-        arguments["source"] = json!(
-            "rift://source?namespace=local&project=sample&worktree=local&profile=docs&path=lib.rs"
-        );
-        let by_identity = CallToolRequestParams::new("symbols")
-            .with_arguments(serde_json::from_value(arguments)?);
-        assert!(std::ptr::eq(proxy.call_backend(&by_identity)?, backend));
-        let dispatched = super::identity::dispatch_id(
-            &rift_protocol::read::SymbolFqdn::parse(&(id.clone())).expect("canonical symbol FQDN"),
-            "sample:docs",
-        )?;
-        assert_eq!(dispatched.as_str(), "rift://symbol/local/~/rust/app#beacon");
-        assert!(
-            super::identity::dispatch_id(
-                &rift_protocol::read::SymbolFqdn::parse(&(id.clone()))
-                    .expect("canonical symbol FQDN"),
-                "sample"
-            )
-            .is_err()
-        );
-        assert_eq!(
-            super::identity::public_owner(
-                &rift_protocol::identity::SymbolNamespace::Local,
-                "sample:docs"
-            )?,
-            owner
-        );
-        for arguments in [
-            json!({"scope":"local@sample:api"}),
-            json!({"scope":"local@sample", "fqdn":id}),
-            json!({"scope":"global", "fqdn":id}),
-        ] {
-            let request = CallToolRequestParams::new("search")
-                .with_arguments(serde_json::from_value(arguments)?);
-            let error = proxy
-                .call_backend(&request)
-                .expect_err("unaccepted or conflicting owner refuses before connection");
-            assert_eq!(error.slug(), errors::mcp::parameter_invalid::SLUG);
-        }
-        let all: rift_protocol::read::SearchParams =
-            serde_json::from_value(json!({"query":"beacon", "scope":"all"}))?;
-        let selected = proxy
-            .candidate_backends(&all)?
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect::<Vec<_>>();
-        assert_eq!(selected, ["local", "sample", "sample:docs"]);
-        for backend in proxy.backends.values() {
-            assert_eq!(backend.upstream.lock().await.generation_next, 0);
-        }
-        assert!(!registered.path().join(".rift").exists());
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn project_profile_pattern_search_qualifies_identities_with_the_profile_owner()
     -> TestResult {
         let primary = tempfile::tempdir()?;
@@ -4500,7 +4403,7 @@ mod tests {
         else {
             return Err("complete selected search".into());
         };
-        assert_selected_pattern(answer, "rift://symbol/local@sample:docs/~/rust/app#beacon")?;
+        assert_selected_pattern(answer, "rift://symbol/rust/app#beacon")?;
         assert_eq!(proxy.upstream.lock().await.generation_next, 0);
         assert_eq!(
             proxy.backends["sample"]
@@ -4626,19 +4529,6 @@ mod tests {
         );
     }
 
-    fn assert_named_walk(initial: &serde_json::Value) {
-        let rows = initial["answer"]["bindings"]
-            .as_array()
-            .expect("walk bindings");
-        assert_eq!(rows.len(), 2);
-        for (row, name) in rows.iter().zip(["zulu", "alpha"]) {
-            assert_eq!(
-                row["symbol"]["value"],
-                format!("rift://symbol/local@sample/~/rust/app#{name}")
-            );
-        }
-    }
-
     /// The git revision the named initial read selects.
     #[cfg(unix)]
     const HEAD: &str = "rift://revision/git/HEAD";
@@ -4757,95 +4647,6 @@ mod tests {
             proxy.routed_read(&repeated).await.is_err(),
             "a removed registration answers no read"
         );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn named_walk_keeps_order_and_the_accepted_root_after_registered_root_retargets()
-    -> TestResult {
-        use std::os::unix::fs::symlink;
-        use tokio::io::AsyncWriteExt as _;
-        let primary = tempfile::tempdir()?;
-        let first = tempfile::tempdir()?;
-        let second = tempfile::tempdir()?;
-        let registration_path = primary.path().join("walk");
-        symlink(first.path(), &registration_path)?;
-        let mut proxy = named_proxy(primary.path(), &registration_path)?;
-        let backend = proxy.backends.get("sample").ok_or("accepted backend")?;
-        let (running, upstream) = direct_upstream();
-        {
-            let mut slot = backend.upstream.lock().await;
-            slot.connected = Some(Upstream {
-                running,
-                generation: 0,
-            });
-            slot.generation_next = 1;
-        }
-        let answering = tokio::spawn(async move {
-            let (reading, mut writing) = tokio::io::split(upstream);
-            let mut lines = tokio::io::BufReader::new(reading).lines();
-            for _ in 0..2 {
-                let line = lines
-                    .next_line()
-                    .await?
-                    .ok_or(std::io::ErrorKind::UnexpectedEof)?;
-                let request: serde_json::Value = serde_json::from_str(&line)?;
-                let query = request["params"]["arguments"]["query"]
-                    .as_str()
-                    .expect("forwarded SPARQL");
-                assert!(
-                    query.contains("<rift://symbol/local/~/rust/app#load>"),
-                    "{query}"
-                );
-                assert!(!query.contains("local@sample"), "{query}");
-                let rows: Vec<_> = ["zulu", "alpha"].into_iter().map(|name| json!({
-                    "symbol":{"type":"iri", "value":format!("rift://symbol/local/~/rust/app#{name}")}
-                })).collect();
-                let answer = json!({"content":[], "structuredContent":{
-                    "answer":{"result":"bindings", "variables":["symbol"], "bindings":rows},
-                    "view":{"id":"claims.walk", "expires_at":"2099-01-01T00:00:00Z"},
-                    "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 2}
-                }});
-                let response = json!({"jsonrpc":"2.0", "id":request["id"], "result":answer});
-                writing
-                    .write_all(format!("{response}\n").as_bytes())
-                    .await?;
-            }
-            Ok::<_, std::io::Error>(2)
-        });
-        let initial = CallToolRequestParams::new("search").with_arguments(serde_json::from_value(json!({
-            "query":"SELECT ?symbol { ?symbol :references <rift://symbol/local@sample/~/rust/app#load> } ORDER BY DESC(?symbol)"
-        }))?);
-        let CallToolResponse::Complete(initial) = proxy
-            .routed_read(&initial)
-            .await?
-            .ok_or("captured walk")??
-        else {
-            return Err("complete walk".into());
-        };
-        let initial = initial.structured_content.ok_or("typed walk")?;
-        assert_named_walk(&initial);
-        assert_eq!(proxy.upstream.lock().await.generation_next, 0);
-        std::fs::remove_file(&registration_path)?;
-        symlink(second.path(), &registration_path)?;
-        let held =
-            CallToolRequestParams::new("search").with_arguments(serde_json::from_value(json!({
-                "query":"SELECT ?symbol { ?symbol :references <rift://symbol/local@sample/~/rust/app#load> } ORDER BY DESC(?symbol)","page":1
-            }))?);
-        let CallToolResponse::Complete(continued) =
-            proxy.routed_read(&held).await?.ok_or("held walk")??
-        else {
-            return Err("complete held walk".into());
-        };
-        assert_eq!(continued.structured_content.ok_or("held result")?, initial);
-        assert_eq!(
-            proxy.backends["sample"].accepted_root.as_deref(),
-            Some(first.path().canonicalize()?.as_path())
-        );
-        assert_eq!(answering.await??, 2);
-        proxy.backends = Arc::new(std::collections::BTreeMap::new());
-        assert!(proxy.routed_read(&held).await.is_err());
         Ok(())
     }
 

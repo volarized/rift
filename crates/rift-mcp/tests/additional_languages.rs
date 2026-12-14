@@ -231,7 +231,7 @@ async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selecto
         None,
     )
     .await?;
-    let id = "rift://symbol/local/~/javascript/beacon#open";
+    let id = "rift://symbol/javascript/beacon#open";
     let symbol = workspace_client::symbol_request(id)?["fqdn"].clone();
     let read = call_retrying_acceptance(
         &client,

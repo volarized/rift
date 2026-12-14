@@ -1,6 +1,9 @@
 //! Parsing and admission of one SPARQL query.
 
+use std::collections::{BTreeMap, btree_map::Entry};
+
 use rift_error::{RiftError, errors};
+use rift_protocol::identity::{SymbolAddress, SymbolFqdn};
 use rift_protocol::read::SearchScope;
 use spargebra::algebra::QueryExpression;
 use spargebra::{Query, SparqlParser};
@@ -63,6 +66,114 @@ impl GraphQuery {
         }
         Structure::of(text.as_bytes()).admit(limits)?;
         query_thread::run(None, || Self::parsed(text, limits))?
+    }
+
+    /// Collects the distinct public symbol constants before candidate acquisition.
+    ///
+    /// # Errors
+    /// Returns query admission or address validation failures.
+    pub fn symbol_addresses(
+        text: &str,
+        limits: &GraphLimits,
+    ) -> Result<Vec<SymbolAddress>, RiftError> {
+        query_thread::run(None, || {
+            Self::parse(text, limits)?;
+            let mut query = predeclared_parser().parse_query(text).map_err(|error| {
+                errors::search::query_syntax_invalid()
+                    .detail(error.to_string())
+                    .error()
+            })?;
+            let mut addresses = std::collections::BTreeSet::new();
+            super::identity::rewrite(&mut query, |iri| {
+                if let Some(address) = authored_address(iri)? {
+                    addresses.insert(address);
+                }
+                Ok(iri.to_owned())
+            })?;
+            Ok(addresses.into_iter().collect())
+        })?
+    }
+
+    /// Resolves authored symbol addresses to every candidate owner used for acquisition.
+    ///
+    /// # Errors
+    /// Returns query admission, address validation or candidate read failures.
+    pub fn resolve_symbols(
+        text: &str,
+        limits: &GraphLimits,
+        mut resolve: impl FnMut(&SymbolAddress) -> Result<Vec<SymbolFqdn>, RiftError> + Send,
+    ) -> Result<Vec<Self>, RiftError> {
+        query_thread::run(None, || {
+            Self::parse(text, limits)?;
+            let mut query = predeclared_parser().parse_query(text).map_err(|error| {
+                errors::search::query_syntax_invalid()
+                    .detail(error.to_string())
+                    .error()
+            })?;
+            let mut candidates = BTreeMap::new();
+            super::identity::rewrite(&mut query, |iri| {
+                let Some(address) = authored_address(iri)? else {
+                    return Ok(iri.to_owned());
+                };
+                if let Entry::Vacant(entry) = candidates.entry(address) {
+                    let owners = resolve(entry.key())?;
+                    entry.insert(owners);
+                }
+                Ok(iri.to_owned())
+            })?;
+            if candidates.values().any(Vec::is_empty) {
+                return Ok(Vec::new());
+            }
+            // Acquisition seeds every candidate. Resolutions select compatible candidates
+            // during evaluation, without multiplying the acquisition by their combinations.
+            let mut base = query.clone();
+            super::identity::rewrite(&mut base, |iri| {
+                let Some(address) = authored_address(iri)? else {
+                    return Ok(iri.to_owned());
+                };
+                Ok(candidates[&address][0].to_string())
+            })?;
+            let mut queries = vec![base];
+            for (address, owners) in &candidates {
+                for owner in owners {
+                    let mut selected = query.clone();
+                    super::identity::rewrite(&mut selected, |iri| {
+                        let Some(current) = authored_address(iri)? else {
+                            return Ok(iri.to_owned());
+                        };
+                        Ok(if current == *address {
+                            owner
+                        } else {
+                            &candidates[&current][0]
+                        }
+                        .to_string())
+                    })?;
+                    if !queries.contains(&selected) {
+                        queries.push(selected);
+                    }
+                }
+            }
+            queries
+                .into_iter()
+                .map(|mut query| {
+                    let admission = admit(&mut query, limits)?;
+                    Ok(Self { query, admission })
+                })
+                .collect()
+        })?
+    }
+
+    pub(super) fn for_evaluation(&self) -> Result<Self, RiftError> {
+        let mut query = self.clone();
+        super::identity::rewrite(&mut query.query, |iri| {
+            if iri.contains("/~/") {
+                super::dataset::symbol_iri(&SymbolFqdn::parse(iri)?)
+            } else {
+                SymbolAddress::parse(iri)?;
+                Ok(iri.to_owned())
+            }
+        })?;
+        Ok(query)
     }
 
     /// The parsed query, for evaluation.
@@ -278,6 +389,17 @@ impl Structure {
     }
 }
 
+/// Document keys retain their sole internal spelling because no public address exists.
+fn authored_address(iri: &str) -> Result<Option<SymbolAddress>, RiftError> {
+    if iri.contains("/~/") {
+        let owner = SymbolFqdn::parse(iri)?;
+        if !rift_analysis::PackageAnalyzer::has_public_address(&owner) {
+            return Ok(None);
+        }
+    }
+    SymbolAddress::parse(iri).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::GraphQuery;
@@ -288,6 +410,61 @@ mod tests {
         GraphQuery::parse(text, &GraphLimits::default())
             .expect_err("the query is refused")
             .slug()
+    }
+
+    #[test]
+    fn address_constants_resolve_every_candidate_and_preserve_literals()
+    -> Result<(), rift_error::RiftError> {
+        let address = "rift://symbol/rust/app#parse";
+        let owners = ["local", "local:docs"].map(|owner| {
+            rift_protocol::read::SymbolFqdn::parse(&format!(
+                "rift://symbol/{owner}/~/rust/app#parse"
+            ))
+            .expect("internal identity")
+        });
+        for statement in [
+            format!(
+                "PREFIX s: <rift://symbol/rust/app#> SELECT ?s {{ VALUES ?s {{ s:parse }} FILTER(sameTerm(?s, <{address}>)) }}"
+            ),
+            format!(
+                "CONSTRUCT {{ <{address}> :calls ?target }} WHERE {{ <{address}> :calls ?target }}"
+            ),
+            format!("SELECT ?s ('<{address}>' AS ?text) {{ <{address}> :calls ?s }}"),
+        ] {
+            let mut reads = 0;
+            let resolved =
+                GraphQuery::resolve_symbols(&statement, &GraphLimits::default(), |selected| {
+                    assert_eq!(selected.as_str(), address);
+                    reads += 1;
+                    Ok(owners.to_vec())
+                })?;
+            assert_eq!(reads, 1);
+            assert_eq!(resolved.len(), 2);
+            for query in resolved {
+                let evaluated = query.for_evaluation()?.normalized_text();
+                assert!(evaluated.contains(&format!("<{address}>")));
+                if statement.contains("?text") {
+                    assert!(evaluated.contains(&format!("\"<{address}>\"")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn authored_symbol_constants_require_public_addresses() {
+        let error = GraphQuery::resolve_symbols(
+            "SELECT ?target { <rift://symbol/local/~/rust/app#parse> :calls ?target }",
+            &GraphLimits::default(),
+            |_| unreachable!("invalid address cannot reach candidate reads"),
+        )
+        .expect_err("owner-qualified input is invalid");
+        assert_eq!(
+            error.slug(),
+            rift_protocol::identity::SymbolAddress::parse("rift://symbol/local/~/rust/app#parse")
+                .expect_err("invalid address")
+                .slug()
+        );
     }
 
     #[test]

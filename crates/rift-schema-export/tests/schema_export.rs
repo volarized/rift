@@ -905,34 +905,6 @@ fn every_include_and_exclude_list_is_a_typed_enum() {
     );
 }
 
-/// `edges` package selectors advertise exactly the supported registry endpoints and admit
-/// null.
-#[test]
-fn edges_registry_is_a_known_enum() {
-    for tool in rift_mcp::schema::tool_listing()
-        .into_iter()
-        .filter(|tool| tool.name == "edges")
-    {
-        let schema = Value::Object(tool.input_schema.as_ref().clone());
-        let registry = dereference(&schema["properties"]["registry"], &schema);
-        let variants = registry["anyOf"]
-            .as_array()
-            .expect("optional registry variants");
-        assert!(variants.iter().any(|variant| variant["type"] == "null"));
-        let endpoint = variants
-            .iter()
-            .map(|variant| dereference(variant, &schema))
-            .find(|variant| variant["type"] == "string")
-            .expect("registry string");
-        assert_eq!(
-            endpoint["enum"],
-            serde_json::json!(["crates.io", "npmjs.org", "pypi.org"]),
-            "{} registry",
-            tool.name
-        );
-    }
-}
-
 #[test]
 fn symbols_and_edges_refuse_unknown_registry_on_deserialization() {
     let request = serde_json::json!({

@@ -62,7 +62,7 @@ const PYTHON_FILES: &[(&str, &str)] = &[
         include_str!("fixtures/engine_facts/python/main.py"),
     ),
 ];
-const PYTHON_OWNER: &str = "rift://symbol/local/~/python/";
+const PYTHON_OWNER: &str = "rift://symbol/python/";
 const PYTHON_EMBEDDED: &str = "[languages.python.lsp]\nembedded = \"ty\"\n";
 const PYTHON_LIVE: &str =
     "[languages.python.lsp]\ncommand = [\"uvx\", \"ty@0.0.103\", \"server\"]\n";
@@ -88,7 +88,7 @@ const TYPESCRIPT_PACKAGE: (&str, &str) = (
     include_str!("fixtures/engine_facts/typescript/package.json"),
 );
 #[cfg(unix)]
-const TYPESCRIPT_OWNER: &str = "rift://symbol/local/~/typescript/@file/src/";
+const TYPESCRIPT_OWNER: &str = "rift://symbol/typescript/src/";
 /// The live server's packages are installed into the workspace and left out of the index.
 #[cfg(unix)]
 const TYPESCRIPT_LIVE_SOURCES: &str = "[source]\nexclude = [\"node_modules/**\"]\n";
@@ -105,7 +105,7 @@ const RUST_FILES: &[(&str, &str)] = &[
         include_str!("fixtures/engine_facts/rust/src/lib.rs"),
     ),
 ];
-const RUST_OWNER: &str = "rift://symbol/local/~/rust/fixture#";
+const RUST_OWNER: &str = "rift://symbol/rust/fixture#";
 #[cfg(unix)]
 const RUST_RECORDED: &str = include_str!("fixtures/engine_facts/rust/recorded.sh");
 const RUST_LIVE: &str =
@@ -384,10 +384,10 @@ async fn typescript_recorded_server_adds_facts_to_the_static_answer() -> TestRes
     );
     assert_more(&counts, &["calls", "references", "hasType"]);
     for (from, to) in [
-        ("main.ts#total", "shapes.ts#Square/area"),
-        ("main.ts#each", "shapes.ts#Square/area"),
-        ("main.ts#lookup", "shapes.ts#Circle/area"),
-        ("main.ts#mapped", "shapes.ts#Circle/area"),
+        ("main#total", "shapes#Square/area"),
+        ("main#each", "shapes#Square/area"),
+        ("main#lookup", "shapes#Circle/area"),
+        ("main#mapped", "shapes#Circle/area"),
     ] {
         assert_eq!(engine.providers("calls", from, to), ["lsp"]);
         assert_eq!(
@@ -397,17 +397,17 @@ async fn typescript_recorded_server_adds_facts_to_the_static_answer() -> TestRes
         );
     }
     for (from, to) in [
-        ("main.ts#fallback", "shapes.ts#Square"),
-        ("main.ts#total/shape", "shapes.ts#Square"),
-        ("main.ts#each/shape", "shapes.ts#Square"),
-        ("shapes.ts#make", "shapes.ts#Square"),
-        ("shapes.ts#registry/circle", "shapes.ts#Circle"),
+        ("main#fallback", "shapes#Square"),
+        ("main#total/shape", "shapes#Square"),
+        ("main#each/shape", "shapes#Square"),
+        ("shapes#make", "shapes#Square"),
+        ("shapes#registry/circle", "shapes#Circle"),
     ] {
         assert_eq!(engine.providers("hasType", from, to), ["lsp"]);
     }
-    for class in ["shapes.ts#Square", "shapes.ts#Circle"] {
+    for class in ["shapes#Square", "shapes#Circle"] {
         assert_eq!(
-            engine.providers("implements", class, "shapes.ts#Shape"),
+            engine.providers("implements", class, "shapes#Shape"),
             ["lsp", "static"]
         );
     }
@@ -545,9 +545,9 @@ async fn live_typescript_language_server_adds_facts_to_the_static_answer() -> Te
     let counts = assert_engine_rule(&static_facts, &engine, "lsp");
     assert_more(&counts, &["calls", "references", "hasType"]);
     for (from, to) in [
-        ("main.ts#total", "shapes.ts#Square/area"),
-        ("main.ts#lookup", "shapes.ts#Circle/area"),
-        ("main.ts#mapped", "shapes.ts#Circle/area"),
+        ("main#total", "shapes#Square/area"),
+        ("main#lookup", "shapes#Circle/area"),
+        ("main#mapped", "shapes#Circle/area"),
     ] {
         assert_eq!(engine.providers("calls", from, to), ["lsp"]);
     }

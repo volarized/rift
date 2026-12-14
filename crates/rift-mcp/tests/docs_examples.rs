@@ -11,7 +11,7 @@ use std::path::Path;
 
 use global_api::{FixtureOptions, GlobalFixture, SymbolFixture};
 use rift_history::fixture::{commit_all_at, git, init};
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::revision::Revision;
 use rmcp::{RoleClient, model::ReadResourceRequestParams, service::RunningService};
 use serde_json::{Map, Value, json};
@@ -242,7 +242,7 @@ fn check_search_examples(examples: &Map<String, Value>) -> TestResult<()> {
     assert_eq!(rows.len(), 5, "{table}");
     assert!(
         rows.iter()
-            .any(|row| row.contains("<rift://symbol/local/~/rust/example_project/config#Config>")),
+            .any(|row| row.contains("<rift://symbol/rust/example_project/config#Config>")),
         "{table}"
     );
     assert!(
@@ -386,14 +386,20 @@ async fn capture_routed_examples(examples: &mut Map<String, Value>) -> TestResul
         Some(configuration),
     )
     .await?;
-    let collected = global_api::collected_identity(SymbolFixture::Valid, "beacon");
+    let collected = workspace_client::owner_symbol_request(&global_api::collected_identity(
+        SymbolFixture::Valid,
+        "beacon",
+    ))?;
+    let collected = collected["fqdn"]
+        .as_str()
+        .ok_or("collected symbol address")?;
     let local = captured_seed(&client, "beacon", "lib.rs").await?;
     for &(name, query) in PACKAGE_QUERIES {
         let example = capture_query(&client, json!({ "query": query })).await?;
         let rows = workspace_client::query::rows(&example["json"])?;
         assert!(
             rows.iter().any(|row| {
-                workspace_client::query::iri(row, "id").ok() == Some(collected.as_str())
+                workspace_client::query::iri(row, "id").ok() == Some(collected)
                     && workspace_client::query::literal(row, "registry").ok() == Some("crates.io")
             }),
             "{name} must return the collected package symbol: {example}"
@@ -462,11 +468,13 @@ async fn capture_missing_examples(
     workspace: &Path,
     examples: &mut Map<String, Value>,
 ) -> TestResult<()> {
-    let identity = SymbolFqdn::parse(anchor)?;
-    let missing_id = identity
-        .with_path(&identity.path().with_declarations(vec!["beacn".to_owned()]))?
-        .as_str()
-        .to_owned();
+    let identity = SymbolAddress::parse(anchor)?;
+    let missing_id = SymbolAddress::new(
+        &identity.language(),
+        &identity.path().with_declarations(vec!["beacn".to_owned()]),
+    )?
+    .as_str()
+    .to_owned();
     let missing = capture_tool(client, "symbols", symbol_request(&missing_id)?, false).await?;
     assert_eq!(
         missing["json"]["symbols"][0]["candidates"],

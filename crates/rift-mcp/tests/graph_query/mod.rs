@@ -292,12 +292,20 @@ async fn rust_analyzer_supplies_a_call_on_an_inferred_receiver() -> TestResult {
             &rift_core::TextFileInclusion::default(),
             rift_protocol::configuration::HistoryConfiguration::default(),
         )?;
-        let seed = rift_protocol::identity::SymbolFqdn::parse(root.as_str())?;
+        let seed = captured
+            .symbol_candidate_catalog(&serde_json::from_value(json!({"fqdn": root}))?)?
+            .contributions()
+            .next()
+            .ok_or("root candidate")?
+            .identity()
+            .owner()
+            .clone();
         let outgoing = captured.edges().outgoing(&seed);
         assert!(
-            outgoing
-                .iter()
-                .any(|edge| edge.to().as_str() == direct.as_str()),
+            outgoing.iter().any(
+                |edge| rift_analysis::PackageAnalyzer::owner_address(edge.to())
+                    .is_ok_and(|address| address.as_str() == direct.as_str())
+            ),
             "captured static edge from {root} to {direct}: {outgoing:?}"
         );
         let exact = statement(&client, format!("ASK {{ <{root}> :calls <{direct}> }}")).await?;
@@ -505,7 +513,7 @@ async fn anchored_call_usages_keep_exact_invocation_ranges() -> TestResult {
 
     let uncovered = statement(
         &client,
-        "ASK { <rift://symbol/pypi/otherpkg/~/python/otherpkg#entry> \
+        "ASK { <rift://symbol/python/otherpkg#entry> \
          :usages ?u . ?u :kind 'calls' }",
     )
     .await?;
@@ -557,11 +565,13 @@ async fn static_edge_provider_filters_captured_calls() -> TestResult {
     )];
     let (_directory, client, task) = served_workspace(&files, None).await?;
     let seed = identity(&client, "root").await?;
+    let traversal_seed =
+        crate::workspace_client::captured_owner(&client, "root", "entry.mjs").await?;
     let raw = crate::workspace_client::call_retrying_acceptance(
         &client,
         crate::workspace_client::tool_request(
             "search_retrieval",
-            &json!({"traversal": {"seed": seed, "direction": "out", "kinds": ["calls"]}}),
+            &json!({"traversal": {"seed": traversal_seed, "direction": "out", "kinds": ["calls"]}}),
         ),
     )
     .await?;
@@ -623,7 +633,15 @@ async fn embedded_edge_provider_filters_inferred_python_calls() -> TestResult {
         &rift_core::TextFileInclusion::default(),
         rift_protocol::configuration::HistoryConfiguration::default(),
     )?;
-    let root = rift_protocol::identity::SymbolFqdn::parse(&identity(&client, "root").await?)?;
+    let address = identity(&client, "root").await?;
+    let root = captured
+        .symbol_candidate_catalog(&serde_json::from_value(json!({"fqdn": address}))?)?
+        .contributions()
+        .next()
+        .ok_or("root candidate")?
+        .identity()
+        .owner()
+        .clone();
     let outgoing = captured.edges().outgoing(&root);
     assert!(
         outgoing
@@ -893,7 +911,7 @@ async fn disabled_local_symbol_inventory_keeps_an_exact_local_symbol() -> TestRe
     .await?;
     let answer = statement(
         &client,
-        "SELECT ?name { <rift://symbol/local/~/python/graph#beacon> :name ?name }",
+        "SELECT ?name { <rift://symbol/python/graph#beacon> :name ?name }",
     )
     .await?;
     let [row] = query::rows(&answer)? else {

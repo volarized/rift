@@ -257,7 +257,12 @@ fn vocabulary(key: &str) -> NamedNode {
 }
 
 fn named(iri: &str) -> Result<NamedNode, RiftError> {
-    NamedNode::new(iri.to_owned()).map_err(|_| projection_failure())
+    let iri = if iri.starts_with("rift://symbol/") {
+        super::symbol_iri(&rift_protocol::read::SymbolFqdn::parse(iri)?)?
+    } else {
+        iri.to_owned()
+    };
+    NamedNode::new(iri).map_err(|_| projection_failure())
 }
 
 fn projection_failure() -> RiftError {
@@ -315,7 +320,10 @@ mod tests {
             .iter()
             .zip([("npmjs.org", "parse"), ("registry.example", "other")])
         {
-            assert_eq!(row["id"]["value"], id);
+            assert_eq!(
+                row["id"]["value"],
+                "rift://symbol/typescript/@scope/parser/sub#default"
+            );
             assert_eq!(row["registry"]["value"], registry);
             assert_eq!(row["name"]["value"], name);
         }

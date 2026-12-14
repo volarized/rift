@@ -30,32 +30,28 @@ pub(crate) type ServedWorkspace = (
 );
 
 /// Projects a discovered internal owner onto the public symbol address.
-pub(crate) fn symbol_request(id: &str) -> TestResult<Value> {
+pub(crate) fn owner_symbol_request(id: &str) -> TestResult<Value> {
     let fqdn = rift_analysis::PackageAnalyzer::owner_address(
         &rift_protocol::identity::SymbolFqdn::parse(id)?,
     )?;
     Ok(json!({"fqdn":fqdn}))
 }
 
-/// Selects a captured source in the discovered project or profile.
+/// Selects a public address returned by SPARQL.
+pub(crate) fn symbol_request(id: &str) -> TestResult<Value> {
+    Ok(json!({"fqdn": rift_protocol::identity::SymbolAddress::parse(id)?}))
+}
+
+/// Selects a captured source in the served local project.
 pub(crate) fn symbol_source_request(id: &str, path: &str) -> TestResult<Value> {
-    use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolNamespace};
+    use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
     let mut request = symbol_request(id)?;
-    let owner = rift_protocol::identity::SymbolFqdn::parse(id)?.namespace();
-    let (project, profile) = match owner {
-        SymbolNamespace::Local => ("local".into(), None),
-        SymbolNamespace::NamedLocal { name } => (name, None),
-        SymbolNamespace::ProfileLocal { name } => ("local".into(), Some(name)),
-        SymbolNamespace::NamedProfileLocal { project, name } => (project, Some(name)),
-        _ => return Err("a local source owner is required".into()),
-    };
-    let mut uri = SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path.into()))
-        .selector("project", project)
-        .selector("worktree", "local");
-    if let Some(profile) = profile {
-        uri = uri.selector("profile", profile);
-    }
-    request["source"] = json!(uri.build()?);
+    request["source"] = json!(
+        SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path.into()))
+            .selector("project", "local")
+            .selector("worktree", "local")
+            .build()?
+    );
     Ok(request)
 }
 
@@ -71,7 +67,7 @@ pub(crate) async fn follow_release_symbol(
     range: std::ops::Range<u64>,
     text: &str,
 ) -> TestResult<Value> {
-    let fqdn = symbol_request(id)?["fqdn"].clone();
+    let fqdn = owner_symbol_request(id)?["fqdn"].clone();
     let read = call_retrying_acceptance(
         client,
         tool_request("symbols", &json!({"fqdn": fqdn, "source": requested})),
@@ -643,17 +639,47 @@ pub(crate) async fn captured_seed(
     let end = query::literal(row, "end")?.parse::<u64>()?;
     assert!(start < end, "original byte range: {row}");
     let identity = query::iri(row, "symbol")?;
-    let parsed = rift_protocol::identity::SymbolFqdn::parse(identity)?;
-    assert_eq!(
-        parsed.namespace(),
-        rift_protocol::identity::SymbolNamespace::Local,
-        "original owner: {row}"
-    );
+    if identity.contains("/~/") {
+        let owner = rift_protocol::identity::SymbolFqdn::parse(identity)?;
+        assert!(!rift_analysis::PackageAnalyzer::has_public_address(&owner));
+    } else {
+        assert_eq!(
+            rift_protocol::identity::SymbolAddress::parse(identity)?.as_str(),
+            identity
+        );
+    }
     assert!(
         answer["view"]["id"].is_string(),
         "captured query selection: {answer}"
     );
     Ok(identity.to_owned())
+}
+
+/// Selects the internal local owner used by the legacy traversal producer.
+pub(crate) async fn captured_owner(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    name: &str,
+    path: &str,
+) -> TestResult<String> {
+    let answer = call_retrying_acceptance(
+        client,
+        tool_request(
+            "search_retrieval",
+            &json!({"query": name, "target": "symbol", "paths": {"include": [path]}}),
+        ),
+    )
+    .await?;
+    let rows = answer["results"]
+        .as_array()
+        .ok_or("captured producer results")?;
+    let identity = rows
+        .iter()
+        .find(|row| row["hit"]["symbol"]["name"] == name && row["path"] == path)
+        .and_then(|row| row["hit"]["symbol"]["fqdn"].as_str())
+        .ok_or_else(|| format!("captured owner {name} at {path}: {answer}"))?;
+    Ok(rift_protocol::identity::SymbolFqdn::parse(identity)?
+        .as_str()
+        .to_owned())
 }
 
 /// Reads syntax metadata and exact source text through the supported query surface.

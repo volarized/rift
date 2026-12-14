@@ -961,3 +961,41 @@ fn kotlin_expect_and_actual_declarations_stay_one_candidate() {
     );
     assert_eq!(pagination.total, 2);
 }
+
+#[test]
+fn file_module_addresses_retain_each_captured_extension_candidate() {
+    let root = tempfile::tempdir().expect("workspace");
+    for (path, text) in [
+        ("entry.ts", "export const value = 1;"),
+        ("entry.d.ts", "export declare const value: number;"),
+    ] {
+        std::fs::write(root.path().join(path), text).expect("source");
+    }
+    let index = WorkspaceIndex::build(
+        root.path(),
+        crate::WorkspaceIndexLimits::default(),
+        &rift_core::SourceVisibility::default(),
+        &rift_core::TextFileInclusion::default(),
+    )
+    .expect("index");
+    let request = unselected(
+        &SymbolAddress::parse("rift://symbol/typescript/entry").expect("module address"),
+    );
+    let catalog = index.symbol_candidates(&request).expect("catalog");
+    let owners = catalog
+        .contributions()
+        .map(|row| row.identity().owner().clone())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(owners.len(), 2);
+    let SymbolCandidatesResult::Candidates { candidates, .. } = catalog.read(&request) else {
+        panic!("module candidates");
+    };
+    assert_eq!(candidates.len(), 2);
+    let files = candidates
+        .iter()
+        .flat_map(|candidate| candidate.sources.iter())
+        .map(|source| source.uri.target().clone())
+        .collect::<Vec<_>>();
+    assert!(files.contains(&SourceTarget::Path("entry.ts".into())));
+    assert!(files.contains(&SourceTarget::Path("entry.d.ts".into())));
+}

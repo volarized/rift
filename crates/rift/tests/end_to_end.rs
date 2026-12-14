@@ -166,27 +166,27 @@ const DECLARATION_READS: &[(&str, &str, Option<&str>)] = &[
     ),
     ("rust/rift_live_fixture#Round", "export", None),
     (
-        "javascript/@file/main.js#outer/local",
+        "javascript/main#outer/local",
         "variable",
-        Some("javascript/@file/main.js#outer"),
+        Some("javascript/main#outer"),
     ),
     (
-        "javascript/@file/main.js#obj/method",
+        "javascript/main#obj/method",
         "method",
-        Some("javascript/@file/main.js#obj"),
+        Some("javascript/main#obj"),
     ),
     (
-        "javascript/@file/main.js#default/anon",
+        "javascript/main#default/anon",
         "method",
-        Some("javascript/@file/main.js#default"),
+        Some("javascript/main#default"),
     ),
     (
-        "javascript/@file/main.js#Widget/count",
+        "javascript/main#Widget/count",
         "property",
-        Some("javascript/@file/main.js#Widget"),
+        Some("javascript/main#Widget"),
     ),
-    ("javascript/@file/main.js#major", "variable", None),
-    ("javascript/@file/main.js#mi", "variable", None),
+    ("javascript/main#major", "variable", None),
+    ("javascript/main#mi", "variable", None),
     ("python/pkg", "module", None),
     ("python/pkg#Model", "export", None),
     ("python/pkg/models#A", "variable", None),
@@ -252,7 +252,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
                 "A, B = 1, 2\ntype Pair = tuple[int, int]\nif True:\n    FLAG = 1\nclass Model:\n    def __init__(self):\n        self.name = 'x'\n    def save(self):\n        pass\n",
             ),
         ],
-        "",
+        "[global]\nenabled = false\n",
         &assigned_port_key()?,
     )?;
     let root = directory.path();
@@ -287,24 +287,29 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         "the server probed this machine's own toolchain: {map:#}"
     );
     for &(path, kind, container) in DECLARATION_READS {
-        let id = format!("rift://symbol/local/~/{path}");
+        let id = format!("rift://symbol/{path}");
         let answer = proxied_call(
             &client,
             "symbols",
             &json!({"fqdn":id, "page":1, "max_results":10}),
         )
         .await?;
-        assert_eq!(answer["symbol"]["fqdn"], id, "{answer}");
-        assert_eq!(answer["symbol"]["kind"], kind, "{answer}");
-        let expected = container.map(|path| format!("rift://symbol/local/~/{path}"));
-        assert_eq!(
-            answer["symbol"]["container"].as_str(),
-            expected.as_deref(),
-            "{answer}"
-        );
+        let candidate = &answer["candidates"][0];
+        assert_eq!(candidate["symbol"]["fqdn"], id, "{answer}");
+        assert_eq!(candidate["symbol"]["kind"], kind, "{answer}");
+        if let Some(container) = container {
+            let expected = format!("rift://symbol/{container}");
+            let graph = proxied_call(
+                &client,
+                "search",
+                &json!({"query": format!("ASK {{ <{expected}> :contains <{id}> }}")}),
+            )
+            .await?;
+            assert_eq!(graph["answer"]["value"], true, "{graph}");
+        }
         if kind != "export" {
             assert_eq!(
-                answer["declarations"].as_array().map(Vec::len),
+                candidate["sources"].as_array().map(Vec::len),
                 Some(1),
                 "{answer}"
             );
@@ -322,16 +327,22 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
 async fn declaration_pages(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
 ) -> TestResult {
-    let id = "rift://symbol/local/~/rust/rift_live_fixture#Point/x";
+    let id = "rift://symbol/rust/rift_live_fixture#Point/x";
     let request = json!({"fqdn":id, "page":1, "max_results":1});
     let symbol = proxied_call(client, "symbols", &request).await?;
-    let revision = symbol["revision"].as_str().ok_or("symbol revision")?;
+    let inventory = proxied_call(
+        client,
+        "search",
+        &json!({"query":format!("ASK {{ <{id}> a :Symbol }}")}),
+    )
+    .await?;
+    let revision = inventory["revision"].as_str().ok_or("symbol revision")?;
     assert_eq!(
         symbol["pagination"],
         json!({"page":1,"pages":1,"max_results":1,"total":1})
     );
     assert!(
-        symbol["symbol"]["kinds"]
+        symbol["candidates"][0]["symbol"]["kinds"]
             .as_array()
             .ok_or("symbol kinds")?
             .contains(&json!("member"))
@@ -353,7 +364,7 @@ async fn declaration_pages(
         (
             "symbols",
             json!({"fqdn":id,"revision":revision,"page":2,"max_results":1}),
-            "declarations",
+            "candidates",
         ),
         (
             "search",
@@ -372,7 +383,9 @@ async fn declaration_pages(
             answer["pagination"],
             json!({"page":2,"pages":1,"max_results":1,"total":1})
         );
-        assert_eq!(answer["revision"], revision);
+        if tool == "search" {
+            assert_eq!(answer["revision"], revision);
+        }
     }
 
     Ok(())

@@ -1,14 +1,13 @@
 //! Routes graph queries and combines the existing project retrieval producers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use rift_error::{RiftError, errors};
 use rift_protocol::context::PublicationAgreement;
-use rift_protocol::identity::SymbolFqdn;
-use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
+use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult};
 use rift_protocol::read::{
     ReadWarning, SearchParams, SearchParamsTarget, SearchResult, SearchScope,
 };
@@ -182,14 +181,6 @@ impl RiftProxy {
         limits: GraphLimits,
         deadline: tokio::time::Instant,
     ) -> Result<Response, RiftError> {
-        if let Some((backend, statement)) = dispatched_project_query(&query)? {
-            let mut dispatched = request.clone();
-            dispatched
-                .arguments
-                .get_or_insert_default()
-                .insert("query".to_owned(), statement.into());
-            return self.forward_query_to(&backend, dispatched).await;
-        }
         let mut combined = false;
         for service in query.retrieval_requests() {
             let backends = self.candidate_backends(&service.request)?;
@@ -209,41 +200,6 @@ impl RiftProxy {
         tokio::time::timeout_at(deadline, self.evaluate_retrieval(request, query, limits))
             .await
             .map_err(|_| query_failure("combined retrieval exceeded its request deadline"))?
-    }
-
-    async fn forward_query_to(
-        &self,
-        backend: &str,
-        request: CallToolRequestParams,
-    ) -> Result<Response, RiftError> {
-        let owner = self
-            .backends
-            .get(backend)
-            .ok_or_else(|| self.registrations.refusal(backend, "search", "scope"))?;
-        let response = owner.forward_read(request).await?;
-        let Ok(CallToolResponse::Complete(result)) = &response else {
-            return Ok(response);
-        };
-        if result.is_error == Some(true) {
-            return Ok(response);
-        }
-        let mut answer: QueryReadResult = decode(result)?;
-        match &mut answer {
-            QueryReadResult::Results(result) => {
-                qualify_answer(&mut result.answer, backend)?;
-                identity::qualify_warnings(&mut result.warnings, backend)?;
-            }
-            QueryReadResult::Unavailable(SearchUnavailable::Unavailable { warnings, .. }) => {
-                identity::qualify_warnings(warnings, backend)?;
-            }
-        }
-        let mut meta = result.meta.clone();
-        let display = QueryOutput::take_display(&mut meta);
-        let mut qualified = render(QueryOutput::new(answer, display));
-        if let Ok(CallToolResponse::Complete(qualified)) = &mut qualified {
-            qualified.meta = meta;
-        }
-        Ok(qualified)
     }
 
     async fn evaluate_retrieval(
@@ -521,30 +477,6 @@ impl RiftProxy {
     }
 }
 
-fn dispatched_project_query(query: &GraphQuery) -> Result<Option<(String, String)>, RiftError> {
-    use rift_search::sparql::SymbolSelection;
-
-    let syntax = query
-        .syntax_element_selection()
-        .map(|selection| selection.symbols);
-    let seed = match syntax {
-        Some(SymbolSelection::Identified(id)) => SymbolFqdn::parse(id)?,
-        _ => match query.adjacency_selection() {
-            Some(selected) => selected.seed,
-            None => return Ok(None),
-        },
-    };
-    let Some(backend) = identity::backend_key(&seed.namespace()) else {
-        return Ok(None);
-    };
-    let local = identity::dispatch_id(&seed, &backend)?;
-    let statement = match syntax {
-        Some(SymbolSelection::Identified(_)) => query.dispatched_syntax(&local)?,
-        _ => query.dispatched_adjacency(&local)?,
-    };
-    Ok(Some((backend, statement)))
-}
-
 /// Parses one statement and selects the workspace's `[search] default_scope` for every
 /// service naming no `:scope`, so backend routing meets the scope the primary server
 /// evaluates the same statement under.
@@ -687,48 +619,6 @@ fn proxy_view<'a>(
         id,
         expires_at: expires.to_string(),
     })
-}
-
-fn qualify_answer(answer: &mut QueryAnswer, backend: &str) -> Result<(), RiftError> {
-    match answer {
-        QueryAnswer::Bindings { bindings, .. } => {
-            for term in bindings.iter_mut().flat_map(BTreeMap::values_mut) {
-                qualify_term(term, backend)?;
-            }
-        }
-        QueryAnswer::Graph { triples } => {
-            for triple in triples {
-                for term in [
-                    &mut triple.subject,
-                    &mut triple.predicate,
-                    &mut triple.object,
-                ] {
-                    qualify_term(term, backend)?;
-                }
-            }
-        }
-        QueryAnswer::Boolean { .. } => {}
-    }
-    Ok(())
-}
-
-fn qualify_term(term: &mut RdfTerm, backend: &str) -> Result<(), RiftError> {
-    match term {
-        RdfTerm::Iri { value } if value.starts_with("rift://symbol/local/~/") => {
-            if let Ok(mut id) = SymbolFqdn::parse(value) {
-                identity::qualify_id(&mut id, backend)?;
-                value.clear();
-                value.push_str(id.as_str());
-            }
-        }
-        RdfTerm::Triple { value } => {
-            for term in [&mut value.subject, &mut value.predicate, &mut value.object] {
-                qualify_term(term, backend)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 fn unavailable(reason: SymbolUnavailableReason) -> QueryReadResult {
