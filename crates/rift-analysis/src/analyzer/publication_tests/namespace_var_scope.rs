@@ -66,10 +66,7 @@ impl Placement {
         let found = analyze(&manifest, &files);
         let publication = found.publication();
         publication.validate_facts().expect("valid namespace facts");
-        let language = match self.extension {
-            "ts" => "typescript",
-            _ => "typescript:tsx",
-        };
+        let language = "typescript";
         let module = if self.entry {
             format!("rift://symbol/{language}/beacon")
         } else {

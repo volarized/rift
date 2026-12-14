@@ -853,7 +853,7 @@ fn local_owner_without_captured_entry_metadata_uses_relative_module() {
     let result = prepared_project(&rift_protocol::identity::SymbolNamespace::Local, None);
     assert_eq!(
         result.anchors["index.d.ts"]["format"].as_str(),
-        "rift://symbol/typescript/index.d.ts#format"
+        "rift://symbol/typescript/index#format"
     );
     assert!(result.exports.is_empty());
     assert!(result.mappings.is_empty());

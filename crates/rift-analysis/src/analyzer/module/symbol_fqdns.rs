@@ -98,18 +98,20 @@ fn identity(found: &PreparedModule, path: &str, name: &str) -> SymbolAddress {
 #[test]
 fn typescript_local_files_and_tsx_use_relative_modules() {
     for (path, address) in [
-        ("src/main.ts", "rift://symbol/typescript/src/main.ts#beacon"),
-        (
-            "src/main.tsx",
-            "rift://symbol/typescript/src/main.tsx#beacon",
-        ),
+        ("src/main.ts", "rift://symbol/typescript/src/main#beacon"),
+        ("src/main.tsx", "rift://symbol/typescript/src/main#beacon"),
     ] {
         let found = prepared(
             &[(path, "export function beacon(): number { return 1; }")],
             &[],
         );
         let id = identity(&found, path, "beacon");
-        assert_eq!(id.path(), SymbolPath::file(path, vec!["beacon".to_owned()]));
+        assert_eq!(
+            id.path(),
+            SymbolAddress::parse(address)
+                .expect("public address")
+                .path()
+        );
         assert_eq!(found.anchors[path]["beacon"].as_str(), address);
         let public = crate::PackageAnalyzer::symbol_address(
             &SymbolNamespace::Local,
@@ -238,7 +240,7 @@ fn missing_container_token_keeps_valid_member_identity() {
     let found = prepared(&[("main.ts", "class Container { method() {}\n")], &[]);
     assert_eq!(
         identity(&found, "main.ts", "method").as_str().to_owned(),
-        "rift://symbol/typescript/main.ts#method"
+        "rift://symbol/typescript/main#method"
     );
     assert!(!found.anchors["main.ts"].contains_key("Container"));
 }
@@ -256,7 +258,10 @@ fn document_declarations_use_original_paths_and_qualified_names() {
         for path in [path, other.as_str()] {
             assert_eq!(
                 identity(&found, path, name).path(),
-                SymbolPath::file(path, vec![name.to_owned()])
+                SymbolPath::declaration(
+                    path.split('/').map(str::to_owned).collect(),
+                    vec![name.to_owned()]
+                )
             );
             assert_eq!(
                 found.anchors[path][name].as_str(),

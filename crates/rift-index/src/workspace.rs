@@ -17107,6 +17107,8 @@ mod tests {
         for (index, id) in [(&primary, &primary_id), (&named, &named_id)] {
             assert_canonical_physical_bindings(index, id);
         }
+        assert_canonical_physical_bindings(&primary, &named_id);
+        assert_canonical_physical_bindings(&named, &primary_id);
     }
 
     fn split_documentation_fixture(module: &str) -> (tempfile::TempDir, WorkspaceIndex) {
@@ -17407,7 +17409,7 @@ mod tests {
         );
         assert!(index.canonical_examples(0).is_err());
         assert!(index.canonical_examples(index.results_max() + 1).is_err());
-        let (_, foreign) = crate::documentation::declarations(
+        let (_, named_examples) = crate::documentation::declarations(
             &index.files,
             &index.semantics,
             &SymbolNamespace::NamedLocal {
@@ -17416,12 +17418,7 @@ mod tests {
             crate::documentation::AttachmentSelection::Scan,
             None,
         );
-        assert_eq!(
-            foreign,
-            index
-                .canonical_examples(index.results_max())
-                .expect("owner-independent addresses")
-        );
+        assert_eq!(named_examples, examples);
     }
 
     #[test]
@@ -17956,7 +17953,8 @@ mod tests {
                 }))
         );
         for record in wide_records {
-            assert!(record.identity().is_some());
+            let identity = record.identity().expect("long canonical address");
+            assert_eq!(identity.path().declarations(), std::slice::from_ref(&name));
             assert_eq!(record.contributions().len(), 1);
             let key = &record.contributions()[0];
             assert_eq!(key.reference().symbol().as_str().len(), 71);

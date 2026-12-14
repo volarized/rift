@@ -19,6 +19,7 @@ pub(in crate::analyzer) fn symbol_address(
         let file = module
             .last_mut()
             .expect("file modules contain a filename segment");
+        // Extensionless files and JSON modules are imported by their full filename.
         let extension = [
             EcmaScriptExtension::Dmts,
             EcmaScriptExtension::Dcts,
@@ -33,7 +34,11 @@ pub(in crate::analyzer) fn symbol_address(
             EcmaScriptExtension::Js,
         ]
         .into_iter()
-        .find_map(|extension| file.strip_suffix(extension.as_str()));
+        .find_map(|extension| file.strip_suffix(extension.as_str()))
+        .or_else(|| {
+            (!file.contains('.') || file.ends_with(EcmaScriptExtension::Json.as_str()))
+                .then_some(file.as_str())
+        });
         *file = extension
             .ok_or_else(|| errors::analysis::package_input_identity_invalid().error())?
             .to_owned();

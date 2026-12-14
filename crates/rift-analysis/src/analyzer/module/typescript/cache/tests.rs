@@ -85,7 +85,7 @@ fn cached_scope_prefix_requires_the_exact_anchor_map() {
     let first = current.values().next().expect("first symbol");
     let scope = namespace.common_scope(current).expect("relative namespace");
     assert_eq!(Some(scope), scope_prefix(first));
-    assert!(scope.ends_with("/src/nested/a.ts"));
+    assert!(scope.ends_with("/src/nested/a"));
 
     let replacement = Arc::new(current.as_ref().clone());
     assert!(namespace.common_scope(&replacement).is_none());

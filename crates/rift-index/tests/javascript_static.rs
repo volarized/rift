@@ -235,8 +235,9 @@ returned.alias = returned.inner = value();
 ";
     for path in ["main.cjs", "main.cts"] {
         let (_directory, index) = workspace(&[(path, source)]);
-        let from = format!("{path}#req/get");
-        let to = format!("{path}#req/header");
+        let module = path.rsplit_once('.').expect("script extension").0;
+        let from = format!("{module}#req/get");
+        let to = format!("{module}#req/header");
         let aliases = index
             .edges()
             .edges()
@@ -254,19 +255,19 @@ returned.alias = returned.inner = value();
             &index,
             EdgeKind::Calls,
             &to,
-            &format!("{path}#value")
+            &format!("{module}#value")
         ));
         assert!(has_edge(
             &index,
             EdgeKind::Calls,
-            &format!("{path}#read"),
+            &format!("{module}#read"),
             &from
         ));
         assert!(!has_edge(
             &index,
             EdgeKind::Calls,
             &from,
-            &format!("{path}#value")
+            &format!("{module}#value")
         ));
     }
 }
@@ -369,8 +370,8 @@ fn test_commonjs_module_require_imports_store_known_file_targets() {
                 .filter(|edge| edge.kind() == EdgeKind::Imports)
                 .collect::<Vec<_>>();
             assert_eq!(imports.len(), 1, "{path} {declaration}: {imports:?}");
-            assert!(imports[0].from().as_str().contains("main."));
-            assert!(imports[0].to().as_str().contains("other."));
+            assert!(imports[0].from().as_str().ends_with("/main"));
+            assert!(imports[0].to().as_str().ends_with("/other"));
             assert!(!imports[0].to().as_str().ends_with("#app"));
             assert!(index.edges().edges().any(
                 |edge| edge.kind() == EdgeKind::Reads && edge.to().as_str().ends_with("#other")
@@ -728,8 +729,7 @@ fn calls(index: &WorkspaceIndex) -> Vec<(String, String)> {
         .map(|edge| {
             let tail = |identity: &str| {
                 identity
-                    .split_once("main.")
-                    .and_then(|(_, rest)| rest.split_once('#'))
+                    .split_once("main#")
                     .map_or_else(|| "<module>".to_owned(), |(_, name)| name.to_owned())
             };
             (tail(edge.from().as_str()), tail(edge.to().as_str()))
@@ -1148,8 +1148,8 @@ export type Shadow<Direct> = Direct;
         ("direct#Direct", "Direct", true),
         ("barrel/item#Via", "Via", true),
         ("preferred#Preferred", "Preferred", true),
-        ("direct.d.ts", "Direct", false),
-        ("barrel/index.d.ts", "Via", false),
+        ("direct", "Direct", false),
+        ("barrel/index", "Via", false),
     ] {
         assert!(
             index.edges().edges().any(|edge| {
@@ -1157,7 +1157,7 @@ export type Shadow<Direct> = Direct;
                 let start = usize::try_from(range.start()).expect("import start");
                 let end = usize::try_from(range.end()).expect("import end");
                 edge.kind() == EdgeKind::Imports
-                    && edge.from().as_str().ends_with("main.d.ts")
+                    && edge.from().as_str().ends_with("main")
                     && edge.to().as_str().ends_with(target)
                     && &source[start..end] == name
             }),
@@ -1167,10 +1167,26 @@ export type Shadow<Direct> = Direct;
             assert!(has_edge(&index, EdgeKind::HasType, "main#Selected", target));
         }
     }
+    let preferred = index
+        .edges()
+        .edges()
+        .find(|edge| {
+            edge.kind() == EdgeKind::Imports && edge.to().as_str().ends_with("preferred#Preferred")
+        })
+        .expect("preferred type import");
+    assert_eq!(
+        preferred
+            .target_source()
+            .expect("selected physical declaration")
+            .unit()
+            .key()
+            .as_str(),
+        "preferred.ts"
+    );
     assert!(!index.edges().edges().any(|edge| {
-        (edge.from().as_str().ends_with("main.d.ts")
+        (edge.from().as_str().ends_with("main")
             && edge.kind() == EdgeKind::Imports
-            && ["#Ambiguous", "#Mixed", "preferred#Preferred"]
+            && ["#Ambiguous", "#Mixed"]
                 .iter()
                 .any(|wrong| edge.to().as_str().ends_with(wrong)))
             || (edge.from().as_str().ends_with("main#Shadow")
@@ -1197,8 +1213,8 @@ fn test_typescript_type_star_reexports_keep_the_written_modules_and_selected_typ
         module_manifest(),
     );
     for (kind, from, to) in [
-        (EdgeKind::Imports, "main.d.ts", "barrel.d.ts"),
-        (EdgeKind::Imports, "main.d.ts", "leaf#Item"),
+        (EdgeKind::Imports, "main", "barrel"),
+        (EdgeKind::Imports, "main", "leaf#Item"),
         (EdgeKind::HasType, "main#Selected", "leaf#Item"),
     ] {
         assert!(has_edge(&index, kind, from, to), "{kind:?} {from} {to}");
@@ -1208,8 +1224,8 @@ fn test_typescript_type_star_reexports_keep_the_written_modules_and_selected_typ
         .edges()
         .find(|edge| {
             edge.kind() == EdgeKind::Imports
-                && edge.from().as_str().ends_with("barrel.d.ts")
-                && edge.to().as_str().ends_with("leaf.d.ts")
+                && edge.from().as_str().ends_with("barrel")
+                && edge.to().as_str().ends_with("leaf")
         })
         .expect("written type-only star module edge");
     assert_eq!(written.occurrence().unit().key().as_str(), "barrel.d.ts");
@@ -1677,7 +1693,7 @@ export const value: Base = { base: 1 }
         assert!(
             index.edges().edges().any(|edge| {
                 edge.kind() == EdgeKind::Imports
-                    && edge.from().as_str().ends_with("main.ts")
+                    && edge.from().as_str().ends_with("main")
                     && edge.to().as_str().ends_with(target)
             }),
             "{target}"
@@ -1776,18 +1792,18 @@ export function use(value: Item) { return [new Value(), missing, other] }
             .edges()
             .filter(|edge| {
                 edge.kind() == EdgeKind::Imports
-                    && edge.from().as_str().ends_with("probe.ts")
+                    && edge.from().as_str().ends_with("probe")
                     && edge.to().as_str().ends_with(to)
             })
             .count()
     };
     assert_eq!(imports("leaf#Item"), 1);
-    assert_eq!(imports("bridge.ts"), 1);
+    assert_eq!(imports("bridge"), 1);
     assert_eq!(imports("leaf#Value"), 1);
     // A name declared in the written module adds no module edge, and neither does a name
     // or a module that resolves to nothing.
-    assert_eq!(imports("leaf.ts"), 0);
-    assert_eq!(imports("nowhere.ts"), 0);
+    assert_eq!(imports("leaf"), 0);
+    assert_eq!(imports("nowhere"), 0);
 }
 
 #[test]
@@ -2267,7 +2283,7 @@ fn test_imports_of_a_directory_specifier_name_its_index_module() {
     assert!(has_edge(
         &index,
         EdgeKind::Imports,
-        "text.ts",
+        "text",
         "/typescript/fixture"
     ));
 }
@@ -3828,7 +3844,12 @@ fn test_npm_entries_outside_the_index_leave_the_package_index_its_own_path() {
         let expected = ["big.js", "index.js"]
             .into_iter()
             .filter(|path| !limited || *path == "index.js")
-            .map(|path| format!("rift://symbol/javascript/{path}#load"))
+            .map(|path| {
+                format!(
+                    "rift://symbol/javascript/{}#load",
+                    path.trim_end_matches(".js")
+                )
+            })
             .collect::<Vec<_>>();
         assert_eq!(identities, expected, "{main}");
     }
@@ -4037,7 +4058,7 @@ fn test_commonjs_module_value_aliases_and_assigned_values_resolve() {
             "express#createApplication",
             "utils#exports/taken",
         ),
-        (EdgeKind::Writes, "/utils.js", "utils#methods"),
+        (EdgeKind::Writes, "/utils", "utils#methods"),
         (EdgeKind::Calls, "main#use", "utils#normalize"),
         (EdgeKind::Calls, "main#use", "application2#run"),
         (EdgeKind::Imports, "main#normalize", "utils#normalize"),
@@ -4047,14 +4068,14 @@ fn test_commonjs_module_value_aliases_and_assigned_values_resolve() {
     }
     assert!(!index.edges().edges().any(|edge| {
         edge.kind() == EdgeKind::Calls
-            && (edge.to().as_str().contains("dynamic.js")
+            && (edge.to().as_str().contains("dynamic")
                 || edge.from().as_str().ends_with("main#refuse"))
     }));
     // No write is owned by the declaration it writes.
     assert!(!index.edges().edges().any(|edge| {
         edge.kind() == EdgeKind::Writes
             && edge.from() == edge.to()
-            && edge.to().as_str().contains("utils.js")
+            && edge.to().as_str().contains("utils")
     }));
     let javascript =
         rift_protocol::read::Language::from_identity_segment("javascript").expect("language");
@@ -4301,7 +4322,8 @@ fn test_commonjs_module_values_declare_their_function_or_class() {
                 .any(|binding| binding.exported.is_none() && binding.local == symbol.name_range),
             "{path} binds its module value"
         );
-        let from = format!("use-{path}#use");
+        let module = path.rsplit_once('.').expect("script extension").0;
+        let from = format!("use-{module}#use");
         let mut expected = vec![
             (EdgeKind::Calls, (*name).to_owned()),
             (EdgeKind::Calls, "x".to_owned()),
@@ -4315,15 +4337,15 @@ fn test_commonjs_module_values_declare_their_function_or_class() {
                     has_edge(
                         &index,
                         EdgeKind::Contains,
-                        &format!("{path}#{name}"),
-                        &format!("{path}#{name}/{member}")
+                        &format!("{module}#{name}"),
+                        &format!("{module}#{name}/{member}")
                     ),
                     "{path} {member}"
                 );
             }
         }
         for (kind, to) in expected {
-            let to = format!("{path}#{to}");
+            let to = format!("{module}#{to}");
             assert!(has_edge(&index, kind, &from, &to), "{kind:?} {from} {to}");
         }
     }

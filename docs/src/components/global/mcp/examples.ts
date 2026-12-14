@@ -1,27 +1,7 @@
-import type { Arguments, FieldSpec } from "@/components/global/mcp/schema-form";
+import type { Arguments } from "@/components/global/mcp/schema-form";
 
 /** One named call the console offers for a tool. */
 export type ToolExample = { label: string; arguments: Arguments };
-
-/**
- * An older connected server can still advertise boolean include fields.
- * Convert the example's selection to that server's advertised shape.
- */
-export function argumentsFor(example: ToolExample, specs: FieldSpec[]): Arguments {
-  const include = example.arguments.include;
-  if (
-    !Array.isArray(include) ||
-    !specs.some((spec) => spec.name === "include" && spec.typeLabel === "object")
-  ) {
-    return example.arguments;
-  }
-  return {
-    ...example.arguments,
-    include: Object.fromEntries(
-      include.filter((member) => typeof member === "string").map((member) => [member, true]),
-    ),
-  };
-}
 
 type Package = { manager: string; registry: string; name: string; version?: string };
 
@@ -41,7 +21,7 @@ function symbolSearch(text: string, target: Package, projection = "?id ?registry
     ?hit :query "${text}"; :target "symbol"; :scope "global";
          :packages '${JSON.stringify([target])}'^^rdf:JSON;
          :symbol ?symbol;${source} :index ?index .
-    ?symbol :id ?id; :registry ?registry; :name ?name
+    ?symbol :fqdn ?id; :registry ?registry; :name ?name
   }
 }
 ORDER BY ?index
@@ -53,7 +33,7 @@ const PATTERN_SEARCH = `SELECT ?id ?registry ?source {
     ?hit :pattern "pub fn format"; :target "symbol"; :scope "global";
          :packages '${JSON.stringify([ITOA])}'^^rdf:JSON;
          :symbol ?symbol; :source ?source .
-    ?symbol :id ?id; :registry ?registry
+    ?symbol :fqdn ?id; :registry ?registry
   }
 }
 LIMIT 5`;
@@ -103,6 +83,7 @@ export const GLOBAL_EXAMPLES: Record<string, ToolExample[]> = {
       label: "Rust struct",
       arguments: {
         fqdn: ITOA_BUFFER,
+        context: { kind: "package", manager: ITOA.manager, registry: ITOA.registry, name: ITOA.name },
         revision: ITOA_REVISION,
         include: ["documentation"],
       },
@@ -111,13 +92,17 @@ export const GLOBAL_EXAMPLES: Record<string, ToolExample[]> = {
       label: "Python class",
       arguments: {
         fqdn: "rift://symbol/python/requests/sessions#Session",
+        context: { kind: "package", manager: "pypi", registry: "pypi.org", name: "requests" },
         registry: "pypi.org",
         include: ["documentation"],
       },
     },
     {
       label: "Node runtime",
-      arguments: { fqdn: "rift://symbol/javascript/fs#readFile" },
+      arguments: {
+        fqdn: "rift://symbol/javascript/fs#readFile",
+        context: { kind: "runtime", runtime: "node" },
+      },
     },
   ],
 };

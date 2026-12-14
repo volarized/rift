@@ -31,7 +31,10 @@ fn workspace_javascript_initializer_calls_keep_their_execution_owners() {
             );
             let owner = edge.edge_from.as_ref().expect("caller");
             assert!(
-                owner.as_str().ends_with(&format!("{path}{suffix}")),
+                owner.as_str().ends_with(&format!(
+                    "{}{suffix}",
+                    path.split_once('.').expect("script extension").0
+                )),
                 "{language}: {owner}"
             );
         }
@@ -221,14 +224,14 @@ fn test_typescript_export_overloads_keep_one_checked_callable() {
     );
     let imported = calls(&result, "main.ts").collect::<Vec<_>>();
     assert_eq!(imported.len(), 1, "{result:?}");
-    assert!(target(imported[0]).ends_with("jobs.ts#run"));
+    assert!(target(imported[0]).ends_with("jobs#run"));
     assert!(
         imported[0]
             .edge_from
             .as_ref()
             .expect("caller")
             .as_str()
-            .ends_with("main.ts#root")
+            .ends_with("main#root")
     );
     assert_eq!(calls(&result, "jobs.ts").count(), 1);
 }
@@ -406,7 +409,7 @@ fn test_commonjs_module_require_imports_keep_file_and_lexical_binding_facts() {
             .collect::<Vec<_>>();
         assert_eq!(imports.len(), 1, "{language}: {imports:?}");
         assert!(imports[0].target_binding.is_none(), "file import");
-        assert!(target(imports[0]).contains("other."));
+        assert!(target(imports[0]).ends_with("/other"));
         assert!(
             result
                 .occurrences
@@ -701,7 +704,7 @@ fn test_typescript_declared_interface_calls_survive_unrelated_member_writes() {
     let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
     assert_eq!(
         calls(&result, "main.ts").map(target).collect::<Vec<_>>(),
-        ["rift://symbol/typescript/main.ts#Task/run"]
+        ["rift://symbol/typescript/main#Task/run"]
     );
 }
 
@@ -712,9 +715,9 @@ fn test_typescript_overloaded_methods_keep_one_logical_call_target() {
     assert_eq!(
         calls(&result, "main.ts").map(target).collect::<Vec<_>>(),
         [
-            "rift://symbol/typescript/main.ts#Task/run",
-            "rift://symbol/typescript/main.ts#Worker",
-            "rift://symbol/typescript/main.ts#Worker/run"
+            "rift://symbol/typescript/main#Task/run",
+            "rift://symbol/typescript/main#Worker",
+            "rift://symbol/typescript/main#Worker/run"
         ]
     );
 }
@@ -725,7 +728,7 @@ fn test_typescript_duplicate_method_implementations_remain_unresolved() {
     let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
     assert_eq!(
         calls(&result, "main.ts").map(target).collect::<Vec<_>>(),
-        ["rift://symbol/typescript/main.ts#Task"]
+        ["rift://symbol/typescript/main#Task"]
     );
 }
 
@@ -734,7 +737,7 @@ fn test_typescript_deferred_calls_resolve_later_lexical_bindings() {
     let source = "namespace Tasks { export const root = () => leaf(); export const leaf = () => {}; } leaf(); const leaf = () => {};";
     let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
     let resolved = calls(&result, "main.ts").map(target).collect::<Vec<_>>();
-    assert_eq!(resolved, ["rift://symbol/typescript/main.ts#Tasks/leaf"]);
+    assert_eq!(resolved, ["rift://symbol/typescript/main#Tasks/leaf"]);
 }
 
 #[test]
@@ -745,7 +748,7 @@ fn test_typescript_deferred_callbacks_keep_immediate_shadowing() {
         .filter(|call| target_path_ends_with(call, &["leaf"]))
         .map(target)
         .collect::<Vec<_>>();
-    assert_eq!(resolved, ["rift://symbol/typescript/main.ts#root/leaf"]);
+    assert_eq!(resolved, ["rift://symbol/typescript/main#root/leaf"]);
 }
 
 #[test]
@@ -815,7 +818,7 @@ fn test_typescript_declared_receiver_types_resolve_imported_members() {
         WORK_MAX,
     );
     let resolved = calls(&result, "main.ts").map(target).collect::<Vec<_>>();
-    assert_eq!(resolved, ["rift://symbol/typescript/types.ts#Box/leaf"]);
+    assert_eq!(resolved, ["rift://symbol/typescript/types#Box/leaf"]);
     assert_eq!(
         result
             .occurrences
@@ -1165,7 +1168,7 @@ fn test_typescript_callable_initializers_keep_the_outer_caller() {
     assert!(calls.iter().all(|call| {
         call.edge_from
             .as_ref()
-            .is_some_and(|source| source.as_str() == "rift://symbol/typescript/main.ts#root")
+            .is_some_and(|source| source.as_str() == "rift://symbol/typescript/main#root")
     }));
 }
 
@@ -1239,7 +1242,7 @@ fn test_typescript_calls_use_the_enclosing_callable() {
         call.edge_from
             .as_ref()
             .map(rift_protocol::identity::SymbolAddress::as_str),
-        Some("rift://symbol/typescript/main.ts#root")
+        Some("rift://symbol/typescript/main#root")
     );
 }
 
@@ -1378,7 +1381,7 @@ fn test_typescript_namespace_member_reads_name_the_module() {
             .occurrences
             .iter()
             .any(|edge| edge.role == ReferenceRole::Read
-                && target(edge) == "rift://symbol/typescript/jobs.ts")
+                && target(edge) == "rift://symbol/typescript/jobs")
     );
 }
 
@@ -1401,7 +1404,7 @@ fn test_typescript_namespace_import_retains_an_empty_module() {
             .occurrences
             .iter()
             .any(|edge| edge.role == ReferenceRole::Import
-                && target(edge) == "rift://symbol/typescript/empty.ts")
+                && target(edge) == "rift://symbol/typescript/empty")
     );
 }
 
@@ -1804,6 +1807,13 @@ fn resolution_from_parsed(
     resolution_with_contents(language, sources, metadata, work_max, parsed, &[], pass)
 }
 
+fn identified_source<'source>(
+    path: &'source ProjectPath,
+    text: &'source str,
+) -> PackageSource<'source> {
+    PackageSource::new(path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
+}
+
 /// Resolves `parsed` as `resolution_from_parsed` does, with the replay content of each
 /// document taken from `contents` at its index. A shared content must hold the source text
 /// beside it, as a captured publication shares its text with the replay.
@@ -1824,9 +1834,7 @@ fn resolution_with_contents(
     let context = metadata_paths
         .iter()
         .zip(metadata)
-        .map(|(path, (_, text))| {
-            PackageSource::new(path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
-        })
+        .map(|(path, (_, text))| identified_source(path, text))
         .collect::<Vec<_>>();
     let selected = parsed
         .iter()
@@ -1840,10 +1848,7 @@ fn resolution_with_contents(
         .collect::<Vec<_>>();
     let package_sources = selected
         .iter()
-        .map(|source| {
-            PackageSource::new(source.path, source.source)
-                .with_identity(rift_core::FileDigest::of(source.source.as_bytes()))
-        })
+        .map(|source| identified_source(source.path, source.source))
         .collect::<Vec<_>>();
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
@@ -1914,7 +1919,39 @@ fn resolution_with_contents(
             identity: rift_core::FileDigest::of(source.source.as_bytes()),
         })
         .collect::<Vec<_>>();
-    pass(semantics.graph(), &documents, &input, work_max)
+    project_targets(
+        pass(semantics.graph(), &documents, &input, work_max),
+        semantics.graph(),
+    )
+}
+
+/// Rebuilding the rows drops the primary rows a replay holds weakly, so rows that need no
+/// projection stay shared.
+fn project_targets(
+    mut result: StaticResolution,
+    graph: &rift_provider::NormalizedGraph,
+) -> StaticResolution {
+    let projected = |occurrence: &StaticOccurrence| match &occurrence.target {
+        NormalizedTarget::Contribution(reference) => graph.identity_for(reference).cloned(),
+        NormalizedTarget::Symbol(_) => None,
+    };
+    if !result
+        .occurrences
+        .iter()
+        .any(|row| projected(row).is_some())
+    {
+        return result;
+    }
+    let mut occurrences = super::OccurrenceRows::default();
+    for occurrence in &result.occurrences {
+        let mut occurrence = occurrence.clone();
+        if let Some(identity) = projected(&occurrence) {
+            occurrence.target = NormalizedTarget::Symbol(identity);
+        }
+        occurrences.push(occurrence);
+    }
+    result.occurrences = occurrences;
+    result
 }
 
 /// Resolves Rust sources whose replay content is the shared text beside each path, reusing
@@ -2032,7 +2069,7 @@ fn javascript_calls_follow_local_import_aliases_and_keep_each_occurrence() {
     assert_ne!(calls[0].binding.range(), calls[1].binding.range());
     for call in calls {
         assert_eq!(source_of(call, source), "run()");
-        assert_eq!(target(call), "rift://symbol/javascript/lib/jobs.mjs#start");
+        assert_eq!(target(call), "rift://symbol/javascript/lib/jobs#start");
         assert_eq!(
             call.source_identity,
             rift_core::FileDigest::of(source.as_bytes())
@@ -2063,9 +2100,9 @@ fn javascript_default_import_and_local_class_method_keep_authored_targets() {
     assert_eq!(
         calls,
         [
-            ("new Task()", "rift://symbol/javascript/main.mjs#Task"),
-            ("task.run()", "rift://symbol/javascript/main.mjs#Task/run"),
-            ("execute()", "rift://symbol/javascript/other.mjs#external"),
+            ("new Task()", "rift://symbol/javascript/main#Task"),
+            ("task.run()", "rift://symbol/javascript/main#Task/run"),
+            ("execute()", "rift://symbol/javascript/other#external"),
         ]
     );
 }
@@ -2147,10 +2184,7 @@ fn javascript_literal_require_resolves_only_with_commonjs_mode_and_unshadowed_bi
     let calls = calls(&result, "main.cjs")
         .map(|occurrence| (source_of(occurrence, source), target(occurrence)))
         .collect::<Vec<_>>();
-    assert_eq!(
-        calls,
-        [("run()", "rift://symbol/javascript/jobs.cjs#start")]
-    );
+    assert_eq!(calls, [("run()", "rift://symbol/javascript/jobs#start")]);
 }
 
 #[test]
@@ -2326,10 +2360,10 @@ fn javascript_1738_esm_reexports_and_dynamic_imports_use_runtime_extensions() {
     assert_eq!(
         imports,
         [
-            ("'./common.cjs'", "rift://symbol/javascript/common.cjs"),
+            ("'./common.cjs'", "rift://symbol/javascript/common"),
             ("'./data.json'", "rift://symbol/javascript/data.json"),
-            ("'./other.mjs'", "rift://symbol/javascript/other.mjs"),
-            ("'./tasks.js'", "rift://symbol/javascript/tasks.js"),
+            ("'./other.mjs'", "rift://symbol/javascript/other"),
+            ("'./tasks.js'", "rift://symbol/javascript/tasks"),
             ("data", "rift://symbol/javascript/data.json#default"),
             (
                 "export { default as data } from './data.json';",
@@ -2337,7 +2371,7 @@ fn javascript_1738_esm_reexports_and_dynamic_imports_use_runtime_extensions() {
             ),
             (
                 "export { run } from './tasks.js';",
-                "rift://symbol/javascript/tasks.js"
+                "rift://symbol/javascript/tasks"
             ),
         ],
         "{:?}",
@@ -2347,7 +2381,7 @@ fn javascript_1738_esm_reexports_and_dynamic_imports_use_runtime_extensions() {
         .map(target)
         .collect::<Vec<_>>();
     assert_eq!(found.len(), 1, "{:?}", labelled(&result));
-    assert!(found[0].ends_with("tasks.js#run"));
+    assert!(found[0].ends_with("tasks#run"));
 }
 
 #[test]
@@ -2388,19 +2422,15 @@ fn javascript_dynamic_imports_from_commonjs_follow_configured_loader() {
         let mut expected = vec![(
             "control.mjs",
             "'./leaf.js'",
-            "rift://symbol/javascript/leaf.js",
+            "rift://symbol/javascript/leaf",
         )];
         if dynamic_esm {
             expected.extend([
-                (
-                    "main.cjs",
-                    "'./leaf.js'",
-                    "rift://symbol/javascript/leaf.js",
-                ),
+                ("main.cjs", "'./leaf.js'", "rift://symbol/javascript/leaf"),
                 (
                     "main.cjs",
                     "`./other.mjs`",
-                    "rift://symbol/javascript/other.mjs",
+                    "rift://symbol/javascript/other",
                 ),
             ]);
         }
@@ -2410,7 +2440,13 @@ fn javascript_dynamic_imports_from_commonjs_follow_configured_loader() {
                 edge.edge_from.as_ref().expect("importing file").as_str(),
                 format!(
                     "rift://symbol/javascript/{}",
-                    edge.binding.unit().key().as_str()
+                    edge.binding
+                        .unit()
+                        .key()
+                        .as_str()
+                        .rsplit_once('.')
+                        .expect("file")
+                        .0
                 )
             );
         }
@@ -2462,21 +2498,21 @@ fn javascript_dynamic_imports_apply_static_package_and_workspace_importer_guards
                 .collect::<Vec<_>>();
             found.sort_unstable();
             let mut expected = vec![
-                ("control.mjs", "'#leaf'", "rift://symbol/javascript/leaf.js"),
+                ("control.mjs", "'#leaf'", "rift://symbol/javascript/leaf"),
                 (
                     "control.mjs",
                     "'workspace-leaf'",
-                    "rift://symbol/javascript/packages/leaf/index.mjs",
+                    "rift://symbol/javascript/packages/leaf/index",
                 ),
             ];
             if language == rift_syntax::EcmaScriptLanguage::TypeScript || dynamic_esm {
-                expected.push((importer, "'#leaf'", "rift://symbol/javascript/leaf.js"));
+                expected.push((importer, "'#leaf'", "rift://symbol/javascript/leaf"));
             }
             if dynamic_esm {
                 expected.push((
                     importer,
                     "'workspace-leaf'",
-                    "rift://symbol/javascript/packages/leaf/index.mjs",
+                    "rift://symbol/javascript/packages/leaf/index",
                 ));
             }
             assert_eq!(
@@ -2526,7 +2562,7 @@ fn javascript_dynamic_imports_require_logical_module_identity() {
             .collect::<Vec<_>>();
         assert_eq!(
             found,
-            [("'./leaf.js'", "rift://symbol/javascript/leaf.js")],
+            [("'./leaf.js'", "rift://symbol/javascript/leaf")],
             "{config:?}: {:?}",
             labelled(&result)
         );
@@ -2559,8 +2595,8 @@ fn javascript_dynamic_import_edges_cover_js_ts_jsx_and_tsx() {
         assert_eq!(
             found,
             [
-                ("'./leaf.js'", "rift://symbol/javascript/leaf.js"),
-                ("`./leaf.js`", "rift://symbol/javascript/leaf.js"),
+                ("'./leaf.js'", "rift://symbol/javascript/leaf"),
+                ("`./leaf.js`", "rift://symbol/javascript/leaf"),
             ],
             "{path}: {:?}",
             labelled(&result)
@@ -2590,7 +2626,7 @@ fn typescript_1738_esm_imports_and_reexports_keep_exact_runtime_files() {
     );
     let found = calls(&result, "main.mts").collect::<Vec<_>>();
     assert_eq!(found.len(), 1, "{:?}", labelled(&result));
-    assert!(target(found[0]).ends_with("tasks.js#run"));
+    assert!(target(found[0]).ends_with("tasks#run"));
 }
 
 #[test]
@@ -2622,7 +2658,7 @@ fn typescript_1738_importers_resolve_commonjs_extensionless_and_explicit_esm_fil
         &parsed,
         &resolve_unshared,
     );
-    for (from, expected) in [("main.cts", "tasks#run"), ("main.mts", "tasks.js#run")] {
+    for (from, expected) in [("main.cts", "tasks#run"), ("main.mts", "tasks#run")] {
         let found = calls(&result, from).map(target).collect::<Vec<_>>();
         assert_eq!(found.len(), 1, "{:?}", labelled(&result));
         assert!(found[0].ends_with(expected), "{found:?}");
@@ -2661,7 +2697,7 @@ fn javascript_1738_esm_uses_explicit_files_among_extensionless_imports() {
     );
     let found = calls(&result, "main.js").map(target).collect::<Vec<_>>();
     assert_eq!(found.len(), 1, "{:?}", labelled(&result));
-    assert!(found[0].ends_with("tasks.js#run"));
+    assert!(found[0].ends_with("tasks#run"));
     // With no config, as in a bundler project, `./other` still probes extensions.
     for configs in [
         &[("package.json", r#"{"type":"module"}"#)][..],
@@ -2681,8 +2717,8 @@ fn javascript_1738_esm_uses_explicit_files_among_extensionless_imports() {
         );
         let found = calls(&probed, "main.js").map(target).collect::<Vec<_>>();
         assert_eq!(found.len(), 2, "{configs:?}: {:?}", labelled(&probed));
-        assert!(found.iter().any(|found| found.ends_with("tasks.js#run")));
-        assert!(found.iter().any(|found| found.ends_with("other.js#decoy")));
+        assert!(found.iter().any(|found| found.ends_with("tasks#run")));
+        assert!(found.iter().any(|found| found.ends_with("other#decoy")));
     }
     let common = resolution(
         "javascript",
@@ -2695,7 +2731,7 @@ fn javascript_1738_esm_uses_explicit_files_among_extensionless_imports() {
     );
     let found = calls(&common, "main.cjs").map(target).collect::<Vec<_>>();
     assert_eq!(found.len(), 1, "{:?}", labelled(&common));
-    assert!(found[0].ends_with("tasks.js#run"));
+    assert!(found[0].ends_with("tasks#run"));
 }
 
 #[test]
@@ -2722,7 +2758,7 @@ fn typescript_1738_esm_private_imports_substitute_the_written_extension() {
     );
     let found = calls(&result, "main.mts").collect::<Vec<_>>();
     assert_eq!(found.len(), 1, "{:?}", labelled(&result));
-    assert!(target(found[0]).ends_with("tasks.ts#run"));
+    assert!(target(found[0]).ends_with("tasks#run"));
 }
 
 #[test]
@@ -2746,7 +2782,7 @@ fn javascript_1738_esm_reexports_keep_runtime_module_lookup() {
     );
     let found = calls(&result, "main.js").collect::<Vec<_>>();
     assert_eq!(found.len(), 1, "{:?}", labelled(&result));
-    assert!(target(found[0]).ends_with("tasks.js#run"));
+    assert!(target(found[0]).ends_with("tasks#run"));
 }
 
 #[test]
@@ -2822,7 +2858,7 @@ fn typescript_1738_relative_imports_use_the_compiler_and_importer_modes() {
             "{options}, {importer}, {package}: {:?}",
             labelled(&result)
         );
-        assert!(calls(&result, importer).any(|edge| target(edge).ends_with("file.mts#direct")));
+        assert!(calls(&result, importer).any(|edge| target(edge).ends_with("file#direct")));
     }
 }
 
@@ -2893,7 +2929,7 @@ fn test_typescript_merged_type_alias_keeps_raw_property_containment() {
                 .as_ref()
                 .expect("file module")
                 .as_str()
-                .ends_with("main.d.ts")
+                .ends_with("main")
         );
     }
 }
@@ -3263,10 +3299,9 @@ fn captured_static_replay_rechecks_targets_in_the_new_provider_revision() {
     let previous = initial.replay.as_deref().expect("retained primary passes");
     let initial = calls(&initial, SOURCES[0].0).next().expect("initial call");
     let original = target(initial).to_owned();
-    let replacement = rift_protocol::identity::SymbolAddress::parse(
-        "rift://symbol/typescript/leaf.ts#replacement",
-    )
-    .expect("replacement identity");
+    let replacement =
+        rift_protocol::identity::SymbolAddress::parse("rift://symbol/typescript/leaf#replacement")
+            .expect("replacement identity");
     resolution_from_parsed(
         "typescript",
         &SOURCES,
@@ -4235,7 +4270,7 @@ fn a_name_bound_in_many_scopes_resolves_to_its_innermost_binding() {
         .filter(|edge| edge.role == ReferenceRole::Read)
         .map(|edge| {
             target(edge)
-                .strip_prefix("rift://symbol/typescript/main.ts#")
+                .strip_prefix("rift://symbol/typescript/main#")
                 .expect("local declaration")
         })
         .collect::<Vec<_>>();
@@ -5500,10 +5535,7 @@ fn python_reexport_aliases(sources: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect::<Vec<_>>();
     let package_sources = selected
         .iter()
-        .map(|source| {
-            PackageSource::new(source.path, source.source)
-                .with_identity(rift_core::FileDigest::of(source.source.as_bytes()))
-        })
+        .map(|source| identified_source(source.path, source.source))
         .collect::<Vec<_>>();
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
@@ -6107,7 +6139,7 @@ fn test_typescript_declared_receiver_fields_follow_aliases_without_cycles() {
     let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
     assert_eq!(
         calls(&result, "main.ts").map(target).collect::<Vec<_>>(),
-        ["rift://symbol/typescript/main.ts#Leaf/run"]
+        ["rift://symbol/typescript/main#Leaf/run"]
     );
     assert!(
         result
@@ -6124,7 +6156,7 @@ fn test_typescript_deferred_lookup_keeps_immediately_invoked_functions_unresolve
     let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
     assert_eq!(
         calls(&result, "main.ts").map(target).collect::<Vec<_>>(),
-        ["rift://symbol/typescript/main.ts#future"]
+        ["rift://symbol/typescript/main#future"]
     );
 }
 
@@ -6218,7 +6250,7 @@ fn test_typescript_declared_receiver_types_allow_annotation_comments() {
     let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
     assert_eq!(
         calls(&result, "main.ts").map(target).collect::<Vec<_>>(),
-        ["rift://symbol/typescript/main.ts#Box/run"]
+        ["rift://symbol/typescript/main#Box/run"]
     );
 }
 
@@ -6260,7 +6292,7 @@ fn test_typescript_declaration_type_use_selects_the_physical_merged_alias() {
     let edge = occurrences.next().expect("merged alias use");
     assert_eq!(source_of(edge, source), "Shape");
     assert_eq!(edge.binding.unit().key().as_str(), path);
-    assert_eq!(target(edge), "rift://symbol/typescript/main.d.ts#Shape");
+    assert_eq!(target(edge), "rift://symbol/typescript/main#Shape");
     let physical = edge.target_binding.as_ref().expect("physical alias");
     assert_eq!(physical.unit(), edge.binding.unit());
     let declaration = "type Shape = { label: string };";
@@ -6311,7 +6343,7 @@ export type Runtime = typeof Result;
 export type Shadow<Result> = Result;
 export namespace Other { export type Result<T> = T; export type Two = Result<string>; }";
     let result = resolution("typescript", &[("main.ts", source)], &[], WORK_MAX);
-    let logical = "rift://symbol/typescript/main.ts#Result";
+    let logical = "rift://symbol/typescript/main#Result";
     let annotation = source.find("Result<number>").expect("type annotation");
     let mut alias_types = result
         .occurrences
@@ -6339,7 +6371,7 @@ export namespace Other { export type Result<T> = T; export type Two = Result<str
     assert!(result.occurrences.iter().any(|edge| {
         edge.role == ReferenceRole::Type
             && source_of(edge, source) == "Result"
-            && target(edge).ends_with("main.ts#Other/Result")
+            && target(edge).ends_with("main#Other/Result")
     }));
 }
 
@@ -6899,9 +6931,9 @@ fn captured_ordinals_preserve_overloads_appended_aliases_and_negative_probes() {
         .iter()
         .find(|row| row.name == "run")
         .expect("first overload");
-    let run = SymbolAddress::parse("rift://symbol/typescript/main.d.ts#run").expect("run identity");
+    let run = SymbolAddress::parse("rift://symbol/typescript/main#run").expect("run identity");
     let forward =
-        SymbolAddress::parse("rift://symbol/typescript/main.d.ts#forward").expect("alias identity");
+        SymbolAddress::parse("rift://symbol/typescript/main#forward").expect("alias identity");
     let base = DocumentPlacement::project_path(&path).expect("test placement");
     let target_identity =
         first.provider_address(&facts.language().identity_segment(), base.identity_path());
@@ -7067,8 +7099,7 @@ fn assert_captured_probes(
     accepted: &WorkspaceSemantics,
     fork: &WorkspaceSemantics,
 ) {
-    let files = [PackageSource::new(source.path, source.source)
-        .with_identity(rift_core::FileDigest::of(source.source.as_bytes()))];
+    let files = [identified_source(source.path, source.source)];
     let language = source.facts.language().clone();
     let namespace = ModulePlacementInput::project(
         &SymbolNamespace::Local,

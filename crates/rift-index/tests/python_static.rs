@@ -433,7 +433,9 @@ fn test_python_bare_decorators_store_calls() {
             .edges()
             .edges()
             .filter(|edge| edge.kind().as_ref() == "calls"
-                && edge.target_owner() == Some(rift_protocol::identity::SymbolNamespace::Local))
+                && edge
+                    .target_source()
+                    .is_some_and(|binding| binding.unit().resolver().as_str() == "project"))
             .all(|edge| edge.to().as_str() == "rift://symbol/python/main#decorate")
     );
     // `@property` calls the standard-library builtin, never a local declaration (D23).

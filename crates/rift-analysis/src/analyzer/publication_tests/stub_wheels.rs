@@ -256,7 +256,10 @@ fn a_wheel_script_remains_separate_from_inferred_stub_import_roots() {
     let script_id = SymbolAddress::parse(script.symbol.as_str()).expect("script identity");
     assert_eq!(
         script_id.path(),
-        rift_protocol::identity::SymbolPath::file("widget", vec!["invoke".into()])
+        rift_protocol::identity::SymbolPath::declaration(
+            vec!["widget".into()],
+            vec!["invoke".into()]
+        )
     );
     assert!(publication.units.iter().any(|unit| {
         unit.unit == script.unit && unit.path.0 == "widget" && unit.source == SCRIPT
