@@ -1545,8 +1545,6 @@ impl ReadService {
         let (window, pagination) = page(public_candidates, params.page, limit);
         let include_history = params.include.history;
         let include_documentation = params.include.documentation;
-        let mut documentation_bytes_left =
-            rift_protocol::documentation::DOCUMENTATION_EXCERPT_BYTES_MAX as usize;
         let mut timelines = if include_history {
             Some(self.symbol_timelines()?)
         } else {
@@ -1559,11 +1557,10 @@ impl ReadService {
                 Self::project_hit(&self.index, matched, assembled, timelines.as_mut())?;
             disagreements.extend(disagreement);
             if include_documentation && let Some(symbol) = &hit.symbol.fqdn {
-                hit.documentation = Some(rift_index::documentation_context_with_budget(
+                hit.documentation = Some(rift_index::documentation_context(
                     self.index.documentation(),
                     symbol,
                     |source| self.index.documentation_content(source),
-                    &mut documentation_bytes_left,
                 ));
             }
             hits.push(hit);

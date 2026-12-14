@@ -858,7 +858,6 @@ fn symbols(fixture: SymbolFixture, request: &Value) -> Value {
         found["documentation"] = json!({
             "documentation_revision": "0123abcd",
             "references": [],
-            "truncated": false,
         });
     }
     if request["include"]["history"] == json!(true) {

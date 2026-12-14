@@ -327,9 +327,9 @@ A documentation layer maps ranking identities to their documentation blocks. Its
 bounds apply when the index builds that layer. An accepted configuration change also changes the
 keys used to reuse cached parser facts.
 
-Collection bounds do not change the exact-symbol response shape: documentation context returns at
-most 32 references and 16kb of excerpts. Notebook cell identity and source-range validation, and
-license metadata validation, retain their protocol bounds.
+Collection bounds do not change the exact-symbol response shape: documentation context returns
+every reference to the symbol with its whole excerpt. Notebook cell identity and source-range
+validation, and license metadata validation, retain their protocol bounds.
 
 A change to the table rebuilds the index. Every key has its `RIFT_DOCUMENTATION_*` variable, such
 as `RIFT_DOCUMENTATION_MAX_FILE` and `RIFT_DOCUMENTATION_MAX_SYNTAX_ELEMENTS`, under the

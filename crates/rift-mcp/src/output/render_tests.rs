@@ -2598,11 +2598,10 @@ fn every_documentation_text_follows_in_order_and_blank_texts_are_skipped() {
     );
 }
 
-fn context(references: &serde_json::Value, truncated: bool) -> DocumentationContext {
+fn context(references: &serde_json::Value) -> DocumentationContext {
     serde_json::from_value(json!({
         "documentation_revision": "3f9a1c2e",
         "references": references,
-        "truncated": truncated
     }))
     .expect("documentation context deserializes")
 }
@@ -2635,7 +2634,7 @@ fn the_documentation_context_lists_each_reference_with_its_excerpt() {
         reference(&readme, Some("")),
     ]);
     let mut hit = symbol_hit();
-    hit.documentation = Some(context(&references, false));
+    hit.documentation = Some(context(&references));
     golden(
         &symbol_result(vec![hit], pagination(0, 1)),
         &[
@@ -2656,31 +2655,9 @@ fn the_documentation_context_lists_each_reference_with_its_excerpt() {
 }
 
 #[test]
-fn only_truncated_empty_documentation_keeps_its_label() {
-    let mut truncated = symbol_hit();
-    truncated.documentation = Some(context(&json!([]), true));
-    let mut empty = symbol_hit();
-    empty.documentation = Some(context(&json!([]), false));
-    golden(
-        &symbol_result(vec![truncated, empty], pagination(0, 1)),
-        &[
-            "2 results",
-            "\t[1] struct A",
-            "\t\ta.rs:1",
-            "\t\trift://symbol/local/~/rust/app/a#A",
-            "",
-            "\t\tdocumentation (truncated):",
-            "\t[2] struct A",
-            "\t\ta.rs:1",
-            "\t\trift://symbol/local/~/rust/app/a#A",
-        ],
-    );
-}
-
-#[test]
 fn documentation_context_warnings_leave_reference_text_unchanged() {
     let guide = documentation_hit_at("docs/guide.md", 2, &["Guide"], None);
-    let mut context = context(&json!([reference(&guide, None)]), false);
+    let mut context = context(&json!([reference(&guide, None)]));
     let warning = json!({
         "source": {"source": {"kind": "project", "path": "docs/a.md"}},
         "stage": "extract", "kind": "malformed_source", "count": 3});
@@ -2708,34 +2685,10 @@ fn documentation_context_warnings_leave_reference_text_unchanged() {
 }
 
 #[test]
-fn an_empty_documentation_context_with_a_warning_preserves_its_truncation_label() {
-    let mut context = context(&json!([]), true);
-    context.warnings = vec![
-        serde_json::from_value(json!({
-            "source": {"source": {"kind": "project", "path": "docs/a.md"}},
-            "stage": "source", "kind": "source_unavailable", "count": 2}))
-        .expect("documentation warning deserializes"),
-    ];
-    let mut hit = symbol_hit();
-    hit.documentation = Some(context);
-    golden(
-        &symbol_result(vec![hit], pagination(0, 1)),
-        &[
-            "1 result",
-            "\tstruct A",
-            "\ta.rs:1",
-            "\trift://symbol/local/~/rust/app/a#A",
-            "",
-            "\tdocumentation (truncated):",
-        ],
-    );
-}
-
-#[test]
 fn a_symbol_lookup_value_holding_a_delimiter_is_quoted_and_others_stay_bare() {
     let guide = documentation_hit_at("docs/guide.md", 2, &["Step 1: Install", "a | b"], None);
     let mut hit = symbol_hit();
-    hit.documentation = Some(context(&json!([reference(&guide, None)]), false));
+    hit.documentation = Some(context(&json!([reference(&guide, None)])));
     let mut moved = history_commit("aaaaaaaa11", "src/a | b.rs", None);
     moved.author = CommitAuthor {
         name: "Ops: \"bot\" \\ team".to_owned(),
@@ -3037,7 +2990,7 @@ fn sections_come_in_order_documentation_text_context_history() {
     let guide = documentation_hit_at("docs/guide.md", 2, &["Guide"], None);
     let mut hit = symbol_hit();
     hit.symbol.documentation = vec![documentation_text("Text.")];
-    hit.documentation = Some(context(&json!([reference(&guide, None)]), false));
+    hit.documentation = Some(context(&json!([reference(&guide, None)])));
     hit.history = Some(history(
         vec![version(
             "1f2080e49d",

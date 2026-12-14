@@ -55,8 +55,6 @@ pub const DOCUMENTATION_TEXT_BYTES_CEILING: u32 = 1 << 20;
 pub const DOCUMENTATION_WARNINGS_MAX: u32 = 256;
 /// Supported warnings one documentation collection retains.
 pub const DOCUMENTATION_WARNINGS_CEILING: u32 = 65_536;
-/// References one symbol read retains.
-pub const DOCUMENTATION_SYMBOL_REFERENCES_MAX: u32 = 32;
 /// Bytes one documentation excerpt retains.
 pub const DOCUMENTATION_EXCERPT_BYTES_MAX: u32 = 16 << 10;
 /// License files one selected source may name.
@@ -534,20 +532,17 @@ pub struct DocumentationReferenceHit {
     pub excerpt: Option<String>,
 }
 
-/// Bounded documentation context requested for one exact declaration.
+/// Documentation context requested for one exact declaration.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationContext {
     /// Documentation revision used for the reverse reference lookup.
     pub documentation_revision: Digest,
-    /// References ordered by evidence, source, block range, and identity.
-    #[schemars(length(max = 32))]
+    /// Every reference to the declaration, ordered by evidence, source, block range, and
+    /// identity.
     pub references: Vec<DocumentationReferenceHit>,
-    /// Whether the reference count or total excerpt bytes reached its bound.
-    pub truncated: bool,
     /// Incomplete source conditions for requested excerpts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = 65_536))]
     pub warnings: Vec<DocumentationWarning>,
 }
 

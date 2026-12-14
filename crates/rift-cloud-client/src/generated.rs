@@ -1529,17 +1529,16 @@ pub struct DocumentationLicenseFile {
 /// The first eight lowercase hex characters of a SHA-256. The full digest is computed and
 /// compared internally; only this short form ever reaches the wire.
 pub type Digest = String;
-/// Bounded documentation context requested for one exact declaration.
+/// Documentation context requested for one exact declaration.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationContext {
     /// The first eight lowercase hex characters of a SHA-256. The full digest is computed and
     /// compared internally; only this short form ever reaches the wire.
     pub documentation_revision: String,
-    /// References ordered by evidence, source, block range, and identity.
+    /// Every reference to the declaration, ordered by evidence, source, block range, and
+    /// identity.
     pub references: Vec<DocumentationReferenceHit>,
-    /// Whether the reference count or total excerpt bytes reached its bound.
-    pub truncated: bool,
     /// Incomplete source conditions for requested excerpts.
     pub warnings: Option<Vec<DocumentationWarning>>,
 }
@@ -5613,7 +5612,7 @@ pub struct ExactSymbolResultObject {
     /// its namespace that introduced, changed, or removed its declaration, and carries only release
     /// edges.
     pub history: Option<SymbolHistory>,
-    /// Bounded documentation context requested for one exact declaration.
+    /// Documentation context requested for one exact declaration.
     pub documentation: Option<DocumentationContext>,
     /// Projection cuts and other typed read warnings.
     pub warnings: Option<Vec<ReadWarning>>,
