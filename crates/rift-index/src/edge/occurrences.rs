@@ -237,7 +237,30 @@ struct Use<'a> {
     producer: Option<rift_protocol::producer::FactProducer>,
     provider: EdgeProvider,
     owners: Vec<Member<'a>>,
-    targets: Vec<Member<'a>>,
+    targets: Vec<Target<'a>>,
+}
+
+enum Target<'a> {
+    Member(Member<'a>),
+    Binding(Box<OccurrenceTarget>),
+}
+
+impl Target<'_> {
+    fn selected(&self, selected: &BTreeSet<Coordinate>) -> bool {
+        matches!(self, Self::Member((coordinate, _)) if selected.contains(*coordinate))
+    }
+
+    fn occurrence(&self) -> OccurrenceTarget {
+        match self {
+            Self::Member((_, target)) => OccurrenceTarget {
+                candidate: OccurrenceCandidate::from(target.identity()),
+                symbol: target.address().clone(),
+                source: Some(target.source().uri.clone()),
+                scope: None,
+            },
+            Self::Binding(target) => target.as_ref().clone(),
+        }
+    }
 }
 
 impl<'a> Publication<'a> {
@@ -267,7 +290,10 @@ impl<'a> Publication<'a> {
             owners,
             targets: self
                 .members
-                .targets(&row.target, row.target_source.map(coordinate).as_ref()),
+                .targets(&row.target, row.target_source.map(coordinate).as_ref())
+                .into_iter()
+                .map(Target::Member)
+                .collect(),
             unit,
         };
         self.add(&found)
@@ -308,7 +334,10 @@ impl<'a> Publication<'a> {
             owners,
             targets: self
                 .members
-                .targets(edge.target(), edge.target_source().map(coordinate).as_ref()),
+                .targets(edge.target(), edge.target_source().map(coordinate).as_ref())
+                .into_iter()
+                .map(Target::Member)
+                .collect(),
         };
         self.add(&found)
     }
@@ -323,7 +352,50 @@ impl<'a> Publication<'a> {
         if owners.is_empty() {
             owners = self.members.enclosing(&unit);
         }
-        let target = row.target_source.as_ref().and_then(span_coordinate);
+        let target = row
+            .target_source
+            .as_ref()
+            .map(|source| {
+                span_coordinate(source).ok_or(SymbolUnavailableReason::CorruptPublication)
+            })
+            .transpose()?;
+        let mut targets = self
+            .members
+            .targets(&NormalizedTarget::Symbol(row.to.clone()), target.as_ref())
+            .into_iter()
+            .map(Target::Member)
+            .collect::<Vec<_>>();
+        if targets.is_empty()
+            && self.outgoing
+            && owners
+                .iter()
+                .any(|(coordinate, _)| self.selected.contains(*coordinate))
+            && let Some(target) = target.as_ref()
+        {
+            let namespace = row
+                .to
+                .namespace()
+                .with_registry(None)
+                .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
+            accept_owner(&namespace, self.context)?;
+            let source = local_source(target, self.context)?;
+            targets.push(Target::Binding(Box::new(OccurrenceTarget {
+                candidate: OccurrenceCandidate {
+                    owner: row.to.clone(),
+                    binding: rift_protocol::symbol_read::SymbolBinding::default(),
+                    provider: row.provider.as_ref().to_owned(),
+                    member: source.to_string(),
+                },
+                symbol: rift_analysis::PackageAnalyzer::symbol_address(
+                    &namespace,
+                    &row.to.language(),
+                    &row.to.path(),
+                )
+                .map_err(|_| SymbolUnavailableReason::CorruptPublication)?,
+                source: Some(source),
+                scope: None,
+            })));
+        }
         let found = Use {
             source: local_source(&unit, self.context)?,
             key: format!("{}-{}", unit.1, unit.2),
@@ -335,9 +407,7 @@ impl<'a> Publication<'a> {
             producer: row.producer.clone(),
             provider: row.provider,
             owners,
-            targets: self
-                .members
-                .targets(&NormalizedTarget::Symbol(row.to.clone()), target.as_ref()),
+            targets,
             unit,
         };
         self.add(&found)
@@ -355,7 +425,7 @@ impl<'a> Publication<'a> {
             && found
                 .targets
                 .iter()
-                .any(|(coordinate, _)| self.selected.contains(*coordinate));
+                .any(|target| target.selected(&self.selected));
         if !leaves && !reaches {
             return Ok(());
         }
@@ -376,18 +446,13 @@ impl<'a> Publication<'a> {
         } else {
             found.owners.iter().map(|(_, owner)| Some(*owner)).collect()
         };
-        for (_, target) in &found.targets {
+        for target in &found.targets {
             for owner in &owners {
                 let record = StoredOccurrence {
                     source: found.source.clone(),
                     key: found.key.clone(),
                     owner: owner.map(OccurrenceOwner::from),
-                    target: OccurrenceTarget {
-                        candidate: OccurrenceCandidate::from(target.identity()),
-                        symbol: target.address().clone(),
-                        source: Some(target.source().uri.clone()),
-                        scope: None,
-                    },
+                    target: target.occurrence(),
                     kind: found.kind.clone(),
                     kinds: found.kinds.clone(),
                     provider: found.provider,
