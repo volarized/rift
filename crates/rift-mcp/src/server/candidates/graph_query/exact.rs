@@ -15,6 +15,7 @@ use super::super::super::ResolvedWorkspace;
 use super::{RiftMcp, edges::coverage_failure, unavailable};
 
 const SYNTAX_ELEMENT_PAGES_MAX: usize = 64;
+const SOURCE_SYNTAX_PAGE_MAX: u64 = 100;
 
 pub(super) struct ExactFacts {
     revision: RevisionIri,
@@ -152,7 +153,7 @@ impl RiftMcp {
         let mut request = exact_request(&id, &revision, registry.clone());
         request.include.history = query.history_selection().is_some();
         if contributions.is_some() {
-            request.max_results = rift_protocol::read::SYNTAX_MAX_RESULTS;
+            request.max_results = SOURCE_SYNTAX_PAGE_MAX;
         }
         let answer = self.global.exact_symbol(&configuration, &request).await?;
         if answer
@@ -222,7 +223,7 @@ impl RiftMcp {
     ) -> Result<Option<SearchUnavailable>, RiftError> {
         let id = request.fqdn.clone();
         let revision = request.revision.clone().ok_or_else(coverage_failure)?;
-        request.max_results = rift_protocol::read::SYNTAX_MAX_RESULTS;
+        request.max_results = SOURCE_SYNTAX_PAGE_MAX;
         let client = self.global.client(configuration).await?;
         let mut remaining_bytes = limits.literal_bytes_max();
         for _ in 0..SYNTAX_ELEMENT_PAGES_MAX {

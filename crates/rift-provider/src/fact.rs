@@ -21,7 +21,6 @@ pub struct DirectFactInput {
     origin: ContributionOrigin,
     portable: Option<PortableSymbolFacts>,
     source: Option<DeclarationBinding>,
-    source_address: Option<rift_protocol::identity::SourceAddress>,
     candidate_binding: Option<rift_protocol::symbol_read::SymbolBinding>,
     equivalence: Vec<EquivalenceEvidence>,
     references: Vec<SemanticReference>,
@@ -44,7 +43,6 @@ impl DirectFactInput {
             origin,
             portable: None,
             source: None,
-            source_address: None,
             candidate_binding: None,
             equivalence: Vec::new(),
             references: Vec::new(),
@@ -64,13 +62,6 @@ impl DirectFactInput {
     #[must_use]
     pub fn source(mut self, source: DeclarationBinding) -> Self {
         self.source = Some(source);
-        self
-    }
-
-    /// Retains the exact provider-established source address, including a fileless origin.
-    #[must_use]
-    pub fn source_address(mut self, address: rift_protocol::identity::SourceAddress) -> Self {
-        self.source_address = Some(address);
         self
     }
 
@@ -114,9 +105,6 @@ impl DirectFactInput {
         };
         if let Some(source) = self.source {
             builder = builder.source(source);
-        }
-        if let Some(address) = self.source_address {
-            builder = builder.source_address(address);
         }
         if let Some(binding) = self.candidate_binding {
             builder = builder.candidate_binding(binding);
@@ -236,32 +224,6 @@ fn direct_fact_error(violation: DirectFactViolation, detail: impl Into<String>) 
     DirectFactError {
         violation,
         detail: detail.into(),
-    }
-}
-
-impl DirectFactAdapter {
-    /// Publishes original occurrence claims without requiring an owning contribution.
-    ///
-    /// # Errors
-    /// Refuses non-workspace coverage, a mismatched provider revision or invalid evidence.
-    pub fn publish_occurrences(
-        &self,
-        rows: Vec<rift_protocol::occurrence::StoredOccurrence>,
-        coverage: std::collections::BTreeMap<rift_protocol::read::EdgeProvider, bool>,
-        context: rift_protocol::context::LocalContext,
-        evidence: rift_protocol::context::PublicationEvidence,
-    ) -> Result<crate::OccurrencePublication, rift_protocol::symbol_read::SymbolUnavailableReason>
-    {
-        if self.coverage != PublicationCoverage::Workspace {
-            return Err(rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound);
-        }
-        if rows
-            .iter()
-            .any(|row| row.provider_revision != self.revision.get())
-        {
-            return Err(rift_protocol::symbol_read::SymbolUnavailableReason::CorruptPublication);
-        }
-        crate::OccurrencePublication::new(rows, coverage, context, evidence)
     }
 }
 

@@ -19,10 +19,6 @@ mod facts;
 pub struct EdgeReadLimits {
     /// Most HTTP pages acquired for this batch.
     pub requests_max: u64,
-    /// Most original edge records retained across all pages.
-    pub records_max: u64,
-    /// Most serialized edge bytes retained across all pages.
-    pub bytes_max: u64,
 }
 
 impl GlobalClient {
@@ -261,14 +257,6 @@ impl GlobalClient {
         admit()?;
         let result = self.edge_page(request, limit).await?;
         if let EdgeSearchResult::Page(page) = &result {
-            let records = page_record_count(page)? as u64;
-            if records > limits.records_max {
-                return Err(invalid(
-                    "edge acquisition exceeds the accepted record bound",
-                ));
-            }
-            let mut bytes = 0;
-            admit_page_bytes(page, &mut bytes, limits.bytes_max)?;
             facts::validate_complete(request, page)?;
         }
         Ok(result)
@@ -289,44 +277,6 @@ fn serialize_request(request: &EdgeSearchRequest, limit: usize) -> Result<Vec<u8
         });
     }
     Ok(buffer.into_bytes())
-}
-
-fn admit_page_bytes(page: &EdgeSearchPage, bytes: &mut u64, maximum: u64) -> Result<(), RiftError> {
-    let serialized = page
-        .groups
-        .iter()
-        .flat_map(|group| {
-            group
-                .edges
-                .iter()
-                .map(serde_json::to_vec)
-                .chain(group.occurrences.iter().map(serde_json::to_vec))
-        })
-        .chain(page.symbols.iter().map(serde_json::to_vec))
-        .chain(page.sources.iter().map(serde_json::to_vec));
-    for encoded in serialized {
-        let encoded = encoded.map_err(|source| {
-            failure::response_source(
-                "edge_pages",
-                "edges",
-                "JSON serialization failed",
-                None,
-                source,
-            )
-        })?;
-        *bytes = bytes
-            .checked_add(
-                u64::try_from(encoded.len())
-                    .map_err(|_| invalid("edge byte count exceeds the platform bound"))?,
-            )
-            .ok_or_else(|| invalid("edge byte count exceeds the platform bound"))?;
-        if *bytes > maximum {
-            return Err(invalid(
-                "edge acquisition exceeds the accepted record or byte bound",
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn validate_request(request: &EdgeSearchRequest, config: &crate::Config) -> Result<(), RiftError> {

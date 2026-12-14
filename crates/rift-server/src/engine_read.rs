@@ -1416,12 +1416,7 @@ async fn graph_calls_for_declaration(
                 .to_owned()]))),
         ),
         OutgoingAnswer::Unsettled { attempts } => {
-            let mut answer = GraphCalls::default();
-            answer.edge_warnings.push(walk_unsettled_warning(
-                file.syntax().language().clone(),
-                attempts,
-            ));
-            return Ok(Some(answer));
+            return errors::lsp::engine_analyzing().attempts(attempts).fail();
         }
         OutgoingAnswer::Unprepared => return Ok(None),
     };
@@ -2026,13 +2021,10 @@ impl DocumentSources {
 
 /// Opens each document of `paths` the session does not hold open and `sources` holds, and
 /// answers the paths it opened, which the caller closes after its requests.
-///
-/// Each opened document is charged against `remaining` as one record.
 async fn open_documents(
     session: &mut EngineSession,
     sources: &DocumentSources,
     paths: BTreeSet<&ProjectPath>,
-    remaining: &mut usize,
 ) -> Result<Vec<ProjectPath>, RiftError> {
     let mut opened = Vec::new();
     for path in paths {
@@ -2042,9 +2034,6 @@ async fn open_documents(
         let Some(file) = sources.file(path) else {
             continue;
         };
-        *remaining = remaining
-            .checked_sub(1)
-            .ok_or_else(graph_reference_coverage)?;
         session
             .open(
                 path,
@@ -2068,7 +2057,7 @@ fn reference_key(location: &Location) -> (String, u32, u32) {
 async fn reference_definitions(
     session: &mut EngineSession,
     locations: &[Location],
-    (maximum, mut remaining): (usize, usize),
+    maximum: usize,
     sources: &DocumentSources,
 ) -> Result<ReferenceDefinitions, RiftError> {
     let mut definitions = BTreeMap::new();
@@ -2086,16 +2075,12 @@ async fn reference_definitions(
     for chunk in positions.chunks(maximum.clamp(1, rift_lsp::correlation::PENDING_REQUESTS_MAX)) {
         let requests: Vec<_> = chunk.iter().map(|(_, position)| position.clone()).collect();
         let paths = requests.iter().map(|(path, _)| path).collect();
-        let opened = open_documents(session, sources, paths, &mut remaining).await?;
+        let opened = open_documents(session, sources, paths).await?;
         let answers = session.definition_batch(&requests).await;
         for path in &opened {
             session.close(path).await?;
         }
         let answers = answers?;
-        let records = answers.iter().map(Vec::len).sum::<usize>();
-        remaining = remaining
-            .checked_sub(records)
-            .ok_or_else(graph_reference_coverage)?;
         definitions.extend(
             chunk
                 .iter()
@@ -2166,10 +2151,7 @@ async fn references_on_engine(
                         reference_definitions(
                             session,
                             &locations,
-                            (
-                                rift_lsp::correlation::PENDING_REQUESTS_MAX,
-                                TRAVERSAL_SYMBOLS_MAX,
-                            ),
+                            rift_lsp::correlation::PENDING_REQUESTS_MAX,
                             &sources,
                         )
                         .await?
@@ -2251,18 +2233,6 @@ pub async fn graph_references(
         {
             Ok(GraphReferences {
                 complete: false,
-                ..captured
-            })
-        }
-        Err(error) if error.slug() == errors::lsp::engine_analyzing::SLUG => {
-            let attempts = error
-                .context()
-                .find(|(key, _)| *key == "attempts")
-                .and_then(|(_, value)| value.parse().ok())
-                .unwrap_or_default();
-            Ok(GraphReferences {
-                complete: false,
-                edge_warnings: vec![walk_unsettled_warning(language, attempts)],
                 ..captured
             })
         }
@@ -5235,7 +5205,7 @@ done
     /// than reading the expired request as a declaration with no call hierarchy.
     #[cfg(unix)]
     #[tokio::test]
-    async fn an_expired_outgoing_request_reads_incomplete_with_a_warning() -> TestResult {
+    async fn an_expired_outgoing_request_returns_a_typed_readiness_failure() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         let reads = reads(directory.path())?;
@@ -5257,17 +5227,10 @@ done
         ))
         .await;
         engines.shutdown().await;
-        let answer = result?;
-        assert!(!answer.complete, "{answer:?}");
-        assert!(
-            answer.local.is_empty() && answer.edges.is_empty(),
-            "{answer:?}"
-        );
-        let warnings = serde_json::to_value(&answer.edge_warnings)?;
-        assert_eq!(warnings.as_array().map(Vec::len), Some(1), "{warnings}");
+        let error = result.expect_err("an expired engine request");
         assert_eq!(
-            warnings[0]["code"], "engine_analysis_unavailable",
-            "{warnings}"
+            error.slug(),
+            rift_error::errors::lsp::engine_analyzing::SLUG
         );
         Ok(())
     }

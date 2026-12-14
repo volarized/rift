@@ -60,7 +60,7 @@ fn static_calls(index: &WorkspaceIndex, symbol: &str) -> rift_provider::Occurren
         )
         .expect("publication");
     let catalog = index
-        .symbol_candidates(&request.symbol.fqdn)
+        .symbol_candidates(&request.symbol)
         .expect("candidates");
     publication
         .read(

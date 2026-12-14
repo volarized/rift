@@ -108,6 +108,7 @@ EXPECTED_EDGES = {
     "rift-schema-export -> rift-cloud-client",
     "rift-schema-export -> rift-mcp",
     "rift-schema-export -> rift-protocol",
+    "rift-server -> rift-analysis",
     "rift-server -> rift-core",
     "rift-server -> rift-error",
     "rift-server -> rift-dependency",

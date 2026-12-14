@@ -41,13 +41,8 @@ impl RiftProxy {
             return Ok(Some(self.forward_read(request.clone()).await?));
         };
         let backend = self.source_selected_backend(request, params.source())?;
-        let key = symbol_backend(params.source())?.or_else(|| {
-            self.backends
-                .iter()
-                .find_map(|(key, selected)| std::ptr::eq(selected, backend).then(|| key.clone()))
-        });
-        let name = key.as_deref().unwrap_or("local");
-        let dispatched = dispatch_source(&params, name)?;
+        let name = self.backend_key(backend).unwrap_or("local");
+        let dispatched = dispatch_source(&params)?;
         let response = backend
             .forward_read(request_with_arguments(request, &dispatched)?)
             .await?;
@@ -87,29 +82,27 @@ impl RiftProxy {
         request: &CallToolRequestParams,
         source: Option<&rift_protocol::identity::SourceAddress>,
     ) -> Result<&Self, RiftError> {
-        let key = symbol_backend(source)?;
-        if let Some(key) = &key {
-            self.project_backend(request, key)?;
+        let Some(source) = source
+            .filter(|source| source.namespace() == rift_protocol::identity::SourceNamespace::Local)
+        else {
+            return Ok(self);
+        };
+        if let Some(key) = super::super::source::source_key(source) {
+            self.project_backend(request, &key)?;
         }
-        if let Some(source) = source
-            && source.namespace() == rift_protocol::identity::SourceNamespace::Local
-        {
-            let backend = self
-                .source_backend(source)
-                .map_err(|error| invalid("source", &error.message))?;
-            return match self
-                .backends
-                .iter()
-                .find(|(_, selected)| std::ptr::eq(*selected, backend))
-            {
-                Some((key, _)) => self.project_backend(request, key),
-                None => Ok(backend),
-            };
+        let backend = self
+            .source_backend(source)
+            .map_err(|error| invalid("source", &error.message))?;
+        match self.backend_key(backend) {
+            Some(key) => self.project_backend(request, key),
+            None => Ok(backend),
         }
-        match key {
-            Some(key) => self.project_backend(request, &key),
-            None => Ok(self),
-        }
+    }
+
+    fn backend_key(&self, backend: &Self) -> Option<&str> {
+        self.backends
+            .iter()
+            .find_map(|(key, selected)| std::ptr::eq(selected, backend).then_some(key.as_str()))
     }
 
     /// Reads the flows between a pair of symbols from the project that owns both, with the
@@ -205,7 +198,6 @@ impl RiftProxy {
 #[cfg(test)]
 pub(in crate::proxy) fn dispatch_symbols_request(
     request: &CallToolRequestParams,
-    backend: &str,
 ) -> Result<CallToolRequestParams, RiftError> {
     let mut params: SymbolsParams = serde_json::from_value(
         request.arguments.clone().unwrap_or_default().into(),
@@ -217,50 +209,12 @@ pub(in crate::proxy) fn dispatch_symbols_request(
             .accepted(source.to_string())
             .error()
     })?;
-    params = dispatch_source(&params, backend)?;
+    params = dispatch_source(&params)?;
     request_with_arguments(request, &params)
 }
 
-fn symbol_backend(
-    source: Option<&rift_protocol::identity::SourceAddress>,
-) -> Result<Option<String>, RiftError> {
-    let Some(source) = source else {
-        return Ok(None);
-    };
-    if source.namespace() != rift_protocol::identity::SourceNamespace::Local {
-        return Ok(None);
-    }
-    let project = source.selector("project").unwrap_or("local");
-    let profile = source.selector("profile");
-    if (project != "local" && !rift_protocol::identity::valid_registration_name(project))
-        || profile.is_some_and(|profile| !rift_protocol::identity::valid_registration_name(profile))
-    {
-        return Err(invalid(
-            "source",
-            "project and profile selectors require canonical registration names",
-        ));
-    }
-    Ok(match (project, profile) {
-        ("local", None) => None,
-        ("local", Some(profile)) => Some(super::super::identity::profile_key(profile)),
-        (project, Some(profile)) => Some(super::super::identity::project_profile_key(
-            project, profile,
-        )),
-        (project, None) => Some(project.to_owned()),
-    })
-}
-
-fn dispatch_source<P: CandidateRead>(params: &P, backend: &str) -> Result<P, RiftError> {
-    let selected = symbol_backend(params.source())?;
-    if selected
-        .as_deref()
-        .is_some_and(|selected| selected != backend)
-    {
-        return Err(invalid(
-            "source",
-            "source selectors conflict with the selected project",
-        ));
-    }
+/// The request a backend reads: local source selectors name that backend's own root.
+fn dispatch_source<P: CandidateRead>(params: &P) -> Result<P, RiftError> {
     let mut dispatched = params.clone();
     if let Some(source) = params.source() {
         use rift_protocol::identity::{SourceAddress, SourceNamespace};

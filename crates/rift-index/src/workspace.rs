@@ -3460,9 +3460,6 @@ pub struct WorkspaceIndex {
 
 pub(crate) const CANONICAL_EXAMPLES_MAX: usize = 2;
 
-/// Most declarations or Contributions examined by a direct read of one file.
-const DIRECT_DECLARATIONS_MAX: usize = 4_096;
-
 #[derive(Debug, Default)]
 struct SymbolDeclarations {
     incomplete_languages: BTreeSet<String>,
@@ -3470,11 +3467,9 @@ struct SymbolDeclarations {
     /// whose package is known. Their language stays complete for the other packages.
     incomplete_packages: BTreeMap<String, BTreeSet<String>>,
     canonical: BTreeMap<SymbolFqdn, Vec<(ProjectPath, usize)>>,
-    contribution_order: BTreeMap<SymbolFqdn, Vec<usize>>,
     provider: BTreeMap<String, Vec<(ProjectPath, usize)>>,
     objects: BTreeMap<SymbolFqdn, Option<usize>>,
     assembled: BTreeMap<SymbolFqdn, Result<ReadableSymbol, RiftError>>,
-    facts: BTreeMap<(ProjectPath, usize), rift_protocol::symbol_read::SymbolContribution>,
     addresses: BTreeMap<(ProjectPath, usize), SymbolFqdn>,
 }
 
@@ -5875,218 +5870,6 @@ impl WorkspaceIndex {
         Some(SymbolMatch { file, symbol, rank })
     }
 
-    /// Reads a directly owned ECMAScript symbol and its single physical declaration.
-    ///
-    /// A caller can use the ordinary directory for other identities or additional
-    /// projections. The direct read uses only an established graph record and its
-    /// admitted contribution at the exact captured physical source.
-    #[must_use]
-    pub fn exact_relative_singleton(
-        &self,
-        key: &SymbolFqdn,
-    ) -> Option<(
-        ReadableSymbol,
-        rift_protocol::symbol_read::SymbolContribution,
-    )> {
-        if self.symbol_declarations.get().is_some() {
-            return None;
-        }
-        if !key.matches_namespace(&self.owner)
-            || !key.namespace().is_local()
-            || !matches!(key.language().name.as_str(), "javascript" | "typescript")
-        {
-            return None;
-        }
-        let namespace = key.path();
-        if !namespace.is_file() || namespace.declarations().len() != 1 {
-            return None;
-        }
-        let path = ProjectPath::new(namespace.module().join("/")).ok()?;
-        let file = self.file(&path)?;
-        let syntax = file.syntax();
-        if !syntax.left_out_symbols().is_empty()
-            || syntax.language() != &key.language()
-            || syntax.symbols().len() > DIRECT_DECLARATIONS_MAX
-        {
-            return None;
-        }
-        let language = syntax.language().identity_segment();
-        let graph = self.semantics.graph();
-        let mut candidates = syntax
-            .symbols()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, symbol)| {
-                let provider = symbol.provider_address(&language, path.as_str());
-                let position = self.semantics.record_position(&provider)?;
-                (graph.record_state(position)?.1 == Some(key))
-                    .then_some((index, provider, position))
-            });
-        let (selected, provider, position) = candidates.next()?;
-        if candidates.next().is_some() {
-            return None;
-        }
-        let record = graph.record_at(position)?;
-        let [member] = record.contributions() else {
-            return None;
-        };
-        let contribution = self.semantics.syntax_contribution(&provider)?;
-        let source = contribution.source()?;
-        let matched = self.declaration_match(&path, selected)?;
-        let range = matched.symbol.item_range;
-        if contribution.key() != member
-            || contribution.identity_anchor() != Some(key)
-            || !contribution.references().is_empty()
-            || !contribution.edges().is_empty()
-            || source.unit() != &rift_syntax::source_unit_for_path(&path).ok()?
-            || source.range().start() != range.start
-            || source.range().end() != range.end
-            || !file
-                .source()
-                .is_char_boundary(usize::try_from(range.start).ok()?)
-            || !file
-                .source()
-                .is_char_boundary(usize::try_from(range.end).ok()?)
-            || !Self::unique_coordinate(syntax.symbols(), selected, range)
-        {
-            return None;
-        }
-        let readable = ReadableSymbol::new(self.semantics.assembled_record(&record)?)?;
-        if !rift_protocol::read::symbol_name_is_public(readable.facts().name()) {
-            return None;
-        }
-        let starts = rift_core::line::line_starts(file.source());
-        let declaration = self
-            .declaration_facts(matched, &provider, &readable, &starts)
-            .ok()?;
-        Some((readable, declaration))
-    }
-
-    /// Locates the sole admitted Rust declaration for a current contributions page.
-    /// The graph states establish cardinality without assembling the workspace object directory.
-    #[must_use]
-    pub fn exact_rust_contribution_binding(
-        &self,
-        key: &SymbolFqdn,
-    ) -> Option<(&IndexedFile, usize)> {
-        if self.symbol_declarations.get().is_some() {
-            return None;
-        }
-        if !key.matches_namespace(&self.owner)
-            || !key.namespace().is_local()
-            || key.language().name != "rust"
-        {
-            return None;
-        }
-        let graph = self.semantics.graph();
-        let mut records = (0..graph.record_count())
-            .filter(|&position| graph.record_state(position).and_then(|(_, id)| id) == Some(key));
-        let position = records.next()?;
-        if records.next().is_some() {
-            return None;
-        }
-        let record = graph.record_at(position)?;
-        let [member] = record.contributions() else {
-            return None;
-        };
-        let contribution = graph.record_contributions(position).next()?;
-        let source = contribution.source()?;
-        let path = ProjectPath::new(source.unit().key().as_str()).ok()?;
-        if contribution.key() != member
-            || contribution.identity_anchor() != Some(key)
-            || source.unit() != &rift_syntax::source_unit_for_path(&path).ok()?
-        {
-            return None;
-        }
-        let file = self.file(&path)?;
-        let syntax = file.syntax();
-        if !syntax.left_out_symbols().is_empty()
-            || syntax.language() != &key.language()
-            || syntax.symbols().len() > DIRECT_DECLARATIONS_MAX
-        {
-            return None;
-        }
-        let range = ByteRange {
-            start: source.range().start(),
-            end: source.range().end(),
-        };
-        let selected = syntax
-            .symbols()
-            .iter()
-            .position(|symbol| symbol.item_range == range)?;
-        if !Self::unique_coordinate(syntax.symbols(), selected, range)
-            || !file
-                .source()
-                .is_char_boundary(usize::try_from(range.start).ok()?)
-            || !file
-                .source()
-                .is_char_boundary(usize::try_from(range.end).ok()?)
-        {
-            return None;
-        }
-        let matched = self.declaration_match(&path, selected)?;
-        let provider = matched
-            .symbol
-            .provider_address(&syntax.language().identity_segment(), path.as_str());
-        if self.semantics.syntax_contribution(&provider)?.key() != member {
-            return None;
-        }
-        let readable = ReadableSymbol::new(self.semantics.assembled_declaration_facts(&record)?)?;
-        if readable.identity() != Some(key) {
-            return None;
-        }
-        let starts = rift_core::line::line_starts(file.source());
-        self.declaration_facts(matched, &provider, &readable, &starts)
-            .ok()?;
-        Some((file, selected))
-    }
-
-    /// Finds which declarations in one admitted file have canonical addresses.
-    /// A file that cannot be decided from its graph records uses the full declaration directory.
-    #[must_use]
-    pub fn file_declarations_established(&self, path: &ProjectPath) -> Option<Vec<bool>> {
-        let file = self.file(path)?;
-        let syntax = file.syntax();
-        if syntax.symbols().len() > DIRECT_DECLARATIONS_MAX {
-            return None;
-        }
-        let language = syntax.language().identity_segment();
-        let graph = self.semantics.graph();
-        let starts = rift_core::line::line_starts(file.source());
-        let mut assembled = BTreeMap::new();
-        let mut remaining = DIRECT_DECLARATIONS_MAX;
-        (0..syntax.symbols().len())
-            .map(|index| {
-                let matched = self.declaration_match(path, index)?;
-                let provider = matched.symbol.provider_address(&language, path.as_str());
-                let position = self.semantics.record_position(&provider)?;
-                let readable = match assembled.entry(position) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        let record = graph.record_at(position)?;
-                        remaining = remaining.checked_sub(record.contributions().len())?;
-                        entry.insert(ReadableSymbol::new(
-                            self.semantics.assembled_declaration_facts(&record)?,
-                        )?)
-                    }
-                };
-                if readable.identity().is_some() {
-                    self.declaration_facts(matched, &provider, readable, &starts)
-                        .ok()?;
-                    return Some(true);
-                }
-                Some(false)
-            })
-            .collect()
-    }
-
-    fn unique_coordinate(symbols: &[SyntaxSymbol], index: usize, range: ByteRange) -> bool {
-        !symbols
-            .iter()
-            .enumerate()
-            .any(|(position, symbol)| position != index && symbol.item_range == range)
-    }
-
     /// Resolves one established object from this immutable normalized graph.
     ///
     /// Objects without source bindings remain readable. This lookup retains full facts;
@@ -6143,36 +5926,13 @@ impl WorkspaceIndex {
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
-        self.symbol_matches_page(identity, offset, limit, false)
-    }
-
-    /// Returns one page of a symbol's contributions in source unit and byte range order.
-    ///
-    /// # Errors
-    /// Returns the existing result-limit refusal or failed symbol assembly.
-    pub fn contributions_by_identity_page(
-        &self,
-        identity: &SymbolFqdn,
-        offset: usize,
-        limit: usize,
-    ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
-        self.symbol_matches_page(identity, offset, limit, true)
-    }
-
-    fn symbol_matches_page(
-        &self,
-        identity: &SymbolFqdn,
-        offset: usize,
-        limit: usize,
-        source_order: bool,
-    ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
         self.validate_result_limit(limit)?;
         let declarations = self
             .symbol_declarations
             .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
             .as_ref()
             .map_err(Clone::clone)?;
-        let (bindings, total) = declarations.page(identity, offset, limit, source_order);
+        let (bindings, total) = declarations.page(identity, offset, limit);
         let page = bindings
             .filter_map(|(path, index)| self.declaration_match(path, *index))
             .collect();
@@ -6212,83 +5972,6 @@ impl WorkspaceIndex {
             .collect::<Vec<_>>();
         ordered.sort_by_key(|(key, _)| *key);
         bindings.extend(ordered.into_iter().map(|(_, binding)| binding));
-    }
-
-    fn declaration_facts(
-        &self,
-        matched: SymbolMatch<'_>,
-        provider: &str,
-        assembled: &ReadableSymbol,
-        starts: &[usize],
-    ) -> Result<rift_protocol::symbol_read::SymbolContribution, RiftError> {
-        let missing = || {
-            errors::index::workspace_provider()
-                .path(std::path::Path::new(matched.file.path().as_str()))
-                .error()
-        };
-        let contribution = self
-            .semantics
-            .syntax_contribution(provider)
-            .ok_or_else(&missing)?;
-        let supplied = contribution.facts().ok_or_else(&missing)?;
-        let binding = contribution.source().ok_or_else(&missing)?;
-        let combined = assembled.facts();
-        Ok(rift_protocol::symbol_read::SymbolContribution {
-            origin: AssembledSymbol::wire_origin(contribution.origin()),
-            path: Some(rift_protocol::read::ProjectPath(
-                matched.file.path().as_str().to_owned(),
-            )),
-            unit: None,
-            range: rift_protocol::read::TextRange {
-                start: binding.range().start(),
-                end: binding.range().end(),
-            },
-            line: rift_core::line::line_of(starts, binding.range().start()),
-            signature_indices: rift_core::fact_indices(
-                combined.signatures_slice(),
-                supplied.signatures_slice(),
-                missing,
-            )?,
-            type_indices: rift_core::fact_indices(
-                combined.type_bindings(),
-                supplied.type_bindings(),
-                missing,
-            )?,
-            documentation_indices: rift_core::fact_indices(
-                combined.documentation_blocks(),
-                supplied.documentation_blocks(),
-                missing,
-            )?,
-        })
-    }
-
-    /// Returns a bounded page of captured declaration facts and the complete binding count.
-    ///
-    /// # Errors
-    /// Returns [`RiftError`] for an invalid result limit or unavailable declaration facts.
-    pub fn declarations_by_identity_page(
-        &self,
-        identity: &SymbolFqdn,
-        offset: usize,
-        limit: usize,
-    ) -> Result<(Vec<rift_protocol::symbol_read::SymbolContribution>, usize), RiftError> {
-        self.validate_result_limit(limit)?;
-        let declarations = self
-            .symbol_declarations
-            .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
-            .as_ref()
-            .map_err(Clone::clone)?;
-        let (bindings, total) = declarations.page(identity, offset, limit, true);
-        let page = bindings
-            .map(|binding| {
-                declarations
-                    .facts
-                    .get(binding)
-                    .cloned()
-                    .ok_or_else(|| errors::index::workspace_provider().error())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((page, total))
     }
 
     /// Whether a left-out file leaves the captured object inventory short. Only a file a
@@ -6412,7 +6095,6 @@ impl WorkspaceIndex {
             }));
         declarations.assembled = self.assembled_objects(&declarations.objects);
         for file in self.files() {
-            let starts = rift_core::line::line_starts(file.source());
             for index in 0..file.syntax().symbols().len() {
                 let Some(matched) = self.declaration_match(file.path(), index) else {
                     continue;
@@ -6436,11 +6118,6 @@ impl WorkspaceIndex {
                     continue;
                 };
                 if let Some(identity) = assembled.identity() {
-                    let declaration =
-                        self.declaration_facts(matched, &provider, &assembled, &starts)?;
-                    declarations
-                        .facts
-                        .insert((file.path().clone(), index), declaration);
                     declarations
                         .canonical
                         .entry(identity.clone())
@@ -6458,20 +6135,6 @@ impl WorkspaceIndex {
             self.order_declarations(bindings);
         }
         for (identity, bindings) in &declarations.canonical {
-            if bindings.len() > 1 {
-                let mut order = (0..bindings.len()).collect::<Vec<_>>();
-                order.sort_by_cached_key(|&position| {
-                    declarations
-                        .facts
-                        .get(&bindings[position])
-                        .and_then(rift_protocol::symbol_read::SymbolContribution::span)
-                });
-                if order.iter().copied().ne(0..bindings.len()) {
-                    declarations
-                        .contribution_order
-                        .insert(identity.clone(), order);
-                }
-            }
             for binding in bindings {
                 declarations
                     .addresses
@@ -10183,45 +9846,8 @@ mod tests {
         Some((field?, observed?, maximum?))
     }
 
-    fn assert_original_binding_facts(
-        binding: &rift_protocol::symbol_read::SymbolContribution,
-        expected: SymbolMatch<'_>,
-        object: &ReadableSymbol,
-    ) {
-        assert_eq!(
-            binding.path.as_ref().expect("physical path").0,
-            expected.file.path().as_str()
-        );
-        assert_eq!(binding.range.start, expected.symbol.item_range.start);
-        assert_eq!(binding.range.end, expected.symbol.item_range.end);
-        assert_eq!(
-            binding
-                .signature_indices
-                .iter()
-                .map(|position| {
-                    object.facts().signatures_slice()
-                        [usize::try_from(*position).expect("signature position")]
-                    .clone()
-                })
-                .collect::<Vec<_>>(),
-            expected.symbol.signatures.as_ref()
-        );
-        assert_eq!(
-            binding
-                .documentation_indices
-                .iter()
-                .map(|position| {
-                    object.facts().documentation_blocks()
-                        [usize::try_from(*position).expect("documentation position")]
-                    .clone()
-                })
-                .collect::<Vec<_>>(),
-            expected.symbol.documentation.as_ref()
-        );
-    }
-
     #[test]
-    fn admitted_rust_contribution_binding_matches_the_full_declaration_directory() {
+    fn rust_candidate_sources_keep_exact_ranges_and_independent_declarations() {
         let fixture = tempfile::tempdir().expect("workspace");
         let root = fixture.path();
         fs::write(
@@ -10237,36 +9863,41 @@ mod tests {
         let caller =
             rift_protocol::identity::SymbolFqdn::parse("rift://symbol/local/~/rust/beacon#caller")
                 .expect("caller identity");
-        let duplicate = rift_protocol::identity::SymbolFqdn::parse(
-            "rift://symbol/local/~/rust/beacon#ambiguous",
-        )
-        .expect("duplicate identity");
-        let (file, selected) = index
-            .exact_rust_contribution_binding(&caller)
-            .expect("admitted binding");
-        assert!(index.exact_rust_contribution_binding(&duplicate).is_none());
+        let sources = |name: &str| {
+            let request: rift_protocol::symbol_read::SymbolCandidatesParams =
+                serde_json::from_value(serde_json::json!({
+                    "fqdn": format!("rift://symbol/rust/beacon#{name}")
+                }))
+                .expect("candidate request");
+            let rift_protocol::symbol_read::SymbolCandidatesResult::Candidates {
+                candidates, ..
+            } = index
+                .symbol_candidates(&request)
+                .expect("candidate catalog")
+                .read(&request)
+            else {
+                panic!("selected candidates")
+            };
+            candidates
+                .into_iter()
+                .flat_map(|candidate| candidate.sources)
+                .collect::<Vec<_>>()
+        };
+        let selected = sources("caller");
+        assert_eq!(selected.len(), 1);
+        assert_eq!(
+            selected[0].uri.target(),
+            &rift_protocol::identity::SourceTarget::Path("src/lib.rs".into())
+        );
+        let range = selected[0].uri.range().expect("candidate source range");
+        let text = fs::read_to_string(root.join("src/lib.rs")).expect("source bytes");
+        assert_eq!(
+            &text[usize::try_from(range.start).expect("source start")
+                ..usize::try_from(range.end).expect("source end")],
+            "pub fn caller() -> u8 { sibling::callee() }"
+        );
+        assert_eq!(sources("ambiguous").len(), 2);
         assert!(!index.edges().outgoing(&caller).is_empty());
-        let held = index
-            .file_declarations_established(file.path())
-            .expect("admitted declarations");
-        let (page, count) = index
-            .symbols_by_identity_page(&caller, 0, 1)
-            .expect("full declaration directory");
-        assert_eq!(count, 1);
-        assert_eq!(page[0].file.path(), file.path());
-        assert!(std::ptr::eq(
-            page[0].symbol,
-            std::ptr::from_ref(&file.syntax().symbols()[selected])
-        ));
-        for (position, established) in held.into_iter().enumerate() {
-            assert_eq!(
-                established,
-                index
-                    .symbol_fqdn_at(file.path(), position)
-                    .expect("full declaration address")
-                    .is_some()
-            );
-        }
     }
 
     #[test]
@@ -10300,11 +9931,7 @@ mod tests {
         let all = index
             .symbols_by_identity(identity, 10)
             .expect("all bindings");
-        let (ordered, contribution_count) = index
-            .contributions_by_identity_page(identity, 0, 10)
-            .expect("physical order");
         assert_eq!(all.len(), 3);
-        assert_eq!(contribution_count, 3);
         assert_eq!(object.facts().signatures_slice().len(), 3);
         assert_eq!(object.facts().documentation_blocks().len(), 3);
         for (offset, expected) in all.iter().enumerate() {
@@ -10316,11 +9943,6 @@ mod tests {
             assert_eq!(page[0].file.path(), expected.file.path());
             assert_eq!(page[0].symbol.item_range, expected.symbol.item_range);
             assert_eq!(page[0].symbol.signatures, expected.symbol.signatures);
-            let (facts, count) = index
-                .declarations_by_identity_page(identity, offset, 1)
-                .expect("cached original fact positions");
-            assert_eq!(count, 3);
-            assert_original_binding_facts(&facts[0], ordered[offset], &object);
             assert_eq!(
                 index
                     .assembled_symbol(page[0])
@@ -10335,11 +9957,6 @@ mod tests {
                 .expect("past final binding");
             assert_eq!(total, 3);
             assert!(page.is_empty());
-            let (facts, count) = index
-                .declarations_by_identity_page(identity, offset, 1)
-                .expect("past final cached declaration");
-            assert_eq!(count, 3);
-            assert!(facts.is_empty());
         }
         assert!(index.symbols_by_identity_page(identity, 0, 0).is_err());
         assert!(
@@ -17542,7 +17159,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(held, declarations.facts.len());
+        assert_eq!(
+            held,
+            declarations.canonical.values().map(Vec::len).sum::<usize>()
+        );
         assert!(
             declarations
                 .canonical
@@ -20026,7 +19646,7 @@ mod tests {
             .iter()
             .map(|identity| {
                 let (contributions, _) = index
-                    .contributions_by_identity_page(identity, 0, 16)
+                    .symbols_by_identity_page(identity, 0, 16)
                     .expect("contributions of a sampled identity");
                 let contributions = contributions
                     .iter()

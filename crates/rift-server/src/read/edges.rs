@@ -11,7 +11,7 @@ use rift_protocol::{
         SymbolEdgesResult,
     },
     occurrence::{OccurrenceCandidate, StoredOccurrence},
-    read::{EdgeProvider, Pagination, TextRange, TraversalDirection},
+    read::{Pagination, TextRange, TraversalDirection},
     symbol_read::{SymbolBinding, SymbolCandidatesParams, SymbolUnavailableReason},
 };
 use rift_provider::{CandidateOccurrences, OccurrenceSelection, SymbolCandidateIdentity};
@@ -19,15 +19,8 @@ use rift_provider::{CandidateOccurrences, OccurrenceSelection, SymbolCandidateId
 use super::ReadService;
 
 /// Grouping of occurrences into one edge: owning contribution and candidate, target candidate,
-/// provider, exact kind and portable kinds.
-type EdgeKey = (
-    String,
-    Vec<u8>,
-    OccurrenceCandidate,
-    EdgeProvider,
-    String,
-    Vec<u8>,
-);
+/// exact kind, portable kind and compatible target evidence.
+type EdgeKey = (String, Vec<u8>, OccurrenceCandidate, String, Vec<u8>);
 /// One physical occurrence with its target evidence.
 type EntryKey = (String, String, Vec<u8>);
 
@@ -252,60 +245,62 @@ fn project(
                 .or_insert_with(|| range.clone());
         }
     }
-    for record in &candidate.records {
-        let Some(owner) = &record.owner else {
-            continue;
-        };
-        let incoming = direction == TraversalDirection::In;
-        let key = (
-            owner.source.to_string(),
-            encoded(&owner.candidate)?,
-            record.target.candidate.clone(),
-            record.provider,
-            record.kind.0.clone(),
-            encoded(&record.kinds)?,
-        );
-        let (edge, entries) = adjacency.edges.entry(key).or_insert_with(|| {
-            (
-                CandidateEdge {
-                    from: owner.source.clone(),
-                    from_symbol: incoming.then(|| owner.symbol.clone()),
-                    from_binding: incoming
-                        .then(|| binding(&owner.candidate.binding))
-                        .flatten(),
-                    to: record.target.symbol.clone(),
-                    providers: std::collections::BTreeSet::new(),
-                    kind: record.kind.clone(),
-                    kinds: record.kinds.clone(),
-                    entries: Vec::new(),
-                },
-                BTreeMap::new(),
-            )
-        });
-        if include.providers {
-            edge.providers.insert(record.provider);
+    for portable in &candidate.portable {
+        for index in &portable.records {
+            let record = &candidate.records[*index];
+            let Some(owner) = &record.owner else {
+                continue;
+            };
+            let incoming = direction == TraversalDirection::In;
+            let key = (
+                owner.source.to_string(),
+                encoded(&owner.candidate)?,
+                record.target.candidate.clone(),
+                record.kind.0.clone(),
+                encoded(&(portable.kind, &portable.target))?,
+            );
+            let (edge, entries) = adjacency.edges.entry(key).or_insert_with(|| {
+                (
+                    CandidateEdge {
+                        from: owner.source.clone(),
+                        from_symbol: incoming.then(|| owner.symbol.clone()),
+                        from_binding: incoming
+                            .then(|| binding(&owner.candidate.binding))
+                            .flatten(),
+                        to: record.target.symbol.clone(),
+                        providers: std::collections::BTreeSet::new(),
+                        kind: record.kind.clone(),
+                        kinds: portable.kind.into_iter().collect(),
+                        entries: Vec::new(),
+                    },
+                    BTreeMap::new(),
+                )
+            });
+            if include.providers {
+                edge.providers.insert(record.provider);
+            }
+            let source = match widest.get(&occurrence(record)) {
+                Some(range) => record
+                    .source
+                    .with_range(range.clone())
+                    .map_err(|_| SymbolUnavailableReason::CorruptPublication)?,
+                None => record.source.clone(),
+            };
+            let entry = entry(record, &source, &owner.source);
+            let (unit, occurrence) = occurrence(record);
+            let key = (
+                unit,
+                occurrence,
+                encoded(&(
+                    &entry.target_source,
+                    &entry.target_binding,
+                    entry.derivation,
+                    entry.confidence,
+                    &entry.producer,
+                ))?,
+            );
+            entries.entry(key).or_insert(entry);
         }
-        let source = match widest.get(&occurrence(record)) {
-            Some(range) => record
-                .source
-                .with_range(range.clone())
-                .map_err(|_| SymbolUnavailableReason::CorruptPublication)?,
-            None => record.source.clone(),
-        };
-        let entry = entry(record, &source, &owner.source);
-        let (unit, occurrence) = occurrence(record);
-        let key = (
-            unit,
-            occurrence,
-            encoded(&(
-                &entry.target_source,
-                &entry.target_binding,
-                entry.derivation,
-                entry.confidence,
-                &entry.producer,
-            ))?,
-        );
-        entries.entry(key).or_insert(entry);
     }
     Ok(())
 }

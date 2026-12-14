@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use rift_error::RiftError;
 use rift_index::ProviderClaims;
-use rift_protocol::identity::{SymbolAddress, SymbolFqdn};
+use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::index::StoredEdge;
 use rift_protocol::read::{EdgeKind, EdgeProvider, TraversalDirection};
+use rift_protocol::symbol_read::SymbolCandidatesParams;
 
 use super::super::super::super::{ResolvedWorkspace, RiftMcp};
 
@@ -15,14 +16,13 @@ use super::super::super::super::{ResolvedWorkspace, RiftMcp};
 const INVENTORY_KINDS: [EdgeKind; 3] = [EdgeKind::Extends, EdgeKind::Implements, EdgeKind::HasType];
 
 impl RiftMcp {
-    /// Reads the calls, references, heritage and type claims the language engine serving
-    /// each of `addresses` makes in `directions` for the candidates of that address, with each original row at its
-    /// physical occurrence. A claim the engine could not establish leaves its provider
-    /// uncovered and is logged as an operator warning.
+    /// Reads language-engine and server claims for the candidates each request selects, in
+    /// `directions`, retaining every original row at its physical occurrence. Engine failures
+    /// propagate through the shared read deadline.
     pub(in crate::server) async fn provider_claims(
         &self,
         resolved: &ResolvedWorkspace,
-        addresses: &[SymbolAddress],
+        requests: &[SymbolCandidatesParams],
         directions: &[TraversalDirection],
         end: tokio::time::Instant,
     ) -> Result<ProviderClaims, RiftError> {
@@ -31,12 +31,12 @@ impl RiftMcp {
             return Ok(claims);
         }
         let engines = self.engine_pool_for(&resolved.published).await;
-        let addresses = addresses
+        let requests = requests
             .iter()
-            .filter(|address| engines.engine_for(&address.language()).is_some())
+            .filter(|request| engines.engine_for(&request.fqdn.language()).is_some())
             .cloned()
             .collect::<Vec<_>>();
-        if addresses.is_empty() {
+        if requests.is_empty() {
             return Ok(claims);
         }
         let reads = Arc::clone(&resolved.published.reads);
@@ -44,8 +44,8 @@ impl RiftMcp {
             .blocking
             .run("edge claim owners", move || {
                 let mut owners = BTreeSet::new();
-                for address in &addresses {
-                    let catalog = reads.workspace_index().symbol_candidates(address)?;
+                for request in &requests {
+                    let catalog = reads.workspace_index().symbol_candidates(request)?;
                     owners.extend(
                         catalog
                             .contributions()
@@ -70,14 +70,10 @@ impl RiftMcp {
                     .direction_claims(resolved, (&engines, &roots), fqdn, *direction, end)
                     .await;
                 for answer in answers {
-                    match answer {
-                        Ok((complete, answer)) => {
-                            claims.contributions.extend(answer.contributions);
-                            admit(&mut coverage, complete, &answer.rows);
-                            claims.rows.extend(answer.rows);
-                        }
-                        Err(error) => uncovered(&mut coverage, fqdn, error)?,
-                    }
+                    let (complete, answer) = answer?;
+                    claims.contributions.extend(answer.contributions);
+                    admit(&mut coverage, complete, &answer.rows);
+                    claims.rows.extend(answer.rows);
                 }
             }
         }
@@ -194,25 +190,4 @@ fn admit(coverage: &mut BTreeMap<EdgeProvider, bool>, complete: bool, rows: &[St
     for covered in coverage.values_mut() {
         *covered &= complete;
     }
-}
-
-fn uncovered(
-    coverage: &mut BTreeMap<EdgeProvider, bool>,
-    fqdn: &SymbolFqdn,
-    error: RiftError,
-) -> Result<(), RiftError> {
-    if !super::super::lacks_coverage(&error) {
-        return Err(error);
-    }
-    rift_tracing::warn!(
-        component = "mcp",
-        operation = "read.edges",
-        symbol = %fqdn,
-        error = %error,
-        "the language engine did not answer this edges read"
-    );
-    for covered in coverage.values_mut() {
-        *covered = false;
-    }
-    Ok(())
 }

@@ -1,11 +1,19 @@
 //! Carries normalized membership from an admitted syntax publication. Only the
 //! revisioned record keys change when a checked group survives in the new graph.
+//!
+//! A carried layout reads its records from shared segments: the root, then one layer per
+//! publication that added records, holding only the records that publication added.
+//! Earlier layers stay shared with every layout that still reads them until a fold copies
+//! their survivors into one layer.
 
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 use get_size2::GetSizeTracker;
 use rift_core::{ContributionKey, IndexRevision, ProviderRevision, SymbolRecord};
+
+/// Added layers a carried layout reads before a fold copies their survivors into one.
+const LAYERS_MAX: usize = 16;
 
 #[derive(Debug)]
 pub(super) enum Records {
@@ -15,8 +23,8 @@ pub(super) enum Records {
 
 #[derive(Debug)]
 pub(super) struct Carried {
-    root: Arc<Vec<SymbolRecord>>,
-    added: Vec<SymbolRecord>,
+    /// The root, then the added layers, oldest first.
+    segments: Vec<Arc<Vec<SymbolRecord>>>,
     runs: Vec<Run>,
     index: IndexRevision,
     provider: ProviderRevision,
@@ -27,26 +35,23 @@ pub(super) struct Carried {
 struct Run {
     /// Exclusive position at the end of the run in the current graph.
     end: usize,
-    /// First position within the corresponding backing store.
+    /// First position within the run's segment.
     first: usize,
-    root: bool,
+    /// Index of the run's segment; the root is 0.
+    segment: usize,
 }
 
 impl Carried {
-    fn locate(&self, position: usize) -> Option<(bool, usize)> {
+    fn locate(&self, position: usize) -> Option<(usize, usize)> {
         let i = self.runs.partition_point(|run| run.end <= position);
         let run = self.runs.get(i)?;
         let start = if i == 0 { 0 } else { self.runs[i - 1].end };
-        Some((run.root, run.first + (position - start)))
+        Some((run.segment, run.first + (position - start)))
     }
 
     fn template(&self, position: usize) -> Option<&SymbolRecord> {
-        let (root, offset) = self.locate(position)?;
-        if root {
-            self.root.get(offset)
-        } else {
-            self.added.get(offset)
-        }
+        let (segment, offset) = self.locate(position)?;
+        self.segments.get(segment)?.get(offset)
     }
 
     fn rebind(&self, record: &SymbolRecord) -> SymbolRecord {
@@ -79,19 +84,55 @@ impl Carried {
         let mut records = Vec::with_capacity(self.runs.last().map_or(0, |run| run.end));
         let mut start = 0;
         for run in &self.runs {
-            let rows = if run.root {
-                &self.root[..]
-            } else {
-                &self.added
-            };
             records.extend(
-                rows[run.first..run.first + (run.end - start)]
+                self.segments[run.segment][run.first..run.first + (run.end - start)]
                     .iter()
                     .map(|row| self.rebind(row)),
             );
             start = run.end;
         }
         records
+    }
+
+    /// Drops the layers no run reads and renumbers the runs over those that remain.
+    fn drop_unread_layers(&mut self) {
+        let mut read = vec![false; self.segments.len()];
+        read[0] = true;
+        for run in &self.runs {
+            read[run.segment] = true;
+        }
+        let mut renumbered = Vec::with_capacity(read.len());
+        let mut next = 0;
+        for &held in &read {
+            renumbered.push(next);
+            next += usize::from(held);
+        }
+        let mut segment = 0;
+        self.segments.retain(|_| {
+            let keep = read[segment];
+            segment += 1;
+            keep
+        });
+        for run in &mut self.runs {
+            run.segment = renumbered[run.segment];
+        }
+    }
+
+    /// Copies the records every layer still holds into one layer, in position order.
+    fn fold_layers(&mut self) {
+        let mut layer = Vec::new();
+        let mut start = 0;
+        for run in &mut self.runs {
+            if run.segment != 0 {
+                let rows = &self.segments[run.segment][run.first..run.first + (run.end - start)];
+                run.first = layer.len();
+                run.segment = 1;
+                layer.extend_from_slice(rows);
+            }
+            start = run.end;
+        }
+        self.segments.truncate(1);
+        self.segments.push(Arc::new(layer));
     }
 }
 
@@ -129,24 +170,25 @@ impl Records {
         }
     }
 
-    /// The root shared with every layout that carries it, and the records added after it.
-    pub(super) fn segments(&self) -> (&Arc<Vec<SymbolRecord>>, &[SymbolRecord]) {
+    /// The segments this layout reads, each shared with every layout that reads it: the
+    /// root, then the added layers, oldest first.
+    pub(super) fn segments(&self) -> &[Arc<Vec<SymbolRecord>>] {
         match self {
-            Self::Dense(rows) => (rows, &[]),
-            Self::Carried(set) => (&set.root, &set.added),
+            Self::Dense(root) => std::slice::from_ref(root),
+            Self::Carried(set) => &set.segments,
         }
     }
 
-    /// Current position of the root or added record at `offset`, absent when this layout
-    /// dropped it.
-    pub(super) fn position_of(&self, root: bool, offset: usize) -> Option<usize> {
+    /// Current position of the record at `offset` in segment `segment`, absent when this
+    /// layout dropped it.
+    pub(super) fn position_of(&self, segment: usize, offset: usize) -> Option<usize> {
         match self {
-            Self::Dense(rows) => (root && offset < rows.len()).then_some(offset),
+            Self::Dense(rows) => (segment == 0 && offset < rows.len()).then_some(offset),
             Self::Carried(set) => {
                 let mut start = 0;
                 for run in &set.runs {
                     let held = run.first..run.first + (run.end - start);
-                    if run.root == root && held.contains(&offset) {
+                    if run.segment == segment && held.contains(&offset) {
                         return Some(start + (offset - run.first));
                     }
                     start = run.end;
@@ -168,20 +210,20 @@ impl Records {
         matches!(self, Self::Carried(set) if set.materialized.get().is_none())
     }
 
-    pub(super) fn retained<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        let root = match self {
-            Self::Dense(root) => root,
-            Self::Carried(set) => &set.root,
-        };
-        let (base, tracker) = rift_protocol::retained_arc_material(
-            root,
-            tracker,
-            rift_protocol::retained_vector_material,
-        );
+    pub(super) fn retained<T: GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
+        let mut total = 0_usize;
+        for segment in self.segments() {
+            let (bytes, next) = rift_protocol::retained_arc_material(
+                segment,
+                tracker,
+                rift_protocol::retained_vector_material,
+            );
+            total = total.saturating_add(bytes);
+            tracker = next;
+        }
         let Self::Carried(set) = self else {
-            return (base, tracker);
+            return (total, tracker);
         };
-        let (added, tracker) = rift_protocol::retained_vector_material(&set.added, tracker);
         let (current, tracker) = if let Some(rows) = set.materialized.get() {
             rift_protocol::retained_vector_material(rows, tracker)
         } else {
@@ -191,18 +233,15 @@ impl Records {
             .runs
             .capacity()
             .saturating_mul(std::mem::size_of::<Run>());
-        (
-            base.saturating_add(added)
-                .saturating_add(current)
-                .saturating_add(runs),
-            tracker,
-        )
+        (total.saturating_add(current).saturating_add(runs), tracker)
     }
 }
 
 pub(super) struct Builder<'a> {
     previous: &'a Records,
     records: Carried,
+    /// Records this publication added, the layer it appends on finish.
+    added: Vec<SymbolRecord>,
     retained: usize,
     len: usize,
 }
@@ -213,20 +252,16 @@ impl<'a> Builder<'a> {
         index: IndexRevision,
         provider: ProviderRevision,
     ) -> Self {
-        let root = match previous {
-            Records::Dense(root) => Arc::clone(root),
-            Records::Carried(set) => Arc::clone(&set.root),
-        };
         Self {
             previous,
             records: Carried {
-                root,
-                added: Vec::new(),
+                segments: previous.segments().to_vec(),
                 runs: Vec::new(),
                 index,
                 provider,
                 materialized: OnceLock::new(),
             },
+            added: Vec::new(),
             retained: 0,
             len: 0,
         }
@@ -236,13 +271,13 @@ impl<'a> Builder<'a> {
         self.len
     }
 
-    fn push(&mut self, root: bool, position: usize) {
+    fn push(&mut self, segment: usize, position: usize) {
         let start = self.len;
         self.len += 1;
         let runs = &mut self.records.runs;
         let last_start = runs.len().checked_sub(2).map_or(0, |i| runs[i].end);
         if let Some(last) = runs.last_mut()
-            && last.root == root
+            && last.segment == segment
             && last.first + (start - last_start) == position
         {
             last.end = self.len;
@@ -250,45 +285,51 @@ impl<'a> Builder<'a> {
             runs.push(Run {
                 end: self.len,
                 first: position,
-                root,
+                segment,
             });
         }
     }
 
     pub(super) fn carry(&mut self, position: usize) -> Option<()> {
-        let (root, offset) = match self.previous {
+        let (segment, offset) = match self.previous {
             Records::Dense(rows) => {
                 rows.get(position)?;
-                (true, position)
+                (0, position)
             }
             Records::Carried(prior) => prior.locate(position)?,
         };
-        if root {
-            self.push(true, offset);
+        self.push(segment, offset);
+        if segment == 0 {
             self.retained += 1;
-        } else {
-            // Carry a changed row into this snapshot without retaining an intermediate layout.
-            self.add(self.previous.template(position)?.clone());
         }
         Some(())
     }
 
     pub(super) fn add(&mut self, record: SymbolRecord) {
-        self.push(false, self.records.added.len());
-        self.records.added.push(record);
+        let segment = self.records.segments.len();
+        self.push(segment, self.added.len());
+        self.added.push(record);
     }
 
-    pub(super) fn finish(self) -> Records {
+    pub(super) fn finish(mut self) -> Records {
         // Superseded roots and fragmented lookups must remain bounded across edits.
         const RUNS_MAX: usize = 4096;
+        if !self.added.is_empty() {
+            self.records
+                .segments
+                .push(Arc::new(std::mem::take(&mut self.added)));
+        }
         if self.records.runs.len() > RUNS_MAX
-            || self.retained.saturating_mul(2) < self.records.root.len().max(self.len)
+            || self.retained.saturating_mul(2) < self.records.segments[0].len().max(self.len)
             || self.retained == 0
         {
-            Records::dense(self.records.current())
-        } else {
-            Records::Carried(self.records)
+            return Records::dense(self.records.current());
         }
+        self.records.drop_unread_layers();
+        if self.records.segments.len() > LAYERS_MAX + 1 {
+            self.records.fold_layers();
+        }
+        Records::Carried(self.records)
     }
 }
 
@@ -339,16 +380,20 @@ mod tests {
         assert!(next.carry(2).is_some());
         let next = next.finish();
         assert!(next.borrowed_layout());
-        assert!(std::sync::Arc::ptr_eq(next.segments().0, root.segments().0));
-        assert_eq!(next.segments().1.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(
+            &next.segments()[0],
+            &root.segments()[0]
+        ));
+        assert_eq!(next.segments().len(), 2);
+        assert_eq!(next.segments()[1].len(), 1);
         assert_eq!(
-            [next.position_of(true, 0), next.position_of(false, 0)],
+            [next.position_of(0, 0), next.position_of(1, 0)],
             [Some(0), Some(1)]
         );
-        assert_eq!(next.position_of(true, 2), Some(2));
-        assert_eq!(next.position_of(true, 1), None);
-        assert_eq!(root.position_of(true, 1), Some(1));
-        assert_eq!(root.position_of(false, 0), None);
+        assert_eq!(next.position_of(0, 2), Some(2));
+        assert_eq!(next.position_of(0, 1), None);
+        assert_eq!(root.position_of(0, 1), Some(1));
+        assert_eq!(root.position_of(1, 0), None);
         assert_eq!(
             next.at(0).expect("group").contributions(),
             [key(2, "a"), key(2, "b")]
@@ -380,6 +425,64 @@ mod tests {
         assert_eq!(
             root.as_slice()[0].contributions(),
             [key(1, "a"), key(1, "b")]
+        );
+    }
+
+    #[test]
+    fn each_publication_adds_one_layer_of_its_own_records_and_shares_earlier_ones() {
+        let root = Records::dense((0..40).map(|i| single(1, &format!("r{i}"))).collect());
+        let mut held = root;
+        let mut revision = 2;
+        let mut layers = Vec::new();
+        for _ in 0..super::LAYERS_MAX {
+            let mut next = Builder::new(&held, index(revision), provider(revision));
+            for position in 0..held.len() {
+                assert!(next.carry(position).is_some());
+            }
+            next.add(single(revision, &format!("added{revision}")));
+            let next = next.finish();
+            assert!(next.borrowed_layout());
+            let segments = next.segments();
+            assert_eq!(segments.len(), layers.len() + 2);
+            assert!(std::sync::Arc::ptr_eq(&segments[0], &held.segments()[0]));
+            for (carried, layer) in segments[1..].iter().zip(&layers) {
+                assert!(std::sync::Arc::ptr_eq(carried, layer));
+            }
+            assert_eq!(segments.last().map(|layer| layer.len()), Some(1));
+            layers.push(std::sync::Arc::clone(segments.last().expect("own layer")));
+            held = next;
+            revision += 1;
+        }
+        let mut dropped = Builder::new(&held, index(revision), provider(revision));
+        for position in 0..41 {
+            assert!(dropped.carry(position).is_some());
+        }
+        let dropped = dropped.finish();
+        assert_eq!(dropped.segments().len(), 2, "unread layers are dropped");
+        assert!(std::sync::Arc::ptr_eq(&dropped.segments()[1], &layers[0]));
+        let mut folded = Builder::new(&held, index(revision), provider(revision));
+        for position in 0..held.len() {
+            assert!(folded.carry(position).is_some());
+        }
+        folded.add(single(revision, "last"));
+        let folded = folded.finish();
+        assert_eq!(
+            folded.segments().len(),
+            2,
+            "past the bound the layers fold into one"
+        );
+        assert_eq!(folded.segments()[1].len(), super::LAYERS_MAX + 1);
+        assert_eq!(folded.len(), 40 + super::LAYERS_MAX + 1);
+        assert_eq!(
+            folded
+                .at(40 + super::LAYERS_MAX)
+                .expect("last")
+                .contributions(),
+            [key(revision, "last")]
+        );
+        assert_eq!(
+            folded.at(40).expect("first added").contributions(),
+            [key(revision, "added2")]
         );
     }
 }
