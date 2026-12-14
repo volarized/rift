@@ -37,6 +37,7 @@ mod symbol;
 pub use canonical::{
     InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, RetainedViewLimits,
 };
+pub use edges::{CandidateEdgeProjection, page_candidate_edges};
 pub use source_bytes::selected_source_syntax;
 pub use symbol::SymbolPresence;
 

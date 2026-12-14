@@ -90,6 +90,31 @@ pub struct CandidateOccurrences {
     pub portable: Vec<PortableOccurrence>,
 }
 
+impl CandidateOccurrences {
+    /// Groups original records for one admitted candidate and its selected contributions.
+    ///
+    /// # Errors
+    /// Refuses inconsistent target evidence.
+    pub fn from_records(
+        candidate: &OccurrenceCandidate,
+        sources: Vec<SourceAddress>,
+        records: Vec<StoredOccurrence>,
+        context: &LocalContext,
+    ) -> Result<Self, SymbolUnavailableReason> {
+        let identity = identity(candidate)?;
+        for row in &records {
+            validate(row)?;
+        }
+        let portable = group(&records, context, &BTreeSet::new())?;
+        Ok(Self {
+            identity,
+            sources,
+            records,
+            portable,
+        })
+    }
+}
+
 /// Selected candidate adjacency and its page after context and provider filtering.
 #[derive(Clone, Debug)]
 pub struct OccurrenceRead {
