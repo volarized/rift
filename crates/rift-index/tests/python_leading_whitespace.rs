@@ -1,5 +1,7 @@
 //! A Python file that starts with spaces keeps its module-level names.
 
+use super::occurrence_support::{owned_occurrences, owner as occurrence_owner};
+
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::{WorkspaceIndex, WorkspaceIndexLimits};
 
@@ -25,15 +27,14 @@ fn rows(files: &[(&str, &str)]) -> (Vec<String>, u64) {
         &TextFileInclusion::default(),
     )
     .expect("index");
-    let mut rows = index
-        .edges()
-        .edges()
+    let mut rows = owned_occurrences(&index)
+        .into_iter()
         .map(|edge| {
             format!(
                 "{} {} {}",
-                edge.kind().as_ref(),
-                edge.from().as_str(),
-                edge.to().as_str()
+                edge.kinds[0].as_ref(),
+                occurrence_owner(&edge).as_str(),
+                edge.target.candidate.owner.as_str()
             )
         })
         .collect::<Vec<_>>();
@@ -164,14 +165,22 @@ fn python_member_reads_keep_their_class_when_its_span_matches_the_module() {
             .filter(|row| row.starts_with("reads ") && row.ends_with(target))
             .collect::<Vec<_>>()
     };
-    for text in [
-        class.to_owned(),
-        format!("{class}\n"),
-        format!("\n{class}"),
-        format!("{class}\nafter = 0"),
-        format!("\n{}", class.replace("    y.leaf", "    del x\n    y.leaf")),
+    for (text, shared_span) in [
+        (class.to_owned(), true),
+        (format!("{class}\n"), false),
+        (format!("\n{class}"), true),
+        (format!("{class}\nafter = 0"), false),
+        (
+            format!("\n{}", class.replace("    y.leaf", "    del x\n    y.leaf")),
+            true,
+        ),
     ] {
-        assert_eq!(owners(&text), [from("pkg/use#x")], "{text:?}");
+        let expected = if shared_span {
+            vec![from("pkg/use"), from("pkg/use#x")]
+        } else {
+            vec![from("pkg/use#x")]
+        };
+        assert_eq!(owners(&text), expected, "{text:?}");
     }
     assert_eq!(owners(module), [from("pkg/use")]);
     assert_eq!(

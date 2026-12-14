@@ -1,5 +1,8 @@
 //! Static collection floors for the pinned Rust corpus.
 
+use super::occurrence_support;
+use super::occurrence_support::{owned_occurrences, owner as occurrence_owner};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -53,11 +56,11 @@ fn test_semver_static_collection_floors() -> Result<(), Box<dyn std::error::Erro
         );
     }
     let mut pairs = BTreeMap::<_, BTreeSet<_>>::new();
-    for edge in index.edges().edges() {
-        pairs
-            .entry(edge.kind())
-            .or_default()
-            .insert((edge.from(), edge.to()));
+    for edge in owned_occurrences(&index) {
+        pairs.entry(edge.kinds[0]).or_default().insert((
+            occurrence_owner(&edge).clone(),
+            edge.target.candidate.owner.clone(),
+        ));
     }
     for (kind, floor) in [
         (EdgeKind::Calls, 140),
@@ -71,11 +74,12 @@ fn test_semver_static_collection_floors() -> Result<(), Box<dyn std::error::Erro
         assert!(count >= floor, "{kind:?}: {count} < {floor}");
     }
     assert!(
-        !index.edges().edges().any(|edge| edge
-            .occurrence()
-            .unit()
-            .to_string()
-            .ends_with("/src/serde.rs")),
+        !owned_occurrences(&index)
+            .into_iter()
+            .any(|edge| occurrence_support::binding(&edge.source)
+                .unit()
+                .to_string()
+                .ends_with("/src/serde.rs")),
         "the default-disabled module must not contribute stored edges"
     );
     assert!(index.edges().is_complete());

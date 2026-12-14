@@ -74,3 +74,7 @@ pub use workspace::{
 /// Compile-time marker for index-layer ownership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexLayer;
+
+#[cfg(test)]
+#[path = "../tests/support/occurrences.rs"]
+mod test_occurrences;

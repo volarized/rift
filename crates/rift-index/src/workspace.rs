@@ -9910,7 +9910,11 @@ mod tests {
             "pub fn caller() -> u8 { sibling::callee() }"
         );
         assert_eq!(sources("ambiguous").len(), 2);
-        assert!(!index.edges().outgoing(&caller).is_empty());
+        assert!(
+            crate::test_occurrences::owned_occurrences(&index)
+                .iter()
+                .any(|row| { crate::test_occurrences::owner(row) == &caller })
+        );
     }
 
     #[test]
@@ -16310,23 +16314,26 @@ mod tests {
             ] {
                 let source =
                     rift_protocol::identity::SymbolFqdn::parse(source).expect("source identity");
-                let edges = workspace
-                    .edges()
-                    .outgoing(&source)
-                    .iter()
-                    .filter(|edge| edge.kind() == kind)
+                let edges = crate::test_occurrences::owned_occurrences(&workspace)
+                    .into_iter()
+                    .filter(|row| {
+                        row.owner
+                            .as_ref()
+                            .is_some_and(|_| crate::test_occurrences::owner(row) == &source)
+                    })
+                    .filter(|edge| edge.kinds[0] == kind)
                     .collect::<Vec<_>>();
                 assert_eq!(
                     edges
                         .iter()
-                        .map(|edge| edge.to().as_str())
+                        .map(|edge| edge.target.candidate.owner.as_str().to_owned())
                         .collect::<Vec<_>>(),
                     expected.into_iter().collect::<Vec<_>>(),
                     "{suffix} {manifest} {earlier_file:?} {kind:?}",
                 );
                 if kind == EdgeKind::Calls {
                     for edge in edges {
-                        let range = edge.occurrence().range();
+                        let range = crate::test_occurrences::binding(&edge.source).range();
                         let start = usize::try_from(range.start()).expect("fixture call start");
                         let end = usize::try_from(range.end()).expect("fixture call end");
                         assert_eq!(CALLER.get(start..end), Some("i.open()"));
@@ -16389,12 +16396,14 @@ mod tests {
             ))
             .expect("entry identity");
             assert_eq!(
-                workspace
-                    .edges()
-                    .outgoing(&source)
-                    .iter()
-                    .filter(|edge| edge.kind() == EdgeKind::Aliases)
-                    .map(|edge| edge.to().as_str())
+                crate::test_occurrences::owned_occurrences(&workspace)
+                    .into_iter()
+                    .filter(|row| row
+                        .owner
+                        .as_ref()
+                        .is_some_and(|_| crate::test_occurrences::owner(row) == &source))
+                    .filter(|edge| edge.kinds[0] == EdgeKind::Aliases)
+                    .map(|edge| edge.target.candidate.owner.as_str().to_owned())
                     .collect::<Vec<_>>(),
                 expected.into_iter().collect::<Vec<_>>(),
                 "{language}",
@@ -17718,7 +17727,7 @@ mod tests {
             index.normalized_graph().references().is_empty(),
             "the syntax publication carries declarations alone"
         );
-        assert!(index.edges().is_empty());
+        assert_eq!(index.static_uses().count(), 0);
     }
 
     #[test]
@@ -19723,7 +19732,15 @@ mod tests {
             declarations(&cold),
             "declarations: {case}"
         );
-        assert_eq!(published.edges(), cold.edges(), "edges: {case}");
+        let uses = |index: &WorkspaceIndex| {
+            let mut rows = index
+                .static_uses()
+                .map(|row| format!("{row:?}"))
+                .collect::<Vec<_>>();
+            rows.sort();
+            rows
+        };
+        assert_eq!(uses(published), uses(&cold), "static uses: {case}");
         assert_eq!(
             published.index_documents(),
             cold.index_documents(),

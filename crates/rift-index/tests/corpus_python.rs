@@ -4,6 +4,8 @@
 //! index over the package sources and `pyproject.toml`, and asserts the declaration and distinct
 //! edge-pair counts this collector reached on it.
 
+use super::occurrence_support::{owned_occurrences, owner as occurrence_owner};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -53,11 +55,11 @@ fn check(package: &Package) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let mut pairs = BTreeMap::<_, BTreeSet<_>>::new();
-    for edge in index.edges().edges() {
-        pairs
-            .entry(edge.kind())
-            .or_default()
-            .insert((edge.from(), edge.to()));
+    for edge in owned_occurrences(&index) {
+        pairs.entry(edge.kinds[0]).or_default().insert((
+            occurrence_owner(&edge).clone(),
+            edge.target.candidate.owner.clone(),
+        ));
     }
     let counts = pairs
         .iter()
@@ -204,10 +206,12 @@ fn test_click_calls_on_container_elements_are_stored() -> Result<(), Box<dyn std
         ("types/Tuple/to_info_dict", "types/ParamType/to_info_dict"),
     ] {
         assert!(
-            index.edges().edges().any(|edge| {
-                edge.kind() == EdgeKind::Calls
-                    && edge.from().as_str() == format!("rift://symbol/local/~/python/click/{from}")
-                    && edge.to().as_str() == format!("rift://symbol/local/~/python/click/{to}")
+            owned_occurrences(&index).into_iter().any(|edge| {
+                edge.kinds[0] == EdgeKind::Calls
+                    && occurrence_owner(&edge).as_str()
+                        == format!("rift://symbol/local/~/python/click/{from}")
+                    && edge.target.candidate.owner.as_str()
+                        == format!("rift://symbol/local/~/python/click/{to}")
             }),
             "{from} -> {to}"
         );
