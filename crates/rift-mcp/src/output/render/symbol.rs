@@ -342,6 +342,7 @@ pub(super) fn edges(
             fqdn,
             candidates,
             pagination,
+            next_cursor,
         } => {
             out.raw_line(0, fqdn.as_str())?;
             if pagination.pages > 1 || pagination.page > 1 {
@@ -349,6 +350,9 @@ pub(super) fn edges(
                     0,
                     &format!("candidates {}/{}:", pagination.page, pagination.pages),
                 )?;
+            }
+            if let Some(cursor) = next_cursor {
+                out.raw_line(0, &format!("next_cursor: {cursor}"))?;
             }
             for candidate in candidates {
                 out.raw_line(0, "candidate:")?;

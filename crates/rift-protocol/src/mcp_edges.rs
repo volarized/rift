@@ -59,7 +59,12 @@ pub struct EdgesParams {
     #[serde(default = "default_page")]
     #[schemars(range(min = 1_u64))]
     pub page: u64,
-    /// Candidates per page, at most 10,000.
+    /// Opaque continuation of one requested symbol's entries on the selected candidate page.
+    /// The caller **MUST** continue that symbol with the same selection, direction and `max_results`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_cursor: Option<String>,
+    /// Candidates and edge entries per page, at most 10,000. A physical occurrence
+    /// with several claims stays together and can exceed the entry limit.
     #[serde(default = "default_max_results")]
     #[schemars(range(min = 1_u64, max = SYMBOL_MAX_RESULTS))]
     pub max_results: u64,
@@ -174,7 +179,7 @@ pub struct CandidateEdges {
     pub binding: Option<SymbolBinding>,
     /// Selected contributions of the candidate.
     pub sources: Vec<SourceAddress>,
-    /// Edges of the selected directions. Empty adjacency keeps its candidate.
+    /// This page of edges in the selected directions. Empty adjacency keeps its candidate.
     pub edges: Vec<CandidateEdge>,
 }
 
@@ -182,11 +187,11 @@ pub struct CandidateEdges {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SymbolEdgesResult {
-    /// The selection or its coverage could not be established.
+    /// The selection could not be established.
     Unavailable {
         /// Requested public symbol address.
         fqdn: SymbolAddress,
-        /// Typed selection, coverage or result-bound failure.
+        /// Typed selection or publication failure.
         reason: SymbolUnavailableReason,
     },
     /// The candidate selection is established.
@@ -199,6 +204,9 @@ pub enum SymbolEdgesResult {
         candidates: Vec<CandidateEdges>,
         /// Candidate page and total after source and binding selection.
         pagination: Pagination,
+        /// Opaque continuation of edge entries within this candidate page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
     },
 }
 
@@ -234,8 +242,10 @@ impl SymbolEdgesResult {
                 fqdn,
                 candidates,
                 pagination,
+                next_cursor,
             } => {
-                fqdn == &request.fqdn
+                next_cursor.as_ref().is_none_or(|cursor| !cursor.is_empty())
+                    && fqdn == &request.fqdn
                     && request.accepts_page(pagination, candidates.len())
                     && candidates.iter().all(|candidate| {
                         request.binding.as_ref().is_none_or(|binding| {
@@ -388,6 +398,11 @@ mod tests {
             ]
         }))?;
         assert!(answer.is_valid_for_request(&request));
+        let mut invalid_cursor = answer.clone();
+        if let SymbolEdgesResult::Candidates { next_cursor, .. } = &mut invalid_cursor.symbols[0] {
+            *next_cursor = Some(String::new());
+        }
+        assert!(!invalid_cursor.is_valid_for_request(&request));
         let schema = serde_json::to_value(schemars::schema_for!(EdgesParams))?;
         let validator = jsonschema::validator_for(&schema)?;
         assert!(validator.is_valid(&json!({"fqdn": ID})));
