@@ -9,7 +9,7 @@ use rift_syntax::{ByteRange, RustQuery};
 
 use super::{InventoryPosition, InventoryReport};
 
-const TYPE_CAPTURES_MAX: usize = super::TRAVERSAL_SYMBOLS_MAX * 4;
+const TYPE_CAPTURES_MAX: usize = crate::traversal::TRAVERSAL_SYMBOLS_MAX * 4;
 
 pub(super) fn declared_types(
     file: &rift_index::IndexedFile,
@@ -104,7 +104,6 @@ pub(super) async fn read(
             .collect();
         let answers = session.type_definition_batch(&requests).await?;
         for ((position, _), answer) in inferred.into_iter().zip(answers) {
-            report.charge(answer.len().saturating_add(1))?;
             report.types.push((position.symbol.clone(), answer));
         }
     }
@@ -132,7 +131,6 @@ pub(super) async fn read(
         let requests: Vec<_> = chunk.iter().map(|(_, request)| request.clone()).collect();
         let answers = session.definition_batch(&requests).await?;
         for ((seed, _), answer) in chunk.iter().zip(answers) {
-            report.charge(answer.len().saturating_add(1))?;
             report.types.push(((*seed).clone(), answer));
         }
     }

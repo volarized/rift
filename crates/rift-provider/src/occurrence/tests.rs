@@ -1,8 +1,5 @@
 use super::*;
-use crate::{DirectFactAdapter, PublicationCoverage, PublicationLimits};
-use rift_core::{
-    ContributionOrigin, PortableSymbolFacts, ProviderRevision, SourceKind, SourceLocation,
-};
+use rift_core::{ContributionOrigin, PortableSymbolFacts, SourceKind, SourceLocation};
 use rift_protocol::{
     context::{PublicationEvidence, ResolverInputs},
     identity::{SymbolAddress, SymbolFqdn},
@@ -99,24 +96,17 @@ fn row(provider: EdgeProvider) -> StoredOccurrence {
     }
 }
 fn publication(rows: Vec<StoredOccurrence>) -> OccurrencePublication {
-    let adapter = DirectFactAdapter::new(
-        ProviderId::new("syntax").expect("provider"),
-        ProviderRevision::new(7).expect("revision"),
-        PublicationCoverage::Workspace,
-        PublicationLimits::default(),
-    );
-    adapter
-        .publish_occurrences(
-            rows,
-            BTreeMap::from([
-                (EdgeProvider::Static, true),
-                (EdgeProvider::Lsp, true),
-                (EdgeProvider::Engine, true),
-            ]),
-            context(),
-            evidence(),
-        )
-        .expect("publication")
+    OccurrencePublication::new(
+        rows,
+        BTreeMap::from([
+            (EdgeProvider::Static, true),
+            (EdgeProvider::Lsp, true),
+            (EdgeProvider::Engine, true),
+        ]),
+        context(),
+        evidence(),
+    )
+    .expect("publication")
 }
 fn catalog() -> SymbolCandidateCatalog {
     SymbolCandidateCatalog::new(vec![contribution("caller", "src/caller.ts")], true)
@@ -274,7 +264,7 @@ fn portable_kind_selection_retains_original_claim_without_other_portable_kinds()
     let answer = read(&publication, &selected);
     assert_eq!(answer.candidates[0].records, [original]);
     assert_eq!(answer.candidates[0].portable.len(), 1);
-    assert_eq!(answer.candidates[0].portable[0].kind, EdgeKind::Calls);
+    assert_eq!(answer.candidates[0].portable[0].kind, Some(EdgeKind::Calls));
 }
 
 #[test]
@@ -327,7 +317,9 @@ fn invalid_evidence_and_unmapped_exact_kinds_keep_their_contract() {
     let publication = publication(vec![unmapped]);
     let result = read(&publication, &request(TraversalDirection::Out));
     assert_eq!(result.candidates[0].records.len(), 1);
-    assert!(result.candidates[0].portable.is_empty());
+    assert_eq!(result.candidates[0].portable.len(), 1);
+    assert_eq!(result.candidates[0].portable[0].kind, None);
+    assert_eq!(result.candidates[0].portable[0].records, [0]);
     let mut invalid = row(EdgeProvider::Static);
     invalid.confidence = Some(0.5);
     assert!(!invalid.has_valid_evidence());
@@ -434,7 +426,6 @@ fn candidate_selection_retains_competing_target_claims_for_the_same_use() {
     let publication = publication(vec![first, other.clone()]);
     let result = read(&publication, &request(TraversalDirection::In));
     assert_eq!(result.candidates[0].records.len(), 2);
-    assert_eq!(result.candidates[0].selected.len(), 1);
     assert!(result.candidates[0].records.contains(&other));
     assert_eq!(result.candidates[0].portable.len(), 2);
 }
@@ -454,7 +445,6 @@ fn a_source_selected_read_keeps_a_claim_reaching_another_member_of_its_candidate
     let result = publication
         .read(&catalog, &context(), &evidence(), &selected)
         .expect("source-selected read");
-    assert_eq!(result.candidates[0].selected.len(), 1);
     assert_eq!(result.candidates[0].records.len(), 2);
     assert!(result.candidates[0].records.contains(&reaching_b));
 }
@@ -529,7 +519,6 @@ fn agreeing_providers_count_one_use_and_disputes_stay_separate() {
         let publication = publication(vec![first, second, row(EdgeProvider::Engine)]);
         let direct = read(&publication, &request(TraversalDirection::Out));
         assert_eq!(direct.candidates[0].records.len(), 3);
-        assert_eq!(direct.candidates[0].selected, [0, 1, 2]);
         assert_eq!(
             direct.candidates[0].portable.len(),
             if disputed { 3 } else { 1 }
@@ -567,4 +556,33 @@ fn a_resolver_input_change_refuses_the_publication() {
             SymbolUnavailableReason::Selection
         );
     }
+}
+
+#[test]
+fn distinct_kinds_target_sources_and_callable_scopes_survive_exact_deduplication() {
+    let mut records = Vec::new();
+    for kind in [EdgeKind::Reads, EdgeKind::Writes, EdgeKind::Calls] {
+        let mut record = row(EdgeProvider::Engine);
+        record.kind = ExactKind(kind.as_ref().to_owned());
+        record.kinds = vec![kind];
+        record.target.source = Some(source("src/first.ts", 0, 100));
+        record.target.scope = Some(source("src/first.ts", 10, 20));
+        records.push(record);
+    }
+    let mut other_source = records[0].clone();
+    other_source.target.source = Some(source("src/second.ts", 0, 100));
+    records.push(other_source);
+    let mut other_scope = records[0].clone();
+    other_scope.target.scope = Some(source("src/first.ts", 30, 40));
+    records.push(other_scope);
+    let original = records.clone();
+    records.extend(original.clone());
+    let answer = read(&publication(records), &request(TraversalDirection::Out));
+    assert_eq!(answer.candidates[0].records.len(), original.len());
+    assert!(
+        original
+            .iter()
+            .all(|record| answer.candidates[0].records.contains(record))
+    );
+    assert_eq!(answer.candidates[0].portable.len(), original.len());
 }

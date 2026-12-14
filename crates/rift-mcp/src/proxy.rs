@@ -4313,7 +4313,7 @@ mod tests {
                 proxy.call_backend(&request)?,
                 &raw const proxy
             ));
-            let upstream = super::candidates::dispatch_symbols_request(&request, "global")?;
+            let upstream = super::candidates::dispatch_symbols_request(&request)?;
             assert_eq!(upstream.arguments, request.arguments);
         }
         Ok(())
@@ -4331,7 +4331,7 @@ mod tests {
         )?);
 
         let backend = proxy.call_backend(&request)?;
-        let upstream = super::candidates::dispatch_symbols_request(&request, "sample:docs")?;
+        let upstream = super::candidates::dispatch_symbols_request(&request)?;
 
         assert_eq!(
             backend.root.as_ref(),
@@ -4354,15 +4354,15 @@ mod tests {
         let position = CallToolRequestParams::new("symbols").with_arguments(
             serde_json::from_value(json!({"path": "lib.rs", "position": 0}))?,
         );
-        assert!(super::candidates::dispatch_symbols_request(&position, "sample:docs").is_err());
+        assert!(super::candidates::dispatch_symbols_request(&position).is_err());
         assert_eq!(
-            super::candidates::dispatch_symbols_request(&primary_request, "sample:docs")?.name,
+            super::candidates::dispatch_symbols_request(&primary_request)?.name,
             "symbols"
         );
         let malformed = CallToolRequestParams::new("symbols").with_arguments(
             serde_json::from_value(json!({"fqdn": id, "position": "zero"}))?,
         );
-        let error = super::candidates::dispatch_symbols_request(&malformed, "sample:docs")
+        let error = super::candidates::dispatch_symbols_request(&malformed)
             .expect_err("arguments outside the contributions form refuse");
         assert_eq!(error.slug(), errors::mcp::parameter_invalid::SLUG);
         Ok(())

@@ -86,6 +86,6 @@ Parameters:
 - `source` - Selects contributions before candidate grouping and result bounds.
 - `binding` - Complete resolver binding.
 - `include` - Metadata requested beside each source, including sources without bytes.
-- `page` - One-based candidate page after selection.
-- `max_results` - Candidates per page, at most 10,000.
+- `page` - One-based source page after selection.
+- `max_results` - Sources per page, at most 10,000.
 

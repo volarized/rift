@@ -207,7 +207,7 @@ async fn assert_workspace_symbol(client: &Client, case: &SourceCase, name: &str)
 }
 
 #[tokio::test]
-async fn syntax_elements_match_each_candidate_source_and_refuse_another_selector() -> TestResult {
+async fn syntax_elements_match_candidate_source_pages_and_refuse_another_selector() -> TestResult {
     use workspace_client::served_workspace;
 
     let (_directory, client, task) = served_workspace(
@@ -239,16 +239,49 @@ async fn syntax_elements_match_each_candidate_source_and_refuse_another_selector
     )
     .await?;
     let revision = &read["revision"];
-    let answer = &read["symbols"][0];
+    let first = &read["symbols"][0];
+    let next = call_retrying_acceptance(
+        &client,
+        tool_request(
+            "symbols",
+            &json!({"fqdn":symbol, "page":2, "max_results":4, "revision":revision}),
+        ),
+    )
+    .await?;
+    let next = &next["symbols"][0];
     assert_eq!(
-        answer["pagination"],
-        json!({"page":1,"pages":1,"max_results":4,"total":1}),
-        "{answer}"
+        first["pagination"],
+        json!({"page":1,"pages":2,"max_results":4,"total":6}),
+        "{first}"
+    );
+    assert_eq!(
+        next["pagination"],
+        json!({"page":2,"pages":2,"max_results":4,"total":6}),
+        "{next}"
+    );
+    assert_eq!(
+        (
+            first["candidates"].as_array().map(Vec::len),
+            next["candidates"].as_array().map(Vec::len)
+        ),
+        (Some(1), Some(1)),
+        "one candidate continues over both source pages"
+    );
+    assert_eq!(
+        first["candidates"][0]["symbol"],
+        next["candidates"][0]["symbol"]
     );
     let syntax = workspace_client::syntax_rows(&client, id, revision.as_str()).await?;
-    let mut contributions = syntax_source_spans(&answer["candidates"][0], &syntax)?;
-    contributions.sort();
-    assert_eq!(contributions.len(), 6, "{answer}");
+    let (head, tail) = (
+        syntax_source_spans(&first["candidates"][0], &syntax)?,
+        syntax_source_spans(&next["candidates"][0], &syntax)?,
+    );
+    assert_eq!((head.len(), tail.len()), (4, 2));
+    let contributions = head.into_iter().chain(tail).collect::<Vec<_>>();
+    assert!(
+        contributions.windows(2).all(|pair| pair[0] < pair[1]),
+        "source pages continue without overlap: {contributions:?}"
+    );
     assert_eq!(
         contributions.first(),
         Some(&("index.d.ts".to_owned(), "export declare ".len() as u64))

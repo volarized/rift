@@ -8,7 +8,7 @@ use rift_error::RiftError;
 use rift_protocol::edge_read::QueryOccurrence;
 use rift_protocol::identity::SymbolFqdn;
 use rift_protocol::read::{EdgeKind, ReadWarning, TraversalDirection};
-use rift_search::sparql::{GraphLimits, SymbolRelation};
+use rift_search::sparql::SymbolRelation;
 
 use super::{
     AcquiredAdjacency, RequestDeadline, ResolvedWorkspace, RiftMcp, coverage_failure, relation,
@@ -16,10 +16,6 @@ use super::{
 
 mod cache;
 pub(crate) use cache::EngineInventoryCache;
-
-/// Why the captured facts answer alone when the engine answers part of the inventory.
-const ENGINE_ANSWER_INCOMPLETE: &str = "the language engine could not answer for the whole \
-     inventory, so it answers from the captured static facts alone";
 
 /// The declarations a whole-inventory read walks and the facts it reads for each.
 #[derive(Clone, Copy)]
@@ -51,8 +47,6 @@ pub(super) struct InventoryRead {
     pub(super) warnings: Vec<ReadWarning>,
     pub(super) partial: bool,
     pub(super) records: usize,
-    /// Every engine observation was a readiness refusal and the capture supplied all facts.
-    pub(super) captured_readiness_only: bool,
     missing: MissingKinds,
     reference_pairs: BTreeSet<(SymbolFqdn, SymbolFqdn)>,
 }
@@ -90,14 +84,8 @@ impl InventoryRead {
         }]);
     }
 
-    fn charge(&mut self, records: usize) -> Result<(), RiftError> {
-        let maximum = GraphLimits::default().triples_max();
-        self.records = self
-            .records
-            .checked_add(records)
-            .filter(|records| *records <= maximum)
-            .ok_or_else(coverage_failure)?;
-        Ok(())
+    fn charge(&mut self, records: usize) {
+        self.records = self.records.saturating_add(records);
     }
 
     fn extend_warnings(&mut self, warnings: impl IntoIterator<Item = ReadWarning>) {
@@ -138,20 +126,12 @@ impl InventoryRead {
             .filter(move |(_, relation, _)| *relation == kind)
     }
 
-    fn admit_references(
-        &mut self,
-        seed: &SymbolFqdn,
-        occurrences: Vec<QueryOccurrence>,
-    ) -> Result<(), RiftError> {
-        self.admit_reference_read(seed, occurrences, false)
+    fn admit_references(&mut self, seed: &SymbolFqdn, occurrences: Vec<QueryOccurrence>) {
+        self.admit_reference_read(seed, occurrences, false);
     }
 
-    fn admit_occurrences(
-        &mut self,
-        seed: &SymbolFqdn,
-        occurrences: Vec<QueryOccurrence>,
-    ) -> Result<(), RiftError> {
-        self.admit_reference_read(seed, occurrences, true)
+    fn admit_occurrences(&mut self, seed: &SymbolFqdn, occurrences: Vec<QueryOccurrence>) {
+        self.admit_reference_read(seed, occurrences, true);
     }
 
     fn admit_reference_read(
@@ -159,7 +139,7 @@ impl InventoryRead {
         seed: &SymbolFqdn,
         occurrences: Vec<QueryOccurrence>,
         physical: bool,
-    ) -> Result<(), RiftError> {
+    ) {
         for occurrence in occurrences {
             let pair = occurrence
                 .enclosing
@@ -172,7 +152,7 @@ impl InventoryRead {
             {
                 continue;
             }
-            self.charge(1)?;
+            self.charge(1);
             if let Some((caller, target)) = pair {
                 if self
                     .reference_pairs
@@ -187,22 +167,15 @@ impl InventoryRead {
             }
             self.local.push(occurrence);
         }
-        Ok(())
     }
 
-    fn admit_calls(
-        &mut self,
-        seed: &SymbolFqdn,
-        calls: rift_server::GraphCalls,
-        replace: bool,
-    ) -> Result<(), RiftError> {
-        self.charge(calls.record_count())?;
+    fn admit_calls(&mut self, seed: &SymbolFqdn, calls: rift_server::GraphCalls, replace: bool) {
+        self.charge(calls.record_count());
         if replace || !self.calls.contains_key(seed) {
             self.calls.insert(seed.clone(), calls);
         } else if let Some(held) = self.calls.get_mut(seed) {
             held.merge(calls);
         }
-        Ok(())
     }
 }
 
@@ -216,15 +189,15 @@ fn captured_inventory(
         if inventory.facts.references {
             let references =
                 rift_server::captured_graph_references(reads, seed, inventory.facts.enclosing)?;
-            read.charge(references.edges.len())?;
+            read.charge(references.edges.len());
             read.edge_facts.extend(references.edges);
             if !references.complete {
                 read.missing.references.insert(seed.clone());
             }
             if inventory.facts.occurrences.is_some() {
-                read.admit_occurrences(seed, references.occurrences)?;
+                read.admit_occurrences(seed, references.occurrences);
             } else {
-                read.admit_references(seed, references.occurrences)?;
+                read.admit_references(seed, references.occurrences);
             }
         }
         if inventory.facts.calls {
@@ -232,7 +205,7 @@ fn captured_inventory(
             if !calls.complete {
                 read.missing.calls.insert(seed.clone());
             }
-            read.admit_calls(seed, calls, true)?;
+            read.admit_calls(seed, calls, true);
         }
     }
     read.report_missing();
@@ -307,26 +280,13 @@ impl RiftMcp {
                     implements: required.adjacency.heritage.implements,
                 },
                 batch_inputs: usize::try_from(workers).unwrap_or(1),
-                records_max: GraphLimits::default().triples_max(),
             },
         };
-        let engine = if served.is_empty() {
-            Err(ENGINE_ANSWER_INCOMPLETE)
-        } else if resolved.stale.is_some() {
-            Err(
-                "the published index lags the captured tree, so the inventory answers from \
-                 the captured static facts alone",
-            )
+        let read = if served.is_empty() {
+            self.captured_inventory(reads, &inventory).await?
         } else {
             self.inventory_within_budget(resolved, &engines, &inventory, deadline)
                 .await?
-        };
-        let read = match engine {
-            Ok(engine) => engine,
-            Err(detail) => {
-                self.captured_fallback(reads, &inventory, served, detail)
-                    .await?
-            }
         };
         acquired.admit_inventory(&read)?;
         // Physical usages come from the reference inventory. Stream captured facts as
@@ -339,17 +299,15 @@ impl RiftMcp {
         Ok(acquired)
     }
 
-    async fn captured_fallback(
+    async fn captured_inventory(
         &self,
         reads: &Arc<rift_server::ReadService>,
         inventory: &InventorySelection<'_>,
-        served: BTreeMap<String, rift_protocol::read::Language>,
-        detail: &str,
     ) -> Result<Arc<InventoryRead>, RiftError> {
         let capture = Arc::clone(reads);
         let seeds = inventory.seeds.to_vec();
         let selection = inventory.facts;
-        let mut captured = self
+        let captured = self
             .blocking
             .run("captured edge inventory", move || {
                 captured_inventory(
@@ -361,53 +319,25 @@ impl RiftMcp {
                 )
             })
             .await?;
-        for language in served.into_values() {
-            captured.partial = true;
-            captured
-                .warnings
-                .push(ReadWarning::EngineAnalysisUnavailable {
-                    language: Some(language),
-                    detail: detail.to_owned(),
-                });
-        }
         Ok(Arc::new(captured))
     }
 
-    /// The engine's inventory, or the detail of why the captured facts answer alone.
-    ///
-    /// The walk's end bounds the engine's own answers. Mapping them, naming their targets,
-    /// and revalidating the tree come after it, and their cost is unknown until they run, so
-    /// the whole acquisition ends while the graph can still be evaluated from the captured
-    /// facts.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future abandons the acquisition, as its own deadline does, and retains
-    /// no inventory.
+    /// Reads engine inventory under the request's shared readiness deadline.
     async fn inventory_within_budget(
         &self,
         resolved: &ResolvedWorkspace,
         engines: &Arc<rift_server::EnginePool>,
         inventory: &InventorySelection<'_>,
         deadline: RequestDeadline,
-    ) -> Result<Result<Arc<InventoryRead>, &'static str>, RiftError> {
-        let end = deadline.graph_walk_end(resolved.capture_elapsed);
-        let acquired = tokio::time::timeout_at(
-            deadline.graph_acquisition_end(),
-            Box::pin(self.engine_inventory(resolved, engines, inventory, end)),
+    ) -> Result<Arc<InventoryRead>, RiftError> {
+        match tokio::time::timeout_at(
+            deadline.at(),
+            Box::pin(self.engine_inventory(resolved, engines, inventory, deadline.at())),
         )
-        .await;
-        match acquired {
-            Ok(Ok(engine)) => Ok(Ok(engine)),
-            Ok(Err(error)) if super::super::lacks_coverage(&error) => {
-                Ok(Err(ENGINE_ANSWER_INCOMPLETE))
-            }
-            Ok(Err(error)) => Err(error),
-            Err(_elapsed) => Ok(Err(
-                "`[server] readiness_timeout` was spent before the language engine's answer was \
-                 checked against the captured tree, so the inventory answers from the captured \
-                 static facts alone",
-            )),
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(self.readiness_failure(deadline).await),
         }
     }
 
@@ -426,11 +356,6 @@ impl RiftMcp {
         let read = self
             .read_engine_inventory(resolved, engines, inventory, end)
             .await?;
-        // The request already accepted this publication. Every engine file refused
-        // readiness, so there are no live facts or new source positions to validate.
-        if read.captured_readiness_only {
-            return Ok(Arc::new(read));
-        }
         if !self
             .engine_tree_matches(&resolved.published)
             .await
@@ -525,18 +450,16 @@ impl RiftMcp {
         while let Some(answer) = requests.next().await {
             coverage.admit(&mut read, answer)?;
         }
-        read.captured_readiness_only = coverage.finish(&mut read);
-        if !read.captured_readiness_only {
-            self.name_inventory_targets(
-                resolved,
-                engines,
-                roots.clone(),
-                &mut read,
-                end,
-                selection.occurrences.is_some(),
-            )
-            .await?;
-        }
+        coverage.finish(&mut read);
+        self.name_inventory_targets(
+            resolved,
+            engines,
+            roots.clone(),
+            &mut read,
+            end,
+            selection.occurrences.is_some(),
+        )
+        .await?;
         read.report_missing();
         Ok(read)
     }
@@ -558,7 +481,6 @@ impl RiftMcp {
                 kind: EdgeKind::Calls,
                 direction: TraversalDirection::Out,
             },
-            GraphLimits::default(),
             RequestDeadline {
                 at: end,
                 budget: end.saturating_duration_since(tokio::time::Instant::now()),
@@ -577,7 +499,7 @@ impl RiftMcp {
                 read.missing.calls.insert(seed.clone());
             }
         }
-        read.charge(added)?;
+        read.charge(added);
         let packages = std::mem::take(&mut read.packages);
         let mut grouped = BTreeMap::<EdgeKind, Vec<rift_server::PackageEdge>>::new();
         for package in packages {
@@ -620,9 +542,9 @@ impl RiftMcp {
                         kind,
                     };
                     if physical {
-                        read.admit_occurrences(&edge.to, vec![occurrence])?;
+                        read.admit_occurrences(&edge.to, vec![occurrence]);
                     } else {
-                        read.admit_references(&edge.to, vec![occurrence])?;
+                        read.admit_references(&edge.to, vec![occurrence]);
                     }
                 } else {
                     read.admit_edge(edge.from.clone(), relation(kind)?, edge.to.clone());
@@ -663,7 +585,6 @@ impl RiftMcp {
                 implements: kind == EdgeKind::Implements,
             },
             batch_inputs: usize::try_from(workers).unwrap_or(1),
-            records_max: GraphLimits::default().triples_max(),
         };
         {
             let mut cache = resolved.published.engine_inventory.entries.lock().await;
@@ -711,18 +632,9 @@ impl RiftMcp {
 #[derive(Default)]
 struct EngineCoverage {
     occurrences: bool,
-    file_observations: FileObservations,
     seen_calls: BTreeSet<SymbolFqdn>,
     calls: BTreeMap<SymbolFqdn, bool>,
     references: BTreeMap<SymbolFqdn, bool>,
-}
-
-#[derive(Default, PartialEq, Eq)]
-enum FileObservations {
-    #[default]
-    None,
-    OnlyReadinessRefusals,
-    Other,
 }
 
 impl EngineCoverage {
@@ -731,17 +643,6 @@ impl EngineCoverage {
         read: &mut InventoryRead,
         answer: Result<Option<rift_server::EngineInventory>, RiftError>,
     ) -> Result<(), RiftError> {
-        match (&self.file_observations, &answer) {
-            // A file with no engine adds no observation. A ready engine returns a
-            // report even when it found no facts.
-            (_, Ok(None)) => {}
-            (FileObservations::None | FileObservations::OnlyReadinessRefusals, Err(error))
-                if error.slug() == rift_error::errors::lsp::engine_analyzing::SLUG =>
-            {
-                self.file_observations = FileObservations::OnlyReadinessRefusals;
-            }
-            _ => self.file_observations = FileObservations::Other,
-        }
         match answer {
             Ok(Some(answer)) => {
                 read.partial |= answer.warnings.iter().any(|warning| {
@@ -751,7 +652,7 @@ impl EngineCoverage {
                             | ReadWarning::EngineAnalysisUnavailable { .. }
                     )
                 });
-                read.charge(answer.packages.len())?;
+                read.charge(answer.packages.len());
                 read.packages.extend(answer.packages);
                 read.extend_warnings(answer.warnings);
                 for (seed, calls) in answer.calls {
@@ -761,45 +662,37 @@ impl EngineCoverage {
                         .or_insert(calls.complete);
                     read.extend_warnings(calls.edge_warnings.iter().cloned());
                     let replace = self.seen_calls.insert(seed.clone());
-                    read.admit_calls(&seed, calls, replace)?;
+                    read.admit_calls(&seed, calls, replace);
                 }
                 for (seed, references) in answer.references {
                     self.references
                         .entry(seed.clone())
                         .and_modify(|complete| *complete &= references.complete)
                         .or_insert(references.complete);
-                    read.charge(references.edges.len())?;
+                    read.charge(references.edges.len());
                     read.edge_facts.extend(references.edges);
                     read.extend_warnings(references.edge_warnings);
                     if self.occurrences {
-                        read.admit_occurrences(&seed, references.occurrences)?;
+                        read.admit_occurrences(&seed, references.occurrences);
                     } else {
-                        read.admit_references(&seed, references.occurrences)?;
+                        read.admit_references(&seed, references.occurrences);
                     }
                 }
                 for edge in answer.types.into_iter().chain(answer.heritage) {
-                    read.charge(1)?;
+                    read.charge(1);
                     let kind = edge.kinds.first().copied().ok_or_else(coverage_failure)?;
                     read.admit_edge(edge.from.clone(), relation(kind)?, edge.to.clone());
                     read.edge_facts.push(edge);
                 }
             }
             Ok(None) => {}
-            Err(error) => {
-                read.partial = true;
-                read.extend_warnings([ReadWarning::EngineAnalysisUnavailable {
-                    language: None,
-                    detail: if error.slug() == rift_error::errors::lsp::engine_analyzing::SLUG {
-                        format!("the language engine was still analyzing when `[server] readiness_timeout` was spent, so this inventory carries none of its edges from that file: {}", error.detail())
-                    } else { error.detail() },
-                }]);
-            }
+            Err(error) => return Err(error),
         }
         Ok(())
     }
 
-    /// Completes coverage and returns whether only the accepted capture supplies facts.
-    fn finish(self, read: &mut InventoryRead) -> bool {
+    /// Retains the kinds each selected declaration answered.
+    fn finish(self, read: &mut InventoryRead) {
         for (seed, complete) in self.calls {
             if complete {
                 read.missing.calls.remove(&seed);
@@ -810,9 +703,6 @@ impl EngineCoverage {
                 read.missing.references.remove(&seed);
             }
         }
-        self.file_observations == FileObservations::OnlyReadinessRefusals
-            && read.packages.is_empty()
-            && read.calls.values().all(|calls| calls.packages.is_empty())
     }
 }
 

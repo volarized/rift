@@ -40,11 +40,11 @@ pub struct SymbolsParams {
         schema_with = "crate::mcp_projection::optional_set_schema::<symbol_read::SymbolSourceInclude>"
     )]
     pub include: BTreeSet<symbol_read::SymbolSourceInclude>,
-    /// One-based candidate page after selection.
+    /// One-based source page after selection.
     #[serde(default = "default_page")]
     #[schemars(range(min = 1_u64))]
     pub page: u64,
-    /// Candidates per page, at most 10,000.
+    /// Sources per page, at most 10,000.
     #[serde(default = "default_max_results")]
     #[schemars(range(min = 1_u64, max = SYMBOL_MAX_RESULTS))]
     pub max_results: u64,

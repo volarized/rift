@@ -1,14 +1,14 @@
-//! Declarations returned by the contributions tool and global API.
+//! Syntax projected from selected source bytes and metadata.
 
 use crate::read::{ExactKind, SourceExcerpt, SourceUnitSpan, SyntaxElement, SyntaxRegion};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// One contribution with its location, source, and syntax structure.
+/// One selected declaration with its location, source, and syntax structure.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContributionDeclaration {
-    /// Unit and byte range of the contribution at the answer's `revision`.
+    /// Unit and byte range of the selected declaration.
     pub span: SourceUnitSpan,
     /// Kind of the declaration in the provider's vocabulary.
     pub kind: ExactKind,
