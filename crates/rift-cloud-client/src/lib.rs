@@ -66,10 +66,10 @@ pub use generated::{
     EdgeInclude as PackageSearchRequestInclude, EdgeKind, ExactKind, Extensions,
     IdentifierMatchClass, Language, NamespaceStats, NotebookCellIdentity, NotebookCellKind,
     PackageAvailability, PackageContextEntry, PackageDocumentationHit,
-    PackageDocumentationHitContributingField, PackageIdentity, PackagePatternDeclaration,
-    PackagePatternHit, PackagePatternPage, PackagePatternRequest, PackagePatternRequestInclude,
-    PackageSearchHit, PackageSearchHitContributingField, PackageSearchRequest,
-    PackageSearchRequestPhase, PackageSearchRequestTarget, Parameter,
+    PackageDocumentationHitContributingField, PackageIdentity, PackagePatternHit,
+    PackagePatternPage, PackagePatternRequest, PackagePatternRequestInclude, PackageSearchHit,
+    PackageSearchHitContributingField, PackageSearchRequest, PackageSearchRequestPhase,
+    PackageSearchRequestTarget, Parameter,
     PositionEncoding as PackageDeclarationRequestPositionEncoding, ProblemDetails, QueryTerm,
     ReadBounds, SearchPackagesRequest, SearchPackagesRequestQuery, SearchPackagesResponse,
     SearchTraversal, SearchUnavailable, Signature, SignatureLink, SourceKind, SourceLocationKind,
@@ -78,7 +78,6 @@ pub use generated::{
 };
 pub mod domain;
 pub use domain::{PackagePatternMatch, PackageSearchCandidate};
-pub use pattern::PATTERN_PAGE_FILES_MAX;
 pub use search::{PackageSearchItem, PackageSearchPage};
 
 /// Most positions one declaration request carries.

@@ -21,8 +21,6 @@
 
 use serde::{Deserialize, Serialize};
 use validator::Validate;
-static REGEX_COMMIT_HIT_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-regex::Regex::new("^[A-Za-z0-9._/-]+(?:[~^][0-9]*)*$").expect("invalid regex"));
 static REGEX_DOCUMENTATION_BLOCK_IDENTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 regex::Regex::new("^[0-9a-f]{64}$").expect("invalid regex"));
 static REGEX_DOCUMENTATION_HIT_DOCUMENTATION_REVISION: std::sync::LazyLock<
@@ -37,26 +35,22 @@ static REGEX_DOCUMENTATION_LICENSE_FILE_PATH: std::sync::LazyLock<regex::Regex> 
         )
         .expect("invalid regex")
 });
-static REGEX_FACT_PRODUCER_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-regex::Regex::new("^[a-z][a-z0-9._-]*$").expect("invalid regex"));
-static REGEX_FACT_PRODUCER_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-regex::Regex::new("^[A-Za-z0-9][A-Za-z0-9._+-]*$").expect("invalid regex"));
+static REGEX_PACKAGE_SEARCH_HIT_UNIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+{
+    regex::Regex::new(
+            "^rift://source/[a-z][a-z0-9_.-]{0,127}/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*$",
+        )
+        .expect("invalid regex")
+});
 static REGEX_PACKAGE_SEARCH_REQUEST_VIEW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 {
     regex::Regex::new("^(?:[0-9a-f]{64}|[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+)$")
         .expect("invalid regex")
 });
-static REGEX_SEARCH_HIT_LAST_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+static REGEX_SYMBOLS_PARAMS_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 {
     regex::Regex::new(
             "^rift://revision/(?:git/[A-Za-z0-9._/-]+(?:~[0-9]*)*|tree/[0-9a-f]{16}\\.(?:0|[1-9][0-9]{0,19})|stdlib/[a-z][a-z0-9_-]*@[^/?#]+|[a-z][a-z0-9_-]*(?:/(?:~{2,}|~*[A-Za-z0-9._!$&'()*+,;=:@-][A-Za-z0-9._!$&'()*+,;=:@~-]*))+@[^@/?#]+)$",
-        )
-        .expect("invalid regex")
-});
-static REGEX_SEARCH_HIT_UNIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-{
-    regex::Regex::new(
-            "^rift://source/[a-z][a-z0-9_.-]{0,127}/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*$",
         )
         .expect("invalid regex")
 });
@@ -1610,79 +1604,9 @@ impl<'de> serde::Deserialize<'de> for DocumentationWarningKind {
 }
 /// One search hit. Its file, symbol, documentation, or commit payload carries the canonical
 /// identity. Dependency and synthetic symbols can have no readable source; file hits cannot.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
-#[serde(deny_unknown_fields, default)]
-pub struct SearchHit {
-    /// What a search hit is. Tagged, so the payload correlation survives code generation.
-    pub hit: SearchHitTarget,
-    /// The ranking value attached to this hit and used to merge duplicate hits.
-    /// Exact original identifier spelling ranks before this value under `relevance`.
-    /// Present on the wire when `include.score` is `true`; comparable within one answer
-    /// and nowhere else.
-    pub score: Option<f64>,
-    /// Which indexed fields produced the match. Absent when empty.
-    #[default(Some(Default::default()))]
-    pub matched_by: Option<Vec<MatchedField>>,
-    /// The source text around the hit, requested with `include: {"source": true}`. Covers the
-    /// hit's `range`; a caller that needs the range already has it there.
-    pub source: Option<String>,
-    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
-    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
-    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
-    /// another, so that `end` is never below `start` is asserted by the surface
-    /// validation tests instead.
-    #[validate(nested)]
-    pub range: Option<TextRange>,
-    /// The 1-based source line where the hit begins, or absent with `range`.
-    #[validate(range(min = 1))]
-    pub line: Option<u64>,
-    /// One path below the workspace root, using forward slashes and UTF-8 in Unicode NFC - Rift
-    /// normalizes what it emits and what it accepts, and compares byte-for-byte. The empty path
-    /// names the root itself. Absolute paths, backslashes, control characters, empty segments,
-    /// and `.` or `..` segments are refused before the filesystem is touched. The limit is 1000
-    /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
-    /// fails the read that touches them with `content_unavailable`.
-    #[validate(
-        length(max = 1_000u64),
-        regex(path = "REGEX_DOCUMENTATION_LICENSE_FILE_PATH")
-    )]
-    pub path: Option<String>,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    #[validate(
-        length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_UNIT")
-    )]
-    pub unit: Option<String>,
-    /// Shortest edge path to this hit, present when a traversal reached it,
-    /// including a hit also matched lexically.
-    #[validate(length(min = 1u64, max = 2u64), nested)]
-    pub traversal_path: Option<Vec<GraphHop>>,
-    /// Number of edges in `traversal_path`. It is present exactly when `traversal_path` is
-    /// present and equals its length.
-    #[validate(range(min = 1, max = 2))]
-    pub distance: Option<u64>,
-    /// How one declaration differs between the two compared revisions, and where it lives on
-    /// each side.
-    #[validate(nested)]
-    pub change: Option<SymbolChange>,
-    /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    #[validate(
-        length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_LAST_REVISION")
-    )]
-    pub last_revision: Option<String>,
-}
+pub use rift_protocol::read::SearchHit;
 /// What a search hit is. Tagged, so the payload correlation survives code generation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(untagged)]
 pub enum SearchHitTarget {
     /// A documentation block projected from an existing text or symbol document.
@@ -1726,15 +1650,7 @@ impl SearchHitTarget {
     }
 }
 /// One commit whose message matched a commit search, as the history store holds it.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct CommitHit {
     /// Identity of one revision in the workspace's version-control history, spelled the way the
@@ -1742,29 +1658,21 @@ pub struct CommitHit {
     /// ancestry suffixes, such as `HEAD~2` for the second first-parent ancestor or `main^2` for
     /// the second parent. Rift carries it opaquely and never orders two revisions by comparing
     /// their identifiers.
-    #[validate(
-        length(min = 1u64, max = 128u64),
-        regex(path = "REGEX_COMMIT_HIT_REVISION")
-    )]
     pub revision: String,
     /// The commit message, cut at `COMMIT_MESSAGE_BYTES_MAX` bytes on a character boundary.
-    #[validate(length(max = 4_096u64))]
     pub message: String,
     /// Whether the message ran past `COMMIT_MESSAGE_BYTES_MAX` bytes, so `message` holds
     /// its first bytes alone.
     pub message_truncated: bool,
     /// The author one revision records, as committed: no `.mailmap` rewrites the name or the
     /// address.
-    #[validate(nested)]
     pub author: CommitAuthor,
     /// When the commit was committed, as RFC 3339 date-time carrying the recorded offset:
     /// the committer time, not the author time.
-    #[validate(length(max = 64u64))]
     pub timestamp: String,
     /// The paths the commit changed against the commit it was compared with, in path order,
     /// at most `COMMIT_PATHS_MAX`. A path `[source]` leaves out of the index, or a lockfile
     /// `[search.text] excluded_lockfiles` names, is not listed.
-    #[validate(length(max = 32u64))]
     pub paths: Vec<String>,
     /// Whether the commit changed more paths than `paths` lists.
     pub paths_truncated: bool,
@@ -1777,54 +1685,35 @@ pub struct CommitHit {
 pub type RevisionId = String;
 /// The author one revision records, as committed: no `.mailmap` rewrites the name or the
 /// address.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct CommitAuthor {
     /// The author's name.
-    #[validate(length(min = 1u64))]
     pub name: String,
     /// The author's email address.
-    #[validate(length(min = 1u64))]
     pub email: String,
 }
 /// Which indexed field produced a search hit.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum MatchedField {
     /// A declaration's name, qualified name, or a term derived from them matched.
-    #[serde(rename = "name")]
     #[default]
     Name,
     /// A rendered signature matched.
-    #[serde(rename = "signature")]
     Signature,
     /// An attached doc comment matched.
-    #[serde(rename = "documentation")]
     Documentation,
     /// The file's contents matched.
-    #[serde(rename = "content")]
     Content,
     /// Ranking placed the hit without a literal match in an indexed field.
-    #[serde(rename = "ranked")]
     Ranked,
     /// The project-relative path matched.
-    #[serde(rename = "path")]
     Path,
     /// An edge traversal reached the hit.
-    #[serde(rename = "edge")]
     Edge,
     /// A comparison `change` named found the declaration changed.
-    #[serde(rename = "change")]
     Change,
     /// A retained revision held the declaration and the served tree no longer does.
-    #[serde(rename = "history")]
     History,
 }
 impl core::fmt::Display for MatchedField {
@@ -1881,62 +1770,34 @@ impl<'de> serde::Deserialize<'de> for MatchedField {
 }
 /// One auditable step in a search traversal. `edge` retains its occurrence, requested providers, and
 /// derivation; `direction` records how the walk followed it.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct GraphHop {
     /// One directed edge between two symbols. Its occurrence is where it was read from, and its
     /// derivation is how much the provider knew when it was read.
-    #[validate(nested)]
     pub edge: Edge,
     /// How one path step followed its directed edge.
     pub direction: HopDirection,
 }
 /// One directed edge between two symbols. Its occurrence is where it was read from, and its
 /// derivation is how much the provider knew when it was read.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct Edge {
     /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub from: String,
     /// A provider-local kind preserving the construct name used by that language implementation.
-    #[validate(length(min = 1u64), regex(path = "REGEX_SYMBOL_KIND"))]
     pub kind: String,
     /// Portable classification, so a query for `imports` finds local kinds such as `import`
     /// and `use` alike.
-    #[validate(length(min = 1u64))]
     pub kinds: Vec<EdgeKind>,
     /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
-    #[validate(length(min = 1u64, max = 8_192u64), regex(path = "REGEX_SYMBOL_FQDN"))]
     pub to: String,
     /// One byte range in a source-catalog unit.
-    #[validate(nested)]
     pub occurrence: Option<SourceUnitSpan>,
     /// One byte range in a source-catalog unit.
-    #[validate(nested)]
     pub target_source: Option<SourceUnitSpan>,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
-    #[validate(
-        length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_LAST_REVISION")
-    )]
     pub target_revision: Option<String>,
     /// Sorted analyses that produced this edge, present when `include.providers` is `true`.
     pub providers: Option<Vec<EdgeProvider>>,
@@ -1946,11 +1807,9 @@ pub struct Edge {
     pub derivation: EdgeDerivation,
     /// How likely a `heuristic` edge is to hold, from 0 to 1. Absent for any other
     /// derivation.
-    #[validate(range(min = 0.0, max = 1.0))]
     pub confidence: Option<f64>,
     /// The external program that produced a fact, and its revision. A fact without one was
     /// produced by Rift's built-in analyzer.
-    #[validate(nested)]
     pub producer: Option<FactProducer>,
     /// Facts a provider carries that the model has no field for, under a reverse-domain key.
     /// Keys and values use RFC 8785 canonical JSON. Consumers skip entries they do not
@@ -2163,45 +2022,29 @@ impl<'de> serde::Deserialize<'de> for EdgeKind {
     }
 }
 /// One byte range in a source-catalog unit.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct SourceUnitSpan {
     /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
-    #[validate(
-        length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_UNIT")
-    )]
     pub unit: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
     /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
     /// another, so that `end` is never below `start` is asserted by the surface
     /// validation tests instead.
-    #[validate(nested)]
     pub range: TextRange,
 }
 /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
 pub type Revision = String;
 /// Which analysis produced an edge.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum EdgeProvider {
     /// A language engine embedded in Rift, such as ty.
-    #[serde(rename = "engine")]
     #[default]
     Engine,
     /// A language server reached through LSP.
-    #[serde(rename = "lsp")]
     Lsp,
     /// Static analysis captured into the index.
-    #[serde(rename = "static")]
     Static,
 }
 impl core::fmt::Display for EdgeProvider {
@@ -2230,17 +2073,14 @@ impl<'de> serde::Deserialize<'de> for EdgeProvider {
 /// How this edge was established. Every edge reaches Rift from a provider, and this field
 /// records whether the provider resolved the edge semantically, read it from syntax, or
 /// inferred it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum EdgeDerivation {
     /// The provider resolved the edge semantically, so a consumer may act on it directly.
-    #[serde(rename = "resolution")]
     #[default]
     Resolution,
     /// The edge was read from syntax alone, without semantic resolution.
-    #[serde(rename = "syntax")]
     Syntax,
     /// The edge is a guess, qualified by `confidence`.
-    #[serde(rename = "heuristic")]
     Heuristic,
 }
 impl core::fmt::Display for EdgeDerivation {
@@ -2275,28 +2115,12 @@ impl<'de> serde::Deserialize<'de> for EdgeDerivation {
 }
 /// The external program that produced a fact, and its revision. A fact without one was
 /// produced by Rift's built-in analyzer.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct FactProducer {
     /// Name of one external producer: a lowercase ASCII letter, then lowercase letters, digits, `.`, `_`, or `-`.
-    #[validate(
-        length(min = 1u64, max = 64u64),
-        regex(path = "REGEX_FACT_PRODUCER_NAME")
-    )]
     pub name: String,
     /// Revision of one external producer: an ASCII letter or digit, then letters, digits, `.`, `_`, `+`, or `-`.
-    #[validate(
-        length(min = 1u64, max = 128u64),
-        regex(path = "REGEX_FACT_PRODUCER_REVISION")
-    )]
     pub revision: String,
 }
 /// Name of one external producer: a lowercase ASCII letter, then lowercase letters, digits, `.`, `_`, or `-`.
@@ -2304,14 +2128,12 @@ pub type ProducerName = String;
 /// Revision of one external producer: an ASCII letter or digit, then letters, digits, `.`, `_`, `+`, or `-`.
 pub type ProducerRevision = String;
 /// How one path step followed its directed edge.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum HopDirection {
     /// The walk followed the edge from source to target.
-    #[serde(rename = "out")]
     #[default]
     Out,
     /// The walk followed the edge against its direction, from target to source.
-    #[serde(rename = "in")]
     In,
 }
 impl core::fmt::Display for HopDirection {
@@ -2337,16 +2159,7 @@ impl<'de> serde::Deserialize<'de> for HopDirection {
 }
 /// How one declaration differs between the two compared revisions, and where it lives on
 /// each side.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolChange {
     /// What the revision did to the symbol.
@@ -2357,10 +2170,6 @@ pub struct SymbolChange {
     /// and `.` or `..` segments are refused before the filesystem is touched. The limit is 1000
     /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
     /// fails the read that touches them with `content_unavailable`.
-    #[validate(
-        length(max = 1_000u64),
-        regex(path = "REGEX_DOCUMENTATION_LICENSE_FILE_PATH")
-    )]
     pub base_path: Option<String>,
     /// One path below the workspace root, using forward slashes and UTF-8 in Unicode NFC - Rift
     /// normalizes what it emits and what it accepts, and compares byte-for-byte. The empty path
@@ -2368,33 +2177,23 @@ pub struct SymbolChange {
     /// and `.` or `..` segments are refused before the filesystem is touched. The limit is 1000
     /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
     /// fails the read that touches them with `content_unavailable`.
-    #[validate(
-        length(max = 1_000u64),
-        regex(path = "REGEX_DOCUMENTATION_LICENSE_FILE_PATH")
-    )]
     pub head_path: Option<String>,
 }
 /// What the revision did to the symbol.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum SymbolVersionKind {
     /// The revision brought the symbol into existence.
-    #[serde(rename = "introduced")]
     #[default]
     Introduced,
     /// The revision changed the implementation without touching the signature.
-    #[serde(rename = "body_changed")]
     BodyChanged,
     /// The revision changed the declared interface.
-    #[serde(rename = "signature_changed")]
     SignatureChanged,
     /// The revision relocated the declaration to another path.
-    #[serde(rename = "moved")]
     Moved,
     /// The revision deleted the declaration.
-    #[serde(rename = "removed")]
     Removed,
     /// The revision changed the annotations on the declaration.
-    #[serde(rename = "decorators_changed")]
     DecoratorsChanged,
 }
 impl core::fmt::Display for SymbolVersionKind {
@@ -2526,7 +2325,7 @@ pub struct SymbolsParams {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_LAST_REVISION")
+        regex(path = "REGEX_SYMBOLS_PARAMS_REVISION")
     )]
     pub revision: Option<String>,
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
@@ -3028,7 +2827,7 @@ pub struct FlowsParams {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_LAST_REVISION")
+        regex(path = "REGEX_SYMBOLS_PARAMS_REVISION")
     )]
     pub revision: Option<String>,
     /// Flows to return, at most 32.
@@ -3086,7 +2885,7 @@ pub struct EdgesParams {
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
     #[validate(
         length(min = 1u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_LAST_REVISION")
+        regex(path = "REGEX_SYMBOLS_PARAMS_REVISION")
     )]
     pub revision: Option<String>,
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
@@ -3844,7 +3643,7 @@ pub struct PackageSearchHit {
     /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
     #[validate(
         length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_UNIT")
+        regex(path = "REGEX_PACKAGE_SEARCH_HIT_UNIT")
     )]
     pub unit: String,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
@@ -3969,26 +3768,6 @@ pub struct PackagePatternRequest {
     #[validate(nested)]
     pub context: Option<ReadContext>,
 }
-/// The smallest declaration whose range holds a match. A match no declaration holds carries none.
-#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
-pub struct PackagePatternDeclaration {
-    /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
-    /// and is connected through Edge.
-    pub symbol: Symbol,
-    /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
-    /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
-    /// numbers arrive here on the same scale. No JSON Schema keyword can tie one field to
-    /// another, so that `end` is never below `start` is asserted by the surface
-    /// validation tests instead.
-    pub range: TextRange,
-    /// One-based source line containing the declaration.
-    pub line: i64,
-    /// The declaration's source, when `include.source` is `true`.
-    pub source: Option<String>,
-    /// Additional properties not defined in the schema.
-    #[serde(flatten)]
-    pub additional_properties: std::collections::HashMap<String, serde_json::Value>,
-}
 /// One match of the pattern in one package file.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 pub struct PackagePatternHit {
@@ -4006,8 +3785,9 @@ pub struct PackagePatternHit {
     pub line: i64,
     /// Size in bytes of the file holding the match.
     pub size: i64,
-    /// The smallest declaration whose range holds a match. A match no declaration holds carries none.
-    pub declaration: Option<PackagePatternDeclaration>,
+    /// One search hit. Its file, symbol, documentation, or commit payload carries the canonical
+    /// identity. Dependency and synthetic symbols can have no readable source; file hits cannot.
+    pub declaration: Option<SearchHit>,
     /// The line where the match begins, without its line ending, when `include.source` is `true`.
     pub source: Option<String>,
     /// Additional properties not defined in the schema.
@@ -4932,7 +4712,7 @@ pub struct DocumentationSourceIdentitySourceUnitId {
     /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
     #[validate(
         length(min = 17u64, max = 8_192u64),
-        regex(path = "REGEX_SEARCH_HIT_UNIT")
+        regex(path = "REGEX_PACKAGE_SEARCH_HIT_UNIT")
     )]
     pub unit: String,
 }
@@ -4973,59 +4753,31 @@ pub struct NotebookCellIdentityObject2 {
     pub index: u32,
 }
 /// A documentation block projected from an existing text or symbol document.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct SearchHitTargetDocumentationHit {
     #[default("documentation".to_string())]
     pub target: String,
     /// One documentation block projected from its existing content owner.
-    #[validate(nested)]
     pub documentation: DocumentationHit,
 }
 /// A symbol hit: the declaration a provider resolved.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct SearchHitTargetSymbol {
     #[default("symbol".to_string())]
     pub target: String,
     /// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
     /// and is connected through Edge.
-    #[validate(nested)]
     pub symbol: Symbol,
 }
 /// A file hit: one entry of the tree, whether or not any provider reads it.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct SearchHitTargetObject {
     #[default("file".to_string())]
     pub target: String,
     /// Size in bytes.
-    #[validate(range(min = 0_u64, max = 9_007_199_254_740_991_u64))]
     pub size: u64,
     /// Distinct `Language` values that read this file, sorted by name and dialect.
     /// Absent when empty.
@@ -5033,21 +4785,12 @@ pub struct SearchHitTargetObject {
     pub languages: Option<Vec<String>>,
 }
 /// A commit hit: one commit the history store holds, matched by its message.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct SearchHitTargetCommitHit {
     #[default("commit".to_string())]
     pub target: String,
     /// One commit whose message matched a commit search, as the history store holds it.
-    #[validate(nested)]
     pub commit: CommitHit,
 }
 /// Public symbol address, or a bounded list of distinct addresses.

@@ -19,7 +19,7 @@ fn pattern_hit_json(unit: &str, start: u64) -> Value {
     json!({
         "package": package_json("demo"), "unit": unit,
         "range": {"start": start, "end": start + 4}, "line": 2, "size": FILE_SIZE,
-        "declaration": {"symbol": symbol, "range": {"start": 0, "end": 40}, "line": 1}
+        "declaration": {"hit":{"target":"symbol", "symbol": symbol}, "unit":unit, "matched_by":["content"], "range": {"start": 0, "end": 40}, "line": 1}
     })
 }
 
@@ -131,7 +131,15 @@ fn check(
     page: Value,
     requested_page: Option<&str>,
 ) -> Result<(), RiftError> {
-    let page: PackagePatternPage = serde_json::from_value(page).expect("pattern page fixture");
+    let page: PackagePatternPage = serde_json::from_value(page).map_err(|error| {
+        failure::response_source(
+            "pattern",
+            "body",
+            "global response decode failed",
+            None,
+            error,
+        )
+    })?;
     PatternPageCheck {
         request,
         capabilities,
@@ -155,7 +163,9 @@ async fn test_fixture_pattern_pages_carry_matches_and_follow_the_callers_page() 
         .declaration
         .as_ref()
         .expect("the match names its declaration");
-    assert_eq!(declaration.symbol.name, "demo");
+    assert!(
+        matches!(&declaration.hit, rift_protocol::read::SearchHitTarget::Symbol { symbol } if symbol.name == "demo")
+    );
     assert_eq!(
         server.state.last_path.lock().await.as_deref(),
         Some("/rift/rest/v1/search")
@@ -394,7 +404,8 @@ fn test_pattern_pages_refuse_matches_breaking_the_contract() {
             page["items"][0]["declaration"]["range"] = json!({"start": 0, "end": 12});
         }),
         ("origin", |page| {
-            page["items"][0]["declaration"]["symbol"]["origin"]["location"] = json!("project");
+            page["items"][0]["declaration"]["hit"]["symbol"]["origin"]["location"] =
+                json!("project");
         }),
         ("duplicate_item", |page| {
             let hit = page["items"][0].clone();
@@ -436,7 +447,13 @@ fn test_pattern_declarations_validate_canonical_owner_and_language() {
             .map(rift_protocol::identity::SymbolFqdn::as_str),
         hit.declaration
             .as_ref()
-            .and_then(|declaration| declaration.symbol.fqdn.as_deref())
+            .and_then(|declaration| match &declaration.hit {
+                rift_protocol::read::SearchHitTarget::Symbol { symbol } => symbol
+                    .fqdn
+                    .as_ref()
+                    .map(rift_protocol::identity::SymbolFqdn::as_str),
+                _ => None,
+            })
     );
 
     let invalid_identities = [
@@ -464,9 +481,18 @@ fn test_pattern_declarations_validate_canonical_owner_and_language() {
     ];
     for (field, id, registry) in invalid_identities {
         let mut invalid_page = page.clone();
-        let symbol = &mut invalid_page["items"][0]["declaration"]["symbol"];
+        let symbol = &mut invalid_page["items"][0]["declaration"]["hit"]["symbol"];
         symbol["fqdn"] = json!(id);
         symbol["registry"] = json!(registry);
+        if serde_json::from_value::<PackagePatternHit>(invalid_page["items"][0].clone()).is_err() {
+            assert_registered_field(
+                &check(&request, &capabilities, invalid_page, None)
+                    .expect_err("invalid identity refused at decoding"),
+                "rift.client.response_invalid",
+                "body",
+            );
+            continue;
+        }
         assert_registered_field(
             &check(&request, &capabilities, invalid_page.clone(), None)
                 .expect_err("invalid canonical declaration refused"),
@@ -482,7 +508,7 @@ fn test_pattern_declarations_validate_canonical_owner_and_language() {
         );
     }
     let mut missing = page;
-    missing["items"][0]["declaration"]["symbol"]
+    missing["items"][0]["declaration"]["hit"]["symbol"]
         .as_object_mut()
         .expect("symbol object")
         .remove("fqdn");
@@ -548,10 +574,7 @@ fn test_pattern_pages_refuse_past_their_bounds() {
         page: 1,
         source_bytes_max: SOURCE_BYTES_MAX,
     };
-    for (count, accepted) in [
-        (PATTERN_PAGE_FILES_MAX, true),
-        (PATTERN_PAGE_FILES_MAX + 1, false),
-    ] {
+    for count in [500, 501, 1000] {
         let mut page = files(count);
         page.pagination = serde_json::from_value(
             serde_json::to_value(rift_protocol::read::Pagination::new(
@@ -565,16 +588,8 @@ fn test_pattern_pages_refuse_past_their_bounds() {
         for hit in &mut page.items {
             hit.declaration = None;
         }
-        let result = wide.validate(&page);
-        if accepted {
-            result.expect("exact file bound accepted");
-        } else {
-            assert_registered_field(
-                &result.expect_err("file bound refusal"),
-                "rift.client.response_invalid",
-                "files",
-            );
-        }
+        wide.validate(&page)
+            .expect("every published file fits the requested page");
     }
 
     let mut stalled = pattern_page_json(None);
@@ -594,6 +609,7 @@ fn test_a_pattern_match_converts_into_a_file_hit_and_its_declaration() {
     value["source"] = json!("fn demo");
     let hit: PackagePatternHit = serde_json::from_value(value).expect("pattern hit fixture");
     let matched = PackagePatternMatch::try_from(&hit).expect("a valid match converts");
+    assert_eq!(matched.declaration.as_ref(), hit.declaration.as_ref());
     assert_eq!(matched.package.name, "demo");
     let file = &matched.file;
     assert_eq!(
@@ -654,7 +670,7 @@ fn test_a_pattern_match_converts_into_a_file_hit_and_its_declaration() {
     );
 
     let mut value = pattern_hit_json(UNIT, 10);
-    value["declaration"]["symbol"]["origin"]["location"] = json!("project");
+    value["declaration"]["hit"]["symbol"]["origin"]["location"] = json!("project");
     let project: PackagePatternHit = serde_json::from_value(value).expect("pattern hit fixture");
     assert_registered_field(
         &PackagePatternMatch::try_from(&project).expect_err("registered refusal"),

@@ -75,6 +75,14 @@ def write_client(destination: Path) -> None:
         + "pub type RegistryFilter = rift_protocol::identity::RegistryFilter;"
         + source[end:]
     )
+    # Pattern declarations and search share one authored hit model.
+    hit = source.index("pub struct SearchHit {")
+    start = source.rindex("#[derive(", 0, hit)
+    prefix = "#[serde_with::skip_serializing_none]\n"
+    if source[:start].endswith(prefix):
+        start -= len(prefix)
+    end = source.index("\n}", hit) + 2
+    source = source[:start] + "pub use rift_protocol::read::SearchHit;" + source[end:]
     # The generated search operation returns the same typed refusal as local reads.
     unavailable = source.index("pub enum SearchUnavailable {")
     start = source.rindex("#[derive(", 0, unavailable)

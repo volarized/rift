@@ -621,7 +621,7 @@ fn search() -> [(&'static str, Value); 8] {
     clippy::too_many_lines,
     reason = "the schemas list the wire fields and bounds"
 )]
-fn patterns() -> [(&'static str, Value); 4] {
+fn patterns() -> [(&'static str, Value); 3] {
     [
         (
             "PackagePatternRequest",
@@ -668,30 +668,6 @@ fn patterns() -> [(&'static str, Value); 4] {
             }),
         ),
         (
-            "PackagePatternDeclaration",
-            json!({
-                "additionalProperties": true,
-                "description": "The smallest declaration whose range holds a match. A match no declaration holds carries none.",
-                "properties": {
-                    "symbol": { "$ref": "#/components/schemas/Symbol" },
-                    "range": { "$ref": "#/components/schemas/TextRange" },
-                    "line": {
-                        "description": "One-based source line containing the declaration.",
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 9_007_199_254_740_991_u64,
-                    },
-                    "source": {
-                        "description": "The declaration's source, when `include.source` is `true`.",
-                        "type": "string",
-                        "maxLength": GLOBAL_SOURCE_BYTES_MAX,
-                    },
-                },
-                "required": ["symbol", "range", "line"],
-                "type": "object",
-            }),
-        ),
-        (
             "PackagePatternHit",
             json!({
                 "additionalProperties": true,
@@ -712,7 +688,7 @@ fn patterns() -> [(&'static str, Value); 4] {
                         "minimum": 0,
                         "maximum": 9_007_199_254_740_991_u64,
                     },
-                    "declaration": { "$ref": "#/components/schemas/PackagePatternDeclaration" },
+                    "declaration": { "$ref": "#/components/schemas/SearchHit" },
                     "source": {
                         "description": "The line where the match begins, without its line ending, when `include.source` is `true`.",
                         "type": "string",

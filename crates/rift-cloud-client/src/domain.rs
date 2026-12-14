@@ -8,10 +8,10 @@ use std::sync::LazyLock;
 use serde_json::Value;
 
 use crate::{
-    HitLocation, PackageDocumentationHit, PackageIdentity, PackagePatternDeclaration,
-    PackagePatternHit, PackageSearchHit, PackageSearchHitContributingField, PackageSearchItem,
-    SourceKind, SourceLocationKind, Symbol, SymbolKind, SymbolOrigin, TextRange, TypeBinding,
-    TypeBindingOrigin, TypeBindingRole, TypeExpression, failure,
+    HitLocation, PackageDocumentationHit, PackageIdentity, PackagePatternHit, PackageSearchHit,
+    PackageSearchHitContributingField, PackageSearchItem, SourceKind, SourceLocationKind, Symbol,
+    SymbolKind, SymbolOrigin, TextRange, TypeBinding, TypeBindingOrigin, TypeBindingRole,
+    TypeExpression, failure,
 };
 
 /// One package declaration returned by global search in the local read model.
@@ -82,45 +82,51 @@ impl TryFrom<&PackagePatternHit> for PackagePatternMatch {
     }
 }
 
-/// The symbol hit for the declaration holding one pattern match, tagged `content` as a
-/// project declaration holding a match is.
-fn declaration_hit(
+/// Validates and retains the shared hit for the declaration holding one pattern match.
+pub(crate) fn declaration_hit(
     package: &PackageIdentity,
     unit: &str,
-    declaration: &PackagePatternDeclaration,
+    declaration: &rift_protocol::read::SearchHit,
 ) -> Result<rift_protocol::read::SearchHit, RiftError> {
-    let source_bytes_max = usize::try_from(rift_protocol::configuration::GLOBAL_SOURCE_BYTES_MAX)
-        .map_err(|source| invalid_source("source", source))?;
-    let registry = crate::validate_canonical_hit(
-        package,
-        &declaration.symbol,
-        HitLocation {
-            unit,
-            range: &declaration.range,
-            line: declaration.line,
-            source: declaration.source.as_deref(),
-        },
-        None,
-        source_bytes_max,
-    )?;
-    let line =
-        u64::try_from(declaration.line).map_err(|source| invalid_source("location", source))?;
-    Ok(rift_protocol::read::SearchHit {
-        hit: rift_protocol::read::SearchHitTarget::Symbol {
-            symbol: Box::new(convert_symbol(&declaration.symbol, registry)?),
-        },
-        score: None,
-        matched_by: vec![rift_protocol::read::MatchedField::Content],
-        source: declaration.source.clone(),
-        range: Some(text_range(&declaration.range)),
-        line: Some(line),
-        path: None,
-        unit: Some(protocol_unit(unit)),
-        traversal_path: None,
-        distance: None,
-        change: None,
-        last_revision: None,
-    })
+    use rift_protocol::read::{SearchHitTarget, SourceLocationKind};
+    let SearchHitTarget::Symbol { symbol } = &declaration.hit else {
+        return Err(invalid("target"));
+    };
+    let owner = package_identity(package)
+        .namespace()
+        .map_err(|source| invalid_source("package", source))?;
+    let identity = symbol.fqdn.as_ref().ok_or_else(|| invalid("symbol.fqdn"))?;
+    if !identity.matches_namespace(&owner) || identity.language() != symbol.language {
+        return Err(invalid("symbol.fqdn"));
+    }
+    if symbol.registry.as_ref() != owner.registry().as_ref() {
+        return Err(invalid("registry"));
+    }
+    if symbol.origin.location != Some(SourceLocationKind::Dependency)
+        || symbol.origin.package.as_ref() != Some(&package_identity(package))
+        || symbol.origin.runtime.is_some()
+    {
+        return Err(invalid("origin"));
+    }
+    if declaration.path.is_some()
+        || declaration.unit.as_ref().map(|unit| unit.0.as_str()) != Some(unit)
+    {
+        return Err(invalid("source_identity"));
+    }
+    if declaration
+        .range
+        .as_ref()
+        .is_none_or(|range| range.end < range.start)
+        || declaration.line.is_none_or(|line| line == 0)
+    {
+        return Err(invalid("location"));
+    }
+    if declaration.source.as_ref().is_some_and(|source| {
+        source.len() as u64 > rift_protocol::configuration::GLOBAL_SOURCE_BYTES_MAX
+    }) {
+        return Err(invalid("source"));
+    }
+    Ok(declaration.clone())
 }
 
 impl TryFrom<PackageSearchHit> for PackageSearchCandidate {

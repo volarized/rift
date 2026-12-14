@@ -1185,7 +1185,8 @@ fn pattern_hit(matched: &std::ops::Range<usize>, with_source: bool) -> Value {
     if let Some(declaration) = holding {
         let located = collected_hit(SymbolFixture::Valid, declaration, with_source);
         let mut held = json!({
-            "symbol": located["symbol"],
+            "hit": {"target":"symbol", "symbol": located["symbol"]},
+            "unit": COLLECTED_UNIT, "matched_by":["content"],
             "range": located["range"],
             "line": located["line"]
         });

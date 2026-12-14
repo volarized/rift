@@ -199,10 +199,6 @@ fn bound_and_shared_schema_changes_fail_validation() -> TestResult {
     )?;
 
     let mut document = contract();
-    document["paths"]["/v1/search"]["post"]["x-rift-page-files-max"] = json!(2000);
-    assert_invalid(&document, "x-rift-page-files-max")?;
-
-    let mut document = contract();
     document["components"]["schemas"]["FindDeclarationsParams"]["properties"]["positions"]["maxItems"] =
         json!(10000);
     assert_invalid(
@@ -693,11 +689,7 @@ fn collection_schema_ceilings_do_not_revert_to_runtime_defaults() -> TestResult 
             &format!("ReadBounds/properties/{property}/maximum"),
         )?;
     }
-    for component in [
-        "PackageSearchHit",
-        "PackagePatternDeclaration",
-        "PackagePatternHit",
-    ] {
+    for component in ["PackageSearchHit", "PackagePatternHit"] {
         let mut document = contract();
         document["components"]["schemas"][component]["properties"]["source"]["maxLength"] =
             json!(1 << 20);

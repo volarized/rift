@@ -140,7 +140,6 @@ fn operation(endpoint: Endpoint) -> Value {
         operation["x-rift-response-body-bytes-max"] = json!(crate::RESPONSE_BODY_BYTES_MAX);
     }
     if endpoint == Endpoint::Search {
-        operation["x-rift-page-files-max"] = json!(crate::PATTERN_PAGE_FILES_MAX);
         operation["x-rift-page-text-bytes-max"] = json!(8_388_608);
     }
     operation
@@ -1265,7 +1264,7 @@ fn symbols_200_exact() -> Value {
 }
 
 fn patterns_200_valid_value_items_1_declaration() -> Value {
-    json!({
+    let mut value = json!({
         "symbol": {
             "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer/format",
             "registry": "crates.io",
@@ -1313,7 +1312,16 @@ fn patterns_200_valid_value_items_1_declaration() -> Value {
         },
         "line": 106,
         "source": "pub fn format<I: Integer>(&mut self, i: I) -> &str {\n        let buf_ptr = self.bytes.as_mut_ptr().cast::<I::Buffer>();\n        let string = i.write(unsafe { &mut *buf_ptr });\n        if string.len() > I::MAX_STR_LEN {\n            unsafe { hint::unreachable_unchecked() };\n        }\n        string\n    }",
-    })
+    });
+    let symbol = value
+        .as_object_mut()
+        .expect("declaration")
+        .remove("symbol")
+        .expect("symbol");
+    value["hit"] = json!({"target":"symbol", "symbol":symbol});
+    value["unit"] = json!("rift://source/cargo/itoa/~/src/lib.rs");
+    value["matched_by"] = json!(["content"]);
+    value
 }
 
 fn patterns_200_valid_value_items_1() -> Value {

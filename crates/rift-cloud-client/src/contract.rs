@@ -581,7 +581,7 @@ fn validate_bounds(spec: &Spec) -> Result<(), String> {
             serde_json::Number::from(crate::POSITION_COMPONENT_MAX),
         )?;
     }
-    validate_pattern_page_bound(spec)
+    Ok(())
 }
 
 /// Pins each string bound the client enforces to the contract's `maxLength` for it.
@@ -590,7 +590,6 @@ fn validate_max_lengths(spec: &Spec) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let expected_max_lengths = [
         ("PackageSearchHit", "source", source_max),
-        ("PackagePatternDeclaration", "source", source_max),
         ("PackagePatternHit", "source", source_max),
         (
             "PackageDocumentationHit",
@@ -623,23 +622,6 @@ fn validate_max_lengths(spec: &Spec) -> Result<(), String> {
         )?;
     }
     Ok(())
-}
-
-fn validate_pattern_page_bound(spec: &Spec) -> Result<(), String> {
-    let endpoint = Endpoint::Search;
-    let operation = spec
-        .operation(&endpoint.method(), endpoint.path())
-        .ok_or_else(|| format!("{} is missing", endpoint.path()))?;
-    let expected =
-        u64::try_from(crate::PATTERN_PAGE_FILES_MAX).map_err(|error| error.to_string())?;
-    expect_bound(
-        "x-rift-page-files-max",
-        operation
-            .extensions
-            .get("rift-page-files-max")
-            .and_then(Value::as_u64),
-        expected,
-    )
 }
 
 fn property_schema(spec: &Spec, component: &str, property: &str) -> Result<ObjectSchema, String> {
