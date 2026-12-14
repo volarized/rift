@@ -960,7 +960,7 @@ fn map_callees(
         }
     }
     if let Some(sites) = observations {
-        mapped.corroborated = sites.corroborate(reads.edges().outgoing(caller));
+        mapped.corroborated = sites.corroborate(&reads.edges()?.outgoing(caller));
     }
     Ok(mapped)
 }
@@ -1016,7 +1016,10 @@ impl<'source> WalkCallSites<'source> {
         }
     }
 
-    fn corroborate(self, outgoing: &[rift_index::Edge]) -> BTreeMap<SymbolFqdn, SourceUnitSpan> {
+    fn corroborate(
+        self,
+        outgoing: &[&crate::read::CapturedEdge],
+    ) -> BTreeMap<SymbolFqdn, SourceUnitSpan> {
         let mut corroborated = BTreeMap::new();
         if self.invalid || self.targets.is_empty() {
             return corroborated;
@@ -1252,7 +1255,7 @@ pub async fn graph_calls(
         ))
         .await;
     }
-    let static_calls = CapturedCalls::read(reads, &identity, direction);
+    let static_calls = CapturedCalls::read(reads, &identity, direction)?;
     let mut combined = GraphCalls {
         complete: true,
         ..GraphCalls::default()
@@ -1379,7 +1382,7 @@ pub fn captured_graph_calls(
     direction: TraversalDirection,
 ) -> Result<GraphCalls, RiftError> {
     let identity = SymbolFqdn::parse(seed.as_str()).map_err(|_| graph_call_coverage())?;
-    Ok(CapturedCalls::read(reads, &identity, direction)
+    Ok(CapturedCalls::read(reads, &identity, direction)?
         .answer()
         .unwrap_or_default())
 }
@@ -2166,7 +2169,8 @@ pub fn captured_graph_references(
             complete = false;
             continue;
         };
-        let captured_edge = reads.edges().incoming(target).iter().find(|edge| {
+        let captured = reads.edges()?.incoming(target);
+        let captured_edge = captured.iter().find(|edge| {
             edge.occurrence().unit() == binding.unit()
                 && edge.occurrence().range().start() <= range.start
                 && range.end <= edge.occurrence().range().end()
@@ -2569,7 +2573,7 @@ fn edge_enclosing_symbol(
         return symbol_fqdn(reads.index(), crate::search::declared(file, symbol));
     }
     let placement = rift_syntax::DocumentPlacement::project_path(file.path())?;
-    Ok(reads.edges().edge_module(placement.unit()).cloned())
+    Ok(reads.edges()?.edge_module(placement.unit()).cloned())
 }
 
 fn reference_edges(occurrences: &[QueryOccurrence], provider: EdgeProvider) -> Vec<StoredEdge> {
@@ -2904,10 +2908,10 @@ mod tests {
             .index()
             .file(&ProjectPath::new("lib.rs")?)
             .ok_or("caller file")?;
-        let store = reads.edges();
+        let store = reads.edges()?;
         let selected: Vec<_> = store
             .outgoing(&caller_id)
-            .iter()
+            .into_iter()
             .filter(|edge| edge.to() == &target_id && edge.kind() == EdgeKind::Calls)
             .collect();
         let [first, second] = selected.as_slice() else {
@@ -2972,7 +2976,7 @@ mod tests {
 
     fn utf16_call_range(
         line: &rift_lsp::position::LineIndex<'_>,
-        edge: &rift_index::Edge,
+        edge: &crate::read::CapturedEdge,
     ) -> Result<Range, Box<dyn std::error::Error>> {
         let bytes = edge.occurrence().range();
         Ok(Range::new(
@@ -2983,7 +2987,7 @@ mod tests {
 
     fn assert_selected_call_providers(
         discovered: &[(SymbolFqdn, Vec<rift_protocol::read::GraphHop>)],
-        stored: &rift_index::Edge,
+        stored: &crate::read::CapturedEdge,
         label: &str,
         lsp: bool,
     ) {

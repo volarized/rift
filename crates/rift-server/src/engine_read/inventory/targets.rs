@@ -113,7 +113,7 @@ pub(super) fn sites(
     }
     let mut headers = BTreeMap::new();
     for seed in seeds {
-        for edge in reads.edges().outgoing(&SymbolFqdn::parse(seed.as_str())?) {
+        for edge in reads.edges()?.outgoing(&SymbolFqdn::parse(seed.as_str())?) {
             if matches!(edge.kind(), EdgeKind::Extends | EdgeKind::Implements)
                 && edge.occurrence().unit().key().as_str() == file.path().as_str()
             {
@@ -345,7 +345,7 @@ impl Mapping<'_> {
                 }
             }
         }
-        self.static_targets(&mut edges);
+        self.static_targets(&mut edges)?;
         let warnings = if missing.is_empty() {
             Vec::new()
         } else {
@@ -367,7 +367,7 @@ impl Mapping<'_> {
     /// has the engine target's owner: the static admission rule named that site, and the
     /// engine placed it in that owner's sources. A call site matches by its callee range.
     /// Each declaration's stored edges are read once.
-    fn static_targets(&self, edges: &mut [PackageEdge]) {
+    fn static_targets(&self, edges: &mut [PackageEdge]) -> Result<(), RiftError> {
         let mut sites = BTreeMap::<SymbolFqdn, BTreeMap<(u64, u64), Vec<usize>>>::new();
         for (index, edge) in edges.iter().enumerate() {
             if let Some(source) = &edge.source {
@@ -381,7 +381,7 @@ impl Mapping<'_> {
         }
         for (seed, ranges) in sites {
             let mut named = BTreeMap::<usize, StaticName<'_>>::new();
-            for stored in self.reads.edges().outgoing(&seed) {
+            for stored in self.reads.edges()?.outgoing(&seed) {
                 let Ok(identity) = SymbolFqdn::parse(stored.to().as_str()) else {
                     continue;
                 };
@@ -423,6 +423,7 @@ impl Mapping<'_> {
                 }
             }
         }
+        Ok(())
     }
 
     fn target(

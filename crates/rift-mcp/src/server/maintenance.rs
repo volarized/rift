@@ -44,7 +44,7 @@ fn count_published(
     counted: &std::sync::Mutex<Counted>,
 ) {
     let symbols = u64::try_from(published.reads.symbol_count()).unwrap_or(u64::MAX);
-    let edges = u64::try_from(published.reads.edges().edges().count()).unwrap_or(u64::MAX);
+    let edges = u64::try_from(published.reads.static_use_count()).unwrap_or(u64::MAX);
     let mut counted = counted
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

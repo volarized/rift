@@ -122,17 +122,10 @@ fn case_source_paths(root: &Path) -> TestResult<BTreeSet<String>> {
 }
 
 fn edge_rows(service: &ReadService, ids: &BTreeSet<SymbolFqdn>) -> TestResult<BTreeSet<EdgeRow>> {
-    let edges = service.edges();
-    if !edges.is_complete() || edges.dropped_edges() != 0 {
-        return Err(format!(
-            "edge store incomplete: dropped_edges={}",
-            edges.dropped_edges()
-        )
-        .into());
-    }
+    let edges = service.edges()?;
     let mut rows = BTreeSet::new();
     for id in ids {
-        for edge in edges.outgoing(id).iter().chain(edges.incoming(id)) {
+        for edge in edges.outgoing(id).into_iter().chain(edges.incoming(id)) {
             let occurrence = edge.occurrence();
             let range = occurrence.range();
             rows.insert((

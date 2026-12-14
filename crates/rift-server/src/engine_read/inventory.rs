@@ -593,7 +593,7 @@ impl EngineInventoryAnswer {
                 continue;
             }
             let identity = SymbolFqdn::parse(seed.as_str())?;
-            let captured = CapturedCalls::read(reads, &identity, TraversalDirection::Out);
+            let captured = CapturedCalls::read(reads, &identity, TraversalDirection::Out)?;
             let answer = match reported.calls {
                 Some(calls) => {
                     let engine = map_graph_calls(
@@ -1116,7 +1116,7 @@ fn resolve_definitions(
         .into_iter()
         .map(|(seed, answer)| {
             let identity = SymbolFqdn::parse(seed.as_str())?;
-            let captured = CapturedCalls::read(reads, &identity, TraversalDirection::Out);
+            let captured = CapturedCalls::read(reads, &identity, TraversalDirection::Out)?;
             Ok((seed, captured.combine_external(answer)))
         })
         .collect()

@@ -15114,14 +15114,7 @@ pub(crate) mod tests {
             symbol_reads.insert(name.clone(), pages);
         }
 
-        let store = reads.edges();
-        if !store.is_complete() || store.dropped_edges() != 0 {
-            return Err(format!(
-                "edge store is incomplete: dropped_edges={}",
-                store.dropped_edges()
-            )
-            .into());
-        }
+        let store = reads.edges()?;
         let mut edges = BTreeSet::new();
         for edge in store.edges() {
             if !ids.contains(edge.from()) || !ids.contains(edge.to()) {

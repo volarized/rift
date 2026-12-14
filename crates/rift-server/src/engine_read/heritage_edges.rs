@@ -74,7 +74,7 @@ pub(super) fn edge_implementation(
     let Some(from) = neighbor else { return Ok(()) };
     let identity = SymbolFqdn::parse(from.as_str())?;
     let direct = reads
-        .edges()
+        .edges()?
         .outgoing(&identity)
         .iter()
         .any(|edge| edge.kind() == EdgeKind::Implements && edge.to() == target);
@@ -111,9 +111,9 @@ pub(super) fn edge_impl_header(
         .enclosing_symbol(start, end)
         .filter(|symbol| symbol.kind == "impl_item");
     for edge in reads
-        .edges()
+        .edges()?
         .incoming(target)
-        .iter()
+        .into_iter()
         .filter(|edge| edge.kind() == kind && edge.occurrence().unit() == unit.unit())
     {
         let occurrence = edge.occurrence().range();

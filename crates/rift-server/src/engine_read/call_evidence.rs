@@ -153,7 +153,7 @@ fn reference_witness<'a>(
 pub(super) struct CapturedCalls<'read> {
     reads: &'read ReadService,
     direction: TraversalDirection,
-    edges: Vec<&'read rift_index::Edge>,
+    edges: Vec<&'read crate::read::CapturedEdge>,
     edge_complete: bool,
 }
 
@@ -162,14 +162,14 @@ impl<'read> CapturedCalls<'read> {
         reads: &'read ReadService,
         seed: &SymbolFqdn,
         direction: TraversalDirection,
-    ) -> Self {
-        let store = reads.edges();
+    ) -> Result<Self, rift_error::RiftError> {
+        let store = reads.edges()?;
         let adjacent = match direction {
             TraversalDirection::In => store.incoming(seed),
             TraversalDirection::Out => store.outgoing(seed),
         };
         let calls = adjacent
-            .iter()
+            .into_iter()
             .filter(|edge| edge.kind() == EdgeKind::Calls && edge.static_callee().is_some());
         let edges = calls.collect();
         let edge_complete = super::edge_declarations(reads, seed).is_ok_and(|declarations| {
@@ -185,12 +185,12 @@ impl<'read> CapturedCalls<'read> {
                         .static_edge_calls_complete(declaration.file.path(), range)
                 })
         });
-        Self {
+        Ok(Self {
             reads,
             direction,
             edges,
             edge_complete,
-        }
+        })
     }
 
     pub(super) const fn is_complete(&self) -> bool {
@@ -355,7 +355,7 @@ fn rust_trait_method(
         crate::read::source_unit_id(declaration.file.path()).as_str(),
     )
     .ok()?;
-    Some(reads.edges().outgoing(&owner).iter().any(|edge| {
+    Some(reads.edges().ok()?.outgoing(&owner).iter().any(|edge| {
         let location = edge.occurrence();
         edge.kind() == EdgeKind::Implements
             && edge.to().as_str() == trait_id
@@ -589,6 +589,7 @@ mod tests {
             ))
             .expect("identity");
             let answer = super::CapturedCalls::read(&reads, &seed, direction)
+                .expect("captured calls")
                 .answer()
                 .expect("static answer");
             assert!(answer.complete);
@@ -616,11 +617,13 @@ mod tests {
         };
         let root =
             super::CapturedCalls::read(&reads, &identity("root"), super::TraversalDirection::Out)
+                .expect("captured calls")
                 .answer()
                 .expect("captured call");
         assert!(root.complete);
         let incoming =
             super::CapturedCalls::read(&reads, &identity("leaf"), super::TraversalDirection::In)
+                .expect("captured calls")
                 .answer()
                 .expect("captured caller");
         assert!(!incoming.complete);
@@ -630,6 +633,7 @@ mod tests {
                 &identity("unknown"),
                 super::TraversalDirection::Out
             )
+            .expect("captured calls")
             .answer()
             .is_none()
         );
@@ -660,6 +664,7 @@ mod tests {
             super::SymbolFqdn::parse("rift://symbol/local/~/javascript/@file/entry.mjs#leaf")
                 .expect("identity");
         let answer = super::CapturedCalls::read(&reads, &leaf, super::TraversalDirection::In)
+            .expect("captured calls")
             .answer()
             .expect("captured edge");
         assert!(!answer.complete);
@@ -708,7 +713,8 @@ mod tests {
         let outer = SymbolFqdn::parse(identity("outer").as_str()).expect("canonical symbol FQDN");
         let other = SymbolFqdn::parse(identity("other").as_str()).expect("canonical symbol FQDN");
         let start = u64::try_from(source.find("callee();").expect("call")).expect("byte position");
-        let captured = super::CapturedCalls::read(&reads, &callee, TraversalDirection::In);
+        let captured = super::CapturedCalls::read(&reads, &callee, TraversalDirection::In)
+            .expect("captured calls");
         let [edge] = captured.edges.as_slice() else {
             panic!("expected one static call");
         };
@@ -727,6 +733,7 @@ mod tests {
         };
         for (engine_caller, agrees) in [(outer, true), (other, false)] {
             let calls = super::CapturedCalls::read(&reads, &callee, TraversalDirection::In)
+                .expect("captured calls")
                 .combine(super::GraphCalls {
                     local: vec![(engine_caller.clone(), vec![observed.clone()])],
                     complete: true,
@@ -822,7 +829,10 @@ mod tests {
         let caller = SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#make")
             .expect("canonical symbol FQDN");
         let caller_id = super::SymbolFqdn::parse(caller.as_str()).expect("caller identity");
-        let capture = || super::CapturedCalls::read(&reads, &caller_id, TraversalDirection::Out);
+        let capture = || {
+            super::CapturedCalls::read(&reads, &caller_id, TraversalDirection::Out)
+                .expect("captured calls")
+        };
         let captured = capture();
         let [authored] = captured.edges.as_slice() else {
             panic!("expected one authored trait call");

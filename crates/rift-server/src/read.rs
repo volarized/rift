@@ -11,8 +11,8 @@ use rift_error::errors;
 use rift_history::Repository;
 use rift_index::repository_generation::RepositoryRead;
 use rift_index::{
-    EdgeStore, FileDigest, FileRecord, IndexedFile, PathChange, PathChanges, ReadableSymbol,
-    SymbolMatch, WorkspaceContentCache, WorkspaceDigests, WorkspaceIndex, WorkspaceIndexLimits,
+    FileDigest, FileRecord, IndexedFile, PathChange, PathChanges, ReadableSymbol, SymbolMatch,
+    WorkspaceContentCache, WorkspaceDigests, WorkspaceIndex, WorkspaceIndexLimits,
     WorkspaceIndexPreparation, WorkspaceIndexWarning, WorkspaceRevision, WorkspaceSourcePolicy,
 };
 use rift_protocol::configuration::HistoryConfiguration;
@@ -31,6 +31,7 @@ use rift_syntax::{ByteRange, SyntaxProvider, registry};
 use crate::history::{StoredHistory, SymbolTimelines};
 
 mod canonical;
+mod captured;
 mod edges;
 mod flows;
 mod source_bytes;
@@ -38,6 +39,7 @@ mod symbol;
 pub use canonical::{
     InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, RetainedViewLimits,
 };
+pub use captured::{CapturedEdge, CapturedEdges};
 pub use edges::{CandidateEdgeProjection, page_candidate_edges};
 pub use source_bytes::selected_source_syntax;
 pub use symbol::SymbolPresence;
@@ -121,6 +123,9 @@ pub struct ReadService {
     /// The history store symbol-history reads answer from, attached by the serving
     /// layer; with none attached, a timeline walks git per request.
     stored_history: OnceLock<StoredHistory>,
+    /// The captured uses of this snapshot as edges, read from its occurrence records at the
+    /// first edge read.
+    captured_edges: OnceLock<CapturedEdges>,
 }
 
 impl ReadService {
@@ -302,6 +307,7 @@ impl ReadService {
                 awaited_context: Some(AwaitedContextRead::fresh()),
                 dependency_configuration: dependencies,
                 stored_history: OnceLock::new(),
+                captured_edges: OnceLock::new(),
             })
         })
     }
@@ -331,6 +337,7 @@ impl ReadService {
             awaited_context: None,
             dependency_configuration: dependencies,
             stored_history: OnceLock::new(),
+            captured_edges: OnceLock::new(),
         }
     }
 
@@ -357,6 +364,7 @@ impl ReadService {
             awaited_context: None,
             dependency_configuration: self.dependency_configuration.clone(),
             stored_history: self.carried_history(),
+            captured_edges: OnceLock::new(),
         }
     }
 
@@ -546,11 +554,29 @@ impl ReadService {
             .any(|file| engines.engine_for(file.syntax().language()).is_some())
     }
 
-    /// The symbol reference adjacency built from this snapshot's normalized graph: which
-    /// symbols reference which, in both directions.
+    /// The captured static uses of this snapshot as edges between symbols, in both
+    /// directions, read from its occurrence records.
+    ///
+    /// # Errors
+    /// Returns the context failure and a refused record read.
+    pub fn edges(&self) -> Result<&CapturedEdges, RiftError> {
+        if let Some(edges) = self.captured_edges.get() {
+            return Ok(edges);
+        }
+        let records = self.occurrence_records()?.map_err(|reason| {
+            errors::server::read_unavailable()
+                .operation("edges")
+                .detail(format!("{reason:?}"))
+                .error()
+        })?;
+        let edges = CapturedEdges::new(&records)?;
+        Ok(self.captured_edges.get_or_init(|| edges))
+    }
+
+    /// How many static uses this snapshot captured.
     #[must_use]
-    pub fn edges(&self) -> &EdgeStore {
-        self.index.edges()
+    pub fn static_use_count(&self) -> usize {
+        self.index.static_uses().count()
     }
 
     /// The visibility policy this snapshot reads the filesystem through.
@@ -719,6 +745,7 @@ impl ReadService {
                 awaited_context,
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
+                captured_edges: OnceLock::new(),
             })
         })
     }
@@ -783,6 +810,7 @@ impl ReadService {
                 awaited_context,
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
+                captured_edges: OnceLock::new(),
             })
         })
     }
@@ -1162,6 +1190,7 @@ impl ReadService {
             awaited_context: None,
             dependency_configuration: DependenciesConfiguration::default(),
             stored_history: OnceLock::new(),
+            captured_edges: OnceLock::new(),
         })
     }
 
@@ -2903,11 +2932,9 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// `ReadService::edges` is a pass-through onto the underlying index's own
-    /// store: an independently built [`WorkspaceIndex`] over the identical source must
-    /// report the same adjacency the service serves.
+    /// `ReadService::edges` serves a captured call from its owner and to its target.
     #[test]
-    fn edges_pass_through_serves_the_same_edges_the_index_holds() -> TestResult {
+    fn edges_serve_a_captured_call_in_both_directions() -> TestResult {
         let directory = tempfile::tempdir()?;
         captured_rust_package(directory.path())?;
         fs::create_dir(directory.path().join("src"))?;
@@ -2922,13 +2949,6 @@ pub(crate) mod tests {
             &rift_core::TextFileInclusion::default(),
             HistoryConfiguration::default(),
         )?;
-        let independent_index = WorkspaceIndex::build(
-            directory.path(),
-            WorkspaceIndexLimits::default(),
-            &SourceVisibility::default(),
-            &rift_core::TextFileInclusion::default(),
-        )?;
-
         let beta = rift_protocol::identity::SymbolFqdn::parse(&local_identity(
             "rust",
             &["beacon", "beta"],
@@ -2937,19 +2957,16 @@ pub(crate) mod tests {
             "rust",
             &["beacon", "alpha"],
         ))?;
-        assert_eq!(
-            service.edges().is_empty(),
-            independent_index.edges().is_empty(),
-            "no provider publishes a resolved reference, so both stores are empty"
-        );
-        assert_eq!(
-            service.edges().outgoing(&beta),
-            independent_index.edges().outgoing(&beta)
-        );
-        assert_eq!(
-            service.edges().incoming(&alpha),
-            independent_index.edges().incoming(&alpha)
-        );
+        let calls = |edges: Vec<&crate::CapturedEdge>| {
+            edges
+                .into_iter()
+                .filter(|edge| edge.kind() == rift_protocol::read::EdgeKind::Calls)
+                .map(|edge| (edge.from().clone(), edge.to().clone()))
+                .collect::<Vec<_>>()
+        };
+        let call = vec![(beta.clone(), alpha.clone())];
+        assert_eq!(calls(service.edges()?.outgoing(&beta)), call);
+        assert_eq!(calls(service.edges()?.incoming(&alpha)), call);
         Ok(())
     }
 
