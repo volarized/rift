@@ -77,7 +77,7 @@ pub(crate) fn collect_traversal_hits(
     results: &mut Vec<SearchHit>,
 ) -> Result<(), RiftError> {
     let reached = reach_symbols(reads, seed, traversal, references)?;
-    if !reached.seeded && resolve_graph_symbol(reads.index(), seed)?.is_none() {
+    if !reached.seeded && graph_bindings(reads.index(), seed)?.is_empty() {
         return errors::server::read_not_found()
             .path(seed.as_str().to_owned())
             .fail();
@@ -300,7 +300,8 @@ pub(crate) fn merge_walk_hits(
         if merge.to.is_some_and(|to| to.as_str() != identity.as_str()) {
             continue;
         }
-        let Some((file, symbol)) = resolve_graph_symbol(reads.index(), &identity)? else {
+        let bindings = graph_bindings(reads.index(), &identity)?;
+        if bindings.is_empty() {
             if let Some(declaration) = merge.references.package_declaration(&identity)
                 && merge.matcher.is_none()
             {
@@ -310,11 +311,12 @@ pub(crate) fn merge_walk_hits(
             // outlived the file it was built from. Skipping it is the same choice
             // `merge_symbol_hit` makes for a ranked unit whose declaration is likewise gone.
             continue;
-        };
-        if !includes(merge.matcher, merge.root, file.path()) {
-            continue;
         }
-        merge_traversal_hit(reads.index(), results, file, symbol, path, merge)?;
+        for (file, symbol) in bindings {
+            if includes(merge.matcher, merge.root, file.path()) {
+                merge_traversal_hit(reads.index(), results, file, symbol, path.clone(), merge)?;
+            }
+        }
     }
     Ok(())
 }
@@ -328,18 +330,29 @@ pub(crate) fn engine_kind(direction: TraversalDirection) -> EdgeKind {
     }
 }
 
-/// Resolves a graph identity through the captured canonical declaration inventory.
+/// Every binding of a graph identity in the captured canonical declaration inventory, in
+/// inventory order.
 ///
 /// # Errors
 /// Returns [`RiftError`] when captured declarations cannot be assembled.
-pub(crate) fn resolve_graph_symbol<'a>(
+pub(crate) fn graph_bindings<'a>(
     index: &'a WorkspaceIndex,
     identity: &SymbolFqdn,
-) -> Result<Option<(&'a IndexedFile, &'a SyntaxSymbol)>, RiftError> {
-    Ok(index
-        .symbols_by_identity(identity, 1)?
-        .first()
-        .map(|matched| (matched.file, matched.symbol)))
+) -> Result<Vec<(&'a IndexedFile, &'a SyntaxSymbol)>, RiftError> {
+    let page = rift_core::constants::READ_RESULTS_MAX_DEFAULT;
+    let mut bindings = Vec::new();
+    loop {
+        let (matches, total) = index.symbols_by_identity_page(identity, bindings.len(), page)?;
+        let read = matches.len();
+        bindings.extend(
+            matches
+                .into_iter()
+                .map(|matched| (matched.file, matched.symbol)),
+        );
+        if read == 0 || bindings.len() >= total {
+            return Ok(bindings);
+        }
+    }
 }
 
 /// A reached symbol's `relevance` score: a closer hit (`distance` 1) scores higher than a

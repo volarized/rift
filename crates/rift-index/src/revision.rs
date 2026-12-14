@@ -830,7 +830,7 @@ path = "src/lib.rs"
         )
         .expect("selected committed index");
         assert_eq!(requested, ["src/from.rs"]);
-        let matches = index.symbols("beacon", 1).expect("selected declaration");
+        let matches = index.symbols("beacon").expect("selected declaration");
         let identity = index.assembled_symbol(matches[0]).expect("captured object");
         assert_eq!(
             identity.identity().expect("established identity").as_str(),
@@ -866,7 +866,7 @@ path = "src/lib.rs"
                 &|path| path == "src/from.rs",
             )
             .expect("raw selected declaration remains available");
-            let matches = index.symbols("beacon", 1).expect("raw declaration");
+            let matches = index.symbols("beacon").expect("raw declaration");
             assert_eq!(matches.len(), 1);
             assert!(
                 index
@@ -886,7 +886,7 @@ path = "src/lib.rs"
         let error = WorkspaceIndex::at_revision_with_selection(
             &repository,
             &head,
-            WorkspaceIndexLimits::new(2, 1024, 4096, 8, 5).expect("bounded sources"),
+            WorkspaceIndexLimits::new(2, 1024, 4096, 8).expect("bounded sources"),
             &SourceVisibility::default(),
             &rift_core::TextFileInclusion::default(),
             &rift_core::LanguageFileSelections::default(),
@@ -912,7 +912,7 @@ path = "src/lib.rs"
     }
 
     fn has_symbol(index: &WorkspaceIndex, name: &str) -> bool {
-        !index.symbols(name, 5).expect("symbol read").is_empty()
+        !index.symbols(name).expect("symbol read").is_empty()
     }
 
     #[test]
@@ -971,7 +971,7 @@ path = "src/lib.rs"
             &SourceVisibility::default(),
         )
         .expect("revision index");
-        let matches = index.symbols("Install", 5).expect("symbol read");
+        let matches = index.symbols("Install").expect("symbol read");
         assert_eq!(matches[0].symbol.qualified_name, "Install");
         assert_eq!(matches[0].symbol.kind, "heading");
         assert_eq!(matches[0].file.syntax().language().name, "markdown");
@@ -995,11 +995,11 @@ path = "src/lib.rs"
             &SourceVisibility::default(),
         )
         .expect("revision index");
-        let members = index.symbols("port", 5).expect("symbol read");
+        let members = index.symbols("port").expect("symbol read");
         assert_eq!(members[0].symbol.qualified_name, "server > port");
         assert_eq!(members[0].symbol.kind, "member");
         assert_eq!(members[0].file.syntax().language().name, "json");
-        let entries = index.symbols("retries", 5).expect("symbol read");
+        let entries = index.symbols("retries").expect("symbol read");
         assert_eq!(entries[0].symbol.qualified_name, "retries");
         assert_eq!(entries[0].symbol.kind, "mapping_entry");
         assert_eq!(entries[0].file.syntax().language().name, "yaml");
@@ -1106,7 +1106,7 @@ path = "src/lib.rs"
         let directory = committed_workspace();
         fs::write(directory.path().join("extra.rs"), "pub fn extra() {}\n").expect("source");
         commit_all(directory.path(), "second source file");
-        let one_file = WorkspaceIndexLimits::new(1, 1_000, 2_000, 4, 5).expect("limits");
+        let one_file = WorkspaceIndexLimits::new(1, 1_000, 2_000, 4).expect("limits");
         let count_error = revision_index(directory.path(), one_file, &SourceVisibility::default())
             .expect_err("two committed sources must refuse a one-file bound");
         assert_eq!(
@@ -1121,7 +1121,7 @@ path = "src/lib.rs"
         )
         .expect("source");
         commit_all(directory.path(), "deeply nested source");
-        let shallow = WorkspaceIndexLimits::new(5, 1_000, 4_000, 1, 5).expect("limits");
+        let shallow = WorkspaceIndexLimits::new(5, 1_000, 4_000, 1).expect("limits");
         let depth_error = revision_index(directory.path(), shallow, &SourceVisibility::default())
             .expect_err("deep/nest/lowest.rs must refuse a one-level depth bound");
         assert_eq!(depth_error.slug(), errors::index::workspace_too_deep::SLUG);
@@ -1130,7 +1130,7 @@ path = "src/lib.rs"
     #[test]
     fn test_at_revision_skips_oversized_blob_without_hiding_valid_text() {
         let directory = committed_workspace();
-        let tight = WorkspaceIndexLimits::new(5, 8, 2_000, 4, 5).expect("limits");
+        let tight = WorkspaceIndexLimits::new(5, 8, 2_000, 4).expect("limits");
         let index = revision_index(directory.path(), tight, &SourceVisibility::default())
             .expect("oversized blob must not hide valid revision text");
         assert!(

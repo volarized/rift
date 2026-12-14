@@ -1849,7 +1849,7 @@ mod tests {
             .expect("oversized notebook source");
 
         let capture_file_max = source_max + 2;
-        let limits = WorkspaceIndexLimits::new(8, capture_file_max, capture_file_max * 3, 8, 32)
+        let limits = WorkspaceIndexLimits::new(8, capture_file_max, capture_file_max * 3, 8)
             .expect("capture limits above documentation source bound");
         let inclusion = TextFileInclusion::new(vec!["**".to_owned()], 1_024);
         let workspace = WorkspaceIndex::build(

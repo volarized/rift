@@ -1044,16 +1044,11 @@ impl ConfigurationState {
             usize::try_from(source.workspace_size.bytes()).unwrap_or(usize::MAX);
         let edges_max = usize::try_from(source.edges).unwrap_or(usize::MAX);
         let directory_depth_max = usize::try_from(source.directory_depth).unwrap_or(usize::MAX);
-        let results_max =
-            usize::try_from(self.search_configuration().results).unwrap_or(usize::MAX);
         let syntax = self.syntax_configuration();
         let large_files = self.text_inclusion().large_files();
         base.with_workspace_bounds(files_max, workspace_bytes_max)
             .and_then(|limits| limits.with_edges(edges_max))
-            .and_then(|limits| limits.with_read_bounds(directory_depth_max, results_max))
-            .and_then(|limits| {
-                limits.with_symbol_alternatives_configuration(&self.search_configuration())
-            })
+            .and_then(|limits| limits.with_read_bounds(directory_depth_max))
             .and_then(|limits| limits.with_syntax_configuration(&syntax))
             .map(|limits| limits.with_large_files(large_files))
     }
@@ -1094,15 +1089,6 @@ impl ConfigurationState {
     /// index collects as documentation.
     fn index_configuration_differs(&self, other: &Self) -> bool {
         self.source_configuration() != other.source_configuration()
-            || self.search_configuration().results != other.search_configuration().results
-            || self.search_configuration().symbol_alternatives_work
-                != other.search_configuration().symbol_alternatives_work
-            || self
-                .search_configuration()
-                .symbol_alternatives_lowercase_work
-                != other
-                    .search_configuration()
-                    .symbol_alternatives_lowercase_work
             || self.text_inclusion() != other.text_inclusion()
             || self.language_file_selections() != other.language_file_selections()
             || self.dependencies_configuration() != other.dependencies_configuration()
@@ -1123,9 +1109,6 @@ impl ConfigurationState {
             "text": configuration.search.text,
             "documentation": configuration.documentation,
             "lexical": configuration.search.lexical,
-            "results": configuration.search.results,
-            "symbol_alternatives_work": configuration.search.symbol_alternatives_work,
-            "symbol_alternatives_lowercase_work": configuration.search.symbol_alternatives_lowercase_work,
             "languages": configuration.languages,
             "dependencies": configuration.dependencies,
             "syntax": configuration.providers.syntax,
@@ -3411,8 +3394,6 @@ pub(crate) struct LexicalLaneBounds {
     pub(crate) transaction_units_max: usize,
     /// Content bytes one transaction writes, at most, whole files kept together.
     pub(crate) transaction_bytes_max: usize,
-    /// Units the index holds, at most, `[search.lexical] units_max`.
-    pub(crate) units_max: u32,
 }
 
 impl LexicalLaneBounds {
@@ -3422,7 +3403,6 @@ impl LexicalLaneBounds {
             unit_bytes_max: usize::try_from(limits.unit_bytes_max()).unwrap_or(usize::MAX),
             transaction_units_max: limits.transaction_units_max(),
             transaction_bytes_max: limits.transaction_bytes_max(),
-            units_max: limits.units_max(),
         }
     }
 }
@@ -4157,7 +4137,6 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             let policy = derivation.clone();
             let bounds = rift_index::repository_generation::RepositoryLexicalBounds {
                 unit_bytes_max: self.bounds.unit_bytes_max,
-                units_max: self.bounds.units_max,
             };
             let refresh = matches!(write, LexicalWrite::Refresh);
             let changed = repository_base.and_then(|base| {
@@ -6486,7 +6465,6 @@ pub(crate) mod lexical_double {
         unit_bytes_max: usize::MAX,
         transaction_units_max: usize::MAX,
         transaction_bytes_max: usize::MAX,
-        units_max: u32::MAX,
     };
     /// The product version a test lane derives its rows under.
     pub(crate) const PRODUCT_VERSION: &str = "0.0.45";
@@ -7835,7 +7813,7 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir()?;
         let path = rift_core::ProjectPath::new("lib.rs")?;
         let absolute = directory.path().join(path.as_str());
-        let limits = WorkspaceIndexLimits::new(4, 60, 60, 4, 100)?;
+        let limits = WorkspaceIndexLimits::new(4, 60, 60, 4)?;
         fs::write(
             directory.path().join("rift.toml"),
             "[providers.syntax]\nmax_file = \"60b\"\n\n[search.text]\nlarge_files = \"skip\"\n",
@@ -7939,7 +7917,7 @@ pub(crate) mod tests {
             if let Some(bytes) = original {
                 fs::write(&absolute, bytes)?;
             }
-            let limits = WorkspaceIndexLimits::new(4, 60, 60, 4, 100)?;
+            let limits = WorkspaceIndexLimits::new(4, 60, 60, 4)?;
             let candidate = candidate_with_limits(directory.path(), 0, limits)?;
             let (validation, _invalidations) = IndexValidation::new(limits.files_max());
             validation.install_publication(&candidate);
@@ -11002,7 +10980,7 @@ pub(crate) mod tests {
     /// How many declarations named `name` one snapshot answers.
     fn declarations_named(published: &PublishedWorkspace, name: &str) -> TestResult<usize> {
         let index = published.reads.workspace_index();
-        Ok(index.symbols(name, index.results_max())?.len())
+        Ok(index.symbols(name)?.len())
     }
 
     /// The startup record names the installed epoch after every selected file is prepared.
@@ -12476,7 +12454,7 @@ pub(crate) mod tests {
             Some(published.reads.tree_revision()),
             "the commit must succeed and stamp the published tree revision, not merely warn"
         );
-        let ranked = ranked_at(&index, published.reads.tree_revision(), "word", 64).await?;
+        let ranked = ranked_at(&index, published.reads.tree_revision(), "word").await?;
         for unit in units.iter().filter(|unit| names_guide(unit)) {
             assert!(
                 ranked.iter().any(|one| one == unit.identity()),
@@ -12537,7 +12515,7 @@ pub(crate) mod tests {
             "the commit stamps the tree revision the candidate answers under"
         );
         assert!(
-            !ranked_at(&index, published.reads.tree_revision(), "beacon", 8)
+            !ranked_at(&index, published.reads.tree_revision(), "beacon")
                 .await?
                 .is_empty(),
             "the commit leaves the published unit set searchable"
@@ -12940,20 +12918,12 @@ pub(crate) mod tests {
             Some(revision.as_str())
         );
         assert!(
-            !ranked_at(&index, &revision, "secondgamma", 8)
+            !ranked_at(&index, &revision, "secondgamma")
                 .await?
                 .is_empty()
         );
-        assert!(
-            ranked_at(&index, &revision, "firstbeta", 8)
-                .await?
-                .is_empty()
-        );
-        assert!(
-            !ranked_at(&index, &revision, "keptalpha", 8)
-                .await?
-                .is_empty()
-        );
+        assert!(ranked_at(&index, &revision, "firstbeta").await?.is_empty());
+        assert!(!ranked_at(&index, &revision, "keptalpha").await?.is_empty());
         cancellation.cancel();
         ended_within_bound(&lane).await?;
         Ok(())
@@ -12967,9 +12937,7 @@ pub(crate) mod tests {
     ) -> TestResult<SearchIndex> {
         let defaults = LexicalIndexLimits::default();
         let lexical = LexicalIndexLimits::new(
-            defaults.units_max(),
             unit_bytes_max,
-            defaults.matches_max(),
             defaults.pool_slots(),
             defaults.busy_timeout_ms(),
         );
@@ -13093,12 +13061,12 @@ pub(crate) mod tests {
             Some(published.reads.tree_revision()),
             "the commit publishes the rest of the set under the tree revision"
         );
-        let ranked = ranked_at(&index, published.reads.tree_revision(), "beacon", 8).await?;
+        let ranked = ranked_at(&index, published.reads.tree_revision(), "beacon").await?;
         assert!(
             !ranked.is_empty(),
             "the sibling declaration stays searchable"
         );
-        let blob = ranked_at(&index, published.reads.tree_revision(), "BLOB", 8).await?;
+        let blob = ranked_at(&index, published.reads.tree_revision(), "BLOB").await?;
         assert_eq!(
             blob.iter()
                 .map(DocumentIdentity::as_str)
@@ -13178,19 +13146,19 @@ pub(crate) mod tests {
             "the change commit stamps the revision its candidate answers under"
         );
         assert!(
-            !ranked_at(&index, second.reads.tree_revision(), "secondgamma", 8)
+            !ranked_at(&index, second.reads.tree_revision(), "secondgamma")
                 .await?
                 .is_empty(),
             "the changed path's new units are searchable"
         );
         assert!(
-            ranked_at(&index, second.reads.tree_revision(), "firstbeta", 8)
+            ranked_at(&index, second.reads.tree_revision(), "firstbeta")
                 .await?
                 .is_empty(),
             "the changed path's previous units are gone"
         );
         assert!(
-            !ranked_at(&index, second.reads.tree_revision(), "keptalpha", 8)
+            !ranked_at(&index, second.reads.tree_revision(), "keptalpha")
                 .await?
                 .is_empty(),
             "a path the change set never named keeps its units"
@@ -13500,7 +13468,7 @@ pub(crate) mod tests {
         double.release_one();
         stamped_within_bound(&index, current.reads.tree_revision()).await?;
         assert!(
-            !ranked_at(&index, current.reads.tree_revision(), "secondgamma", 8)
+            !ranked_at(&index, current.reads.tree_revision(), "secondgamma")
                 .await?
                 .is_empty(),
             "the published tree's units are searchable once the transaction lands"
@@ -13827,7 +13795,6 @@ pub(crate) mod tests {
         unit_bytes_max: usize::MAX,
         transaction_units_max: 1,
         transaction_bytes_max: usize::MAX,
-        units_max: u32::MAX,
     };
 
     /// A tree of three declaring files and the publication of it.
@@ -13892,11 +13859,7 @@ pub(crate) mod tests {
         );
         assert_eq!(**last, revision, "the last part stamps the publication");
         for declaration in ["alphaone", "betatwo", "gammathree"] {
-            assert!(
-                !ranked_at(&index, &revision, declaration, 8)
-                    .await?
-                    .is_empty()
-            );
+            assert!(!ranked_at(&index, &revision, declaration).await?.is_empty());
         }
         cancellation.cancel();
         ended_within_bound(&lane).await?;
@@ -13977,11 +13940,7 @@ pub(crate) mod tests {
             Some(revision.as_str())
         );
         for declaration in ["alphaone", "betatwo", "gammathree"] {
-            assert!(
-                !ranked_at(&index, &revision, declaration, 8)
-                    .await?
-                    .is_empty()
-            );
+            assert!(!ranked_at(&index, &revision, declaration).await?.is_empty());
         }
         cancellation.cancel();
         Ok(())
@@ -14115,52 +14074,6 @@ pub(crate) mod tests {
         let after = super::ConfigurationState::accept(directory.path());
         assert!(after.accepted.is_ok());
         assert!(before.index_configuration_differs(&after));
-        Ok(())
-    }
-
-    #[test]
-    fn test_symbol_alternatives_bound_changes_rebuild_index_and_change_digest() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let before = super::ConfigurationState::accept(directory.path());
-        for written in [
-            "[search]\nsymbol_alternatives_work = 327\n",
-            "[search]\nsymbol_alternatives_lowercase_work = 24\n",
-        ] {
-            fs::write(directory.path().join("rift.toml"), written)?;
-            let after = super::ConfigurationState::accept(directory.path());
-            assert!(after.accepted.is_ok());
-            assert!(before.index_configuration_differs(&after));
-            assert_ne!(
-                before.index_configuration_digest(),
-                after.index_configuration_digest()
-            );
-            let limits = after.index_limits(rift_index::WorkspaceIndexLimits::default())?;
-            if written.contains("work = 327") {
-                assert_eq!(limits.symbol_alternatives_work_max(), 327);
-                assert_eq!(limits.symbol_alternatives_lowercase_work(), 12);
-            } else {
-                assert_eq!(limits.symbol_alternatives_work_max(), 16_777_216);
-                assert_eq!(limits.symbol_alternatives_lowercase_work(), 24);
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_read_result_bound_change_rebuilds_index_and_changes_digest() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let before = super::ConfigurationState::accept(directory.path());
-        fs::write(
-            directory.path().join("rift.toml"),
-            "[search]\nresults = 2\n",
-        )?;
-        let after = super::ConfigurationState::accept(directory.path());
-        assert!(after.accepted.is_ok());
-        assert!(before.index_configuration_differs(&after));
-        assert_ne!(
-            before.index_configuration_digest(),
-            after.index_configuration_digest()
-        );
         Ok(())
     }
 
@@ -14334,7 +14247,7 @@ pub(crate) mod tests {
         let current = Arc::clone(&state.read().await.current);
         stamped_within_bound(&index, current.reads.tree_revision()).await?;
         assert!(
-            !ranked_at(&index, current.reads.tree_revision(), "secondgamma", 8)
+            !ranked_at(&index, current.reads.tree_revision(), "secondgamma")
                 .await?
                 .is_empty(),
             "the published tree's units are searchable once the lane's transaction lands"
@@ -14511,11 +14424,10 @@ pub(crate) mod tests {
         index: &SearchIndex,
         tree_revision: &str,
         query: &str,
-        limit: u32,
     ) -> TestResult<Vec<DocumentIdentity>> {
         let parsed = ParsedQuery::parse(query)?;
         let ranking = index
-            .rank(tree_revision, &parsed, QueryPhase::Precise, limit)
+            .rank(tree_revision, &parsed, QueryPhase::Precise)
             .await?;
         match ranking {
             RevisionScoped::Matched(ranking) => Ok(ranking
@@ -14554,7 +14466,7 @@ pub(crate) mod tests {
         )
         .await?;
         let revision = published.reads.tree_revision();
-        let before = ranked_at(&index, revision, "beacon", 8).await?;
+        let before = ranked_at(&index, revision, "beacon").await?;
         assert!(
             !before.is_empty(),
             "the lexical lane must publish the declaration"
@@ -14562,7 +14474,7 @@ pub(crate) mod tests {
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
         super::populate_search(&published, false);
         assert_eq!(index.tree_revision().await?.as_deref(), Some(revision));
-        assert_eq!(ranked_at(&index, revision, "beacon", 8).await?, before);
+        assert_eq!(ranked_at(&index, revision, "beacon").await?, before);
         let records = drain.queued_records();
         let warning = records
             .iter()
@@ -15053,7 +14965,7 @@ pub(crate) mod tests {
         let mut symbol_reads = BTreeMap::new();
         for name in &names {
             let mut declared = BTreeSet::new();
-            for matched in index.symbols(name, index.results_max())? {
+            for matched in index.symbols(name)? {
                 if let Some(id) = index.assembled_symbol(matched)?.identity() {
                     declared.insert(id.clone());
                 }

@@ -59,12 +59,11 @@ impl<'store> BodyMatching<'store> {
 
     /// `ranked` with the declarations found inside its file rows placed at the first
     /// file row's place, and its file rows dropped when the request names declarations
-    /// alone. The joined answer stays within `keep_max`.
+    /// alone. The joined answer retains every declaration.
     pub(super) fn placed(
         &self,
         index: &WorkspaceIndex,
         ranked: RankedCandidates,
-        keep_max: usize,
     ) -> RankedCandidates {
         let mut pool = BodyMatchPool::default();
         let file_rows = ranked
@@ -74,7 +73,7 @@ impl<'store> BodyMatching<'store> {
         for (row, range) in file_rows {
             self.pool_row(index, row, range, &mut pool);
         }
-        ranked.with_body_matches(pool.into_ranked(), is_file_row, self.file_rows, keep_max)
+        ranked.with_body_matches(pool.into_ranked(), is_file_row, self.file_rows)
     }
 
     /// Adds every declaration holding a query term inside `range`, the bytes of its file

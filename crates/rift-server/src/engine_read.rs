@@ -32,7 +32,7 @@ use crate::callee::{
 };
 use crate::engine::{EnginePool, EngineSlot, EngineWalkDeadline, OutgoingAnswer, SessionFuture};
 use crate::read::{ReadService, RiftError, symbol_fqdn};
-use crate::traversal::{engine_kind, reach_symbols, resolve_graph_symbol, validate_traversal};
+use crate::traversal::{engine_kind, graph_bindings, reach_symbols, validate_traversal};
 
 /// References and calls resolved from one published source revision.
 #[derive(Debug, Default)]
@@ -316,13 +316,13 @@ fn reference_source<'source>(
     engines: &'source EnginePool,
     identity: &SymbolFqdn,
 ) -> Result<Option<ReferenceSource<'source>>, RiftError> {
-    Ok(
-        resolve_graph_symbol(reads.index(), identity)?.and_then(|(file, symbol)| {
+    Ok(graph_bindings(reads.index(), identity)?
+        .into_iter()
+        .find_map(|(file, symbol)| {
             symbol.name_range?;
             let slot = engines.engine_for(file.syntax().language())?;
             Some((slot, file, symbol))
-        }),
-    )
+        }))
 }
 
 /// Resolves incoming references or outgoing calls while retaining every indexed
@@ -2481,7 +2481,7 @@ fn all_edge_declarations<'read>(
     reads: &'read ReadService,
     identity: &SymbolFqdn,
 ) -> Result<Vec<rift_index::SymbolMatch<'read>>, RiftError> {
-    let limit = reads.index().results_max();
+    let limit = rift_core::constants::READ_RESULTS_MAX_DEFAULT;
     let (mut declarations, total) = reads.index().symbols_by_identity_page(identity, 0, limit)?;
     if declarations.len() != total.min(limit) {
         return Err(graph_reference_coverage());

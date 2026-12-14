@@ -26,7 +26,7 @@ fn captured_symbol_material_keeps_source_graph_ranking_and_binding_facts() {
         &TextFileInclusion::default(),
     )
     .expect("index");
-    let matched = index.symbols("kept", 1).expect("physical declaration")[0];
+    let matched = index.symbols("kept").expect("physical declaration")[0];
     let object = index.assembled_symbol(matched).expect("canonical facts");
     let identity = object.identity().expect("established identity").clone();
     let view = index.symbol_view().expect("captured material");
@@ -248,7 +248,7 @@ fn captured_symbol_material_refuses_unmeasured_portable_facts_without_overflow()
         &TextFileInclusion::default(),
     )
     .expect("index");
-    let matched = index.symbols("kept", 1).expect("physical declaration")[0];
+    let matched = index.symbols("kept").expect("physical declaration")[0];
     let mut object = index.assembled_symbol(matched).expect("canonical facts");
     let identity = object.identity().expect("established identity").clone();
     let mut signatures = object.facts.signatures_slice().to_vec();
@@ -478,7 +478,7 @@ fn a_file_past_the_syntax_bound_leaves_the_object_inventory_complete() {
         ("above_bound", false),
     ] {
         assert_eq!(
-            !index.symbols(name, 1).expect("lookup").is_empty(),
+            !index.symbols(name).expect("lookup").is_empty(),
             held,
             "{name}"
         );
@@ -511,7 +511,7 @@ fn a_file_past_the_source_byte_bound_leaves_the_object_inventory_complete() {
         index.warnings()
     );
     assert!(index.symbol_view().expect("view").objects_complete());
-    assert!(!index.symbols("at_bound", 1).expect("lookup").is_empty());
+    assert!(!index.symbols("at_bound").expect("lookup").is_empty());
 }
 
 /// The warning records one build writes for the files a bound left out, by message.

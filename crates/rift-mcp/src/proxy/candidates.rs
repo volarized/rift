@@ -36,7 +36,6 @@ pub(super) enum CandidateAnswer {
 pub(super) struct CapturedCandidates {
     pub(super) pools: Vec<SearchCandidatePool>,
     pub(super) ranking: rift_protocol::configuration::RankingConfiguration,
-    pub(super) results_max: usize,
 }
 
 /// Captured combined searches in least-recent-use order, oldest first.
@@ -447,12 +446,8 @@ impl RiftProxy {
             policy.lexical_weight,
             policy.history_weight,
         )?;
-        let mut merged = crate::global::candidates::merge_candidate_pools(
-            &params,
-            &captured.pools,
-            weights,
-            captured.results_max,
-        )?;
+        let mut merged =
+            crate::global::candidates::merge_candidate_pools(&params, &captured.pools, weights)?;
         merged.view = Some(view);
         merged.revision = super::query::combined_revision(
             captured
@@ -521,7 +516,7 @@ impl RiftProxy {
     ) -> Result<Result<CandidateAnswer, rmcp::ErrorData>, RiftError> {
         let mut pools = Vec::new();
         let mut ranking = None;
-        let mut results_max = 0;
+
         for (name, backend) in self.candidate_backends(params)? {
             let root = backend
                 .accepted_root
@@ -561,7 +556,7 @@ impl RiftProxy {
             super::identity::qualify_warnings(&mut response.inputs.warnings, name)?;
             if ranking.is_none() {
                 ranking = Some(response.ranking);
-                results_max = response.results_max;
+
                 if let Some(global) = response.global {
                     validate_global_pool(&global)?;
                     pools.push(global);
@@ -585,7 +580,6 @@ impl RiftProxy {
         Ok(Ok(CandidateAnswer::Captured(CapturedCandidates {
             pools,
             ranking,
-            results_max,
         })))
     }
 
@@ -830,7 +824,6 @@ mod tests {
                 pool("api", "/fixture/api", "claims.api", "2030-01-01T00:10:00Z"),
             ],
             ranking: rift_protocol::configuration::RankingConfiguration::default(),
-            results_max: 100,
         }
     }
 
@@ -890,7 +883,7 @@ mod tests {
             revision: None,
             inputs,
             ranking: captured.ranking,
-            results_max: captured.results_max,
+
             global: None,
         };
         validate_project_response("/fixture/api", &response)

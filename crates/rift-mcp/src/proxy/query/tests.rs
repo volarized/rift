@@ -117,7 +117,7 @@ impl RecordingUpstream {
             revision: None,
             inputs,
             ranking: rift_protocol::configuration::RankingConfiguration::default(),
-            results_max: 100,
+
             global,
         };
         let result =

@@ -372,7 +372,7 @@ mod tests {
         std::fs::write(root.join("second"), "second")?;
         commit_all(root, "objects");
         let cache = WorkspaceContentCache::default();
-        let limits = WorkspaceIndexLimits::new(1, 16, 16, 8, 8)?;
+        let limits = WorkspaceIndexLimits::new(1, 16, 16, 8)?;
         let first = cache.git_source_bytes(&file(root, "first"), limits)?;
         let again = cache
             .clone()
@@ -386,14 +386,14 @@ mod tests {
         assert_eq!(second.len(), 6);
         assert_eq!(held.bytes, second.capacity());
         drop(held);
-        let lowered = WorkspaceIndexLimits::new(1, 4, 4, 8, 8)?;
+        let lowered = WorkspaceIndexLimits::new(1, 4, 4, 8)?;
         assert!(
             cache
                 .git_source_bytes(&file(root, "second"), lowered)
                 .is_err()
         );
         assert!(lock(&cache.object_bytes).entries.is_empty());
-        let uncached = WorkspaceIndexLimits::new(1, 16, 4, 8, 8)?;
+        let uncached = WorkspaceIndexLimits::new(1, 16, 4, 8)?;
         assert_eq!(
             &**cache.git_source_bytes(&file(root, "first"), uncached)?,
             b"first"
@@ -406,7 +406,7 @@ mod tests {
     fn saved_access_enforces_file_bounds_and_recorded_unicode_paths() -> TestResult {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
-        let limits = WorkspaceIndexLimits::new(8, 4, 32, 8, 8)?;
+        let limits = WorkspaceIndexLimits::new(8, 4, 32, 8)?;
         let policy = WorkspaceSourcePolicy::build(
             root,
             limits,
@@ -771,7 +771,7 @@ mod contract_tests {
         std::fs::write(root.join("second"), "second")?;
         commit_all(root, "wide tree");
         let cache = WorkspaceContentCache::default();
-        let broad = WorkspaceIndexLimits::new(8, 16, 2 * 1024 * 1024, 8, 8)?;
+        let broad = WorkspaceIndexLimits::new(8, 16, 2 * 1024 * 1024, 8)?;
         let first = cache.git_source_bytes(&committed_file(root, "first"), broad)?;
         assert_eq!(&**first, b"first");
         assert!(
@@ -782,7 +782,7 @@ mod contract_tests {
         assert_eq!(lock(&cache.object_bytes).bytes, first.capacity());
         let again = cache.git_source_bytes(&committed_file(root, "first"), broad)?;
         assert!(Arc::ptr_eq(&first, &again));
-        let one = WorkspaceIndexLimits::new(8, 16, first.capacity(), 8, 8)?;
+        let one = WorkspaceIndexLimits::new(8, 16, first.capacity(), 8)?;
         let second = cache.git_source_bytes(&committed_file(root, "second"), one)?;
         assert_eq!(&**second, b"second");
         {
@@ -791,7 +791,7 @@ mod contract_tests {
             assert_eq!(held.bytes, second.capacity());
             assert!(held.bytes <= one.workspace_bytes_max());
         }
-        let lowered = WorkspaceIndexLimits::new(8, 16, second.capacity() - 1, 8, 8)?;
+        let lowered = WorkspaceIndexLimits::new(8, 16, second.capacity() - 1, 8)?;
         let uncached = cache.git_source_bytes(&committed_file(root, "second"), lowered)?;
         assert_eq!(&**uncached, b"second");
         assert!(lock(&cache.object_bytes).entries.is_empty());

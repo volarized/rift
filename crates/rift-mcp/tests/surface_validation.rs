@@ -294,23 +294,21 @@ async fn served_fixture_with_source(
     rmcp::service::RunningService<rmcp::RoleClient, ()>,
     tokio::task::JoinHandle<()>,
 )> {
-    served_fixture_with_configuration(source, None).await
+    served_fixture_with_configuration(source).await
 }
 
 async fn served_fixture_with_configuration(
     source: Option<&str>,
-    search: Option<&rift_protocol::configuration::SearchConfiguration>,
 ) -> TestResult<(
     surface_corpus::SurfaceFixture,
     rmcp::service::RunningService<rmcp::RoleClient, ()>,
     tokio::task::JoinHandle<()>,
 )> {
-    served_fixture_with_setup(source, search, false, false).await
+    served_fixture_with_setup(source, false, false).await
 }
 
 async fn served_fixture_with_setup(
     source: Option<&str>,
-    search: Option<&rift_protocol::configuration::SearchConfiguration>,
     canonical_change: bool,
     complete_selection: bool,
 ) -> TestResult<(
@@ -349,17 +347,6 @@ async fn served_fixture_with_setup(
     } else {
         surface_corpus::SurfaceFixture::start_with_configuration(Ok).await?
     };
-    if let Some(search) = search {
-        let path = fixture.root().join("rift.toml");
-        let written = std::fs::read_to_string(&path)?;
-        let table = format!(
-            "[search]\nsymbol_alternatives_work = {}\nsymbol_alternatives_lowercase_work = {}\n\n[dependencies]",
-            search.symbol_alternatives_work, search.symbol_alternatives_lowercase_work
-        );
-        assert!(written.contains("[dependencies]"));
-        assert!(!written.contains("[search]\n"));
-        std::fs::write(path, written.replacen("[dependencies]", &table, 1))?;
-    }
     if let Some(source) = source {
         std::fs::write(fixture.root().join("alternatives.rs"), source)?;
         if complete_selection {
@@ -393,13 +380,12 @@ async fn served_fixture_with_setup(
 
 async fn served_canonical_miss_fixture(
     source: Option<&str>,
-    search: Option<&rift_protocol::configuration::SearchConfiguration>,
 ) -> TestResult<(
     surface_corpus::SurfaceFixture,
     rmcp::service::RunningService<rmcp::RoleClient, ()>,
     tokio::task::JoinHandle<()>,
 )> {
-    served_fixture_with_setup(source, search, false, true).await
+    served_fixture_with_setup(source, false, true).await
 }
 
 /// Builds an absent exact request from an observed owner, language and logical path.
@@ -483,7 +469,7 @@ async fn tools_list_examples_follow_the_default_scope() -> TestResult {
 /// A complete selection reports its requested address and established absence.
 #[tokio::test]
 async fn symbols_proved_miss_reports_matches_and_schema_validates() -> TestResult {
-    let (_fixture, client, server_task) = served_canonical_miss_fixture(None, None).await?;
+    let (_fixture, client, server_task) = served_canonical_miss_fixture(None).await?;
     let validators = tool_validators(&client.list_all_tools().await?)?;
     let (input, output) = validators.get("symbols").ok_or("symbols advertised")?;
     let request = absent_request(&client, "beacon_ane", "rust", None).await?;
@@ -530,53 +516,6 @@ fn assert_definite_miss(output: &Validator, result: &CallToolResult) -> TestResu
 }
 
 #[tokio::test]
-async fn symbols_exact_reads_honor_alternatives_work_limits() -> TestResult {
-    let search = rift_protocol::configuration::SearchConfiguration {
-        symbol_alternatives_work: 1,
-        symbol_alternatives_lowercase_work: 24,
-        ..Default::default()
-    };
-    let (_fixture, client, server_task) =
-        served_canonical_miss_fixture(None, Some(&search)).await?;
-    let validators = tool_validators(&client.list_all_tools().await?)?;
-    let (_, output) = validators.get("symbols").ok_or("symbols advertised")?;
-    for request in [
-        absent_request(&client, "İ", "rust", None).await?,
-        absent_request(&client, "İ", "python", None).await?,
-        absent_request(&client, "İ", "rust", Some("baseline")).await?,
-    ] {
-        let result = client
-            .call_tool(tools_call_request("symbols", &request)?)
-            .await?;
-        assert_definite_miss(output, &result)?;
-    }
-    let id = workspace_client::captured_seed(&client, "beacon_one", "lib.rs").await?;
-    for (include, has_signatures) in [(json!(["signatures"]), true), (json!([]), false)] {
-        let mut request = workspace_client::symbol_request(&id)?;
-        request["include"] = include;
-        let result = client
-            .call_tool(tools_call_request("symbols", &request)?)
-            .await?;
-        assert_eq!(result.is_error, Some(false), "{result:?}");
-        text_complete::assert_text_states("symbols", &result);
-        let answer = result.structured_content.ok_or("exact answer absent")?;
-        assert_validates(output, &answer, "symbols found");
-        let entry = &answer["symbols"][0];
-        assert_eq!(entry["fqdn"], request["fqdn"]);
-        assert_eq!(
-            entry["candidates"][0]["sources"][0]
-                .get("signatures")
-                .is_some(),
-            has_signatures
-        );
-        assert!(entry.get("outcome").is_none());
-    }
-    client.cancel().await?;
-    server_task.await?;
-    Ok(())
-}
-
-#[tokio::test]
 async fn symbols_miss_bounds_matches_with_many_similar_declarations() -> TestResult {
     use std::fmt::Write as _;
 
@@ -585,8 +524,7 @@ async fn symbols_miss_bounds_matches_with_many_similar_declarations() -> TestRes
             .expect("a string write succeeds");
         source
     });
-    let (_fixture, client, server_task) =
-        served_canonical_miss_fixture(Some(&source), None).await?;
+    let (_fixture, client, server_task) = served_canonical_miss_fixture(Some(&source)).await?;
     let validators = tool_validators(&client.list_all_tools().await?)?;
     let (_, output) = validators.get("symbols").ok_or("symbols advertised")?;
     let name = "x".repeat(5000);
@@ -602,7 +540,7 @@ async fn symbols_miss_bounds_matches_with_many_similar_declarations() -> TestRes
 
 #[tokio::test]
 async fn symbols_captures_requested_revision_and_keeps_remote_matches() -> TestResult {
-    let (fixture, client, server_task) = served_canonical_miss_fixture(None, None).await?;
+    let (fixture, client, server_task) = served_canonical_miss_fixture(None).await?;
     let validators = tool_validators(&client.list_all_tools().await?)?;
     let (_, output) = validators.get("symbols").ok_or("symbols advertised")?;
     for revision in [None, Some("baseline")] {
@@ -930,7 +868,7 @@ async fn assert_complete_remote_binding(
     // The incomplete default context above proves refusals. This separately accepted
     // context proves a positive remote binding without claiming those missing facts.
     let (_complete, complete_client, complete_task) =
-        served_fixture_with_setup(None, None, false, true).await?;
+        served_fixture_with_setup(None, false, true).await?;
     let request = workspace_client::query::retrieval(&serde_json::from_value(json!({
         "query":"helper_beacon", "scope":"global", "include":{"source": true}
     }))?)?;

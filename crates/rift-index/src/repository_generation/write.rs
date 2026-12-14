@@ -538,24 +538,13 @@ impl RepositoryView {
             paths = delta.paths.len(),
             { delta.write(tx, id, base) }
         )?;
-        let documents: i64 = tx.query_row(
+        tx.query_row::<i64, _, _>(
             "UPDATE repo_generations SET documents=max(0,
                 coalesce((SELECT documents FROM repo_generations WHERE id=?2),0)+?3)
              WHERE id=?1 RETURNING documents",
             params![id, base, change],
             |row| row.get(0),
         )?;
-        if let Some(maximum) = self.units_max
-            && documents > i64::from(maximum)
-        {
-            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
-                rift_error::errors::index::lexical_unit_limit()
-                    .field("units_max")
-                    .observed(u64::try_from(documents).unwrap_or(u64::MAX))
-                    .maximum(u64::from(maximum))
-                    .error(),
-            )));
-        }
         Ok(GenerationHead {
             id,
             revision: revision.to_owned(),

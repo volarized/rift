@@ -156,7 +156,7 @@ async fn reader_input(
     query: &ParsedQuery,
     phase: QueryPhase,
 ) -> TestResult<RankingInput> {
-    let request = RankRequest::new(query, RankingInputKind::Lexical, phase, KEEP_MAX);
+    let request = RankRequest::new(query, RankingInputKind::Lexical, phase);
     Ok(reader.rank(request).await?)
 }
 
@@ -176,21 +176,16 @@ where
     Run: FnMut(QueryPhase) -> Lexical,
     Lexical: Future<Output = TestResult<RankingInput>>,
 {
-    let identifier = index.identifier_input(query, KEEP_MAX)?;
+    let identifier = index.identifier_input(query)?;
     let precise_input = lexical(QueryPhase::Precise).await?;
     let precise_count = precise_input.order().len();
-    let mut fused = fuse(
-        &[identifier, precise_input],
-        weights(),
-        QueryPhase::Precise,
-        KEEP_MAX,
-    );
+    let mut fused = fuse(&[identifier, precise_input], weights(), QueryPhase::Precise);
     let mut broad_count = 0;
     if fused.len() < KEEP_MAX && query.has_broad_phase() {
         let widened = lexical(QueryPhase::Broad).await?;
         broad_count = widened.order().len();
-        let widened = fuse(&[widened], weights(), QueryPhase::Broad, KEEP_MAX);
-        fused.append_phase(widened, KEEP_MAX);
+        let widened = fuse(&[widened], weights(), QueryPhase::Broad);
+        fused.append_phase(widened);
     }
     Ok((fused, precise_count, broad_count))
 }
@@ -640,10 +635,7 @@ async fn the_stored_corpus_ranks_a_term_by_the_weight_of_its_column() -> TestRes
     let directory = TempDir::new()?;
     let store = stored(&column_carriers()?, directory.path()).await?;
     let parsed = ParsedQuery::parse("beacon")?;
-    let ranking = match store
-        .search("corpus", &parsed, QueryPhase::Precise, 20)
-        .await?
-    {
+    let ranking = match store.search("corpus", &parsed, QueryPhase::Precise).await? {
         RevisionScoped::Matched(ranking) => ranking,
         other => return Err(format!("the store must hold the corpus: {other:?}").into()),
     };

@@ -31,7 +31,6 @@ SYMBOL_COUNT = 200
 SYMBOL_POOL_MAX = 4000
 READ_COUNT = 50
 SOURCE_WARNINGS_MAX = 8
-LEXICAL_UNITS_MAX = 1_000_000
 LEXICAL_BYTES_MAX = 512 * 1024 * 1024
 PROBE_PATH = "rift_corpus_probe.rs"
 PROBE_SOURCE = "pub fn corpus_probe(){}\n"
@@ -610,10 +609,6 @@ def lexical_content(root: Path) -> LexicalContent:
                 row, ensure_ascii=False, separators=(",", ":")
             ).encode()
             size += len(encoded)
-            require(
-                count <= LEXICAL_UNITS_MAX,
-                "lexical row count exceeded configured maximum",
-            )
             require(
                 size <= LEXICAL_BYTES_MAX * 4,
                 "lexical row bytes exceeded bounded content and identities",

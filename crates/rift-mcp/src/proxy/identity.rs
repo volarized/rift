@@ -131,14 +131,8 @@ pub(super) fn qualify_warnings(
     backend: &str,
 ) -> Result<(), RiftError> {
     for warning in warnings {
-        match warning {
-            ReadWarning::SymbolDisagreement { symbol, .. } => qualify_id(symbol, backend)?,
-            ReadWarning::SymbolNotFound { alternatives, .. } => {
-                for id in alternatives {
-                    qualify_id(id, backend)?;
-                }
-            }
-            _ => {}
+        if let ReadWarning::SymbolDisagreement { symbol, .. } = warning {
+            qualify_id(symbol, backend)?;
         }
     }
     Ok(())

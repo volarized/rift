@@ -144,12 +144,6 @@ impl WorkspaceSymbolView {
         self.limits
     }
 
-    /// Maximum result count admitted by this publication.
-    #[must_use]
-    pub const fn results_max(&self) -> usize {
-        self.limits.results_max()
-    }
-
     /// Iterates captured source files in their original path order.
     pub fn files(&self) -> impl Iterator<Item = &IndexedFile> {
         self.files.values().map(Arc::as_ref)
@@ -354,7 +348,7 @@ impl WorkspaceSymbolView {
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
-        self.validate_result_limit(limit)?;
+        WorkspaceIndexLimits::validate_result_limit(limit)?;
         let (bindings, total) = self.declarations.page(identity, offset, limit);
         let page = bindings
             .filter_map(|(path, index)| {
@@ -365,9 +359,5 @@ impl WorkspaceSymbolView {
             })
             .collect();
         Ok((page, total))
-    }
-
-    fn validate_result_limit(&self, limit: usize) -> Result<(), RiftError> {
-        self.limits.validate_result_limit(limit)
     }
 }

@@ -53,8 +53,6 @@ pub struct GenerationEntry {
 pub struct RepositoryLexicalBounds {
     /// Content bytes one lexical unit may carry before it is left out.
     pub unit_bytes_max: usize,
-    /// Lexical units one generation may serve, `[search.lexical] units_max`.
-    pub units_max: u32,
 }
 
 /// Captured source and derived projections for one added or replaced path.
@@ -172,7 +170,6 @@ impl Location {
 #[derive(Debug, Clone)]
 pub struct RepositoryView {
     store: Arc<RepositoryContent>,
-    units_max: Option<u32>,
     /// Counts each path a publication writes rows for under one step, when set.
     files: Option<(Arc<crate::FileProgress>, crate::WriteStep)>,
     common: Arc<Path>,
@@ -208,22 +205,11 @@ impl RepositoryView {
         let registration = registration(&location.directory, &store)?;
         Ok(Self {
             store,
-            units_max: None,
             files: None,
             common: Arc::clone(&location.common),
             scope: scope.finalize().into(),
             registration,
         })
-    }
-
-    /// This view with publications refused once a generation serves more than `units_max`
-    /// lexical units.
-    #[must_use]
-    pub fn with_units_max(&self, units_max: u32) -> Self {
-        Self {
-            units_max: Some(units_max),
-            ..self.clone()
-        }
     }
 
     /// This view with each path a publication writes rows for counted in `files` under

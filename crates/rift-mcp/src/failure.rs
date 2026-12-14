@@ -457,7 +457,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.analysis.package_retained_source_bytes_exceeded",
                 "rift.history.blob_too_large",
                 "rift.index.lexical_record_limit",
-                "rift.index.lexical_unit_limit",
                 "rift.index.lexical_unit_too_large",
                 "rift.index.workspace_documentation_limit",
                 "rift.index.workspace_file_too_large",
@@ -487,7 +486,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Retry::OperatorAction,
             &[
                 "rift.search.graph_dataset_limit",
-                "rift.server.read_symbol_alternatives_unavailable",
                 "rift.tracing.log_subscription_limit",
             ],
         ),
@@ -876,10 +874,6 @@ mod tests {
                 "rift.tracing.log_subscription_limit",
                 (Code::LimitExceeded, Retry::OperatorAction),
             ),
-            (
-                "rift.server.read_symbol_alternatives_unavailable",
-                (Code::LimitExceeded, Retry::OperatorAction),
-            ),
         ] {
             assert_eq!(super::wire_guidance(slug), Some(expected), "{slug}");
         }
@@ -989,8 +983,8 @@ mod tests {
 
     #[test]
     fn index_bound_projects_generated_evidence_to_wire_limit() {
-        let error = errors::index::lexical_unit_limit()
-            .field("units_max")
+        let error = errors::index::lexical_unit_too_large()
+            .field("file_content")
             .maximum(10_u64)
             .observed(12_u64)
             .error()
@@ -999,7 +993,7 @@ mod tests {
             .wire_error(wire::ErrorPhase::Read)
             .limit
             .expect("registered bound carries wire limit evidence");
-        assert_eq!(limit.field, "units_max");
+        assert_eq!(limit.field, "file_content");
         assert_eq!(limit.limit, 10);
         assert_eq!(limit.required, 12);
     }

@@ -70,16 +70,6 @@ error_namespace! {
         },
     }
 
-    read_symbol_alternatives_unavailable {
-        message = "closest alternatives unavailable at the work bound {work}; required {required} work units with {remaining} remaining",
-        action = "select a language, use a shorter exact name, or raise search.symbol_alternatives_work; search.symbol_alternatives_lowercase_work reserves {lowercase_work} work units per input byte",
-        fields = {
-            lowercase_work: required(unsigned),
-            remaining: required(unsigned),
-            required: required(unsigned),
-            work: required(unsigned),
-        },
-    }
 
     read_symbol_not_found {
         message = "requested symbol has no declaration in the index: {fqdn}",

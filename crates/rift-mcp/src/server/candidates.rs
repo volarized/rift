@@ -78,7 +78,7 @@ pub(crate) struct SearchCandidateResponse {
     pub(crate) revision: Option<rift_protocol::revision::Revision>,
     pub(crate) inputs: SearchCandidateInputs,
     pub(crate) ranking: rift_protocol::configuration::RankingConfiguration,
-    pub(crate) results_max: usize,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) global: Option<crate::global::candidates::SearchCandidatePool>,
 }
@@ -227,21 +227,14 @@ impl RiftMcp {
             inputs: captured.inputs,
         }];
         pools.extend(captured.global);
-        Self::merge_captured_query(
-            params,
-            &captured.ranking,
-            captured.view,
-            captured.results_max,
-            &pools,
-        )
-        .map(Some)
+        Self::merge_captured_query(params, &captured.ranking, captured.view, &pools).map(Some)
     }
 
     fn merge_captured_query(
         params: &SearchParams,
         ranking: &rift_protocol::configuration::RankingConfiguration,
         view: CapturedView,
-        results_max: usize,
+
         pools: &[crate::global::candidates::SearchCandidatePool],
     ) -> Result<rift_protocol::search_read::SearchReadResult, ToolFailure> {
         let weights = rift_ranking::RankingWeights::new(
@@ -250,9 +243,8 @@ impl RiftMcp {
             ranking.history_weight,
         )
         .map_err(read_failure)?;
-        let mut result =
-            crate::global::candidates::merge_candidate_pools(params, pools, weights, results_max)
-                .map_err(read_failure)?;
+        let mut result = crate::global::candidates::merge_candidate_pools(params, pools, weights)
+            .map_err(read_failure)?;
         result.view = Some(view);
         Ok(rift_protocol::search_read::SearchReadResult::Results(
             Box::new(result),
@@ -408,8 +400,6 @@ impl RiftMcp {
             .await?;
         inputs.warnings.extend(global_warnings);
         let configuration = resolved.published.configuration.search_configuration();
-        let results_max = usize::try_from(configuration.results)
-            .map_err(|_| unavailable("configured result bound does not fit this server"))?;
         let root = material
             .root()
             .to_str()
@@ -432,7 +422,7 @@ impl RiftMcp {
                     revision: Some(revision.clone()),
                     inputs,
                     ranking: configuration.ranking,
-                    results_max,
+
                     global,
                 };
                 self.save_candidates(requested.params, answer.clone(), limits.views_max())?;

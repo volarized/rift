@@ -1673,7 +1673,7 @@ fn requested_packages_violation(
 
 /// Cuts one page out of a fully collected result set and states where the page sits.
 ///
-/// Work is bounded upstream: every caller collects at most the index's `results_max`
+/// Work follows the complete selected match set; every caller collects the index's
 /// results before paging. `limit` is positive - `accepted_limit` refuses zero - so
 /// `pages` is `results.len().div_ceil(limit)`, zero for an empty set. A
 /// `page` past the last page yields an empty page carrying the requested index
@@ -1691,15 +1691,6 @@ pub(crate) fn page<T>(results: Vec<T>, page: u64, limit: usize) -> (Vec<T>, Pagi
         _ => Vec::new(),
     };
     (window, pagination)
-}
-
-/// The warning a read that reached `results_max` carries: whatever the bound cut,
-/// a candidate before ranking or a hit after it, never reaches a page, so the
-/// caller narrows the request rather than paging on.
-pub(crate) fn results_truncation_warning(results_max: usize) -> ReadWarning {
-    ReadWarning::ResultsTruncated {
-        results_max: u64::try_from(results_max).unwrap_or(u64::MAX),
-    }
 }
 
 /// Builds one hit's wire symbol, and the `symbol_disagreement` warning its retained
@@ -2510,7 +2501,7 @@ pub(crate) mod tests {
         fs::write(directory.path().join(".gitignore"), "build\n")?;
         fs::create_dir(directory.path().join("nested"))?;
         fs::write(directory.path().join("nested/.gitignore"), "out\n")?;
-        let limits = WorkspaceIndexLimits::new(1, 1_024, 1_048_576, 16, 64)?;
+        let limits = WorkspaceIndexLimits::new(1, 1_024, 1_048_576, 16)?;
         // No text pattern selects the ignore files themselves, so the index reads none of
         // them and the file bound is spent on the chain the source policy compiles.
         let text_inclusion = rift_core::TextFileInclusion::new(Vec::new(), 1_024);
@@ -2828,8 +2819,8 @@ pub(crate) mod tests {
     /// The declarations matching `name`, ranked, each with its wire symbol, path, and range.
     pub(crate) fn declared(service: &ReadService, name: &str) -> TestResult<serde_json::Value> {
         let index = service.index();
-        let mut matches = index.symbols(name, index.results_max())?;
-        matches.extend(index.left_out_symbols(name, index.results_max())?);
+        let mut matches = index.symbols(name)?;
+        matches.extend(index.left_out_symbols(name)?);
         matches.sort_by_key(|matched| (matched.rank, matched.symbol.qualified_name.as_str()));
         let hits = matches
             .into_iter()

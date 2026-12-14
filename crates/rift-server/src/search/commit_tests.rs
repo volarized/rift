@@ -247,7 +247,7 @@ fn a_commit_search_keeps_the_full_set_before_paging() -> TestResult {
     let folder = tempfile::tempdir()?;
     let history = HistoryConfiguration::default();
     let store = filled_store(directory.path(), folder.path(), &history)?;
-    let limits = WorkspaceIndexLimits::new(10_000, 1 << 20, 64 << 20, 64, 1)?;
+    let limits = WorkspaceIndexLimits::new(10_000, 1 << 20, 64 << 20, 64)?;
     let service = service(directory.path(), limits, history, Some(&store))?;
 
     let mut params = commit_search("the")?;
@@ -281,7 +281,7 @@ fn a_commit_search_keeps_precise_and_broad_matches() -> TestResult {
     let folder = tempfile::tempdir()?;
     let history = HistoryConfiguration::default();
     let store = filled_store(directory.path(), folder.path(), &history)?;
-    let limits = WorkspaceIndexLimits::new(10_000, 1 << 20, 64 << 20, 64, 1)?;
+    let limits = WorkspaceIndexLimits::new(10_000, 1 << 20, 64 << 20, 64)?;
     let service = service(directory.path(), limits, history, Some(&store))?;
 
     // Two commits carry both terms, one past the bound of one, so the release notes

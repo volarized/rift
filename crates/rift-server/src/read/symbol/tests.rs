@@ -46,7 +46,7 @@ fn build(directory: &std::path::Path) -> TestResult<ReadService> {
 }
 
 fn open_identity(service: &ReadService) -> TestResult<SymbolFqdn> {
-    let matched = service.index.symbols("open", 1)?[0];
+    let matched = service.index.symbols("open")?[0];
     let identity = service
         .index
         .assembled_symbol(matched)?
@@ -211,7 +211,7 @@ fn a_symbol_with_a_long_name_is_found() -> TestResult {
         format!("export function {name}() {{}}\n"),
     )?;
     let service = build(directory.path())?;
-    let matched = service.index.symbols(&name, 1)?[0];
+    let matched = service.index.symbols(&name)?[0];
     let assembled = service.index.assembled_symbol(matched)?;
     let identity = assembled
         .identity()

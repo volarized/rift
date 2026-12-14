@@ -2868,10 +2868,6 @@ pub struct ReadWarning {
     pub framework: Option<SyntaxFramework>,
     /// The missing package version, configuration, or template source.
     pub detail: Option<String>,
-    /// The declaration name the caller requested.
-    pub name: Option<String>,
-    /// Project declaration identities the caller can use to select another name.
-    pub alternatives: Option<Vec<String>>,
     /// One bounded warning with repeated conditions counted per source.
     pub warning: Option<DocumentationWarning>,
     /// One working tree revision, `<origin>.<serial>`: the origin names the index store in 16
@@ -2883,11 +2879,6 @@ pub struct ReadWarning {
     /// Terms and quoted phrases the query was cut to: the server's bound on one
     /// parsed query.
     pub terms_max: Option<u64>,
-    /// Units the ranking stopped at: the server's bound on one lexical ranking.
-    pub matches_max: Option<u64>,
-    /// The bound the read stopped at: the server's limit on both the candidates one
-    /// read ranks and the hits it returns.
-    pub results_max: Option<u64>,
     /// The files past `max_chunk` the request's `paths` reach.
     pub skipped: Option<u64>,
     /// The files held as text alone.

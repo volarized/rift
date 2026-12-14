@@ -164,7 +164,6 @@ mod tests {
         result.results = vec![hit; rows];
         result.pagination.page = page;
         result.pagination.pages = pages;
-        result.warnings = vec![ReadWarning::ResultsTruncated { results_max: 1000 }];
         result.view = Some(
             serde_json::from_value(serde_json::json!({
                 "id": "view.fixture",

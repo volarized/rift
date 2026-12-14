@@ -513,8 +513,7 @@ pub struct SearchParams {
     #[serde(default, skip_serializing_if = "SearchInclude::is_empty")]
     pub include: SearchInclude,
     /// Most hits to return in one page, at most 10,000; the server refuses a larger
-    /// `max_results` naming the field. The server's result bound caps the set itself, and an
-    /// answer whose set reached it warns `results_truncated`.
+    /// `max_results` naming the field. Pages divide the complete ordered match set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1_u64, max = PAGE_LIMIT_MAX))]
     pub max_results: Option<u64>,
@@ -710,7 +709,7 @@ pub enum SearchParamsTarget {
                     "target": "commit",
                     "commit": {
                         "revision": "9c1d4e7a2b8f03d5e6a1c4b7d9e2f0a3b5c8d1e4",
-                        "message": "Bound comparisons at 512 changed paths\n\nA comparison that reaches the bound answers from the paths that fit and warns change_truncated.\n",
+                        "message": "Page comparisons over every changed path\n\nA comparison keeps every changed path and pages the results.\n",
 
                         "author": {
                             "name": "Alice",

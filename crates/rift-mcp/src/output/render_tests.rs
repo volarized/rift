@@ -342,13 +342,13 @@ fn owner_search_page() -> SearchResult {
 }
 
 /// The second authored search example with the message body the owner's example shows, which
-/// quotes `change_truncated` in backticks where the authored message does not.
+/// quotes `results` in backticks where the authored message does not.
 fn owner_commit_answer() -> SearchResult {
     let mut answer = example::<SearchResult>(1);
     let SearchHitTarget::Commit { commit } = &mut answer.results[0].hit else {
         panic!("the second authored example is a commit hit");
     };
-    commit.message = "Bound comparisons at 512 changed paths\n\nA comparison that reaches the bound answers from the paths that fit and warns `change_truncated`.\n".to_owned();
+    commit.message = "Page comparisons over every changed path\n\nA comparison keeps every changed path and pages the `results`.\n".to_owned();
     answer
 }
 
@@ -380,9 +380,9 @@ fn the_owner_search_example_with_one_commit_hit() {
         &[
             "1 result",
             "\t9c1d4e7a | Alice <alice@example.com> | 2026-09-22 14:03 +02:00",
-            "\tBound comparisons at 512 changed paths",
+            "\tPage comparisons over every changed path",
             "",
-            "\tA comparison that reaches the bound answers from the paths that fit and warns `change_truncated`.",
+            "\tA comparison keeps every changed path and pages the `results`.",
             "",
             "\t2 paths:",
             "\t\tcrates/rift-protocol/src/search.rs",
@@ -416,9 +416,9 @@ fn the_authored_search_examples_render_as_the_layout_shows() {
         &[
             "1 result",
             "\t9c1d4e7a | Alice <alice@example.com> | 2026-09-22 14:03 +02:00",
-            "\tBound comparisons at 512 changed paths",
+            "\tPage comparisons over every changed path",
             "",
-            "\tA comparison that reaches the bound answers from the paths that fit and warns change_truncated.",
+            "\tA comparison keeps every changed path and pages the results.",
             "",
             "\t2 paths:",
             "\t\tcrates/rift-protocol/src/search.rs",

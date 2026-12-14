@@ -413,7 +413,6 @@ mod tests {
         )?;
         let bounds = crate::repository_generation::RepositoryLexicalBounds {
             unit_bytes_max: 65_536,
-            units_max: 100_000,
         };
         assert!(index.publish_repository_generation(
             "policy",
@@ -442,7 +441,7 @@ mod tests {
         let read = view
             .pin_revision(&index.tree_revision())?
             .expect("served generation");
-        let hits = read.search_history(&query, QueryPhase::Broad, None, 10)?;
+        let hits = read.search_history(&query, QueryPhase::Broad, None)?;
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|hit| hit.commit() == base));
         let beacon = hits
@@ -490,7 +489,6 @@ mod tests {
         let visibility = SourceVisibility::default();
         let bounds = crate::repository_generation::RepositoryLexicalBounds {
             unit_bytes_max: 65_536,
-            units_max: 100_000,
         };
         let sync = || -> Result<WorkspaceIndex, Box<dyn std::error::Error>> {
             let index = WorkspaceIndex::build(
@@ -542,7 +540,6 @@ mod tests {
             &ParsedQuery::parse("departed_beacon")?,
             QueryPhase::Precise,
             None,
-            10,
         )?;
         let removed = hits
             .iter()
@@ -636,7 +633,6 @@ mod tests {
         index.seed_repository_generations(&visibility, &view, &|| false)?;
         let bounds = crate::repository_generation::RepositoryLexicalBounds {
             unit_bytes_max: 65_536,
-            units_max: 100_000,
         };
         assert!(index.publish_repository_generation(
             "policy",
@@ -650,12 +646,8 @@ mod tests {
         let read = view
             .pin_revision(&index.tree_revision())?
             .expect("served generation");
-        let hits = read.search_history(
-            &ParsedQuery::parse("middle_era")?,
-            QueryPhase::Broad,
-            None,
-            10,
-        )?;
+        let hits =
+            read.search_history(&ParsedQuery::parse("middle_era")?, QueryPhase::Broad, None)?;
         let named = |suffix: &str| {
             hits.iter()
                 .find(|hit| hit.lexical().identity().as_str().ends_with(suffix))
@@ -665,12 +657,8 @@ mod tests {
         assert_eq!(named("/first_era"), Some(first));
         // Both older commits hold old.rs: the newer of them names it, whatever the order
         // the seeds wrote them in.
-        let hits = read.search_history(
-            &ParsedQuery::parse("shared_old")?,
-            QueryPhase::Broad,
-            None,
-            10,
-        )?;
+        let hits =
+            read.search_history(&ParsedQuery::parse("shared_old")?, QueryPhase::Broad, None)?;
         assert_eq!(
             hits.iter()
                 .find(|hit| hit.lexical().identity().as_str().ends_with("/shared_old"))
@@ -716,7 +704,6 @@ mod tests {
         )?;
         let bounds = crate::repository_generation::RepositoryLexicalBounds {
             unit_bytes_max: 65_536,
-            units_max: 100_000,
         };
         assert!(index.publish_repository_generation(
             "policy",
@@ -736,12 +723,8 @@ mod tests {
             .expect("served generation");
         // Only the first version matches. The reworded version still held the function
         // until the commit that removed it, so the last revision is the commit before.
-        let hits = read.search_history(
-            &ParsedQuery::parse("obsidian")?,
-            QueryPhase::Broad,
-            None,
-            10,
-        )?;
+        let hits =
+            read.search_history(&ParsedQuery::parse("obsidian")?, QueryPhase::Broad, None)?;
         let glow = hits
             .iter()
             .find(|hit| hit.declaration().name() == "lantern_glow")

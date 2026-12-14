@@ -442,18 +442,17 @@ pub enum FileRowAnswer {
     Dropped,
 }
 
-/// One phase's fused answer, and whether the bound cut it.
+/// One phase's full fused answer.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RankedCandidates {
     candidates: Vec<FusedCandidate>,
-    truncated_at: Option<usize>,
 }
 
 impl RankedCandidates {
     /// Projects one input's existing order without combining it with another input.
     ///
     /// Readers use this order to resolve candidate payloads before a combined search.
-    /// The input already carries its work bound. Its fields, file rows and identifier
+    /// Its fields, file rows and identifier
     /// comparisons survive projection; fusion assigns the final order and scores later.
     #[must_use]
     pub fn input(input: &RankingInput, phase: QueryPhase) -> Self {
@@ -472,10 +471,7 @@ impl RankedCandidates {
                 identifier_match: ranked.identifier_match,
             })
             .collect();
-        Self {
-            candidates,
-            truncated_at: None,
-        }
+        Self { candidates }
     }
 
     /// The empty answer.
@@ -483,7 +479,6 @@ impl RankedCandidates {
     pub const fn empty() -> Self {
         Self {
             candidates: Vec::new(),
-            truncated_at: None,
         }
     }
 
@@ -511,21 +506,14 @@ impl RankedCandidates {
         self.candidates.len()
     }
 
-    /// The bound the answer stopped at while more candidates existed, or
-    /// `None` when every candidate was kept.
-    #[must_use]
-    pub const fn truncated_at(&self) -> Option<usize> {
-        self.truncated_at
-    }
-
     /// Appends a later phase's answer after this one.
     ///
     /// An identity this answer already holds is dropped from `later`: the
     /// precise phase placed it, and a broad hit must never displace a precise
     /// one. Scores are derived again over the joined order, so a consumer
     /// reading scores alone sees the same sequence the order states.
-    pub fn append_phase(&mut self, later: Self, keep_max: usize) {
-        let held: Vec<&DocumentIdentity> = self
+    pub fn append_phase(&mut self, later: Self) {
+        let held: BTreeSet<&DocumentIdentity> = self
             .candidates
             .iter()
             .map(FusedCandidate::identity)
@@ -536,12 +524,6 @@ impl RankedCandidates {
             .filter(|candidate| !held.contains(&candidate.identity()))
             .collect();
         self.candidates.extend(fresh);
-        if self.candidates.len() > keep_max {
-            self.candidates.truncate(keep_max);
-            self.truncated_at = Some(keep_max);
-        } else if later.truncated_at.is_some() {
-            self.truncated_at = self.truncated_at.or(later.truncated_at);
-        }
         score_by_order(&mut self.candidates);
     }
 
@@ -553,15 +535,13 @@ impl RankedCandidates {
     /// file row when `file_rows` keeps it, then every later candidate in its own order. A
     /// declaration keeps the first place it reaches, so a pooled declaration the answer
     /// already held earlier stays there, and a later direct match of a pooled
-    /// declaration moves up to the pool's place. The joined answer is cut to `keep_max`,
-    /// and its scores are derived again over the joined order.
+    /// declaration moves up to the pool's place. Scores are derived again over the joined order.
     #[must_use]
     pub fn with_body_matches(
         self,
         body_matches: Vec<DocumentIdentity>,
         is_file_row: impl Fn(&FusedCandidate) -> bool,
         file_rows: FileRowAnswer,
-        keep_max: usize,
     ) -> Self {
         let mut placed: BTreeSet<DocumentIdentity> = BTreeSet::new();
         let mut candidates = Vec::with_capacity(self.candidates.len() + body_matches.len());
@@ -582,16 +562,8 @@ impl RankedCandidates {
                 candidates.push(candidate);
             }
         }
-        let mut truncated_at = self.truncated_at;
-        if candidates.len() > keep_max {
-            candidates.truncate(keep_max);
-            truncated_at = Some(keep_max);
-        }
         score_by_order(&mut candidates);
-        Self {
-            candidates,
-            truncated_at,
-        }
+        Self { candidates }
     }
 }
 
@@ -608,20 +580,18 @@ impl RankedCandidates {
 /// Current candidates precede every history candidate. Within each tier, exact
 /// original identifier spelling precedes normalized fallback. Within each
 /// group, descending fused value orders candidates, with identity ascending breaking
-/// ties. The answer is cut to `keep_max` after this ordering.
+/// ties. Every distinct identity is retained.
 ///
 /// No input at all, and inputs that all returned nothing, fuse to nothing
 /// rather than refusing.
 ///
 /// Work is one pass over each input's own slice plus one sort of the distinct
-/// identities those slices named, so the whole call is bounded by what the
-/// readers already bounded.
+/// identities those slices named.
 #[must_use]
 pub fn fuse(
     inputs: &[RankingInput],
     weights: RankingWeights,
     phase: QueryPhase,
-    keep_max: usize,
 ) -> RankedCandidates {
     let answering: Vec<&RankingInput> = inputs
         .iter()
@@ -665,13 +635,8 @@ pub fn fuse(
             .then_with(|| right.fused.total_cmp(&left.fused))
             .then_with(|| left.identity.cmp(&right.identity))
     });
-    let truncated_at = (candidates.len() > keep_max).then_some(keep_max);
-    candidates.truncate(keep_max);
     score_by_order(&mut candidates);
-    RankedCandidates {
-        candidates,
-        truncated_at,
-    }
+    RankedCandidates { candidates }
 }
 
 /// What one identity accumulated across the inputs that ranked it.
@@ -746,7 +711,7 @@ fn score_by_order(candidates: &mut [FusedCandidate]) {
 }
 
 /// Widens a bounded count into the floating-point domain a score is computed
-/// in. Every count here is already bounded by the caller's `keep_max`.
+/// in.
 #[expect(
     clippy::cast_precision_loss,
     reason = "every count here is a position the readers already bounded"
@@ -805,7 +770,7 @@ mod tests {
                 .map(FusedCandidate::ranked_identity)
                 .collect(),
         );
-        let ranked = fuse(&[restored], weights(), QueryPhase::Precise, 2);
+        let ranked = fuse(&[restored], weights(), QueryPhase::Precise);
         assert_eq!(identities(&ranked), ["alpha", "beta"]);
         assert_eq!(ranked.candidates()[0].file_range(), Some(&(4..16)));
     }
@@ -829,7 +794,6 @@ mod tests {
             &[RankingInput::new(RankingInputKind::Lexical, order)],
             weights(),
             QueryPhase::Broad,
-            100,
         )
     }
 
@@ -844,12 +808,10 @@ mod tests {
     fn test_body_matches_take_the_first_file_row_place() {
         let answer = lexical_answer(&["alpha", "file:a.rs", "beta", "file:b.rs", "gamma"]);
         let pooled = vec![identity("delta"), identity("gamma"), identity("alpha")];
-        let placed = answer.clone().with_body_matches(
-            pooled.clone(),
-            is_file_row,
-            FileRowAnswer::Dropped,
-            100,
-        );
+        let placed =
+            answer
+                .clone()
+                .with_body_matches(pooled.clone(), is_file_row, FileRowAnswer::Dropped);
         assert_eq!(identities(&placed), ["alpha", "delta", "gamma", "beta"]);
         let delta = &placed.candidates()[1];
         assert!(delta.fields().holds(SearchableField::FileContent));
@@ -866,36 +828,31 @@ mod tests {
             "{scores:?}"
         );
 
-        let kept = answer.with_body_matches(pooled, is_file_row, FileRowAnswer::Kept, 100);
+        let kept = answer.with_body_matches(pooled, is_file_row, FileRowAnswer::Kept);
         assert_eq!(
             identities(&kept),
             ["alpha", "delta", "gamma", "file:a.rs", "beta", "file:b.rs"]
         );
     }
 
-    /// An answer with no file row places nothing, and one past `keep_max` is cut and says
-    /// so.
+    /// An answer without file rows stays unchanged; every pooled declaration survives.
     #[test]
-    fn test_body_matches_without_a_file_row_place_nothing_and_the_bound_cuts() {
+    fn test_body_matches_keep_every_placed_declaration() {
         let answer = lexical_answer(&["alpha", "beta"]);
         let unchanged = answer.clone().with_body_matches(
             vec![identity("delta")],
             is_file_row,
             FileRowAnswer::Dropped,
-            100,
         );
         assert_eq!(identities(&unchanged), ["alpha", "beta"]);
-        assert_eq!(unchanged.truncated_at(), None);
 
         let answer = lexical_answer(&["file:a.rs", "alpha"]);
         let cut = answer.with_body_matches(
             vec![identity("delta"), identity("epsilon")],
             is_file_row,
             FileRowAnswer::Kept,
-            3,
         );
-        assert_eq!(identities(&cut), ["delta", "epsilon", "file:a.rs"]);
-        assert_eq!(cut.truncated_at(), Some(3));
+        assert_eq!(identities(&cut), ["delta", "epsilon", "file:a.rs", "alpha"]);
     }
 
     #[test]
@@ -943,7 +900,7 @@ mod tests {
         );
         let inputs = [history, current, identifier];
         let weights = RankingWeights::fixed(0.001, 0.001, 1.0);
-        let ranked = fuse(&inputs, weights, QueryPhase::Precise, 10);
+        let ranked = fuse(&inputs, weights, QueryPhase::Precise);
         assert_eq!(
             identities(&ranked),
             ["gamma", "zeta", "omega", "alpha", "beta"]
@@ -955,9 +912,6 @@ mod tests {
         for candidate in &ranked.candidates()[3..] {
             assert_eq!(candidate.presence(), Presence::History);
         }
-        let cut = fuse(&inputs, weights, QueryPhase::Precise, 3);
-        assert_eq!(identities(&cut), ["gamma", "zeta", "omega"]);
-        assert_eq!(cut.truncated_at(), Some(3));
     }
 
     #[test]
@@ -972,12 +926,12 @@ mod tests {
                 order(&["alpha", "zeta"], SearchableField::FileContent),
             ),
         ];
-        let expected = fuse(&inputs, weights(), QueryPhase::Precise, 10);
+        let expected = fuse(&inputs, weights(), QueryPhase::Precise);
         inputs.push(RankingInput::new(
             RankingInputKind::History,
             order(&["beta", "zeta"], SearchableField::Documentation),
         ));
-        assert_eq!(fuse(&inputs, weights(), QueryPhase::Precise, 10), expected);
+        assert_eq!(fuse(&inputs, weights(), QueryPhase::Precise), expected);
     }
 
     #[test]
@@ -993,9 +947,9 @@ mod tests {
             ),
         ];
         let weights = RankingWeights::fixed(0.2, 0.8, 1.0);
-        let expected = fuse(&inputs, weights, QueryPhase::Precise, 10);
+        let expected = fuse(&inputs, weights, QueryPhase::Precise);
         inputs.push(RankingInput::unanswered(RankingInputKind::History));
-        assert_eq!(fuse(&inputs, weights, QueryPhase::Precise, 10), expected);
+        assert_eq!(fuse(&inputs, weights, QueryPhase::Precise), expected);
     }
 
     #[test]
@@ -1010,7 +964,6 @@ mod tests {
                 &inputs,
                 RankingWeights::fixed(0.0, 0.5, 0.5),
                 QueryPhase::Precise,
-                10,
             );
             let candidate = &ranked.candidates()[0];
             assert_eq!(candidate.presence(), Presence::Current);
@@ -1069,7 +1022,7 @@ mod tests {
 
     #[test]
     fn test_no_input_fuses_to_nothing() {
-        assert!(fuse(&[], weights(), QueryPhase::Precise, 10).is_empty());
+        assert!(fuse(&[], weights(), QueryPhase::Precise).is_empty());
     }
 
     #[test]
@@ -1078,7 +1031,7 @@ mod tests {
             RankingInput::unanswered(RankingInputKind::Identifier),
             RankingInput::new(RankingInputKind::Lexical, Vec::new()),
         ];
-        assert!(fuse(&inputs, weights(), QueryPhase::Precise, 10).is_empty());
+        assert!(fuse(&inputs, weights(), QueryPhase::Precise).is_empty());
     }
 
     #[test]
@@ -1088,7 +1041,7 @@ mod tests {
             RankingInputKind::Lexical,
             order(&["only"], SearchableField::Name),
         )];
-        assert!(fuse(&inputs, held, QueryPhase::Precise, 10).is_empty());
+        assert!(fuse(&inputs, held, QueryPhase::Precise).is_empty());
     }
 
     #[test]
@@ -1103,7 +1056,7 @@ mod tests {
                 order(&["a"], SearchableField::QualifiedName),
             ),
         ];
-        let ranked = fuse(&inputs, weights(), QueryPhase::Precise, 10);
+        let ranked = fuse(&inputs, weights(), QueryPhase::Precise);
         assert_eq!(ranked.len(), 1);
         assert!(close(ranked.candidates()[0].score(), 1.0));
     }
@@ -1120,7 +1073,7 @@ mod tests {
                 order(&["a"], SearchableField::Documentation),
             ),
         ];
-        let ranked = fuse(&inputs, weights(), QueryPhase::Precise, 10);
+        let ranked = fuse(&inputs, weights(), QueryPhase::Precise);
         let candidate = &ranked.candidates()[0];
         assert_eq!(
             candidate.inputs(),
@@ -1141,7 +1094,6 @@ mod tests {
             std::slice::from_ref(&identifier),
             weights(),
             QueryPhase::Precise,
-            10,
         );
         let with_empty = fuse(
             &[
@@ -1150,7 +1102,6 @@ mod tests {
             ],
             weights(),
             QueryPhase::Precise,
-            10,
         );
         assert_eq!(identities(&without), ["a", "b", "c"]);
         assert_eq!(without.candidates(), with_empty.candidates());
@@ -1171,18 +1122,14 @@ mod tests {
             std::slice::from_ref(&identifier),
             weights,
             QueryPhase::Precise,
-            10,
         );
-        let answered = fuse(&[identifier, lexical], weights, QueryPhase::Precise, 10);
+        let answered = fuse(&[identifier, lexical], weights, QueryPhase::Precise);
         assert_eq!(identities(&without), ["a", "b", "c"]);
         assert_eq!(identities(&answered), ["c", "b", "a"]);
     }
 
     #[test]
-    fn test_a_later_phase_that_was_cut_says_so_even_when_the_join_fits() {
-        // The joined answer is inside `keep_max`, so the join cut nothing. What
-        // the broad phase cut is still gone, and a caller that reads only the
-        // joined answer would otherwise never learn it.
+    fn test_a_later_phase_keeps_every_identity() {
         let mut precise = fuse(
             &[RankingInput::new(
                 RankingInputKind::Lexical,
@@ -1190,9 +1137,7 @@ mod tests {
             )],
             weights(),
             QueryPhase::Precise,
-            10,
         );
-        assert!(precise.truncated_at().is_none());
         let later = fuse(
             &[RankingInput::new(
                 RankingInputKind::Lexical,
@@ -1200,16 +1145,9 @@ mod tests {
             )],
             weights(),
             QueryPhase::Broad,
-            1,
         );
-        assert_eq!(later.truncated_at(), Some(1));
-        precise.append_phase(later, 10);
-        assert_eq!(identities(&precise), ["a", "b"]);
-        assert_eq!(
-            precise.truncated_at(),
-            Some(1),
-            "what the broad phase cut is still cut"
-        );
+        precise.append_phase(later);
+        assert_eq!(identities(&precise), ["a", "b", "c", "d"]);
     }
 
     #[test]
@@ -1225,7 +1163,6 @@ mod tests {
             )],
             weights(),
             QueryPhase::Precise,
-            10,
         );
         let distinct = fuse(
             &[RankingInput::new(
@@ -1234,7 +1171,6 @@ mod tests {
             )],
             weights(),
             QueryPhase::Precise,
-            10,
         );
         assert_eq!(identities(&repeated), ["a", "b"]);
         assert!(close(
@@ -1252,7 +1188,7 @@ mod tests {
                 RankedIdentity::new(identity("a"), FieldSet::of(SearchableField::Name)),
             ],
         )];
-        let ranked = fuse(&inputs, weights(), QueryPhase::Precise, 10);
+        let ranked = fuse(&inputs, weights(), QueryPhase::Precise);
         assert_eq!(identities(&ranked), ["b", "a"]);
         let tied = [
             RankingInput::new(
@@ -1265,7 +1201,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            identities(&fuse(&tied, weights(), QueryPhase::Precise, 10)),
+            identities(&fuse(&tied, weights(), QueryPhase::Precise)),
             ["a", "b"]
         );
     }
@@ -1287,12 +1223,11 @@ mod tests {
         );
         let weights = RankingWeights::fixed(0.1, 0.9, 0.0);
         let ranked = fuse(
-            &[identifier.into_input(10), lexical],
+            &[identifier.into_input(), lexical],
             weights,
             QueryPhase::Precise,
-            1,
         );
-        assert_eq!(identities(&ranked), ["searchHit"]);
+        assert_eq!(identities(&ranked), ["searchHit", "SearchHit"]);
     }
 
     #[test]
@@ -1311,13 +1246,8 @@ mod tests {
             order(&["SearchHit", "searchHit"], SearchableField::Name),
         );
         let weights = RankingWeights::fixed(0.0, 1.0, 0.0);
-        let expected = fuse(
-            std::slice::from_ref(&lexical),
-            weights,
-            QueryPhase::Precise,
-            10,
-        );
-        let actual = fuse(&[identifier, lexical], weights, QueryPhase::Precise, 10);
+        let expected = fuse(std::slice::from_ref(&lexical), weights, QueryPhase::Precise);
+        let actual = fuse(&[identifier, lexical], weights, QueryPhase::Precise);
         assert_eq!(actual, expected);
     }
 
@@ -1331,7 +1261,7 @@ mod tests {
                 RankedIdentity::new(identity("a"), FieldSet::of(SearchableField::FileContent)),
             ],
         );
-        let ranked = fuse(&[repeated], weights(), QueryPhase::Precise, 10);
+        let ranked = fuse(&[repeated], weights(), QueryPhase::Precise);
         assert_eq!(identities(&ranked), ["a", "b"]);
         assert!(
             ranked.candidates()[0]
@@ -1342,25 +1272,24 @@ mod tests {
     }
 
     #[test]
-    fn test_fusion_cuts_to_its_bound_and_reports_the_cut() {
+    fn test_fusion_keeps_every_ranked_identity() {
         let inputs = [RankingInput::new(
             RankingInputKind::Lexical,
             order(&["a", "b", "c"], SearchableField::Name),
         )];
-        let ranked = fuse(&inputs, weights(), QueryPhase::Precise, 2);
-        assert_eq!(identities(&ranked), ["a", "b"]);
-        assert_eq!(ranked.truncated_at(), Some(2));
+        let ranked = fuse(&inputs, weights(), QueryPhase::Precise);
+        assert_eq!(identities(&ranked), ["a", "b", "c"]);
     }
 
     #[test]
-    fn test_an_answer_within_its_bound_reports_no_cut() {
+    fn test_fusion_keeps_the_exact_input() {
         let inputs = [RankingInput::new(
             RankingInputKind::Lexical,
             order(&["a", "b"], SearchableField::Name),
         )];
         assert_eq!(
-            fuse(&inputs, weights(), QueryPhase::Precise, 2).truncated_at(),
-            None
+            identities(&fuse(&inputs, weights(), QueryPhase::Precise)),
+            ["a", "b"]
         );
     }
 
@@ -1370,7 +1299,7 @@ mod tests {
             RankingInputKind::Lexical,
             order(&["a", "b", "c"], SearchableField::Name),
         )];
-        let ranked = fuse(&inputs, weights(), QueryPhase::Precise, 10);
+        let ranked = fuse(&inputs, weights(), QueryPhase::Precise);
         let scores: Vec<f64> = ranked
             .candidates()
             .iter()
@@ -1389,7 +1318,6 @@ mod tests {
             )],
             weights(),
             QueryPhase::Precise,
-            10,
         );
         let broad = fuse(
             &[RankingInput::new(
@@ -1398,10 +1326,9 @@ mod tests {
             )],
             weights(),
             QueryPhase::Broad,
-            10,
         );
         let mut joined = precise;
-        joined.append_phase(broad, 10);
+        joined.append_phase(broad);
         assert_eq!(identities(&joined), ["a", "b", "c", "d"]);
         assert_eq!(joined.candidates()[0].phase(), QueryPhase::Precise);
         assert_eq!(joined.candidates()[2].phase(), QueryPhase::Broad);
@@ -1414,7 +1341,7 @@ mod tests {
     }
 
     #[test]
-    fn test_appending_a_phase_cuts_to_the_bound_and_reports_the_cut() {
+    fn test_appending_a_phase_keeps_every_new_identity() {
         let mut joined = fuse(
             &[RankingInput::new(
                 RankingInputKind::Lexical,
@@ -1422,22 +1349,16 @@ mod tests {
             )],
             weights(),
             QueryPhase::Precise,
-            10,
         );
-        joined.append_phase(
-            fuse(
-                &[RankingInput::new(
-                    RankingInputKind::Lexical,
-                    order(&["b", "c"], SearchableField::Name),
-                )],
-                weights(),
-                QueryPhase::Broad,
-                10,
-            ),
-            2,
-        );
-        assert_eq!(identities(&joined), ["a", "b"]);
-        assert_eq!(joined.truncated_at(), Some(2));
+        joined.append_phase(fuse(
+            &[RankingInput::new(
+                RankingInputKind::Lexical,
+                order(&["b", "c"], SearchableField::Name),
+            )],
+            weights(),
+            QueryPhase::Broad,
+        ));
+        assert_eq!(identities(&joined), ["a", "b", "c"]);
     }
 
     #[test]
@@ -1459,13 +1380,11 @@ mod tests {
             &[identifier.clone(), one_lexical.clone()],
             held,
             QueryPhase::Precise,
-            10,
         );
         let two_indexes = fuse(
             &[identifier, one_lexical, other_lexical],
             held,
             QueryPhase::Precise,
-            10,
         );
         assert_eq!(identities(&one_index), ["a", "b"]);
         assert_eq!(
@@ -1486,7 +1405,6 @@ mod tests {
             &inputs,
             RankingWeights::identifier_only(),
             QueryPhase::Precise,
-            10,
         );
         assert_eq!(identities(&ranked), ["a"]);
         assert!(close(ranked.candidates()[0].score(), 1.0));
@@ -1497,7 +1415,6 @@ mod tests {
         let empty = RankedCandidates::empty();
         assert!(empty.is_empty());
         assert_eq!(empty.len(), 0);
-        assert_eq!(empty.truncated_at(), None);
         assert!(empty.into_candidates().is_empty());
     }
 

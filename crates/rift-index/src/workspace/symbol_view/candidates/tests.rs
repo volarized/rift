@@ -304,7 +304,7 @@ fn resolved_typescript_declarations_group_with_javascript_implementation() {
         &rift_core::TextFileInclusion::default(),
     )
     .expect("index");
-    let matched = index.symbols("open", 1).expect("declaration")[0];
+    let matched = index.symbols("open").expect("declaration")[0];
     let assembled = index.assembled_symbol(matched).expect("symbol");
     let owner = assembled.identity().expect("owner");
     let address = rift_analysis::PackageAnalyzer::symbol_address(

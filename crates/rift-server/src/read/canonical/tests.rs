@@ -41,10 +41,7 @@ fn fixture(
         .expect("captured index"),
     );
     let id = if metadata {
-        let matched = reads
-            .index
-            .symbols("open", 1)
-            .expect("physical declaration")[0];
+        let matched = reads.index.symbols("open").expect("physical declaration")[0];
         rift_protocol::read::SymbolFqdn::parse(
             reads
                 .index

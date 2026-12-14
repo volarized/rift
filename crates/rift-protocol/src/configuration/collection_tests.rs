@@ -1,28 +1,14 @@
 use super::{
     ByteSize, ConfigurationViolation, LEXICAL_CONTENT_BYTES_DEFAULT, LEXICAL_CONTENT_BYTES_MAX,
     LEXICAL_CONTENT_BYTES_MIN, LEXICAL_DOCUMENTATION_BYTES_DEFAULT,
-    LEXICAL_DOCUMENTATION_BYTES_MAX, LEXICAL_DOCUMENTATION_BYTES_MIN, LEXICAL_MATCHES_DEFAULT,
-    LEXICAL_MATCHES_MAX, LEXICAL_MATCHES_MIN, SEARCH_RESULTS_DEFAULT, SEARCH_RESULTS_MAX,
-    SEARCH_RESULTS_MIN, WorkspaceConfiguration,
+    LEXICAL_DOCUMENTATION_BYTES_MAX, LEXICAL_DOCUMENTATION_BYTES_MIN, WorkspaceConfiguration,
 };
 
 type Setter = fn(&mut WorkspaceConfiguration, u64);
 
 #[test]
 fn test_collection_bounds_accept_edges_and_refuse_outside() {
-    let cases: [(&str, Setter, u64, u64); 4] = [
-        (
-            "search.results",
-            |configuration, value| configuration.search.results = value,
-            SEARCH_RESULTS_MIN,
-            SEARCH_RESULTS_MAX,
-        ),
-        (
-            "search.lexical.max_matches",
-            |configuration, value| configuration.search.lexical.max_matches = value,
-            LEXICAL_MATCHES_MIN,
-            LEXICAL_MATCHES_MAX,
-        ),
+    let cases: [(&str, Setter, u64, u64); 2] = [
         (
             "search.lexical.max_content",
             |configuration, value| {
@@ -64,14 +50,7 @@ fn test_collection_bounds_accept_edges_and_refuse_outside() {
 fn test_collection_schema_ranges_match_runtime_bounds() {
     let schema =
         serde_json::to_value(schemars::schema_for!(WorkspaceConfiguration)).expect("schema");
-    let search = &schema["$defs"]["SearchConfiguration"]["properties"];
     let lexical = &schema["$defs"]["LexicalSearchConfiguration"]["properties"];
-    assert_eq!(search["results"]["default"], SEARCH_RESULTS_DEFAULT);
-    assert_eq!(search["results"]["minimum"], SEARCH_RESULTS_MIN);
-    assert_eq!(search["results"]["maximum"], SEARCH_RESULTS_MAX);
-    assert_eq!(lexical["max_matches"]["default"], LEXICAL_MATCHES_DEFAULT);
-    assert_eq!(lexical["max_matches"]["minimum"], LEXICAL_MATCHES_MIN);
-    assert_eq!(lexical["max_matches"]["maximum"], LEXICAL_MATCHES_MAX);
     for (key, default, minimum, maximum) in [
         (
             "max_content",

@@ -11,8 +11,6 @@ use std::collections::BTreeMap;
 
 /// Most characters a public symbol name or declaration lookup name carries.
 pub const SYMBOL_NAME_CHARACTERS_MAX: usize = 4096;
-/// Most project declarations proposed when a lookup finds no match.
-pub const SYMBOL_ALTERNATIVES_MAX: usize = 3;
 
 /// The ASCII punctuation an identity's path keeps literal: the RFC 3986 path set less its
 /// alphanumerics, spelled in the order a regular-expression character class takes, with `-`
@@ -815,27 +813,6 @@ pub enum ReadWarning {
         #[schemars(length(max = 4096))]
         detail: String,
     },
-    /// The lookup found no declaration under its name, language, and scope.
-    /// `alternatives` names up to three project declarations, ordered by the smallest
-    /// case-insensitive Unicode Levenshtein distance to their short or qualified names.
-    /// Equal distances use qualified name, then project path order. Revision reads
-    /// use that revision's declarations. A `global` lookup carries no alternatives;
-    /// an `all` lookup proposes project declarations alone. If complete closest ranking
-    /// exceeds `search.symbol_alternatives_work`, alternatives are empty and `detail`
-    /// carries the registered failure's message, recovery action, and observed work.
-    SymbolNotFound {
-        /// The declaration name the caller requested.
-        #[schemars(length(min = 1, max = 4096))]
-        name: String,
-        /// Project declaration identities the caller can use to select another name.
-        #[schemars(length(max = 3))]
-        alternatives: Vec<SymbolFqdn>,
-        /// Why closest declarations could not be selected within the work bound.
-        /// Absent when every selected declaration was compared or scope is `global`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[schemars(length(max = 4096))]
-        detail: Option<String>,
-    },
     /// Documentation collection or excerpt output omitted part of a selected source.
     Documentation {
         /// Bounded source identity, stage, failure label, and omitted count.
@@ -878,22 +855,6 @@ pub enum ReadWarning {
         /// Terms and quoted phrases the query was cut to: the server's bound on one
         /// parsed query.
         terms_max: u64,
-    },
-    /// The lexical ranking stopped at `matches_max` units; hits past it never reached the
-    /// page, whatever `paths` selects. Narrow `query`.
-    LexicalRankingTruncated {
-        /// Units the ranking stopped at: the server's bound on one lexical ranking.
-        matches_max: u64,
-    },
-    /// The server reached `results_max`, its result bound, before ordering and paging:
-    /// what the bound cut never reaches any page, and `pages` counts only what fit.
-    /// The bound cuts the ranked candidates and the hit set alike. The warning means the
-    /// bound was reached; a set of exactly `results_max` hits carries it too. Narrow
-    /// `query` or `paths`.
-    ResultsTruncated {
-        /// The bound the read stopped at: the server's limit on both the candidates one
-        /// read ranks and the hits it returns.
-        results_max: u64,
     },
     /// A file answers nothing from its bytes. Either the index left the claimed file out -
     /// its bytes are not valid UTF-8, or, for a file the request names through
@@ -3166,15 +3127,6 @@ mod tests {
         assert_eq!(parsed, warning);
     }
 
-    #[test]
-    fn the_lexical_truncation_warning_round_trips_under_its_code_tag() {
-        let warning = ReadWarning::LexicalRankingTruncated { matches_max: 1_000 };
-        let wire = json!({ "code": "lexical_ranking_truncated", "matches_max": 1_000 });
-        assert_eq!(serde_json::to_value(&warning).expect("serialize"), wire);
-        let parsed: ReadWarning = serde_json::from_value(wire).expect("deserialize");
-        assert_eq!(parsed, warning);
-    }
-
     /// An empty kind list is omitted, so absence is the signal a caller reads.
     #[test]
     fn the_edge_coverage_warning_omits_an_empty_kind_list() {
@@ -3241,15 +3193,6 @@ mod tests {
     }
 
     #[test]
-    fn the_results_truncation_warning_round_trips_under_its_code_tag() {
-        let warning = ReadWarning::ResultsTruncated { results_max: 1_000 };
-        let wire = json!({ "code": "results_truncated", "results_max": 1_000 });
-        assert_eq!(serde_json::to_value(&warning).expect("serialize"), wire);
-        let parsed: ReadWarning = serde_json::from_value(wire).expect("deserialize");
-        assert_eq!(parsed, warning);
-    }
-
-    #[test]
     fn the_read_warning_schema_advertises_every_tier_warning() {
         let schema = serde_json::to_value(schema_for!(ReadWarning)).expect("warning schema");
         let arms = schema["oneOf"].as_array().cloned().unwrap_or_default();
@@ -3260,8 +3203,6 @@ mod tests {
         for code in [
             "stale_index",
             "query_narrowed",
-            "lexical_ranking_truncated",
-            "results_truncated",
             "source_unavailable",
             "large_file_skipped",
             "large_file_unparsed",
