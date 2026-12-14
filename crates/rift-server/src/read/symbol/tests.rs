@@ -86,46 +86,19 @@ fn singleton_contributions_match_the_full_declaration_directory() -> TestResult 
     std::fs::write(&path, source)?;
     let reads = build(directory.path())?;
     let id = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#known")?;
-    let key = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
-    let property = rift_protocol::identity::SymbolFqdn::parse(
-        "rift://symbol/local/~/typescript/@file/index.ts#recursive",
-    )?;
-    assert!(
-        reads
-            .index
-            .normalized_graph()
-            .records()
-            .iter()
-            .any(|record| {
-                record.identity() == Some(&property) && record.contributions().len() == 2
-            })
-    );
-    assert!(reads.index.exact_relative_singleton(&property).is_none());
-    let mut params = rift_protocol::read::SymbolSyntaxParams {
-        fqdn: rift_protocol::symbol_read::SymbolFqdns::one(id),
-        registry: None,
-        revision: None,
-        page: 1,
-        max_results: 1,
-    };
-    let direct = reads.symbol_syntax(&params)?;
-    assert!(reads.index.exact_relative_singleton(&key).is_some());
-    params.revision = Some(reads.served_revision()?);
-    assert_eq!(direct, reads.symbol_syntax(&params)?);
-    assert!(reads.index.exact_relative_singleton(&key).is_none());
+    let direct = crate::read::syntax_test::read(&reads, &id, 1, 1, None)?;
+    let pinned = crate::read::syntax_test::read(&reads, &id, 1, 1, Some(reads.served_revision()?))?;
+    assert_eq!(direct, pinned);
 
     std::fs::write(&path, source.replace("return 1", "return 2"))?;
     let cold = build(directory.path())?;
     let changes =
         rift_index::PathChanges::between(&reads.workspace_digests(), &cold.workspace_digests());
     let current = reads.rebuilt(&changes)?;
-    params.revision = None;
-    let fresh = current.symbol_syntax(&params)?;
+    let fresh = crate::read::syntax_test::read(&current, &id, 1, 1, None)?;
     assert_ne!(fresh, direct);
-    assert!(current.index.exact_relative_singleton(&key).is_some());
-    params.revision = Some(cold.served_revision()?);
-    assert_eq!(unrevised(&fresh), unrevised(&cold.symbol_syntax(&params)?));
-    assert!(cold.index.exact_relative_singleton(&key).is_none());
+    let rebuilt = crate::read::syntax_test::read(&cold, &id, 1, 1, Some(cold.served_revision()?))?;
+    assert_eq!(unrevised(&fresh), unrevised(&rebuilt));
     Ok(())
 }
 

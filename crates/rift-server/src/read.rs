@@ -23,8 +23,7 @@ use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
     Digest, ExactKind, Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
     SOURCE_WARNINGS_MAX, SearchScope, SourceLocationKind, SourceUnitId, Symbol, SymbolFqdn,
-    SymbolLookupHit, SymbolLookupParams, SymbolLookupResult, SymbolSyntaxPage, SymbolSyntaxParams,
-    TextRange, TreeRevision,
+    SymbolLookupHit, SymbolLookupParams, SymbolLookupResult, TextRange, TreeRevision,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
 use rift_syntax::{ByteRange, SyntaxProvider, registry};
@@ -32,12 +31,12 @@ use rift_syntax::{ByteRange, SyntaxProvider, registry};
 use crate::history::{StoredHistory, SymbolTimelines};
 
 mod canonical;
-mod contributions;
 mod source_bytes;
 mod symbol;
 pub use canonical::{
     InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, RetainedViewLimits,
 };
+pub use source_bytes::selected_source_syntax;
 pub use symbol::SymbolPresence;
 
 /// Inputs for one cancellable current-tree read-service build.
@@ -1552,60 +1551,6 @@ impl ReadService {
         self.index.chunked_text_files()
     }
 
-    /// Reads every declaration of one symbol with its source and syntax structure. A caller
-    /// reading several symbols reads each one on its own.
-    ///
-    /// # Errors
-    /// Returns [`RiftError`] for an invalid symbol or revision, a `page` or `max_results` outside
-    /// its bounds, an absent symbol, or a request naming more than one symbol.
-    pub fn symbol_syntax(
-        &self,
-        params: &SymbolSyntaxParams,
-    ) -> Result<SymbolSyntaxPage, RiftError> {
-        if params.registry.is_some() {
-            return errors::server::read_invalid()
-                .field("registry")
-                .violation("registry selects a package symbol")
-                .fail();
-        }
-        self.accept_revision(params.revision.as_ref())?;
-        let [id] = params.fqdn.as_slice() else {
-            return errors::server::read_invalid()
-                .field("fqdn")
-                .violation("one read names one symbol")
-                .fail();
-        };
-        accept_page(params.page)?;
-        let limit =
-            accepted_max_results(params.max_results, rift_protocol::read::SYNTAX_MAX_RESULTS)?;
-        let pagination = Pagination::new(params.page, params.max_results, 0);
-        let bounds = contributions::PageBounds {
-            contributions_max: limit,
-            source_bytes_max: rift_protocol::read::SOURCE_READ_BYTES_MAX,
-        };
-        let direct = if pagination.offset() == 0 && params.revision.is_none() {
-            contributions::direct_singleton_page(&self.index, id, bounds)?
-        } else {
-            None
-        };
-        let Some(page) = direct.map_or_else(
-            || contributions::symbol_page(self.index(), id, pagination.offset(), bounds),
-            |page| Ok(Some(page)),
-        )?
-        else {
-            return errors::server::read_symbol_not_found()
-                .fqdn(id.as_str())
-                .fail();
-        };
-        Ok(contributions_result(
-            page,
-            self.served_revision()?,
-            self.revisions.warnings(),
-            params.page,
-            params.max_results,
-        ))
-    }
-
     /// Finds declarations by name, with each hit's version-control timeline
     /// when the request asks for history. The project index answers `local` and
     /// `all`; package facts come from the global index, so a `global` lookup
@@ -1946,25 +1891,6 @@ pub(crate) fn page<T>(results: Vec<T>, page: u64, limit: usize) -> (Vec<T>, Pagi
 pub(crate) fn results_truncation_warning(results_max: usize) -> ReadWarning {
     ReadWarning::ResultsTruncated {
         results_max: u64::try_from(results_max).unwrap_or(u64::MAX),
-    }
-}
-
-/// The wire answer of one page, the revision it was read at, and the warnings the read
-/// carries.
-fn contributions_result(
-    page: contributions::ContributionsPage,
-    revision: Revision,
-    warnings: Vec<ReadWarning>,
-    requested_page: u64,
-    max_results: u64,
-) -> SymbolSyntaxPage {
-    SymbolSyntaxPage {
-        fqdn: page.symbol,
-        declarations: page.declarations,
-        pagination: Pagination::new(requested_page, max_results, page.total as u64),
-        revision,
-        origin: None,
-        warnings,
     }
 }
 
@@ -2439,8 +2365,8 @@ pub(crate) mod tests {
     use rift_protocol::configuration::{LanguageConfiguration, WorkspaceConfiguration};
     use rift_protocol::read::{
         Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
-        SOURCE_WARNINGS_MAX, SearchScope, SymbolFqdn, SymbolLookupParams, SymbolSyntaxParams,
-        SyntaxElement, SyntaxKind,
+        SOURCE_WARNINGS_MAX, SearchScope, SymbolFqdn, SymbolLookupParams, SyntaxElement,
+        SyntaxKind,
     };
     use serde_json::json;
     use tempfile::TempDir;
@@ -2930,8 +2856,7 @@ pub(crate) mod tests {
     ) -> TestResult<SyntaxElement> {
         let id = SymbolFqdn::parse(hit["symbol"]["fqdn"].as_str().ok_or("hit identity")?)
             .expect("canonical symbol FQDN");
-        service
-            .symbol_syntax(&SymbolSyntaxParams::of(id))?
+        super::syntax_test::read(service, &id, 1, 10, None)?
             .declarations
             .into_iter()
             .flat_map(|declaration| declaration.syntax)
@@ -3062,7 +2987,7 @@ pub(crate) mod tests {
 
         let matched = service.index().symbols("kept", 10)?[0];
         let id = super::symbol_fqdn(service.index(), matched)?.ok_or("kept identity")?;
-        let result = service.symbol_syntax(&SymbolSyntaxParams::of(id))?;
+        let result = super::syntax_test::read(&service, &id, 1, 10, None)?;
         assert_eq!(result.warnings, service.revisions.warnings());
         assert!(matches!(
             result.warnings.as_slice(),
@@ -3283,21 +3208,6 @@ pub(crate) mod tests {
             "a top-level declaration serves no container"
         );
         Ok(())
-    }
-
-    /// `projection` left `SymbolSyntaxParams`'s served fields; a request naming it is refused as an
-    /// unknown field, not accepted and silently ignored.
-    #[test]
-    fn contributions_rejects_projection_as_an_unknown_field() {
-        let result: Result<SymbolSyntaxParams, _> = serde_json::from_value(json!({
-            "path": "src/lib.rs",
-            "position": 0,
-            "projection": "rift://projection/my-feature-one"
-        }));
-        assert!(
-            result.is_err(),
-            "a withdrawn projection field must fail deserialization"
-        );
     }
 
     #[test]
@@ -4344,11 +4254,15 @@ pub(crate) mod tests {
                 syntax_element.parent,
             )
         };
-        let dim_before = before.symbol_syntax(&SymbolSyntaxParams::of(
-            SymbolFqdn::parse(&(local_identity("rust", &["beacon", "dim"])))
+        let dim_before = super::syntax_test::read(
+            &before,
+            &SymbolFqdn::parse(&(local_identity("rust", &["beacon", "dim"])))
                 .expect("canonical symbol FQDN"),
-        ))?;
-        let dim_after = after.symbol_syntax(&SymbolSyntaxParams::of(dim_before.fqdn.clone()))?;
+            1,
+            10,
+            None,
+        )?;
+        let dim_after = super::syntax_test::read(&after, &dim_before.fqdn, 1, 10, None)?;
         assert_eq!(dim_before.fqdn, dim_after.fqdn);
         assert_ne!(dim_before.revision, dim_after.revision);
         assert_eq!(
@@ -6089,3 +6003,9 @@ pub(crate) mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod syntax_test;
+
+#[cfg(test)]
+mod source_syntax_tests;

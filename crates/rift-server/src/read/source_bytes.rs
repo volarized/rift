@@ -2,7 +2,7 @@
 
 mod local;
 
-use rift_error::RiftError;
+use rift_error::{RiftError, errors};
 use rift_protocol::identity::{SourceAddress, SourceTarget};
 use rift_protocol::source_bytes::{
     ReadSourceParams, ReadSourceResult, SourceContent, SourceInclude, SourceRead,
@@ -59,6 +59,82 @@ impl ReadService {
             contents: vec![source_content(source.address().clone(), source.bytes())],
             syntax,
         }))
+    }
+
+    /// Reads selected candidate syntax once per file from the source state this snapshot
+    /// holds.
+    ///
+    /// # Errors
+    /// Refuses fileless sources, conflicting contexts, unavailable syntax, and source byte bounds.
+    pub fn selected_source_syntax(
+        &self,
+        sources: &[SourceAddress],
+        remaining: &mut u64,
+    ) -> Result<Vec<rift_protocol::contributions_read::ContributionDeclaration>, RiftError> {
+        let context = self.local_context()?;
+        let mut files = std::collections::BTreeMap::<
+            String,
+            (
+                SourceAddress,
+                rift_core::ProjectPath,
+                Vec<rift_protocol::read::SourceUnitSpan>,
+            ),
+        >::new();
+        for uri in sources {
+            context
+                .accept_source(uri)
+                .map_err(|_| source_syntax_unavailable())?;
+            let SourceTarget::Path(path) = uri.target() else {
+                return Err(source_syntax_unavailable());
+            };
+            let range = uri.range().ok_or_else(source_syntax_unavailable)?;
+            let relative = uri
+                .selector("submodule")
+                .map_or_else(|| path.clone(), |child| format!("{child}/{path}"));
+            let span = rift_protocol::read::SourceUnitSpan {
+                unit: rift_protocol::read::SourceUnitId::project(&relative),
+                range: range.clone(),
+            };
+            let mut file = SourceAddress::builder(uri.namespace(), uri.target().clone());
+            for key in ["submodule", "revision", "cached"] {
+                if let Some(value) = uri.selector(key) {
+                    file = file.selector(key, value);
+                }
+            }
+            let file = file.build()?;
+            files
+                .entry(file.to_string())
+                .or_insert((file, rift_core::ProjectPath::new(relative)?, Vec::new()))
+                .2
+                .push(span);
+        }
+        let mut declarations = Vec::new();
+        for (file, path, spans) in files.values() {
+            let Some(first) = spans.first() else { continue };
+            let range = spans.iter().fold(first.range.clone(), |mut range, span| {
+                range.start = range.start.min(span.range.start);
+                range.end = range.end.max(span.range.end);
+                range
+            });
+            let held = self
+                .index
+                .file(path)
+                .ok_or_else(source_syntax_unavailable)?;
+            let text = usize::try_from(range.start)
+                .ok()
+                .zip(usize::try_from(range.end).ok())
+                .and_then(|(start, end)| held.source().get(start..end))
+                .ok_or_else(source_syntax_unavailable)?;
+            let elements = self
+                .source_syntax(path, file, &range)?
+                .ok_or_else(source_syntax_unavailable)?;
+            for span in spans {
+                declarations.push(selected_source_syntax(
+                    span, &elements, &range, text, remaining,
+                )?);
+            }
+        }
+        Ok(declarations)
     }
 
     fn source_syntax(
@@ -120,6 +196,108 @@ fn source_content(uri: SourceAddress, bytes: &[u8]) -> SourceContent {
             blob: data_encoding::BASE64.encode(bytes),
         },
     }
+}
+
+fn source_syntax_unavailable() -> RiftError {
+    errors::server::read_unavailable()
+        .operation("source syntax")
+        .detail("the selected source has no readable syntax")
+        .error()
+}
+
+/// Projects one selected declaration from source bytes and their syntax metadata.
+///
+/// # Errors
+/// Refuses missing declaration roots, uncovered byte ranges and exhausted source bytes.
+pub fn selected_source_syntax(
+    span: &rift_protocol::read::SourceUnitSpan,
+    elements: &[rift_protocol::source_bytes::SourceSyntaxElement],
+    range: &rift_protocol::read::TextRange,
+    text: &str,
+    remaining: &mut u64,
+) -> Result<rift_protocol::contributions_read::ContributionDeclaration, RiftError> {
+    let held = elements
+        .iter()
+        .filter(|element| {
+            element
+                .contribution
+                .as_ref()
+                .is_some_and(|source| source.range() == Some(&span.range))
+        })
+        .collect::<Vec<_>>();
+    let root = held
+        .first()
+        .filter(|root| root.range == span.range)
+        .ok_or_else(source_syntax_unavailable)?;
+    let mut syntax = Vec::new();
+    let mut indexes = std::collections::BTreeMap::new();
+    for (index, element) in held.iter().enumerate() {
+        let start = element
+            .range
+            .start
+            .checked_sub(range.start)
+            .and_then(|offset| usize::try_from(offset).ok());
+        let end = element
+            .range
+            .end
+            .checked_sub(range.start)
+            .and_then(|offset| usize::try_from(offset).ok());
+        let Some(source) = start.zip(end).and_then(|(start, end)| text.get(start..end)) else {
+            return Err(source_syntax_unavailable());
+        };
+        let Some(left) = remaining.checked_sub(source.len() as u64) else {
+            return errors::server::read_unavailable()
+                .operation("sources")
+                .detail("syntax exceeds the source byte bound")
+                .fail();
+        };
+        *remaining = left;
+        let parent = element
+            .parent
+            .and_then(|parent| indexes.get(&parent).copied());
+        indexes.insert(element.index, index as u64);
+        syntax.push(rift_protocol::read::SyntaxElement {
+            contribution: Some(span.clone()),
+            index: index as u64,
+            unit: span.unit.clone(),
+            language: element.language.clone(),
+            kind: element.kind.clone(),
+            kinds: element.kinds.clone(),
+            range: element.range.clone(),
+            source: source.to_owned(),
+            regions: Vec::new(),
+            parent,
+            extensions: rift_protocol::read::Extensions::default(),
+        });
+    }
+    let start = usize::try_from(span.range.start - range.start).map_err(|_| {
+        errors::server::read_unavailable()
+            .operation("sources")
+            .detail("source range exceeds platform bounds")
+            .error()
+    })?;
+    let end = usize::try_from(span.range.end - range.start).map_err(|_| {
+        errors::server::read_unavailable()
+            .operation("sources")
+            .detail("source range exceeds platform bounds")
+            .error()
+    })?;
+    let source = text.get(start..end).ok_or_else(|| {
+        errors::server::read_unavailable()
+            .operation("sources")
+            .detail("source bytes do not cover the selected binding")
+            .error()
+    })?;
+    Ok(rift_protocol::contributions_read::ContributionDeclaration {
+        span: span.clone(),
+        kind: root.kind.clone(),
+        source: rift_protocol::read::SourceExcerpt {
+            span: span.clone(),
+            text: source.to_owned(),
+        },
+        regions: Vec::new(),
+        syntax,
+    })
 }
 
 #[cfg(test)]
