@@ -2399,7 +2399,7 @@ impl<'source> RustPreparation<'source> {
         let previous = previous.filter(|_| shared.is_empty());
         let selection =
             previous.and_then(|previous| previous.rust_carry_for(graph, files, namespace));
-        if let Some(used) = selection.filter(|&used| used <= work.used) {
+        if let Some(used) = selection {
             work.used = work.used.saturating_add(used);
             return Some(Self {
                 namespaces: OnceLock::new(),

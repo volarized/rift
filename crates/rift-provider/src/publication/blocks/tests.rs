@@ -7,6 +7,12 @@ use rift_core::{
 };
 use rift_protocol::read::{SourceKind, SourceLocation};
 
+fn identity() -> &'static rift_core::FileKey {
+    static IDENTITY: std::sync::OnceLock<rift_core::FileKey> = std::sync::OnceLock::new();
+    IDENTITY
+        .get_or_init(|| rift_core::FileKey::released("fixture".into(), "1".into(), "unit".into()))
+}
+
 fn provider() -> ProviderId {
     ProviderId::new("syntax").expect("provider")
 }
@@ -621,10 +627,21 @@ fn portable_unit_resolves_positive_ordinals_after_a_global_offset_change() {
     };
     let root = set(1, vec![rows(1)], None);
     let before = graph(&root, 1, None);
-    let held = before.syntax_unit(0..2, &unit("a.rs")).expect("whole unit");
+    let held = before
+        .syntax_unit(0..2, &unit("a.rs"), identity())
+        .expect("whole unit");
     let key = held.key().expect("normalized key");
     let receipt = held.receipt(&key).expect("live receipt");
     assert!(held.verify_receipt(&receipt).is_some());
+    let changed_identity =
+        rift_core::FileKey::released("fixture".into(), "2".into(), "unit".into());
+    assert!(
+        before
+            .syntax_unit(0..2, &unit("a.rs"), &changed_identity)
+            .expect("same structural position")
+            .verify(&key)
+            .is_none()
+    );
     let old = root.provider(&provider()).expect("prior syntax");
     let scope1 = scope(1);
     let moved = old
@@ -634,7 +651,7 @@ fn portable_unit_resolves_positive_ordinals_after_a_global_offset_change() {
     let next = set(2, vec![prefix, moved], Some((old, &[(0..2, 1)])));
     let after = graph(&next, 2, Some(&before));
     let current = after
-        .syntax_unit(1..3, &unit("a.rs"))
+        .syntax_unit(1..3, &unit("a.rs"), identity())
         .expect("new current ordinals");
     assert!(current.verify_receipt(&receipt).is_none());
     assert_eq!(current.carry(&receipt), Some(key.clone()));
@@ -666,16 +683,19 @@ fn portable_unit_resolves_positive_ordinals_after_a_global_offset_change() {
         assert_eq!(verified.local(&outside), None);
     }
     assert!(verified.positive(2).is_none());
-    assert!(after.syntax_unit(2..3, &unit("a.rs")).is_none());
-    assert!(after.syntax_unit(1..3, &unit("0.rs")).is_none());
+    assert!(after.syntax_unit(2..3, &unit("a.rs"), identity()).is_none());
+    assert!(after.syntax_unit(1..3, &unit("0.rs"), identity()).is_none());
 
     let cold = graph(&next, 2, None);
-    let cold_unit = cold.syntax_unit(1..3, &unit("a.rs")).expect("cold unit");
+    let cold_unit = cold
+        .syntax_unit(1..3, &unit("a.rs"), identity())
+        .expect("cold unit");
     assert_eq!(cold_unit.carry(&receipt), None);
-    assert_eq!(cold_unit.key(), Some(key.clone()));
+    let cold_key = cold_unit.key().expect("cold normalization key");
+    assert_ne!(cold_key, key);
     assert_eq!(
         cold_unit
-            .verify(&key)
+            .verify(&cold_key)
             .expect("cold verification")
             .positive(0),
         verified.positive(0)
@@ -683,10 +703,14 @@ fn portable_unit_resolves_positive_ordinals_after_a_global_offset_change() {
     let fork = set(1, vec![rows(1)], None);
     let independent = graph(&fork, 1, None);
     let wrong = independent
-        .syntax_unit(0..2, &unit("a.rs"))
+        .syntax_unit(0..2, &unit("a.rs"), identity())
         .expect("equal-revision fork")
-        .receipt(&key)
-        .expect("fork receipt");
+        .key()
+        .expect("fork key");
+    let fork_unit = independent
+        .syntax_unit(0..2, &unit("a.rs"), identity())
+        .expect("fork unit");
+    let wrong = fork_unit.receipt(&wrong).expect("fork receipt");
     assert!(held.verify_receipt(&wrong).is_none());
     assert_eq!(current.carry(&wrong), None);
 }
@@ -710,7 +734,7 @@ fn portable_unit_rejects_reordering_and_changed_physical_ranges() {
     };
     let old = build(["ab", "c"], 0);
     let key = old
-        .syntax_unit(0..2, &unit("u.rs"))
+        .syntax_unit(0..2, &unit("u.rs"), identity())
         .expect("old unit")
         .key()
         .expect("key");
@@ -720,7 +744,7 @@ fn portable_unit_rejects_reordering_and_changed_physical_ranges() {
         build(["ab", "c"], 1),
     ] {
         let rows = changed
-            .syntax_unit(0..2, &unit("u.rs"))
+            .syntax_unit(0..2, &unit("u.rs"), identity())
             .expect("updated unit");
         assert!(rows.verify(&key).is_none());
     }
@@ -774,7 +798,7 @@ fn portable_unit_rejects_another_sources_conflicting_claim() {
     );
     let before = graph(&root, 1, None);
     let old = before
-        .syntax_unit(0..1, &unit("u.rs"))
+        .syntax_unit(0..1, &unit("u.rs"), identity())
         .expect("observed unit");
     let key = old.key().expect("old key");
     assert!(
@@ -794,7 +818,7 @@ fn portable_unit_rejects_another_sources_conflicting_claim() {
     );
     let after = graph(&next, 2, Some(&before));
     let now = after
-        .syntax_unit(0..1, &unit("u.rs"))
+        .syntax_unit(0..1, &unit("u.rs"), identity())
         .expect("same physical unit");
     assert!(
         now.carry(&old.receipt(&key).expect("old receipt"))

@@ -121,7 +121,11 @@ impl<'index, 'source> Units<'index, 'source> {
         }
         slot.get_or_init(|| {
             let range = file.document.captured?.range(self.graph)?;
-            let view = self.graph.syntax_unit(range.clone(), unit)?;
+            let view = self.graph.syntax_unit(
+                range.clone(),
+                unit,
+                file.document.facts.source_identity()?,
+            )?;
             let previous = self.previous.and_then(|prior| prior.unit_stamp(unit));
             let observed = previous
                 .and_then(|prior| view.carry(&prior.receipt))
@@ -214,7 +218,7 @@ impl UnitClaim {
         if stamp.key != self.key {
             return None;
         }
-        let view = graph.syntax_unit(stamp.range.clone(), self.unit())?;
+        let view = graph.syntax_unit(stamp.range.clone(), self.unit(), stamp.key.identity())?;
         let checked = view
             .verify_receipt(&stamp.receipt)
             .or_else(|| view.verify(&self.key))?;
@@ -283,9 +287,14 @@ mod tests {
             .expect("syntax publication")
             .contributions()
             .len();
+        let identity = rift_core::FileKey::released("fixture".into(), "1".into(), path.to_string());
         let key = Arc::new(
             graph
-                .syntax_unit(0..rows, &SourceUnitId::for_project(&path).expect("unit"))
+                .syntax_unit(
+                    0..rows,
+                    &SourceUnitId::for_project(&path).expect("unit"),
+                    &identity,
+                )
                 .expect("whole source")
                 .key()
                 .expect("unit key"),
