@@ -31,7 +31,7 @@ public final class JvmCollector {
         @SerializedName("unresolved") UNRESOLVED
     }
 
-    record Anchor(String unit, java.util.List<Integer> identity, Facts.Range range) {}
+    record Anchor(String unit, com.google.gson.JsonObject identity, Facts.Range range) {}
     record Observation(String id, Facts.Range occurrence, Facts.Range enclosing, Anchor target,
         Evidence evidence) {}
     record Batch(Coverage coverage, List<Observation> observations, com.google.gson.JsonObject bindings) {}

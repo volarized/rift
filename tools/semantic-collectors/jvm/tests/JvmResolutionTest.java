@@ -69,17 +69,16 @@ public final class JvmResolutionTest {
         var captureSources = paths.stream().map(path -> Map.of("unit", unit(path), "path", path.toString(),
             "filename", path.getFileName().toString())).toList();
         Path captureManifest = capture.resolve("sources.json");
-        Files.writeString(captureManifest, CollectorProtocol.JSON.toJson(Map.of("producer", "jvm.compiler", "revision", "a".repeat(64),
-            "context", "b".repeat(64), "category", "calls", "sources", captureSources)));
+        Files.writeString(captureManifest, CollectorProtocol.JSON.toJson(Map.of("producer", "jvm.compiler", "revision", 1,
+            "context", Map.of("build", "fixture"), "category", "calls", "sources", captureSources)));
         var captured = new ProcessBuilder(java.util.Objects.requireNonNull(System.getenv("RIFT_COLLECT")), "static",
             captureManifest.toString(), capture.resolve("syntax.sqlite").toString()).redirectError(ProcessBuilder.Redirect.INHERIT).start();
         String captureOutput = new String(captured.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         require(captured.waitFor(30, TimeUnit.SECONDS) && captured.exitValue() == 0, "host captures source identities");
-        var identities = new java.util.HashMap<String, List<Integer>>();
+        var identities = new java.util.HashMap<String, com.google.gson.JsonObject>();
         for (String line : captureOutput.lines().toList()) {
             var row = CollectorProtocol.JSON.fromJson(line, com.google.gson.JsonObject.class);
-            identities.put(row.get("unit").getAsString(), row.getAsJsonArray("source_identity").asList().stream()
-                .map(com.google.gson.JsonElement::getAsInt).toList());
+            identities.put(row.get("unit").getAsString(), row.getAsJsonObject("source_identity"));
         }
         var sources = new ArrayList<CollectorProtocol.Source>();
         for (int index = 0; index < paths.size(); index++) {
@@ -122,7 +121,7 @@ public final class JvmResolutionTest {
                 admitted.add(Map.of("unit", unit(path), "path", path.toString(), "filename", path.getFileName().toString(), "selected", index == 0));
             }
             Path manifest = publication.resolve("sources.json");
-            Files.writeString(manifest, CollectorProtocol.JSON.toJson(Map.of("producer", "jvm.compiler", "revision", "a".repeat(64), "context", "b".repeat(64), "category", "calls", "sources", admitted)));
+            Files.writeString(manifest, CollectorProtocol.JSON.toJson(Map.of("producer", "jvm.compiler", "revision", 1, "context", Map.of("build", "fixture"), "category", "calls", "sources", admitted)));
             String body = CollectorProtocol.JSON.toJson(Map.of("jsonrpc", "2.0", "id", 1, "result", response));
             String host = "import sys; b=sys.argv[1].encode(); sys.stdout.buffer.write(('Content-Length: %d\\r\\n\\r\\n'%len(b)).encode()+b); sys.stdout.flush(); sys.stdin.buffer.read()";
             var replay = new ProcessBuilder(java.util.Objects.requireNonNull(System.getenv("RIFT_COLLECT"), "RIFT_COLLECT names the candidate publication binary"),

@@ -3,6 +3,7 @@
 import { once } from "node:events";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 const HEADER_BYTES_MAX = 4 << 10;
 const PROGRAM_OPTIONS = {
@@ -50,7 +51,7 @@ export function collect(ts, request, admitted) {
   }
   const { filename, text, unit, identity } = request.source;
   const source = admitted?.source ?? ts.createSourceFile(filename, text, ts.ScriptTarget.ES2022, true);
-  if (source.fileName !== filename || admitted && (!Array.isArray(admitted.identity) || admitted.identity.length !== identity.length || admitted.identity.some((value, index) => value !== identity[index]))) {
+  if (source.fileName !== filename || admitted && (!admitted.identity || !isDeepStrictEqual(admitted.identity, identity))) {
     throw new Error("AST does not describe the admitted source");
   }
   if (!Array.isArray(source.parseDiagnostics) || source.parseDiagnostics.length) {

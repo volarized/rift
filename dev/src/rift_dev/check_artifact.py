@@ -21,14 +21,14 @@ from rift_dev.rift_test_client import (
     Client,
     JsonObject,
     Server,
-    array_value,
+    candidate_sources,
     collector_line,
     gate_deadline,
-    object_value,
-    only_symbol,
     require,
     retain_collector,
     retained_directory,
+    source_range,
+    string_value,
     verify_version,
 )
 from rift_dev.trace import TEST_CASE_KEY, Collector, resource_attribute
@@ -76,36 +76,27 @@ def symbol_fqdn(hit: JsonObject) -> str:
     return iri(hit, "symbol")
 
 
-async def symbol_read(client: Client, hit: JsonObject) -> JsonObject:
+async def symbol_read(client: Client, hit: JsonObject) -> None:
     """Read the observed identity and retain its original declaration location."""
     identity = symbol_fqdn(hit)
-    answer = only_symbol(await client.call("symbols", {"fqdn": identity}))
+    answer = await client.call("symbols", {"fqdn": identity})
+    sources = candidate_sources(answer, identity)
+    require(len(sources) == 1, f"expected one candidate source: {answer}")
+    source = sources[0]
+    path, start, end = source_range(source)
     require(
-        object_value(answer.get("symbol"), "symbol").get("fqdn") == identity,
-        f"symbol FQDN changed: {answer}",
-    )
-    declarations = array_value(answer.get("declarations"), "symbol declarations")
-    require(len(declarations) == 1, f"expected one declaration: {answer}")
-    declaration = object_value(declarations[0], "declaration")
-    path = declaration.get("path")
-    require(isinstance(path, str), f"local declaration has no path: {answer}")
-    require(
-        isinstance(path, str) and project_source_unit(path) == iri(hit, "unit"),
+        project_source_unit(path) == iri(hit, "unit"),
         f"symbol declaration changed unit: {answer}",
     )
     require(
-        declaration.get("range")
-        == {"start": int(literal(hit, "start")), "end": int(literal(hit, "end"))},
+        start == int(literal(hit, "start")) and end == int(literal(hit, "end")),
         f"symbol declaration changed range: {answer}",
     )
-    source = object_value(declaration.get("source"), "declaration source")
     require(
-        source.get("span")
-        == {"unit": iri(hit, "unit"), "range": declaration.get("range")}
-        and source.get("text") == literal(hit, "source"),
+        await client.source(string_value(source.get("uri"), "source URI"))
+        == literal(hit, "source").encode(),
         f"symbol source disagrees with the selected declaration: {answer}",
     )
-    return declaration
 
 
 async def incoming_references(client: Client, seed: str) -> JsonObject:

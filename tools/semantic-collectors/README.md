@@ -6,11 +6,11 @@ The Python collector uses the standard library AST. It records explicit calls, i
 
 ## Run and rerun
 
-Build the collector runner with `cargo build --locked -p rift-collect`. Create a manifest with a stable producer ID and lowercase SHA-256 digests for its implementation and context. Use the implementation digest for the collector and adapter code. Use the context digest for engine and runtime versions, compiler options, and other inputs outside the admitted inventory. Change the corresponding digest when one of those inputs changes.
+Build the collector runner with `cargo build --locked -p rift-collect` and create a manifest with a stable producer ID, an integer `revision` and a JSON `context`. Increment the revision when collector or adapter code changes. Include engine and runtime versions, compiler options and external input identities in the context, identifying files by Git blob OID, stat record or package release and path.
 
 Run Python with `rift-collect collect sources.json checkpoints.sqlite -- python3 -B -S tools/semantic-collectors/python.py`.
 
-For JavaScript, use a JavaScript or TypeScript source and a distinct producer ID. Pass `node tools/semantic-collectors/javascript.mjs /path/to/typescript/lib/typescript.js` after `--`. Include the engine and runtime in the context digest.
+For JavaScript, use a JavaScript or TypeScript source and a distinct producer ID. Pass `node tools/semantic-collectors/javascript.mjs /path/to/typescript/lib/typescript.js` after `--`. Include the engine and runtime in the context.
 
 The manifest resolves `path` relative to its own directory. The collector uses `filename` to select parser behavior and `unit` to identify the source. Set `"selected": false` on a dependency that collectors can read without collecting its own batch.
 
@@ -64,9 +64,9 @@ and name each root module with `--root-module NAME`. Javac resolves readability 
 from that graph; module-path entries do not become classpath entries. For admitted source modules,
 pass `--module-source UNIT=MODULE` for each source and descriptor. Descriptors retain their
 module directory, so javac resolves each declaration within its selected module. The Kotlin
-compiler receives the same module path and root module selection. Include the JVM collector
-files in the implementation digest. Include the Gson JAR, JDK and Kotlin versions, classpath contents,
-supporting unit names and compiler options in the context digest.
+compiler receives the same module path and root module selection. Increment the producer revision
+when JVM collector code changes. Include Gson, JDK and Kotlin versions, classpath file identities,
+supporting unit names and compiler options in the context.
 
 For a trusted Gradle JVM build, add `--gradle-root /path/to/project` before `--`. The runner uses
 the project's wrapper or `gradle` on `PATH` and gives the context export three minutes. Set
