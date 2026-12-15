@@ -20,16 +20,7 @@
 //! REST contract for declaration search and symbol, edge, flow, and source reads, with namespace statistics.
 
 use serde::{Deserialize, Serialize};
-static REGEX_CHANGE_IDENTITY_FQDN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(rift_protocol::identity::SYMBOL_ADDRESS_PATTERN).expect("symbol address regex"));
-static REGEX_SYMBOL_FQDN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(rift_protocol::identity::SYMBOL_ADDRESS_PATTERN).expect("symbol address regex"));
 use validator::Validate;
-static REGEX_FLOW_SELECTION_FQDN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-{
-    regex::Regex::new(
-            "^rift://symbol/[a-z][a-z0-9._-]*(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*)?(?:#(?:[A-Za-z0-9._!$&'()*+,;=:@~/-]|%[0-9A-F]{2})*)?$",
-        )
-        .expect("invalid regex")
-});
 static REGEX_PACKAGE_SEARCH_REQUEST_VIEW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 {
     regex::Regex::new("^(?:[0-9a-f]{64}|[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+)$")
@@ -149,7 +140,6 @@ pub struct PackageIdentity {
 pub type SourceAddress = String;
 /// Readable Symbol assembled from normalized Contributions. Source structure comes from source
 /// reads, and relations to other symbols are edges.
-#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(default)]
 pub struct Symbol {
@@ -205,9 +195,8 @@ pub struct Symbol {
     #[default(Some(false))]
     pub document_local: Option<bool>,
 }
-/// Logical symbol address qualified by language, module and optional member path.
+/// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
 pub type SymbolAddress = String;
-/// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
 /// A language name and its optional dialect, joined by `:`. `sql` and `sql:postgresql` are two languages with two symbol spaces.
 pub type Language = String;
 /// A provider-local kind preserving the construct name used by that language implementation.
@@ -1731,39 +1720,25 @@ impl<'de> serde::Deserialize<'de> for HopDirection {
     }
 }
 /// One shared contribution comparison record.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct ContributionChange {
     /// The established effect of the comparison on one contribution.
     pub kind: ChangeKind,
     /// One contribution's Source address, binding and optional public symbol address.
-    #[validate(nested)]
     pub before: Option<ChangeIdentity>,
     /// One contribution's Source address, binding and optional public symbol address.
-    #[validate(nested)]
     pub after: Option<ChangeIdentity>,
 }
 /// The established effect of the comparison on one contribution.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
 pub enum ChangeKind {
     /// Bytes, binding or source path changed.
-    #[serde(rename = "modified")]
     #[default]
     Modified,
     /// This contribution was absent before.
-    #[serde(rename = "added")]
     Added,
     /// This contribution is absent after.
-    #[serde(rename = "removed")]
     Removed,
 }
 impl core::fmt::Display for ChangeKind {
@@ -1797,27 +1772,15 @@ impl<'de> serde::Deserialize<'de> for ChangeKind {
     }
 }
 /// One contribution's Source address, binding and optional public symbol address.
-#[serde_with::skip_serializing_none]
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    validator::Validate,
-    oas3_gen_support::Default
-)]
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct ChangeIdentity {
     /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-    #[validate(length(max = 8_192u64), regex(path = "REGEX_CHANGE_IDENTITY_FQDN"))]
     pub fqdn: Option<String>,
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    #[validate(length(max = 8_192u64))]
     pub source: String,
     pub binding: Option<std::collections::HashMap<String, String>>,
 }
-/// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
 pub struct SymbolBinding {
     /// Additional properties not defined in the schema.
@@ -1841,7 +1804,7 @@ pub struct SymbolBinding {
 #[serde(deny_unknown_fields, default)]
 pub struct SearchTraversal {
     /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-    #[validate(regex(path = "REGEX_SYMBOL_FQDN"))]
+    #[validate(regex(path = "REGEX_SEARCH_TRAVERSAL_SEED"))]
     pub seed: Option<String>,
     /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
     /// for edges leaving it.
@@ -1857,7 +1820,7 @@ pub struct SearchTraversal {
     #[default(Some(1u64))]
     pub depth: Option<u64>,
     /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-    #[validate(regex(path = "REGEX_SYMBOL_FQDN"))]
+    #[validate(regex(path = "REGEX_SEARCH_TRAVERSAL_SEED"))]
     pub to: Option<String>,
 }
 /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
@@ -1905,6 +1868,9 @@ impl<'de> serde::Deserialize<'de> for TraversalDirection {
 )]
 #[serde(deny_unknown_fields, default)]
 pub struct SymbolsParams {
+    /// Owners and optional states selected before a read groups or pages its results.
+    #[validate(nested)]
+    pub context: Option<ReadContext>,
     /// Public symbol address, or a bounded list of distinct addresses.
     pub fqdn: SymbolsParamsFqdn,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
@@ -1914,7 +1880,6 @@ pub struct SymbolsParams {
     )]
     pub revision: Option<String>,
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    #[validate(length(max = 8_192u64))]
     pub source: Option<String>,
     pub binding: Option<std::collections::HashMap<String, String>>,
     /// Metadata requested beside each source, including sources without bytes.
@@ -1927,9 +1892,46 @@ pub struct SymbolsParams {
     #[validate(range(min = 1, max = 10000))]
     #[default(Some(10u64))]
     pub max_results: Option<u64>,
-    /// Owners and optional states selected before a read groups or pages its results.
-    #[validate(nested)]
-    pub context: Option<ReadContext>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
+pub enum KnownRegistry {
+    #[serde(rename = "crates.io")]
+    #[default]
+    CratesIo,
+    #[serde(rename = "npmjs.org")]
+    NpmjsOrg,
+    #[serde(rename = "pypi.org")]
+    PypiOrg,
+}
+impl core::fmt::Display for KnownRegistry {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::CratesIo => write!(f, "crates.io"),
+            Self::NpmjsOrg => write!(f, "npmjs.org"),
+            Self::PypiOrg => write!(f, "pypi.org"),
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for KnownRegistry {
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.to_ascii_lowercase().as_str() {
+            "crates.io" => Ok(KnownRegistry::CratesIo),
+            "npmjs.org" => Ok(KnownRegistry::NpmjsOrg),
+            "pypi.org" => Ok(KnownRegistry::PypiOrg),
+            _ => {
+                Err(
+                    serde::de::Error::unknown_variant(
+                        &s,
+                        &["crates.io", "npmjs.org", "pypi.org"],
+                    ),
+                )
+            }
+        }
+    }
 }
 /// Candidate results in the same order as the requested public addresses.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -2390,6 +2392,10 @@ impl DeclarationPositionResult {
 )]
 #[serde(deny_unknown_fields, default)]
 pub struct FlowsToolParams {
+    /// Owners and optional states selected before a read groups or pages its results.
+    #[validate(nested)]
+    pub context: Option<ReadContext>,
+    pub registry: Option<KnownRegistry>,
     /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
     pub from: Box<FlowEndpoint>,
     /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
@@ -2406,9 +2412,6 @@ pub struct FlowsToolParams {
     pub max_results: Option<u64>,
     /// Opaque continuation from the preceding page with the same endpoints and revision.
     pub cursor: Option<String>,
-    /// Owners and optional states selected before a read groups or pages its results.
-    #[validate(nested)]
-    pub context: Option<ReadContext>,
 }
 /// One flow endpoint: a symbol address, a source address, or a symbol with selectors.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
@@ -2445,10 +2448,9 @@ impl FlowEndpoint {
 #[serde(deny_unknown_fields)]
 pub struct FlowSelection {
     /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-    #[validate(length(max = 8_192u64), regex(path = "REGEX_FLOW_SELECTION_FQDN"))]
+    #[validate(length(min = 1u64), regex(path = "REGEX_SEARCH_TRAVERSAL_SEED"))]
     pub fqdn: String,
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    #[validate(length(max = 8_192u64))]
     pub source: Option<String>,
     pub binding: Option<std::collections::HashMap<String, String>>,
 }
@@ -2553,6 +2555,9 @@ pub struct CandidateFlowStep {
 )]
 #[serde(deny_unknown_fields, default)]
 pub struct EdgesParams {
+    /// Owners and optional states selected before a read groups or pages its results.
+    #[validate(nested)]
+    pub context: Option<ReadContext>,
     /// Public symbol address, or a bounded list of distinct addresses.
     pub fqdn: SymbolsParamsFqdn,
     /// One point on the history axis. `rift://revision/git/<commit>` names a complete git commit id, and `rift://revision/git/<reference>` a branch, tag, or `HEAD` with optional `~N` suffixes that the server resolves to a commit. `rift://revision/<authority>/<name>@<version>` names a package release, `rift://revision/stdlib/<runtime>@<version>` a runtime release, and `rift://revision/tree/<origin>.<serial>` one served working tree: `origin` names the index store in 16 lowercase hex characters, and `serial` moves on each publication that changes a file. An answer names a commit, a release, or a tree, never a reference.
@@ -2562,7 +2567,6 @@ pub struct EdgesParams {
     )]
     pub revision: Option<String>,
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    #[validate(length(max = 8_192u64))]
     pub source: Option<String>,
     pub binding: Option<std::collections::HashMap<String, String>>,
     /// Which edge direction a read follows from a symbol: `in` for edges arriving at it, `out`
@@ -2582,9 +2586,6 @@ pub struct EdgesParams {
     #[validate(range(min = 1, max = 10000))]
     #[default(Some(10u64))]
     pub max_results: Option<u64>,
-    /// Owners and optional states selected before a read groups or pages its results.
-    #[validate(nested)]
-    pub context: Option<ReadContext>,
 }
 /// Optional projections of an edge read. An omitted member is `false`.
 #[serde_with::skip_serializing_none]
@@ -2686,7 +2687,7 @@ pub type CapturedViewId = String;
 pub struct ReadWarning {
     #[default(Some("object_unavailable".to_string()))]
     pub code: Option<String>,
-    /// Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.
+    /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub unit: Option<String>,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
     /// from whatever its toolchain counts in at its own boundary, so two toolchains' column
@@ -2720,7 +2721,7 @@ pub struct ReadWarning {
     pub skipped: Option<u64>,
     /// The files held as text alone.
     pub files: Option<Vec<String>>,
-    /// Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.
+    /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
     pub symbol: Option<String>,
     /// Providers whose Contribution carries a differing value for at least one
     /// presentation field, sorted and deduplicated.
@@ -2735,12 +2736,6 @@ pub struct ReadWarning {
     /// The engines the walk took unconfirmed, by accepted process key, sorted. Inline
     /// processes use the exact language identity segment.
     pub processes: Option<Vec<String>>,
-    /// Commits the history store holds of the ones its latest fill selects.
-    pub analyzed: Option<u64>,
-    /// Commits the history store's latest fill selects.
-    pub total: Option<u64>,
-    /// Changed paths the comparison stopped at, equal to the bound it reached.
-    pub paths_max: Option<u64>,
     /// Bounded classes a global API failure can carry in a read warning.
     pub failure_class: Option<GlobalFailureClass>,
     /// Stable conditions a global package page can report while returning valid items.
@@ -2762,19 +2757,17 @@ pub struct ReadWarning {
     pub resolver: Option<String>,
 }
 /// Frameworks whose syntax depends on package or component context.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, oas3_gen_support::Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, oas3_gen_support::Default)]
 pub enum SyntaxFramework {
     /// Angular templates owned by an imported `Component` decorator.
+    #[serde(rename = "angular")]
     #[default]
     Angular,
-    /// Tailwind directives and classes under a known major version.
-    Tailwind,
 }
 impl core::fmt::Display for SyntaxFramework {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Angular => write!(f, "angular"),
-            Self::Tailwind => write!(f, "tailwind"),
         }
     }
 }
@@ -2786,8 +2779,7 @@ impl<'de> serde::Deserialize<'de> for SyntaxFramework {
         let s = String::deserialize(deserializer)?;
         match s.to_ascii_lowercase().as_str() {
             "angular" => Ok(SyntaxFramework::Angular),
-            "tailwind" => Ok(SyntaxFramework::Tailwind),
-            _ => Err(serde::de::Error::unknown_variant(&s, &["angular", "tailwind"])),
+            _ => Err(serde::de::Error::unknown_variant(&s, &["angular"])),
         }
     }
 }
