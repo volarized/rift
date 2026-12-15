@@ -1,7 +1,7 @@
 use rift_protocol::index::PackagePublication;
 use serde_json::{Value, json};
 
-use super::{decode_package_publication, encode_package_publication, record_digest};
+use super::{decode_package_publication, encode_package_publication};
 
 const UNIT: &str = "rift://source?namespace=pypi&package=demo&path=demo/__init__.py";
 const OTHER_UNIT: &str = "rift://source?namespace=pypi&package=demo&path=demo/other.py";
@@ -13,20 +13,6 @@ const OTHER: &str = "rift://symbol/python/other#helper";
 const EXTERNAL: &str = "rift://symbol/python/builtins#len";
 const SOURCE: &str = "def leaf():\n    return len(())\n";
 const OTHER_SOURCE: &str = "def helper():\n    return 0\n";
-
-fn captured_key(source: &str) -> [u8; 32] {
-    use rift_protocol::file_identity::{FileIdentity, FileStat};
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "rift-record-capture-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::write(&path, source).expect("fixture bytes");
-    let stat = FileStat::of(&std::fs::metadata(&path).expect("fixture stat"));
-    std::fs::remove_file(path).expect("remove fixture");
-    *crate::FileDigest::of_identity(FileIdentity::Stat(stat)).as_bytes()
-}
 
 fn publication() -> PackagePublication {
     let owner = json!({
@@ -45,18 +31,17 @@ fn publication() -> PackagePublication {
             "range": {"start": 0, "end": source.len()},
             "line": 1, "signature_indices": [], "type_indices": [],
             "documentation_indices": [], "source": source, "public": true,
-            "source_complete": true, "digest": "00000000"
+            "source_complete": true
         })
     };
     let call = SOURCE.find("len").expect("call occurrence");
-    let mut publication = serde_json::from_value(json!({
-        "analyzer_revision": "00000000", "namespace": owner, "source_digest": "00000000",
+    serde_json::from_value(json!({
+        "analyzer_revision": "0000000000000000.0", "namespace": owner,
         "revision": "rift://revision/pypi/demo@1.0.0",
         "units": [{
             "unit": UNIT, "path": "demo/__init__.py", "language": "python",
-            "content_digest": "00000000", "file_digest": captured_key(SOURCE),
             "source": SOURCE, "source_complete": true,
-            "digest": "00000000"
+
         }],
         "objects": [
             {"fqdn": MODULE, "name": "demo", "language": "python", "kind": "module",
@@ -75,30 +60,16 @@ fn publication() -> PackagePublication {
         }],
         "documents": [{
             "identity": UNIT, "kind": "file", "unit": UNIT, "language": "python",
-            "namespace": owner, "content_digest": "00000000", "name": "__init__.py",
-            "file_content": SOURCE, "digest": "00000000"
+            "namespace": owner, "name": "__init__.py",
+            "file_content": SOURCE
         }],
         "documentation": {
-            "documentation_revision": "00000000", "selection_digest": "0".repeat(64),
+            "documentation_revision": "0000000000000000.0",
             "sources": [], "blocks": [], "links": [], "references": [],
             "unresolved_references": [], "warnings": []
         }
     }))
-    .expect("fixture publication");
-    refresh_digests(&mut publication);
-    publication
-}
-
-fn refresh_digests(publication: &mut PackagePublication) {
-    for unit in &mut publication.units {
-        unit.digest = record_digest(unit).expect("unit digest");
-    }
-    for declaration in &mut publication.declarations {
-        declaration.digest = record_digest(declaration).expect("declaration digest");
-    }
-    for document in &mut publication.documents {
-        document.digest = record_digest(document).expect("document digest");
-    }
+    .expect("fixture publication")
 }
 
 fn edge(to: &str, occurrence: Option<(&str, u64)>) -> rift_protocol::index::StoredEdge {
@@ -116,22 +87,15 @@ fn with_other_unit(publication: &mut PackagePublication) {
     publication.units.push(
         serde_json::from_value(json!({
             "unit": OTHER_UNIT, "path": "demo/other.py", "language": "python",
-            "content_digest": "00000000", "file_digest": captured_key(OTHER_SOURCE),
             "source": OTHER_SOURCE, "source_complete": true,
-            "digest": "00000000"
+
         }))
         .expect("second unit"),
     );
-    refresh_digests(publication);
 }
 
 fn compact(bytes: &str) -> Value {
     serde_json::from_str(bytes).expect("record form")
-}
-
-/// Seals a changed unit record again, so a reader meets the change rather than its digest.
-fn reseal(unit: &mut Value) {
-    unit["digest"] = json!(record_digest(unit).expect("unit digest").0);
 }
 
 fn refusal(frame: &Value) -> String {
@@ -263,7 +227,7 @@ fn package_records_preserve_explicit_cuts_and_unit_origin() {
     for declaration in &mut expected.declarations {
         declaration.origin.source_kind = rift_protocol::read::SourceKind::Generated;
     }
-    refresh_digests(&mut expected);
+
     let bytes = encode_package_publication(&expected).expect("write publication");
     let frame = compact(&bytes);
     let unit = &frame["records"]["units"][0];
@@ -298,7 +262,7 @@ fn package_records_preserve_a_foreign_or_custom_unit_identity() {
             .as_mut()
             .expect("source occurrence")
             .unit = rift_protocol::identity::SourceAddress::parse(id).expect("source address");
-        refresh_digests(&mut expected);
+
         let bytes = encode_package_publication(&expected).expect("write publication");
         assert_eq!(compact(&bytes)["records"]["units"][0]["unit"], id);
         assert_eq!(
@@ -325,7 +289,7 @@ fn package_records_keep_file_document_identities_under_one_unit() {
     expected
         .documents
         .sort_by(|left, right| (left.kind, &left.identity).cmp(&(right.kind, &right.identity)));
-    refresh_digests(&mut expected);
+
     let bytes = encode_package_publication(&expected).expect("write publication");
     let frame = compact(&bytes);
     let documents = frame["records"]["units"][0]["documents"]
@@ -358,18 +322,18 @@ fn package_records_check_header_counts_before_decoding_rows() {
 }
 
 #[test]
-fn package_records_refuse_modified_unit_content() {
-    let bytes = encode_package_publication(&publication()).expect("encode fixture");
-    let mut frame = compact(&bytes);
-    frame["records"]["units"][0]["source"] = json!(SOURCE.replace("len", "min"));
-    let modified = rift_protocol::canonical::canonical_json(&frame).expect("modified frame");
-    assert_eq!(modified.len(), bytes.len());
-    let refusal = decode_package_publication(modified.as_bytes())
-        .expect_err("digest differs")
-        .to_string();
-    assert!(
-        refusal.contains("publication record digest differs"),
-        "{refusal}"
+fn package_records_restore_source_from_the_addressed_unit() {
+    let mut expected = publication();
+    let changed = SOURCE.replace("len", "min");
+    expected.units[0].source.clone_from(&changed);
+    for declaration in &mut expected.declarations {
+        declaration.source.clone_from(&changed);
+    }
+    expected.documents[0].file_content = Some(changed);
+    let bytes = encode_package_publication(&expected).expect("encode addressed source");
+    assert_eq!(
+        decode_package_publication(bytes.as_bytes()).expect("restore source"),
+        expected
     );
 }
 
@@ -380,7 +344,7 @@ fn package_records_refuse_rows_their_unit_cannot_restore() {
     let changed = |change: fn(&mut Value)| {
         let mut frame = frame.clone();
         change(&mut frame["records"]["units"][0]);
-        reseal(&mut frame["records"]["units"][0]);
+
         refusal(&frame)
     };
 
@@ -411,7 +375,7 @@ fn package_records_refuse_rows_their_unit_cannot_restore() {
         .as_object_mut()
         .expect("unit")
         .remove("edges");
-    reseal(&mut moved["records"]["units"][0]);
+
     let moved = refusal(&moved);
     assert!(
         moved.contains("top-level edge has a source occurrence"),
@@ -466,8 +430,8 @@ fn package_records_keep_unit_bytes_across_release_only_changes() {
         }
     }
     next.occurrences[0].target_revision = Some(next.revision.clone());
-    refresh_digests(&mut next);
-    assert_ne!(original.declarations[0].digest, next.declarations[0].digest);
+
+    assert_ne!(original.declarations[0].origin, next.declarations[0].origin);
     let encode = |publication: &PackagePublication| {
         let bytes = encode_package_publication(publication).expect("encode fixture release");
         let decoded =

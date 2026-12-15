@@ -396,7 +396,6 @@ async fn a_row_recording_no_offset_selects_no_file() -> TestResult {
         DocumentIdentity::new("notes.ipynb#cell-1")?,
         DocumentLocation::Project(ProjectPath::new("notes.ipynb")?),
         DocumentKind::TextFile,
-        fields.digest(),
         fields,
     );
     index.replace_all(&[cell], "revision-1").await?;

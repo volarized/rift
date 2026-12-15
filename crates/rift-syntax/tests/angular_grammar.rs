@@ -5,6 +5,16 @@ use rift_syntax::{AngularSyntaxProvider, SyntaxLimits, SyntaxNames, SyntaxProvid
 
 #[test]
 fn angular_latest_grammar_rules_remain_available_and_restore() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::angular_latest_grammar_rules_remain_available_and_restore"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let cases = [
         ("<div [class.active]=\"active\"></div>", "class_binding"),
         ("<div [style.width.px]=\"width\"></div>", "style_unit"),
@@ -39,7 +49,7 @@ fn angular_latest_grammar_rules_remain_available_and_restore() {
         let source = SyntaxSource {
             path: &path,
             text,
-            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            identity: Some(&fixture_file_key_1),
         };
         let document = AngularSyntaxProvider::default()
             .analyze(source, SyntaxLimits::default())

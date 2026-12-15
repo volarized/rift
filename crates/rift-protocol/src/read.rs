@@ -121,14 +121,13 @@ pub use crate::diagnostic::{
     DiagnosticRelated, DiagnosticReliability, DiagnosticTag,
 };
 
-/// The first eight lowercase hex characters of a SHA-256. The full digest is computed and
-/// compared internally; only this short form ever reaches the wire.
+/// The origin and serial of the build that derived a publication.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 #[schemars(transparent)]
-pub struct Digest(
-    #[schemars(example = &"3f9a1c2e")]
-    #[schemars(regex(pattern = r"^[0-9a-f]{8}$"))]
+pub struct DerivationRevision(
+    #[schemars(example = &"4e1b6c1ab5d6ddbd.1")]
+    #[schemars(regex(pattern = r"^[0-9a-f]{16}\.(?:0|[1-9][0-9]{0,19})$"))]
     pub String,
 );
 
@@ -2159,7 +2158,7 @@ mod tests {
     use crate::dependencies::{PackageAvailability, PackageContextEntry, PackageSelector};
 
     use super::{
-        Digest, EdgeKind, GLOBAL_WARNING_DETAIL_CHARS_MAX, GlobalFailureClass,
+        DerivationRevision, EdgeKind, GLOBAL_WARNING_DETAIL_CHARS_MAX, GlobalFailureClass,
         GlobalPageWarningCode, LANGUAGE_IDENTITY_PATTERN, Language, PackageIdentity,
         REVISION_ID_BYTES_MAX, ReadWarning, RevisionId, RevisionIdViolation, SearchScope,
         SourceAddress, Symbol, SymbolAddress,
@@ -2635,17 +2634,20 @@ mod tests {
     }
 
     #[test]
-    fn digest_schema_pattern_is_eight_lowercase_hex_characters() {
-        let schema = serde_json::to_value(schema_for!(Digest)).expect("digest schema");
-        assert_eq!(schema["pattern"], json!(r"^[0-9a-f]{8}$"));
+    fn derivation_revision_schema_names_an_origin_and_serial() {
+        let schema = serde_json::to_value(schema_for!(DerivationRevision)).expect("digest schema");
+        assert_eq!(
+            schema["pattern"],
+            json!(r"^[0-9a-f]{16}\.(?:0|[1-9][0-9]{0,19})$")
+        );
     }
 
     #[test]
-    fn digest_round_trips_an_eight_character_wire_value() {
-        let digest = Digest("0123abcd".to_owned());
+    fn derivation_revision_round_trips_a_build_identity() {
+        let digest = DerivationRevision("0000000000000001.1".to_owned());
         let value = serde_json::to_value(&digest).expect("serialize");
-        assert_eq!(value, json!("0123abcd"));
-        let parsed: Digest = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(value, json!("0000000000000001.1"));
+        let parsed: DerivationRevision = serde_json::from_value(value).expect("deserialize");
         assert_eq!(parsed, digest);
     }
 

@@ -316,6 +316,16 @@ mod tests {
 
     #[test]
     fn missing_tokens_refuse_only_declarations_with_errors() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::missing_tokens_refuse_only_declarations_with_errors"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         for (extension, text, expected) in [
             (
                 "py",
@@ -348,7 +358,7 @@ mod tests {
             let source = SyntaxSource {
                 path: &path,
                 text,
-                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             };
             let provider = crate::registry::provider_for_extension(extension).expect("provider");
             let document = provider
@@ -374,6 +384,16 @@ mod tests {
 
     #[test]
     fn type_parameter_errors_keep_declarations_named_outside_them() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::type_parameter_errors_keep_declarations_named_outside_them"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         for (extension, text, expected) in [
             (
                 "ts",
@@ -406,7 +426,7 @@ mod tests {
             let source = SyntaxSource {
                 path: &path,
                 text,
-                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             };
             let provider = crate::registry::provider_for_extension(extension).expect("provider");
             let document = provider
@@ -433,6 +453,16 @@ mod tests {
 
     #[test]
     fn rust_generic_argument_and_where_clause_errors_keep_the_declaration() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::rust_generic_argument_and_where_clause_errors_keep_the_declaration"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         // #1099: neither part names the declaration whose header holds it.
         for (text, expected) in [
             ("pub type Hours = Ranged<-25, 25>;", &[][..]),
@@ -452,7 +482,7 @@ mod tests {
             let source = SyntaxSource {
                 path: &path,
                 text,
-                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             };
             let provider = crate::registry::provider_for_extension("rs").expect("provider");
             let document = provider
@@ -479,6 +509,16 @@ mod tests {
 
     #[test]
     fn value_body_errors_keep_the_declaration_they_initialize() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::value_body_errors_keep_the_declaration_they_initialize"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         for (extension, text, expected) in [
             // The missing member of the optional chain is inside the function body.
             (
@@ -519,7 +559,7 @@ mod tests {
             let source = SyntaxSource {
                 path: &path,
                 text,
-                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             };
             let provider = crate::registry::provider_for_extension(extension).expect("provider");
             let document = provider
@@ -547,12 +587,31 @@ mod tests {
 
     #[test]
     fn facts_keep_the_validation_answer_and_copies_validate_again() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::facts_keep_the_validation_answer_and_copies_validate_again"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+        let fixture_file_key_2 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::facts_keep_the_validation_answer_and_copies_validate_again"
+            )
+            .to_owned(),
+            "2".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = ProjectPath::new("main.py").expect("source path");
         let text = "def ok():\n    pass\ndef broken(: pass\n";
         let source = SyntaxSource {
             path: &path,
             text,
-            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            identity: Some(&fixture_file_key_1),
         };
         let provider = PythonSyntaxProvider::default();
         let facts = provider
@@ -576,7 +635,7 @@ mod tests {
         let other = SyntaxSource {
             path: &path,
             text: "",
-            identity: Some(rift_core::FileDigest::of("".as_bytes())),
+            identity: Some(&fixture_file_key_2),
         };
         assert_eq!(
             facts.invalid_declarations(other, SyntaxLimits::DEFAULT),
@@ -594,13 +653,23 @@ mod tests {
 
     #[test]
     fn facts_keep_the_macro_invocation_ranges_of_their_source() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::facts_keep_the_macro_invocation_ranges_of_their_source"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = ProjectPath::new("src/lib.rs").expect("source path");
         let text = "outer! { inner!(); }\nfn body() { let value = vec![format!(\"{}\", 1)]; }\n\
                     mod nested { item!(); }\n";
         let source = SyntaxSource {
             path: &path,
             text,
-            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            identity: Some(&fixture_file_key_1),
         };
         let facts = crate::RustSyntaxProvider::default()
             .analyze(source, SyntaxLimits::DEFAULT)
@@ -659,13 +728,21 @@ mod tests {
 
     #[test]
     fn declaration_validation_preserves_syntax_bounds() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::declaration_validation_preserves_syntax_bounds"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = ProjectPath::new("main.py").expect("source path");
         let source = SyntaxSource {
             path: &path,
             text: "def beacon():\n    pass\n",
-            identity: Some(rift_core::FileDigest::of(
-                "def beacon():\n    pass\n".as_bytes(),
-            )),
+            identity: Some(&fixture_file_key_1),
         };
         let provider = PythonSyntaxProvider::default();
         for (limits, slug) in [
@@ -697,11 +774,21 @@ mod tests {
 
     #[test]
     fn declaration_validation_refuses_unknown_grammars_and_excess_declarations() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::declaration_validation_refuses_unknown_grammars_and_excess_declarations"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = ProjectPath::new("main.py").expect("source path");
         let source = SyntaxSource {
             path: &path,
             text: "",
-            identity: Some(rift_core::FileDigest::of("".as_bytes())),
+            identity: Some(&fixture_file_key_1),
         };
         let language =
             rift_protocol::read::Language::from_identity_segment("unknown").expect("language");
@@ -718,6 +805,16 @@ mod tests {
 
     #[test]
     fn a_root_error_keeps_declarations_outside_the_body_that_holds_it() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::a_root_error_keeps_declarations_outside_the_body_that_holds_it"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         // A generic return type missing its closing angle bracket makes the document
         // root an error. Leaving out the interface body's interior parses the rest whole.
         let signatures = "  <T extends Before, U extends number>(\n    data: T,\n    status?: U\n  ): Wrapped<T, U, 'body'\n  <T extends Before, U extends number>(\n    data: T,\n    init?: Init<U>\n  ): Wrapped<T, U, 'body'>\n  <T extends null, U extends number>(\n    data: T,\n    status?: U\n  ): Wrapped<null, U, 'body'>\n";
@@ -753,7 +850,7 @@ mod tests {
             let source = SyntaxSource {
                 path: &path,
                 text,
-                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             };
             let provider = crate::registry::provider_for_extension(extension).expect("provider");
             let document = provider

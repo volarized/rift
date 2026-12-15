@@ -225,7 +225,6 @@ pub(super) fn block_of(block: &DocumentationBlock) -> Block<'_> {
     let DocumentationBlock {
         identity: _,
         source,
-        content_digest: _,
         heading_path,
         range: _,
         line,

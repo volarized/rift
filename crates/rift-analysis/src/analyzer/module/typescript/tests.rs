@@ -120,6 +120,12 @@ fn prepared_observed(
     languages: Option<&[ShippedLanguage]>,
     observed: Option<&PathStates>,
 ) -> super::PreparedModule {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::prepared_observed").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let package = npm_package("prettier", "3.8.5");
     let owner = package.namespace().expect("exact package owner");
     let origin = ContributionOrigin::new(
@@ -167,7 +173,7 @@ fn prepared_observed(
             let source = SyntaxSource {
                 path: source.path(),
                 text: source.text(),
-                identity: Some(rift_core::FileDigest::of(source.text().as_bytes())),
+                identity: Some(&fixture_file_key_1),
             };
             let provider_language =
                 languages.map_or_else(|| language.clone(), |languages| languages[index].language());
@@ -188,7 +194,7 @@ fn prepared_observed(
             path: source.path(),
             source: source.text(),
             syntax,
-            identity: rift_core::FileDigest::of(source.text().as_bytes()),
+            identity: fixture_file_key_1.clone(),
         })
         .collect::<Vec<_>>();
     let before = paths
@@ -795,6 +801,12 @@ fn prepared_project(
     owner: &rift_protocol::identity::SymbolNamespace,
     metadata: Option<&str>,
 ) -> super::PreparedModule {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::prepared_project").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("index.d.ts").expect("selected path");
     let metadata_path = ProjectPath::new("package.json").expect("metadata path");
     let source = "export declare function format(text: string): string;";
@@ -818,7 +830,7 @@ fn prepared_project(
             SyntaxSource {
                 path: &path,
                 text: source,
-                identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             },
             input.syntax(),
         )
@@ -828,7 +840,7 @@ fn prepared_project(
         path: &path,
         source,
         syntax: &facts,
-        identity: rift_core::FileDigest::of(source.as_bytes()),
+        identity: fixture_file_key_1.clone(),
     }];
     let unit = rift_syntax::source_unit_for_path(&path).expect("physical project unit");
     let result = super::prepare(&input, &selected);
@@ -1028,6 +1040,12 @@ fn ambient_prepared(
     std::sync::Arc<rift_syntax::SyntaxFacts>,
 ) {
     use rift_protocol::read::RuntimeIdentity;
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::ambient_prepared").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("buffer.d.ts").expect("original path");
     let metadata_path = ProjectPath::new("package.json").expect("metadata path");
     let files = [PackageSource::new(&path, source)];
@@ -1080,7 +1098,7 @@ fn ambient_prepared(
             SyntaxSource {
                 path: &path,
                 text: source,
-                identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             },
             input.syntax(),
         )
@@ -1090,7 +1108,7 @@ fn ambient_prepared(
         path: &path,
         source,
         syntax: &facts,
-        identity: rift_core::FileDigest::of(source.as_bytes()),
+        identity: fixture_file_key_1.clone(),
     }];
     (super::prepare(&input, &selected), facts)
 }
@@ -1103,6 +1121,12 @@ fn types_node_owner() -> SymbolNamespace {
 
 #[test]
 fn package_ambient_original_buffer_keeps_owner_ranges_and_unknown_entry() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::ambient_prepared").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let source = include_str!("../../../../tests/fixtures/types-node-buffer.d.ts");
     let metadata = include_str!("../../../../tests/fixtures/types-node-package.json");
     let owner = types_node_owner();
@@ -1130,10 +1154,7 @@ fn package_ambient_original_buffer_keeps_owner_ranges_and_unknown_entry() {
     assert_eq!(parsed.language().name, "typescript");
     assert_eq!(parsed.path().module(), ["node:buffer"]);
     assert_eq!(parsed.path().declarations(), ["isUtf8"]);
-    assert_eq!(
-        facts.source_identity(),
-        Some(&rift_core::FileDigest::of(source.as_bytes()))
-    );
+    assert_eq!(facts.source_identity(), Some(&fixture_file_key_1));
     assert!(
         found.mappings.is_empty(),
         "no Runtime or JavaScript association"
@@ -1302,6 +1323,12 @@ fn commonjs_observed(
     super::PreparedModule,
     Vec<std::sync::Arc<rift_syntax::SyntaxFacts>>,
 ) {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::commonjs_observed").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let package = npm_package("react", "19.3.0");
     let owner = package.namespace().expect("captured package owner");
     let origin = ContributionOrigin::new(
@@ -1352,7 +1379,7 @@ fn commonjs_observed(
                     SyntaxSource {
                         path: source.path(),
                         text: source.text(),
-                        identity: Some(rift_core::FileDigest::of(source.text().as_bytes())),
+                        identity: Some(&fixture_file_key_1),
                     },
                     input.limits().syntax(),
                 )
@@ -1367,7 +1394,7 @@ fn commonjs_observed(
             path: source.path(),
             source: source.text(),
             syntax,
-            identity: rift_core::FileDigest::of(source.text().as_bytes()),
+            identity: fixture_file_key_1.clone(),
         })
         .collect::<Vec<_>>();
     (
@@ -2055,6 +2082,12 @@ fn observed_declarations(
     files: &[(&str, &str)],
     observed: &[(&str, &[&str], bool)],
 ) -> super::PreparedModule {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::observed_declarations").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let package = npm_package("react", "19.3.0");
     let owner = package.namespace().expect("package owner");
     let origin = ContributionOrigin::new(
@@ -2107,7 +2140,7 @@ fn observed_declarations(
             let text = SyntaxSource {
                 path: source.path(),
                 text: source.text(),
-                identity: Some(rift_core::FileDigest::of(source.text().as_bytes())),
+                identity: Some(&fixture_file_key_1),
             };
             if source.path().as_str().ends_with(".d.ts") {
                 TypeScriptSyntaxProvider::new(TypeScriptDialect::TypeScript)
@@ -2126,7 +2159,7 @@ fn observed_declarations(
             path: source.path(),
             source: source.text(),
             syntax,
-            identity: rift_core::FileDigest::of(source.text().as_bytes()),
+            identity: fixture_file_key_1.clone(),
         })
         .collect::<Vec<_>>();
     super::prepare(&input.module_placement_input(), &selected)

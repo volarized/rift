@@ -13,6 +13,12 @@ use rift_syntax::{
 };
 
 fn parsed(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::parsed").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let language = shipped.language();
     let provider =
         rift_syntax::registry::provider_for_language(&language).expect("shipped provider");
@@ -21,7 +27,7 @@ fn parsed(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
             SyntaxSource {
                 path: &ProjectPath::new("source").expect("fixture path"),
                 text,
-                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -42,7 +48,7 @@ fn parts(facts: &SyntaxFacts) -> SyntaxFactsParts {
         macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
         scope: facts.scope().map(<[_]>::to_vec),
         static_facts: facts.static_facts().cloned(),
-        source_identity: *facts.source_identity().expect("source witness"),
+        source_identity: facts.source_identity().expect("source witness").clone(),
     }
 }
 
@@ -56,7 +62,11 @@ fn restored(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
     let bytes = document.facts().encode().expect("captured bytes");
     let decoded = SyntaxFacts::decode(
         text,
-        rift_core::FileDigest::of(text.as_bytes()),
+        document
+            .facts()
+            .source_identity()
+            .expect("captured file")
+            .clone(),
         SyntaxLimits::default(),
         &bytes,
     )
@@ -680,6 +690,16 @@ fn written_shapes_of_each_language_restore() {
 /// A root error whose body writes braces inside comments still leaves out only that body.
 #[test]
 fn root_error_recovery_reads_past_braces_in_comments() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::root_error_recovery_reads_past_braces_in_comments"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let signatures = "  // a comment closing } early\n  /* and } here */\n  <T extends Before, U extends number>(\n    data: T,\n    status?: U\n  ): Wrapped<T, U, 'body'\n  <T extends Before, U extends number>(\n    data: T,\n    init?: Init<U>\n  ): Wrapped<T, U, 'body'>\n  <T extends null, U extends number>(\n    data: T,\n    status?: U\n  ): Wrapped<null, U, 'body'>\n";
     let tail = "export class Item {\n  read() { return 1 }\n}\nexport function later(item: Item) { return item.read() }\n";
     let text =
@@ -688,7 +708,7 @@ fn root_error_recovery_reads_past_braces_in_comments() {
     let source = SyntaxSource {
         path: &path,
         text: &text,
-        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+        identity: Some(&fixture_file_key_1),
     };
     let provider = rift_syntax::registry::provider_for_extension("ts").expect("provider");
     let document = provider
@@ -717,7 +737,7 @@ fn root_error_recovery_reads_past_braces_in_comments() {
         let unbalanced = SyntaxSource {
             path: &path,
             text,
-            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            identity: Some(&fixture_file_key_1),
         };
         let document = provider
             .analyze(unbalanced, SyntaxLimits::DEFAULT)
@@ -902,20 +922,19 @@ fn member_aliases_need_every_receiver_write_owned_by_the_receiver() {
     assert!(statics(&shadowed).member_aliases().is_empty());
 }
 
-/// A callback parameter whose qualified name passes the name bound declares nothing; its
-/// sibling callback keeps its parameter.
+/// Long callback parameters retain their declarations beside shorter parameters.
 #[test]
-fn callback_parameters_past_the_name_bound_declare_nothing() {
+fn long_callback_parameters_keep_their_declarations() {
     let long = "k".repeat(9_000);
     let text = format!("run((short) => short);\nrun(({long}) => 1);\n");
-    let document = parsed(ShippedLanguage::JavaScript, &text);
+    let document = restored(ShippedLanguage::JavaScript, &text);
     let names = document
         .symbols()
         .iter()
         .filter(|symbol| symbol.is_ecmascript_callback_parameter())
         .map(|symbol| symbol.name.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(names, ["short"]);
+    assert_eq!(names, ["short", long.as_str()]);
 }
 
 /// After `module.exports` is replaced, `Object.defineProperty` names an export only on

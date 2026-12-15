@@ -142,11 +142,8 @@ define_id!(ProviderId, "Provider component identity.");
 define_id!(ProviderSymbolId, "Provider-local symbol identity.");
 
 impl ProviderSymbolId {
-    /// Uses a declaration key or FQDN as a bounded provider-local identity.
-    ///
-    /// Addresses within the provider bound keep their spelling. A longer address uses
-    /// its complete SHA-256 digest. This key identifies the provider Contribution,
-    /// independently of its logical symbol FQDN and physical source binding.
+    /// Uses the complete declaration address or FQDN as the provider-local identity.
+    /// The key identifies the provider Contribution and its physical source binding.
     ///
     /// # Errors
     ///
@@ -157,16 +154,7 @@ impl ProviderSymbolId {
         if !has_prefix || address.chars().any(char::is_control) {
             return errors::core::identity_invalid().fail();
         }
-        if address.len() <= crate::PROVIDER_SYMBOL_ID_BYTES_MAX {
-            return Self::new(address);
-        }
-        let digest = crate::FileDigest::of(address.as_bytes());
-        let mut bounded = String::with_capacity(71);
-        bounded.push_str("sha256:");
-        for byte in digest.as_bytes() {
-            write!(&mut bounded, "{byte:02x}").expect("String accepts formatted bytes");
-        }
-        Self::new(bounded)
+        Self::new(address)
     }
 }
 define_id!(CompositionId, "Provider composition identity.");
@@ -676,37 +664,23 @@ mod tests {
     }
 
     #[test]
-    fn syntax_provider_identity_keeps_the_bound_and_complete_overflow_digest() {
+    fn syntax_provider_identity_keeps_complete_structural_addresses() {
         let prefix = "rift://symbol/";
-        let address = format!(
-            "{prefix}{}",
-            "a".repeat(crate::PROVIDER_SYMBOL_ID_BYTES_MAX - prefix.len())
-        );
-        assert_eq!(
-            ProviderSymbolId::for_symbol(&address)
-                .expect("exact provider bound")
-                .as_str(),
-            address
-        );
-        let longer = format!("{address}a");
-        let key = ProviderSymbolId::for_symbol(&longer).expect("bounded complete digest");
-        assert_eq!(
-            key.as_str(),
-            "sha256:afca4347c349131eb81815478c51fe2fbb86a598f99fff2ae3aa45c041645319"
-        );
-        assert_eq!(key.as_str().len(), 71);
-        assert!(key.as_str().starts_with("sha256:"));
-        assert_eq!(
-            key,
-            ProviderSymbolId::for_symbol(&longer).expect("same address same key")
-        );
-        assert_ne!(
-            key,
-            ProviderSymbolId::for_symbol(&format!("{address}b"))
-                .expect("different owner or path keeps distinct key")
-        );
-        assert!(ProviderSymbolId::for_symbol("sha256:unbound").is_err());
-        assert!(ProviderSymbolId::for_symbol(&format!("{longer}\n")).is_err());
+        for length in [8_192, 8_193, 32_768] {
+            let address = format!("{prefix}{}", "a".repeat(length));
+            let key = ProviderSymbolId::for_symbol(&address).expect("structural address");
+            assert_eq!(key.as_str(), address);
+            assert_eq!(
+                key,
+                ProviderSymbolId::for_symbol(&address).expect("same address")
+            );
+            assert_ne!(
+                key,
+                ProviderSymbolId::for_symbol(&format!("{address}b")).expect("distinct address")
+            );
+            assert!(ProviderSymbolId::for_symbol(&format!("{address}\n")).is_err());
+        }
+        assert!(ProviderSymbolId::for_symbol("unbound").is_err());
     }
 
     #[test]

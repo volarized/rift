@@ -185,14 +185,14 @@ fn scoped_revision(root: &Path, configuration: &ConfigurationState) -> Result<St
     crate::history::owner_store_revision(
         root,
         &rift_protocol::identity::SymbolNamespace::Local,
-        &rift_analysis::analyzer_digest(),
+        &rift_analysis::analyzer_revision().0,
         configuration,
     )
 }
 
 #[cfg(test)]
 pub(super) fn store_revision(configuration: &ConfigurationState) -> String {
-    crate::history::store_revision(&rift_analysis::analyzer_digest(), configuration)
+    crate::history::store_revision(&rift_analysis::analyzer_revision().0, configuration)
 }
 
 fn analysis(

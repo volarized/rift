@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-pub use rift_core::FileDigest;
-use rift_core::ProjectPath;
+pub use rift_core::FileKey;
+use rift_core::{FileState, ProjectPath};
 use rift_syntax::{SyntaxDocument, SyntaxFacts, SyntaxSymbol};
 
 use crate::EnclosingDefinitions;
@@ -37,8 +37,7 @@ pub type StaticReplaySource<'a> =
 pub struct IndexedFile {
     path: ProjectPath,
     source: Arc<String>,
-    digest: FileDigest,
-    state_digest: FileDigest,
+    file_key: FileKey,
     capture_identity: Option<rift_protocol::file_identity::FileIdentity>,
     executable: bool,
     syntax: Arc<SyntaxFacts>,
@@ -52,19 +51,11 @@ impl IndexedFile {
     pub fn new(
         path: ProjectPath,
         source: Arc<String>,
-        digest: FileDigest,
-        capture_identity: Option<rift_protocol::file_identity::FileIdentity>,
+        file_key: FileKey,
         executable: bool,
         syntax: SyntaxDocument,
     ) -> Self {
-        Self::new_with_shared_syntax(
-            path,
-            source,
-            digest,
-            capture_identity,
-            executable,
-            syntax.into_facts(),
-        )
+        Self::new_with_shared_syntax(path, source, file_key, executable, syntax.into_facts())
     }
 
     /// Constructs an indexed file from captured source and shared syntax facts.
@@ -72,8 +63,7 @@ impl IndexedFile {
     pub fn new_with_shared_syntax(
         path: ProjectPath,
         source: Arc<String>,
-        digest: FileDigest,
-        capture_identity: Option<rift_protocol::file_identity::FileIdentity>,
+        file_key: FileKey,
         executable: bool,
         syntax: Arc<SyntaxFacts>,
     ) -> Self {
@@ -85,13 +75,11 @@ impl IndexedFile {
                 .filter(|(_, symbol)| !symbol.is_package_binding())
                 .map(|(position, symbol)| (symbol.range.start, symbol.range.end, position)),
         );
-        let state_digest = digest.file_state(executable);
         Self {
             path,
             source,
-            digest,
-            state_digest,
-            capture_identity,
+            capture_identity: file_key.capture_identity(),
+            file_key,
             executable,
             syntax,
             declarations,
@@ -100,8 +88,18 @@ impl IndexedFile {
 
     /// The Git or stat identity retained with the parsed source, when capture supplied one.
     #[must_use]
-    pub const fn capture_identity(&self) -> Option<rift_protocol::file_identity::FileIdentity> {
+    pub fn capture_identity(&self) -> Option<rift_protocol::file_identity::FileIdentity> {
         self.capture_identity
+    }
+
+    /// Retains a new raw capture while sharing the source and its parser identity.
+    #[must_use]
+    pub const fn with_capture_identity(
+        mut self,
+        identity: Option<rift_protocol::file_identity::FileIdentity>,
+    ) -> Self {
+        self.capture_identity = identity;
+        self
     }
 
     /// Returns project-relative path.
@@ -124,8 +122,8 @@ impl IndexedFile {
 
     /// Returns the identity key of the bytes this file was indexed from.
     #[must_use]
-    pub const fn digest(&self) -> FileDigest {
-        self.digest
+    pub const fn file_key(&self) -> &FileKey {
+        &self.file_key
     }
 
     /// Returns the file's source under its identity key, as its syntax facts were parsed.
@@ -134,14 +132,14 @@ impl IndexedFile {
         rift_syntax::SyntaxSource {
             path: &self.path,
             text: &self.source,
-            identity: Some(self.digest),
+            identity: Some(&self.file_key),
         }
     }
 
-    /// Returns the digest of the captured source bytes and executable bit.
+    /// Returns the captured file key and executable state.
     #[must_use]
-    pub const fn state_digest(&self) -> FileDigest {
-        self.state_digest
+    pub fn file_state(&self) -> FileState {
+        self.file_key.file_state(self.executable)
     }
 
     /// Whether this file was executable when the index captured it.
@@ -196,6 +194,9 @@ impl get_size2::GetSize for IndexedFile {
         let (field, next) = get_size2::GetSize::get_heap_size_with_tracker(&self.source, tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
+        let (field, next) = get_size2::GetSize::get_heap_size_with_tracker(&self.file_key, tracker);
+        bytes = bytes.saturating_add(field);
+        tracker = next;
         let (field, next) = get_size2::GetSize::get_heap_size_with_tracker(&self.syntax, tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
@@ -247,13 +248,26 @@ pub(crate) mod tests {
         path: &'a ProjectPath,
         text: &'a str,
     ) -> crate::PackageSource<'a> {
-        crate::PackageSource::new(path, text)
-            .with_identity(rift_core::FileDigest::of(text.as_bytes()))
-            .with_capture_identity(capture_identity(text, text))
+        crate::PackageSource::new(path, text).with_identity(Box::leak(Box::new(
+            rift_core::FileKey::captured(
+                std::path::Path::new(path.as_str()),
+                capture_identity(text, text).expect("fixture identity"),
+            ),
+        )))
     }
 
     #[test]
     fn indexed_file_keeps_the_existing_rust_enclosing_owner() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::indexed_file_keeps_the_existing_rust_enclosing_owner"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = ProjectPath::new("src/lib.rs").expect("valid source path");
         let source = "pub fn choose() -> u8 { let local = 3; local }";
         let document = registry::provider_for_extension("rs")
@@ -262,7 +276,7 @@ pub(crate) mod tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
-                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -276,12 +290,11 @@ pub(crate) mod tests {
         let file = IndexedFile::new(
             path,
             Arc::new(source.to_owned()),
-            FileDigest::of(source.as_bytes()),
-            capture_identity(source, source),
+            fixture_file_key_1.clone(),
             false,
             document,
         );
-        assert_eq!(file.capture_identity(), capture_identity(source, source));
+        assert_eq!(file.file_key(), &fixture_file_key_1);
         assert_eq!(
             file.enclosing_symbol(local.start, local.end)
                 .expect("existing owner")
@@ -292,6 +305,11 @@ pub(crate) mod tests {
 
     #[test]
     fn indexed_file_keeps_declaration_syntax_element_fact_without_full_syntax_element_rows() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::indexed_file_keeps_declaration_syntax_element_fact_without_full_syntax_element_rows").to_owned(),
+            "1".to_owned(), "source".to_owned(),
+        );
+
         let path = ProjectPath::new("src/lib.rs").expect("valid source path");
         let source = "pub fn beacon() {}\n";
         let document = registry::provider_for_extension("rs")
@@ -300,7 +318,7 @@ pub(crate) mod tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
-                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -319,8 +337,7 @@ pub(crate) mod tests {
         let file = IndexedFile::new(
             path,
             Arc::new(source.to_owned()),
-            FileDigest::of(source.as_bytes()),
-            None,
+            fixture_file_key_1.clone(),
             false,
             document,
         );

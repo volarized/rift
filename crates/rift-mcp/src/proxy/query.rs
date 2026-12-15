@@ -34,12 +34,21 @@ pub(super) struct QueryRoutes {
     blocking: Arc<tokio::sync::Semaphore>,
     /// Evaluated combined answers in least-recent-use order, oldest first.
     retained: Mutex<Vec<RetainedAnswer>>,
+    revision: Mutex<Option<CombinedRevision>>,
+}
+
+/// The most recently read producer identities and their aggregate counter.
+#[derive(Debug)]
+struct CombinedRevision {
+    origin: String,
+    serial: u64,
+    producers: BTreeSet<Revision>,
 }
 
 /// One evaluated combined answer, keyed by its statement, selections, and revision.
 #[derive(Debug)]
 struct RetainedAnswer {
-    key: [u8; 32],
+    key: Vec<u8>,
     view: CapturedView,
     expires: SystemTime,
     bytes: Arc<[u8]>,
@@ -50,19 +59,20 @@ impl Default for QueryRoutes {
         Self {
             blocking: Arc::new(tokio::sync::Semaphore::new(QUERY_WORKERS)),
             retained: Mutex::new(Vec::new()),
+            revision: Mutex::new(None),
         }
     }
 }
 
 impl QueryRoutes {
     /// The unexpired answer `key` names, made the most recently used.
-    fn retained(&self, key: &[u8; 32], now: SystemTime) -> Option<(CapturedView, Arc<[u8]>)> {
+    fn retained(&self, key: &[u8], now: SystemTime) -> Option<(CapturedView, Arc<[u8]>)> {
         let mut rows = self
             .retained
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         rows.retain(|row| row.expires > now);
-        let position = rows.iter().position(|row| &row.key == key)?;
+        let position = rows.iter().position(|row| row.key == key)?;
         let row = rows.remove(position);
         let found = (row.view.clone(), Arc::clone(&row.bytes));
         rows.push(row);
@@ -73,7 +83,8 @@ impl QueryRoutes {
     /// bound. An answer larger than the byte bound alone is not retained.
     fn retain(&self, answer: RetainedAnswer, limits: RetainedViewLimits, now: SystemTime) {
         let bytes_max = limits.bytes_max();
-        if answer.bytes.len() > bytes_max {
+        let incoming = answer.bytes.len().saturating_add(answer.key.capacity());
+        if incoming > bytes_max {
             return;
         }
         let mut rows = self
@@ -82,14 +93,18 @@ impl QueryRoutes {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         rows.retain(|row| row.expires > now && row.key != answer.key);
         // Each retained row holds at most `bytes_max` bytes, so the sum stays bounded.
-        let mut retained: usize = rows.iter().map(|row| row.bytes.len()).sum();
+        let mut retained: usize = rows
+            .iter()
+            .map(|row| row.bytes.len().saturating_add(row.key.capacity()))
+            .sum();
         while !rows.is_empty()
             && (rows.len() >= limits.views_max()
                 || retained
-                    .checked_add(answer.bytes.len())
+                    .checked_add(incoming)
                     .is_none_or(|size| size > bytes_max))
         {
-            retained -= rows.remove(0).bytes.len();
+            let released = rows.remove(0);
+            retained -= released.bytes.len().saturating_add(released.key.capacity());
         }
         rows.push(answer);
     }
@@ -268,7 +283,9 @@ impl RiftProxy {
             Ok(selected) => selected,
             Err(response) => return Ok(*response),
         };
-        let revision = combined_revision(selected.iter().map(|result| result.revision.as_ref()))?;
+        let revision = self
+            .query_routes
+            .combined_revision(selected.iter().map(|result| result.revision.as_ref()))?;
         served_revision(params.revision.as_ref(), revision.as_ref())?;
         let key = revision
             .as_ref()
@@ -466,7 +483,9 @@ impl RiftProxy {
         Ok(Ok((
             Box::new(SearchResult {
                 view: Some(proxy_view(views.iter())?),
-                revision: combined_revision(revisions.iter().map(Option::as_ref))?,
+                revision: self
+                    .query_routes
+                    .combined_revision(revisions.iter().map(Option::as_ref))?,
                 results,
                 pagination,
                 warnings,
@@ -570,40 +589,45 @@ fn decode<T: serde::de::DeserializeOwned>(
     serde_json::from_value(value.clone()).map_err(encoding_failure)
 }
 
-/// The revision one combined answer read: the revision every accepted project named when
-/// they share one, else a `tree` revision over the distinct revisions they named, which
-/// changes whenever one project's revision changes. Absent when a project named none.
-pub(super) fn combined_revision<'a>(
-    revisions: impl IntoIterator<Item = Option<&'a Revision>>,
-) -> Result<Option<Revision>, RiftError> {
-    use sha2::Digest as _;
-    let mut distinct = BTreeSet::new();
-    for revision in revisions {
-        let Some(revision) = revision else {
-            return Ok(None);
-        };
-        distinct.insert(revision.to_string());
+impl QueryRoutes {
+    /// Preserves a shared producer revision, or advances the aggregate counter when
+    /// producer revisions change. Retained pages keep their captured revision.
+    pub(super) fn combined_revision<'a>(
+        &self,
+        revisions: impl IntoIterator<Item = Option<&'a Revision>>,
+    ) -> Result<Option<Revision>, RiftError> {
+        let mut distinct = BTreeSet::new();
+        for revision in revisions {
+            let Some(revision) = revision else {
+                return Ok(None);
+            };
+            distinct.insert(revision.clone());
+        }
+        if distinct.len() <= 1 {
+            return Ok(distinct.pop_first());
+        }
+        let mut current = self
+            .revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if current.is_none() {
+            let entropy = crate::http::token_entropy("combined revision origin")?;
+            *current = Some(CombinedRevision {
+                origin: data_encoding::HEXLOWER.encode(&entropy[..8]),
+                serial: 0,
+                producers: BTreeSet::new(),
+            });
+        }
+        let current = current.as_mut().expect("revision origin initialized");
+        if current.producers != distinct {
+            current.serial = current
+                .serial
+                .checked_add(1)
+                .ok_or_else(|| query_failure("combined revision exhausted"))?;
+            current.producers = distinct;
+        }
+        Revision::tree(&format!("{}.{}", current.origin, current.serial)).map(Some)
     }
-    if distinct.len() <= 1 {
-        return distinct
-            .first()
-            .map(|revision| Revision::parse(revision))
-            .transpose();
-    }
-    let mut digest = sha2::Sha256::new();
-    for revision in &distinct {
-        digest.update(revision.as_bytes());
-        digest.update(b"\n");
-    }
-    let digest = digest.finalize();
-    let mut serial = [0_u8; 8];
-    serial.copy_from_slice(&digest[8..16]);
-    Revision::tree(&format!(
-        "{}.{}",
-        data_encoding::HEXLOWER.encode(&digest[..8]),
-        u64::from_be_bytes(serial)
-    ))
-    .map(Some)
 }
 
 /// Names one combined answer by its normalized statement, language, retrieval selections,
@@ -612,16 +636,14 @@ fn answer_key(
     query: &GraphQuery,
     language: rift_protocol::query::QueryLanguage,
     revision: &Revision,
-) -> Result<[u8; 32], RiftError> {
-    use sha2::Digest as _;
+) -> Result<Vec<u8>, RiftError> {
     let selected = query
         .retrieval_requests()
         .iter()
         .map(|selection| &selection.request)
         .collect::<Vec<_>>();
-    let bytes = serde_json::to_vec(&(query.normalized_text(), language, revision, selected))
-        .map_err(encoding_failure)?;
-    Ok(sha2::Sha256::digest(bytes).into())
+    serde_json::to_vec(&(query.normalized_text(), language, revision, selected))
+        .map_err(encoding_failure)
 }
 
 fn proxy_view<'a>(
@@ -699,3 +721,47 @@ fn served_revision(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod revision_tests {
+    use super::QueryRoutes;
+    use rift_protocol::revision::Revision;
+
+    #[test]
+    fn producer_changes_advance_revisions_and_keep_single_producer_identity() {
+        let routes = QueryRoutes::default();
+        let first = Revision::tree("aaaaaaaaaaaaaaaa.1").expect("first producer");
+        let second = Revision::tree("bbbbbbbbbbbbbbbb.1").expect("second producer");
+        assert_eq!(
+            routes
+                .combined_revision([Some(&first), Some(&first)])
+                .expect("shared"),
+            Some(first.clone())
+        );
+        assert_eq!(
+            routes
+                .combined_revision([Some(&first), None])
+                .expect("unversioned"),
+            None
+        );
+        assert_eq!(routes.combined_revision([]).expect("empty"), None);
+        let admitted = routes
+            .combined_revision([Some(&first), Some(&second)])
+            .expect("first capture")
+            .expect("revision");
+        let next = routes
+            .combined_revision([Some(&first), Some(&second)])
+            .expect("next capture")
+            .expect("revision");
+        assert_ne!(admitted, first);
+        assert_ne!(admitted, second);
+        assert_eq!(admitted, next);
+        let changed = Revision::tree("bbbbbbbbbbbbbbbb.2").expect("changed producer");
+        assert_ne!(
+            routes
+                .combined_revision([Some(&first), Some(&changed)])
+                .expect("changed revision"),
+            Some(admitted)
+        );
+    }
+}

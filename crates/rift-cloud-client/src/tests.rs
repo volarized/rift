@@ -554,7 +554,7 @@ fn operation_capabilities_value(mode: &OperationFixture) -> serde_json::Value {
                 "documentation_search",
                 "symbol_documentation"
             ]);
-            value["documentation_revision"] = serde_json::json!("0123abcd");
+            value["documentation_revision"] = serde_json::json!("0000000000000001.1");
             if let OperationFixture::DocumentationBounds {
                 source_bytes_max, ..
             } = mode
@@ -869,7 +869,7 @@ fn search_page_json(
         "revision":"corpus-v1", "pagination":{"page":1,"pages":1,"max_results":20,"total":1},
         "warnings":[],
         "analyzer_revision":analyzer, "corpus_revision":"corpus-v1",
-        "view":{"id":"a".repeat(64),"expires_at":"2026-10-10T10:05:00Z"}
+        "view":{"id":"remote.1","expires_at":"2026-10-10T10:05:00Z"}
     })
 }
 
@@ -1198,7 +1198,7 @@ async fn test_documentation_request_requires_advertised_capability() {
     capabilities
         .supported_features
         .push("documentation_search".to_owned());
-    capabilities.documentation_revision = Some("0123abcd".to_owned());
+    capabilities.documentation_revision = Some("0000000000000001.1".to_owned());
     validate_capabilities(&capabilities).expect("valid documentation capability");
     assert!(validate_search_request_for_capabilities(&request, 20, &capabilities).is_ok());
 
@@ -2218,12 +2218,12 @@ fn empty_search_page_requires_original_captured_view() {
     let capabilities: Capabilities =
         serde_json::from_str(&capabilities_json()).expect("capabilities");
     let mut request = traversal_request();
-    request.view = Some("a".repeat(64));
+    request.view = Some("remote.1".to_owned());
     let page: PackageSearchPage =
         serde_json::from_value(value.clone()).expect("empty captured page");
     validate_search_page(&request, &capabilities, &page, SOURCE_BYTES_MAX)
         .expect("empty page retains requested view");
-    request.view = Some("b".repeat(64));
+    request.view = Some("remote.2".to_owned());
     let error = validate_search_page(&request, &capabilities, &page, SOURCE_BYTES_MAX)
         .expect_err("different captured view");
     assert_registered_field(&error, "rift.client.response_invalid", "view");
@@ -2390,7 +2390,7 @@ async fn source_declaration_batch_refuses_reordering_views_and_whole_batch_missi
         .swap(0, 1);
     let mut viewed = value.clone();
     viewed["results"][1]["view"] =
-        serde_json::json!({"id":"a".repeat(64),"expires_at":"2026-10-10T10:05:00Z"});
+        serde_json::json!({"id":"remote.1","expires_at":"2026-10-10T10:05:00Z"});
     for (value, status) in [
         (reordered, StatusCode::OK),
         (viewed, StatusCode::OK),

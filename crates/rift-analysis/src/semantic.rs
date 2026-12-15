@@ -62,14 +62,14 @@ pub struct WorkspaceSemantics {
 }
 
 /// One established usage and the physical declaration its resolver selected.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct StaticUsage<'a> {
     /// Parent occurrence and source unit.
     pub binding: &'a rift_core::DeclarationBinding,
     /// Byte range of the target token in the source.
     pub range: rift_syntax::ByteRange,
     /// Identity key of the captured source.
-    pub digest: rift_core::FileDigest,
+    pub file_key: rift_core::FileKey,
     /// Role the resolver established at the source token.
     pub role: rift_core::ReferenceRole,
     /// Target declaration address when it was established by the resolver.
@@ -367,7 +367,7 @@ impl StaticResolution {
 }
 
 impl WorkspaceSemantics {
-    /// Encodes this path's checked static replay artifact for a repository generation.
+    /// Returns the shared resolver context and this path's encoded static replay facts.
     #[must_use]
     pub fn static_replay_artifact(
         &self,
@@ -824,11 +824,12 @@ impl WorkspaceSemantics {
         Item = (
             &rift_core::DeclarationBinding,
             rift_syntax::ByteRange,
+            rift_core::FileKey,
             rift_core::ReferenceRole,
         ),
     > {
         self.static_usage_evidence(target)
-            .map(|usage| (usage.binding, usage.range, usage.role))
+            .map(|usage| (usage.binding, usage.range, usage.file_key, usage.role))
     }
 
     /// Resolved physical usages, including each exact target coordinate the resolver selected.
@@ -842,7 +843,7 @@ impl WorkspaceSemantics {
             .map(|occurrence| StaticUsage {
                 binding: &occurrence.binding,
                 range: occurrence.callee_range,
-                digest: occurrence.source_identity,
+                file_key: occurrence.source_identity.clone(),
                 role: occurrence.role,
                 target_source: occurrence.target_binding.as_ref(),
                 target_revision: None,
@@ -861,7 +862,7 @@ impl WorkspaceSemantics {
                 StaticUsage {
                     binding: &occurrence.binding,
                     range: occurrence.callee_range,
-                    digest: occurrence.source_identity,
+                    file_key: occurrence.source_identity.clone(),
                     role: occurrence.role,
                     target_source: occurrence.target_binding.as_ref(),
                     target_revision: occurrence.target_revision.as_ref(),
@@ -1119,6 +1120,12 @@ mod tests {
     use super::{PlacedDocument, WorkspaceSemantics};
 
     fn document() -> rift_syntax::SyntaxDocument {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::document").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = ProjectPath::new("src/lib.rs").expect("path");
         registry::provider_for_extension("rs")
             .expect("rust provider")
@@ -1126,7 +1133,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "pub fn beacon() {}\n",
-                    identity: Some(rift_core::FileDigest::of("pub fn beacon() {}\n".as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )

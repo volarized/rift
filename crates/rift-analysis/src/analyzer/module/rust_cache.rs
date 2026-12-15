@@ -2,21 +2,22 @@
 
 use std::sync::{Arc, Weak};
 
-use rift_protocol::file_identity::FileIdentity;
+use rift_core::FileKey;
 use rift_syntax::{EcmaScriptExtension, ShippedLanguage, SyntaxFacts};
 
 use crate::{ArchiveMemberKind, IndexedFile, ModulePlacementInput};
 
 use super::{PreparedModule, SelectedFile, finish_context, prepare_partitions, rust};
 
-type SourceWitness = (Weak<String>, Weak<SyntaxFacts>, Option<FileIdentity>);
-
 #[derive(Debug)]
 pub(crate) struct RustModuleCache {
-    inventory: String,
+    inventory: Arc<Inventory>,
     sources: Vec<SourceWitness>,
     prepared: Arc<PreparedModule>,
 }
+
+/// Shared source and provider facts selected by the captured file's identity.
+type SourceWitness = (Weak<String>, Weak<SyntaxFacts>);
 
 impl RustModuleCache {
     pub(crate) fn retained_size<T: get_size2::GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
@@ -24,7 +25,7 @@ impl RustModuleCache {
             .sources
             .capacity()
             .saturating_mul(std::mem::size_of::<SourceWitness>());
-        for (source, facts, _) in &self.sources {
+        for (source, facts) in &self.sources {
             if source.strong_count() == 0 && tracker.track(source.as_ptr().cast::<()>()) {
                 bytes = bytes.saturating_add(
                     std::mem::size_of::<String>() + 2 * std::mem::size_of::<usize>(),
@@ -41,10 +42,13 @@ impl RustModuleCache {
             tracker,
             Self::retained_preparation,
         );
+        let (inventory, tracker) = rift_protocol::retained_arc_material(
+            &self.inventory,
+            tracker,
+            Inventory::retained_size,
+        );
         (
-            bytes
-                .saturating_add(prepared)
-                .saturating_add(self.inventory.capacity()),
+            bytes.saturating_add(prepared).saturating_add(inventory),
             tracker,
         )
     }
@@ -208,16 +212,15 @@ fn prepare_rust(
 /// function body that moves every row the namespace pass reads without changing it. The
 /// export positions of a body-edited file then move through its shift.
 ///
-/// A source is the one the preparation was built from when its identity key, the Git blob
-/// or stat record the index read it under, is unchanged. Only a source whose identity moved
-/// has its bytes compared, by the body-edit check.
+/// The index carries shared provider facts forward for an unchanged captured identity.
+/// Facts under a changed identity run the body-edit check before preparation is retained.
 fn reuse_preparation(
     previous: Option<&Arc<RustModuleCache>>,
-    inventory: &str,
+    inventory: &Arc<Inventory>,
     documents: &[&IndexedFile],
 ) -> Result<Arc<RustModuleCache>, &'static str> {
     let previous = previous.ok_or("initial")?;
-    if previous.inventory != inventory {
+    if previous.inventory != *inventory {
         return Err("inventory");
     }
     let checked = || documents.iter().filter(|file| checks_source(file));
@@ -226,42 +229,34 @@ fn reuse_preparation(
     }
     let mut reopened = false;
     let mut shifts = Vec::new();
-    for (file, (source, facts, identity)) in checked().zip(&previous.sources) {
-        let same_bytes = std::ptr::eq(source.as_ptr(), file.source_content().as_ref());
+    for (file, (source, facts)) in checked().zip(&previous.sources) {
+        let same_source = std::ptr::eq(source.as_ptr(), file.source_content().as_ref());
         let same_facts = std::ptr::eq(facts.as_ptr(), file.syntax());
-        if same_bytes && same_facts {
+        if same_facts {
+            reopened |= !same_source;
             continue;
         }
         reopened = true;
-        // A witness equal by pointer is alive, so both upgrade whenever the old file is held.
-        let shift = source
-            .upgrade()
-            .zip(facts.upgrade())
-            .and_then(|(old, facts)| {
-                if identity.is_some()
-                    && *identity == file.capture_identity()
-                    && facts.as_ref() == file.syntax()
-                {
-                    Some(None)
-                } else {
-                    facts
-                        .body_edit(&old, file.syntax(), file.source())
-                        .map(Some)
-                }
-            });
-        match shift {
-            Some(None) => {}
-            Some(Some(shift)) => shifts.push((file.path().as_str(), shift)),
-            None => {
-                rift_tracing::info!(
-                    component = "analysis",
-                    operation = "analysis.rust_module_cache",
-                    path = file.path().as_str(),
-                    "Rust namespace source witness changed"
-                );
-                return Err("source");
-            }
+        let prior_facts = facts.upgrade().ok_or("source")?;
+        if prior_facts
+            .source_identity()
+            .is_some_and(|identity| file.syntax().source_identity() == Some(identity))
+        {
+            continue;
         }
+        let Some(shift) = source
+            .upgrade()
+            .and_then(|old| prior_facts.body_edit(&old, file.syntax(), file.source()))
+        else {
+            rift_tracing::info!(
+                component = "analysis",
+                operation = "analysis.rust_module_cache",
+                path = file.path().as_str(),
+                "Rust namespace source witness changed"
+            );
+            return Err("source");
+        };
+        shifts.push((file.path().as_str(), shift));
     }
     if !reopened {
         return Ok(Arc::clone(previous));
@@ -288,7 +283,7 @@ fn reuse_preparation(
         Arc::new(prepared)
     };
     Ok(Arc::new(RustModuleCache {
-        inventory: inventory.to_owned(),
+        inventory: Arc::clone(inventory),
         sources: source_witnesses(documents),
         prepared,
     }))
@@ -302,7 +297,6 @@ fn source_witnesses(documents: &[&IndexedFile]) -> Vec<SourceWitness> {
             (
                 Arc::downgrade(file.source_content()),
                 Arc::downgrade(file.syntax_facts()),
-                file.capture_identity(),
             )
         })
         .collect()
@@ -330,7 +324,69 @@ fn checks_source(file: &IndexedFile) -> bool {
         ))
 }
 
-fn inventory_key(input: &ModulePlacementInput<'_>, documents: &[&IndexedFile]) -> Option<String> {
+#[derive(Debug, PartialEq)]
+struct Inventory {
+    namespace: rift_protocol::identity::SymbolNamespace,
+    language: rift_protocol::read::Language,
+    target: Option<&'static str>,
+    limits: [usize; 3],
+    documents: Vec<(rift_core::ProjectPath, bool)>,
+    files: Vec<rift_core::ProjectPath>,
+    context: Vec<(rift_core::ProjectPath, FileKey)>,
+    build_paths: Option<Vec<(String, Option<ArchiveMemberKind>)>>,
+}
+
+impl Inventory {
+    fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        use get_size2::GetSize as _;
+        let (namespace, tracker) = self.namespace.get_heap_size_with_tracker(tracker);
+        let (language, tracker) = self.language.get_heap_size_with_tracker(tracker);
+        let (documents, tracker) = self.documents.get_heap_size_with_tracker(tracker);
+        let (files, tracker) = self.files.get_heap_size_with_tracker(tracker);
+        let (context, tracker) = self.context.iter().fold(
+            (
+                self.context
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(rift_core::ProjectPath, FileKey)>()),
+                tracker,
+            ),
+            |(bytes, tracker), (path, key)| {
+                let (heap, tracker) = path.get_heap_size_with_tracker(tracker);
+                let (identity, tracker) = key.get_heap_size_with_tracker(tracker);
+                (bytes.saturating_add(heap).saturating_add(identity), tracker)
+            },
+        );
+        let paths = self.build_paths.as_ref().map_or(0, |paths| {
+            paths.iter().fold(
+                paths
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(String, Option<ArchiveMemberKind>)>()),
+                |bytes, (path, _)| bytes.saturating_add(path.capacity()),
+            )
+        });
+        (
+            [
+                std::mem::size_of::<Self>(),
+                namespace,
+                language,
+                documents,
+                files,
+                context,
+                paths,
+            ]
+            .into_iter()
+            .fold(0usize, usize::saturating_add),
+            tracker,
+        )
+    }
+}
+
+/// Inputs read by preparation apart from the checked sources. Context files enter by
+/// path and captured identity; a missing identity declines reuse.
+fn inventory_key(
+    input: &ModulePlacementInput<'_>,
+    documents: &[&IndexedFile],
+) -> Option<Arc<Inventory>> {
     if !input.namespace().is_local()
         || input.rust_configuration().is_some()
         || input.library().is_some()
@@ -346,47 +402,34 @@ fn inventory_key(input: &ModulePlacementInput<'_>, documents: &[&IndexedFile]) -
         return None;
     }
     let syntax = input.syntax();
-    let contexts = input
-        .context_sources()
-        .iter()
-        .map(|file| Some((file.path().as_str(), file.capture_identity()?)))
-        .collect::<Option<Vec<_>>>()?;
-    let build_paths = input.build_paths().map(|paths| {
-        paths
-            .iter()
-            .map(|(path, kind)| {
-                (
-                    path.0.as_str(),
-                    match kind {
-                        None => 0,
-                        Some(ArchiveMemberKind::File) => 1,
-                        Some(ArchiveMemberKind::Directory) => 2,
-                        Some(ArchiveMemberKind::Link) => 3,
-                    },
-                )
-            })
-            .collect::<Vec<_>>()
-    });
-    serde_json::to_string(&(
-        input.namespace(),
-        input.language(),
-        input.rust_target().map(crate::RustTarget::triple),
-        (
+    Some(Arc::new(Inventory {
+        namespace: input.namespace().clone(),
+        language: input.language().clone(),
+        target: input.rust_target().map(crate::RustTarget::triple),
+        limits: [
             syntax.source_bytes_max(),
             syntax.syntax_depth_max(),
             syntax.syntax_elements_max(),
-        ),
-        documents
+        ],
+        documents: documents
             .iter()
-            .map(|file| (file.path().as_str(), checks_source(file)))
-            .collect::<Vec<_>>(),
-        input
+            .map(|file| (file.path().clone(), checks_source(file)))
+            .collect(),
+        files: input
             .files()
             .iter()
-            .map(|file| file.path().as_str())
-            .collect::<Vec<_>>(),
-        contexts,
-        build_paths,
-    ))
-    .ok()
+            .map(|file| file.path().clone())
+            .collect(),
+        context: input
+            .context_sources()
+            .iter()
+            .map(|file| Some((file.path().clone(), file.identity()?.clone())))
+            .collect::<Option<_>>()?,
+        build_paths: input.build_paths().map(|paths| {
+            paths
+                .iter()
+                .map(|(path, kind)| (path.0.clone(), *kind))
+                .collect()
+        }),
+    }))
 }

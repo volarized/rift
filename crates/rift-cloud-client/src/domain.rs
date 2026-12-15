@@ -336,15 +336,15 @@ mod tests {
 
     fn documentation() -> rift_protocol::documentation::DocumentationHit {
         serde_json::from_value(serde_json::json!({
-            "documentation_revision":"0123abcd",
+            "documentation_revision":"0000000000000001.1",
             "block": {
-                "identity":"1".repeat(64), "content_digest":"2".repeat(64),
+                "identity":r#"["block","README.md",0,40]"#,
                 "source":{"source":{"kind":"package","unit":"rift://source?namespace=cargo&package=helper&path=README.md"}},
                 "range":{"start":0,"end":40}, "line":1, "kind":"prose"
             },
             "source": {
                 "identity":{"source":{"kind":"package","unit":"rift://source?namespace=cargo&package=helper&path=README.md"}},
-                "revision":"3".repeat(64), "content_digest":"4".repeat(64),
+
                 "origin":{"location":"dependency","source_kind":"authored","package":{"manager":"cargo","registry":"crates.io","name":"helper","version":"1.0.0"}},
                 "format":"markdown", "media_type":"text/markdown", "selection":"package_archive", "byte_length":40
             }

@@ -460,7 +460,6 @@ mod tests {
             port: 41_873,
             identity: rift_protocol::lock::ProductIdentity {
                 version: "0.0.109".to_owned(),
-                schema_digest: "0".repeat(64),
             },
             root: home.join("workspace"),
             repository: false,

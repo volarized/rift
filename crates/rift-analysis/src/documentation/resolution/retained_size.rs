@@ -1,5 +1,5 @@
 use super::{
-    BTreeSet, CachedBlock, DependencyKey, DependencyState, DocumentationDigest, FragmentKey,
+    BTreeSet, CachedBlock, DependencyKey, DependencyState, DocumentationRecordKey, FragmentKey,
     LanguageKey, NameState, ReferenceState, ResolutionCache,
 };
 use get_size2::{GetSize, GetSizeTracker};
@@ -24,22 +24,22 @@ impl GetSize for ResolutionCache {
             .saturating_add(reverse)
             .saturating_add(states);
         bytes = bytes.saturating_add(rift_protocol::btree_material_bytes::<
-            DocumentationDigest,
+            DocumentationRecordKey,
             CachedBlock,
         >(self.blocks.len()));
         bytes = bytes.saturating_add(rift_protocol::btree_material_bytes::<
             DependencyKey,
-            BTreeSet<DocumentationDigest>,
+            BTreeSet<DocumentationRecordKey>,
         >(self.reverse.len()));
         bytes = bytes.saturating_add(rift_protocol::btree_material_bytes::<
             DependencyKey,
             DependencyState,
         >(self.states.len()));
         for values in self.reverse.values() {
-            bytes = bytes
-                .saturating_add(
-                    rift_protocol::btree_material_bytes::<DocumentationDigest, ()>(values.len()),
-                );
+            bytes = bytes.saturating_add(rift_protocol::btree_material_bytes::<
+                DocumentationRecordKey,
+                (),
+            >(values.len()));
         }
         (bytes, tracker)
     }

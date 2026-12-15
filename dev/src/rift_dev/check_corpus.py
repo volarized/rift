@@ -725,7 +725,7 @@ class Corpus:
         >>> def answer(bindings, page):
         ...     return {"answer": {"result": "bindings", "variables": ["slot", *rows[0]], "bindings": [{**row, "slot": term(0, "integer")} for row in bindings]}, "revision": "rift://revision/tree/" + "0" * 64, "pagination": {"page": page, "pages": 2, "max_results": 100, "total": 200}}
         >>> languages = [{"language": language, "enabled": True, "syntax": True, "include": ["**"]} for language in ("rust", "typescript", "typescript:tsx", "markdown")]
-        >>> orientation = {"configuration_revision": "0123abcd", "languages": languages}
+        >>> orientation = {"languages": languages}
         >>> client = SimpleNamespace(resource=AsyncMock(return_value=orientation), call=AsyncMock(side_effect=[answer(rows[:100], 1), answer(rows[100:], 2)]))
         >>> sample = Corpus(cast(Pin, SimpleNamespace(name="nextjs")), Path("rift"), Path("report"))
         >>> with patch.object(sample, "visible_paths", return_value=["src/test.ts", "src/ztest.tsx"]):
@@ -758,9 +758,6 @@ class Corpus:
         pool: list[JsonObject] = []
         represented: set[str] = set()
         orientation = await client.resource("rift://map")
-        string_value(
-            orientation.get("configuration_revision"), "configuration revision"
-        )
         configured = objects(orientation, "languages")
         groups = sample_paths(
             self.visible_paths(

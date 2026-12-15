@@ -1047,6 +1047,16 @@ mod tests {
 
     #[test]
     fn syntax_documents_publish_portable_facts_and_container_reference() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::syntax_documents_publish_portable_facts_and_container_reference"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let provider = RustSyntaxProvider::default();
         let path = ProjectPath::new("src/lib.rs").expect("path");
         let document = provider
@@ -1054,9 +1064,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "pub struct Beacon; impl Beacon { pub fn run() {} }",
-                    identity: Some(rift_core::FileDigest::of(
-                        "pub struct Beacon; impl Beacon { pub fn run() {} }".as_bytes(),
-                    )),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -1106,6 +1114,16 @@ mod tests {
     /// member's container reference names the declaration enclosing it.
     #[test]
     fn repeated_declarations_publish_distinct_keys_and_enclosing_containers() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::repeated_declarations_publish_distinct_keys_and_enclosing_containers"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let provider = RustSyntaxProvider::default();
         let path = ProjectPath::new("src/lib.rs").expect("path");
         let document = provider
@@ -1113,7 +1131,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "#[cfg(unix)]\nmod sys { pub fn open() {} }\n#[cfg(windows)]\nmod sys { pub fn open() {} }\n",
-                    identity: Some(rift_core::FileDigest::of("#[cfg(unix)]\nmod sys { pub fn open() {} }\n#[cfg(windows)]\nmod sys { pub fn open() {} }\n".as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -1152,6 +1170,16 @@ mod tests {
     /// every declaration of that name, whichever of the two the source writes first.
     #[test]
     fn export_aliases_publish_keys_after_the_declarations_they_share_a_name_with() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::export_aliases_publish_keys_after_the_declarations_they_share_a_name_with"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let provider = RustSyntaxProvider::default();
         let path = ProjectPath::new("src/facade.rs").expect("path");
         let text = "impl Task { pub fn start() {} }\npub use crate::task::{Job, Task};\nimpl Clone for Task { fn clone(&self) -> Self { Task } }\n";
@@ -1160,7 +1188,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text,
-                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -1222,6 +1250,16 @@ mod tests {
 
     #[test]
     fn publication_bound_accepts_exact_contribution_count() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::publication_bound_accepts_exact_contribution_count"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let provider = RustSyntaxProvider::default();
         let path = ProjectPath::new("src/lib.rs").expect("path");
         let document = provider
@@ -1229,7 +1267,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "pub struct Beacon;",
-                    identity: Some(rift_core::FileDigest::of("pub struct Beacon;".as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -1244,6 +1282,16 @@ mod tests {
 
     #[test]
     fn contribution_shares_signature_and_documentation_storage_with_syntax_facts() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::contribution_shares_signature_and_documentation_storage_with_syntax_facts"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let provider = RustSyntaxProvider::default();
         let path = ProjectPath::new("src/lib.rs").expect("path");
         let document = provider
@@ -1251,9 +1299,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "/// Beacon docs.\npub fn beacon(value: u8) -> u8 { value }\n",
-                    identity: Some(rift_core::FileDigest::of(
-                        "/// Beacon docs.\npub fn beacon(value: u8) -> u8 { value }\n".as_bytes(),
-                    )),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -1291,12 +1337,22 @@ mod tests {
 
     #[test]
     fn empty_python_module_publishes_its_empty_source_range() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::empty_python_module_publishes_its_empty_source_range"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let provider = crate::PythonSyntaxProvider::default();
         let path = ProjectPath::new("pkg/__init__.py").expect("path");
         let source = SyntaxSource {
             path: &path,
             text: "",
-            identity: Some(rift_core::FileDigest::of("".as_bytes())),
+            identity: Some(&fixture_file_key_1),
         };
         let document = provider
             .analyze(source, SyntaxLimits::default())
@@ -1324,6 +1380,15 @@ mod tests {
         use rift_protocol::read::PackageIdentity;
 
         use super::DocumentPlacement;
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_add_document_placed_files_declarations_under_the_supplied_unit_and_path"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
 
         let provider = RustSyntaxProvider::default();
         let path = ProjectPath::new("src/lib.rs").expect("path");
@@ -1332,10 +1397,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "pub fn spawn() {}\npub struct Runtime; impl Runtime { pub fn new() {} }",
-                    identity: Some(rift_core::FileDigest::of(
-                        "pub fn spawn() {}\npub struct Runtime; impl Runtime { pub fn new() {} }"
-                            .as_bytes(),
-                    )),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )

@@ -5,29 +5,29 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::Arc;
 
-use rift_core::{FileDigest, ProjectPath};
+use rift_core::{FileKey, ProjectPath};
 use rift_error::{ErrorContext, ErrorValue, RiftError, errors};
 use rift_protocol::read::Language;
 use rift_syntax::{SyntaxDocument, SyntaxFacts, SyntaxLimits, SyntaxProvider, SyntaxSource};
 
-use crate::{PackageSource, analyzer_digest};
+use crate::{PackageSource, analyzer_revision};
 use rift_protocol::identity::SymbolNamespace;
 
 /// The inputs that decide one shipped provider's syntax facts.
 ///
-/// Paths and package versions are assigned during package assembly. The analyzer digest
-/// covers the checked source manifest. A caller retaining facts across builds must also
+/// Paths and package versions are assigned during package assembly. The analyzer revision
+/// names the build that derived the facts. A caller retaining facts across builds must also
 /// establish agreement with the parser dependencies its build resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageSyntaxIdentity {
     /// Identity key of the source the facts were parsed from.
-    pub source_identity: FileDigest,
+    pub source_identity: FileKey,
     /// Actual provider language, including its dialect.
     pub language: Language,
     /// Effective bounds used by the provider.
     pub limits: SyntaxLimits,
-    /// Full digest returned by [`analyzer_digest`].
-    pub analyzer_digest: String,
+    /// Build revision returned by [`analyzer_revision`].
+    pub analyzer_revision: String,
 }
 
 /// Shared per-file facts and the inputs their producer used.
@@ -51,7 +51,7 @@ impl PackageSyntax {
         Self { identity, facts }
     }
 
-    /// Returns the producer inputs, including the full analyzer digest.
+    /// Returns the producer inputs, including the analyzer build revision.
     #[must_use]
     pub const fn identity(&self) -> &PackageSyntaxIdentity {
         &self.identity
@@ -117,7 +117,7 @@ impl<'source> PackageSyntaxSource<'source> {
                 source_identity: file.release_identity(owner, release_version),
                 language,
                 limits,
-                analyzer_digest: analyzer_digest(),
+                analyzer_revision: analyzer_revision().0,
             },
             provider,
             documentation,
@@ -192,7 +192,7 @@ impl<'source> PackageSyntaxSource<'source> {
                         SyntaxSource {
                             path: self.file.path(),
                             text: self.file.text(),
-                            identity: Some(self.identity.source_identity),
+                            identity: Some(&self.identity.source_identity),
                         },
                         self.identity.limits,
                     )
@@ -253,21 +253,18 @@ mod tests {
         let file = PackageSource::new(&path, "pub fn open() {}\n");
         let source = |key| {
             PackageSyntaxSource::new(
-                file.with_identity(rift_core::FileDigest::from_bytes([key; 32]))
-                    .with_capture_identity(Some(rift_core::FileIdentity::Blob {
-                        id: rift_core::GitBlobId::from_bytes([key; 20]),
-                        length: file.text().len() as u64,
-                    })),
+                file.with_identity(key),
                 &owner,
                 "0.0.0",
                 &language,
                 SyntaxLimits::default(),
             )
         };
-        let first = source(1);
+        let first_key = crate::test_capture::digest(file.text());
+        let first = source(&first_key);
         let syntax = first.parse()?;
         assert!(first.accepts(&syntax));
-        assert!(!source(2).accepts(&syntax));
+        assert!(!source(&crate::test_capture::digest("pub fn moved() {}\n")).accepts(&syntax));
         Ok(())
     }
 }

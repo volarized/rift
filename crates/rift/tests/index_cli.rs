@@ -381,7 +381,6 @@ async fn info_reads_each_projects_live_index_status_once() -> TestResult {
         token: "s".repeat(43),
         identity: ProductIdentity {
             version: "0.0.1".to_owned(),
-            schema_digest: "a".repeat(64),
         },
         root: None,
         namespace: None,

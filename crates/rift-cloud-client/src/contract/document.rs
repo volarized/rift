@@ -574,7 +574,7 @@ fn bounds_value() -> Value {
             "sources",
             "edges",
         ],
-        "analyzer_revision": "8f3371e3",
+        "analyzer_revision": "0000000000000001.1",
         "corpus_revision": "9ed97ad7",
         "required_search_fields": ["name", "qualified_name", "documentation", "signature"],
         "bounds": {
@@ -593,7 +593,7 @@ fn bounds_value() -> Value {
             "warnings_max": 32,
             "source_bytes_max": 33_554_432,
         },
-        "documentation_revision": "8f3371e3",
+        "documentation_revision": "0000000000000001.1",
         "edge_features": [
             {
                 "direction": "in",
@@ -911,9 +911,9 @@ fn search_200_valid_value() -> Value {
     json!({
         "items": search_200_valid_value_items(),
         "warnings": [],
-        "analyzer_revision": "8f3371e3",
+        "analyzer_revision": "0000000000000001.1",
         "corpus_revision": "9ed97ad7",
-        "documentation_revision": "8f3371e3",
+        "documentation_revision": "0000000000000001.1",
         "view": {
             "id": "eyJ2ZXJzaW9uIjo0LCJzbG90IjoxMTcsImRlc2NyaXB0b3JfZGlnZXN0IjoiOTA0ZmE0YzJiYWMyYjUwNjQ5OGJlYjZhMGRiYmZmZmQ2OTdhM2I3MWNjOWI5MzhiZGM4NDdhYjgzZWM3M2NjMiIsImNvbGxlY3Rpb25fY29udGV4dCI6ImQyZDgyNGIzMjA5NTczNDM4M2U4MGZmMmY3ZjRjNzQzNmRiZGM0NDFkM2RlOTZlNGMxNzlkMjljMjkzM2JlOTIiLCJleHBpcmVzX2F0IjoxNzk0OTE4NTUwfQ.l1PfACRL2gkCmojWRbbDLf6N28_dqya4hwfn5Yp2tvU",
             "expires_at": "2026-11-17T12:29:10Z",
@@ -938,14 +938,13 @@ fn search_200_valid() -> Value {
 fn search_200_documentation_value_items_1_documentation() -> Value {
     json!({
         "block": {
-            "identity": "46e487b5adde3604c4215057f426a24d62fab95d73378462d7315a36a4b1ef1c",
+            "identity": r#"["block","package-documentation",1]"#,
             "source": {
                 "source": {
                     "unit": "rift://source?namespace=cargo&package=itoa&path=README.md",
                     "kind": "package",
                 },
             },
-            "content_digest": "84c5a4fa3088f8ba8bfc525e77420692fd4420fca76c1cd6223b32cc09792407",
             "heading_path": [
                 {
                     "level": 1,
@@ -975,8 +974,8 @@ fn search_200_documentation_value_items_1_documentation() -> Value {
                     "kind": "package",
                 },
             },
-            "revision": "1305bd79675db0194915d9bc91bd0b3cf9487bc1126e05bf46b48ab43edce44b",
-            "content_digest": "1305bd79675db0194915d9bc91bd0b3cf9487bc1126e05bf46b48ab43edce44b",
+
+
             "origin": {
                 "location": "dependency",
                 "package": {
@@ -992,7 +991,7 @@ fn search_200_documentation_value_items_1_documentation() -> Value {
             "selection": "package_archive",
             "byte_length": 2299,
         },
-        "documentation_revision": "8f3371e3",
+        "documentation_revision": "0000000000000001.1",
     })
 }
 
@@ -1012,14 +1011,13 @@ fn search_200_documentation_value_items_1() -> Value {
 fn search_200_documentation_value_items_2_documentation() -> Value {
     json!({
         "block": {
-            "identity": "f663ab705633739b8337b6bf483ada4a06b675b7930fb15f704d3394fff9cfd9",
+            "identity": r#"["block","package-documentation",2]"#,
             "source": {
                 "source": {
                     "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
                     "kind": "package",
                 },
             },
-            "content_digest": "2978679e0059ba28e4bd2ffe908cc5061de407ba86a5f29303c0485e4df2236c",
             "range": {
                 "start": 3488,
                 "end": 3557,
@@ -1044,8 +1042,8 @@ fn search_200_documentation_value_items_2_documentation() -> Value {
                     "kind": "package",
                 },
             },
-            "revision": "e962338e1886873aa7c3399ec89aa5378ccbfed712b9690f043628079390a34f",
-            "content_digest": "e962338e1886873aa7c3399ec89aa5378ccbfed712b9690f043628079390a34f",
+
+
             "origin": {
                 "location": "dependency",
                 "package": {
@@ -1062,7 +1060,7 @@ fn search_200_documentation_value_items_2_documentation() -> Value {
             "byte_length": 16904,
             "language": "rust",
         },
-        "documentation_revision": "8f3371e3",
+        "documentation_revision": "0000000000000001.1",
     })
 }
 
@@ -1073,14 +1071,13 @@ fn search_200_documentation_value_items_2() -> Value {
 fn search_200_documentation_value_items_3_documentation() -> Value {
     json!({
         "block": {
-            "identity": "85dfa46fdad18c2999e196ad6a0563a89b67e60a521195e1b006aefe89131331",
+            "identity": r#"["block","package-documentation",3]"#,
             "source": {
                 "source": {
                     "unit": "rift://source?namespace=cargo&package=itoa&path=src/lib.rs",
                     "kind": "package",
                 },
             },
-            "content_digest": "639b0f72b8f659492cd5e727fbad6271312a66d066708fb53ba3e7ab042ca806",
             "range": {
                 "start": 2116,
                 "end": 2195,
@@ -1105,8 +1102,8 @@ fn search_200_documentation_value_items_3_documentation() -> Value {
                     "kind": "package",
                 },
             },
-            "revision": "e962338e1886873aa7c3399ec89aa5378ccbfed712b9690f043628079390a34f",
-            "content_digest": "e962338e1886873aa7c3399ec89aa5378ccbfed712b9690f043628079390a34f",
+
+
             "origin": {
                 "location": "dependency",
                 "package": {
@@ -1123,7 +1120,7 @@ fn search_200_documentation_value_items_3_documentation() -> Value {
             "byte_length": 16904,
             "language": "rust",
         },
-        "documentation_revision": "8f3371e3",
+        "documentation_revision": "0000000000000001.1",
     })
 }
 
@@ -1143,9 +1140,9 @@ fn search_200_documentation_value() -> Value {
     json!({
         "items": search_200_documentation_value_items(),
         "warnings": [],
-        "analyzer_revision": "8f3371e3",
+        "analyzer_revision": "0000000000000001.1",
         "corpus_revision": "9ed97ad7",
-        "documentation_revision": "8f3371e3",
+        "documentation_revision": "0000000000000001.1",
         "view": {
             "id": "eyJ2ZXJzaW9uIjo0LCJzbG90IjoxMTcsImRlc2NyaXB0b3JfZGlnZXN0IjoiOTA0ZmE0YzJiYWMyYjUwNjQ5OGJlYjZhMGRiYmZmZmQ2OTdhM2I3MWNjOWI5MzhiZGM4NDdhYjgzZWM3M2NjMiIsImNvbGxlY3Rpb25fY29udGV4dCI6ImQyZDgyNGIzMjA5NTczNDM4M2U4MGZmMmY3ZjRjNzQzNmRiZGM0NDFkM2RlOTZlNGMxNzlkMjljMjkzM2JlOTIiLCJleHBpcmVzX2F0IjoxNzk0OTE4NTUwfQ.l1PfACRL2gkCmojWRbbDLf6N28_dqya4hwfn5Yp2tvU",
             "expires_at": "2026-11-17T12:29:10Z",
@@ -1280,7 +1277,7 @@ fn patterns_200_valid_value() -> Value {
         "pattern": "pub fn format",
         "items": patterns_200_valid_value_items(),
         "warnings": [],
-        "analyzer_revision": "8f3371e3",
+        "analyzer_revision": "0000000000000001.1",
         "corpus_revision": "9ed97ad7",
         "view": {
             "id": "eyJ2ZXJzaW9uIjo0LCJzbG90IjoxMTcsImRlc2NyaXB0b3JfZGlnZXN0IjoiOTA0ZmE0YzJiYWMyYjUwNjQ5OGJlYjZhMGRiYmZmZmQ2OTdhM2I3MWNjOWI5MzhiZGM4NDdhYjgzZWM3M2NjMiIsImNvbGxlY3Rpb25fY29udGV4dCI6ImQyZDgyNGIzMjA5NTczNDM4M2U4MGZmMmY3ZjRjNzQzNmRiZGM0NDFkM2RlOTZlNGMxNzlkMjljMjkzM2JlOTIiLCJleHBpcmVzX2F0IjoxNzk0OTE4NTUwfQ.l1PfACRL2gkCmojWRbbDLf6N28_dqya4hwfn5Yp2tvU",

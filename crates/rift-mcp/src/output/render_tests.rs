@@ -260,9 +260,8 @@ fn documentation_hit_at(
         .map(|name| json!({"level": 1, "name": name}))
         .collect();
     let mut block = json!({
-        "identity": "a".repeat(64),
+        "identity": r#"["block","README.md",0,40]"#,
         "source": {"source": {"kind": "project", "path": place}},
-        "content_digest": "b".repeat(64),
         "heading_path": heading_path,
         "range": {"start": 0, "end": 40},
         "line": line,
@@ -275,15 +274,14 @@ fn documentation_hit_at(
         "block": block,
         "source": {
             "identity": {"source": {"kind": "project", "path": place}},
-            "revision": "c".repeat(64),
-            "content_digest": "d".repeat(64),
+
             "origin": {"location": "project", "source_kind": "authored"},
             "format": "markdown",
             "media_type": "text/markdown",
             "selection": "workspace",
             "byte_length": 40
         },
-        "documentation_revision": "3f9a1c2e"
+        "documentation_revision": "0000000000000001.1"
     }))
     .expect("documentation hit deserializes")
 }

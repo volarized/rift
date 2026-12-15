@@ -36,7 +36,7 @@ use rift_core::ProjectPath;
 use rift_error::{RiftError, errors};
 use rift_lsp::RustMacroDeclarationKind::{Function, Parameter, Static};
 use rift_lsp::capabilities::PositionEncoding;
-use rift_lsp::session::{EngineLaunch, EngineReadiness, EngineSession, OPEN_DOCUMENTS_MAX};
+use rift_lsp::session::{EngineLaunch, EngineReadiness, EngineSession};
 use rift_lsp::uri::TreeRoot;
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, DuplexStream};
@@ -1316,13 +1316,12 @@ async fn a_frame_dropped_mid_write_leaves_the_session_not_intact() {
     engine_task.abort();
 }
 
-/// Past `OPEN_DOCUMENTS_MAX` open documents the record is incomplete, so the
-/// session no longer reads as intact: it could not close every document it opened.
+/// Every opened document remains recorded and can be closed.
 #[tokio::test]
-async fn a_document_opened_past_the_record_bound_leaves_the_session_not_intact() {
+async fn every_opened_document_is_recorded_and_closed() {
     let (_workspace, mut session, engine_task) = started(|mut engine| async move {
         engine.handshake(full_capabilities()).await;
-        for _document in 0..=OPEN_DOCUMENTS_MAX {
+        for _document in 0..65 {
             let opened = engine.next_message().await;
             assert_eq!(
                 opened["method"],
@@ -1330,9 +1329,15 @@ async fn a_document_opened_past_the_record_bound_leaves_the_session_not_intact()
                 "{opened:#}"
             );
         }
+        for _document in 0..65 {
+            assert_eq!(
+                engine.next_message().await["method"],
+                json!("textDocument/didClose")
+            );
+        }
     })
     .await;
-    for index in 0..OPEN_DOCUMENTS_MAX {
+    for index in 0..64 {
         let document = path(&format!("src/f{index}.rs"));
         session
             .open(&document, "rust", String::new())
@@ -1343,11 +1348,12 @@ async fn a_document_opened_past_the_record_bound_leaves_the_session_not_intact()
     session
         .open(&path("src/past.rs"), "rust", String::new())
         .await
-        .expect("didOpen is sent past the record bound");
-    assert!(
-        !session.is_intact(),
-        "a document past the record bound goes unrecorded"
-    );
+        .expect("every didOpen is sent");
+    assert!(session.is_intact(), "every document remains recorded");
+    session
+        .close_open_documents()
+        .await
+        .expect("all documents close");
     join(engine_task).await;
 }
 
@@ -3023,7 +3029,7 @@ async fn answer_rust_declaration_requests(mut engine: ScriptedEngine<DuplexStrea
 }
 
 #[tokio::test]
-async fn rust_declarations_require_the_exact_open_source_and_decode_the_negotiated_legend() {
+async fn rust_declarations_require_the_open_version_and_decode_the_negotiated_legend() {
     const SOURCE: &str = concat!(
         "é🪿 alpha beta\r\n\r\n\r\n\r\n hold\r\n gamma delta",
         "\r\n\r\n\r\n fenced\r\n after\r\nTOP FIELD RAW NOT TAG USE",
@@ -3034,7 +3040,7 @@ async fn rust_declarations_require_the_exact_open_source_and_decode_the_negotiat
     let file = path("lib.rs");
     assert_eq!(
         session
-            .rust_declarations(&file, SOURCE)
+            .rust_declarations(&file, session.document_version(), SOURCE)
             .await
             .expect("unopened fallback"),
         None
@@ -3045,21 +3051,18 @@ async fn rust_declarations_require_the_exact_open_source_and_decode_the_negotiat
         .expect("open exact source");
     assert_eq!(
         session
-            .rust_declarations(&file, "stale")
+            .rust_declarations(&file, session.document_version() - 1, SOURCE)
             .await
-            .expect("wrong source fallback"),
+            .expect("stale version fallback"),
         None
     );
     let observations = session
-        .rust_declarations(&file, SOURCE)
+        .rust_declarations(&file, session.document_version(), SOURCE)
         .await
         .expect("answered")
         .expect("valid full answer");
     assert_eq!(observations.path(), &file);
-    assert_eq!(
-        observations.digest(),
-        rift_core::FileDigest::of(SOURCE.as_bytes())
-    );
+    assert_eq!(observations.version(), session.document_version());
     let bindings = observations
         .tokens()
         .iter()
@@ -3106,7 +3109,7 @@ async fn rust_declarations_require_the_exact_open_source_and_decode_the_negotiat
     for _ in BAD_RUST_DECLARATION_TOKENS {
         assert_eq!(
             session
-                .rust_declarations(&file, SOURCE)
+                .rust_declarations(&file, session.document_version(), SOURCE)
                 .await
                 .expect("malformed token fallback"),
             None
@@ -3115,7 +3118,7 @@ async fn rust_declarations_require_the_exact_open_source_and_decode_the_negotiat
     session.close(&file).await.expect("close");
     assert_eq!(
         session
-            .rust_declarations(&file, SOURCE)
+            .rust_declarations(&file, session.document_version(), SOURCE)
             .await
             .expect("closed fallback"),
         None
@@ -3149,10 +3152,77 @@ async fn rust_declarations_skip_an_engine_without_full_tokens() {
         .expect("open");
     assert_eq!(
         session
-            .rust_declarations(&file, "let value = 1;")
+            .rust_declarations(&file, session.document_version(), "let value = 1;")
             .await
             .expect("unsupported fallback"),
         None
+    );
+    session.shutdown().await;
+    join(task).await;
+}
+
+#[tokio::test]
+async fn rust_macro_expansions_require_the_open_version() {
+    let (_workspace, mut session, task) = started(|mut engine| async move {
+        engine.handshake(full_capabilities()).await;
+        assert_eq!(
+            engine.next_message().await["method"],
+            "textDocument/didOpen"
+        );
+        let (id, _) = engine.expect_request("rust-analyzer/expandMacro").await;
+        engine
+            .respond(&id, json!({"name":"choose", "expansion":"fn chosen() {}"}))
+            .await;
+        assert_eq!(
+            engine.next_message().await["method"],
+            "textDocument/didClose"
+        );
+        let (id, _) = engine.expect_request("shutdown").await;
+        engine.respond(&id, Value::Null).await;
+        engine.expect_request("exit").await;
+    })
+    .await;
+    let file = path("lib.rs");
+    let positions = [Position {
+        line: 0,
+        character: 0,
+    }];
+    assert!(
+        session
+            .rust_macro_expansions(&file, 0, &positions)
+            .await
+            .expect("unopened")
+            .is_none()
+    );
+    session
+        .open(&file, "rust", "choose!();".to_owned())
+        .await
+        .expect("open");
+    let version = session.document_version();
+    assert!(
+        session
+            .rust_macro_expansions(&file, version - 1, &positions)
+            .await
+            .expect("stale")
+            .is_none()
+    );
+    let answers = session
+        .rust_macro_expansions(&file, version, &positions)
+        .await
+        .expect("request")
+        .expect("current version");
+    assert_eq!(answers.len(), 1);
+    assert_eq!(
+        answers[0].as_ref().expect("expansion").expansion,
+        "fn chosen() {}"
+    );
+    session.close(&file).await.expect("close");
+    assert!(
+        session
+            .rust_macro_expansions(&file, version, &positions)
+            .await
+            .expect("closed")
+            .is_none()
     );
     session.shutdown().await;
     join(task).await;

@@ -4,8 +4,8 @@ use std::io::{self, Write};
 use std::sync::Arc;
 
 use rift_core::{
-    ContributionReference, DeclarationBinding, FileDigest, ProjectPath, ProviderId,
-    ProviderSymbolId, SourceRange, SourceUnitId,
+    ContributionReference, DeclarationBinding, ProjectPath, ProviderId, ProviderSymbolId,
+    SourceRange, SourceUnitId,
 };
 use rift_protocol::identity::SymbolAddress;
 use rift_provider::{NormalizedGraph, NormalizedTarget};
@@ -54,7 +54,7 @@ impl<K: std::ops::Deref<Target = RawValue>, O: std::ops::Deref<Target = RawValue
 /// The exact per-file inputs of a stored pass, compared without an aggregate digest.
 #[derive(Serialize)]
 struct SourceKey {
-    identity: rift_protocol::file_identity::FileIdentity,
+    identity: rift_core::FileKey,
     language: rift_protocol::read::Language,
     bounds: (u64, u64, u64),
     placement: serde_json::Value,
@@ -100,7 +100,7 @@ impl StaticReplay {
             .map(|path| self.path_witness(path))
             .collect::<Option<Vec<_>>>()?;
         let artifact = Artifact {
-            analyzer: env!("RIFT_ANALYZER_DIGEST").to_owned(),
+            analyzer: env!("RIFT_ANALYZER_REVISION").to_owned(),
             path: path.as_str().to_owned(),
             source: source.portable()?,
             paths,
@@ -199,7 +199,7 @@ impl Source {
         let facts = self.facts.upgrade()?;
         let bounds = facts.syntax_limits()?;
         Some(SourceKey {
-            identity: self.identity?,
+            identity: self.identity.clone()?,
             language: facts.language().clone(),
             bounds: (
                 u64::try_from(bounds.source_bytes_max()).ok()?,
@@ -236,7 +236,7 @@ pub(super) fn restore(
         mut entry,
     } = serde_json::from_slice::<Artifact<Entry>>(payload).ok()?;
     let document = file.document;
-    if analyzer != env!("RIFT_ANALYZER_DIGEST")
+    if analyzer != env!("RIFT_ANALYZER_REVISION")
         || document.path.as_str() != path
         || replay.path_witness(&path)? != PathWitness::Present(source)
         || entry.files.len().saturating_add(entry.targets.len()) > super::READS_MAX
@@ -286,8 +286,7 @@ impl StoredReference {
 
     fn restore(self) -> Option<ContributionReference> {
         let Self(provider, symbol) = self;
-        if provider != SYNTAX_PROVIDER_ID || symbol.len() > rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX
-        {
+        if provider != SYNTAX_PROVIDER_ID {
             return None;
         }
         Some(ContributionReference::new(
@@ -539,23 +538,5 @@ pub(super) mod graph_read {
                 Ok((target, binding))
             })
             .transpose()
-    }
-}
-
-pub(in crate::static_resolution) mod source_identity {
-    use super::{Deserialize, Deserializer, FileDigest, Serialize, Serializer};
-    const DIGEST_BYTES: usize = 32;
-
-    pub(in crate::static_resolution) fn serialize<S: Serializer>(
-        value: &FileDigest,
-        s: S,
-    ) -> Result<S::Ok, S::Error> {
-        value.as_bytes().serialize(s)
-    }
-
-    pub(in crate::static_resolution) fn deserialize<'de, D: Deserializer<'de>>(
-        d: D,
-    ) -> Result<FileDigest, D::Error> {
-        <[u8; DIGEST_BYTES]>::deserialize(d).map(FileDigest::from_bytes)
     }
 }

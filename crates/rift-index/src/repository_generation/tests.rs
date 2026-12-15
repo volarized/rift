@@ -1,3 +1,4 @@
+use rift_core::FileKey;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -29,14 +30,17 @@ fn view(root: &Path, policy: &str) -> Result<RepositoryView, Box<dyn std::error:
         .ok_or_else(|| "missing repository".into())
 }
 fn put<'a>(path: &'a ProjectPath, text: &'a str) -> GenerationChange<'a> {
+    put_key(path, text, crate::test_capture(text))
+}
+fn put_key<'a>(path: &'a ProjectPath, text: &'a str, key: FileKey) -> GenerationChange<'a> {
     GenerationChange {
         path,
         file: Some(GenerationFile {
             source: text,
-            source_digest: rift_core::FileDigest::of(text.as_bytes()),
+            source_key: key,
             executable: false,
             lexical: Some(b"[]"),
-            lexical_context: Some(rift_core::FileDigest::of(text.as_bytes())),
+            lexical_context: Some("[true,false,false,null]".to_owned()),
             semantic: Some((context(), b"shared semantic facts")),
         }),
     }
@@ -119,7 +123,7 @@ fn a_cold_capture_replaces_postings_when_only_the_files_framework_context_change
     )?;
     let after = store.head()?.expect("cold checkout after component change");
     let current = store.inventory(after.id, 32)?;
-    assert_eq!(original[&path].digest, current[&path].digest);
+    assert_eq!(original[&path].file_key, current[&path].file_key);
     assert_ne!(
         original[&path].lexical_context,
         current[&path].lexical_context
@@ -214,7 +218,7 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     assert_eq!(after.commit, before.commit);
     assert_ne!(after.revision, before.revision);
     let current = store.inventory(after.id, 32)?;
-    assert_ne!(current[&opened].digest, original[&opened].digest);
+    assert_ne!(current[&opened].file_key, original[&opened].file_key);
     let close = ProjectPath::new("close.ts")?;
     assert_eq!(current[&close], original[&close]);
 
@@ -425,8 +429,8 @@ fn a_seeded_commit_names_each_file_by_its_blob_id() -> TestResult {
     };
     let path = ProjectPath::new("seeded.rs")?;
     assert_eq!(
-        store.inventory(seeded.id, 32)?[&path].digest,
-        rift_core::FileDigest::of_identity(identity)
+        store.inventory(seeded.id, 32)?[&path].file_key,
+        rift_core::FileKey::captured(std::path::Path::new(path.as_str()), identity)
     );
     Ok(())
 }
@@ -532,22 +536,28 @@ fn a_large_source_the_store_holds_is_shared_by_a_later_path() -> TestResult {
         ProjectPath::new("first.rs")?,
         ProjectPath::new("second.rs")?,
     );
-    let base = published(store.publish(None, None, "first", None, &[put(&first, &text)])?);
+    let digest = crate::test_capture(&text);
+    let base = published(store.publish(
+        None,
+        None,
+        "first",
+        None,
+        &[put_key(&first, &text, digest.clone())],
+    )?);
     let next = published(store.publish(
         Some(base.id),
         Some(base.id),
         "second",
         None,
-        &[put(&second, &text)],
+        &[put_key(&second, &text, digest.clone())],
     )?);
     for path in [&first, &second] {
         let file = store.file(next.id, path)?.expect("stored path");
         assert_eq!(file.source, text);
     }
-    let digest = rift_core::FileDigest::of(text.as_bytes());
     let copies: u32 = Connection::open(&store.store.path)?.query_row(
-        "SELECT count(*) FROM repo_payloads WHERE digest=?1",
-        [digest.as_bytes()],
+        "SELECT count(*) FROM repo_payloads WHERE source_key=?1",
+        [super::stored_key(&digest)?],
         |row| row.get(0),
     )?;
     assert_eq!(copies, 1);
@@ -644,7 +654,7 @@ fn compaction_folds_old_deltas_and_preserves_shared_commit_and_view_rows() -> Te
     let before = view.inventory(third.id, 5)?;
     assert_eq!(
         before[&a].lexical_context,
-        Some(rift_core::FileDigest::of(b"a2")),
+        Some("[true,false,false,null]".to_owned()),
     );
     assert!(WorkspaceContentCache::compact_repository(tmp.path())?);
     assert_eq!(view.inventory(third.id, 5)?, before);
@@ -802,7 +812,11 @@ impl Revisions {
                     semantic: Some((context(), facts.as_bytes())),
                     ..GenerationFile::source(
                         source,
-                        rift_core::FileDigest::of(source.as_bytes()),
+                        FileKey::released(
+                            "repository-fixture".into(),
+                            "1".into(),
+                            path.as_str().into(),
+                        ),
                         false,
                     )
                 }),
@@ -814,7 +828,15 @@ impl Revisions {
             Some(commit.id),
             "tree",
             None,
-            &[put(&self.paths[0], analyzer)],
+            &[put_key(
+                &self.paths[0],
+                analyzer,
+                FileKey::released(
+                    "repository-checkout-fixture".into(),
+                    analyzer.into(),
+                    self.paths[0].as_str().into(),
+                ),
+            )],
         )?);
         Ok((view, head))
     }
@@ -835,7 +857,7 @@ fn a_new_analyzer_revision_retires_earlier_scopes_and_reuses_their_pages() -> Te
     let tmp = tempfile::tempdir()?;
     init(tmp.path());
     let revisions = Revisions::new(tmp.path())?;
-    let current = rift_analysis::analyzer_digest();
+    let current = rift_analysis::analyzer_revision().0;
     let analyzers = [
         "0".repeat(current.len()),
         "1".repeat(current.len()),
@@ -928,7 +950,7 @@ fn compaction_retires_a_scope_an_earlier_revision_wrote_after_its_retirement() -
     let tmp = tempfile::tempdir()?;
     init(tmp.path());
     let revisions = Revisions::new(tmp.path())?;
-    let current = rift_analysis::analyzer_digest();
+    let current = rift_analysis::analyzer_revision().0;
     let (earlier, _) = revisions.seed(&"0".repeat(current.len()))?;
     let (view, head) = revisions.seed(&current)?;
     let retired = pages(&revisions.store)?;
@@ -955,7 +977,14 @@ fn compaction_retires_a_scope_an_earlier_revision_wrote_after_its_retirement() -
         )?,
         current
     );
-    assert_eq!(rows(&db, "repo_scopes")?, 1);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM repo_scopes WHERE analyzer IS NOT NULL",
+            [],
+            |row| row.get::<_, i64>(0)
+        )?,
+        1
+    );
     assert!(pages(&revisions.store)? <= retired);
     Ok(())
 }
@@ -975,7 +1004,7 @@ fn the_first_publish_retires_generations_no_revision_registered() -> TestResult 
     let tmp = tempfile::tempdir()?;
     init(tmp.path());
     let revisions = Revisions::new(tmp.path())?;
-    let current = rift_analysis::analyzer_digest();
+    let current = rift_analysis::analyzer_revision().0;
     let (earlier, _) = revisions.seed(&"0".repeat(current.len()))?;
     let db = Connection::open(&revisions.store)?;
     // A file written before scopes were registered holds the same rows and no registry.
@@ -1003,10 +1032,20 @@ fn the_first_publish_retires_generations_no_revision_registered() -> TestResult 
 #[test]
 fn the_first_syntax_flush_retires_earlier_revisions() -> TestResult {
     use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::the_first_syntax_flush_retires_earlier_revisions"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let tmp = tempfile::tempdir()?;
     init(tmp.path());
     let revisions = Revisions::new(tmp.path())?;
-    let current = rift_analysis::analyzer_digest();
+    let current = rift_analysis::analyzer_revision().0;
     let (earlier, _) = revisions.seed(&"0".repeat(current.len()))?;
 
     let provider = registry::provider_for_extension("rs").ok_or("Rust provider")?;
@@ -1018,14 +1057,20 @@ fn the_first_syntax_flush_retires_earlier_revisions() -> TestResult {
             SyntaxSource {
                 path: &path,
                 text: source,
-                identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             },
             limits,
         )?
         .into_facts();
     let cache = WorkspaceContentCache::default().for_workspace(tmp.path())?;
     cache.remember(
-        rift_core::FileDigest::of(source.as_bytes()),
+        &FileKey::captured(
+            &tmp.path().join(path.as_str()),
+            rift_protocol::file_identity::FileIdentity::Blob {
+                id: rift_protocol::file_identity::GitBlobId::from_bytes([7; 20]),
+                length: u64::try_from(source.len())?,
+            },
+        ),
         (limits, 0),
         provider,
         &facts,
@@ -1039,7 +1084,14 @@ fn the_first_syntax_flush_retires_earlier_revisions() -> TestResult {
     let db = Connection::open(&revisions.store)?;
     assert_eq!(rows(&db, "repo_generations")?, 0);
     assert_eq!(rows(&db, "repo_semantic")?, 0);
-    assert_eq!(rows(&db, "repo_scopes")?, 0);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM repo_scopes WHERE analyzer IS NOT NULL",
+            [],
+            |row| row.get::<_, i64>(0)
+        )?,
+        0
+    );
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM source_syntax WHERE analyzer=?1",
@@ -1122,7 +1174,6 @@ fn a_workspace_publication_under_a_new_revision_replaces_the_earlier_seed() -> T
 #[test]
 fn semantic_lookup_shares_committed_candidates_only_within_the_same_project_and_policy()
 -> TestResult {
-    use rift_core::FileDigest;
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("main");
     std::fs::create_dir(&root)?;
@@ -1136,13 +1187,19 @@ fn semantic_lookup_shares_committed_candidates_only_within_the_same_project_and_
     let other = view(&linked, "other")?;
     let file = ProjectPath::new("main.ts")?;
     let elsewhere = ProjectPath::new("other.ts")?;
-    let digest = FileDigest::of(b"source");
-    let lookup = |view: &RepositoryView| view.semantic_candidate(&file, digest, context());
+    let [digest, other_digest] = [1_u8, 2].map(|generation| {
+        FileKey::released(
+            "semantic-fixture".into(),
+            generation.to_string(),
+            "main.ts".into(),
+        )
+    });
+    let lookup = |view: &RepositoryView| view.semantic_candidate(&file, &digest, context());
     let replace = |bytes: &'static [u8]| GenerationChange {
         path: &file,
         file: Some(GenerationFile {
             source: "source",
-            source_digest: rift_core::FileDigest::of("source".as_bytes()),
+            source_key: digest.clone(),
             executable: false,
             lexical: None,
             lexical_context: None,
@@ -1155,42 +1212,42 @@ fn semantic_lookup_shares_committed_candidates_only_within_the_same_project_and_
         .with_repository_replay(&SymbolNamespace::Local, "configured")?;
     assert_eq!(
         checked
-            .semantic_candidate(&file, digest, context())
+            .semantic_candidate(&file, &digest, context())
             .as_deref(),
         Some(b"base".as_slice())
     );
     assert!(
         checked
             .for_workspace(&root)?
-            .semantic_candidate(&file, digest, context())
+            .semantic_candidate(&file, &digest, context())
             .is_none()
     );
     assert!(
         checked
             .for_workspace(tmp.path())?
-            .semantic_candidate(&file, digest, context())
+            .semantic_candidate(&file, &digest, context())
             .is_none()
     );
     assert!(
         checked
             .with_repository_replay(&SymbolNamespace::Local, "other")?
-            .semantic_candidate(&file, digest, context())
+            .semantic_candidate(&file, &digest, context())
             .is_none()
     );
     assert_eq!(lookup(&side)?.as_deref(), Some(b"base".as_slice()));
     assert!(
-        side.semantic_candidate(&elsewhere, digest, context())?
+        side.semantic_candidate(&elsewhere, &digest, context())?
             .is_none()
     );
     assert!(
-        side.semantic_candidate(&file, FileDigest::of(b"other"), context())?
+        side.semantic_candidate(&file, &other_digest, context())?
             .is_none()
     );
     assert!(lookup(&other)?.is_none());
     std::fs::create_dir(root.join("nested"))?;
     assert!(
         view(&root.join("nested"), "configured")?
-            .semantic_candidate(&file, digest, context())?
+            .semantic_candidate(&file, &digest, context())?
             .is_none()
     );
     let _ = other.publish(None, None, "foreign", None, &[replace(b"foreign")])?;
@@ -1217,7 +1274,6 @@ fn semantic_lookup_shares_committed_candidates_only_within_the_same_project_and_
 
 #[test]
 fn invalid_repository_payload_is_a_replay_cache_miss() -> TestResult {
-    use rift_core::FileDigest;
     let root = tempfile::tempdir()?;
     init(root.path());
     let cache = WorkspaceContentCache::default()
@@ -1227,19 +1283,30 @@ fn invalid_repository_payload_is_a_replay_cache_miss() -> TestResult {
         .repository_view(&SymbolNamespace::Local, "policy")?
         .expect("Git view");
     let path = ProjectPath::new("lib.rs")?;
-    view.publish_commit("base", None, &[put(&path, "source")])?;
-    let digest = FileDigest::of(b"source");
-    assert!(cache.semantic_candidate(&path, digest, context()).is_some());
+    let digest = crate::test_capture("source");
+    view.publish_commit("base", None, &[put_key(&path, "source", digest.clone())])?;
+    assert!(
+        cache
+            .semantic_candidate(&path, &digest, context())
+            .is_some()
+    );
     let db = Connection::open(&view.store.path)?;
     db.execute("UPDATE repo_semantic SET bytes='invalid type'", [])?;
-    assert!(view.semantic_candidate(&path, digest, context()).is_err());
-    assert!(cache.semantic_candidate(&path, digest, context()).is_none());
+    assert!(view.semantic_candidate(&path, &digest, context()).is_err());
+    assert!(
+        cache
+            .semantic_candidate(&path, &digest, context())
+            .is_none()
+    );
     Ok(())
 }
 
 #[test]
 fn matching_checkout_inherits_staged_rows_and_tombstones_and_reports_a_compacted_base() -> TestResult
 {
+    let fixture_file_key_1 =
+        rift_core::FileKey::released("checkout".into(), "1".into(), "text".into());
+
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("root");
     std::fs::create_dir(&root)?;
@@ -1256,7 +1323,7 @@ fn matching_checkout_inherits_staged_rows_and_tombstones_and_reports_a_compacted
         path,
         file: Some(GenerationFile {
             source: "text",
-            source_digest: rift_core::FileDigest::of("text".as_bytes()),
+            source_key: fixture_file_key_1.clone(),
             executable: true,
             lexical: Some(b"[]"),
             lexical_context: None,
@@ -1475,19 +1542,18 @@ fn a_workspace_publication_finishes_its_artifact_and_row_steps() -> TestResult {
 
 #[test]
 fn semantic_files_share_structural_contexts_and_select_their_exact_inputs() -> TestResult {
-    use rift_core::FileDigest;
     use std::sync::Arc;
     let tmp = tempfile::tempdir()?;
     init(tmp.path());
     let view = view(tmp.path(), "contexts")?;
     let a = ProjectPath::new("a.ts")?;
     let b = ProjectPath::new("b.ts")?;
-    let source = FileDigest::of(b"source");
+    let source = crate::test_capture("source");
     let change = |path, context, bytes| GenerationChange {
         path,
         file: Some(GenerationFile {
             semantic: Some((context, bytes)),
-            ..GenerationFile::source("source", source, false)
+            ..GenerationFile::source("source", source.clone(), false)
         }),
     };
     let first = view.publish_commit(
@@ -1499,11 +1565,11 @@ fn semantic_files_share_structural_contexts_and_select_their_exact_inputs() -> T
         ],
     )?;
     assert_eq!(
-        view.semantic_candidate(&a, source, context())?.as_deref(),
+        view.semantic_candidate(&a, &source, context())?.as_deref(),
         Some(b"a".as_slice())
     );
     assert_eq!(
-        view.semantic_candidate(&b, source, context())?.as_deref(),
+        view.semantic_candidate(&b, &source, context())?.as_deref(),
         Some(b"b".as_slice())
     );
     let db = Connection::open(&view.store.path)?;
@@ -1512,7 +1578,7 @@ fn semantic_files_share_structural_contexts_and_select_their_exact_inputs() -> T
         language: rift_syntax::ShippedLanguage::JavaScript,
         bytes: Arc::from(b"changed resolver inputs".as_slice()),
     });
-    assert!(view.semantic_candidate(&a, source, &changed)?.is_none());
+    assert!(view.semantic_candidate(&a, &source, &changed)?.is_none());
     view.publish_commit(
         "second",
         Some(first.id),
@@ -1520,11 +1586,11 @@ fn semantic_files_share_structural_contexts_and_select_their_exact_inputs() -> T
     )?;
     let current = Arc::new(changed.as_ref().clone());
     assert_eq!(
-        view.semantic_candidate(&a, source, &current)?.as_deref(),
+        view.semantic_candidate(&a, &source, &current)?.as_deref(),
         Some(b"new a".as_slice())
     );
     assert_eq!(
-        view.semantic_candidate(&a, source, context())?.as_deref(),
+        view.semantic_candidate(&a, &source, context())?.as_deref(),
         Some(b"a".as_slice())
     );
     assert_eq!(rows(&db, "repo_semantic_contexts")?, 2);

@@ -5,14 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "collector")]
 use rift_protocol::documentation::DocumentationStage;
 use rift_protocol::documentation::{
-    DocumentationBlock, DocumentationBlockKind, DocumentationContentIdentity, DocumentationDigest,
-    DocumentationIndex, DocumentationLink, DocumentationLinkResolution, DocumentationReference,
+    DocumentationBlock, DocumentationBlockKind, DocumentationContentIdentity, DocumentationIndex,
+    DocumentationLink, DocumentationLinkResolution, DocumentationRecordKey, DocumentationReference,
     DocumentationSource, DocumentationTarget, DocumentationWarning, DocumentationWarningKind,
 };
-use rift_protocol::read::{Digest, SymbolAddress, TextRange};
+use rift_protocol::read::{DerivationRevision, SymbolAddress, TextRange};
 
-use super::identity::{is_digest, is_revision_digest};
-use super::input::{source_selection_digest, validate_identity, validate_source_metadata};
+use super::identity::{is_derivation_revision, is_record_key};
+use super::input::{validate_identity, validate_source_metadata};
 use rift_error::{RiftError, errors};
 
 /// Validates one read payload without requiring its remote revision to equal this build.
@@ -21,11 +21,13 @@ use rift_error::{RiftError, errors};
 ///
 /// # Errors
 ///
-/// Refuses source, block, identity, range, digest, and count violations.
+/// Refuses source, block, identity, range, and count violations.
 pub fn validate_documentation_hit(
     hit: &rift_protocol::documentation::DocumentationHit,
 ) -> Result<(), RiftError> {
-    if !is_revision_digest(&hit.documentation_revision) || hit.block.source != hit.source.identity {
+    if !is_derivation_revision(&hit.documentation_revision)
+        || hit.block.source != hit.source.identity
+    {
         return errors::analysis::documentation_identity_invalid()
             .field("documentation")
             .fail();
@@ -44,7 +46,7 @@ pub fn validate_documentation_context(
     context: &rift_protocol::documentation::DocumentationContext,
     symbol: &SymbolAddress,
 ) -> Result<(), RiftError> {
-    if !is_revision_digest(&context.documentation_revision) {
+    if !is_derivation_revision(&context.documentation_revision) {
         return errors::analysis::documentation_identity_invalid()
             .field("documentation")
             .fail();
@@ -60,7 +62,7 @@ pub fn validate_documentation_context(
         if reference.target != *symbol
             || reference.block != block.identity
             || block.symbol.is_some()
-            || !is_digest(&reference.identity)
+            || !is_record_key(&reference.identity)
             || !identities.insert(&reference.identity)
             || !valid_text(&reference.authored)
             || !contains(&block.range, &reference.range)
@@ -105,7 +107,7 @@ pub fn validate_documentation_context(
 pub struct DocumentationCollection {
     index: DocumentationIndex,
     references: BTreeMap<SymbolAddress, Vec<usize>>,
-    blocks: BTreeMap<DocumentationDigest, usize>,
+    blocks: BTreeMap<DocumentationRecordKey, usize>,
     sources: BTreeMap<DocumentationContentIdentity, usize>,
     #[cfg(feature = "collector")]
     extraction_cache: Option<super::collect::ExtractionCache>,
@@ -121,13 +123,13 @@ impl DocumentationCollection {
     /// The caller reads every record from one immutable publication set and checks its
     /// captured revision before this call. That revision can differ from this build.
     /// This view contains no links or reverse references;
-    /// it does not replace the persisted complete collection or its selection digest.
+    /// it does not replace the persisted complete collection.
     ///
     /// # Errors
     ///
     /// Refuses invalid revisions, duplicate identities, invalid ranges, or counts.
     pub fn from_candidate_blocks(
-        documentation_revision: Digest,
+        documentation_revision: DerivationRevision,
         mut sources: Vec<DocumentationSource>,
         mut blocks: Vec<DocumentationBlock>,
     ) -> Result<Self, RiftError> {
@@ -140,10 +142,8 @@ impl DocumentationCollection {
                 &right.identity,
             ))
         });
-        let selection_digest = source_selection_digest(sources.iter())?;
         let index = DocumentationIndex {
             documentation_revision,
-            selection_digest,
             sources,
             blocks,
             links: Vec::new(),
@@ -151,7 +151,7 @@ impl DocumentationCollection {
             unresolved_references: Vec::new(),
             warnings: Vec::new(),
         };
-        validate_counts(&index)?;
+        validate_revision(&index)?;
         Self::from_index(index)
     }
 
@@ -164,7 +164,7 @@ impl DocumentationCollection {
     ///
     /// Returns a typed refusal for invalid identities, ranges, ordering, or edges.
     pub fn new(index: DocumentationIndex) -> Result<Self, RiftError> {
-        validate_counts(&index)?;
+        validate_revision(&index)?;
         if index.documentation_revision != super::documentation_revision() {
             return errors::analysis::documentation_revision_invalid()
                 .field("documentation_revision")
@@ -175,12 +175,6 @@ impl DocumentationCollection {
 
     fn from_index(index: DocumentationIndex) -> Result<Self, RiftError> {
         let sources = validate_sources(&index)?;
-        let selection_digest = source_selection_digest(index.sources.iter())?;
-        if index.selection_digest != selection_digest {
-            return errors::analysis::documentation_digest_mismatch()
-                .field("selection_digest")
-                .fail();
-        }
         let blocks = validate_blocks(&index, &sources)?;
         validate_links(&index, &sources, &blocks)?;
         validate_warnings(&index.warnings, &sources, true)?;
@@ -323,7 +317,7 @@ impl DocumentationCollection {
 
     /// Looks up one block by its exact identity.
     #[must_use]
-    pub fn block(&self, identity: &DocumentationDigest) -> Option<&DocumentationBlock> {
+    pub fn block(&self, identity: &DocumentationRecordKey) -> Option<&DocumentationBlock> {
         self.blocks
             .get(identity)
             .map(|position| &self.index.blocks[*position])
@@ -353,6 +347,25 @@ impl DocumentationCollection {
             .into_iter()
             .flatten()
             .map(|position| &self.index.references[*position])
+    }
+
+    /// The captured file identity behind a collected source's records.
+    /// A collection restored from storage carries records without acquisition inputs.
+    #[cfg(feature = "collector")]
+    #[must_use]
+    pub fn captured_source_identity(
+        &self,
+        source: &DocumentationContentIdentity,
+    ) -> Option<rift_core::FileKey> {
+        Some(
+            self.extraction_cache
+                .as_ref()?
+                .sources
+                .get(source)?
+                .key
+                .1
+                .clone(),
+        )
     }
 
     /// Computes block and reference changes against a previous complete collection.
@@ -435,7 +448,7 @@ impl<K> KeyedChanges<K> {
 }
 
 /// Added, replaced, and removed identities for one metadata record family.
-pub type DocumentationRecordChanges = KeyedChanges<DocumentationDigest>;
+pub type DocumentationRecordChanges = KeyedChanges<DocumentationRecordKey>;
 
 /// Source identities added, replaced, or removed by one collection.
 pub type DocumentationSourceChanges = KeyedChanges<DocumentationContentIdentity>;
@@ -516,7 +529,7 @@ fn source_changes(
     keyed_changes(&current, &previous)
 }
 
-type LinkAddress = (DocumentationDigest, u64, u64);
+type LinkAddress = (DocumentationRecordKey, u64, u64);
 
 fn link_changes(
     current: &[DocumentationLink],
@@ -556,15 +569,10 @@ fn link_address(link: &DocumentationLink) -> LinkAddress {
     (link.block.clone(), link.range.start, link.range.end)
 }
 
-fn validate_counts(index: &DocumentationIndex) -> Result<(), RiftError> {
-    if !is_revision_digest(&index.documentation_revision) {
+fn validate_revision(index: &DocumentationIndex) -> Result<(), RiftError> {
+    if !is_derivation_revision(&index.documentation_revision) {
         return errors::analysis::documentation_revision_invalid()
             .field("documentation_revision")
-            .fail();
-    }
-    if !is_digest(&index.selection_digest) {
-        return errors::analysis::documentation_digest_mismatch()
-            .field("selection_digest")
             .fail();
     }
     Ok(())
@@ -591,7 +599,7 @@ fn validate_sources(
 fn validate_blocks<'index>(
     index: &'index DocumentationIndex,
     sources: &BTreeMap<&DocumentationContentIdentity, &DocumentationSource>,
-) -> Result<BTreeMap<&'index DocumentationDigest, &'index DocumentationBlock>, RiftError> {
+) -> Result<BTreeMap<&'index DocumentationRecordKey, &'index DocumentationBlock>, RiftError> {
     let mut blocks = BTreeMap::new();
     let mut previous = None;
     for block in &index.blocks {
@@ -633,8 +641,8 @@ fn validate_block(
             .field("block.range")
             .fail();
     }
-    if !is_digest(&block.identity) || !is_digest(&block.content_digest) {
-        return errors::analysis::documentation_digest_mismatch()
+    if !is_record_key(&block.identity) {
+        return errors::analysis::documentation_identity_invalid()
             .field("block.identity")
             .fail();
     }
@@ -711,7 +719,7 @@ pub(super) fn contains_link_range(block: &TextRange, range: &TextRange) -> bool 
 fn validate_links(
     index: &DocumentationIndex,
     sources: &BTreeMap<&DocumentationContentIdentity, &DocumentationSource>,
-    blocks: &BTreeMap<&DocumentationDigest, &DocumentationBlock>,
+    blocks: &BTreeMap<&DocumentationRecordKey, &DocumentationBlock>,
 ) -> Result<(), RiftError> {
     let mut addresses = BTreeSet::new();
     for link in &index.links {
@@ -740,7 +748,7 @@ fn validate_links(
 fn validate_link_target(
     target: &DocumentationTarget,
     sources: &BTreeMap<&DocumentationContentIdentity, &DocumentationSource>,
-    blocks: &BTreeMap<&DocumentationDigest, &DocumentationBlock>,
+    blocks: &BTreeMap<&DocumentationRecordKey, &DocumentationBlock>,
 ) -> Result<(), RiftError> {
     match target {
         DocumentationTarget::Block { identity } => {
@@ -811,7 +819,7 @@ fn validate_warnings(
 
 fn validate_references(
     index: &DocumentationIndex,
-    blocks: &BTreeMap<&DocumentationDigest, &DocumentationBlock>,
+    blocks: &BTreeMap<&DocumentationRecordKey, &DocumentationBlock>,
 ) -> Result<BTreeMap<SymbolAddress, Vec<usize>>, RiftError> {
     let mut identities = BTreeSet::new();
     let mut reverse: BTreeMap<SymbolAddress, Vec<usize>> = BTreeMap::new();
@@ -823,7 +831,7 @@ fn validate_references(
                 .error()
         })?;
         let unique = identities.insert(&reference.identity);
-        if !unique || !valid_text(&reference.authored) || !is_digest(&reference.identity) {
+        if !unique || !valid_text(&reference.authored) || !is_record_key(&reference.identity) {
             return errors::analysis::documentation_identity_invalid()
                 .field("reference.identity")
                 .fail();
@@ -882,10 +890,11 @@ mod tests {
         DocumentationSourceIdentity, DocumentationTarget, DocumentationUnresolvedReason,
     };
     use rift_protocol::read::{
-        Digest, ProjectPath, SourceKind, SourceLocationKind, SymbolAddress, SymbolOrigin, TextRange,
+        DerivationRevision, ProjectPath, SourceKind, SourceLocationKind, SymbolAddress,
+        SymbolOrigin, TextRange,
     };
 
-    use crate::documentation::{content_digest, documentation_revision};
+    use crate::documentation::{documentation_revision, fixture_key};
 
     use super::DocumentationCollection;
     use crate::documentation::DocumentationViolation;
@@ -897,7 +906,7 @@ mod tests {
             .expect("canonical symbol FQDN");
         for start in [0, 6] {
             candidate.references.push(DocumentationReference {
-                identity: content_digest(&[u8::try_from(start).expect("fixture reference offset")]),
+                identity: fixture_key(&[u8::try_from(start).expect("fixture reference offset")]),
                 block: candidate.blocks[0].identity.clone(),
                 target: symbol.clone(),
                 range: TextRange {
@@ -940,11 +949,11 @@ mod tests {
             SymbolAddress::parse("rift://symbol/rust/src/lib.rs#Other")
                 .expect("canonical symbol FQDN");
         let mut wrong_block = context.clone();
-        wrong_block.references[0].reference.block = content_digest(b"other block");
+        wrong_block.references[0].reference.block = fixture_key(b"other block");
         let mut wrong_revision = context.clone();
         wrong_revision.references[0]
             .documentation
-            .documentation_revision = Digest("0".repeat(rift_core::constants::DIGEST_WIRE_CHARS));
+            .documentation_revision = DerivationRevision("0000000000000000.0".to_owned());
         let mut repeated_identity = context.clone();
         repeated_identity.references[1].reference.identity =
             repeated_identity.references[0].reference.identity.clone();
@@ -966,7 +975,7 @@ mod tests {
         inconsistent_source.references[1]
             .documentation
             .source
-            .revision = content_digest(b"another tree");
+            .byte_length += 1;
         let error = super::validate_documentation_context(&inconsistent_source, &symbol)
             .expect_err("different metadata for one source");
         assert_refusal(&error, DocumentationViolation::Identity, "source");
@@ -984,7 +993,7 @@ mod tests {
         let (collection, symbol) = reference_collection("Thing Thing");
         let context = crate::documentation::documentation_context(&collection, &symbol, |_| None);
         let mut bad_revision = context;
-        bad_revision.documentation_revision = Digest("invalid".to_owned());
+        bad_revision.documentation_revision = DerivationRevision("invalid".to_owned());
         let error = super::validate_documentation_context(&bad_revision, &symbol)
             .expect_err("invalid revision");
         assert_refusal(&error, DocumentationViolation::Identity, "documentation");
@@ -1023,7 +1032,7 @@ mod tests {
         let (collection, _) = reference_collection("Thing Thing");
         let base = collection.index().clone();
         let mut missing = base.clone();
-        missing.references[0].block = content_digest(b"missing block");
+        missing.references[0].block = fixture_key(b"missing block");
         let error = DocumentationCollection::new(missing).expect_err("missing reference target");
         assert_refusal(
             &error,
@@ -1035,7 +1044,7 @@ mod tests {
         unresolved
             .unresolved_references
             .push(DocumentationReferenceCandidate {
-                block: content_digest(b"missing block"),
+                block: fixture_key(b"missing block"),
                 range: TextRange { start: 0, end: 5 },
                 authored: "Thing".to_owned(),
                 language: None,
@@ -1062,8 +1071,6 @@ mod tests {
                 },
                 cell: None,
             },
-            revision: content_digest(b"tree"),
-            content_digest: content_digest(text.as_bytes()),
             origin: SymbolOrigin {
                 location: Some(SourceLocationKind::Project),
                 package: None,
@@ -1082,9 +1089,8 @@ mod tests {
 
     fn block(source: &DocumentationSource) -> DocumentationBlock {
         DocumentationBlock {
-            identity: content_digest(b"block"),
+            identity: fixture_key(b"block"),
             source: source.identity.clone(),
-            content_digest: source.content_digest.clone(),
             heading_path: Vec::new(),
             range: TextRange { start: 0, end: 11 },
             line: 1,
@@ -1096,12 +1102,9 @@ mod tests {
     }
 
     fn index(sources: Vec<DocumentationSource>) -> DocumentationIndex {
-        let selection_digest =
-            super::super::input::source_selection_digest(sources.iter()).expect("selection digest");
         let blocks = sources.iter().map(block).collect();
         DocumentationIndex {
             documentation_revision: documentation_revision(),
-            selection_digest,
             sources,
             blocks,
             links: Vec::new(),
@@ -1126,7 +1129,7 @@ mod tests {
     fn stored_projection_keeps_old_and_current_revisions() {
         use crate::documentation::DocumentationProjection;
 
-        let old_revision = Digest("0123abcd".to_owned());
+        let old_revision = DerivationRevision("0000000000000001.1".to_owned());
         assert_ne!(old_revision, documentation_revision());
         let mut old_index = index(vec![source("old.md", "hello world")]);
         old_index.documentation_revision = old_revision.clone();
@@ -1153,7 +1156,7 @@ mod tests {
         assert_eq!(old.index(), &old_index);
 
         let mut current_index = index(vec![source("current.md", "hello there")]);
-        current_index.blocks[0].identity = content_digest(b"current block");
+        current_index.blocks[0].identity = fixture_key(b"current block");
         let current =
             DocumentationCollection::new(current_index.clone()).expect("current publication");
         let held = [&old, &current];
@@ -1175,8 +1178,11 @@ mod tests {
     #[test]
     fn stored_projection_preserves_structural_refusals() {
         let base = index(vec![source("README.md", "hello world")]);
-        let old = Digest("0123abcd".to_owned());
-        for revision in [Digest("invalid".to_owned()), Digest("ABCDEF01".to_owned())] {
+        let old = DerivationRevision("0000000000000001.1".to_owned());
+        for revision in [
+            DerivationRevision("invalid".to_owned()),
+            DerivationRevision("ABCDEF01".to_owned()),
+        ] {
             let error = DocumentationCollection::from_candidate_blocks(
                 revision,
                 base.sources.clone(),
@@ -1248,7 +1254,7 @@ mod tests {
         assert_eq!(accepted.index(), &candidate);
 
         let mut missing_link_block = candidate.clone();
-        missing_link_block.links[0].block = content_digest(b"missing");
+        missing_link_block.links[0].block = fixture_key(b"missing");
         assert_eq!(
             crate::documentation::failure::violation(
                 &DocumentationCollection::new(missing_link_block).expect_err("missing link block")
@@ -1265,17 +1271,8 @@ mod tests {
             DocumentationViolation::Origin
         );
 
-        let mut bad_selection = candidate.clone();
-        bad_selection.selection_digest = content_digest(b"other selection");
-        assert_eq!(
-            crate::documentation::failure::violation(
-                &DocumentationCollection::new(bad_selection).expect_err("mismatched selection")
-            ),
-            DocumentationViolation::Digest
-        );
-
         let mut bad_revision = candidate.clone();
-        bad_revision.documentation_revision = Digest("invalid".to_owned());
+        bad_revision.documentation_revision = DerivationRevision("invalid".to_owned());
         assert_eq!(
             crate::documentation::failure::violation(
                 &DocumentationCollection::new(bad_revision).expect_err("stale revision")
@@ -1315,7 +1312,7 @@ mod tests {
         let target = SymbolAddress::parse("rift://symbol/rust/crates/rift/src/lib.rs#Thing")
             .expect("canonical symbol FQDN");
         candidate.references.push(DocumentationReference {
-            identity: content_digest(b"reference"),
+            identity: fixture_key(b"reference"),
             block: candidate.blocks[0].identity.clone(),
             target: target.clone(),
             range: TextRange { start: 6, end: 11 },
@@ -1402,7 +1399,7 @@ mod tests {
         old.links.push(link(&old.blocks[0], "next.md"));
         let previous = DocumentationCollection::new(old).expect("previous");
 
-        let new_source = source("README.md", "hello there");
+        let new_source = source("README.md", "hello there!");
         let mut current = index(vec![new_source]);
         current.links.push(link(&current.blocks[0], "other.md"));
         current.links[0].resolution = DocumentationLinkResolution::Resolved {
@@ -1426,7 +1423,7 @@ mod tests {
         first.byte_length = u64::MAX;
         second.byte_length = u64::MAX;
         let mut candidate = index(vec![first, second]);
-        candidate.blocks[1].identity = content_digest(b"second block");
+        candidate.blocks[1].identity = fixture_key(b"second block");
         candidate.blocks[0].heading_path = (1..=65_537)
             .map(|level| rift_protocol::documentation::DocumentationHeading {
                 level,
@@ -1498,7 +1495,7 @@ mod tests {
 
         let mut bad_reference = base;
         bad_reference.references.push(DocumentationReference {
-            identity: content_digest(b"reference"),
+            identity: fixture_key(b"reference"),
             block: bad_reference.blocks[0].identity.clone(),
             target: SymbolAddress::parse("rift://symbol/rust/src/lib.rs#Thing")
                 .expect("canonical symbol FQDN"),

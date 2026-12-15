@@ -5,9 +5,8 @@
 //! identity, assembles the declarations through [`WorkspaceSemantics`], and renders the
 //! result as a [`PackagePublication`], the shape global ingestion consumes.
 //!
-//! Every record carries the digest of its own canonical content, and the publication as a
-//! whole renders as RFC 8785 canonical JSON, so two runs over the same bytes under the
-//! same analyzer revision compare byte for byte.
+//! Package releases and source paths identify files; symbol addresses and source ranges
+//! identify declarations. The publication renders as RFC 8785 canonical JSON.
 
 use rift_syntax::EcmaScriptExtension;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,7 +16,7 @@ use std::sync::Arc;
 
 use crate::documentation::{
     DocumentationDeclaration, DocumentationInput, DocumentationSourceSet, collect_documentation,
-    content_chunk_identity, content_digest,
+    content_chunk_identity,
 };
 use crate::input::{ExactPackageInput, ExactPackageLimits, RetainedSourceLimits};
 use crate::revision::analyzer_revision;
@@ -41,7 +40,7 @@ use rift_protocol::index::{
     PackageOccurrence, PackagePublication, PackageSourceUnit, PackageSymbol,
 };
 use rift_protocol::read::{
-    Digest, EdgeKind, ExactKind, Language, ProjectPath, SourceAddress, SourceLocationKind, Symbol,
+    EdgeKind, ExactKind, Language, ProjectPath, SourceAddress, SourceLocationKind, Symbol,
     SymbolKind, SymbolOrigin, TextRange,
 };
 use rift_syntax::{
@@ -50,7 +49,6 @@ use rift_syntax::{
     StaticBindingKind, SyntaxFacts, SyntaxSymbol,
 };
 use rift_syntax::{RustGrammarSyntaxKind, RustKeyword};
-use serde::Serialize;
 
 use rift_ranking::split_identifier_words;
 
@@ -117,12 +115,12 @@ impl AnalyzedFile {
             source: self.file.source(),
             facts: self.placed_syntax(),
             captured: None,
-            replay_identity: None,
             replay_facts: None,
             replay_content: None,
             replay_placement: None,
             placement: &self.placement,
-            identity: self.file.digest(),
+            capture_identity: None,
+            identity: self.file.file_key().clone(),
         }
     }
 
@@ -301,9 +299,8 @@ fn analyzed_file(
             rift_syntax::SyntaxSource {
                 path: file.path(),
                 text: file.text(),
-                identity: Some(source.identity().source_identity),
+                identity: Some(&source.identity().source_identity),
             },
-            file.capture_identity(),
             input.limits().syntax(),
             document,
         )?;
@@ -316,8 +313,7 @@ fn analyzed_file(
     let parsed = IndexedFile::new_with_shared_syntax(
         file.path().clone(),
         file.text().to_owned().into(),
-        source.identity().source_identity,
-        None,
+        source.identity().source_identity.clone(),
         false,
         facts,
     );
@@ -434,23 +430,24 @@ impl PackageAnalyzer {
         revision: u64,
         mut supplied: impl FnMut(&crate::PackageSyntaxSource<'_>) -> Option<crate::PackageSyntax>,
     ) -> Result<PackageAnalysis, RiftError> {
+        let identities = input
+            .files()
+            .iter()
+            .chain(input.context_sources())
+            .map(|source| input.source_identity(*source))
+            .collect::<Vec<_>>();
         let sources = input
             .files()
             .iter()
             .chain(input.context_sources())
-            .map(|source| source.with_identity(input.source_identity(*source)))
+            .zip(&identities)
+            .map(|(source, identity)| source.with_identity(identity))
             .collect::<Vec<_>>();
         let context = crate::FrameworkContext::resolve(
             &sources,
             input.frameworks(),
             input.limits().syntax(),
             &|| false,
-            &|path| {
-                sources
-                    .iter()
-                    .find(|source| source.path() == path)
-                    .and_then(|source| source.capture_identity())
-            },
         )?;
         let mut warnings = context.warnings().to_vec();
         let mut syntax_work = crate::PackageSyntaxWork {
@@ -634,7 +631,7 @@ fn place_namespace(
             path: held.file.path(),
             source: held.file.source(),
             syntax: held.file.syntax(),
-            identity: held.file.digest(),
+            identity: held.file.file_key().clone(),
         })
         .collect::<Vec<_>>();
     let mut namespace = module::prepare(input, &selected);
@@ -886,16 +883,6 @@ fn publish(
         object.registry.clone_from(&registry);
     }
     records.sort_publication();
-    let source_digest = digest_of(
-        &SourceFingerprint {
-            units: records
-                .units
-                .iter()
-                .map(|unit| (unit.path.0.as_str(), unit.content_digest.0.as_str()))
-                .collect(),
-        },
-        package,
-    )?;
     log_publication_gaps(
         analyzed,
         &records,
@@ -922,7 +909,7 @@ fn publish(
             analyzer_revision: analyzer_revision(),
             namespace: package.clone(),
             revision,
-            source_digest,
+
             units: records.units,
             objects: records.objects,
             declarations: records.declarations,
@@ -1159,7 +1146,8 @@ fn append_notebook_cell<'source>(
         cell.declared_language().cloned(),
         cell.physical_ranges().to_vec(),
     );
-    let mut input = match DocumentationInput::new(source, cell.text()) {
+    let mut input = match DocumentationInput::new(source, cell.text(), held.file.file_key().clone())
+    {
         Ok(input) => input,
         Err(error) => {
             inputs.omit(identity, documentation_warning_kind(&error));
@@ -1220,13 +1208,13 @@ fn add_notebook_document(
     let path = wire_path(held.file.path());
     let retained = records.retained(cell.text(), &path, 1)?;
     let name = file_name(&path);
-    records.document(PackageDocument {
+    records.documents.push(PackageDocument {
         identity: document_id,
         kind: PackageDocumentKind::File,
         unit: unit.clone(),
         language,
         namespace: package.clone(),
-        content_digest: text_digest(&retained.text),
+
         identifier_terms: identifier_terms(&[&name]),
         name,
         qualified_name: None,
@@ -1234,8 +1222,8 @@ fn add_notebook_document(
         documentation: None,
         declaration_source: None,
         file_content: Some(retained.text),
-        digest: Digest(String::new()),
-    })
+    });
+    Ok(())
 }
 
 fn append_regular_inputs<'source>(
@@ -1278,11 +1266,8 @@ fn package_file_input<'source>(
         cell: None,
     };
     let text = held.file.source();
-    let mut source = documentation_source(identity, text, origin, format, None, Vec::new());
-    let digest = crate::documentation::file_identity_digest(held.file.digest());
-    source.revision = digest.clone();
-    source.content_digest = digest;
-    let mut input = DocumentationInput::new(source, text)?;
+    let source = documentation_source(identity, text, origin, format, None, Vec::new());
+    let mut input = DocumentationInput::new(source, text, held.file.file_key().clone())?;
     if matches!(
         format,
         DocumentationSourceFormat::Markdown | DocumentationSourceFormat::Mdx
@@ -1370,7 +1355,7 @@ fn append_attached_comment<'source>(
         cell: None,
     };
     let source_bytes = u64::try_from(source_text.len()).unwrap_or(u64::MAX);
-    let mut source = documentation_source(
+    let source = documentation_source(
         identity.clone(),
         source_text,
         origin,
@@ -1378,10 +1363,7 @@ fn append_attached_comment<'source>(
         Some(held.file.syntax().language().clone()),
         Vec::new(),
     );
-    let digest = crate::documentation::file_identity_digest(held.file.digest());
-    source.revision = digest.clone();
-    source.content_digest = digest;
-    let mut input = match DocumentationInput::new(source, source_text)
+    let mut input = match DocumentationInput::new(source, source_text, held.file.file_key().clone())
         .and_then(|input| input.with_indexed_syntax(held.file.path(), held.file.syntax_facts()))
     {
         Ok(input) => input,
@@ -1518,11 +1500,8 @@ fn documentation_source(
         DocumentationSourceFormat::Text => "text/plain",
         DocumentationSourceFormat::Notebook => "application/x-ipynb+json",
     };
-    let digest = content_digest(text.as_bytes());
     DocumentationSource {
         identity,
-        revision: digest.clone(),
-        content_digest: digest,
         origin: origin.clone(),
         format,
         media_type: media_type.to_owned(),
@@ -1544,13 +1523,6 @@ fn documentation_warning_kind(error: &RiftError) -> DocumentationWarningKind {
     } else {
         DocumentationWarningKind::MalformedSource
     }
-}
-
-/// The bytes a publication's `source_digest` covers: every unit's path and content digest,
-/// in unit order.
-#[derive(Serialize)]
-struct SourceFingerprint<'analysis> {
-    units: Vec<(&'analysis str, &'analysis str)>,
 }
 
 /// The records one publication is assembled from, and what the assembly could not do.
@@ -1720,30 +1692,23 @@ impl Records {
         let needs_document = documentation_format(held.file.path().as_str())
             != Some(DocumentationSourceFormat::Notebook);
         let mut retained = self.retained(source, &path, if needs_document { 2 } else { 1 })?;
-        let content_digest = file_digest(held.file.digest());
-        let mut record = PackageSourceUnit {
+
+        let record = PackageSourceUnit {
             unit: unit.clone(),
             path: path.clone(),
             language: language.clone(),
-            content_digest: content_digest.clone(),
-            file_digest: *held.file.digest().as_bytes(),
+
             source: if needs_document {
                 retained.text.clone()
             } else {
                 std::mem::take(&mut retained.text)
             },
             source_complete: retained.complete,
-            digest: Digest(String::new()),
         };
-        record.digest = digest_of(&record, package)?;
+
         self.units.push(record);
         if needs_document {
-            let document_digest = if retained.complete {
-                content_digest
-            } else {
-                text_digest(&retained.text)
-            };
-            self.file_document(package, &language, &unit, &path, retained, document_digest)?;
+            self.file_document(package, &language, &unit, &path, retained);
         }
         Ok(())
     }
@@ -1756,8 +1721,7 @@ impl Records {
         unit: &SourceAddress,
         path: &ProjectPath,
         retained: RetainedSource,
-        content_digest: Digest,
-    ) -> Result<(), RiftError> {
+    ) {
         let name = file_name(path);
         let document = PackageDocument {
             identity: unit.to_string(),
@@ -1765,7 +1729,7 @@ impl Records {
             unit: unit.clone(),
             language: language.clone(),
             namespace: package.clone(),
-            content_digest,
+
             identifier_terms: identifier_terms(&[&name]),
             name,
             qualified_name: None,
@@ -1773,9 +1737,8 @@ impl Records {
             documentation: None,
             declaration_source: None,
             file_content: Some(retained.text),
-            digest: Digest(String::new()),
         };
-        self.document(document)
+        self.documents.push(document);
     }
 
     /// Retains separate reference occurrences from the captured static uses.
@@ -2435,7 +2398,7 @@ impl Records {
             && object.name_is_public()
             && self.symbol_documents.insert(id.as_str().to_owned());
         let retained = self.retained(source, &path, if publishes_document { 2 } else { 1 })?;
-        let mut record = PackageSymbol {
+        let record = PackageSymbol {
             symbol: id.clone(),
             origin: rift_provider::AssembledSymbol::wire_origin(contribution.origin()),
             unit: unit.clone(),
@@ -2455,9 +2418,8 @@ impl Records {
             source: retained.text,
             source_complete: retained.complete,
             public,
-            digest: Digest(String::new()),
         };
-        record.digest = digest_of(&record, owner)?;
+
         if publishes_document {
             let document = PackageDocument {
                 identity: id.as_str().to_owned(),
@@ -2465,7 +2427,7 @@ impl Records {
                 unit,
                 language: facts.language().clone(),
                 namespace: owner.clone(),
-                content_digest: text_digest(&record.source),
+
                 identifier_terms: identifier_terms(&[facts.name(), facts.qualified_name()]),
                 name: facts.name().to_owned(),
                 qualified_name: Some(facts.qualified_name().to_owned()),
@@ -2483,18 +2445,10 @@ impl Records {
                     .map(|documentation| documentation.text.clone()),
                 declaration_source: Some(record.source.clone()),
                 file_content: None,
-                digest: Digest(String::new()),
             };
-            self.document(document)?;
+            self.documents.push(document);
         }
         self.declarations.push(record);
-        Ok(())
-    }
-
-    /// Takes one document.
-    fn document(&mut self, mut document: PackageDocument) -> Result<(), RiftError> {
-        document.digest = digest_of(&document, &document.namespace.clone())?;
-        self.documents.push(document);
         Ok(())
     }
 
@@ -2659,31 +2613,12 @@ fn symbol_origin(
     Ok(result)
 }
 
-/// The digest of one record, as [`rift_core::package_records::record_digest`] computes it.
-fn digest_of<T: Serialize>(record: &T, package: &SymbolNamespace) -> Result<Digest, RiftError> {
-    rift_core::package_records::record_digest(record).map_err(|error| {
-        errors::analysis::package_provider_failed()
-            .package(package_label(package))
-            .source(error)
-            .error()
-    })
-}
-
 /// One publication bound as the in-memory count a collection compares against.
 ///
 /// Every bound this module reads is a `u32` the protocol states, and `u32` always fits
 /// `usize` on every platform Rift targets.
 const fn bound(value: u32) -> usize {
     value as usize
-}
-
-/// The wire digest of one text, in the eight-character form every wire digest takes.
-fn text_digest(text: &str) -> Digest {
-    file_digest(crate::FileDigest::of(text.as_bytes()))
-}
-
-fn file_digest(digest: crate::FileDigest) -> Digest {
-    digest.wire()
 }
 
 fn wire_unit(unit: &CoreSourceUnitId) -> SourceAddress {
@@ -2707,8 +2642,7 @@ fn parsed_file(
     Ok(IndexedFile::new_with_shared_syntax(
         file.path().clone(),
         file.text().to_owned().into(),
-        source.identity().source_identity,
-        None,
+        source.identity().source_identity.clone(),
         false,
         std::sync::Arc::clone(source.parse()?.facts()),
     ))
@@ -3698,8 +3632,9 @@ mod tests {
         let readme_path = ProjectPath::new("README.md").expect("runtime documentation");
         let source = "def exit(status: int) -> None: ...\n";
         let readme = "# Runtime\n\nExact selected runtime documentation.\n";
+        let source_key = crate::test_capture::digest(source);
         let files = [
-            PackageSource::new(&path, source).with_identity(crate::test_capture::digest(source)),
+            PackageSource::new(&path, source).with_identity(&source_key),
             PackageSource::new(&readme_path, readme),
         ];
         let input = ExactPackageInput::new(
@@ -4619,7 +4554,7 @@ class _Hidden(_Alone):
             .units
             .iter()
             .zip(&after.units)
-            .filter(|(before, after)| before.digest != after.digest)
+            .filter(|(before, after)| before != after)
             .map(|(before, _)| before.path.0.as_str())
             .collect();
         assert_eq!(changed_units, ["src/a.rs"]);
@@ -4632,8 +4567,7 @@ class _Hidden(_Alone):
                     .iter()
                     .find(|record| original.symbol == record.symbol && original.unit == record.unit)
                     .expect("retained original declaration")
-                    .digest
-                    != original.digest
+                    != *original
             })
             .map(|original| original.symbol.as_str())
             .collect();
@@ -4676,8 +4610,7 @@ class _Hidden(_Alone):
                         original.identity == record.identity && original.kind == record.kind
                     })
                     .expect("retained original search document")
-                    .digest
-                    != original.digest
+                    != *original
             })
             .map(|original| original.identity.as_str())
             .collect();
@@ -4698,14 +4631,14 @@ class _Hidden(_Alone):
                 assert_eq!(document.identity.as_str(), parameter.symbol.as_str());
             }
         }
-        assert_ne!(before.source_digest, after.source_digest);
+        assert_ne!(before.units, after.units);
     }
 
     /// Two publications compare record by record through their stable identities and
-    /// digests, which is what an adapter computing added, replaced, and removed records
+    /// records, which is what an adapter computing added, replaced, and removed records
     /// reads.
     #[test]
-    fn test_publications_compare_by_stable_identity_and_digest() {
+    fn test_publications_compare_by_stable_identity_and_records() {
         let before = analyzed(
             ShippedLanguage::Rust,
             vec![
@@ -4722,15 +4655,15 @@ class _Hidden(_Alone):
             ],
         );
 
-        let held: Vec<(&str, &str)> = before
+        let held: Vec<(&str, &rift_protocol::index::PackageSymbol)> = before
             .declarations
             .iter()
-            .map(|symbol| (symbol.symbol.as_str(), symbol.digest.0.as_str()))
+            .map(|symbol| (symbol.symbol.as_str(), symbol))
             .collect();
-        let arrived: Vec<(&str, &str)> = after
+        let arrived: Vec<(&str, &rift_protocol::index::PackageSymbol)> = after
             .declarations
             .iter()
-            .map(|symbol| (symbol.symbol.as_str(), symbol.digest.0.as_str()))
+            .map(|symbol| (symbol.symbol.as_str(), symbol))
             .collect();
         let added: Vec<&str> = arrived
             .iter()
@@ -4757,7 +4690,7 @@ class _Hidden(_Alone):
                 "rift://symbol/rust/beacon/a",
                 "rift://symbol/rust/beacon/a#alpha"
             ],
-            "an untouched declaration and source contribution keep their digests"
+            "an untouched declaration and source contribution retain their records"
         );
     }
 
@@ -4919,10 +4852,10 @@ class _Hidden(_Alone):
         .expect("notebook path");
         let readme = "# Package guide\n\nValid package documentation.\n";
         let notebook = r#"{"cells":[{"cell_type":"markdown","id":"guide","source":"Notebook text."}],"metadata":{}}"#;
+        let notebook_key = crate::test_capture::digest(notebook);
         let files = [
             PackageSource::new(&readme_path, readme),
-            PackageSource::new(&notebook_path, notebook)
-                .with_identity(crate::test_capture::digest(notebook)),
+            PackageSource::new(&notebook_path, notebook).with_identity(&notebook_key),
         ];
         let unit = rift_core::SourceUnitId::for_package(&package, &notebook_path)
             .expect("package source unit accepts exact package name and path");

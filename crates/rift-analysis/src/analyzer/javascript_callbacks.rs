@@ -7,9 +7,7 @@ use rift_core::{PortableSymbolFacts, ReferenceRole, SourceUnitId as CoreSourceUn
 use rift_error::RiftError;
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::index::{PackageAnalysisWarning, PackageSymbol, StoredEdge};
-use rift_protocol::read::{
-    Digest, EdgeKind, EdgeProvider, ExactKind, SourceKind, SymbolKind, TextRange,
-};
+use rift_protocol::read::{EdgeKind, EdgeProvider, ExactKind, SourceKind, SymbolKind, TextRange};
 use rift_provider::{AssembledSymbol, NormalizedTarget};
 use rift_syntax::{
     ByteRange, StaticBindingKind, StaticCallee, StaticFunctionContext, SyntaxProvider,
@@ -18,7 +16,7 @@ use rift_syntax::{
 
 use crate::{EnclosingDefinitions, StaticUse, WorkspaceSemantics};
 
-use super::{AnalyzedFile, Records, digest_of, line_of, line_starts, wire_path, wire_unit};
+use super::{AnalyzedFile, Records, line_of, line_starts, wire_path, wire_unit};
 
 mod argument_properties;
 mod lexical_bindings;
@@ -335,7 +333,7 @@ impl Records {
         object.container = Some(SymbolAddress::parse(file.module.as_str())?);
         object.document_local = true;
         let retained = self.retained(source, &path, 1)?;
-        let mut declaration = PackageSymbol {
+        let declaration = PackageSymbol {
             symbol: id.clone(),
             origin: object.origin.clone(),
             unit: file.unit.clone(),
@@ -351,9 +349,8 @@ impl Records {
             source: retained.text,
             source_complete: retained.complete,
             public: false,
-            digest: Digest(String::new()),
         };
-        declaration.digest = digest_of(&declaration, owner)?;
+
         self.objects.push(object);
         self.declarations.push(declaration);
         Ok(Some(id))

@@ -69,11 +69,9 @@ fn prepare_directory(
                     &mut work,
                     capture.previous,
                     |document| {
-                        capture.namespace?.reexport_work(
-                            document.path,
-                            document.replay_content?,
-                            document.replay_facts?,
-                        )
+                        capture
+                            .namespace?
+                            .reexport_work(document.path, document.replay_facts?)
                     },
                 )
                 .map(Directory::captured),
@@ -167,12 +165,12 @@ fn sources<'source>(
                 source: file.source,
                 facts: file.syntax,
                 captured: None,
-                replay_identity: document.and_then(|doc| doc.capture_identity()),
                 replay_facts: document.map(|doc| doc.syntax_facts()),
                 replay_content: document.map(|doc| doc.source_content()),
                 replay_placement: None,
                 placement: *placements.get(index)?,
-                identity: file.identity,
+                capture_identity: None,
+                identity: file.identity.clone(),
             })
         })
         .collect()
@@ -239,7 +237,7 @@ impl CommonJsModules<'_> {
             path: imported.document.path,
             source: imported.document.source,
             syntax: imported.document.facts,
-            identity: imported.document.identity,
+            identity: imported.document.identity.clone(),
         };
         let already_placed = prepared.anchors.get(path.as_str()).is_some_and(|anchors| {
             anchors.get(".") == Some(&module_identity)
@@ -954,10 +952,16 @@ mod preparation_tests {
 
     /// TypeScript facts parsed from `text` under the identity key of its bytes.
     fn typescript(path: &ProjectPath, text: &str) -> std::sync::Arc<rift_syntax::SyntaxFacts> {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::typescript").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let source = SyntaxSource {
             path,
             text,
-            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            identity: Some(&fixture_file_key_1),
         };
         registry::provider_for_extension("ts")
             .expect("TypeScript")
@@ -968,6 +972,16 @@ mod preparation_tests {
 
     #[test]
     fn captured_reexport_tables_keep_sequential_work_and_all_files() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::captured_reexport_tables_keep_sequential_work_and_all_files"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let texts = [
             "export function a() { return 1; }",
             "export { a } from './a';",
@@ -985,12 +999,12 @@ mod preparation_tests {
             source: texts[index],
             facts: &parsed[index],
             captured: None,
-            replay_identity: None,
             replay_facts: Some(&parsed[index]),
             replay_content: None,
             replay_placement: None,
             placement: &placements[index],
-            identity: rift_core::FileDigest::of(texts[index].as_bytes()),
+            capture_identity: None,
+            identity: fixture_file_key_1.clone(),
         });
         let receipts = paths.each_ref().map(|_| std::sync::OnceLock::new());
         let receipt_for = |doc: &StaticSource<'_>| {

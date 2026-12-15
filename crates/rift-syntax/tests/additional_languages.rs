@@ -13,6 +13,22 @@ fn parsed(
     text: &str,
     limits: SyntaxLimits,
 ) -> SyntaxDocument {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::parsed").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
+    parsed_with_key(shipped, path, text, limits, &fixture_file_key_1)
+}
+
+fn parsed_with_key(
+    shipped: ShippedLanguage,
+    path: &str,
+    text: &str,
+    limits: SyntaxLimits,
+    key: &rift_core::FileKey,
+) -> SyntaxDocument {
     let path = ProjectPath::new(path).expect("fixture path");
     rift_syntax::language::definition(shipped)
         .syntax_provider()
@@ -20,7 +36,7 @@ fn parsed(
             SyntaxSource {
                 path: &path,
                 text,
-                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                identity: Some(key),
             },
             limits,
         )
@@ -159,7 +175,10 @@ fn native_declarations_keep_names_ranges_and_language_identity() {
                 macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
                 scope: facts.scope().map(<[_]>::to_vec),
                 static_facts: facts.static_facts().cloned(),
-                source_identity: *document.source_identity().expect("captured source witness"),
+                source_identity: document
+                    .source_identity()
+                    .expect("captured source witness")
+                    .clone(),
             },
         )
         .expect("new grammar facts restore");
@@ -173,6 +192,16 @@ fn native_declarations_keep_names_ranges_and_language_identity() {
 
 #[test]
 fn new_source_providers_refuse_byte_syntax_element_and_depth_bounds() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::new_source_providers_refuse_byte_syntax_element_and_depth_bounds"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let cases = [
         (ShippedLanguage::C, "int open(void) { return 1; }"),
         (
@@ -201,7 +230,7 @@ fn new_source_providers_refuse_byte_syntax_element_and_depth_bounds() {
                         SyntaxSource {
                             path: &path,
                             text,
-                            identity: Some(rift_core::FileDigest::of(text.as_bytes()))
+                            identity: Some(&fixture_file_key_1)
                         },
                         limits
                     )
@@ -269,7 +298,7 @@ fn embedded_signatures_restore_only_registered_host_languages() {
                 macro_invocations: original.macro_invocations().map(<[_]>::to_vec),
                 scope: original.scope().map(<[_]>::to_vec),
                 static_facts: original.static_facts().cloned(),
-                source_identity: *original.source_identity().expect("captured digest"),
+                source_identity: original.source_identity().expect("captured digest").clone(),
             },
         );
         assert_eq!(
@@ -281,6 +310,16 @@ fn embedded_signatures_restore_only_registered_host_languages() {
 
 #[test]
 fn new_source_grammars_report_malformed_input_with_original_syntax_elements() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::new_source_grammars_report_malformed_input_with_original_syntax_elements"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     for (shipped, source) in [
         (ShippedLanguage::C, "int open( {"),
         (ShippedLanguage::Cpp, "class Client {"),
@@ -289,16 +328,19 @@ fn new_source_grammars_report_malformed_input_with_original_syntax_elements() {
         (ShippedLanguage::Html, "<div attr=\"unterminated"),
         (ShippedLanguage::Jsonc, "// settings\n{\"client\":"),
     ] {
-        let document = parsed(shipped, "source.fixture", source, SyntaxLimits::default());
+        let document = parsed_with_key(
+            shipped,
+            "source.fixture",
+            source,
+            SyntaxLimits::default(),
+            &fixture_file_key_1,
+        );
         assert!(
             document.has_errors(),
             "malformed fixture must report {shipped:?} errors"
         );
         assert!(!document.syntax_elements().is_empty());
-        assert_eq!(
-            document.source_identity(),
-            Some(&rift_core::FileDigest::of(source.as_bytes()))
-        );
+        assert_eq!(document.source_identity(), Some(&fixture_file_key_1));
     }
 }
 

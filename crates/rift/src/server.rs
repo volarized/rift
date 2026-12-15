@@ -2297,7 +2297,6 @@ mod tests {
             pid: 4_242,
             identity: ProductIdentity {
                 version: "0.0.11".to_owned(),
-                schema_digest: "b".repeat(64),
             },
             server: rift_protocol::configuration::ServerConfiguration::default(),
             root: None,

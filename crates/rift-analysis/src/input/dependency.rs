@@ -735,7 +735,8 @@ mod tests {
     fn dependency_witness_refuses_other_analyzer_revision() {
         fixture(|dependency, input| {
             let mut publication = dependency.publication.clone();
-            publication.analyzer_revision = rift_protocol::read::Digest("other".to_owned());
+            publication.analyzer_revision =
+                rift_protocol::read::DerivationRevision("other".to_owned());
             let changed = PackageDependency::new(
                 dependency.name,
                 dependency.manifest,

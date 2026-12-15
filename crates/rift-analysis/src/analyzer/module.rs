@@ -32,16 +32,16 @@ pub(crate) struct SelectedFile<'source> {
     pub(crate) source: &'source str,
     pub(crate) syntax: &'source SyntaxFacts,
     /// Identity key of the file `source` is.
-    pub(crate) identity: rift_core::FileDigest,
+    pub(crate) identity: rift_core::FileKey,
 }
 
-impl<'source> SelectedFile<'source> {
+impl SelectedFile<'_> {
     /// The file's source under its identity key.
-    pub(crate) const fn syntax_source(&self) -> rift_syntax::SyntaxSource<'source> {
+    pub(crate) const fn syntax_source(&self) -> rift_syntax::SyntaxSource<'_> {
         rift_syntax::SyntaxSource {
             path: self.path,
             text: self.source,
-            identity: Some(self.identity),
+            identity: Some(&self.identity),
         }
     }
 }

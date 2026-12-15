@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::SourceDependencies;
-use rift_core::{FileDigest, SourceUnitId};
+use rift_core::SourceUnitId;
 use toasty::{Db, db::Connection};
 use toasty_driver_sqlite::Sqlite;
 
@@ -21,11 +21,9 @@ const CREATE_CHECKPOINTS: &str = "CREATE TABLE collection_checkpoints (
     revision BLOB NOT NULL,
     context BLOB NOT NULL,
     source BLOB NOT NULL,
-    witness BLOB NOT NULL,
     dependencies BLOB NOT NULL,
-    checksum BLOB NOT NULL,
     record BLOB NOT NULL,
-    UNIQUE (producer, category, unit, release, origin, revision, context, source, witness)
+    UNIQUE (producer, category, unit, release, origin, revision, context, source, dependencies)
 )";
 const CREATE_LOOKUP: &str = "CREATE INDEX collection_checkpoint_lookup
     ON collection_checkpoints (producer, category, unit, release, origin, revision, context, source, sequence DESC)";
@@ -42,6 +40,7 @@ struct CheckpointKey<'a> {
     source: &'a CollectionSource,
     release: String,
     origin: Vec<u8>,
+    source_key: Vec<u8>,
 }
 
 impl CheckpointKey<'_> {
@@ -56,7 +55,7 @@ impl CheckpointKey<'_> {
         let unit = self.source.unit().to_string();
         let revision = self.producer.revision();
         let context = self.context();
-        let source = self.source.identity();
+
         let fields = Checkpoint::fields();
         toasty::stmt::Query::all()
             .filter(fields.producer().eq(self.producer.id().as_str()))
@@ -64,9 +63,9 @@ impl CheckpointKey<'_> {
             .filter(fields.unit().eq(unit))
             .filter(fields.release().eq(self.release.as_str()))
             .filter(fields.origin().eq(self.origin.clone()))
-            .filter(fields.revision().eq(revision.as_bytes().to_vec()))
+            .filter(fields.revision().eq(revision.to_le_bytes().to_vec()))
             .filter(fields.context().eq(context))
-            .filter(fields.source().eq(source.as_bytes().to_vec()))
+            .filter(fields.source().eq(self.source_key.clone()))
     }
 }
 
@@ -175,6 +174,7 @@ impl CollectionCache {
             let mut input = CollectionInput::new(inventory, unit)?;
             let source = input.selected();
             let key = CheckpointKey {
+                source_key: serde_json::to_vec(source.identity())?,
                 producer,
                 category,
                 source,
@@ -223,13 +223,10 @@ impl CollectionCache {
         let candidates = key
             .query()
             .order_by(fields.sequence().desc())
-            .select((fields.sequence(), fields.witness(), fields.dependencies()))
+            .select((fields.sequence(), fields.dependencies()))
             .exec(&mut transaction)
             .await?;
-        for (sequence, witness, bytes) in candidates {
-            if witness != FileDigest::of(&bytes).as_bytes() {
-                continue;
-            }
+        for (sequence, bytes) in candidates {
             let Ok(dependencies) = serde_json::from_slice::<SourceDependencies>(&bytes) else {
                 continue;
             };
@@ -241,12 +238,11 @@ impl CollectionCache {
             }) {
                 continue;
             }
-            if let Some((checksum, record)) = Checkpoint::filter_by_sequence(sequence)
-                .select((fields.checksum(), fields.record()))
+            if let Some(record) = Checkpoint::filter_by_sequence(sequence)
+                .select(fields.record())
                 .first()
                 .exec(&mut transaction)
                 .await?
-                && checksum == FileDigest::of(&record).as_bytes()
                 && let Ok(batch) = serde_json::from_slice::<Batch>(&record)
                 && batch.coverage != Coverage::Partial
             {
@@ -267,18 +263,16 @@ impl CollectionCache {
         let bytes = serde_json::to_vec(batch)?;
         let dependencies = serde_json::to_vec(dependencies)?;
 
-        let checksum = FileDigest::of(&bytes);
-        let witness = FileDigest::of(&dependencies).as_bytes().to_vec();
         let unit = key.source.unit().to_string();
-        let revision = key.producer.revision().as_bytes().to_vec();
+        let revision = key.producer.revision().to_le_bytes().to_vec();
         let context = key.context();
-        let source = key.source.identity().as_bytes().to_vec();
+        let source = key.source_key.clone();
         let mut connection = self.database.connection().await?;
         configure(&mut connection).await?;
         let mut transaction = connection.transaction().await?;
         // Deleting and recreating a checkpoint promotes it into the most recent window.
         key.query()
-            .filter(Checkpoint::fields().witness().eq(witness.clone()))
+            .filter(Checkpoint::fields().dependencies().eq(dependencies.clone()))
             .delete()
             .exec(&mut transaction)
             .await?;
@@ -291,9 +285,7 @@ impl CollectionCache {
             revision,
             context,
             source,
-            witness,
             dependencies,
-            checksum: checksum.as_bytes().to_vec(),
             record: bytes,
         })
         .exec(&mut transaction)

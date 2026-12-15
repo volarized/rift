@@ -8,8 +8,19 @@ use super::{FrameworkContext, ResolvedFramework};
 
 #[test]
 fn each_publication_logs_one_framework_refusal_per_affected_source() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::each_publication_logs_one_framework_refusal_per_affected_source"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let paths = ["first.ts", "second.ts"].map(|name| ProjectPath::new(name).expect("source path"));
     let text = "export const ordinary = 1;";
+    let digest = fixture_file_key_1.clone();
     let limits = SyntaxLimits::default();
     let parse = |source: SyntaxSource<'_>| {
         rift_syntax::language::definition(rift_syntax::ShippedLanguage::TypeScript)
@@ -29,10 +40,7 @@ fn each_publication_logs_one_framework_refusal_per_affected_source() {
         .install()
         .expect("recorder");
 
-    let identity = Some(rift_core::FileIdentity::Blob {
-        id: rift_core::GitBlobId::from_bytes([1; 20]),
-        length: text.len() as u64,
-    });
+    let identity = Some(&fixture_file_key_1);
     let reason = errors::syntax::facts_range_invalid().error().to_string();
     for _ in 0..2 {
         let context = FrameworkContext {
@@ -41,18 +49,22 @@ fn each_publication_logs_one_framework_refusal_per_affected_source() {
                 .cloned()
                 .map(|path| (path, framework.clone()))
                 .collect(),
-            identities: paths.iter().cloned().map(|path| (path, identity)).collect(),
+            identities: paths
+                .iter()
+                .cloned()
+                .map(|path| (path, digest.clone()))
+                .collect(),
             ..FrameworkContext::default()
         };
         for path in &paths {
             let source = SyntaxSource {
                 path,
                 text,
-                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             };
             let ordinary = parse(source);
             let (published, warnings, calls) = context
-                .apply_for_publication(source, identity, limits, parse(source))
+                .apply_for_publication(source, limits, parse(source))
                 .expect("publication keeps ordinary syntax");
             assert_eq!(published.facts(), ordinary.facts());
             assert_eq!(calls, 0);
@@ -62,7 +74,7 @@ fn each_publication_logs_one_framework_refusal_per_affected_source() {
                 .expect("retained context");
             for _ in 0..2 {
                 let reads = [
-                    context.apply(source, identity, limits, parse(source)),
+                    context.apply(source, limits, parse(source)),
                     retained.apply(source, limits, parse(source)),
                 ];
                 for read in reads {

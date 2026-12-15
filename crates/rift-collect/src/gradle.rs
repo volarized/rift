@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use rift_collect::Error;
-use rift_core::{FileDigest, FileIdentity, FileStat, SourceUnitId};
+use rift_core::{FileIdentity, FileKey, FileStat, SourceUnitId};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use tokio::process::Command;
@@ -18,19 +18,18 @@ const INIT_SCRIPT: &str = include_str!("gradle.init.gradle");
 struct Export {
     root: PathBuf,
     sources: Vec<Source>,
-    inputs: BTreeMap<PathBuf, Option<[u8; 32]>>,
-    epoch: [u8; 32],
+    inputs: BTreeMap<PathBuf, Option<FileKey>>,
+    epoch: FileKey,
     revision: u64,
     report: serde_json::Value,
 }
 
-fn identity(path: &Path) -> Result<Option<[u8; 32]>, Error> {
+fn identity(path: &Path) -> Result<Option<FileKey>, Error> {
     match std::fs::metadata(path) {
-        Ok(metadata) => Ok(Some(
-            FileDigest::of_identity(FileIdentity::Stat(FileStat::of(&metadata)))
-                .as_bytes()
-                .to_owned(),
-        )),
+        Ok(metadata) => Ok(Some(FileKey::captured(
+            path,
+            FileIdentity::Stat(FileStat::of(&metadata)),
+        ))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
@@ -60,7 +59,7 @@ impl GradleSources {
         self,
         root: &Path,
         cache: &Path,
-        context: FileDigest,
+        context: Vec<u8>,
         arguments: &mut Vec<OsString>,
     ) -> Result<(TempDir, Vec<u8>), Error> {
         if arguments.iter().any(|argument| argument == "--jvm-context") {
@@ -76,7 +75,7 @@ impl GradleSources {
         retained_path.push(".gradle.json");
         let retained_path = PathBuf::from(retained_path);
         let retained: Option<Export> = match std::fs::read(&retained_path) {
-            Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
+            Ok(bytes) => serde_json::from_slice(&bytes).ok(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
@@ -90,7 +89,7 @@ impl GradleSources {
         });
         let revision = if let Some(previous) = reusable {
             serde_json::to_writer(File::create(&report)?, &previous.report)?;
-            (previous.epoch, previous.revision)
+            (previous.epoch.clone(), previous.revision)
         } else {
             let model = export_report(&root, directory.path(), &inventory, &report).await?;
             let paths: Vec<PathBuf> =
@@ -112,18 +111,19 @@ impl GradleSources {
             let epoch = retained.as_ref().map_or_else(
                 || {
                     temporary.as_file().metadata().map(|metadata| {
-                        FileDigest::of_identity(FileIdentity::Stat(FileStat::of(&metadata)))
-                            .as_bytes()
-                            .to_owned()
+                        FileKey::captured(
+                            temporary.path(),
+                            FileIdentity::Stat(FileStat::of(&metadata)),
+                        )
                     })
                 },
-                |previous| Ok(previous.epoch),
+                |previous| Ok(previous.epoch.clone()),
             )?;
             let current = Export {
                 root,
                 sources: inventory,
                 inputs,
-                epoch,
+                epoch: epoch.clone(),
                 revision,
                 report: model,
             };
@@ -135,9 +135,7 @@ impl GradleSources {
                 .map_err(|error| error.error)?;
             (epoch, revision)
         };
-        let mut selectors = context.as_bytes().to_vec();
-        selectors.extend_from_slice(&revision.0);
-        selectors.extend_from_slice(&revision.1.to_le_bytes());
+        let selectors = serde_json::to_vec(&(context, revision))?;
         arguments.extend(["--jvm-context".into(), report.into_os_string()]);
         Ok((directory, selectors))
     }

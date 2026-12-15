@@ -18,8 +18,6 @@ use crate::{
 };
 use rift_protocol::identity::SymbolAddress;
 
-/// Maximum bytes in one provider-local symbol identity.
-pub const PROVIDER_SYMBOL_ID_BYTES_MAX: usize = 8_192;
 /// Maximum portable facts of one kind carried by one Contribution.
 pub const CONTRIBUTION_FACTS_MAX: usize = 256;
 /// Maximum equivalence evidence entries carried by one Contribution.
@@ -884,7 +882,7 @@ impl ContributionBuilder {
     ///
     /// Returns [`RiftError`] for invalid facts, bounds, origin, or identity evidence.
     pub fn build(mut self) -> Result<Contribution, RiftError> {
-        validate_contribution(&self.key, &self.material)?;
+        validate_contribution(&self.material)?;
         self.material.namespaced_material_bytes =
             retained_extensions::compact(&mut self.material.namespaced);
         Ok(Contribution {
@@ -1059,11 +1057,7 @@ pub enum ContributionViolation {
     InvalidRecord,
 }
 
-fn validate_contribution(
-    key: &ContributionKey,
-    contribution: &ContributionMaterial,
-) -> Result<(), RiftError> {
-    validate_provider_symbol(key)?;
+fn validate_contribution(contribution: &ContributionMaterial) -> Result<(), RiftError> {
     if let Some(facts) = &contribution.facts {
         validate_portable_facts(facts)?;
     }
@@ -1077,16 +1071,6 @@ fn validate_contribution(
             .fail();
     }
     validate_namespaced(&contribution.namespaced)
-}
-
-fn validate_provider_symbol(key: &ContributionKey) -> Result<(), RiftError> {
-    let value = key.reference.symbol.as_str();
-    if value.len() > PROVIDER_SYMBOL_ID_BYTES_MAX {
-        return errors::core::contribution_invalid_name()
-            .field("provider_symbol")
-            .fail();
-    }
-    Ok(())
 }
 
 fn validate_portable_facts(facts: &PortableSymbolFacts) -> Result<(), RiftError> {
@@ -1191,18 +1175,11 @@ fn validate_namespace(key: &ExtensionKey) -> Result<(), RiftError> {
         .fail()
 }
 
-/// Whether the Contribution contract accepts `value` as a portable name: nonempty, at
-/// most [`PROVIDER_SYMBOL_ID_BYTES_MAX`] bytes, and free of control characters.
-///
-/// A syntax provider runs every declaration's `name` and `qualified_name` through this
-/// one predicate before its document is built, so a name the contract refuses never
-/// reaches a Contribution.
+/// Whether the Contribution contract accepts `value` as a portable name:
+/// nonempty and free of control characters.
 #[must_use]
 pub fn is_portable_name(value: &str) -> bool {
-    let nonempty = !value.is_empty();
-    let within_bound = value.len() <= PROVIDER_SYMBOL_ID_BYTES_MAX;
-    let control_free = !value.chars().any(char::is_control);
-    nonempty && within_bound && control_free
+    !value.is_empty() && !value.chars().any(char::is_control)
 }
 
 fn valid_language(language: &Language) -> bool {

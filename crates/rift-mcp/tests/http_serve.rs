@@ -20,7 +20,6 @@ use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use serde_json::json;
-use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -151,9 +150,6 @@ async fn serves_tools_and_stops_on_external_cancel() -> TestResult {
     await_workspace_ready(&client).await?;
 
     let identity = advertised_identity(&client)?;
-    let expected_schema_digest =
-        data_encoding::HEXLOWER.encode(&Sha256::digest(schema::schema_document()));
-    assert_eq!(identity.schema_digest, expected_schema_digest);
     assert_eq!(
         identity.version,
         env!("CARGO_PKG_VERSION"),

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rift_core::{FileDigest, ProjectPath};
+use rift_core::ProjectPath;
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::read::Language;
 use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
@@ -29,6 +29,14 @@ fn source() -> IndexedFile {
 }
 
 fn source_file(path: &str, text: &str) -> IndexedFile {
+    source_file_with_key(path, text, crate::test_capture::static_digest(text))
+}
+
+fn source_file_with_key(
+    path: &str,
+    text: &str,
+    fixture_file_key_1: rift_core::FileKey,
+) -> IndexedFile {
     let path = ProjectPath::new(path).expect("source path");
     let extension = path.as_str().rsplit_once('.').expect("source extension").1;
     let syntax = registry::provider_for_extension(extension)
@@ -37,7 +45,7 @@ fn source_file(path: &str, text: &str) -> IndexedFile {
             SyntaxSource {
                 path: &path,
                 text,
-                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -45,8 +53,7 @@ fn source_file(path: &str, text: &str) -> IndexedFile {
     IndexedFile::new(
         path,
         Arc::new(text.to_owned()),
-        FileDigest::of(text.as_bytes()),
-        crate::source::tests::capture_identity(text, text),
+        fixture_file_key_1,
         false,
         syntax,
     )
@@ -69,13 +76,27 @@ fn project_with_metadata(
     let language = Language::from_identity_segment("javascript").expect("JavaScript language");
     let sources = files
         .iter()
-        .map(|file| captured_source(file.path(), file.source()))
+        .map(|file| PackageSource::new(file.path(), file.source()).with_identity(file.file_key()))
+        .collect::<Vec<_>>();
+    let metadata_keys = metadata
+        .iter()
+        .map(|source| {
+            source
+                .identity()
+                .cloned()
+                .unwrap_or_else(|| crate::test_capture::digest(source.text()))
+        })
+        .collect::<Vec<_>>();
+    let metadata = metadata
+        .iter()
+        .zip(&metadata_keys)
+        .map(|(source, key)| source.with_identity(key))
         .collect::<Vec<_>>();
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
         &language,
         &sources,
-        metadata,
+        &metadata,
         &[],
         ExactPackageLimits::new(16, 32_768),
     )
@@ -106,11 +127,7 @@ fn new_forwarder_reaches_an_unchanged_file_with_no_export_bindings() {
         .expect("local namespace");
     assert!(
         namespace
-            .reexport_work(
-                target.path(),
-                target.source_content(),
-                target.syntax_facts()
-            )
+            .reexport_work(target.path(), target.syntax_facts())
             .and_then(std::sync::OnceLock::get)
             .is_some()
     );
@@ -131,6 +148,25 @@ fn new_forwarder_reaches_an_unchanged_file_with_no_export_bindings() {
 
 #[test]
 fn rust_namespace_reuses_checked_inputs_across_ecmascript_edits() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::rust_namespace_reuses_checked_inputs_across_ecmascript_edits"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+    let fixture_file_key_2 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::rust_namespace_reuses_checked_inputs_across_ecmascript_edits"
+        )
+        .to_owned(),
+        "2".to_owned(),
+        "source".to_owned(),
+    );
+
     let lib = source_file(
         "src/lib.rs",
         "mod helper; pub fn start() { helper::ready(); }",
@@ -139,69 +175,70 @@ fn rust_namespace_reuses_checked_inputs_across_ecmascript_edits() {
     let before = source_file("index.ts", "export function initial() {}");
     let after = source_file("index.ts", "export function updated() {}");
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let original = [captured_source(
-        &manifest,
-        "[package]\nname = 'first'\nversion = '0.1.0'",
-    )];
-    let changed = [captured_source(
-        &manifest,
-        "[package]\nname = 'second'\nversion = '0.1.0'",
-    )];
+    let original = [
+        PackageSource::new(&manifest, "[package]\nname = 'first'\nversion = '0.1.0'")
+            .with_identity(&fixture_file_key_1),
+    ];
+    let changed = [
+        PackageSource::new(&manifest, "[package]\nname = 'second'\nversion = '0.1.0'")
+            .with_identity(&fixture_file_key_2),
+    ];
     let first = project_with_metadata(&[&lib, &helper, &before], &original, 1, None);
     let warm = project_with_metadata(&[&lib, &helper, &after], &original, 2, Some(&first));
     let cold = project_with_metadata(&[&lib, &helper, &after], &original, 2, None);
-    assert!(Arc::ptr_eq(
-        first
-            .rust_module_cache
-            .as_ref()
-            .expect("captured Rust namespace"),
-        warm.rust_module_cache
-            .as_ref()
-            .expect("captured Rust namespace")
+    assert!(std::ptr::eq(
+        rust_preparation(&first),
+        rust_preparation(&warm)
     ));
     assert_eq!(warm.graph().records(), cold.graph().records());
     assert_eq!(warm.graph().edges(), cold.graph().edges());
-    assert_same_uses(&warm, &cold);
-    let reopened_lib = source_file("src/lib.rs", lib.source());
+    assert_eq!(
+        warm.static_uses().collect::<Vec<_>>(),
+        cold.static_uses().collect::<Vec<_>>()
+    );
+    let reallocated_lib = IndexedFile::new_with_shared_syntax(
+        lib.path().clone(),
+        Arc::new(lib.source().to_owned()),
+        lib.file_key().clone(),
+        lib.executable(),
+        Arc::clone(lib.syntax_facts()),
+    );
+    let reallocated = project_with_metadata(
+        &[&reallocated_lib, &helper, &after],
+        &original,
+        3,
+        Some(&warm),
+    );
+    assert!(rust_preparation(&warm).shares_preparation(rust_preparation(&reallocated)));
+    let reallocated_cold =
+        project_with_metadata(&[&reallocated_lib, &helper, &after], &original, 3, None);
+    assert_eq!(
+        reallocated.graph().records(),
+        reallocated_cold.graph().records()
+    );
+    assert_eq!(
+        reallocated.graph().edges(),
+        reallocated_cold.graph().edges()
+    );
+    let reopened_lib = source_file_with_key("src/lib.rs", lib.source(), lib.file_key().clone());
     let reopened =
         project_with_metadata(&[&reopened_lib, &helper, &after], &original, 3, Some(&warm));
-    assert!(
-        warm.rust_module_cache
-            .as_ref()
-            .expect("captured Rust namespace")
-            .shares_preparation(
-                reopened
-                    .rust_module_cache
-                    .as_ref()
-                    .expect("captured Rust namespace")
-            )
-    );
+    assert!(rust_preparation(&warm).shares_preparation(rust_preparation(&reopened)));
     let reused = project_with_metadata(
         &[&reopened_lib, &helper, &after],
         &original,
         4,
         Some(&reopened),
     );
-    assert!(Arc::ptr_eq(
-        reopened
-            .rust_module_cache
-            .as_ref()
-            .expect("captured Rust namespace"),
-        reused
-            .rust_module_cache
-            .as_ref()
-            .expect("captured Rust namespace"),
+    assert!(std::ptr::eq(
+        rust_preparation(&reopened),
+        rust_preparation(&reused)
     ));
     let renamed = project_with_metadata(&[&lib, &helper, &after], &changed, 3, Some(&warm));
     let cold_renamed = project_with_metadata(&[&lib, &helper, &after], &changed, 3, None);
-    assert!(!Arc::ptr_eq(
-        warm.rust_module_cache
-            .as_ref()
-            .expect("captured Rust namespace"),
-        renamed
-            .rust_module_cache
-            .as_ref()
-            .expect("captured Rust namespace")
+    assert!(!std::ptr::eq(
+        rust_preparation(&warm),
+        rust_preparation(&renamed)
     ));
     assert_eq!(renamed.graph().records(), cold_renamed.graph().records());
     assert_same_uses(&renamed, &cold_renamed);
@@ -225,7 +262,8 @@ fn removed_units_drop_their_definitions_and_only_the_original_publication_can_ca
     assert_same_uses(&next, &fresh);
 
     let language = Language::from_identity_segment("javascript").expect("language");
-    let sources = [captured_source(stable.path(), stable.source())];
+    let sources =
+        [PackageSource::new(stable.path(), stable.source()).with_identity(stable.file_key())];
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
         &language,
@@ -272,7 +310,7 @@ fn unchanged_document_anchors_are_shared_only_under_the_captured_owner() {
         path: document.path(),
         source: document.source(),
         syntax: document.syntax(),
-        identity: document.digest(),
+        identity: document.file_key().clone(),
     };
     let other = SymbolNamespace::NamedLocal {
         name: "other".into(),
@@ -341,6 +379,16 @@ fn unchanged_admitted_files_share_placements_and_facts_across_held_revisions() {
 
 #[test]
 fn unsupported_rust_use_keeps_independent_static_calls() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::unsupported_rust_use_keeps_independent_static_calls"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let rust = source_file(
         "src/lib.rs",
         "pub use ::dependency::Thing as Foreign; fn leaf() {} pub fn run() { leaf(); }",
@@ -350,15 +398,14 @@ fn unsupported_rust_use_keeps_independent_static_calls() {
         "function leaf() {} export function run() { leaf(); }",
     );
     let files = [&rust, &typescript];
-    let sources = files.map(|file| captured_source(file.path(), file.source()));
+    let sources = files
+        .map(|file| PackageSource::new(file.path(), file.source()).with_identity(file.file_key()));
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
     let metadata = [captured_source(
         &manifest,
         "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n",
     )
-    .with_identity(rift_core::FileDigest::of(
-        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n".as_bytes(),
-    ))];
+    .with_identity(&fixture_file_key_1)];
     let language = Language::from_identity_segment("typescript").expect("TypeScript language");
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
@@ -411,7 +458,7 @@ fn external_targets_keep_their_physical_usages_and_omissions_by_unit() {
             .expect("runtime identity");
     let usages = view
         .static_usages(&target)
-        .map(|(binding, range, role)| {
+        .map(|(binding, range, _, role)| {
             let start = usize::try_from(range.start).expect("start");
             let end = usize::try_from(range.end).expect("end");
             assert_eq!(binding.unit().key().as_str(), "load.mjs");
@@ -532,7 +579,8 @@ fn normal_captured_edit_shares_unchanged_primary_rows_and_keeps_usages_current()
         .static_replay_artifact(caller.path())
         .expect("portable row");
     let files = [&caller, &target, &edited];
-    let sources = files.map(|file| captured_source(file.path(), file.source()));
+    let sources = files
+        .map(|file| PackageSource::new(file.path(), file.source()).with_identity(file.file_key()));
     let language = Language::from_identity_segment("javascript").expect("language");
     let namespace = ModulePlacementInput::project(
         &SymbolNamespace::Local,
@@ -615,7 +663,7 @@ fn normal_captured_edit_shares_unchanged_primary_rows_and_keeps_usages_current()
 #[test]
 fn changed_captured_metadata_changes_identity_without_changing_source_or_history() {
     let file = source();
-    let sources = [captured_source(file.path(), file.source())];
+    let sources = [PackageSource::new(file.path(), file.source()).with_identity(file.file_key())];
     let metadata_path = ProjectPath::new("Cargo.toml").expect("metadata path");
     let language = Language::from_identity_segment("rust").expect("Rust language");
     let owner = SymbolNamespace::Local;
@@ -623,7 +671,9 @@ fn changed_captured_metadata_changes_identity_without_changing_source_or_history
     let mut old_identity = None;
     for (revision, name) in [(7, "beacon"), (8, "compass")] {
         let metadata = format!("[package]\nname='{name}'\nversion='1.0.0'\n");
-        let context = [captured_source(&metadata_path, &metadata)];
+        let fixture_file_key_1 = crate::test_capture::digest(&metadata);
+        let context =
+            [PackageSource::new(&metadata_path, &metadata).with_identity(&fixture_file_key_1)];
         let input = ModulePlacementInput::project(
             &owner,
             &language,
@@ -681,16 +731,24 @@ fn changed_captured_metadata_changes_identity_without_changing_source_or_history
 
 #[test]
 fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_history() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_history"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let file = source();
-    let sources = [captured_source(file.path(), file.source())];
+    let sources = [PackageSource::new(file.path(), file.source()).with_identity(file.file_key())];
     let metadata_path = ProjectPath::new("Cargo.toml").expect("metadata path");
     let context = [captured_source(
         &metadata_path,
         "[package]\nname='beacon'\nversion='1.0.0'\n",
     )
-    .with_identity(rift_core::FileDigest::of(
-        "[package]\nname='beacon'\nversion='1.0.0'\n".as_bytes(),
-    ))];
+    .with_identity(&fixture_file_key_1)];
     let language = Language::from_identity_segment("rust").expect("Rust language");
     for owner in [
         SymbolNamespace::Local,
@@ -766,10 +824,22 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
 
 #[test]
 fn captured_source_membership_mismatch_and_duplicate_documents_refuse() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::captured_source_membership_mismatch_and_duplicate_documents_refuse"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let file = source();
     let owner = SymbolNamespace::Local;
     let language = Language::from_identity_segment("rust").expect("Rust language");
-    let changed = [captured_source(file.path(), "pub fn changed() {}")];
+    let changed = [
+        PackageSource::new(file.path(), "pub fn changed() {}").with_identity(&fixture_file_key_1)
+    ];
     let input = ModulePlacementInput::project(
         &owner,
         &language,
@@ -891,24 +961,50 @@ fn assert_same_preparation(
 fn a_body_edit_keeps_the_rust_preparation_and_equals_cold() {
     const LIBRARY: &str = "pub fn first() -> u8 {\n    1\n}\n\npub fn second() -> u8 {\n    2\n}\n\n\
                            pub struct Third;\n\npub use crate::second as again;\n";
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::a_body_edit_keeps_the_rust_preparation_and_equals_cold"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+    let fixture_file_key_2 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::a_body_edit_keeps_the_rust_preparation_and_equals_cold"
+        )
+        .to_owned(),
+        "2".to_owned(),
+        "source".to_owned(),
+    );
+    let fixture_file_key_3 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::a_body_edit_keeps_the_rust_preparation_and_equals_cold"
+        )
+        .to_owned(),
+        "3".to_owned(),
+        "source".to_owned(),
+    );
+
     let paths = ["Cargo.toml", "a/Cargo.toml", "b/Cargo.toml"]
         .map(|path| ProjectPath::new(path).expect("manifest path"));
     let manifests = [
-        captured_source(&paths[0], "[workspace]\nmembers = [\"a\", \"b\"]\n"),
-        captured_source(
+        PackageSource::new(&paths[0], "[workspace]\nmembers = [\"a\", \"b\"]\n")
+            .with_identity(&fixture_file_key_1),
+        PackageSource::new(
             &paths[1],
             "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        ),
-        captured_source(
+        )
+        .with_identity(&fixture_file_key_2),
+        PackageSource::new(
             &paths[2],
             "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
              [dependencies]\na = { path = \"../a\" }\n",
         )
-        .with_identity(rift_core::FileDigest::of(
-            ("[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
-             [dependencies]\na = { path = \"../a\" }\n")
-                .as_bytes(),
-        )),
+        .with_identity(&fixture_file_key_3),
     ];
     let library = source_file("a/src/lib.rs", LIBRARY);
     let caller = source_file(
@@ -1337,12 +1433,14 @@ fn a_configuration_flag_change_with_the_same_files_equals_its_cold_build() {
         &manifest,
         "[package]\nname = 'first'\nversion = '0.1.0'\n[features]\nprimary = []\n",
     )];
-    let metadata =
-        metadata.map(|source| source.with_identity(crate::test_capture::digest(source.text())));
+    let metadata_keys = metadata.map(|source| crate::test_capture::digest(source.text()));
+    let metadata = std::array::from_fn::<_, 1, _>(|index| {
+        metadata[index].with_identity(&metadata_keys[index])
+    });
     let language = Language::from_identity_segment("rust").expect("Rust language");
     let sources = files
         .iter()
-        .map(|file| captured_source(file.path(), file.source()))
+        .map(|file| PackageSource::new(file.path(), file.source()).with_identity(file.file_key()))
         .collect::<Vec<_>>();
     let project = |flags: &[&str], revision, previous: Option<&WorkspaceSemantics>| {
         let input = ModulePlacementInput::project(
@@ -1406,6 +1504,16 @@ fn a_configuration_flag_change_with_the_same_files_equals_its_cold_build() {
 
 #[test]
 fn carried_late_rust_passes_keep_the_calls_an_extern_alias_recovers() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::carried_late_rust_passes_keep_the_calls_an_extern_alias_recovers"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let lib = source_file(
         "src/lib.rs",
         "extern crate self as me; mod helper; \
@@ -1415,10 +1523,10 @@ fn carried_late_rust_passes_keep_the_calls_an_extern_alias_recovers() {
     let before = source_file("index.ts", "export function initial() {}");
     let after = source_file("index.ts", "export function updated() {}");
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [captured_source(
-        &manifest,
-        "[package]\nname = 'first'\nversion = '0.1.0'",
-    )];
+    let metadata = [
+        PackageSource::new(&manifest, "[package]\nname = 'first'\nversion = '0.1.0'")
+            .with_identity(&fixture_file_key_1),
+    ];
     let first = project_with_metadata(&[&lib, &helper, &before], &metadata, 1, None);
     let warm = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, Some(&first));
     let cold = project_with_metadata(&[&lib, &helper, &after], &metadata, 2, None);
@@ -1444,6 +1552,16 @@ fn carried_late_rust_passes_keep_the_calls_an_extern_alias_recovers() {
 
 #[test]
 fn carried_rust_namespaces_are_built_when_a_rust_file_pass_runs_again() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::carried_rust_namespaces_are_built_when_a_rust_file_pass_runs_again"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let lib = source_file(
         "src/lib.rs",
         "mod helper; pub fn start() { helper::ready(); }",
@@ -1452,10 +1570,10 @@ fn carried_rust_namespaces_are_built_when_a_rust_file_pass_runs_again() {
     let before = source_file("index.ts", "export function initial() {}");
     let after = source_file("index.ts", "export function updated() {}");
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let metadata = [captured_source(
-        &manifest,
-        "[package]\nname = 'first'\nversion = '0.1.0'",
-    )];
+    let metadata = [
+        PackageSource::new(&manifest, "[package]\nname = 'first'\nversion = '0.1.0'")
+            .with_identity(&fixture_file_key_1),
+    ];
     let mut first = project_with_metadata(&[&lib, &helper, &before], &metadata, 1, None);
     // Without its held primary result, `src/lib.rs` runs again and reads the namespaces.
     Arc::get_mut(
@@ -1523,11 +1641,11 @@ fn shared_syntax_keeps_replay_under_a_new_capture_identity() {
     let captured = IndexedFile::new_with_shared_syntax(
         original.path().clone(),
         Arc::clone(original.source_content()),
-        original.digest(),
-        Some(identity),
+        original.file_key().clone(),
         original.executable(),
         Arc::clone(original.syntax_facts()),
-    );
+    )
+    .with_capture_identity(Some(identity));
     let after = static_project(&[&captured], 8, Some(&first));
     assert_same_uses(&after, &first);
     assert!(
@@ -1547,6 +1665,10 @@ fn shared_syntax_keeps_replay_under_a_new_capture_identity() {
     let artifact: serde_json::Value = serde_json::from_slice(&bytes[start..]).expect("artifact");
     assert_eq!(
         artifact["source"]["identity"],
-        serde_json::to_value(identity).expect("identity")
+        serde_json::to_value(rift_core::FileKey::captured(
+            std::path::Path::new("main.ts"),
+            identity
+        ))
+        .expect("identity")
     );
 }

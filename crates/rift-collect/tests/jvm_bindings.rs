@@ -38,7 +38,7 @@ pub(super) fn inventory() -> Inventory {
         inventory
             .insert(
                 CollectionSource::new(
-                    super::CAPTURE,
+                    rift_core::FileKey::captured(std::path::Path::new("fixture"), super::CAPTURE),
                     unit,
                     None,
                     None,
@@ -64,7 +64,7 @@ pub(super) fn batch(inventory: &Inventory) -> Batch {
             enclosing: Some(ByteRange { start: 0, end: 40 }),
             target: Some(SourceAnchor {
                 unit: unit.to_string(),
-                identity: *inventory.get(&unit).expect("target").identity().as_bytes(),
+                identity: inventory.get(&unit).expect("target").identity().clone(),
                 range: ByteRange { start: 10, end: 30 },
             }),
             evidence: Evidence::Resolution,

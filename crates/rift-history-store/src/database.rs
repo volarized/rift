@@ -240,11 +240,15 @@ pub(crate) fn current_schema(db: &Connection, scope: Namespace) -> rusqlite::Res
         .is_ok())
 }
 
-pub(crate) fn drop_scope(database: &Path, revision: &str) -> Result<(), RiftError> {
+pub(crate) fn drop_scope(
+    database: &Path,
+    revision: &str,
+    expected: Namespace,
+) -> Result<(), RiftError> {
     let mut db = connect(database)?;
     let turn = rift_core::write_turn(database);
     let _turn = wait_for_turn(&turn);
-    Namespace::drop_released(&mut db, revision).map_err(|source| {
+    Namespace::drop_released(&mut db, revision, expected).map_err(|source| {
         errors::history_store::database()
             .operation("sweep history scope")
             .detail(source)
@@ -253,21 +257,38 @@ pub(crate) fn drop_scope(database: &Path, revision: &str) -> Result<(), RiftErro
 }
 
 pub(crate) fn has_scope(database: &Path, revision: &str) -> Result<bool, RiftError> {
-    let db = Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|source| {
+    Ok(find_scope(database, revision)?.is_some())
+}
+
+pub(crate) fn find_scope(database: &Path, revision: &str) -> Result<Option<Namespace>, RiftError> {
+    let db = scope_reader(database)?;
+    Namespace::find(&db, revision).map_err(|source| {
+        errors::history_store::database()
+            .operation("read history scopes")
+            .detail(source)
+            .error()
+    })
+}
+
+pub(crate) fn scopes(database: &Path) -> Result<Vec<(Namespace, String)>, RiftError> {
+    let db = scope_reader(database)?;
+    Namespace::all(&db).map_err(|source| {
+        errors::history_store::database()
+            .operation("read history scopes")
+            .detail(source)
+            .error()
+    })
+}
+
+fn scope_reader(database: &Path) -> Result<Connection, RiftError> {
+    Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(
+        |source| {
             errors::history_store::database()
                 .operation("read history scopes")
                 .detail(source)
                 .error()
-        })?;
-    Namespace::find(&db, revision)
-        .map(|value| value.is_some())
-        .map_err(|source| {
-            errors::history_store::database()
-                .operation("read history scopes")
-                .detail(source)
-                .error()
-        })
+        },
+    )
 }
 
 /// What the store holds for one commit: what it was compared with, and

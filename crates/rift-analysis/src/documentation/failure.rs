@@ -16,8 +16,6 @@ pub enum DocumentationViolation {
     Identity,
     /// More than one source names the same content owner.
     DuplicateSource,
-    /// Recorded digest differs from the supplied bytes.
-    Digest,
     /// A source's package or location conflicts with its address.
     Origin,
     /// Format, extension, and media type do not agree.
@@ -50,7 +48,6 @@ pub(crate) fn violation(error: &RiftError) -> DocumentationViolation {
         "rift.analysis.documentation_limit_exceeded" => DocumentationViolation::LimitExceeded,
         "rift.analysis.documentation_identity_invalid" => DocumentationViolation::Identity,
         "rift.analysis.documentation_duplicate_source" => DocumentationViolation::DuplicateSource,
-        "rift.analysis.documentation_digest_mismatch" => DocumentationViolation::Digest,
         "rift.analysis.documentation_origin_invalid" => DocumentationViolation::Origin,
         "rift.analysis.documentation_format_invalid" => DocumentationViolation::Format,
         "rift.analysis.documentation_range_invalid" => DocumentationViolation::Range,

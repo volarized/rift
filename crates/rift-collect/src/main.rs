@@ -4,7 +4,6 @@ mod gradle;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,7 +13,7 @@ use rift_collect::{
     CompilationBindings, CompilerPublication, Error, Inventory, JvmSyntaxCollector, Producer,
     StdioCollector, contract_schema,
 };
-use rift_core::{FileDigest, FileIdentity, FileStat, ProviderId, SourceUnitId};
+use rift_core::{FileIdentity, FileKey, FileStat, ProviderId, SourceUnitId};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -24,8 +23,8 @@ use gradle::GradleSources;
 #[serde(deny_unknown_fields)]
 struct Manifest {
     producer: String,
-    revision: String,
-    context: String,
+    revision: u64,
+    context: serde_json::Value,
     category: Category,
     sources: Vec<Source>,
 }
@@ -67,22 +66,6 @@ const fn selected_by_default() -> bool {
     true
 }
 
-fn parse_digest(value: &str) -> Result<FileDigest, Error> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(Error::Input("expected a lowercase SHA-256 digest".into()));
-    }
-    let mut bytes = [0; 32];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
-            .map_err(|error| Error::Input(error.to_string()))?;
-    }
-    Ok(FileDigest::from_bytes(bytes))
-}
-
 enum Mode {
     Stdio {
         program: OsString,
@@ -104,8 +87,8 @@ fn command(
 struct CollectionRun {
     manifest: Manifest,
     id: ProviderId,
-    revision: FileDigest,
-    context: FileDigest,
+    revision: u64,
+    context: Vec<u8>,
     inventory: Inventory,
     selection: Vec<SourceUnitId>,
     cache: CollectionCache,
@@ -129,8 +112,8 @@ impl CollectionRun {
         let mut manifest: Manifest = serde_json::from_slice(&std::fs::read(manifest_path)?)?;
         let id = ProviderId::new(manifest.producer.clone())
             .map_err(|error| Error::Input(error.to_string()))?;
-        let revision = parse_digest(&manifest.revision)?;
-        let context = parse_digest(&manifest.context)?;
+        let revision = manifest.revision;
+        let context = serde_json::to_vec(&manifest.context)?;
         let mut inventory = Inventory::default();
         let mut selection = Vec::new();
         let mut bindings = BTreeMap::new();
@@ -158,7 +141,7 @@ impl CollectionRun {
                 selection.push(unit.clone());
             }
             inventory.insert(CollectionSource::new(
-                FileIdentity::Stat(identity),
+                FileKey::captured(&path, FileIdentity::Stat(identity)),
                 unit,
                 source.revision,
                 source.origin,
@@ -190,10 +173,6 @@ impl CollectionRun {
         Error: From<C::Error>,
     {
         let producer = Producer::new(self.id.clone(), self.revision, context.clone());
-        let mut context_text = String::with_capacity(64);
-        for byte in &context {
-            let _ = write!(context_text, "{byte:02x}");
-        }
         self.cache
             .collect(
                 &producer,
@@ -242,8 +221,8 @@ impl CollectionRun {
                             "batch": batch,
                             "producer": self.manifest.producer,
                             "revision": self.manifest.revision,
-                            "context": context_text,
-                            "source_identity": source.identity().as_bytes()
+                            "context": context,
+                            "source_identity": source.identity()
                         }),
                     )?;
                     output.write_all(b"\n")?;
@@ -316,11 +295,11 @@ async fn run() -> Result<bool, Error> {
             let (context, _gradle_directory) = if let Some(root) = gradle_root {
                 let (directory, context) = gradle
                     .ok_or_else(usage)?
-                    .export(&root, &cache, run.context, &mut arguments)
+                    .export(&root, &cache, run.context.clone(), &mut arguments)
                     .await?;
                 (context, Some(directory))
             } else {
-                (run.context.as_bytes().to_vec(), None)
+                (run.context.clone(), None)
             };
             let mut collector = StdioCollector::new(program, arguments, Duration::from_secs(30));
             let result = run
@@ -337,7 +316,7 @@ async fn run() -> Result<bool, Error> {
             stats
         }
         Mode::Static => {
-            let context = [run.context.as_bytes().as_slice(), b"static"].concat();
+            let context = serde_json::to_vec(&(&run.context, "static"))?;
             run.write(
                 context,
                 &mut JvmSyntaxCollector,

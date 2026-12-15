@@ -105,7 +105,6 @@ const STOP_EXIT_BOUND: Duration = Duration::from_secs(5);
 fn stale_identity() -> ProductIdentity {
     ProductIdentity {
         version: "0.0.1".to_owned(),
-        schema_digest: "b".repeat(64),
     }
 }
 

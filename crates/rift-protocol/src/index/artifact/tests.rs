@@ -1,6 +1,4 @@
-use super::{PACKAGE_ARTIFACT_BYTES_MAX, PACKAGE_ARTIFACT_TAGS_MAX};
 use super::{PackageArtifact, WheelTag, python_identifier_is_valid};
-use crate::identity::SourceDigest;
 
 #[test]
 fn compressed_tags_expand_one_bounded_cartesian_set() {
@@ -99,14 +97,13 @@ fn published_compressed_tags_expand_past_64() {
     let tags = WheelTag::parse(&format!("{python}-{abi}-{platform}")).expect("72 expanded tags");
     assert_eq!(tags.len(), 72);
     let filename = format!("beacon-1.0.0-{python}-{abi}-{platform}.whl");
-    let digest = SourceDigest::parse(&"f".repeat(64)).expect("artifact digest");
-    assert!(PackageArtifact::new(&filename, digest, &tags).is_ok());
-    let python = (0..500)
+    assert!(PackageArtifact::new(&filename, &tags).is_ok());
+    let python = (0..2_000)
         .map(|number| format!("py{number}"))
         .collect::<Vec<_>>()
         .join(".");
     let tags = WheelTag::parse(&format!("{python}-none.abi3-any")).expect("every expanded tag");
-    assert_eq!(tags.len(), 1_000);
+    assert_eq!(tags.len(), 4_000);
 }
 
 #[test]
@@ -115,8 +112,7 @@ fn a_python_part_that_names_no_interpreter_adds_no_tag() {
     for value in ["py2.7-none-any", "py2.7.2-none-any", "2.py2.7-none-any"] {
         assert_eq!(WheelTag::parse(value).expect(value), py2, "{value}");
     }
-    let digest = SourceDigest::parse(&"f".repeat(64)).expect("artifact digest");
-    assert!(PackageArtifact::new("beacon-1.0.0-py2.7-none-any.whl", digest, &py2).is_ok());
+    assert!(PackageArtifact::new("beacon-1.0.0-py2.7-none-any.whl", &py2).is_ok());
     for value in [
         "7-none-any",
         "2.7-none-any",
@@ -132,60 +128,44 @@ fn a_python_part_that_names_no_interpreter_adds_no_tag() {
 }
 
 #[test]
-fn artifact_factories_preserve_filename_digest() {
-    let digest = SourceDigest::parse(&"f".repeat(64)).expect("artifact digest");
+fn artifact_factories_preserve_filename_and_tags() {
     let tags = WheelTag::parse("py2.py3-none-any").expect("selected tags");
-    let artifact = PackageArtifact::new("six-1.17.0-py2.py3-none-any.whl", digest.clone(), &tags)
-        .expect("captured artifact");
+    let artifact =
+        PackageArtifact::new("six-1.17.0-py2.py3-none-any.whl", &tags).expect("captured artifact");
     assert_eq!(artifact.filename().0, "six-1.17.0-py2.py3-none-any.whl");
-    assert_eq!(artifact.content_digest(), &digest);
     assert_eq!(artifact.tags(), tags);
     let wire = serde_json::to_value(&artifact).expect("serialize artifact");
     assert_eq!(
         serde_json::from_value::<PackageArtifact>(wire).expect("validated artifact JSON"),
         artifact
     );
-    let source =
-        PackageArtifact::new("click-8.3.3.tar.gz", digest.clone(), &[]).expect("source archive");
+    let source = PackageArtifact::new("click-8.3.3.tar.gz", &[]).expect("source archive");
     assert!(source.tags().is_empty());
 }
 
 #[test]
 fn artifact_factories_refuse_invalid_fields() {
-    let digest = SourceDigest::parse(&"f".repeat(64)).expect("artifact digest");
     let tags = WheelTag::parse("py2.py3-none-any").expect("selected tags");
     assert_eq!(
-        PackageArtifact::new(
-            "six-1.17.0-py2.py3-none-any.whl",
-            digest.clone(),
-            &tags[..1]
-        )
-        .map_err(|error| error_violation(&error)),
-        Err("Tag".to_owned())
-    );
-    assert_eq!(
-        PackageArtifact::new("six-1.17.0-py3-none-any.whl", digest.clone(), &tags)
+        PackageArtifact::new("six-1.17.0-py2.py3-none-any.whl", &tags[..1])
             .map_err(|error| error_violation(&error)),
         Err("Tag".to_owned())
     );
     assert_eq!(
-        PackageArtifact::new("click-8.3.3.tar.gz", digest.clone(), &tags)
+        PackageArtifact::new("six-1.17.0-py3-none-any.whl", &tags)
             .map_err(|error| error_violation(&error)),
         Err("Tag".to_owned())
     );
     assert_eq!(
-        PackageArtifact::new("six-1.17.0-py2.py3-none-any.WHL", digest.clone(), &tags)
+        PackageArtifact::new("click-8.3.3.tar.gz", &tags).map_err(|error| error_violation(&error)),
+        Err("Tag".to_owned())
+    );
+    assert_eq!(
+        PackageArtifact::new("six-1.17.0-py2.py3-none-any.WHL", &tags)
             .map_err(|error| error_violation(&error)),
         Err("Tag".to_owned())
     );
-    assert!(
-        PackageArtifact::new(
-            "six-1.17.0-1build-py2.py3-none-any.whl",
-            digest.clone(),
-            &tags
-        )
-        .is_ok()
-    );
+    assert!(PackageArtifact::new("six-1.17.0-1build-py2.py3-none-any.whl", &tags).is_ok());
     for filename in [
         "six.whl",
         "-1.17.0-py2.py3-none-any.whl",
@@ -194,8 +174,7 @@ fn artifact_factories_refuse_invalid_fields() {
         "six__other-1.17.0-py2.py3-none-any.whl",
     ] {
         assert_eq!(
-            PackageArtifact::new(filename, digest.clone(), &tags)
-                .map_err(|error| error_violation(&error)),
+            PackageArtifact::new(filename, &tags).map_err(|error| error_violation(&error)),
             Err("Path".to_owned()),
             "{filename}"
         );
@@ -211,40 +190,16 @@ fn artifact_factories_refuse_invalid_fields() {
         "six\n.whl",
     ] {
         assert_eq!(
-            PackageArtifact::new(filename, digest.clone(), &[])
-                .map_err(|error| error_violation(&error)),
+            PackageArtifact::new(filename, &[]).map_err(|error| error_violation(&error)),
             Err("Path".to_owned()),
             "{filename}"
         );
     }
     let filename = "a".repeat(4097);
-    assert_eq!(
-        PackageArtifact::new(&filename, digest.clone(), &[])
-            .expect("valid basename")
-            .filename()
-            .0
-            .as_str(),
-        filename
-    );
-    assert_eq!(
-        PackageArtifact::new(
-            "six.whl",
-            digest.clone(),
-            &vec![tags[0].clone(); PACKAGE_ARTIFACT_TAGS_MAX + 1]
-        )
-        .map_err(|error| error_violation(&error)),
-        Err("Length".to_owned())
-    );
-    let large_tag = WheelTag::new("py3", &"a".repeat(PACKAGE_ARTIFACT_BYTES_MAX - 6), "any")
-        .expect("tag at bound");
-    assert_eq!(
-        PackageArtifact::new("six.whl", digest, &[large_tag])
-            .map_err(|error| error_violation(&error)),
-        Err("Length".to_owned())
-    );
+    assert!(PackageArtifact::new(&filename, &[]).is_ok());
     assert!(
         serde_json::from_value::<PackageArtifact>(
-            serde_json::json!({"filename":"six.whl","content_digest":"short","tags":[]})
+            serde_json::json!({"filename":"../six.whl","tags":[]})
         )
         .is_err()
     );

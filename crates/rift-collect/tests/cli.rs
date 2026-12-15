@@ -24,7 +24,7 @@ async fn run(mut command: Command) -> Output {
         .expect("runner starts")
 }
 
-fn manifest(root: &Path, revision: &str) -> std::path::PathBuf {
+fn manifest(root: &Path, revision: u64) -> std::path::PathBuf {
     let path = root.join("sources.json");
     std::fs::write(root.join("entry.py"), "f()").expect("fixture source");
     std::fs::write(
@@ -32,7 +32,7 @@ fn manifest(root: &Path, revision: &str) -> std::path::PathBuf {
         json!({
             "producer": "fixture.calls",
             "revision": revision,
-            "context": "c".repeat(64),
+            "context": {"compiler": "fixture", "selection": 1},
             "category": "calls",
             "sources": [{
                 "unit": "rift://source?namespace=local&path=entry.py",
@@ -73,14 +73,16 @@ async fn schema_and_manifest_failures_are_visible_at_the_cli() {
     assert!(String::from_utf8_lossy(&empty.stderr).contains("usage: rift-collect"));
 
     let directory = tempfile::tempdir().expect("fixture directory");
-    let path = manifest(directory.path(), "invalid");
+    let path = manifest(directory.path(), 1);
+    let mut metadata: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("manifest")).expect("JSON");
+    metadata["revision"] = json!("invalid");
+    std::fs::write(&path, metadata.to_string()).expect("invalid revision fixture");
     let mut invalid = collect(directory.path(), &path, None);
     invalid.arg("unused");
     let result = run(invalid).await;
     assert_eq!(result.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&result.stderr).contains("expected a lowercase SHA-256 digest")
-    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("invalid type: string"));
 }
 
 #[cfg(unix)]
@@ -118,7 +120,7 @@ fn host(
 async fn runner_streams_a_batch_and_skips_host_start_on_warm_restart() {
     let directory = tempfile::tempdir().expect("fixture directory");
     let root = directory.path();
-    let path = manifest(root, &"a".repeat(64));
+    let path = manifest(root, 1);
     let cold = run(host(root, &path, "complete", "", None)).await;
     assert!(cold.status.success(), "{:?}", cold.stderr);
     assert!(String::from_utf8_lossy(&cold.stderr).contains("reused=0 collected=1 partial=0"));
@@ -145,7 +147,7 @@ async fn runner_streams_a_batch_and_skips_host_start_on_warm_restart() {
 async fn partial_and_nonzero_host_exit_keep_distinct_status() {
     let directory = tempfile::tempdir().expect("fixture directory");
     let root = directory.path();
-    let path = manifest(root, &"a".repeat(64));
+    let path = manifest(root, 1);
     let partial = run(host(root, &path, "partial", "", None)).await;
     assert_eq!(partial.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&partial.stderr).contains("reused=0 collected=0 partial=1"));
@@ -168,7 +170,7 @@ async fn gradle_build_inputs_invalidate_export_while_source_edits_reuse_it() {
             .lines()
             .count()
     };
-    let path = manifest(root, &"a".repeat(64));
+    let path = manifest(root, 1);
     let wrapper = root.join("gradlew");
     std::fs::write(
         &wrapper,
@@ -267,8 +269,8 @@ async fn jvm_cli_uses_separate_checkpoints_for_syntax_and_compiler() {
         &manifest,
         json!({
             "producer": "fixture.jvm",
-            "revision": "a".repeat(64),
-            "context": "b".repeat(64),
+            "revision": 1,
+            "context": {"compiler": "fixture", "selection": 2},
             "category": "calls",
             "sources": [{"unit": "rift://source?namespace=local&path=Entry.java", "path": "Entry.java", "filename": "Entry.java", "bindings": {
                 "unit": "rift://source?namespace=local&path=Entry.java",
@@ -341,9 +343,9 @@ async fn jvm_cli_publishes_compiler_targets_with_candidate_bindings() {
         .target
         .as_mut()
         .expect("target")
-        .identity = *rift_core::FileDigest::of_identity(identity).as_bytes();
+        .identity = rift_core::FileKey::captured(&root.path().join("Parser.kt"), identity);
     std::fs::write(&manifest, json!({
-        "producer": "jvm.compiler", "revision": "a".repeat(64), "context": "b".repeat(64), "category": "calls",
+        "producer": "jvm.compiler", "revision": 1, "context": {"compiler": "fixture", "selection": 2}, "category": "calls",
         "sources": [
             {"unit": compilation.unit, "path": "Client.java", "filename": "Client.java"},
             {"unit": "rift://source?namespace=local&path=Parser.kt", "path": "Parser.kt", "filename": "Parser.kt", "selected": false}

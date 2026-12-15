@@ -172,7 +172,9 @@ impl Source {
             tracker,
             rift_syntax::DocumentPlacement::retained_heap,
         );
+        let (identity, tracker) = self.identity.get_heap_size_with_tracker(tracker);
         let bytes = placement
+            .saturating_add(identity)
             .saturating_add(self.package_binding_admission.capacity())
             .saturating_add(released)
             .saturating_add(content)

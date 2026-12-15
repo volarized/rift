@@ -785,20 +785,17 @@ pub struct DocumentationHit {
     pub block: DocumentationBlock,
     /// Source facts shared by every block belonging to one content owner.
     pub source: DocumentationSource,
-    /// The first eight lowercase hex characters of a SHA-256. The full digest is computed and
-    /// compared internally; only this short form ever reaches the wire.
+    /// The origin and serial of the build that derived a publication.
     pub documentation_revision: String,
 }
 /// Documentation metadata addressing bytes held by an existing content owner.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationBlock {
-    /// Full lowercase SHA-256 digest for documentation content and identity.
+    /// Structural address of a documentation block or reference.
     pub identity: String,
     /// One content owner: a regular source or decoded notebook cell.
     pub source: DocumentationContentIdentity,
-    /// Full lowercase SHA-256 digest for documentation content and identity.
-    pub content_digest: String,
     /// Headings owning the block, in increasing depth order.
     pub heading_path: Option<Vec<DocumentationHeading>>,
     /// Half-open UTF-8 byte offsets over authoritative UTF-8 source. Every provider converts
@@ -818,8 +815,8 @@ pub struct DocumentationBlock {
     /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
     pub symbol: Option<String>,
 }
-/// Full lowercase SHA-256 digest for documentation content and identity.
-pub type DocumentationDigest = String;
+/// Structural address of a documentation block or reference.
+pub type DocumentationRecordKey = String;
 /// One content owner: a regular source or decoded notebook cell.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
@@ -985,10 +982,6 @@ pub struct DocumentationChunk {
 pub struct DocumentationSource {
     /// One content owner: a regular source or decoded notebook cell.
     pub identity: DocumentationContentIdentity,
-    /// Full lowercase SHA-256 digest for documentation content and identity.
-    pub revision: String,
-    /// Full lowercase SHA-256 digest for documentation content and identity.
-    pub content_digest: String,
     /// Where a symbol belongs and how its declaration came to exist. Source location and
     /// generation are separate: generated code can belong to the project or to a dependency.
     /// Absent from `Symbol` entirely when it says a project declaration, authored, with no
@@ -1118,10 +1111,10 @@ pub struct DocumentationLicense {
     /// Declared expression, absent when the source declares none; a blank one is refused.
     /// Collection does not infer a license from source text.
     pub expression: Option<String>,
-    /// License files whose bytes the adapter verified.
+    /// License files declared by the source adapter.
     pub files: Option<Vec<DocumentationLicenseFile>>,
 }
-/// One license file's address and byte digest.
+/// One license file's address.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationLicenseFile {
@@ -1132,12 +1125,9 @@ pub struct DocumentationLicenseFile {
     /// UTF-8 bytes, not characters. A workspace holding two entries whose NFC forms are equal
     /// fails the read that touches them with `content_unavailable`.
     pub path: String,
-    /// Full lowercase SHA-256 digest for documentation content and identity.
-    pub digest: String,
 }
-/// The first eight lowercase hex characters of a SHA-256. The full digest is computed and
-/// compared internally; only this short form ever reaches the wire.
-pub type Digest = String;
+/// The origin and serial of the build that derived a publication.
+pub type DerivationRevision = String;
 /// One search hit. Its file, symbol, documentation, or commit payload carries the canonical
 /// identity. Dependency and synthetic symbols can have no readable source; file hits cannot.
 pub use rift_protocol::read::SearchHit;

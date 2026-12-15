@@ -704,7 +704,7 @@ impl ReadService {
     /// what lets the same change set be written twice: two rebuilds captured from one
     /// publication both write what they read, and the second leaves what the first left.
     ///
-    /// Each named path this snapshot holds is recorded with its content digest, so a later
+    /// Each named path this snapshot holds is recorded with its file identity, so a later
     /// process can compare its own build with what the store derived its rows from.
     #[must_use]
     pub fn lexical_change(&self, changes: &PathChanges) -> LexicalChange {
@@ -720,7 +720,7 @@ impl ReadService {
     }
 
     /// Derives the lexical write for `paths`, whatever moved them: the stored units under
-    /// every path go, and the units and content digests this snapshot holds for them land.
+    /// every path go, and the units and file identities this snapshot holds for them land.
     ///
     /// A path this snapshot no longer holds contributes nothing but its deletion.
     #[must_use]
@@ -731,7 +731,7 @@ impl ReadService {
         let replaced: Vec<ProjectPath> = paths.into_iter().cloned().collect();
         let recorded = replaced
             .iter()
-            .filter_map(|path| Some((path.clone(), self.file_digest(path)?)))
+            .filter_map(|path| Some((path.clone(), self.file_key(path)?.clone())))
             .collect();
         let inserted = self.index().index_documents_for(&replaced);
         LexicalChange::new(replaced, inserted).with_recorded(recorded)
@@ -3638,15 +3638,14 @@ impl Tower {
         Ok(())
     }
 
-    /// A force-included declaration at the portable name bound retains its original
-    /// source and bounded provider key, even when its logical identity is unresolved.
+    /// A force-included long declaration retains its original source and structural
+    /// provider key.
     #[test]
-    fn search_force_include_keeps_an_exact_bound_name_without_a_false_source_warning() -> TestResult
-    {
+    fn search_force_include_keeps_a_long_name_without_a_false_source_warning() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join(".gitignore"), "wide.rs\n")?;
         fs::write(directory.path().join("lib.rs"), "pub fn kept() {}\n")?;
-        let name = "S".repeat(rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX);
+        let name = "S".repeat(8_192);
         let source = format!("pub struct {name};\n");
         fs::write(directory.path().join("wide.rs"), &source)?;
         let service = ReadService::build(

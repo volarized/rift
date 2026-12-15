@@ -413,9 +413,6 @@ fn lexical_index_limits(search: &SearchConfiguration) -> LexicalIndexLimits {
         pool_slots,
         busy_timeout_ms,
     )
-    .with_documentation_bytes_max(
-        usize::try_from(search.lexical.max_documentation.bytes()).unwrap_or(usize::MAX),
-    )
     .with_transaction_bounds(
         usize::try_from(search.lexical.transaction_units).unwrap_or(usize::MAX),
         usize::try_from(search.lexical.transaction_size.bytes()).unwrap_or(usize::MAX),
@@ -637,8 +634,8 @@ impl SpentCapture {
 
 impl PreviousCapture {
     /// Whether a later capture found the tree and configuration this one did.
-    fn matches(&self, tree: &TreeCapture, configuration: ConfigurationFingerprint) -> bool {
-        self.tree == *tree && self.configuration == configuration
+    fn matches(&self, tree: &TreeCapture, configuration: &ConfigurationFingerprint) -> bool {
+        self.tree == *tree && self.configuration == *configuration
     }
 
     /// Whether a later capture is owed this capture's rebuild and nothing more.
@@ -649,7 +646,7 @@ impl PreviousCapture {
         &self,
         current: &PublishedWorkspace,
         tree: &TreeCapture,
-        configuration: ConfigurationFingerprint,
+        configuration: &ConfigurationFingerprint,
     ) -> bool {
         self.matches(tree, configuration) && current.epoch < self.requested_epoch
     }
@@ -1872,7 +1869,7 @@ impl RiftMcp {
                     .detail(error.to_string())
                     .error()
             })?;
-        let analyzer_revision: Arc<str> = Arc::from(rift_analysis::analyzer_digest());
+        let analyzer_revision: Arc<str> = Arc::from(rift_analysis::analyzer_revision().0);
         let startup_configuration = Self::startup_configuration(&root).await?;
         let mut blocking = match options.blocking {
             Some(blocking) => blocking,
@@ -1943,7 +1940,9 @@ impl RiftMcp {
             },
         );
         let local_views = Arc::new(std::sync::OnceLock::from(
-            rift_server::LocalSymbolViews::new(crate::http::token_entropy("captured view key")?),
+            rift_server::LocalSymbolViews::new(crate::http::token_entropy(
+                "captured view identity",
+            )?),
         ));
         validation.feed_local_views(Arc::clone(&local_views), &published);
         let source_root = published.reads.workspace_index().root().to_path_buf();
@@ -3020,7 +3019,7 @@ impl RiftMcp {
         published: &PublishedWorkspace,
     ) -> Result<Option<RepositoryRead>, RiftError> {
         let policy = crate::validation::derivation_revision(
-            &rift_analysis::analyzer_digest(),
+            &rift_analysis::analyzer_revision().0,
             &published.configuration,
         );
         let reads = Arc::clone(&published.reads);
@@ -3936,7 +3935,7 @@ impl RiftMcp {
                 );
             }
             let owed_publication = previous.as_ref().is_some_and(|previous| {
-                previous.awaits_publication(&current, &capture.tree, capture.configuration)
+                previous.awaits_publication(&current, &capture.tree, &capture.configuration)
             });
             if configuration_matches && owed_publication {
                 rift_tracing::debug!(
@@ -3950,7 +3949,7 @@ impl RiftMcp {
             }
             let moved_since_previous = previous
                 .as_ref()
-                .filter(|previous| !previous.matches(&capture.tree, capture.configuration));
+                .filter(|previous| !previous.matches(&capture.tree, &capture.configuration));
             attempts += 1;
             let requested_epoch = self
                 .request_rebuild(&current, &changes, configuration_matches, phase, attempts)
@@ -4220,7 +4219,7 @@ impl RiftMcp {
         let last_capture = Arc::clone(&self.last_capture);
         let cancellation = self.validation.cancellation.clone();
         let validation = Arc::clone(&self.validation);
-        let configuration = current.configuration.fingerprint;
+        let configuration = current.configuration.fingerprint.clone();
         let prepared_capture = current.take_prepared_read_capture();
         rift_tracing::debug_span!(
             "index.reconcile",
@@ -4241,10 +4240,13 @@ impl RiftMcp {
                     .filter(|_| recorded.selection.is_none());
                 let request_capture = seed.map(|_| Arc::clone(&recorded.files));
                 let last = Arc::clone(seed.map_or(&recorded.files, |(_, capture)| capture));
-                let selection = seed.map_or(recorded.selection, |(epoch, _)| {
-                    Some((*epoch, configuration))
+                let selection = seed.map(|(epoch, _)| (*epoch, &configuration)).or_else(|| {
+                    recorded
+                        .selection
+                        .as_ref()
+                        .map(|(epoch, policy)| (*epoch, policy))
                 });
-                let selection_current = selection == Some((observed_epoch, configuration))
+                let selection_current = selection == Some((observed_epoch, &configuration))
                     && !validation.watch_failed.load(Ordering::Acquire);
                 drop(recorded);
                 let cancelled = || cancellation.is_cancelled();
@@ -4927,8 +4929,8 @@ impl EngineHold {
         match change_set {
             ChangeSet::Incremental(changes) => pool.owe_changed_paths(changes),
             ChangeSet::Full => pool.owe_changed_paths(&PathChanges::between(
-                &previous.reads.workspace_digests(),
-                &publishing.reads.workspace_digests(),
+                &previous.reads.workspace_states(),
+                &publishing.reads.workspace_states(),
             )),
         }
     }
@@ -5212,6 +5214,16 @@ done
     #[tokio::test]
     async fn owe_publication_hands_on_an_incremental_change_set_and_compares_a_full_one()
     -> TestResult {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::owe_publication_hands_on_an_incremental_change_set_and_compares_a_full_one"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let engine = tempfile::tempdir()?;
         let script = engine.path().join("engine.sh");
         let notified = engine.path().join("notified.log");
@@ -5258,9 +5270,9 @@ done
         let carried = rift_index::PathChanges::resolve(
             [(
                 rift_core::ProjectPath::new("carried.rs")?,
-                Some(rift_index::FileRecord::Identity(rift_core::FileDigest::of(
-                    b"carried",
-                ))),
+                Some(rift_index::FileRecord::Identity(
+                    fixture_file_key_1.clone().file_state(false),
+                )),
             )],
             |_path| None,
         );
@@ -5485,7 +5497,6 @@ done
     use rmcp::ServiceExt as _;
     use rmcp::model::{CallToolRequestParams, CallToolResult, ErrorCode};
     use serde_json::json;
-    use sha2::{Digest as _, Sha256};
 
     use crate::validation::RebuildRequest;
 
@@ -6264,7 +6275,7 @@ done
         let _ = search_after_population(&server, "restart_marker").await?;
         let publication = current_publication(&server).await;
         let derivation = crate::validation::derivation_revision(
-            &rift_analysis::analyzer_digest(),
+            &rift_analysis::analyzer_revision().0,
             &publication.configuration,
         );
         let search_index = server.search_index_handle();
@@ -6290,7 +6301,7 @@ done
         assert!(empty.results.is_empty(), "removed source has no search hit");
         let publication = current_publication(&restarted).await;
         let derivation = crate::validation::derivation_revision(
-            &rift_analysis::analyzer_digest(),
+            &rift_analysis::analyzer_revision().0,
             &publication.configuration,
         );
         let search_index = restarted.search_index_handle();
@@ -7728,7 +7739,7 @@ done
     }
 
     #[tokio::test]
-    async fn initialize_schema_digest_matches_the_canonical_served_tool_list() -> TestResult {
+    async fn initialize_names_its_build_and_serves_the_exported_tool_list() -> TestResult {
         let (_directory, server) = fixture().await?;
         let (server_transport, client_transport) = tokio::io::duplex(16 * 1024);
         let server_task = tokio::spawn(async move {
@@ -7743,18 +7754,13 @@ done
         advertised.sort_by(|left, right| left.name.cmp(&right.name));
 
         let schema_document = crate::schema::schema_document();
-        let schema_digest =
-            data_encoding::HEXLOWER.encode(&Sha256::digest(schema_document.as_bytes()));
         let peer_info = client
             .peer_info()
             .ok_or("initialize must advertise server information")?;
         let initialize = serde_json::to_value(peer_info)?;
         let identity: ProductIdentity =
             serde_json::from_value(initialize["_meta"]["sh.volar/rift"].clone())?;
-        assert_eq!(
-            identity.schema_digest, schema_digest,
-            "initialize must name the digest of the canonical served tool document"
-        );
+        assert_eq!(identity.version, env!("CARGO_PKG_VERSION"));
 
         let document: serde_json::Value = serde_json::from_str(&schema_document)?;
         let exported = document["tools"]
@@ -8267,6 +8273,18 @@ done
         assert!(server.engine_tree_matches(&published).await?);
         super::hermetic_workspace(directory.path(), "[languages.rust]\nenabled = false\n")?;
         assert!(!server.engine_tree_matches(&published).await?);
+        server
+            .validation
+            .observe_paths([CoreProjectPath::new("lib.rs")?])?;
+        let pending = server.validation.take_pending();
+        assert_eq!(
+            rebuild_workspace(&assembled.context, pending, workspace_capture()).await?,
+            RebuildOutcome::Published
+        );
+        let restored = Arc::clone(&server.published.read().await.current);
+        assert!(server.engine_tree_matches(&restored).await?);
+        super::hermetic_workspace(directory.path(), "[languages.rust]\nenabled = false\n")?;
+        assert!(!server.engine_tree_matches(&restored).await?);
         Ok(())
     }
 
@@ -10063,7 +10081,7 @@ done
             validation.observe_paths([unit.clone()])?;
             Ok((
                 rift_index::TreeCapture::default(),
-                current.configuration.fingerprint,
+                current.configuration.fingerprint.clone(),
             ))
         });
 
@@ -11441,10 +11459,7 @@ done
         assert_eq!(rust["files"], 0);
         assert_eq!(rust["symbols"], 0);
         assert_eq!(rust["enabled"], false);
-        assert_eq!(
-            value["configuration_revision"].as_str().map(str::len),
-            Some(8)
-        );
+
         Ok(())
     }
 
@@ -12147,8 +12162,7 @@ done
         use rift_protocol::configuration::WorkspaceConfiguration;
 
         let document = "[source]\ndirectory_depth = 1\n\
-                        [search.lexical]\nmax_content = \"2kb\"\n\
-                        max_documentation = \"4kb\"\n";
+                        [search.lexical]\nmax_content = \"2kb\"\n";
         let accepted = accept_configuration::<WorkspaceConfiguration>(
             Some(document),
             &ConfigurationEnvironment::default(),
@@ -12159,7 +12173,6 @@ done
             .expect("validated collection configuration");
         let lexical = super::lexical_index_limits(&accepted.configuration().search);
         assert_eq!(lexical.unit_bytes_max(), 2 << 10);
-        assert_eq!(lexical.documentation_bytes_max(), 4 << 10);
 
         let directory = tempfile::tempdir()?;
         fs::create_dir_all(directory.path().join("one/two"))?;
@@ -12180,7 +12193,6 @@ done
         let environment = ConfigurationEnvironment::from_variables([
             ("RIFT_SOURCE_DIRECTORY_DEPTH", "2"),
             ("RIFT_SEARCH_LEXICAL_MAX_CONTENT", "8kb"),
-            ("RIFT_SEARCH_LEXICAL_MAX_DOCUMENTATION", "16kb"),
         ]);
         let accepted =
             accept_configuration::<WorkspaceConfiguration>(Some(document), &environment)?;
@@ -12190,12 +12202,11 @@ done
             .expect("validated collection configuration");
         let lexical = super::lexical_index_limits(&accepted.configuration().search);
         assert_eq!(lexical.unit_bytes_max(), 8 << 10);
-        assert_eq!(lexical.documentation_bytes_max(), 16 << 10);
         let before = configuration.clone();
         configuration.accepted = Ok(accepted.configuration().clone());
         assert_ne!(
-            before.index_configuration_digest(),
-            configuration.index_configuration_digest()
+            before.index_configuration(),
+            configuration.index_configuration()
         );
         let limits = configuration.index_limits(WorkspaceIndexLimits::default())?;
         let index =
@@ -12257,11 +12268,6 @@ done
                 "RIFT_SEARCH_LEXICAL_MAX_CONTENT",
                 "1b",
                 "search.lexical.max_content",
-            ),
-            (
-                "RIFT_SEARCH_LEXICAL_MAX_DOCUMENTATION",
-                "1b",
-                "search.lexical.max_documentation",
             ),
         ] {
             let environment = ConfigurationEnvironment::from_variables([(variable, value)]);

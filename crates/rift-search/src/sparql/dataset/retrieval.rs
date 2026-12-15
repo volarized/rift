@@ -5,7 +5,7 @@ use rift_error::{RiftError, errors};
 use rift_protocol::read::{SearchHitTarget, SearchResult};
 use serde_json::Value;
 
-use super::{GraphDatasetBuilder, content_blank_node};
+use super::{GraphDatasetBuilder, structural_blank_node};
 use crate::sparql::{RetrievalSelection, VOCABULARY_NAMESPACE, retrieval::RDF_JSON};
 
 impl GraphDatasetBuilder {
@@ -18,7 +18,7 @@ impl GraphDatasetBuilder {
     pub fn insert_edge(&mut self, edge: &rift_protocol::read::Edge) -> Result<(), RiftError> {
         let identity = serde_json::to_string(&(&edge.from, &edge.kind, &edge.to, &edge.occurrence))
             .map_err(|_| projection_failure())?;
-        let id = content_blank_node(&["edge", &identity]);
+        let id = structural_blank_node(&["edge", &identity]);
         let class = Triple::new(
             id.clone(),
             rdf::TYPE,
@@ -68,7 +68,7 @@ impl GraphDatasetBuilder {
             let index = offset
                 .checked_add(u64::try_from(index).map_err(|_| projection_failure())?)
                 .ok_or_else(projection_failure)?;
-            let id = content_blank_node(&[selection.graph.as_str(), &index.to_string()]);
+            let id = structural_blank_node(&[selection.graph.as_str(), &index.to_string()]);
             let mut triples = vec![
                 Triple::new(id.clone(), rdf::TYPE, vocabulary("SearchHit")),
                 Triple::new(id.clone(), vocabulary("index"), Literal::from(index)),
@@ -109,10 +109,10 @@ impl GraphDatasetBuilder {
                 SearchHitTarget::Symbol { symbol } => {
                     let symbol_fqdn: NamedOrBlankNode = match (&symbol.fqdn, &symbol.registry) {
                         (Some(identity), Some(registry)) => {
-                            content_blank_node(&[identity.as_str(), registry.as_str()]).into()
+                            structural_blank_node(&[identity.as_str(), registry.as_str()]).into()
                         }
                         (Some(identity), None) => named(identity.as_str())?.into(),
-                        (None, _) => content_blank_node(&[id.as_str(), "symbol"]).into(),
+                        (None, _) => structural_blank_node(&[id.as_str(), "symbol"]).into(),
                     };
                     triples.push(Triple::new(id, vocabulary("symbol"), symbol_fqdn.clone()));
                     triples.push(Triple::new(
@@ -249,7 +249,7 @@ fn emit(
 }
 
 fn child(subject: &NamedOrBlankNode, key: &str, index: usize) -> BlankNode {
-    content_blank_node(&[&subject.to_string(), key, &index.to_string()])
+    structural_blank_node(&[&subject.to_string(), key, &index.to_string()])
 }
 
 fn vocabulary(key: &str) -> NamedNode {

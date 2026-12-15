@@ -249,9 +249,6 @@ impl GlobalContext {
         catalog: &'catalog [SelectedRelease],
         compatibility: &[WheelTag],
     ) -> Result<Vec<&'catalog SelectedRelease>, SelectionUnavailable> {
-        if compatibility.len() > crate::index::PACKAGE_ARTIFACT_TAGS_MAX {
-            return Err(SelectionUnavailable::Bound);
-        }
         let pin = self.pins.get(owner).and_then(Option::as_deref);
         if revision
             .zip(pin)

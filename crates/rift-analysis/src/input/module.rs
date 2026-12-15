@@ -35,7 +35,7 @@ pub struct ModulePlacementInput<'input> {
 
 impl<'input> ModulePlacementInput<'input> {
     /// The identity key one of this input's sources stands under.
-    pub(crate) fn source_identity(&self, source: PackageSource<'_>) -> rift_core::FileDigest {
+    pub(crate) fn source_identity(&self, source: PackageSource<'_>) -> rift_core::FileKey {
         source.release_identity(self.namespace, self.release_version.unwrap_or_default())
     }
 

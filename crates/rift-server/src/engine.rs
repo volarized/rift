@@ -2310,6 +2310,16 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn an_exchange_dropped_while_sending_owed_changes_discards_its_session() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::an_exchange_dropped_while_sending_owed_changes_discards_its_session"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let directory = tempfile::tempdir().expect("workspace");
         let pool = logging_slot(directory.path(), true, 2);
         let key = LspProcessKey::named("rust");
@@ -2323,7 +2333,8 @@ done
         )
         .await
         .expect("the engine registers its watcher and answers before it stops reading");
-        let changed = rift_index::FileRecord::Identity(rift_core::FileDigest::of(b"changed"));
+        let changed =
+            rift_index::FileRecord::Identity(fixture_file_key_1.clone().file_state(false));
         let many = PathChanges::resolve(
             (0..4_096).map(|index| {
                 let path = ProjectPath::new(format!("f{index}.rs")).expect("path");
@@ -3639,17 +3650,28 @@ done
 
     /// One modified file no read opens, as a publication hands it on.
     fn edited_other() -> PathChanges {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::edited_other").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+        let fixture_file_key_2 = rift_core::FileKey::released(
+            concat!(module_path!(), "::edited_other").to_owned(),
+            "2".to_owned(),
+            "source".to_owned(),
+        );
+
         PathChanges::resolve(
             [(
                 ProjectPath::new("other.rs").expect("path"),
-                Some(rift_index::FileRecord::Identity(rift_core::FileDigest::of(
-                    b"edited",
-                ))),
+                Some(rift_index::FileRecord::Identity(
+                    fixture_file_key_1.clone().file_state(false),
+                )),
             )],
             |_path| {
-                Some(rift_index::FileRecord::Identity(rift_core::FileDigest::of(
-                    b"held",
-                )))
+                Some(rift_index::FileRecord::Identity(
+                    fixture_file_key_2.clone().file_state(false),
+                ))
             },
         )
     }
@@ -3791,6 +3813,16 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn a_slot_past_the_owed_changes_bound_replaces_its_live_session() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::a_slot_past_the_owed_changes_bound_replaces_its_live_session"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let directory = tempfile::tempdir().expect("workspace");
         let pool = fed_slot(directory.path(), true);
         let slot = pool
@@ -3804,7 +3836,7 @@ done
         let first_ask = Arc::clone(&asked);
         let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut references = counted_references(&attempts);
-        let held = rift_index::FileRecord::Identity(rift_core::FileDigest::of(b"held"));
+        let held = rift_index::FileRecord::Identity(fixture_file_key_1.clone().file_state(false));
         let beyond_the_bound = PathChanges::resolve(
             (0..=OWED_CHANGES_MAX).map(|index| {
                 let path = ProjectPath::new(format!("f{index}.rs")).expect("path");
@@ -3979,13 +4011,21 @@ done
     #[test]
     fn owed_changes_classify_merge_and_mark_the_bound_spent() {
         let path = |name: &str| ProjectPath::new(name).expect("path");
-        let record =
-            |bytes: &[u8]| rift_index::FileRecord::Identity(rift_core::FileDigest::of(bytes));
-        let held = record(b"held");
+        let record = |generation: u64| {
+            rift_index::FileRecord::Identity(
+                rift_core::FileKey::released(
+                    "engine-fixture".into(),
+                    generation.to_string(),
+                    "source".into(),
+                )
+                .file_state(false),
+            )
+        };
+        let held = record(1);
         let first = PathChanges::resolve(
             [
-                (path("added.rs"), Some(record(b"new"))),
-                (path("changed.rs"), Some(record(b"edited"))),
+                (path("added.rs"), Some(record(2))),
+                (path("changed.rs"), Some(record(3))),
                 (path("removed.rs"), None),
             ],
             |observed| (observed.as_str() != "added.rs").then(|| held.clone()),

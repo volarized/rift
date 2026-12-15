@@ -113,7 +113,7 @@ mod tests {
         let mut value = json!({"items": [], "warnings": [], "pagination":{"page":1,"pages":0,"max_results":10,"total":0}, "revision":"corpus",
             "analyzer_revision": "analyzer", "corpus_revision": "corpus"});
         assert!(serde_json::from_value::<PackageSearchPage>(value.clone()).is_err());
-        value["view"] = json!({"id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        value["view"] = json!({"id": "local0123456789abcdef.1",
             "expires_at": "2026-10-10T12:00:00Z"});
         let page: PackageSearchPage = serde_json::from_value(value).expect("captured page");
         assert!(page.items.is_empty());

@@ -44,7 +44,7 @@ pub(super) fn pattern_page_json(page: Option<&str>) -> Value {
     let start = if page.is_none() { 10 } else { 20 };
     json!({
         "pattern": PATTERN,
-        "view": {"id":"b".repeat(64),"expires_at":"2099-10-10T12:00:00Z"},
+        "view": {"id":"remote.1","expires_at":"2099-10-10T12:00:00Z"},
         "items": [pattern_hit_json(UNIT, start)], "warnings": [],
         "analyzer_revision": "analyzer-v1", "corpus_revision": "corpus-v1",
         "revision":"corpus-v1", "pagination":{"page":1,"pages":1,"max_results":20,"total":1}
@@ -68,7 +68,7 @@ fn pattern_pages_preserve_original_views_including_complete_empty() {
         serde_json::from_value(value.clone()).expect("captured page");
     let original = page.captured_view(None).expect("checked view");
     assert!(page.items.is_empty());
-    assert_eq!(original.id.as_str(), "b".repeat(64));
+    assert_eq!(original.id.as_str(), "remote.1");
     assert_eq!(
         page.captured_view(Some(&original)).expect("same view"),
         original
@@ -77,7 +77,7 @@ fn pattern_pages_preserve_original_views_including_complete_empty() {
     for change in ["identity", "expiry", "expired", "malformed"] {
         let mut changed = value.clone();
         match change {
-            "identity" => changed["view"]["id"] = serde_json::json!("c".repeat(64)),
+            "identity" => changed["view"]["id"] = serde_json::json!("remote.2"),
             "expiry" => changed["view"]["expires_at"] = serde_json::json!("2100-10-10T12:00:00Z"),
             "expired" => changed["view"]["expires_at"] = serde_json::json!("2020-10-10T12:00:00Z"),
             "malformed" => changed["view"]["id"] = serde_json::json!("opaque"),

@@ -8,13 +8,19 @@ use rift_syntax::{
 };
 
 fn analyze(path: &str, source: &str) -> rift_syntax::SyntaxDocument {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::analyze").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new(path).expect("fixture path is valid");
     MarkdownSyntaxProvider::default()
         .analyze(
             SyntaxSource {
                 path: &path,
                 text: source,
-                identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -85,11 +91,12 @@ fn gfm_examples(corpus: &str) -> Vec<(usize, String)> {
     examples
 }
 
-fn assert_ranges_within_source(source: &str, document: &rift_syntax::SyntaxDocument) -> usize {
-    assert_eq!(
-        document.source_identity(),
-        Some(&rift_core::FileDigest::of(source.as_bytes()))
-    );
+fn assert_ranges_within_source(
+    source: &str,
+    document: &rift_syntax::SyntaxDocument,
+    key: &rift_core::FileKey,
+) -> usize {
+    assert_eq!(document.source_identity(), Some(key));
     let facts = document.markdown_facts().expect("Markdown facts");
     let source_len = source.len() as u64;
     let ranges = facts
@@ -130,6 +137,16 @@ fn assert_ranges_within_source(source: &str, document: &rift_syntax::SyntaxDocum
 
 #[test]
 fn full_commonmark_and_gfm_corpora_parse_with_bounded_source_ranges() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::full_commonmark_and_gfm_corpora_parse_with_bounded_source_ranges"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let commonmark =
         commonmark_examples(include_str!("fixtures/markdown/corpus/commonmark_spec.txt"));
     let mut gfm = gfm_examples(include_str!("fixtures/markdown/corpus/gfm_spec.txt"));
@@ -159,7 +176,7 @@ fn full_commonmark_and_gfm_corpora_parse_with_bounded_source_ranges() {
                 SyntaxSource {
                     path: &ProjectPath::new(path).expect("generated path is valid"),
                     text: &source,
-                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             ) {
@@ -193,7 +210,8 @@ fn full_commonmark_and_gfm_corpora_parse_with_bounded_source_ranges() {
                     }
                     reference_candidates += facts.reference_candidates().len();
                     omitted_ranges += facts.omitted_ranges().len();
-                    checked_ranges += assert_ranges_within_source(&source, &document);
+                    checked_ranges +=
+                        assert_ranges_within_source(&source, &document, &fixture_file_key_1);
                 }
                 Err(error) => failed.push(format!("{corpus} {number}: {error}")),
             }

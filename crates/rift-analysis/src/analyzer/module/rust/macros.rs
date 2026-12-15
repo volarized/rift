@@ -622,6 +622,11 @@ mod tests {
 
     #[test]
     fn captured_literal_definition_callbacks_keep_original_ranges_and_refuse_changed_definitions() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::captured_literal_definition_callbacks_keep_original_ranges_and_refuse_changed_definitions").to_owned(),
+            "1".to_owned(), "source".to_owned(),
+        );
+
         let source = "macro_rules! crate_root { () => { unknown! {}; pub mod de; include!(\"generated.rs\"); }; }";
         let path = rift_core::ProjectPath::new("src/crate_root.rs").expect("original path");
         let facts = rift_syntax::SyntaxProvider::analyze(
@@ -629,7 +634,7 @@ mod tests {
             rift_syntax::SyntaxSource {
                 path: &path,
                 text: source,
-                identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             },
             rift_syntax::SyntaxLimits::default(),
         )
@@ -639,7 +644,7 @@ mod tests {
             path: &path,
             source,
             syntax: &facts,
-            identity: rift_core::FileDigest::of(source.as_bytes()),
+            identity: fixture_file_key_1.clone(),
         };
         let symbol = facts
             .symbols()
@@ -685,13 +690,24 @@ mod tests {
     }
 
     fn definition_scope(source: &str, changed: Option<&str>) -> Scope {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::definition_scope").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+        let fixture_file_key_2 = rift_core::FileKey::released(
+            concat!(module_path!(), "::definition_scope").to_owned(),
+            "2".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = rift_core::ProjectPath::new("src/crate_root.rs").expect("captured path");
         let document = rift_syntax::SyntaxProvider::analyze(
             &rift_syntax::RustSyntaxProvider::default(),
             rift_syntax::SyntaxSource {
                 path: &path,
                 text: source,
-                identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             },
             rift_syntax::SyntaxLimits::default(),
         )
@@ -701,7 +717,7 @@ mod tests {
             path: &path,
             source: changed.unwrap_or(source),
             syntax: &facts,
-            identity: rift_core::FileDigest::of(changed.unwrap_or(source).as_bytes()),
+            identity: fixture_file_key_2.clone(),
         };
         let symbol = facts
             .symbols()

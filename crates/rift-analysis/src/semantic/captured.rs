@@ -167,11 +167,11 @@ impl SourceAdmission {
             facts: document.syntax(),
             captured,
             placement,
-            replay_identity: document.capture_identity(),
             replay_facts: Some(document.syntax_facts()),
             replay_placement: Some(placement),
             replay_content: Some(document.source_content()),
-            identity: document.digest(),
+            capture_identity: document.capture_identity(),
+            identity: document.file_key().clone(),
         }
     }
 }
@@ -211,7 +211,8 @@ impl PreparedProjectSemantics<'_> {
     }
 
     /// Builds with reusable per-file facts from a durable repository generation.
-    /// Each artifact must pass the same dependency and work checks as an in-memory result.
+    /// The loader returns rows only under the supplied raw resolver context. Each returned
+    /// artifact passes the same dependency and work checks as an in-memory result.
     ///
     /// # Errors
     /// Returns the same graph validation errors as [`Self::build`].
@@ -599,7 +600,7 @@ fn selected_sources<'source>(
         path: document.path(),
         source: document.source(),
         syntax: document.syntax(),
-        identity: document.digest(),
+        identity: document.file_key().clone(),
     };
     if input.files().len() == documents.len()
         && documents

@@ -50,7 +50,7 @@ use toasty::Executor;
 use toasty::db::Connection;
 use toasty::stmt::{IntoInsert, Type, Value};
 
-use crate::change_set::{FileDigest, WorkspaceDigests};
+use crate::change_set::{FileKey, WorkspaceFileKeys};
 use crate::database::{DatabaseName, WorkspaceDatabase};
 use crate::trigram_store::{PatternCandidates, TrigramBatch};
 
@@ -83,8 +83,6 @@ const LEXICAL_POOL_SLOTS_DEFAULT: u32 = 4;
 /// Default busy-wait budget, in milliseconds, `SQLite` grants a connection
 /// before returning `SQLITE_BUSY`.
 const LEXICAL_BUSY_TIMEOUT_MS_DEFAULT: u32 = 5_000;
-/// The byte width of one recorded file digest, a SHA-256.
-const RECORDED_DIGEST_BYTES: usize = 32;
 /// Typed rows inserted per statement. Each row binds at most 12 values, so one statement
 /// uses at most 768 variables, below bundled SQLite's 32,766-variable limit.
 const LEXICAL_INSERT_ROWS_MAX: usize = 64;
@@ -107,7 +105,6 @@ pub(crate) const INDEX_LAYOUT: &[&str] = &[
         identity TEXT NOT NULL UNIQUE,
         path TEXT NOT NULL,
         kind TEXT NOT NULL,
-        digest TEXT NOT NULL,
         byte_length INTEGER NOT NULL,
         byte_offset INTEGER,
         name TEXT,
@@ -127,7 +124,7 @@ tokenize='unicode61 remove_diacritics 0')",
 content='lexical_documents', content_rowid='id', tokenize='trigram', detail='none', \
 columnsize=0)",
     "CREATE TABLE lexical_trigram_pending(id INTEGER PRIMARY KEY) STRICT",
-    "CREATE TABLE lexical_files(path TEXT PRIMARY KEY NOT NULL, digest BLOB NOT NULL) STRICT",
+    "CREATE TABLE lexical_files(path TEXT PRIMARY KEY NOT NULL, file_key BLOB NOT NULL) STRICT",
     "CREATE TABLE lexical_index_state(
         id INTEGER PRIMARY KEY NOT NULL,
         tree_revision TEXT,
@@ -135,7 +132,7 @@ columnsize=0)",
         derivation_revision TEXT NOT NULL
     ) STRICT",
     "CREATE TABLE documentation_manifest(id INTEGER PRIMARY KEY NOT NULL, payload TEXT NOT NULL) STRICT",
-    "CREATE TABLE documentation_sources(identity TEXT PRIMARY KEY NOT NULL, digest BLOB NOT NULL, payload TEXT NOT NULL) STRICT",
+    "CREATE TABLE documentation_sources(identity TEXT PRIMARY KEY NOT NULL, input_key TEXT, payload TEXT NOT NULL) STRICT",
     "CREATE TABLE documentation_references(identity TEXT PRIMARY KEY NOT NULL, source TEXT NOT NULL, target TEXT NOT NULL, block TEXT NOT NULL) STRICT",
     "CREATE INDEX documentation_references_target ON documentation_references(target)",
     "CREATE INDEX documentation_references_source ON documentation_references(source)",
@@ -287,7 +284,6 @@ pub struct LexicalIndexLimits {
     unit_bytes_max: u32,
     pool_slots: u32,
     busy_timeout_ms: u32,
-    documentation_bytes_max: usize,
     transaction_units_max: usize,
     transaction_bytes_max: usize,
 }
@@ -300,7 +296,6 @@ impl LexicalIndexLimits {
             unit_bytes_max,
             pool_slots,
             busy_timeout_ms,
-            documentation_bytes_max: crate::documentation_store::METADATA_BYTES_MAX,
             transaction_units_max: bound_u64_as_usize(LEXICAL_TRANSACTION_UNITS_DEFAULT),
             transaction_bytes_max: bound_u64_as_usize(LEXICAL_TRANSACTION_BYTES_DEFAULT),
         }
@@ -331,22 +326,6 @@ impl LexicalIndexLimits {
     #[must_use]
     pub const fn transaction_bytes_max(self) -> usize {
         self.transaction_bytes_max
-    }
-
-    /// Bounds the encoded documentation metadata one commit stores. A commit whose
-    /// metadata encodes past it stores its lexical documents without the metadata.
-    #[must_use]
-    pub const fn with_documentation_bytes_max(self, documentation_bytes_max: usize) -> Self {
-        Self {
-            documentation_bytes_max,
-            ..self
-        }
-    }
-
-    /// Returns the encoded documentation metadata bytes one commit stores, at most.
-    #[must_use]
-    pub const fn documentation_bytes_max(self) -> usize {
-        self.documentation_bytes_max
     }
 
     /// Returns maximum content bytes accepted for one document field.
@@ -456,7 +435,6 @@ pub(crate) struct LexicalDocumentRecord {
     pub(crate) identity: String,
     pub(crate) path: String,
     pub(crate) kind: String,
-    pub(crate) digest: String,
     pub(crate) byte_length: i64,
     pub(crate) byte_offset: Option<i64>,
     pub(crate) name: Option<String>,
@@ -477,7 +455,7 @@ pub(crate) struct LexicalIndexStateRecord {
     derivation_revision: String,
 }
 
-/// One indexed file's content digest: the bytes its stored rows were derived from.
+/// The captured file identity its stored rows were derived from.
 ///
 /// The key field is named for what it holds rather than for its column: a key field named
 /// `path` collides with a name the model derive generates for its own key filter.
@@ -487,7 +465,7 @@ pub(crate) struct LexicalFileRecord {
     #[key]
     #[column("path")]
     project_path: String,
-    digest: Vec<u8>,
+    file_key: Vec<u8>,
 }
 
 /// Converts a content byte length already bounded by `unit_bytes_max` (a
@@ -819,7 +797,6 @@ fn insert_document(
         identity: record.identity,
         path: record.path,
         kind: record.kind,
-        digest: record.digest,
         byte_length: record.byte_length,
         byte_offset: record.byte_offset,
         name: record.name,
@@ -839,7 +816,6 @@ fn projected_record(document: &IndexDocument, path: &ProjectPath) -> LexicalDocu
         identity: document.identity().as_str().to_owned(),
         path: path.as_str().to_owned(),
         kind: document.kind().stored_value().to_owned(),
-        digest: document.digest().to_owned(),
         byte_length: checked_byte_length(content.len()),
         byte_offset: document.byte_offset().map(checked_byte_offset),
         name: field(SearchableField::Name),
@@ -910,14 +886,15 @@ pub(crate) fn repository_lexical_projections(
 /// batches the typed rows are written in.
 async fn record_files(
     executor: &mut dyn Executor,
-    recorded: &[(ProjectPath, FileDigest)],
+    recorded: &[(ProjectPath, FileKey)],
 ) -> Result<(), RiftError> {
     for recorded in recorded.chunks(LEXICAL_INSERT_ROWS_MAX) {
         let mut insert = LexicalFileRecord::create_many();
         for (path, digest) in recorded {
             insert = insert.item(toasty::create!(LexicalFileRecord {
                 project_path: path.as_str().to_owned(),
-                digest: digest.as_bytes().to_vec(),
+                file_key: serde_json::to_vec(digest)
+                    .map_err(|error| errors::index::lexical_storage().source(error).error())?,
             }));
         }
         insert
@@ -929,25 +906,15 @@ async fn record_files(
 }
 
 /// Reads one recorded row back as the path and digest it was written from.
-fn decode_recorded(record: LexicalFileRecord) -> Result<(ProjectPath, FileDigest), RiftError> {
+fn decode_recorded(record: LexicalFileRecord) -> Result<(ProjectPath, FileKey), RiftError> {
     let path = ProjectPath::new(record.project_path).map_err(|source| {
         errors::index::lexical_stored_path_invalid()
             .source(source)
             .error()
     })?;
-    let observed = record.digest.len();
-    let bytes: [u8; RECORDED_DIGEST_BYTES] = record.digest.try_into().map_err(|_| {
-        errors::index::lexical_storage()
-            .with(ErrorContext::new(
-                "recorded digest",
-                format!(
-                    "path {path} records a {observed}-byte digest; a file digest holds \
-                 {RECORDED_DIGEST_BYTES} bytes"
-                ),
-            ))
-            .error()
-    })?;
-    Ok((path, FileDigest::from_bytes(bytes)))
+    let key = serde_json::from_slice(&record.file_key)
+        .map_err(|error| errors::index::lexical_storage().source(error).error())?;
+    Ok((path, key))
 }
 
 /// Rebuilds one published document from its typed row.
@@ -983,13 +950,7 @@ fn decode_document(record: LexicalDocumentRecord) -> Result<IndexDocument, RiftE
         .fold(DocumentFields::empty(), |held, (field, value)| {
             held.with_optional(field, value)
         });
-    let document = IndexDocument::new(
-        identity,
-        DocumentLocation::Project(path),
-        kind,
-        record.digest,
-        fields,
-    );
+    let document = IndexDocument::new(identity, DocumentLocation::Project(path), kind, fields);
     Ok(match record.byte_offset {
         Some(offset) => document.at_byte_offset(stored_byte_offset(offset)?),
         None => document,
@@ -1234,14 +1195,14 @@ fn lexical_search_column_types() -> Vec<Type> {
 /// A rebuild writes what it read under each path it named and nothing else, so `replaced`
 /// names every one of those paths and `inserted` carries the units the rebuilt index
 /// derived for them. A path the rebuild read appears in both halves; a path it found gone
-/// appears only in the first. `recorded` carries the content digest of every replaced path
+/// appears only in the first. `recorded` carries the file identity of every replaced path
 /// the rebuild still holds, which is what a later process compares its own tree against
 /// before it writes anything.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LexicalChange {
     replaced: Vec<ProjectPath>,
     inserted: Vec<IndexDocument>,
-    recorded: Vec<(ProjectPath, FileDigest)>,
+    recorded: Vec<(ProjectPath, FileKey)>,
 }
 
 impl LexicalChange {
@@ -1256,10 +1217,10 @@ impl LexicalChange {
         }
     }
 
-    /// This change, recording the content digest each replaced path's units were derived
+    /// This change, recording the file identity each replaced path's units were derived
     /// from.
     #[must_use]
-    pub fn with_recorded(self, recorded: Vec<(ProjectPath, FileDigest)>) -> Self {
+    pub fn with_recorded(self, recorded: Vec<(ProjectPath, FileKey)>) -> Self {
         Self { recorded, ..self }
     }
 
@@ -1275,9 +1236,9 @@ impl LexicalChange {
         &self.inserted
     }
 
-    /// The content digests this change records, one per replaced path the rebuild holds.
+    /// The file identities this change records, one per replaced path the rebuild holds.
     #[must_use]
-    pub fn recorded(&self) -> &[(ProjectPath, FileDigest)] {
+    pub fn recorded(&self) -> &[(ProjectPath, FileKey)] {
         &self.recorded
     }
 
@@ -1319,7 +1280,7 @@ impl LexicalChange {
                 unfiled.push(unit);
             }
         }
-        let mut digests: BTreeMap<ProjectPath, FileDigest> = recorded.into_iter().collect();
+        let mut digests: BTreeMap<ProjectPath, FileKey> = recorded.into_iter().collect();
         let mut parts = vec![Self::default()];
         let mut room = PartRoom::new(units_max, bytes_max);
         for path in replaced {
@@ -1350,7 +1311,7 @@ impl LexicalChange {
     ) -> (
         Vec<ProjectPath>,
         Vec<IndexDocument>,
-        Vec<(ProjectPath, FileDigest)>,
+        Vec<(ProjectPath, FileKey)>,
     ) {
         (self.replaced, self.inserted, self.recorded)
     }
@@ -1570,8 +1531,7 @@ impl LexicalSearchIndex {
     ///
     /// # Errors
     ///
-    /// Refuses invalid document batches or storage failure. Metadata that encodes past
-    /// [`LexicalIndexLimits::documentation_bytes_max`] is left out of the commit instead.
+    /// Refuses invalid document batches or storage failure.
     pub async fn replace_all_with_documentation(
         &self,
         documents: &[IndexDocument],
@@ -1579,10 +1539,7 @@ impl LexicalSearchIndex {
         documentation: &rift_analysis::documentation::DocumentationCollection,
     ) -> Result<(), RiftError> {
         validate_lexical_units(documents, self.limits)?;
-        let metadata = crate::documentation_store::encode_within(
-            Some(documentation),
-            self.limits.documentation_bytes_max(),
-        )?;
+        let metadata = Some(crate::documentation_store::encode(documentation)?);
         self.write(
             StoredUnits::Every(documents),
             &LexicalStamp::published(tree_revision, ""),
@@ -1645,8 +1602,7 @@ impl LexicalSearchIndex {
     ///
     /// # Errors
     ///
-    /// Refuses invalid document batches or storage failure. Metadata that encodes past
-    /// [`LexicalIndexLimits::documentation_bytes_max`] is left out of the commit instead.
+    /// Refuses invalid document batches or storage failure.
     pub async fn apply_with_documentation(
         &self,
         change: &LexicalChange,
@@ -1654,10 +1610,7 @@ impl LexicalSearchIndex {
         documentation: &rift_analysis::documentation::DocumentationCollection,
     ) -> Result<(), RiftError> {
         validate_lexical_units(change.inserted(), self.limits)?;
-        let metadata = crate::documentation_store::encode_within(
-            Some(documentation),
-            self.limits.documentation_bytes_max(),
-        )?;
+        let metadata = Some(crate::documentation_store::encode(documentation)?);
         self.write(
             StoredUnits::Named(change),
             stamp,
@@ -1666,7 +1619,7 @@ impl LexicalSearchIndex {
         .await
     }
 
-    /// The content digest each stored file's rows were derived from, when those rows were
+    /// The file identity each stored file's rows were derived from, when those rows were
     /// derived under `derivation_revision` and this build's corpus revision.
     ///
     /// `None` means no stored row can be kept: the store holds no stamp, or rows another
@@ -1684,7 +1637,7 @@ impl LexicalSearchIndex {
     pub async fn recorded_files(
         &self,
         derivation_revision: &str,
-    ) -> Result<Option<WorkspaceDigests>, RiftError> {
+    ) -> Result<Option<WorkspaceFileKeys>, RiftError> {
         let mut connection = self.database.connection().await?;
         let mut transaction = connection
             .transaction()
@@ -1706,7 +1659,7 @@ impl LexicalSearchIndex {
             .into_iter()
             .map(decode_recorded)
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Some(WorkspaceDigests::new(recorded)))
+        Ok(Some(WorkspaceFileKeys::new(recorded)))
     }
 
     /// Runs one write as one transaction: the units, then the documentation metadata the
@@ -1785,7 +1738,7 @@ impl LexicalSearchIndex {
         if let Some(scoped) = stamp_scope(stored, tree_revision) {
             return Ok(scoped);
         }
-        crate::documentation_store::read(&mut transaction, self.limits.documentation_bytes_max())
+        crate::documentation_store::read(&mut transaction)
             .await
             .map(RevisionScoped::Matched)
     }
@@ -2221,18 +2174,22 @@ mod tests {
         let fields = DocumentFields::empty()
             .with(SearchableField::Name, name)
             .with(SearchableField::FileContent, "x".repeat(bytes));
-        let digest = fields.digest();
         IndexDocument::new(
             identity(&format!("{path}#{name}")),
             DocumentLocation::Project(ProjectPath::new(path).expect("fixture path must be valid")),
             DocumentKind::TextFile,
-            digest,
             fields,
         )
         .at_byte_offset(0)
     }
 
     fn fixture_change(paths: &[(&str, usize)], unit_bytes: usize) -> LexicalChange {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::fixture_change").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let replaced = paths
             .iter()
             .map(|(path, _)| ProjectPath::new(*path).expect("fixture path must be valid"))
@@ -2245,12 +2202,7 @@ mod tests {
             .collect();
         let recorded = replaced
             .iter()
-            .map(|path| {
-                (
-                    path.clone(),
-                    crate::FileDigest::of(path.as_str().as_bytes()),
-                )
-            })
+            .map(|path| (path.clone(), fixture_file_key_1.clone()))
             .collect();
         LexicalChange::new(replaced, inserted).with_recorded(recorded)
     }
@@ -2273,12 +2225,10 @@ mod tests {
         let fields = DocumentFields::empty()
             .with(SearchableField::Name, name)
             .with(SearchableField::FileContent, content);
-        let digest = fields.digest();
         IndexDocument::new(
             identity(&format!("src/a.rs#{name}")),
             DocumentLocation::Project(path),
             DocumentKind::TextFile,
-            digest,
             fields,
         )
     }
@@ -2395,12 +2345,10 @@ mod tests {
             SourceUnitId::parse("rift://source?namespace=cargo&package=helper&path=src/lib.rs")
                 .expect("fixture unit must parse");
         let fields = DocumentFields::empty().with(SearchableField::Name, "helper");
-        let digest = fields.digest();
         let document = IndexDocument::new(
             identity("rift://source?namespace=cargo&package=helper&path=src/lib.rs"),
             DocumentLocation::Unit(unit),
             DocumentKind::Symbol,
-            digest,
             fields,
         );
         let error = project_location(&document).expect_err("a unit location must refuse");
@@ -2674,7 +2622,6 @@ mod tests {
             identity: "docs/a.md#1".to_owned(),
             path: "docs/a.md".to_owned(),
             kind: "text_file".to_owned(),
-            digest: "0f1e2d3c".to_owned(),
             byte_length: 5,
             byte_offset: Some(byte_offset),
             name: Some(symbol_name),
@@ -2714,7 +2661,6 @@ mod tests {
             identity: "crate::a".to_owned(),
             path: "src/a.rs".to_owned(),
             kind: "symbol".to_owned(),
-            digest: "0f1e2d3c".to_owned(),
             byte_length: 4,
             byte_offset: None,
             name: Some("a".to_owned()),
@@ -2727,7 +2673,7 @@ mod tests {
         let formatted = format!("{record:?}");
         assert!(formatted.contains("crate::a"));
         assert!(formatted.contains("src/a.rs"));
-        assert!(formatted.contains("0f1e2d3c"));
+        assert!(formatted.contains("fn a()"));
     }
 
     #[test]
@@ -2831,11 +2777,21 @@ mod tests {
 
     #[test]
     fn test_units_and_digests_under_no_replaced_path_join_the_last_part() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_units_and_digests_under_no_replaced_path_join_the_last_part"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let stray_path = ProjectPath::new("stray.rs").expect("fixture path must be valid");
         let (replaced, mut inserted, mut recorded) =
             fixture_change(&[("a.rs", 2), ("b.rs", 2)], 10).into_parts();
         inserted.push(unit_under("stray.rs", "stray", 10));
-        recorded.push((stray_path.clone(), crate::FileDigest::of(b"stray")));
+        recorded.push((stray_path.clone(), fixture_file_key_1.clone()));
         let parts = LexicalChange::new(replaced, inserted)
             .with_recorded(recorded)
             .into_parts_within(2, 1_000);
@@ -2904,12 +2860,10 @@ mod tests {
             .get(SearchableField::Name)
             .unwrap_or_default()
             .to_owned();
-        let digest = fields.digest();
         IndexDocument::new(
             identity(&format!("{path}#{name}")),
             DocumentLocation::Project(ProjectPath::new(path).expect("fixture path must be valid")),
             kind,
-            digest,
             fields,
         )
     }
@@ -3304,34 +3258,43 @@ mod tests {
 
     #[test]
     fn test_a_recorded_digest_reads_back_as_the_digest_written() {
-        let digest = crate::FileDigest::of(b"pub fn beacon() {}");
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_a_recorded_digest_reads_back_as_the_digest_written"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
+        let digest = fixture_file_key_1.clone();
         let record = LexicalFileRecord {
             project_path: "src/lib.rs".to_owned(),
-            digest: digest.as_bytes().to_vec(),
+            file_key: serde_json::to_vec(&digest).expect("stored file key"),
         };
-        let (path, read) = decode_recorded(record).expect("a 32-byte digest decodes");
+        let (path, read) = decode_recorded(record).expect("a raw file identity decodes");
         assert_eq!(path.as_str(), "src/lib.rs");
         assert_eq!(read, digest);
     }
 
     #[test]
-    fn test_a_recorded_digest_of_another_width_refuses_naming_both_widths() {
+    fn test_a_malformed_recorded_file_key_is_refused() {
         let record = LexicalFileRecord {
             project_path: "src/lib.rs".to_owned(),
-            digest: vec![1, 2, 3],
+            file_key: vec![1, 2, 3],
         };
-        let error = decode_recorded(record).expect_err("a 3-byte digest is not a file digest");
+        let error = decode_recorded(record).expect_err("malformed data is not a file key");
         assert_eq!(error.slug().as_str(), "rift.index.lexical_storage");
         let rendered = error.to_string();
-        assert!(rendered.contains("3-byte digest"), "{rendered}");
-        assert!(rendered.contains("32 bytes"), "{rendered}");
+        assert!(rendered.contains("expected value"), "{rendered}");
     }
 
     #[test]
     fn test_a_recorded_path_that_is_not_a_project_path_refuses() {
         let record = LexicalFileRecord {
             project_path: "/absolute".to_owned(),
-            digest: vec![0; 32],
+            file_key: vec![0; 32],
         };
         let error = decode_recorded(record).expect_err("an absolute path is not a project path");
         assert_eq!(

@@ -22,12 +22,10 @@ fn symbol(identity: &str, path: &str, name: &str, signature: &str) -> Fallible<I
     let fields = DocumentFields::empty()
         .with(SearchableField::Name, name)
         .with(SearchableField::Signature, signature);
-    let digest = fields.digest();
     Ok(IndexDocument::new(
         DocumentIdentity::new(identity)?,
         DocumentLocation::Project(ProjectPath::new(path)?),
         DocumentKind::Symbol,
-        digest,
         fields,
     ))
 }
@@ -36,12 +34,22 @@ fn symbol(identity: &str, path: &str, name: &str, signature: &str) -> Fallible<I
 /// the store answers them back unchanged, and a clear leaves none for any build to keep.
 #[tokio::test]
 async fn recorded_lexical_files_answer_what_an_apply_recorded_until_a_clear() -> TestResult {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::recorded_lexical_files_answer_what_an_apply_recorded_until_a_clear"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let root = tempfile::tempdir()?;
     let index = SearchIndex::open(root.path(), lexical_limits()).await?;
     let path = ProjectPath::new("src/lib.rs")?;
-    let digest = rift_index::FileDigest::of(b"pub fn beacon() {}");
+    let digest = fixture_file_key_1.clone();
     let change = rift_index::LexicalChange::new(vec![path.clone()], Vec::new())
-        .with_recorded(vec![(path.clone(), digest)]);
+        .with_recorded(vec![(path.clone(), digest.clone())]);
     index
         .apply_lexical(
             &change,
@@ -50,13 +58,13 @@ async fn recorded_lexical_files_answer_what_an_apply_recorded_until_a_clear() ->
         .await?;
     assert_eq!(
         index.recorded_lexical_files("derivation-a").await?,
-        Some(rift_index::WorkspaceDigests::new([(path, digest)]))
+        Some(rift_index::WorkspaceFileKeys::new([(path, digest)]))
     );
 
     index.clear_lexical("derivation-a").await?;
     assert_eq!(
         index.recorded_lexical_files("derivation-a").await?,
-        Some(rift_index::WorkspaceDigests::new([])),
+        Some(rift_index::WorkspaceFileKeys::new([])),
         "a clear keeps the derivation stamp and records no file"
     );
     Ok(())

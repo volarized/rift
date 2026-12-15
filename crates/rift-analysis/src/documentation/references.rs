@@ -9,7 +9,7 @@ use rift_protocol::documentation::{
 };
 use rift_protocol::read::{Language, SymbolAddress, TextRange};
 
-use super::identity::canonical_digest;
+use super::identity::record_key;
 use super::input::validate_identity;
 use rift_error::{RiftError, errors};
 
@@ -270,15 +270,17 @@ pub(super) fn resolve_indexed_references(
 ) -> Result<ResolvedDocumentationReferences, RiftError> {
     let mut references = Vec::new();
     let mut unresolved = Vec::new();
-    let mut occurrences = BTreeMap::new();
     for candidate in candidates {
         validate_candidate(candidate)?;
         match index.resolve(candidate) {
             Ok((symbol, evidence)) => {
-                let key = (&candidate.block, symbol, evidence, &candidate.authored);
-                let ordinal = occurrences.entry(key).or_insert(0_u32);
-                let identity = canonical_digest(&(key, *ordinal))?;
-                *ordinal += 1;
+                let identity = record_key(&(
+                    "reference",
+                    &candidate.block,
+                    &candidate.range,
+                    symbol,
+                    evidence,
+                ))?;
                 references.push(DocumentationReference {
                     identity,
                     block: candidate.block.clone(),
@@ -320,7 +322,7 @@ pub(super) fn validate_candidate(
 ) -> Result<(), RiftError> {
     let spelling_accepted = !candidate.authored.is_empty();
     let range_accepted = candidate.range.end > candidate.range.start;
-    if !spelling_accepted || !range_accepted || !super::identity::is_digest(&candidate.block) {
+    if !spelling_accepted || !range_accepted || !super::identity::is_record_key(&candidate.block) {
         return errors::analysis::documentation_identity_invalid()
             .field("reference")
             .fail();
@@ -442,7 +444,7 @@ fn exact_match(
 #[cfg(test)]
 mod tests {
     use super::{DocumentationDeclaration, resolve_references};
-    use crate::documentation::{DocumentationViolation, content_digest};
+    use crate::documentation::{DocumentationViolation, fixture_key};
     use rift_protocol::documentation::{
         DocumentationContentIdentity, DocumentationReferenceCandidate,
         DocumentationReferenceEvidence, DocumentationSourceIdentity, DocumentationUnresolvedReason,
@@ -484,7 +486,7 @@ mod tests {
 
     fn candidate(spelling: &str, start: u64) -> DocumentationReferenceCandidate {
         DocumentationReferenceCandidate {
-            block: content_digest(b"README.md:Usage:0"),
+            block: fixture_key(b"README.md:Usage:0"),
             range: TextRange {
                 start,
                 end: start + spelling.len() as u64,
@@ -715,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reference_identity_survives_unrelated_text_insertion() {
+    fn test_reference_identity_tracks_occurrence_ranges() {
         let source = source("src/lib.rs");
         let language = language();
         let identity = identity("rust", "fixture", "open");
@@ -744,7 +746,7 @@ mod tests {
                 .map(|reference| reference.identity.clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(identities(&before), identities(&after));
+        assert_ne!(identities(&before), identities(&after));
         assert_ne!(before.references()[0].range, after.references()[0].range);
     }
 

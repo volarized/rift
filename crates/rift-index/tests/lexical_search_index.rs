@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rift_core::{ProjectPath, SourceUnitId};
 use rift_error::errors;
 use rift_index::DatabaseName;
-use rift_index::{DatabasePool, FileDigest, WorkspaceDatabase, WorkspaceDigests};
+use rift_index::{DatabasePool, FileKey, WorkspaceDatabase, WorkspaceFileKeys};
 use rift_index::{
     LexicalChange, LexicalIndexLimits, LexicalMatch, LexicalRanking, LexicalSearchIndex,
     LexicalStamp, RevisionScoped,
@@ -86,12 +86,10 @@ fn document(
     kind: DocumentKind,
     fields: DocumentFields,
 ) -> Result<IndexDocument, Box<dyn std::error::Error>> {
-    let digest = fields.digest();
     Ok(IndexDocument::new(
         DocumentIdentity::new(identity)?,
         DocumentLocation::Project(ProjectPath::new(path)?),
         kind,
-        digest,
         fields,
     ))
 }
@@ -520,12 +518,10 @@ async fn test_lexical_search_index_replace_all_refuses_a_document_addressed_by_a
     // stored row unreadable as a project path.
     let unit = SourceUnitId::parse("rift://source?namespace=cargo&package=helper&path=src/lib.rs")?;
     let fields = DocumentFields::empty().with(SearchableField::Name, "helper");
-    let digest = fields.digest();
     let packaged = IndexDocument::new(
         identity("rift://source?namespace=cargo&package=helper&path=src/lib.rs")?,
         DocumentLocation::Unit(unit),
         DocumentKind::Symbol,
-        digest,
         fields,
     );
 
@@ -821,7 +817,6 @@ struct ConcurrentDocumentRecord {
     identity: String,
     path: String,
     kind: String,
-    digest: String,
     byte_length: i64,
     byte_offset: Option<i64>,
     name: Option<String>,
@@ -869,7 +864,6 @@ async fn test_lexical_search_index_content_sees_only_committed_writes_during_con
         identity: "docs/b.md",
         path: "docs/b.md",
         kind: "text_file",
-        digest: "0f1e2d3c",
         byte_length: 5,
         byte_offset: Some(0),
         name: Some("b.md".to_owned()),
@@ -910,7 +904,6 @@ async fn insert_corrupt_lexical_row(
         identity: identity.to_owned(),
         path: path.to_owned(),
         kind: kind.to_owned(),
-        digest: "0f1e2d3c".to_owned(),
         byte_length: i64::try_from(content.len())?,
         byte_offset: Some(0),
         name: None,
@@ -1535,9 +1528,16 @@ async fn assert_index_matches_rows(index: &LexicalSearchIndex, path: &Path) -> T
 
 fn recorded(
     path: &str,
-    bytes: &[u8],
-) -> Result<(ProjectPath, FileDigest), Box<dyn std::error::Error>> {
-    Ok((ProjectPath::new(path)?, FileDigest::of(bytes)))
+    generation: u64,
+) -> Result<(ProjectPath, FileKey), Box<dyn std::error::Error>> {
+    Ok((
+        ProjectPath::new(path)?,
+        FileKey::released(
+            "lexical-fixture".into(),
+            generation.to_string(),
+            path.into(),
+        ),
+    ))
 }
 
 /// Mixed declarations and file chunks carrying every stored field across an insert batch.
@@ -1632,10 +1632,7 @@ async fn test_a_later_typed_insert_batch_failure_rolls_back_the_whole_change() -
     );
     let prior = text_document("docs/batch.md", "priorcontent")?;
     let kept = text_document("docs/kept.md", "keptcontent")?;
-    let prior_files = vec![
-        recorded("docs/batch.md", b"priorcontent")?,
-        recorded("docs/kept.md", b"keptcontent")?,
-    ];
+    let prior_files = vec![recorded("docs/batch.md", 1)?, recorded("docs/kept.md", 2)?];
     let baseline = LexicalChange::new(
         prior_files.iter().map(|(path, _)| path.clone()).collect(),
         vec![prior.clone(), kept.clone()],
@@ -1659,10 +1656,7 @@ async fn test_a_later_typed_insert_batch_failure_rolls_back_the_whole_change() -
     .await?;
     drop(connection);
 
-    let changed_files = vec![
-        recorded("docs/batch.md", b"changedcontent")?,
-        recorded("src/batch.rs", b"changedsource")?,
-    ];
+    let changed_files = vec![recorded("docs/batch.md", 3)?, recorded("src/batch.rs", 4)?];
     let replacement = LexicalChange::new(
         changed_files.iter().map(|(path, _)| path.clone()).collect(),
         batch_documents(65)?,
@@ -1687,7 +1681,7 @@ async fn test_a_later_typed_insert_batch_failure_rolls_back_the_whole_change() -
     );
     assert_eq!(
         index.recorded_files("derivation").await?,
-        Some(WorkspaceDigests::new(prior_files)),
+        Some(WorkspaceFileKeys::new(prior_files)),
         "the failed change keeps the previous recorded digests"
     );
     for document in [&prior, &kept] {
@@ -1726,8 +1720,8 @@ async fn test_lexical_search_index_recorded_files_answer_what_one_derivation_rec
         "an empty store records nothing"
     );
 
-    let alpha = recorded("alpha.rs", b"pub fn alpha() {}")?;
-    let beta = recorded("beta.rs", b"pub fn beta() {}")?;
+    let alpha = recorded("alpha.rs", 5)?;
+    let beta = recorded("beta.rs", 6)?;
     let change = LexicalChange::new(
         vec![alpha.0.clone(), beta.0.clone()],
         vec![
@@ -1755,7 +1749,7 @@ async fn test_lexical_search_index_recorded_files_answer_what_one_derivation_rec
 
     assert_eq!(
         index.recorded_files("derivation-a").await?,
-        Some(WorkspaceDigests::new([alpha.clone(), beta])),
+        Some(WorkspaceFileKeys::new([alpha.clone(), beta])),
     );
     assert_eq!(
         index.recorded_files("derivation-b").await?,
@@ -1772,7 +1766,7 @@ async fn test_lexical_search_index_recorded_files_answer_what_one_derivation_rec
         .await?;
     assert_eq!(
         index.recorded_files("derivation-a").await?,
-        Some(WorkspaceDigests::new([alpha])),
+        Some(WorkspaceFileKeys::new([alpha])),
         "a replaced path the change records nothing for is forgotten"
     );
     assert!(
@@ -1794,11 +1788,11 @@ async fn test_lexical_search_index_recorded_files_keeps_every_file() -> TestResu
     .await?;
     let writer = LexicalSearchIndex::attached(Arc::clone(&database), LexicalIndexLimits::default());
     let files = vec![
-        recorded("a.rs", b"a")?,
-        recorded("b.rs", b"b")?,
-        recorded("c.rs", b"c")?,
+        recorded("a.rs", 7)?,
+        recorded("b.rs", 8)?,
+        recorded("c.rs", 9)?,
     ];
-    let expected = WorkspaceDigests::new(files.clone());
+    let expected = WorkspaceFileKeys::new(files.clone());
     let paths = files.iter().map(|(path, _)| path.clone()).collect();
     writer
         .apply(
@@ -1824,7 +1818,7 @@ async fn test_lexical_search_index_a_whole_replace_records_nothing_a_later_write
         .await?,
         LexicalIndexLimits::default(),
     );
-    let alpha = recorded("alpha.rs", b"pub fn alpha() {}")?;
+    let alpha = recorded("alpha.rs", 5)?;
     let change = LexicalChange::new(vec![alpha.0.clone()], Vec::new()).with_recorded(vec![alpha]);
     index
         .apply(
@@ -1859,7 +1853,7 @@ async fn test_lexical_search_index_an_unpublished_stamp_answers_no_revision_and_
     index
         .replace_all(&[text_document("notes.md", "delta notes")?], "revision-one")
         .await?;
-    let epsilon = recorded("epsilon.md", b"epsilon notes")?;
+    let epsilon = recorded("epsilon.md", 10)?;
     let part = LexicalChange::new(
         vec![epsilon.0.clone()],
         vec![text_document("epsilon.md", "epsilon notes")?],
@@ -1880,7 +1874,7 @@ async fn test_lexical_search_index_an_unpublished_stamp_answers_no_revision_and_
     );
     assert_eq!(
         index.recorded_files("derivation-a").await?,
-        Some(WorkspaceDigests::new([epsilon])),
+        Some(WorkspaceFileKeys::new([epsilon])),
         "a write stopped between its parts keeps what those parts recorded"
     );
     Ok(())
@@ -1894,7 +1888,7 @@ async fn test_lexical_search_index_clear_empties_rows_records_and_the_publicatio
         WorkspaceDatabase::open(&path, DatabaseName::Index, database_pool()).await?,
         LexicalIndexLimits::default(),
     );
-    let zeta = recorded("zeta.md", b"zeta notes")?;
+    let zeta = recorded("zeta.md", 11)?;
     let change = LexicalChange::new(
         vec![zeta.0.clone()],
         vec![text_document("zeta.md", "zeta notes")?],
@@ -1912,7 +1906,7 @@ async fn test_lexical_search_index_clear_empties_rows_records_and_the_publicatio
     assert_eq!(index.tree_revision().await?, None);
     assert_eq!(
         index.recorded_files("derivation-b").await?,
-        Some(WorkspaceDigests::default())
+        Some(WorkspaceFileKeys::default())
     );
     assert_eq!(index.recorded_files("derivation-a").await?, None);
     let refill = LexicalChange::new(Vec::new(), vec![text_document("zeta.md", "zeta again")?]);

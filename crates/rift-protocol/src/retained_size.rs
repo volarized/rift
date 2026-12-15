@@ -132,9 +132,9 @@ macro_rules! heap_fields {
     };
 }
 
-heap_fields!(crate::read::Digest, 0);
+heap_fields!(crate::read::DerivationRevision, 0);
 heap_fields!(crate::read::ProjectPath, 0);
-heap_fields!(crate::documentation::DocumentationDigest, 0);
+heap_fields!(crate::documentation::DocumentationRecordKey, 0);
 heap_fields!(crate::documentation::NotebookCell, identity);
 heap_fields!(
     crate::documentation::DocumentationContentIdentity,
@@ -146,12 +146,10 @@ heap_fields!(
     expression,
     files
 );
-heap_fields!(crate::documentation::DocumentationLicenseFile, path, digest);
+heap_fields!(crate::documentation::DocumentationLicenseFile, path);
 heap_fields!(
     crate::documentation::DocumentationSource,
     identity,
-    revision,
-    content_digest,
     origin,
     media_type,
     language,
@@ -164,7 +162,6 @@ heap_fields!(
     crate::documentation::DocumentationBlock,
     identity,
     source,
-    content_digest,
     heading_path,
     language,
     chunks,
@@ -193,7 +190,6 @@ heap_fields!(crate::documentation::DocumentationWarning, source);
 heap_fields!(
     crate::documentation::DocumentationIndex,
     documentation_revision,
-    selection_digest,
     sources,
     blocks,
     links,

@@ -212,8 +212,7 @@ pub struct PackageSource<'source> {
     path: &'source ProjectPath,
     text: &'source str,
     physical: Option<(&'source SourceUnitId, &'source ContributionOrigin)>,
-    identity: Option<rift_core::FileDigest>,
-    capture_identity: Option<rift_protocol::file_identity::FileIdentity>,
+    identity: Option<&'source rift_core::FileKey>,
 }
 
 impl<'source> PackageSource<'source> {
@@ -225,32 +224,21 @@ impl<'source> PackageSource<'source> {
             text,
             physical: None,
             identity: None,
-            capture_identity: None,
         }
     }
 
     /// Names the identity key the caller holds for these bytes: a Git blob or stat key of a
     /// workspace file. A source without one stands under its release and path.
     #[must_use]
-    pub const fn with_identity(mut self, identity: rift_core::FileDigest) -> Self {
+    pub const fn with_identity(mut self, identity: &'source rift_core::FileKey) -> Self {
         self.identity = Some(identity);
         self
     }
 
-    /// Retains the Git or proven stat identity of this captured input.
+    /// The Git or stat record supplied by capture, absent for released files.
     #[must_use]
-    pub const fn with_capture_identity(
-        mut self,
-        identity: Option<rift_protocol::file_identity::FileIdentity>,
-    ) -> Self {
-        self.capture_identity = identity;
-        self
-    }
-
-    /// The file identity supplied by capture, independently of parser admission witnesses.
-    #[must_use]
-    pub const fn capture_identity(self) -> Option<rift_protocol::file_identity::FileIdentity> {
-        self.capture_identity
+    pub fn capture_identity(self) -> Option<rift_protocol::file_identity::FileIdentity> {
+        self.identity.and_then(rift_core::FileKey::capture_identity)
     }
 
     /// Retains a released physical source unit and its origin beside the analysis path.
@@ -296,34 +284,23 @@ impl<'source> PackageSource<'source> {
 
     /// The identity key the caller named for these bytes, if any.
     #[must_use]
-    pub const fn identity(self) -> Option<rift_core::FileDigest> {
+    pub const fn identity(self) -> Option<&'source rift_core::FileKey> {
         self.identity
     }
 
-    /// The identity key of these bytes: the one the caller named, or else the key of the
-    /// package release and path, since a released package never changes a path's bytes.
-    /// The fallback hashes those names, never the source bytes.
+    /// The captured identity, or the immutable package release and source path.
     #[cfg(feature = "collector")]
     pub(crate) fn release_identity(
-        self,
+        &self,
         namespace: &SymbolNamespace,
         release_version: &str,
-    ) -> rift_core::FileDigest {
-        self.identity.unwrap_or_else(|| {
-            let release = crate::analyzer::package_label(namespace);
-            let mut material = Vec::with_capacity(
-                release
-                    .len()
-                    .saturating_add(release_version.len())
-                    .saturating_add(self.path.as_str().len())
-                    .saturating_add(2),
-            );
-            for part in [release.as_str(), release_version] {
-                material.extend_from_slice(part.as_bytes());
-                material.push(0);
-            }
-            material.extend_from_slice(self.path.as_str().as_bytes());
-            rift_core::FileDigest::of(&material)
+    ) -> rift_core::FileKey {
+        self.identity.cloned().unwrap_or_else(|| {
+            rift_core::FileKey::released(
+                crate::analyzer::package_label(namespace),
+                release_version.to_owned(),
+                self.path.as_str().to_owned(),
+            )
         })
     }
 
@@ -463,7 +440,7 @@ impl<'input> ExactPackageInput<'input> {
     /// or else the key of this release and the source's path.
     #[cfg(feature = "collector")]
     #[must_use]
-    pub fn source_identity(self, source: PackageSource<'_>) -> rift_core::FileDigest {
+    pub fn source_identity(self, source: PackageSource<'_>) -> rift_core::FileKey {
         source.release_identity(self.namespace, self.release_version)
     }
 
@@ -570,7 +547,7 @@ impl<'input> ExactPackageInput<'input> {
         Ok(self)
     }
 
-    /// Adds the validated selected artifact and its full content digest.
+    /// Adds the validated selected artifact.
     #[must_use]
     pub const fn with_artifact(mut self, artifact: &'input PackageArtifact) -> Self {
         self.artifact = Some(artifact);
@@ -1018,10 +995,11 @@ mod tests {
             ordinary.release_identity(&owner, "1.0.0"),
             ordinary.release_identity(&owner, "1.0.1")
         );
-        let held = rift_core::FileDigest::from_bytes([7; 32]);
+        let held =
+            rift_core::FileKey::released("fixture-record".into(), "7".into(), "source".into());
         assert_eq!(
             ordinary
-                .with_identity(held)
+                .with_identity(&held)
                 .release_identity(&owner, "1.0.0"),
             held
         );
@@ -1043,9 +1021,10 @@ mod tests {
             ContributionOrigin::new(Some(SourceLocation::External {}), SourceKind::Authored)
                 .expect("physical origin");
         let text = "def open() -> None: ...";
-        let checked = rift_core::FileDigest::from_bytes([3; 32]);
+        let checked =
+            rift_core::FileKey::released("fixture-record".into(), "3".into(), "source".into());
         let source = PackageSource::new(&alias, text)
-            .with_identity(checked)
+            .with_identity(&checked)
             .with_captured_source_unit(&unit, &external, &original)
             .expect("captured source proof");
         assert_eq!(source.path(), &alias);
@@ -1053,10 +1032,10 @@ mod tests {
         assert_eq!(source.origin(), Some(&external));
         assert_eq!(source.text(), text);
         let owner = SymbolNamespace::Local;
-        assert_eq!(source.identity(), Some(checked));
+        assert_eq!(source.identity(), Some(&checked));
         assert_eq!(source.release_identity(&owner, "1.0.0"), checked);
         let copied = source;
-        assert_eq!(copied.identity(), Some(checked));
+        assert_eq!(copied.identity(), Some(&checked));
         assert!(
             PackageSource::new(&alias, text)
                 .with_source_unit(&unit, &external)

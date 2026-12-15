@@ -1318,32 +1318,18 @@ pub fn declare_text_ranges(schema: &mut Schema) {
 /// schema carries them for readers.
 pub fn declare_lexical_ranges(schema: &mut Schema) {
     use crate::configuration::{
-        ByteSize, LEXICAL_CONTENT_BYTES_MAX, LEXICAL_CONTENT_BYTES_MIN,
-        LEXICAL_DOCUMENTATION_BYTES_MAX, LEXICAL_DOCUMENTATION_BYTES_MIN, LEXICAL_MMAP_BYTES_MAX,
+        ByteSize, LEXICAL_CONTENT_BYTES_MAX, LEXICAL_CONTENT_BYTES_MIN, LEXICAL_MMAP_BYTES_MAX,
         LEXICAL_TRANSACTION_BYTES_MAX, LEXICAL_TRANSACTION_BYTES_MIN, LexicalSearchConfiguration,
     };
-    for (property, minimum, maximum) in [
-        (
-            property!(LexicalSearchConfiguration, max_content),
-            LEXICAL_CONTENT_BYTES_MIN,
-            LEXICAL_CONTENT_BYTES_MAX,
+    annotate_property(
+        schema,
+        property!(LexicalSearchConfiguration, max_content),
+        RIFT_RANGE,
+        range(
+            &ByteSize::from_bytes(LEXICAL_CONTENT_BYTES_MIN),
+            &ByteSize::from_bytes(LEXICAL_CONTENT_BYTES_MAX),
         ),
-        (
-            property!(LexicalSearchConfiguration, max_documentation),
-            LEXICAL_DOCUMENTATION_BYTES_MIN,
-            LEXICAL_DOCUMENTATION_BYTES_MAX,
-        ),
-    ] {
-        annotate_property(
-            schema,
-            property,
-            RIFT_RANGE,
-            range(
-                &ByteSize::from_bytes(minimum),
-                &ByteSize::from_bytes(maximum),
-            ),
-        );
-    }
+    );
     annotate_property(
         schema,
         property!(LexicalSearchConfiguration, transaction_size),

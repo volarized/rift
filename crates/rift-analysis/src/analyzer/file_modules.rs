@@ -11,12 +11,12 @@ use rift_error::RiftError;
 use rift_protocol::{
     identity::{SymbolAddress, SymbolNamespace},
     index::{PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning, PackageSourceUnit, PackageSymbol},
-    read::{Digest, EdgeKind, SymbolKind, TextRange},
+    read::{EdgeKind, SymbolKind, TextRange},
 };
 use rift_provider::AssembledSymbol;
 
 use super::{
-    AnalyzedFile, ExactPackageInput, Records, digest_of, file_module_declarations_retained,
+    AnalyzedFile, ExactPackageInput, Records, file_module_declarations_retained,
     javascript_module_source, module::typescript::JavaScriptModulePaths, wire_path, wire_unit,
 };
 
@@ -682,7 +682,7 @@ impl Records {
             let retained = self.retained(source, &path, 1)?;
             let origin = AssembledSymbol::wire_origin(file.placement.origin());
             self.objects[position].origin = origin.clone();
-            let mut declaration = PackageSymbol {
+            let declaration = PackageSymbol {
                 symbol: module.clone(),
                 origin,
                 unit: wire_unit(file.placement.unit()),
@@ -698,9 +698,8 @@ impl Records {
                 source: retained.text,
                 source_complete: retained.complete,
                 public: file.reached,
-                digest: Digest(String::new()),
             };
-            declaration.digest = digest_of(&declaration, owner)?;
+
             self.declarations.push(declaration);
         }
         Ok(())

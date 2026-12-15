@@ -190,12 +190,18 @@ fn sampled_analysis(
     text: &str,
     sample_min: Duration,
 ) -> (SyntaxDocument, Option<Duration>) {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::sampled_analysis").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("wide").expect("valid fixture path");
     sampled_work(sample_min, || {
         let source = SyntaxSource {
             path: &path,
             text,
-            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            identity: Some(&fixture_file_key_1),
         };
         let (analysis, _) = rift_tracing::measure_elapsed!("syntax.analyze", {
             provider.analyze(source, SyntaxLimits::default())

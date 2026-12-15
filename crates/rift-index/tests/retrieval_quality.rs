@@ -455,11 +455,6 @@ async fn one_tree_below_two_host_roots_publishes_one_corpus_and_one_order() -> T
             other.identity(),
             "a host root must not reach an identity"
         );
-        assert_eq!(
-            held.digest(),
-            other.digest(),
-            "a host root must not reach a document digest"
-        );
         assert_eq!(held.fields(), other.fields());
     }
 
@@ -488,7 +483,7 @@ async fn one_tree_below_two_host_roots_publishes_one_corpus_and_one_order() -> T
     Ok(())
 }
 
-/// The stored corpus reads back every document it published, digest and fields intact, and
+/// The stored corpus reads back every document it published with its fields intact, and
 /// answers nothing for an identity it never held.
 #[tokio::test]
 async fn the_stored_corpus_reads_back_every_document_it_published() -> TestResult {
@@ -504,11 +499,6 @@ async fn the_stored_corpus_reads_back_every_document_it_published() -> TestResul
             .document(document.identity())
             .await?
             .ok_or("the stored corpus must read every document it published back")?;
-        assert_eq!(
-            read.digest(),
-            document.digest(),
-            "a document read back is the document that was published"
-        );
         assert_eq!(read.fields(), document.fields());
         assert_eq!(read.kind(), document.kind());
     }
@@ -592,12 +582,10 @@ fn column_carriers() -> TestResult<Vec<IndexDocument>> {
                  value: &str|
      -> TestResult<IndexDocument> {
         let fields = DocumentFields::empty().with(field, value);
-        let digest = fields.digest();
         Ok(IndexDocument::new(
             DocumentIdentity::new(identity)?,
             DocumentLocation::Project(ProjectPath::new(path)?),
             DocumentKind::Symbol,
-            digest,
             fields,
         ))
     };

@@ -163,7 +163,7 @@ impl SearchIndex {
             .await
     }
 
-    /// The content digest each stored file's lexical rows were derived from, when those
+    /// The file identity each stored file's lexical rows were derived from, when those
     /// rows were derived under `derivation_revision`; `None` when no stored row can be
     /// kept.
     ///
@@ -177,7 +177,7 @@ impl SearchIndex {
     pub async fn recorded_lexical_files(
         &self,
         derivation_revision: &str,
-    ) -> Result<Option<rift_index::WorkspaceDigests>, RiftError> {
+    ) -> Result<Option<rift_index::WorkspaceFileKeys>, RiftError> {
         self.lexical.recorded_files(derivation_revision).await
     }
 
@@ -389,12 +389,10 @@ mod store_error_tests {
             .with(SearchableField::Name, name)
             .with(SearchableField::Signature, signature)
             .with(SearchableField::FileContent, signature);
-        let digest = fields.digest();
         Ok(IndexDocument::new(
             DocumentIdentity::new(identity)?,
             DocumentLocation::Project(ProjectPath::new(path.to_owned())?),
             DocumentKind::Symbol,
-            digest,
             fields,
         ))
     }

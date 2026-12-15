@@ -1117,10 +1117,10 @@ fn library_root(
 }
 
 /// One input file's text and identity key.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct Original<'a> {
     pub(super) text: &'a str,
-    identity: rift_core::FileDigest,
+    identity: rift_core::FileKey,
 }
 
 impl Original<'_> {
@@ -2468,7 +2468,7 @@ pub(super) fn module_source_paths(
                 path: document.path(),
                 source: document.source(),
                 syntax: document.syntax(),
-                identity: document.digest(),
+                identity: document.file_key().clone(),
             },
             directory,
             contains,

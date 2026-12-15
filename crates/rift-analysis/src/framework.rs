@@ -30,7 +30,7 @@ pub struct ResolvedFramework {
 #[derive(Debug, Default)]
 pub struct FrameworkContext {
     files: BTreeMap<ProjectPath, ResolvedFramework>,
-    identities: BTreeMap<ProjectPath, Option<rift_core::FileIdentity>>,
+    identities: BTreeMap<ProjectPath, rift_core::FileKey>,
     warnings: Vec<ReadWarning>,
     provider_calls: u64,
 }
@@ -167,7 +167,6 @@ impl FrameworkContext {
         explicit: &[SyntaxFrameworkConfiguration],
         limits: SyntaxLimits,
         cancelled: &(dyn Fn() -> bool + Sync),
-        identity: &dyn Fn(&ProjectPath) -> Option<rift_core::FileIdentity>,
     ) -> Result<Self, RiftError> {
         let configuration = rift_protocol::configuration::SyntaxConfiguration {
             frameworks: explicit.to_vec(),
@@ -178,7 +177,7 @@ impl FrameworkContext {
         }
         let identities = sources
             .iter()
-            .filter_map(|source| Some((source.path(), source.identity()?)))
+            .filter_map(|source| Some((source.path(), source.identity()?.clone())))
             .collect();
         let sources: BTreeMap<_, _> = sources
             .iter()
@@ -253,7 +252,7 @@ impl FrameworkContext {
         answer.identities = answer
             .files
             .keys()
-            .map(|path| (path.clone(), identity(path)))
+            .filter_map(|path| Some((path.clone(), inputs.identities.get(path)?.clone())))
             .collect();
         Ok(answer)
     }
@@ -275,7 +274,7 @@ impl FrameworkContext {
         let source = SyntaxSource {
             path,
             text,
-            identity: inputs.identities.get(path).copied(),
+            identity: inputs.identities.get(path),
         };
         self.provider_calls += 1;
         let document = match provider.analyze(source, limits) {
@@ -337,9 +336,9 @@ impl FrameworkContext {
     pub fn for_source(
         &self,
         path: &ProjectPath,
-        identity: Option<rift_core::FileIdentity>,
+        identity: Option<&rift_core::FileKey>,
     ) -> Option<&ResolvedFramework> {
-        (self.identities.get(path) == Some(&identity))
+        (identity.is_some() && self.identities.get(path) == identity)
             .then(|| self.for_path(path))
             .flatten()
     }
@@ -364,11 +363,10 @@ impl FrameworkContext {
     pub fn apply(
         &self,
         source: SyntaxSource<'_>,
-        identity: Option<rift_core::FileIdentity>,
         limits: SyntaxLimits,
         document: SyntaxDocument,
     ) -> Result<(SyntaxDocument, Vec<ReadWarning>, u64), RiftError> {
-        self.apply_with_refusal(source, identity, limits, document, |_| {})
+        self.apply_with_refusal(source, limits, document, |_| {})
     }
 
     /// Applies framework interpretation and records any syntax facts refused at publication.
@@ -381,11 +379,10 @@ impl FrameworkContext {
     pub fn apply_for_publication(
         &self,
         source: SyntaxSource<'_>,
-        identity: Option<rift_core::FileIdentity>,
         limits: SyntaxLimits,
         document: SyntaxDocument,
     ) -> Result<(SyntaxDocument, Vec<ReadWarning>, u64), RiftError> {
-        self.apply_with_refusal(source, identity, limits, document, |error| {
+        self.apply_with_refusal(source, limits, document, |error| {
             rift_tracing::warn!(
                 component = "index",
                 operation = "index.parse",
@@ -399,7 +396,6 @@ impl FrameworkContext {
     fn apply_with_refusal(
         &self,
         source: SyntaxSource<'_>,
-        identity: Option<rift_core::FileIdentity>,
         limits: SyntaxLimits,
         document: SyntaxDocument,
         report: impl FnOnce(&RiftError),
@@ -407,7 +403,7 @@ impl FrameworkContext {
         let Some(context) = self.for_path(source.path) else {
             return Ok((document, Vec::new(), 0));
         };
-        if self.identities.get(source.path) != Some(&identity) {
+        if source.identity.is_none() || self.identities.get(source.path) != source.identity {
             return Ok((
                 document,
                 vec![warning(
@@ -429,8 +425,8 @@ impl FrameworkContext {
 }
 
 struct FrameworkInputs<'source> {
-    identities: BTreeMap<&'source ProjectPath, rift_core::FileDigest>,
     sources: BTreeMap<&'source ProjectPath, &'source str>,
+    identities: BTreeMap<&'source ProjectPath, rift_core::FileKey>,
     manifests: BTreeSet<&'source str>,
 }
 

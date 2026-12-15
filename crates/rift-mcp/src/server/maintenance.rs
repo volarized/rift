@@ -423,7 +423,7 @@ async fn write_publication(
     let content_cache = blocking.content_cache();
     let visibility = published.configuration.source_visibility();
     let derivation = crate::validation::derivation_revision(
-        &rift_analysis::analyzer_digest(),
+        &rift_analysis::analyzer_revision().0,
         &published.configuration,
     );
     let seed_cache = content_cache.clone();

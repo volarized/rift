@@ -6,9 +6,9 @@ use std::collections::HashSet;
 
 use percent_encoding::percent_decode_str;
 use rift_protocol::documentation::{
-    DocumentationBlock, DocumentationContentIdentity, DocumentationDigest, DocumentationLink,
-    DocumentationLinkResolution, DocumentationSource, DocumentationSourceIdentity,
-    DocumentationTarget, DocumentationUnresolvedReason,
+    DocumentationBlock, DocumentationContentIdentity, DocumentationLink,
+    DocumentationLinkResolution, DocumentationRecordKey, DocumentationSource,
+    DocumentationSourceIdentity, DocumentationTarget, DocumentationUnresolvedReason,
 };
 use rift_protocol::read::{ProjectPath, TextRange};
 use url::Url;
@@ -75,7 +75,7 @@ pub fn resolve_links(
 /// Resolves links using the current input's bounded source, block, and fragment indexes.
 pub(super) fn resolve_indexed_links(
     sources: &BTreeMap<&DocumentationContentIdentity, &DocumentationSource>,
-    blocks: &BTreeMap<&DocumentationDigest, &DocumentationBlock>,
+    blocks: &BTreeMap<&DocumentationRecordKey, &DocumentationBlock>,
     links: &mut [DocumentationLink],
     fragments: &Fragments<'_>,
 ) -> Result<(), RiftError> {
@@ -193,13 +193,12 @@ impl<'declaration> DeclarationLinkNames<'declaration> {
 #[cfg(feature = "collector")]
 pub(super) fn resolve_declaration_links(
     sources: &BTreeMap<&DocumentationContentIdentity, &DocumentationSource>,
-    blocks: &BTreeMap<&rift_protocol::documentation::DocumentationDigest, &DocumentationBlock>,
+    blocks: &BTreeMap<&rift_protocol::documentation::DocumentationRecordKey, &DocumentationBlock>,
     links: &mut [DocumentationLink],
     names: &DeclarationLinkNames<'_>,
 ) -> Result<Vec<rift_protocol::documentation::DocumentationReference>, RiftError> {
     use rift_protocol::documentation::{DocumentationReference, DocumentationReferenceEvidence};
     let mut references = Vec::new();
-    let mut occurrences = BTreeMap::new();
     for link in links {
         let block = blocks.get(&link.block).ok_or_else(|| {
             errors::analysis::documentation_target_missing()
@@ -225,15 +224,13 @@ pub(super) fn resolve_declaration_links(
             },
         };
         let evidence = DocumentationReferenceEvidence::AuthoredLink;
-        let key = (
-            link.block.clone(),
-            symbol.clone(),
+        let identity = super::identity::record_key(&(
+            "reference",
+            &link.block,
+            &link.range,
+            &symbol,
             evidence,
-            link.authored.clone(),
-        );
-        let ordinal = occurrences.entry(key.clone()).or_insert(0_u32);
-        let identity = super::identity::canonical_digest(&(key, *ordinal))?;
-        *ordinal += 1;
+        ))?;
         references.push(DocumentationReference {
             identity,
             block: link.block.clone(),
@@ -432,8 +429,8 @@ fn target_identity(
 ///
 /// The caller may rerun resolution without repeating syntax extraction.
 #[must_use]
-pub fn linked_blocks(links: &[DocumentationLink]) -> BTreeMap<&str, Vec<&DocumentationDigest>> {
-    let mut reverse: BTreeMap<&str, Vec<&DocumentationDigest>> = BTreeMap::new();
+pub fn linked_blocks(links: &[DocumentationLink]) -> BTreeMap<&str, Vec<&DocumentationRecordKey>> {
+    let mut reverse: BTreeMap<&str, Vec<&DocumentationRecordKey>> = BTreeMap::new();
     for link in links {
         let blocks = reverse.entry(&link.authored).or_default();
         blocks.push(&link.block);

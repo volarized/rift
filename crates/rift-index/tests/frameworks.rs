@@ -11,6 +11,16 @@ use rift_syntax::{ShippedLanguage, SyntaxLimits, SyntaxOrigin, SyntaxSource};
 
 #[test]
 fn inline_template_aggregate_bound_refuses_partial_workspace_publication() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::inline_template_aggregate_bound_refuses_partial_workspace_publication"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let directory = tempfile::tempdir().expect("workspace directory");
     let root = directory.path();
     let text = "import {Component} from '@angular/core'; @Component({template:`<section><p>{{title}}</p><p>{{other}}</p></section>`}) export class Beacon {}";
@@ -23,7 +33,7 @@ fn inline_template_aggregate_bound_refuses_partial_workspace_publication() {
             SyntaxSource {
                 path: &path,
                 text,
-                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )

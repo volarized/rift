@@ -54,12 +54,15 @@ fn analyze_with_library(
         .iter()
         .map(|(path, _)| ProjectPath::new(*path).expect("fixture path"))
         .collect();
+    let keys = files
+        .iter()
+        .map(|(_, text)| super::test_capture::static_digest(text))
+        .collect::<Vec<_>>();
     let sources: Vec<_> = paths
         .iter()
         .zip(files)
-        .map(|(path, (_, text))| {
-            PackageSource::new(path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
-        })
+        .zip(&keys)
+        .map(|((path, (_, text)), key)| PackageSource::new(path, text).with_identity(key))
         .collect();
     let (metadata_name, mut metadata_text) = match shipped {
         ShippedLanguage::Rust => (
@@ -85,8 +88,9 @@ fn analyze_with_library(
         metadata_text.push_str("'\n");
     }
     let metadata_path = ProjectPath::new(metadata_name).expect("metadata path");
-    let metadata = [PackageSource::new(&metadata_path, &metadata_text)
-        .with_identity(super::test_capture::digest(&metadata_text))];
+    let metadata_key = super::test_capture::digest(&metadata_text);
+    let metadata =
+        [PackageSource::new(&metadata_path, &metadata_text).with_identity(&metadata_key)];
     let context = if metadata_text.is_empty() {
         &[][..]
     } else {
@@ -231,7 +235,7 @@ fn checked_restored(syntax: &PackageSyntax, text: &str) -> PackageSyntax {
                 .expect("restored grammar kind")
         });
     }
-    let digest = rift_core::FileDigest::of(text.as_bytes());
+    let digest = syntax.identity().source_identity.clone();
     assert_eq!(syntax.identity().source_identity, digest);
     let restored = SyntaxFacts::from_parts(
         text,
@@ -643,6 +647,16 @@ fn changed_stub_rebuilds_joins_over_reused_implementation() {
 
 #[test]
 fn incompatible_recorded_inputs_fall_back_to_current_provider() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::incompatible_recorded_inputs_fall_back_to_current_provider"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let files = [("src/lib.rs", "pub fn open() {}\n")];
     let mut retained = Vec::new();
     let fresh = analyze(
@@ -656,7 +670,7 @@ fn incompatible_recorded_inputs_fall_back_to_current_provider() {
     let valid = &retained[0];
     let mut identities = Vec::new();
     let mut identity = valid.identity().clone();
-    identity.source_identity = rift_core::FileDigest::of(b"different bytes");
+    identity.source_identity = fixture_file_key_1.clone();
     identities.push(identity);
     let mut identity = valid.identity().clone();
     identity.language = ShippedLanguage::Python.language();
@@ -665,10 +679,10 @@ fn incompatible_recorded_inputs_fall_back_to_current_provider() {
     identity.language.dialect = Some("tsx".to_owned());
     identities.push(identity);
     let mut identity = valid.identity().clone();
-    identity.analyzer_digest = "0".repeat(64);
+    identity.analyzer_revision = "0000000000000000.0".to_owned();
     identities.push(identity);
     let mut identity = valid.identity().clone();
-    identity.analyzer_digest.truncate(8);
+    identity.analyzer_revision.truncate(8);
     identities.push(identity);
     let limits = valid.identity().limits;
     for limits in [

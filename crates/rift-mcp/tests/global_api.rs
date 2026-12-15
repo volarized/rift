@@ -300,7 +300,7 @@ impl GlobalFixture {
             .checked_add(Duration::from_mins(15))
             .expect("fixture view expiry fits the clock bound");
         let view = json!({
-            "id": "a".repeat(64),
+            "id": "remote.1",
             "expires_at": jiff::Timestamp::try_from(expires)
                 .expect("fixture view expiry fits the timestamp bound")
                 .to_string(),
@@ -482,7 +482,7 @@ fn capabilities(options: &FixtureOptions) -> Value {
         "supported_features": features,
         "analyzer_revision": "analyzer-v1",
         "corpus_revision": "corpus-v1",
-        "documentation_revision": "0123abcd",
+        "documentation_revision": "0000000000000001.1",
         "required_search_fields": [
             "name", "qualified_name", "documentation", "signature"
         ],
@@ -678,7 +678,7 @@ fn page(items: &[Value], warnings: &Value) -> Value {
         "warnings": warnings,
         "analyzer_revision": "analyzer-v1",
         "corpus_revision": "corpus-v1",
-        "documentation_revision": "0123abcd",
+        "documentation_revision": "0000000000000001.1",
         "view": {
             "fqdn": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "expires_at": "2099-10-10T10:05:00Z"

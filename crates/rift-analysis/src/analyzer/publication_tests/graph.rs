@@ -2680,19 +2680,21 @@ impl GraphFixture {
 }
 
 #[test]
-fn artifact_name_bytes_and_public_name_characters_keep_distinct_bounds() {
+fn full_artifact_names_keep_their_public_character_classification() {
     let fixture = GraphFixture::new();
     for (name, public) in [
         ("n".repeat(4096), true),
         ("n".repeat(4097), false),
         ("é".repeat(4096), true),
         ("n".repeat(8192), false),
+        ("n".repeat(8193), false),
+        ("é".repeat(4097), false),
     ] {
         assert!(rift_core::is_portable_name(&name));
         let mut semantics = GraphFixture::graph_with_contributions(vec![
             fixture
                 .named_contribution(&name, Vec::new(), true)
-                .expect("provider name within byte bound"),
+                .expect("complete provider name"),
             fixture.contribution("finish", Vec::new()),
         ]);
         let publication = fixture
@@ -2721,10 +2723,6 @@ fn artifact_name_bytes_and_public_name_characters_keep_distinct_bounds() {
             .expect("publication records");
         let value = serde_json::from_str(&artifact).expect("artifact");
         assert!(validator.is_valid(&value));
-    }
-    for name in ["n".repeat(8193), "é".repeat(4097)] {
-        assert!(!rift_core::is_portable_name(&name));
-        assert!(fixture.named_contribution(&name, Vec::new(), true).is_err());
     }
 }
 
@@ -3131,7 +3129,7 @@ fn four_byte_names_keep_full_artifact_facts_and_neighbor_publication() {
             .iter()
             .find(|object| object.name == name)
             .expect("full omitted object");
-        assert!(object.fqdn.is_none());
+        assert!(object.fqdn.is_some());
         assert_eq!(object.name_is_public(), characters <= 4096);
         assert_eq!(object.signatures.len(), 1);
         assert!(object.signatures[0].display.contains(&name));
@@ -3152,19 +3150,16 @@ fn four_byte_names_keep_full_artifact_facts_and_neighbor_publication() {
                 .any(|document| document.kind == PackageDocumentKind::Symbol
                     && document.name == "finish")
         );
-        assert!(
-            !publication
+        assert_eq!(
+            publication
                 .documents
                 .iter()
-                .any(|document| document.name == name)
+                .any(|document| document.name == name),
+            characters <= 4096
         );
         assert_eq!(publication.units[0].source, source);
         assert!(publication.units[0].source_complete);
 
-        assert!(publication.warnings.iter().any(|warning| matches!(warning,
-            PackageAnalysisWarning::IdentityUnresolved { unit: Some(unit), range: Some(range), qualified_name }
-            if unit == &publication.units[0].unit && qualified_name == &name
-                && source[usize::try_from(range.start).expect("item start")..usize::try_from(range.end).expect("item end")].contains(&name))));
         assert_eq!(
             publication.warnings.iter().any(|warning| matches!(warning,
             PackageAnalysisWarning::ObjectUnavailable { field, bound, qualified_name, .. }

@@ -1,31 +1,20 @@
 use super::{
     ByteSize, ConfigurationViolation, LEXICAL_CONTENT_BYTES_DEFAULT, LEXICAL_CONTENT_BYTES_MAX,
-    LEXICAL_CONTENT_BYTES_MIN, LEXICAL_DOCUMENTATION_BYTES_DEFAULT,
-    LEXICAL_DOCUMENTATION_BYTES_MAX, LEXICAL_DOCUMENTATION_BYTES_MIN, WorkspaceConfiguration,
+    LEXICAL_CONTENT_BYTES_MIN, WorkspaceConfiguration,
 };
 
 type Setter = fn(&mut WorkspaceConfiguration, u64);
 
 #[test]
 fn test_collection_bounds_accept_edges_and_refuse_outside() {
-    let cases: [(&str, Setter, u64, u64); 2] = [
-        (
-            "search.lexical.max_content",
-            |configuration, value| {
-                configuration.search.lexical.max_content = ByteSize::from_bytes(value);
-            },
-            LEXICAL_CONTENT_BYTES_MIN,
-            LEXICAL_CONTENT_BYTES_MAX,
-        ),
-        (
-            "search.lexical.max_documentation",
-            |configuration, value| {
-                configuration.search.lexical.max_documentation = ByteSize::from_bytes(value);
-            },
-            LEXICAL_DOCUMENTATION_BYTES_MIN,
-            LEXICAL_DOCUMENTATION_BYTES_MAX,
-        ),
-    ];
+    let cases: [(&str, Setter, u64, u64); 1] = [(
+        "search.lexical.max_content",
+        |configuration, value| {
+            configuration.search.lexical.max_content = ByteSize::from_bytes(value);
+        },
+        LEXICAL_CONTENT_BYTES_MIN,
+        LEXICAL_CONTENT_BYTES_MAX,
+    )];
     for (field, set, minimum, maximum) in cases {
         for value in [minimum, maximum] {
             let mut configuration = WorkspaceConfiguration::default();
@@ -51,27 +40,12 @@ fn test_collection_schema_ranges_match_runtime_bounds() {
     let schema =
         serde_json::to_value(schemars::schema_for!(WorkspaceConfiguration)).expect("schema");
     let lexical = &schema["$defs"]["LexicalSearchConfiguration"]["properties"];
-    for (key, default, minimum, maximum) in [
-        (
-            "max_content",
-            LEXICAL_CONTENT_BYTES_DEFAULT,
-            LEXICAL_CONTENT_BYTES_MIN,
-            LEXICAL_CONTENT_BYTES_MAX,
-        ),
-        (
-            "max_documentation",
-            LEXICAL_DOCUMENTATION_BYTES_DEFAULT,
-            LEXICAL_DOCUMENTATION_BYTES_MIN,
-            LEXICAL_DOCUMENTATION_BYTES_MAX,
-        ),
-    ] {
-        assert_eq!(
-            lexical[key]["default"],
-            serde_json::json!(ByteSize::from_bytes(default))
-        );
-        assert_eq!(
-            lexical[key]["rift:range"],
-            serde_json::json!({"min": ByteSize::from_bytes(minimum), "max": ByteSize::from_bytes(maximum)})
-        );
-    }
+    assert_eq!(
+        lexical["max_content"]["default"],
+        serde_json::json!(ByteSize::from_bytes(LEXICAL_CONTENT_BYTES_DEFAULT))
+    );
+    assert_eq!(
+        lexical["max_content"]["rift:range"],
+        serde_json::json!({"min": ByteSize::from_bytes(LEXICAL_CONTENT_BYTES_MIN), "max": ByteSize::from_bytes(LEXICAL_CONTENT_BYTES_MAX)})
+    );
 }

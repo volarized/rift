@@ -34,8 +34,8 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "parallel")]
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use rift_core::{
-    ContributionReference, DeclarationBinding, FileDigest, ProjectPath, ProviderId,
-    ProviderSymbolId, ReferenceRole, SourceRange,
+    ContributionReference, DeclarationBinding, FileKey, ProjectPath, ProviderId, ProviderSymbolId,
+    ReferenceRole, SourceRange,
 };
 use rift_protocol::read::SymbolKind;
 use rift_provider::{NormalizedGraph, NormalizedTarget};
@@ -56,28 +56,28 @@ pub(crate) use replay::{StaticReplay, StaticReplaySource};
 use crate::{EnclosingDefinitions, ModulePlacementInput};
 
 /// One file from the same selection as the normalized graph.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct StaticSource<'source> {
     pub(crate) path: &'source ProjectPath,
     pub(crate) source: &'source str,
     pub(crate) facts: &'source SyntaxFacts,
     pub(crate) captured: Option<CapturedRows<'source>>,
-    pub(crate) replay_identity: Option<rift_protocol::file_identity::FileIdentity>,
     pub(crate) replay_facts: Option<&'source Arc<SyntaxFacts>>,
     pub(crate) replay_content: Option<&'source Arc<String>>,
     pub(crate) placement: &'source DocumentPlacement,
     pub(crate) replay_placement: Option<&'source Arc<DocumentPlacement>>,
     /// Identity key of the file `source` is.
-    pub(crate) identity: rift_core::FileDigest,
+    pub(crate) identity: rift_core::FileKey,
+    pub(crate) capture_identity: Option<rift_protocol::file_identity::FileIdentity>,
 }
 
-impl<'source> StaticSource<'source> {
+impl StaticSource<'_> {
     /// The file's source under its identity key.
-    pub(crate) const fn syntax_source(&self) -> rift_syntax::SyntaxSource<'source> {
+    pub(crate) const fn syntax_source(&self) -> rift_syntax::SyntaxSource<'_> {
         rift_syntax::SyntaxSource {
             path: self.path,
             text: self.source,
-            identity: Some(self.identity),
+            identity: Some(&self.identity),
         }
     }
 }
@@ -95,7 +95,7 @@ pub(crate) struct StaticOccurrence {
     pub(crate) binding: DeclarationBinding,
     pub(crate) target: NormalizedTarget,
     pub(crate) target_binding: Option<DeclarationBinding>,
-    pub(crate) source_identity: FileDigest,
+    pub(crate) source_identity: FileKey,
     pub(crate) callee_range: ByteRange,
     pub(crate) role: ReferenceRole,
     pub(crate) edge_from: Option<rift_protocol::identity::SymbolAddress>,
@@ -3437,7 +3437,7 @@ impl<'source> Index<'source> {
             binding: DeclarationBinding::new(file.document.placement.unit().clone(), range),
             target: target.address,
             target_owner: target.owner,
-            source_identity: *file.document.facts.source_identity()?,
+            source_identity: file.document.facts.source_identity()?.clone(),
             callee_range,
             role,
             edge_from: None,
@@ -3560,7 +3560,7 @@ impl<'source> Index<'source> {
             binding: DeclarationBinding::new(file.document.placement.unit().clone(), range),
             target: normalized,
             target_binding: Some(target_binding),
-            source_identity: *file.document.facts.source_identity()?,
+            source_identity: file.document.facts.source_identity()?.clone(),
             callee_range,
             role,
             edge_from: None,

@@ -16,6 +16,7 @@ autotests = false
 workspace = true
 
 [dependencies]
+rusqlite.workspace = true
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 sse-stream = "=0.2.5"
 axum.workspace = true
@@ -50,7 +51,6 @@ semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-std", "net"] }
 tokio-util.workspace = true
@@ -65,6 +65,7 @@ windows-spawn.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+sha2.workspace = true
 oxrdf.workspace = true
 ty_vendored.workspace = true
 stats_alloc = "=0.1.10"
@@ -72,7 +73,6 @@ rift-history = { workspace = true, features = ["fixtures"] }
 rift-index = { workspace = true, features = ["fixtures"] }
 rift-tracing = { workspace = true, features = ["fixtures"] }
 jsonschema.workspace = true
-rusqlite.workspace = true
 strum.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

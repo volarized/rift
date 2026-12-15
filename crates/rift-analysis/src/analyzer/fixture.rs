@@ -34,13 +34,13 @@ fn parsed_file_preserves_source_path_digest_and_declarations() {
     assert_eq!(file.path(), &path);
     assert_eq!(file.source(), text);
     assert_eq!(
-        file.digest(),
-        PackageSource::new(&path, text).release_identity(&namespace, "")
+        file.file_key(),
+        &PackageSource::new(&path, text).release_identity(&namespace, "")
     );
     assert!(!file.executable());
     assert_eq!(file.syntax().symbols().len(), 1);
     assert_eq!(file.syntax().symbols()[0].name, "café");
-    assert_eq!(file.syntax().source_identity(), Some(&file.digest()));
+    assert_eq!(file.syntax().source_identity(), Some(file.file_key()));
 }
 
 #[test]
@@ -166,9 +166,10 @@ pub(super) fn package_result_observed(
         observed,
         supplied,
         |text| {
-            *captures
+            captures
                 .entry((text.as_ptr() as usize, text.len()))
                 .or_insert_with(|| crate::test_capture::digest(text))
+                .clone()
         },
     )
 }
@@ -180,7 +181,7 @@ fn package_result_captured(
     metadata: Option<(&str, &str)>,
     observed: bool,
     supplied: impl FnMut(&crate::PackageSyntaxSource<'_>) -> Option<crate::PackageSyntax>,
-    mut capture: impl FnMut(&str) -> rift_core::FileDigest,
+    mut capture: impl FnMut(&str) -> rift_core::FileKey,
 ) -> Result<PackageAnalysis, RiftError> {
     let mut package = identity();
     match shipped {
@@ -203,16 +204,21 @@ fn package_result_captured(
         .into_iter()
         .map(|(path, text)| (ProjectPath::new(path).expect("path"), text))
         .collect();
+    let keys = files
+        .iter()
+        .map(|(_, text)| capture(text))
+        .collect::<Vec<_>>();
     let sources: Vec<PackageSource<'_>> = files
         .iter()
-        .map(|(path, text)| PackageSource::new(path, text).with_identity(capture(text)))
+        .zip(&keys)
+        .map(|((path, text), key)| PackageSource::new(path, text).with_identity(key))
         .collect();
     let python_module = python_module(shipped, &files);
     let default_metadata = fixture_metadata(shipped, &files, python_module);
     let (metadata_name, metadata_text) = metadata.unwrap_or(default_metadata);
     let metadata_path = ProjectPath::new(metadata_name).expect("fixture metadata path");
-    let metadata = [PackageSource::new(&metadata_path, metadata_text)
-        .with_identity(crate::test_capture::digest(metadata_text))];
+    let metadata_key = crate::test_capture::digest(metadata_text);
+    let metadata = [PackageSource::new(&metadata_path, metadata_text).with_identity(&metadata_key)];
     let context = if (shipped == ShippedLanguage::Rust
         || python_module.is_some()
         || metadata_name == "package.json")
@@ -380,6 +386,6 @@ pub(super) fn captured_analysis(
         metadata,
         false,
         |_| None,
-        |text| captures[&(text.as_ptr() as usize, text.len())],
+        |text| captures[&(text.as_ptr() as usize, text.len())].clone(),
     )
 }

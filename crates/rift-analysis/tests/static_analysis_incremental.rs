@@ -9,8 +9,7 @@ use rift_analysis::{
     PackageAnalyzer, PackageDependency, PackageSource, PackageSyntax, WorkspaceSemantics,
 };
 use rift_core::{
-    ContributionOrigin, FileDigest, ProjectPath, ReferenceRole, SourceKind, SourceLocation,
-    SourceUnitId,
+    ContributionOrigin, ProjectPath, ReferenceRole, SourceKind, SourceLocation, SourceUnitId,
 };
 use rift_protocol::canonical::canonical_json;
 use rift_protocol::identity::SymbolAddress;
@@ -19,6 +18,7 @@ use rift_protocol::read::{EdgeKind, Language, PackageIdentity};
 use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
 
 fn document(path: &str, source: &str) -> IndexedFile {
+    let fixture_file_key_1 = super::test_capture::digest(source);
     let path = ProjectPath::new(path).expect("fixture path");
     let extension = path.as_str().rsplit_once('.').expect("extension").1;
     let syntax = registry::provider_for_extension(extension)
@@ -27,7 +27,7 @@ fn document(path: &str, source: &str) -> IndexedFile {
             SyntaxSource {
                 path: &path,
                 text: source,
-                identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -35,8 +35,7 @@ fn document(path: &str, source: &str) -> IndexedFile {
     IndexedFile::new(
         path,
         Arc::new(source.to_owned()),
-        FileDigest::of(source.as_bytes()),
-        None,
+        fixture_file_key_1.clone(),
         false,
         syntax,
     )
@@ -135,7 +134,7 @@ fn workspace_edits_match_cold_calls_and_keep_held_evidence() {
             assert_eq!(
                 occurrences
                     .iter()
-                    .filter(|(_, _, role)| *role == ReferenceRole::Call)
+                    .filter(|(_, _, _, role)| *role == ReferenceRole::Call)
                     .count(),
                 count,
                 "revision {revision} target {target}"
@@ -146,13 +145,14 @@ fn workspace_edits_match_cold_calls_and_keep_held_evidence() {
     for (target, original, expected_source) in
         [(&jobs_id, &main, "launch"), (&common_id, &common, "run")]
     {
-        let (_, range, _) = held
+        let (_, range, digest, _) = held
             .static_usages(target)
-            .find(|(_, _, role)| *role == ReferenceRole::Call)
+            .find(|(_, _, _, role)| *role == ReferenceRole::Call)
             .expect("held call");
         let range =
             usize::try_from(range.start).expect("start")..usize::try_from(range.end).expect("end");
         assert_eq!(&original.source()[range], expected_source);
+        assert_eq!(&digest, original.file_key());
     }
 }
 
@@ -182,11 +182,9 @@ fn dependency_reselection_rebuilds_export_evidence_over_retained_syntax() {
     let app = package("app");
     let owner = app.namespace().expect("app owner");
     let app_origin = origin(app);
-    let app_sources = [
-        PackageSource::new(&root, "pub use selected::start as launch;").with_identity(
-            super::test_capture::static_digest("pub use selected::start as launch;"),
-        ),
-    ];
+    let app_key = super::test_capture::static_digest("pub use selected::start as launch;");
+    let app_sources =
+        [PackageSource::new(&root, "pub use selected::start as launch;").with_identity(&app_key)];
     let mut capture: Option<PackageSyntax> = None;
     let mut old = None;
     for (revision, name) in [(1, "jobs"), (2, "tasks")] {

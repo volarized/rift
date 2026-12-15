@@ -14,9 +14,9 @@ use crate::documentation::DocumentationIndex;
 use crate::identity::{Registry, SymbolNamespace};
 use crate::producer::FactProducer;
 use crate::read::{
-    Digest, Documentation, EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions,
-    IDENTITY_PATH_CHARACTER, Language, ProjectPath, Signature, SourceAddress, SourceUnitSpan,
-    SymbolAddress, SymbolKind, SymbolOrigin, TypeBinding,
+    DerivationRevision, Documentation, EdgeDerivation, EdgeKind, EdgeProvider, ExactKind,
+    Extensions, IDENTITY_PATH_CHARACTER, Language, ProjectPath, Signature, SourceAddress,
+    SourceUnitSpan, SymbolAddress, SymbolKind, SymbolOrigin, TypeBinding,
 };
 use crate::revision::Revision;
 
@@ -38,14 +38,12 @@ pub struct PackageRecordFile {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageRecordHeader {
-    /// The digest of the analyzer manifest that produced the publication.
-    pub analyzer_revision: Digest,
+    /// The origin and serial of the analyzer build that produced the publication.
+    pub analyzer_revision: DerivationRevision,
     /// The package or runtime the publication belongs to.
     pub namespace: SymbolNamespace,
     /// The one release the publication analyzed, a release revision of `namespace`.
     pub revision: Revision,
-    /// The digest of the package source, over every unit's path and content in unit order.
-    pub source_digest: Digest,
     /// Selected immutable artifact when the caller established its identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<PackageArtifact>,
@@ -111,10 +109,6 @@ pub struct PackageUnitRecord {
     pub path: ProjectPath,
     /// The language whose provider parsed it.
     pub language: Language,
-    /// The short display of the captured file key.
-    pub content_digest: Digest,
-    /// The complete Git or stat key retained by source capture.
-    pub file_digest: [u8; 32],
     /// The file's source, cut at the analyzer's retained-source bound.
     #[schemars(length(max = 67_108_864))]
     pub source: String,
@@ -142,9 +136,6 @@ pub struct PackageUnitRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 55_000_000))]
     pub documents: Vec<PackageDocumentRecord>,
-    /// The digest of this record's canonical content, its rows included. A reader refuses a
-    /// unit record whose content has another digest.
-    pub digest: Digest,
 }
 
 /// One logical object. See [`Symbol`](crate::read::Symbol) for each field.
@@ -352,8 +343,6 @@ pub struct PackageDocumentRecord {
     pub language: Language,
     /// Logical namespace of the document, across releases.
     pub namespace: SymbolNamespace,
-    /// The digest of the content this document was built from.
-    pub content_digest: Digest,
     /// The declaration name, or the file name including its extension.
     pub name: String,
     /// The container-qualified name.

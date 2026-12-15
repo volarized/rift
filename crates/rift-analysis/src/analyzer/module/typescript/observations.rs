@@ -390,6 +390,16 @@ mod tests {
 
     #[test]
     fn ambient_observation_requires_literal_module_and_recorded_reexport() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::ambient_observation_requires_literal_module_and_recorded_reexport"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         for (source, expected) in [
             (
                 "declare module \"fs\" { export function readFile(): void; }",
@@ -418,7 +428,7 @@ mod tests {
                     SyntaxSource {
                         path: &path,
                         text: source,
-                        identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                        identity: Some(&fixture_file_key_1),
                     },
                     rift_syntax::SyntaxLimits::default(),
                 )
@@ -428,7 +438,7 @@ mod tests {
                 path: &path,
                 source,
                 syntax: &facts,
-                identity: rift_core::FileDigest::of(source.as_bytes()),
+                identity: fixture_file_key_1.clone(),
             };
             assert_eq!(
                 ambient_containers(&selected, "fs").len(),

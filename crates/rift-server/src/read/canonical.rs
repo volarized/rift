@@ -7,7 +7,6 @@ use std::time::{Duration, SystemTime};
 use rift_error::{RiftError, errors};
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::symbol_read::{CapturedView, CapturedViewId, SymbolUnavailableReason};
-use sha2::{Digest as _, Sha256};
 
 use super::ReadService;
 
@@ -172,12 +171,12 @@ impl LocalSymbolViewInput {
     #[must_use]
     pub fn with_query(
         mut self,
-        key: [u8; 32],
+        key: impl Into<Vec<u8>>,
         bytes: Vec<u8>,
         expires: Option<SystemTime>,
     ) -> Self {
         self.query = Some(HeldQuery {
-            key,
+            key: key.into(),
             bytes: Arc::from(bytes),
         });
         self.expires = expires;
@@ -537,7 +536,7 @@ struct CapturedMetadata {
 
 #[derive(Debug, Clone)]
 struct HeldQuery {
-    key: [u8; 32],
+    key: Vec<u8>,
     bytes: Arc<[u8]>,
 }
 
@@ -713,6 +712,7 @@ impl State {
             .saturating_add(held.view.expires_at.capacity());
         if let Some(query) = &held.query {
             total = total
+                .saturating_add(query.key.capacity())
                 .saturating_add(query.bytes.len())
                 .saturating_add(2 * std::mem::size_of::<usize>());
         }
@@ -808,16 +808,16 @@ impl State {
 /// read of a released view answers `view_expired`, and a later query page evaluates again.
 #[derive(Debug)]
 pub struct LocalSymbolViews {
-    service_key: [u8; 32],
+    service_identity: [u8; 32],
     state: Mutex<State>,
 }
 
 impl LocalSymbolViews {
     /// Creates a service-local authority store; each capture states its own bounds.
     #[must_use]
-    pub fn new(service_key: [u8; 32]) -> Self {
+    pub fn new(service_identity: [u8; 32]) -> Self {
         Self {
-            service_key,
+            service_identity,
             state: Mutex::new(State::default()),
         }
     }
@@ -986,11 +986,11 @@ impl LocalSymbolViews {
 
     /// Reads encoded query material while its original view remains retained.
     #[must_use]
-    pub fn query(&self, key: &[u8; 32]) -> Option<(CapturedView, Arc<[u8]>)> {
+    pub fn query(&self, key: &[u8]) -> Option<(CapturedView, Arc<[u8]>)> {
         self.query_at(key, SystemTime::now())
     }
 
-    fn query_at(&self, key: &[u8; 32], now: SystemTime) -> Option<(CapturedView, Arc<[u8]>)> {
+    fn query_at(&self, key: &[u8], now: SystemTime) -> Option<(CapturedView, Arc<[u8]>)> {
         let mut state = self
             .state
             .lock()
@@ -1000,7 +1000,7 @@ impl LocalSymbolViews {
         // The configured view bound caps this lookup at `retained_views` entries.
         state.views.values_mut().find_map(|held| {
             let query = held.query.as_ref()?;
-            let selected = &query.key == key;
+            let selected = query.key == key;
             selected.then(|| {
                 held.used = used;
                 (held.view.clone(), Arc::clone(&query.bytes))
@@ -1042,10 +1042,11 @@ impl LocalSymbolViews {
             .serial
             .checked_add(1)
             .ok_or_else(|| invalid("view", "view key count exceeds its bound"))?;
-        let mut hash = Sha256::new();
-        hash.update(self.service_key);
-        hash.update(state.serial.to_be_bytes());
-        Ok(data_encoding::HEXLOWER.encode(&hash.finalize()))
+        Ok(format!(
+            "{}.{}",
+            data_encoding::HEXLOWER.encode(&self.service_identity),
+            state.serial
+        ))
     }
 
     /// Returns the retained view selected by a complete service-issued key.

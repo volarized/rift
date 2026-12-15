@@ -17,7 +17,6 @@ fn document(path: &str, text: &str, doc: &str) -> LexicalDocumentRecord {
         identity: format!("file/{path}"),
         path: path.to_owned(),
         kind: "text_file".into(),
-        digest: "digest".into(),
         byte_length: i64::try_from(text.len()).expect("fixture byte length"),
         byte_offset: Some(0),
         name: Some(path.into()),
@@ -38,7 +37,7 @@ fn lexical_projection<'a>(
         path,
         file: Some(GenerationFile {
             source,
-            source_digest: rift_core::FileDigest::of(source.as_bytes()),
+            source_key: crate::test_capture(source),
             executable: false,
             lexical: Some(bytes),
             lexical_context: None,
@@ -331,6 +330,16 @@ fn trigram_ranges_and_empty_projections_follow_membership_and_compaction() -> Te
 
 #[test]
 fn request_snapshot_keeps_words_frequencies_and_trigrams_through_compaction() -> TestResult {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::request_snapshot_keeps_words_frequencies_and_trigrams_through_compaction"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let tmp = tempfile::tempdir()?;
     init(tmp.path());
     let view = WorkspaceContentCache::default()
@@ -344,7 +353,7 @@ fn request_snapshot_keeps_words_frequencies_and_trigrams_through_compaction() ->
             path: &path,
             file: Some(GenerationFile {
                 source: text,
-                source_digest: rift_core::FileDigest::of(text.as_bytes()),
+                source_key: fixture_file_key_1.clone(),
                 executable: false,
                 lexical: Some(&bytes),
                 lexical_context: None,
@@ -406,6 +415,16 @@ fn request_snapshot_keeps_words_frequencies_and_trigrams_through_compaction() ->
 
 #[test]
 fn each_generation_keeps_its_exact_document_range_through_compaction() -> TestResult {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::each_generation_keeps_its_exact_document_range_through_compaction"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let tmp = tempfile::tempdir()?;
     init(tmp.path());
     let view = WorkspaceContentCache::default()
@@ -422,7 +441,7 @@ fn each_generation_keeps_its_exact_document_range_through_compaction() -> TestRe
             path: &path,
             file: Some(GenerationFile {
                 source: revision,
-                source_digest: rift_core::FileDigest::of(revision.as_bytes()),
+                source_key: fixture_file_key_1.clone(),
                 executable: false,
                 lexical: Some(&bytes),
                 lexical_context: None,
@@ -557,7 +576,6 @@ fn declaration(path: &str, identity: &str, name: &str, offset: i64) -> LexicalDo
         identity: identity.to_owned(),
         path: path.to_owned(),
         kind: "symbol".into(),
-        digest: "digest".into(),
         byte_length: 8,
         byte_offset: Some(offset),
         name: Some(name.into()),
@@ -604,7 +622,6 @@ fn encode(records: &[LexicalDocumentRecord]) -> serde_json::Result<Vec<u8>> {
                     identity: record.identity.clone(),
                     path: record.path.clone(),
                     kind: record.kind.clone(),
-                    digest: record.digest.clone(),
                     byte_length: record.byte_length,
                     byte_offset: record.byte_offset,
                     name: record.name.clone(),
@@ -655,7 +672,7 @@ fn history_reads_rows_retained_commits_hold_and_the_served_tree_does_not() -> Te
         path,
         file: Some(GenerationFile::source(
             text,
-            rift_core::FileDigest::of(text.as_bytes()),
+            crate::test_capture(text),
             false,
         )),
     };

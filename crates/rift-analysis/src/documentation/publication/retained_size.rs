@@ -1,5 +1,5 @@
 use super::{
-    DocumentationCollection, DocumentationContentIdentity, DocumentationDigest, SymbolAddress,
+    DocumentationCollection, DocumentationContentIdentity, DocumentationRecordKey, SymbolAddress,
 };
 use get_size2::{GetSize, GetSizeTracker};
 
@@ -27,7 +27,7 @@ impl GetSize for DocumentationCollection {
             Vec<usize>,
         >(self.references.len()));
         bytes = bytes.saturating_add(rift_protocol::btree_material_bytes::<
-            DocumentationDigest,
+            DocumentationRecordKey,
             usize,
         >(self.blocks.len()));
         bytes = bytes.saturating_add(rift_protocol::btree_material_bytes::<

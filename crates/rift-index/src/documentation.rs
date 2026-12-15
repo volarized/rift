@@ -10,15 +10,14 @@ use rift_analysis::documentation::notebook::{
 use rift_analysis::documentation::{
     DocumentationCollection, DocumentationDeclaration, DocumentationDeclarationDependencies,
     DocumentationInput, DocumentationSourceSet, DocumentationSymbol,
-    collect_documentation_incremental, content_chunk_identity, content_digest,
-    file_identity_digest,
+    collect_documentation_incremental, content_chunk_identity,
 };
 use rift_core::ProjectPath as CoreProjectPath;
 use rift_error::{RiftError, errors};
 use rift_protocol::documentation::{
-    DocumentationChunk, DocumentationContentIdentity, DocumentationDigest,
-    DocumentationSelectionReason, DocumentationSource, DocumentationSourceFormat,
-    DocumentationSourceIdentity, DocumentationWarningKind,
+    DocumentationChunk, DocumentationContentIdentity, DocumentationSelectionReason,
+    DocumentationSource, DocumentationSourceFormat, DocumentationSourceIdentity,
+    DocumentationWarningKind,
 };
 use rift_protocol::read::{
     Language, ProjectPath, SourceKind, SourceLocationKind, SymbolAddress, SymbolOrigin, TextRange,
@@ -36,7 +35,7 @@ pub(crate) type NotebookFiles = BTreeMap<CoreProjectPath, HeldNotebook>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct HeldNotebook {
-    digest: DocumentationDigest,
+    file_key: rift_core::FileKey,
     outcome: Arc<NotebookOutcome>,
 }
 
@@ -657,15 +656,10 @@ fn append_notebook_inputs<'source>(
 ) -> Result<(), RiftError> {
     for cell in notebook.cells() {
         let identity = project_namespace(path, Some(cell.cell().clone()));
-        let source = source(
-            &identity,
-            cell,
-            source_format,
-            file_identity_digest(file.digest()),
-        );
+        let source = source(&identity, cell, source_format);
 
         let chunks = content_chunks(&identity, cell.text(), chunk_bytes_max)?;
-        match DocumentationInput::new(source, cell.text())
+        match DocumentationInput::new(source, cell.text(), file.file_key().clone())
             .and_then(|input| input.with_chunks(chunks))
         {
             Ok(input) => {
@@ -701,21 +695,17 @@ fn append_regular_input<'source>(
     ) {
         return;
     }
-    let source = source_text(
-        &identity,
-        text,
-        file_identity_digest(file.digest()),
-        source_format,
-    );
+    let source = source_text(&identity, text, source_format);
     let chunks = regular_chunks(path, text, collected.chunk_bytes_max);
-    let mut input =
-        match DocumentationInput::new(source, text).and_then(|input| input.with_chunks(chunks)) {
-            Ok(input) => input,
-            Err(error) => {
-                collected.omissions.push((identity, warning_kind(&error)));
-                return;
-            }
-        };
+    let mut input = match DocumentationInput::new(source, text, file.file_key().clone())
+        .and_then(|input| input.with_chunks(chunks))
+    {
+        Ok(input) => input,
+        Err(error) => {
+            collected.omissions.push((identity, warning_kind(&error)));
+            return;
+        }
+    };
     if let Some(indexed) = indexed {
         match input.with_indexed_syntax(indexed.path(), indexed.syntax_facts()) {
             Ok(validated) => input = validated,
@@ -775,10 +765,10 @@ fn decode_notebooks(
         selection.format(path.as_str()) == Some(DocumentationSourceFormat::Notebook)
     }) {
         let identity = project_namespace(path, None);
-        let digest = file_identity_digest(file.digest());
+        let digest = file.file_key();
         if let Some(previous) = previous
             .and_then(|notebooks| notebooks.get(path))
-            .filter(|notebook| notebook.digest == digest)
+            .filter(|notebook| &notebook.file_key == digest)
         {
             notebooks.insert(path.clone(), previous.clone());
             if let NotebookOutcome::Omitted(kind) = previous.outcome.as_ref() {
@@ -791,7 +781,7 @@ fn decode_notebooks(
                 notebooks.insert(
                     path.clone(),
                     HeldNotebook {
-                        digest,
+                        file_key: digest.clone(),
                         outcome: Arc::new(NotebookOutcome::Decoded(notebook)),
                     },
                 );
@@ -803,7 +793,7 @@ fn decode_notebooks(
                 notebooks.insert(
                     path.clone(),
                     HeldNotebook {
-                        digest,
+                        file_key: digest.clone(),
                         outcome: Arc::new(NotebookOutcome::Omitted(kind)),
                     },
                 );
@@ -855,10 +845,10 @@ fn append_attached_input<'source>(
     ) {
         return;
     }
-    let mut source = source_text(&identity, text, file_identity_digest(file.digest()), format);
+    let mut source = source_text(&identity, text, format);
     source.language = Some(file.syntax().language().clone());
     let chunks = regular_chunks(path, text, collected.chunk_bytes_max);
-    let input = DocumentationInput::new(source, text)
+    let input = DocumentationInput::new(source, text, file.file_key().clone())
         .and_then(|input| input.with_chunks(chunks))
         .and_then(|input| input.with_indexed_syntax(file.path(), file.syntax_facts()));
     match input {
@@ -1075,13 +1065,10 @@ fn checked_declaration<'a>(
 fn source_text(
     identity: &DocumentationContentIdentity,
     text: &str,
-    digest: DocumentationDigest,
     format: DocumentationSourceFormat,
 ) -> DocumentationSource {
     DocumentationSource {
         identity: identity.clone(),
-        revision: digest.clone(),
-        content_digest: digest,
         origin: project_origin(),
         format,
         media_type: media_type(format).to_owned(),
@@ -1101,13 +1088,9 @@ fn source(
     identity: &DocumentationContentIdentity,
     cell: &NotebookCellContent,
     format: DocumentationSourceFormat,
-    notebook: DocumentationDigest,
 ) -> DocumentationSource {
-    let digest = content_digest(cell.text().as_bytes());
     DocumentationSource {
         identity: identity.clone(),
-        revision: notebook,
-        content_digest: digest,
         origin: project_origin(),
         format,
         media_type: media_type(format).to_owned(),
@@ -1214,7 +1197,7 @@ fn warning_kind(error: &RiftError) -> DocumentationWarningKind {
 mod tests {
     use super::{NotebookFiles, cell_documents, cell_documents_for, decode_notebooks};
     use crate::workspace::TextSourceFile;
-    use crate::{FileDigest, FileRecord, PathChanges, WorkspaceIndex, WorkspaceIndexLimits};
+    use crate::{FileRecord, PathChanges, WorkspaceIndex, WorkspaceIndexLimits};
     use rift_core::{SourceVisibility, TextFileInclusion};
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -1523,9 +1506,15 @@ mod tests {
         name: &str,
         content: &str,
     ) -> PathChanges {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::save_for_attachment_rebuild").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         std::fs::write(root.join(name), content).expect("save source");
         let path = rift_core::ProjectPath::new(name).expect("source path");
-        let current = FileRecord::Identity(FileDigest::of(content.as_bytes()));
+        let current = FileRecord::Identity((fixture_file_key_1.clone()).file_state(false));
         let changes = PathChanges::resolve([(path, Some(current))], |path| index.record(path));
         assert_eq!(changes.len(), 1);
         changes
@@ -1682,17 +1671,13 @@ mod tests {
                 .iter()
                 .any(|row| row.authored == "newly_visible")
         );
-        assert_ne!(
-            current.documentation().index().selection_digest,
-            initial_rows.selection_digest
-        );
+        assert_ne!(current.documentation().index().blocks, initial_rows.blocks);
 
         let input = save_for_attachment_rebuild(&current, root, "src/a.rs", original);
         let restored = current
             .rebuilt(&input)
             .expect("named documentation restore");
-        // The rewrite moved the unversioned file's stat, so its source holds a new key:
-        // the restored tree publishes the first tree's blocks and references.
+        // Restored bytes publish the original blocks and references.
         let restored_rows = restored.documentation().index();
         assert_eq!(restored_rows.blocks, initial_rows.blocks);
         assert_eq!(restored_rows.references, initial_rows.references);

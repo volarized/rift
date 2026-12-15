@@ -194,9 +194,6 @@ async def check_resources(client: Client) -> None:
     require(
         type(files) is int and files > 0, "map did not count the fixture's Rust files"
     )
-    string_value(
-        orientation.get("configuration_revision"), "map.configuration_revision"
-    )
     string_value(orientation.get("revision"), "map.revision")
 
 

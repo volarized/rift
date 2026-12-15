@@ -1,15 +1,15 @@
 //! Reuses documentation resolution results when resolver facts stay unchanged.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 use rift_protocol::documentation::{
-    DocumentationBlock, DocumentationContentIdentity, DocumentationDigest, DocumentationLink,
+    DocumentationBlock, DocumentationContentIdentity, DocumentationLink, DocumentationRecordKey,
     DocumentationReference, DocumentationReferenceCandidate, DocumentationReferenceEvidence,
     DocumentationSource, DocumentationUnresolvedReason,
 };
-use rift_protocol::read::{Digest, Language, SymbolAddress};
+use rift_protocol::read::{DerivationRevision, Language, SymbolAddress};
 
-use super::identity::canonical_digest;
 use super::links::DocumentationFragment;
 use super::links::{DeclarationLinkMatch, DeclarationLinkNames, Destination, local_destination};
 use super::references::{DeclarationNames, DocumentationDeclaration};
@@ -42,10 +42,10 @@ pub(super) struct ResolutionOutput {
 /// Resolved outputs keyed by block and their exact resolver dependencies.
 #[derive(Debug, Default)]
 pub(super) struct ResolutionCache {
-    revision: Option<Digest>,
+    revision: Option<DerivationRevision>,
     complete: bool,
-    blocks: BTreeMap<DocumentationDigest, CachedBlock>,
-    reverse: BTreeMap<DependencyKey, BTreeSet<DocumentationDigest>>,
+    blocks: BTreeMap<DocumentationRecordKey, CachedBlock>,
+    reverse: BTreeMap<DependencyKey, BTreeSet<DocumentationRecordKey>>,
     states: BTreeMap<DependencyKey, DependencyState>,
     #[cfg(test)]
     recomputed_blocks: usize,
@@ -55,7 +55,7 @@ mod retained_size;
 
 #[derive(Debug)]
 struct CachedBlock {
-    input: DocumentationDigest,
+    input: BlockInput,
     resolvable_links: Vec<DocumentationLink>,
     fixed_unresolved_links: Vec<DocumentationLink>,
     references: Vec<DocumentationReference>,
@@ -207,14 +207,8 @@ impl ResolutionCache {
             .iter()
             .filter(|block_id| facts.contains_key(*block_id))
             .count();
-        let results = resolve_affected_blocks(
-            input,
-            &facts,
-            &indexes,
-            &plan.fingerprints,
-            &affected,
-            previous,
-        )?;
+        let results =
+            resolve_affected_blocks(input, &facts, &indexes, &plan.inputs, &affected, previous)?;
         assemble_output(input, results, plan, recomputed_blocks)
     }
 
@@ -226,7 +220,7 @@ impl ResolutionCache {
 
 struct ResolverIndexes<'a> {
     sources: BTreeMap<&'a DocumentationContentIdentity, &'a DocumentationSource>,
-    blocks: BTreeMap<&'a DocumentationDigest, &'a DocumentationBlock>,
+    blocks: BTreeMap<&'a DocumentationRecordKey, &'a DocumentationBlock>,
     fragments: super::links::Fragments<'a>,
     reference_names: DeclarationNames<'a>,
     declaration_names: DeclarationLinkNames<'a>,
@@ -310,30 +304,27 @@ impl<'a> ResolverIndexes<'a> {
 }
 
 struct ResolutionPlan {
-    revision: Digest,
+    revision: DerivationRevision,
     cacheable: bool,
-    fingerprints: BTreeMap<DocumentationDigest, DocumentationDigest>,
-    current_reverse: BTreeMap<DependencyKey, BTreeSet<DocumentationDigest>>,
+    inputs: BTreeMap<DocumentationRecordKey, BlockInput>,
+    current_reverse: BTreeMap<DependencyKey, BTreeSet<DocumentationRecordKey>>,
     current_states: BTreeMap<DependencyKey, DependencyState>,
 }
 
 impl ResolutionPlan {
     fn new(
         previous: Option<&ResolutionCache>,
-        facts: &BTreeMap<DocumentationDigest, BlockFacts<'_>>,
+        facts: &BTreeMap<DocumentationRecordKey, BlockFacts<'_>>,
         indexes: &ResolverIndexes<'_>,
     ) -> Result<Self, RiftError> {
         let revision = super::documentation_revision();
         let mut cacheable = dependency_count(facts) <= RESOLUTION_DEPENDENCIES_MAX;
-        let mut fingerprints = BTreeMap::new();
+        let mut inputs = BTreeMap::new();
         let mut dependencies = BTreeMap::new();
         for (block_id, block_facts) in facts {
             let block = indexes.blocks.get(block_id);
             let source = block.and_then(|block| indexes.sources.get(&block.source).copied());
-            fingerprints.insert(
-                block_id.clone(),
-                block_fingerprint(block, source, block_facts)?,
-            );
+            inputs.insert(block_id.clone(), block_input(block, source, block_facts));
             if cacheable {
                 dependencies.insert(
                     block_id.clone(),
@@ -363,7 +354,7 @@ impl ResolutionPlan {
         Ok(Self {
             revision,
             cacheable,
-            fingerprints,
+            inputs,
             current_reverse,
             current_states,
         })
@@ -372,18 +363,18 @@ impl ResolutionPlan {
     fn affected_blocks(
         &self,
         previous: Option<&ResolutionCache>,
-        facts: &BTreeMap<DocumentationDigest, BlockFacts<'_>>,
-    ) -> BTreeSet<DocumentationDigest> {
+        facts: &BTreeMap<DocumentationRecordKey, BlockFacts<'_>>,
+    ) -> BTreeSet<DocumentationRecordKey> {
         let previous = valid_previous(previous, &self.revision, self.cacheable);
         let Some(previous) = previous else {
             return facts.keys().cloned().collect();
         };
         let mut affected = BTreeSet::new();
-        for (block_id, fingerprint) in &self.fingerprints {
+        for (block_id, input) in &self.inputs {
             if previous
                 .blocks
                 .get(block_id)
-                .is_none_or(|cached| cached.input != *fingerprint)
+                .is_none_or(|cached| cached.input != *input)
             {
                 affected.insert(block_id.clone());
             }
@@ -399,7 +390,7 @@ impl ResolutionPlan {
 
     fn into_cache(
         self,
-        blocks: BTreeMap<DocumentationDigest, CachedBlock>,
+        blocks: BTreeMap<DocumentationRecordKey, CachedBlock>,
         recomputed_blocks: usize,
     ) -> Option<ResolutionCache> {
         #[cfg(not(test))]
@@ -430,7 +421,7 @@ impl ResolutionPlan {
 
 fn valid_previous<'a>(
     previous: Option<&'a ResolutionCache>,
-    revision: &Digest,
+    revision: &DerivationRevision,
     cacheable: bool,
 ) -> Option<&'a ResolutionCache> {
     previous.filter(|cache| {
@@ -446,7 +437,7 @@ fn valid_previous<'a>(
 
 fn dependency_keys(
     previous: Option<&ResolutionCache>,
-    current: &BTreeMap<DependencyKey, BTreeSet<DocumentationDigest>>,
+    current: &BTreeMap<DependencyKey, BTreeSet<DocumentationRecordKey>>,
 ) -> BTreeSet<DependencyKey> {
     previous
         .into_iter()
@@ -478,8 +469,8 @@ fn states_for(
 
 fn collect_block_facts<'a>(
     input: &ResolutionInput<'a>,
-) -> Result<BTreeMap<DocumentationDigest, BlockFacts<'a>>, RiftError> {
-    let mut facts = BTreeMap::<DocumentationDigest, BlockFacts<'_>>::new();
+) -> Result<BTreeMap<DocumentationRecordKey, BlockFacts<'a>>, RiftError> {
+    let mut facts = BTreeMap::<DocumentationRecordKey, BlockFacts<'_>>::new();
     for link in input.resolvable_links {
         facts
             .entry(link.block.clone())
@@ -506,8 +497,8 @@ fn collect_block_facts<'a>(
 }
 
 fn reverse_dependencies(
-    dependencies: &BTreeMap<DocumentationDigest, BTreeSet<DependencyKey>>,
-) -> BTreeMap<DependencyKey, BTreeSet<DocumentationDigest>> {
+    dependencies: &BTreeMap<DocumentationRecordKey, BTreeSet<DependencyKey>>,
+) -> BTreeMap<DependencyKey, BTreeSet<DocumentationRecordKey>> {
     let mut reverse = BTreeMap::new();
     for (block_id, keys) in dependencies {
         for key in keys {
@@ -521,8 +512,8 @@ fn reverse_dependencies(
 }
 
 fn extend_dependents(
-    affected: &mut BTreeSet<DocumentationDigest>,
-    dependents: Option<&BTreeSet<DocumentationDigest>>,
+    affected: &mut BTreeSet<DocumentationRecordKey>,
+    dependents: Option<&BTreeSet<DocumentationRecordKey>>,
 ) {
     if let Some(dependents) = dependents {
         affected.extend(dependents.iter().cloned());
@@ -531,14 +522,14 @@ fn extend_dependents(
 
 fn resolve_affected_blocks(
     input: &ResolutionInput<'_>,
-    facts: &BTreeMap<DocumentationDigest, BlockFacts<'_>>,
+    facts: &BTreeMap<DocumentationRecordKey, BlockFacts<'_>>,
     indexes: &ResolverIndexes<'_>,
-    fingerprints: &BTreeMap<DocumentationDigest, DocumentationDigest>,
-    affected: &BTreeSet<DocumentationDigest>,
+    inputs: &BTreeMap<DocumentationRecordKey, BlockInput>,
+    affected: &BTreeSet<DocumentationRecordKey>,
     previous: Option<&ResolutionCache>,
-) -> Result<BTreeMap<DocumentationDigest, CachedBlock>, RiftError> {
+) -> Result<BTreeMap<DocumentationRecordKey, CachedBlock>, RiftError> {
     let mut results = copy_unaffected(facts, affected, previous);
-    initialize_affected(&mut results, facts, affected, fingerprints)?;
+    initialize_affected(&mut results, facts, affected, inputs)?;
     let selected = resolve_selected(input, affected, indexes)?;
     store_selected(&mut results, selected)?;
     Ok(results)
@@ -556,7 +547,7 @@ struct SelectedResults {
 
 fn resolve_selected(
     input: &ResolutionInput<'_>,
-    affected: &BTreeSet<DocumentationDigest>,
+    affected: &BTreeSet<DocumentationRecordKey>,
     indexes: &ResolverIndexes<'_>,
 ) -> Result<SelectedResults, RiftError> {
     let mut resolvable = select_links(input.resolvable_links, affected);
@@ -613,7 +604,7 @@ fn resolve_selected(
 
 fn select_links(
     links: &[DocumentationLink],
-    affected: &BTreeSet<DocumentationDigest>,
+    affected: &BTreeSet<DocumentationRecordKey>,
 ) -> Vec<DocumentationLink> {
     links
         .iter()
@@ -623,10 +614,10 @@ fn select_links(
 }
 
 fn copy_unaffected(
-    facts: &BTreeMap<DocumentationDigest, BlockFacts<'_>>,
-    affected: &BTreeSet<DocumentationDigest>,
+    facts: &BTreeMap<DocumentationRecordKey, BlockFacts<'_>>,
+    affected: &BTreeSet<DocumentationRecordKey>,
     previous: Option<&ResolutionCache>,
-) -> BTreeMap<DocumentationDigest, CachedBlock> {
+) -> BTreeMap<DocumentationRecordKey, CachedBlock> {
     let mut results = BTreeMap::new();
     if let Some(previous) = previous {
         for (block_id, cached) in &previous.blocks {
@@ -639,25 +630,25 @@ fn copy_unaffected(
 }
 
 fn initialize_affected(
-    results: &mut BTreeMap<DocumentationDigest, CachedBlock>,
-    facts: &BTreeMap<DocumentationDigest, BlockFacts<'_>>,
-    affected: &BTreeSet<DocumentationDigest>,
-    fingerprints: &BTreeMap<DocumentationDigest, DocumentationDigest>,
+    results: &mut BTreeMap<DocumentationRecordKey, CachedBlock>,
+    facts: &BTreeMap<DocumentationRecordKey, BlockFacts<'_>>,
+    affected: &BTreeSet<DocumentationRecordKey>,
+    inputs: &BTreeMap<DocumentationRecordKey, BlockInput>,
 ) -> Result<(), RiftError> {
     for block_id in affected {
         if facts.contains_key(block_id) {
-            let input = fingerprints.get(block_id).ok_or_else(|| {
+            let input = inputs.get(block_id).ok_or_else(|| {
                 errors::analysis::documentation_target_missing()
-                    .field("resolution.fingerprint")
+                    .field("resolution.input")
                     .error()
             })?;
-            results.insert(block_id.clone(), empty_cached(input.clone()));
+            results.insert(block_id.clone(), empty_cached(Arc::clone(input)));
         }
     }
     Ok(())
 }
 
-fn empty_cached(input: DocumentationDigest) -> CachedBlock {
+fn empty_cached(input: BlockInput) -> CachedBlock {
     CachedBlock {
         input,
         resolvable_links: Vec::new(),
@@ -668,7 +659,7 @@ fn empty_cached(input: DocumentationDigest) -> CachedBlock {
 }
 
 fn store_selected(
-    results: &mut BTreeMap<DocumentationDigest, CachedBlock>,
+    results: &mut BTreeMap<DocumentationRecordKey, CachedBlock>,
     selected: SelectedResults,
 ) -> Result<(), RiftError> {
     for link in selected.resolvable_links {
@@ -695,8 +686,8 @@ fn store_selected(
 }
 
 fn cached_block_mut<'a>(
-    results: &'a mut BTreeMap<DocumentationDigest, CachedBlock>,
-    block: &DocumentationDigest,
+    results: &'a mut BTreeMap<DocumentationRecordKey, CachedBlock>,
+    block: &DocumentationRecordKey,
     field: &'static str,
 ) -> Result<&'a mut CachedBlock, RiftError> {
     results.get_mut(block).ok_or_else(|| {
@@ -708,7 +699,7 @@ fn cached_block_mut<'a>(
 
 fn assemble_output(
     input: &ResolutionInput<'_>,
-    results: BTreeMap<DocumentationDigest, CachedBlock>,
+    results: BTreeMap<DocumentationRecordKey, CachedBlock>,
     plan: ResolutionPlan,
     recomputed_blocks: usize,
 ) -> Result<ResolutionOutput, RiftError> {
@@ -730,7 +721,7 @@ fn assemble_output(
     })
 }
 
-fn dependency_count(facts: &BTreeMap<DocumentationDigest, BlockFacts<'_>>) -> usize {
+fn dependency_count(facts: &BTreeMap<DocumentationRecordKey, BlockFacts<'_>>) -> usize {
     facts.values().fold(0_usize, |total, block| {
         total
             .saturating_add(block.resolvable_links.len().saturating_mul(3))
@@ -740,26 +731,44 @@ fn dependency_count(facts: &BTreeMap<DocumentationDigest, BlockFacts<'_>>) -> us
 }
 
 fn reverse_membership_count(
-    reverse: &BTreeMap<DependencyKey, BTreeSet<DocumentationDigest>>,
+    reverse: &BTreeMap<DependencyKey, BTreeSet<DocumentationRecordKey>>,
 ) -> usize {
     reverse
         .values()
         .fold(0_usize, |total, blocks| total.saturating_add(blocks.len()))
 }
 
-fn block_fingerprint(
+type BlockInput = Arc<(
+    Option<DocumentationContentIdentity>,
+    Option<rift_protocol::read::PackageIdentity>,
+    Vec<DocumentationLink>,
+    Vec<DocumentationLink>,
+    Vec<DocumentationReferenceCandidate>,
+)>;
+
+fn block_input(
     block: Option<&&DocumentationBlock>,
     source: Option<&DocumentationSource>,
     facts: &BlockFacts<'_>,
-) -> Result<DocumentationDigest, RiftError> {
-    let source_identity = block.map(|block| &block.source);
-    let package = source.and_then(|source| source.origin.package.as_ref());
-    canonical_digest(&(
-        source_identity,
-        package,
-        &facts.resolvable_links,
-        &facts.fixed_unresolved_links,
-        &facts.candidates,
+) -> BlockInput {
+    Arc::new((
+        block.map(|block| block.source.clone()),
+        source.and_then(|source| source.origin.package.clone()),
+        facts
+            .resolvable_links
+            .iter()
+            .map(|link| (*link).clone())
+            .collect(),
+        facts
+            .fixed_unresolved_links
+            .iter()
+            .map(|link| (*link).clone())
+            .collect(),
+        facts
+            .candidates
+            .iter()
+            .map(|candidate| (*candidate).clone())
+            .collect(),
     ))
 }
 
@@ -912,7 +921,7 @@ fn fragment_state(
 
 fn clone_cached(cached: &CachedBlock) -> CachedBlock {
     CachedBlock {
-        input: cached.input.clone(),
+        input: Arc::clone(&cached.input),
         resolvable_links: cached.resolvable_links.clone(),
         fixed_unresolved_links: cached.fixed_unresolved_links.clone(),
         references: cached.references.clone(),
@@ -922,10 +931,10 @@ fn clone_cached(cached: &CachedBlock) -> CachedBlock {
 
 fn assemble_links(
     raw: &[DocumentationLink],
-    blocks: &BTreeMap<DocumentationDigest, CachedBlock>,
+    blocks: &BTreeMap<DocumentationRecordKey, CachedBlock>,
     resolvable: bool,
 ) -> Result<Vec<DocumentationLink>, RiftError> {
-    let mut offsets = BTreeMap::<DocumentationDigest, usize>::new();
+    let mut offsets = BTreeMap::<DocumentationRecordKey, usize>::new();
     raw.iter()
         .map(|link| {
             let offset = offsets.entry(link.block.clone()).or_default();
@@ -952,9 +961,9 @@ fn assemble_links(
 
 fn assemble_candidates(
     candidates: &[DocumentationReferenceCandidate],
-    blocks: &BTreeMap<DocumentationDigest, CachedBlock>,
+    blocks: &BTreeMap<DocumentationRecordKey, CachedBlock>,
 ) -> Result<Vec<DocumentationReferenceCandidate>, RiftError> {
-    let mut offsets = BTreeMap::<DocumentationDigest, usize>::new();
+    let mut offsets = BTreeMap::<DocumentationRecordKey, usize>::new();
     let mut unresolved = Vec::new();
     for candidate in candidates {
         let block = blocks.get(&candidate.block).ok_or_else(|| {
@@ -1022,8 +1031,7 @@ mod tests {
         };
         DocumentationSource {
             identity: content_identity(path),
-            revision: super::super::content_digest(b"revision"),
-            content_digest: super::super::content_digest(text.as_bytes()),
+
             origin: SymbolOrigin {
                 location: Some(SourceLocationKind::Project),
                 package: None,
@@ -1050,6 +1058,12 @@ mod tests {
     }
 
     fn input<'a>(path: &str, text: &'a str) -> DocumentationInput<'a> {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::input").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let chunks = crate::text_chunks(text, 16)
             .into_iter()
             .enumerate()
@@ -1061,7 +1075,7 @@ mod tests {
                 },
             })
             .collect();
-        DocumentationInput::new(source_record(path, text), text)
+        DocumentationInput::new(source_record(path, text), text, fixture_file_key_1.clone())
             .expect("source fixture")
             .with_chunks(chunks)
             .expect("chunk fixture")
@@ -1445,11 +1459,10 @@ mod tests {
     fn candidate_case() -> CandidateCase {
         let source_text = "open missing open open open Client::open";
         let source = source_record("guide.md", source_text);
-        let block_id = super::super::content_digest(b"guide:refs:0");
+        let block_id = super::super::fixture_key(b"guide:refs:0");
         let block = DocumentationBlock {
             identity: block_id.clone(),
             source: source.identity.clone(),
-            content_digest: super::super::content_digest(source_text.as_bytes()),
             heading_path: Vec::new(),
             range: TextRange {
                 start: 0,
@@ -1655,11 +1668,10 @@ mod tests {
     fn fixed_unresolved_reference_label_does_not_become_source_link() {
         let source = source_record("guide.rst", "missing_\n");
         let target = source_record("missing.md", "target content");
-        let block_id = super::super::content_digest(b"guide:missing:0");
+        let block_id = super::super::fixture_key(b"guide:missing:0");
         let block = DocumentationBlock {
             identity: block_id.clone(),
             source: source.identity.clone(),
-            content_digest: super::super::content_digest(b"missing_"),
             heading_path: Vec::new(),
             range: TextRange { start: 0, end: 8 },
             line: 1,
@@ -1699,7 +1711,7 @@ mod tests {
     }
 
     fn candidate(
-        block: &DocumentationDigest,
+        block: &DocumentationRecordKey,
         authored: &str,
         start: u64,
         language: Option<Language>,

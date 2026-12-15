@@ -54,9 +54,7 @@
 //!   the enum. The anonymous class `export default class { .. }` declares a
 //!   class named `default`, the name the module exports it under.
 //! - A computed member key names its method by the key expression's own
-//!   bytes, so a name can run to any length. A declaration whose name or
-//!   qualified name passes `PROVIDER_SYMBOL_ID_BYTES_MAX` bytes is left out
-//!   of the document with every declaration nested under it, and counted.
+//!   bytes, so a name can run to any length.
 //! - A declaration's complete span starts at the statement carrying it - the
 //!   `export_statement`, or the `lexical_declaration` or `variable_declaration`
 //!   holding it as its first declarator - and extends over the `JSDoc`

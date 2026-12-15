@@ -1838,13 +1838,19 @@ mod tests {
     }
 
     fn analyze(text: &str) -> SyntaxDocument {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::analyze").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = ProjectPath::new("src/service.py").expect("valid fixture path");
         PythonSyntaxProvider::default()
             .analyze(
                 SyntaxSource {
                     path: &path,
                     text,
-                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -2109,6 +2115,16 @@ mod tests {
 
     #[test]
     fn test_a_source_past_the_byte_bound_refuses() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_a_source_past_the_byte_bound_refuses"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = ProjectPath::new("src/service.py").expect("valid fixture path");
         let text = "x = 1\n".repeat(1024);
         let limits = SyntaxLimits::new(16, 250_000, 512).expect("positive fixture bounds");
@@ -2117,7 +2133,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: &text,
-                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 limits,
             )

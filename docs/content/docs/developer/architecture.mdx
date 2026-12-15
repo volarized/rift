@@ -68,8 +68,7 @@ process the port and token it needs to reach that server. For example:
   "token": "Zk3mQ8xW1vY5uT9rN2bH7cJ4dL6fP0sA8gE5iK2oM7q",
   "pid": 4242,
   "identity": {
-    "version": "0.0.45+b006b8433ba06679f06a3c7f0743d65634d32c34",
-    "schema_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "version": "0.0.45+b006b8433ba06679f06a3c7f0743d65634d32c34"
   }
 }
 ```
@@ -80,8 +79,8 @@ and the rest connect to it. The winner holds the lock from its election onward, 
 index prepares source in the background.
 
 The proxy adopts that server only when its identity matches the proxy's own: the package version
-with the git commit the binary was built from, and the served MCP schema's SHA-256. Requests
-therefore never cross between binaries or tool schemas that interpret them differently.
+with the git commit the binary was built from. A development build also carries the
+executable’s size and modification time, so relinking it changes its identity.
 
 When the identities differ, the version decides:
 
@@ -403,9 +402,9 @@ analyzer revision in the same transaction, so the file holds one revision's seed
 reuses the freed pages. A server of another revision that keeps running writes its rows again;
 the next server start or `rift index compact` deletes them.
 
-A registered syntax provider's facts are saved by source digest, analyzer revision, language,
+A registered syntax provider's facts are saved by source identity, analyzer revision, language,
 syntax bounds, and whether the provider treats the path as a declaration file. Worktrees
-validate the source bytes before restoring those facts. Persisted static resolution results also
+validate the captured file identity before restoring those facts. Persisted static resolution results also
 check observed paths and targets before reuse, including lookups that previously found nothing.
 
 History reads wait for the selected fill plan under the request's readiness deadline.
@@ -567,7 +566,7 @@ text.
 Every index publishes the same document shape, whether it holds the served project or a package
 version the global index collected. A document carries a stable identity,
 the project path or source unit it lives at, its language, its package when it came from one,
-a content digest, and the searchable fields below:
+and the searchable fields below:
 
 | Field | What it holds | Weight |
 | --- | --- | --- |
@@ -620,7 +619,7 @@ table overrides that default for the workspace.
 
 Each regular source keeps its existing text chunks. Notebook markdown and code cells receive
 separate content owners. Outputs and raw notebook JSON stay outside ranking. Collection records
-block ranges, headings, links, source digests, and exact-symbol references beside those owners.
+block ranges, headings, links, source identities, and exact-symbol references beside those owners.
 It neither executes code nor follows links to acquire more sources.
 
 Before fusion, the read maps existing ranked documents to block identities and keeps the best

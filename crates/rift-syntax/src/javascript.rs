@@ -402,7 +402,7 @@ pub(crate) fn javascript_kinds() -> &'static EcmaScriptKinds {
 
 #[cfg(test)]
 mod tests {
-    use rift_core::{PROVIDER_SYMBOL_ID_BYTES_MAX, ProjectPath};
+    use rift_core::ProjectPath;
     use rift_protocol::read::SymbolKind;
 
     use super::*;
@@ -412,12 +412,22 @@ mod tests {
     }
 
     fn analyze(text: &str) -> SyntaxDocument {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::analyze").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
+        analyze_with_key(text, &fixture_file_key_1)
+    }
+
+    fn analyze_with_key(text: &str, key: &rift_core::FileKey) -> SyntaxDocument {
         JavaScriptSyntaxProvider::default()
             .analyze(
                 SyntaxSource {
                     path: &path(),
                     text,
-                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                    identity: Some(key),
                 },
                 SyntaxLimits::default(),
             )
@@ -947,12 +957,31 @@ mod tests {
 
     #[test]
     fn test_provider_enforces_source_syntax_element_and_depth_limits() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_provider_enforces_source_syntax_element_and_depth_limits"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+        let fixture_file_key_2 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_provider_enforces_source_syntax_element_and_depth_limits"
+            )
+            .to_owned(),
+            "2".to_owned(),
+            "source".to_owned(),
+        );
+
         let source_error = JavaScriptSyntaxProvider::default()
             .analyze(
                 SyntaxSource {
                     path: &path(),
                     text: "let x = 1;",
-                    identity: Some(rift_core::FileDigest::of("let x = 1;".as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::new(3, 10, 10).expect("positive limits"),
             )
@@ -967,7 +996,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text: "let x = 1;",
-                    identity: Some(rift_core::FileDigest::of("let x = 1;".as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::new(100, 1, 10).expect("positive limits"),
             )
@@ -982,9 +1011,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text: "function f() { if (x) { y(); } }",
-                    identity: Some(rift_core::FileDigest::of(
-                        "function f() { if (x) { y(); } }".as_bytes(),
-                    )),
+                    identity: Some(&fixture_file_key_2),
                 },
                 SyntaxLimits::new(100, 50, 1).expect("positive limits"),
             )
@@ -1004,34 +1031,23 @@ mod tests {
         assert!(!document.has_errors());
     }
 
-    /// Bytes past `PROVIDER_SYMBOL_ID_BYTES_MAX`, the name bound the
-    /// Contribution contract enforces.
-    const OVERSIZED_NAME_BYTES: usize = 9_000;
-    const _: () = assert!(OVERSIZED_NAME_BYTES > PROVIDER_SYMBOL_ID_BYTES_MAX);
-
-    /// A computed member key spells an expression of any length - the one
-    /// name derivation a minified bundle pushes past the name bound. The
-    /// method under it declares nothing; its class and the sibling method
-    /// stay, and the document counts the one it left out.
     #[test]
-    fn test_a_computed_key_past_the_name_bound_emits_no_symbol() {
-        let key = "k".repeat(OVERSIZED_NAME_BYTES);
+    fn test_a_long_computed_key_keeps_its_method() {
+        let key = "k".repeat(9_000);
         let text = format!("class Bundle {{\n  [{key}]() {{}}\n  kept() {{}}\n}}\n");
         let document = analyze(&text);
-        let names = document
-            .symbols()
-            .iter()
-            .map(|symbol| (symbol.qualified_name.as_str(), symbol.container.as_deref()))
-            .collect::<Vec<_>>();
-        assert_eq!(names, [("Bundle", None), ("Bundle.kept", Some("Bundle"))]);
-        assert_eq!(document.left_out_declaration_count(), 1);
+        let symbols = document.symbols();
+        assert_eq!(symbols.len(), 3);
+        assert_eq!(symbols[0].qualified_name, "Bundle");
+        assert!(symbols[1].qualified_name.contains(&key));
+        assert_eq!(symbols[1].container.as_deref(), Some("Bundle"));
+        assert_eq!(symbols[2].qualified_name, "Bundle.kept");
+        assert_eq!(document.left_out_declaration_count(), 0);
     }
 
-    /// A class named past the bound declares nothing, and neither does the
-    /// method nested under it, whose qualified name carries the class name.
     #[test]
-    fn test_a_class_past_the_name_bound_takes_its_methods_with_it() {
-        let name = "c".repeat(OVERSIZED_NAME_BYTES);
+    fn test_a_long_class_name_keeps_its_methods() {
+        let name = "c".repeat(9_000);
         let text = format!("class {name} {{\n  run() {{}}\n}}\nfunction kept() {{}}\n");
         let document = analyze(&text);
         let names = document
@@ -1039,8 +1055,9 @@ mod tests {
             .iter()
             .map(|symbol| symbol.qualified_name.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(names, ["kept"]);
-        assert_eq!(document.left_out_declaration_count(), 2);
+        let method = format!("{name}.run");
+        assert_eq!(names, [name.as_str(), method.as_str(), "kept"]);
+        assert_eq!(document.left_out_declaration_count(), 0);
     }
 
     #[test]
@@ -1102,7 +1119,9 @@ mod tests {
             assert_eq!(symbol.syntax_element_kind, Some("assignment_expression"));
             assert!(symbol.kinds.contains(&SymbolKind::Public));
         }
-        let changed = analyze(&source.replace("return 2", "return 3"));
+        let changed_key =
+            rift_core::FileKey::released("javascript-fixture".into(), "2".into(), "source".into());
+        let changed = analyze_with_key(&source.replace("return 2", "return 3"), &changed_key);
         assert_eq!(changed.symbols().len(), document.symbols().len());
         assert_ne!(
             changed.facts().source_identity(),

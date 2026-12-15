@@ -29,7 +29,7 @@ impl JsonSchema for CapturedViewId {
             "type": "string",
             "minLength": 3,
             "maxLength": 4096,
-            "pattern": "^(?:[0-9a-f]{64}|[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+)$",
+            "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$",
             "description": "A service-issued key for one immutable view in one serving context."
         })
     }
@@ -51,17 +51,12 @@ impl get_size2::GetSize for CapturedViewId {
 }
 
 impl CapturedViewId {
-    /// Accepts a complete local digest or an opaque service-issued view key.
+    /// Accepts a complete opaque service-issued view key.
     ///
     /// # Errors
     /// Returns an error for a malformed or oversized view key.
     pub fn parse(value: &str) -> Result<Self, rift_error::RiftError> {
         let bounded = value.len() <= 4096;
-        let digest = bounded
-            && value.len() == 64
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
         let opaque = bounded
             && value.split_once('.').is_some_and(|(claims, signature)| {
                 [claims, signature].iter().all(|component| {
@@ -71,7 +66,7 @@ impl CapturedViewId {
                             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
                 })
             });
-        if value.len() > 4096 || (!digest && !opaque) {
+        if !opaque {
             return rift_error::errors::server::read_invalid()
                 .field("view")
                 .violation("invalid captured view; supply the complete view key returned by a read")

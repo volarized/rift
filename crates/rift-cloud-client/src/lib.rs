@@ -1169,7 +1169,7 @@ fn validate_capabilities(value: &Capabilities) -> Result<(), RiftError> {
         != value
             .documentation_revision
             .as_deref()
-            .is_some_and(valid_revision_digest)
+            .is_some_and(valid_derivation_revision)
     {
         return Err(failure::response_invalid(
             "validate_capabilities",
@@ -1224,11 +1224,8 @@ fn require_feature(capabilities: &Capabilities, feature: Feature) -> Result<(), 
     ))
 }
 
-fn valid_revision_digest(value: &str) -> bool {
-    value.len() == 8
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+fn valid_derivation_revision(value: &str) -> bool {
+    rift_protocol::revision::Revision::tree(value).is_ok()
 }
 
 fn validate_search_request_for_capabilities(
@@ -1776,7 +1773,7 @@ impl PageMetadata<'_> {
             capabilities.documentation_revision.as_deref(),
         ) {
             (Some(actual), Some(expected))
-                if actual == expected && valid_revision_digest(actual) => {}
+                if actual == expected && valid_derivation_revision(actual) => {}
             (None, _) if !documentation_required => {}
             _ => {
                 return Err(failure::response_invalid(

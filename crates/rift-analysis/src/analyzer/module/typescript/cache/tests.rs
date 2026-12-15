@@ -1,10 +1,15 @@
 use super::*;
 use crate::{ExactPackageLimits, PackageSource};
-use rift_core::FileDigest;
 use rift_protocol::read::Language;
 use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
 
 fn file(path: &str, text: &str) -> IndexedFile {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::file").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new(path).expect("source path");
     let extension = path.as_str().rsplit_once('.').expect("extension").1;
     let facts = registry::provider_for_extension(extension)
@@ -13,7 +18,7 @@ fn file(path: &str, text: &str) -> IndexedFile {
             SyntaxSource {
                 path: &path,
                 text,
-                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -21,8 +26,7 @@ fn file(path: &str, text: &str) -> IndexedFile {
     IndexedFile::new(
         path,
         Arc::new(text.to_owned()),
-        FileDigest::of(text.as_bytes()),
-        None,
+        fixture_file_key_1.clone(),
         false,
         facts,
     )
@@ -34,16 +38,20 @@ fn run(
     manifest: Option<&str>,
     prior: Option<&TypeScriptModuleCache>,
 ) -> (PreparedModule, Arc<TypeScriptModuleCache>) {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::run").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let language = Language::from_identity_segment("typescript").expect("TypeScript language");
     let sources = files
         .iter()
-        .map(|file| PackageSource::new(file.path(), file.source()).with_identity(file.digest()))
+        .map(|file| PackageSource::new(file.path(), file.source()).with_identity(file.file_key()))
         .collect::<Vec<_>>();
     let manifest_path = ProjectPath::new("package.json").expect("manifest path");
-    let metadata = manifest.map(|text| {
-        PackageSource::new(&manifest_path, text)
-            .with_identity(rift_core::FileDigest::of(text.as_bytes()))
-    });
+    let metadata = manifest
+        .map(|text| PackageSource::new(&manifest_path, text).with_identity(&fixture_file_key_1));
     let input = ModulePlacementInput::project(
         owner,
         &language,
@@ -59,7 +67,7 @@ fn run(
             path: file.path(),
             source: file.source(),
             syntax: file.syntax(),
-            identity: file.digest(),
+            identity: file.file_key().clone(),
         })
         .collect::<Vec<_>>();
     let ordinary = super::super::prepare(&input, &selected);
@@ -137,8 +145,7 @@ fn local_files_follow_exact_source_facts_path_and_owner_across_edits() {
         IndexedFile::new_with_shared_syntax(
             a.path().clone(),
             Arc::new(text.to_owned()),
-            a.digest(),
-            None,
+            a.file_key().clone(),
             false,
             Arc::clone(a.syntax_facts()),
         )
@@ -149,11 +156,17 @@ fn local_files_follow_exact_source_facts_path_and_owner_across_edits() {
         &first.files[a.path()].module,
         &equal_cache.files[a.path()].module
     ));
-    let other = replace_source(&text.replace("beacon", "latest"));
+    let other = file("src/a.ts", &text.replace("beacon", "latest"));
     let (_, changed) = run(&owner, &[&other], None, Some(&first));
     assert!(!Arc::ptr_eq(
         &first.files[a.path()].module,
         &changed.files[a.path()].module
+    ));
+    let reparsed = file("src/a.ts", text);
+    let (_, reparsed_cache) = run(&owner, &[&reparsed], None, Some(&first));
+    assert!(!Arc::ptr_eq(
+        &first.files[a.path()].module,
+        &reparsed_cache.files[reparsed.path()].module
     ));
     let equal_again = replace_source(text);
     drop(a);

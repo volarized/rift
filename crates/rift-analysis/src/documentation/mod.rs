@@ -42,8 +42,8 @@ pub use crate::analyzer_revision as documentation_revision;
 #[cfg(feature = "collector")]
 pub use collect::{collect_documentation, collect_documentation_incremental};
 pub use context::documentation_context;
-pub use identity::{
-    content_chunk_identity, content_digest, content_owner_identity, file_identity_digest,
-};
+#[cfg(test)]
+pub(crate) use identity::fixture_key;
+pub use identity::{content_chunk_identity, content_owner_identity};
 #[cfg(feature = "collector")]
 pub use resolution::DocumentationDeclarationDependencies;

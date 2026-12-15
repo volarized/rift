@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use rift_core::ProjectPath;
 
-use super::{ParsedSource, parse_sources, resolution_from_parsed, resolve_unshared};
+use super::{
+    ParsedSource, parse_sources, parse_sources_with_keys, resolution_from_parsed, resolve_unshared,
+};
 use crate::static_resolution::StaticResolution;
 
 const SOURCES: [(&str, &str); 2] = [
@@ -55,8 +57,8 @@ fn pass(parsed: &[ParsedSource], artifacts: Option<&Artifacts>) -> StaticResolut
 }
 
 /// Restores every row from `artifacts` after a restart and compares it with a cold pass.
-fn restored_rows(artifacts: &Artifacts) -> usize {
-    let parsed = parse_sources(&SOURCES);
+fn restored_rows(artifacts: &Artifacts, keys: &[rift_core::FileKey]) -> usize {
+    let parsed = parse_sources_with_keys(&SOURCES, keys);
     let mut restored = pass(&parsed, Some(artifacts));
     let cold = resolution_from_parsed("typescript", &SOURCES, &PACKAGE, &parsed, &resolve_unshared);
     let replay = restored.replay.take().expect("new replay");
@@ -65,7 +67,7 @@ fn restored_rows(artifacts: &Artifacts) -> usize {
 }
 
 /// Encodes every row of a first pass, with that pass.
-fn stored_rows() -> (StaticResolution, Artifacts) {
+fn stored_rows() -> (StaticResolution, Artifacts, Vec<rift_core::FileKey>) {
     let parsed = parse_sources(&SOURCES);
     let mut initial = pass(&parsed, None);
     let replay = initial.replay.take().expect("retained replay");
@@ -78,12 +80,16 @@ fn stored_rows() -> (StaticResolution, Artifacts) {
             )
         })
         .collect::<Artifacts>();
-    (initial, artifacts)
+    let keys = parsed
+        .iter()
+        .map(|(_, facts, _)| facts.source_identity().expect("captured file").clone())
+        .collect();
+    (initial, artifacts, keys)
 }
 
 #[test]
 fn dependency_and_assigned_member_rows_restore_after_restart() {
-    let (initial, artifacts) = stored_rows();
+    let (initial, artifacts, keys) = stored_rows();
     assert!(
         initial
             .external
@@ -93,7 +99,7 @@ fn dependency_and_assigned_member_rows_restore_after_restart() {
         "{:?}",
         initial.external
     );
-    assert_eq!(restored_rows(&artifacts), SOURCES.len());
+    assert_eq!(restored_rows(&artifacts, &keys), SOURCES.len());
 
     // A stored dependency target that is no symbol address refuses only its own row.
     let main = ProjectPath::new("main.ts").expect("fixture path");
@@ -113,12 +119,12 @@ fn dependency_and_assigned_member_rows_restore_after_restart() {
             ..artifacts[&main].clone()
         },
     );
-    assert_eq!(restored_rows(&damaged), SOURCES.len() - 1);
+    assert_eq!(restored_rows(&damaged, &keys), SOURCES.len() - 1);
 }
 
 #[test]
 fn stored_source_keys_require_the_current_placement_and_binding_admission() {
-    let (_, artifacts) = stored_rows();
+    let (_, artifacts, keys) = stored_rows();
     let main = ProjectPath::new("main.ts").expect("fixture path");
     let bytes = &artifacts[&main].bytes;
     let header = bytes
@@ -147,6 +153,10 @@ fn stored_source_keys_require_the_current_placement_and_binding_admission() {
                 ..artifacts[&main].clone()
             },
         );
-        assert_eq!(restored_rows(&supplied), SOURCES.len() - 1, "{member}");
+        assert_eq!(
+            restored_rows(&supplied, &keys),
+            SOURCES.len() - 1,
+            "{member}"
+        );
     }
 }

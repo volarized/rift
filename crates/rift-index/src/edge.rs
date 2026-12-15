@@ -49,8 +49,11 @@ impl crate::WorkspaceIndex {
             self.tree_revision(),
             self.normalized_graph().index_revision().get()
         );
-        rift_protocol::context::PublicationEvidence::new(&rift_analysis::analyzer_digest(), &corpus)
-            .map_err(|_| rift_protocol::symbol_read::SymbolUnavailableReason::ResultBound)
+        rift_protocol::context::PublicationEvidence::new(
+            &rift_analysis::analyzer_revision().0,
+            &corpus,
+        )
+        .map_err(|_| rift_protocol::symbol_read::SymbolUnavailableReason::ResultBound)
     }
 }
 

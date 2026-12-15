@@ -197,29 +197,26 @@ fn captured_syntax_elements_keep_inline_framework_source_after_current_context_c
 fn captured_framework_charge_counts_template_capacity_and_checked_source() {
     let path = rift_core::ProjectPath::new("component.ts").expect("path");
     let text = "import {Component} from '@angular/core'; @Component({template:`<p>{{ title }}</p>`}) class Beacon {}";
-    let sources = [rift_analysis::PackageSource::new(&path, text)];
-    let identity = rift_core::FileIdentity::Blob {
-        id: rift_core::GitBlobId::from_bytes([0; 20]),
-        length: text.len() as u64,
+    let blob = |byte| {
+        rift_core::FileKey::captured(
+            std::path::Path::new("fixture"),
+            rift_core::FileIdentity::Blob {
+                id: rift_core::GitBlobId::from_bytes([byte; 20]),
+                length: text.len() as u64,
+            },
+        )
     };
-    let file = super::super::TextSourceFile::from_identity(
-        path.clone(),
-        text.into(),
-        identity,
-        false,
-        None,
-    );
-    assert_eq!(file.identity, Some(identity));
+    let identity = blob(0);
+    let sources = [rift_analysis::PackageSource::new(&path, text).with_identity(&identity)];
     let context = rift_analysis::FrameworkContext::resolve(
         &sources,
         &[],
         rift_syntax::SyntaxLimits::default(),
         &|| false,
-        &|_| Some(identity),
     )
     .expect("framework context");
     let retained = context
-        .for_source(&path, Some(identity))
+        .for_source(&path, Some(&identity))
         .expect("checked source");
     assert_eq!(retained.templates.len(), 1);
     let (heap, _) = retained.get_heap_size_with_tracker(StandardTracker::default());
@@ -227,17 +224,7 @@ fn captured_framework_charge_counts_template_capacity_and_checked_source() {
         heap,
         retained.templates.capacity() * std::mem::size_of::<rift_syntax::ByteRange>()
     );
-    assert!(
-        context
-            .for_source(
-                &path,
-                Some(rift_core::FileIdentity::Blob {
-                    id: rift_core::GitBlobId::from_bytes([1; 20]),
-                    length: text.len() as u64
-                })
-            )
-            .is_none()
-    );
+    assert!(context.for_source(&path, Some(&blob(1))).is_none());
     let empty = rift_analysis::ResolvedFramework::default();
     assert_eq!(
         empty
@@ -347,11 +334,9 @@ fn captured_object_inventory_stays_complete_beside_an_unresolved_framework() {
     );
 }
 
-/// A declaration whose name the identity bounds refuse is left out of the file's symbols,
-/// so its language's identity coverage is incomplete while another language's stays
-/// complete.
+/// Long declarations retain physical facts alongside other languages.
 #[test]
-fn a_left_out_declaration_leaves_its_language_identity_coverage_incomplete() {
+fn a_long_declaration_keeps_its_physical_facts_beside_other_languages() {
     let root = tempfile::tempdir().expect("workspace");
     fs::write(
         root.path().join("Cargo.toml"),
@@ -386,7 +371,7 @@ fn a_left_out_declaration_leaves_its_language_identity_coverage_incomplete() {
             .expect("coverage")
     );
 
-    let name = "n".repeat(rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX + 1);
+    let name = "n".repeat(8_192 + 1);
     fs::write(
         root.path().join("lib.rs"),
         format!("pub fn {name}() {{}}\npub fn finish() {{}}\n"),
@@ -396,7 +381,8 @@ fn a_left_out_declaration_leaves_its_language_identity_coverage_incomplete() {
     let file = left_out
         .file(&rift_core::ProjectPath::new("lib.rs").expect("path"))
         .expect("indexed source");
-    assert_eq!(file.syntax().left_out_symbols().len(), 1);
+    assert_eq!(file.syntax().symbols().len(), 2);
+    assert_eq!(file.syntax().left_out_symbols().len(), 0);
     assert!(
         left_out
             .warnings()
@@ -406,7 +392,7 @@ fn a_left_out_declaration_leaves_its_language_identity_coverage_incomplete() {
         left_out.warnings()
     );
     assert!(
-        !left_out
+        left_out
             .identity_coverage_complete(&rust)
             .expect("coverage")
     );

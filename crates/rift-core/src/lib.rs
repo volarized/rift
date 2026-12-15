@@ -3,8 +3,7 @@
 pub mod acceptance;
 mod capture;
 mod configuration;
-mod digest;
-mod file_identity;
+mod file_key;
 mod identity;
 mod limits;
 mod name;
@@ -21,7 +20,7 @@ pub use configuration::{
     LanguageFileSelection, LanguageFileSelections, SourceVisibility, TextFileInclusion,
     configuration_violation_error, is_absolute_program,
 };
-pub use digest::FileDigest;
+pub use file_key::{FileKey, FileState};
 pub use identity::{
     CompositionId, CompositionRevision, IndexRevision, ProviderId, ProviderRevision,
     ProviderSymbolId, SourceResolverId, SourceRevision, SourceUnitId, TreeRevision, WorkspaceId,
@@ -41,10 +40,10 @@ pub use semantic::{
     CONTRIBUTION_NAMESPACES_MAX, Contribution, ContributionBuilder, ContributionEdge,
     ContributionKey, ContributionOrigin, ContributionReference, ContributionViolation,
     DeclarationBinding, Documentation, DocumentationFormat, EdgeKind, EquivalenceEvidence,
-    ExactKind, ExtensionKey, ExtensionValue, Extensions, Language, PROVIDER_SYMBOL_ID_BYTES_MAX,
-    PackageIdentity, PortableSymbolFacts, ReferenceRole, SemanticReference, Signature,
-    SourceApplicability, SourceKind, SourceLocation, SourceRange, SymbolKind, SymbolRecord,
-    SymbolResolution, TypeBinding, fact_indices, is_portable_name,
+    ExactKind, ExtensionKey, ExtensionValue, Extensions, Language, PackageIdentity,
+    PortableSymbolFacts, ReferenceRole, SemanticReference, Signature, SourceApplicability,
+    SourceKind, SourceLocation, SourceRange, SymbolKind, SymbolRecord, SymbolResolution,
+    TypeBinding, fact_indices, is_portable_name,
 };
 pub use write_turn::write_turn;
 

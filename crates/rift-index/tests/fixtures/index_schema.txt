@@ -21,7 +21,7 @@ sql: CREATE INDEX documentation_references_target ON documentation_references(ta
 type: table
 name: documentation_sources
 tbl_name: documentation_sources
-sql: CREATE TABLE documentation_sources(identity TEXT PRIMARY KEY NOT NULL, digest BLOB NOT NULL, payload TEXT NOT NULL) STRICT
+sql: CREATE TABLE documentation_sources(identity TEXT PRIMARY KEY NOT NULL, input_key TEXT, payload TEXT NOT NULL) STRICT
 
 type: table
 name: lexical_documents
@@ -31,7 +31,6 @@ sql: CREATE TABLE lexical_documents(
         identity TEXT NOT NULL UNIQUE,
         path TEXT NOT NULL,
         kind TEXT NOT NULL,
-        digest TEXT NOT NULL,
         byte_length INTEGER NOT NULL,
         byte_offset INTEGER,
         name TEXT,
@@ -105,7 +104,7 @@ sql: CREATE VIRTUAL TABLE lexical_documents_vocabulary USING fts5vocab('lexical_
 type: table
 name: lexical_files
 tbl_name: lexical_files
-sql: CREATE TABLE lexical_files(path TEXT PRIMARY KEY NOT NULL, digest BLOB NOT NULL) STRICT
+sql: CREATE TABLE lexical_files(path TEXT PRIMARY KEY NOT NULL, file_key BLOB NOT NULL) STRICT
 
 type: table
 name: lexical_index_state

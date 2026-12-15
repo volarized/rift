@@ -8,7 +8,6 @@ use rift_ranking::{
 };
 use rift_server::SearchCandidateInputs;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 pub(crate) const CANDIDATE_BYTES_MAX: usize = 16 * 1024 * 1024;
 
@@ -200,9 +199,9 @@ fn captured_identity(
         _ => serde_json::json!([super::ranking_identity(hit)?.as_str()]),
     };
     let key = (&pool.backend, &pool.root, &pool.view, object);
-    let encoded = crate::proxy::encode_bounded(&key, CANDIDATE_BYTES_MAX)
+    let encoded = serde_json::to_string(&key)
         .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-    DocumentIdentity::new(data_encoding::HEXLOWER.encode(&Sha256::digest(encoded)))
+    Ok(DocumentIdentity::new("candidate")?.scoped(&[&encoded]))
 }
 
 #[cfg(test)]
@@ -232,8 +231,12 @@ mod tests {
                 .then_some(rift_protocol::identity::SymbolNamespace::Local),
             root: format!("/workspace/{backend}"),
             view: CapturedView {
-                id: CapturedViewId::parse(&if backend == "local" { "1" } else { "2" }.repeat(64))
-                    .expect("view"),
+                id: CapturedViewId::parse(if backend == "local" {
+                    "local.1"
+                } else {
+                    "remote.2"
+                })
+                .expect("view"),
                 expires_at: "2026-10-11T01:00:00Z".to_owned(),
             },
             revision: None,
@@ -285,6 +288,25 @@ mod tests {
             .expect("raw facts");
         assert_eq!(result.results.len(), 2);
         assert!(result.results.iter().all(|hit| matches!(&hit.hit, rift_protocol::read::SearchHitTarget::Symbol { symbol } if symbol.fqdn.is_none())));
+    }
+
+    #[test]
+    fn captured_identity_keeps_the_same_structural_fact_across_excerpt_changes() {
+        let original = pool("local", 20, None);
+        let mut edited = original.clone();
+        edited.inputs.precise[0].order[0].hit.source = Some("a different excerpt".to_owned());
+        let identity = |pool: &SearchCandidatePool| {
+            super::captured_identity(pool, &pool.inputs.precise[0].order[0].hit)
+                .expect("structural key")
+        };
+        assert_eq!(identity(&original), identity(&edited));
+        edited.inputs.precise[0].order[0]
+            .hit
+            .range
+            .as_mut()
+            .expect("range")
+            .end += 1;
+        assert_ne!(identity(&original), identity(&edited));
     }
 
     #[test]

@@ -1662,6 +1662,10 @@ fn test_edge_python_imports_keep_relative_bindings_and_reject_dotted_module_shad
 }
 
 fn syntax(path: &str, text: &str) -> SyntaxDocument {
+    syntax_with_key(path, text, &crate::test_capture::digest(text))
+}
+
+fn syntax_with_key(path: &str, text: &str, key: &rift_core::FileKey) -> SyntaxDocument {
     let path = ProjectPath::new(path).expect("fixture path");
     let extension = path.as_str().rsplit_once('.').expect("fixture extension").1;
     let provider = registry::provider_for_extension(extension).expect("fixture provider");
@@ -1670,7 +1674,7 @@ fn syntax(path: &str, text: &str) -> SyntaxDocument {
             SyntaxSource {
                 path: &path,
                 text,
-                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                identity: Some(key),
             },
             SyntaxLimits::default(),
         )
@@ -1718,10 +1722,23 @@ type ParsedSource = (
 );
 
 fn parse_sources(sources: &[(&str, &str)]) -> Vec<ParsedSource> {
+    let keys = sources
+        .iter()
+        .map(|(_, text)| crate::test_capture::static_digest(text))
+        .collect::<Vec<_>>();
+    parse_sources_with_keys(sources, &keys)
+}
+
+fn parse_sources_with_keys(
+    sources: &[(&str, &str)],
+    keys: &[rift_core::FileKey],
+) -> Vec<ParsedSource> {
+    assert_eq!(sources.len(), keys.len(), "every capture has a key");
     sources
         .iter()
-        .map(|(path, text)| {
-            let document = syntax(path, text);
+        .zip(keys)
+        .map(|((path, text), key)| {
+            let document = syntax_with_key(path, text, key);
             (
                 document.path().clone(),
                 document.into_facts(),
@@ -1759,7 +1776,7 @@ fn selected_sources<'source>(
                 path,
                 source,
                 syntax: facts,
-                identity: rift_core::FileDigest::of(source.as_bytes()),
+                identity: facts.source_identity().expect("fixture identity").clone(),
             }
         })
         .collect()
@@ -1789,7 +1806,9 @@ fn resolution_with_contents(
     let selected = selected_sources(parsed, sources, contents);
     let package_sources = selected
         .iter()
-        .map(|source| captured_source(source.path, source.source))
+        .map(|source| {
+            crate::PackageSource::new(source.path, source.source).with_identity(&source.identity)
+        })
         .collect::<Vec<_>>();
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
@@ -1851,12 +1870,12 @@ fn resolution_with_contents(
                 source: source.source,
                 facts: source.syntax,
                 captured: None,
-                replay_identity: crate::source::tests::capture_identity(text, source.source),
                 replay_facts: Some(facts),
                 replay_content: contents.get(index).copied().unwrap_or(Some(text)),
                 replay_placement: None,
                 placement: &placed.placement,
-                identity: source.identity,
+                capture_identity: None,
+                identity: source.identity.clone(),
             },
         )
         .collect::<Vec<_>>();
@@ -1986,19 +2005,18 @@ fn source_of<'source>(occurrence: &StaticOccurrence, source: &'source str) -> &'
 fn javascript_calls_follow_local_import_aliases_and_keep_each_occurrence() {
     let source = "import { launch as run } from './barrel.mjs';\n\
                   function caller() { run(); run(); { const run = 0; run(); } }";
-    let result = resolution(
-        "javascript",
-        &[
-            ("app/main.mjs", source),
-            (
-                "app/barrel.mjs",
-                "export { start as launch } from '../lib/jobs.mjs';",
-            ),
-            ("app/decoy.mjs", "export function launch() {}"),
-            ("lib/jobs.mjs", "export function start() {}"),
-        ],
-        &[],
-    );
+    let sources = [
+        ("app/main.mjs", source),
+        (
+            "app/barrel.mjs",
+            "export { start as launch } from '../lib/jobs.mjs';",
+        ),
+        ("app/decoy.mjs", "export function launch() {}"),
+        ("lib/jobs.mjs", "export function start() {}"),
+    ];
+    let parsed = parse_sources(&sources);
+    let fixture_file_key_1 = parsed[0].1.source_identity().expect("captured file");
+    let result = resolution_from_parsed("javascript", &sources, &[], &parsed, &resolve_unshared);
     assert_eq!(result.analyzed_sources, 4);
     assert_eq!(result.unavailable_sources, 0);
     assert_eq!(result.unresolved_sites, 1);
@@ -2009,7 +2027,7 @@ fn javascript_calls_follow_local_import_aliases_and_keep_each_occurrence() {
     for call in calls {
         assert_eq!(source_of(call, source), "run()");
         assert_eq!(target(call), "rift://symbol/javascript/lib/jobs#start");
-        assert_eq!(target(call), "rift://symbol/javascript/lib/jobs#start");
+        assert_eq!(call.source_identity, fixture_file_key_1.clone());
     }
     assert!(result.occurrences.iter().any(|occurrence| {
         occurrence.role == ReferenceRole::Import && source_of(occurrence, source) == "run"
@@ -2473,11 +2491,15 @@ fn javascript_dynamic_imports_require_logical_module_identity() {
                 let unplaced = DocumentPlacement::project_path(documents[2].path)
                     .expect("physical placement without a logical identity");
                 let documents = [
-                    StaticSource { ..documents[0] },
-                    StaticSource { ..documents[1] },
+                    StaticSource {
+                        ..documents[0].clone()
+                    },
+                    StaticSource {
+                        ..documents[1].clone()
+                    },
                     StaticSource {
                         placement: &unplaced,
-                        ..documents[2]
+                        ..documents[2].clone()
                     },
                 ];
                 resolve_unshared(graph, &documents, namespace)
@@ -3500,7 +3522,7 @@ fn captured_rust_replay_keeps_the_namespace_and_configuration_current() {
         .expect("retained Rust context")
         .encode_path(main, None)
         .expect("portable Rust row");
-    check_rust_replay_artifacts(&[BASE[0], BASE[1], AFTER], ON, OFF, main, &cached);
+    check_rust_replay_artifacts(&[BASE[0], BASE[1], AFTER], ON, OFF, main, &cached, &rust);
 }
 
 fn check_rust_replay_artifacts(
@@ -3509,8 +3531,14 @@ fn check_rust_replay_artifacts(
     disabled: (&str, &'static str),
     main: &ProjectPath,
     cached: &crate::StaticReplayArtifact,
+    held: &[ParsedSource],
 ) {
-    let parsed = parse_sources(sources);
+    let keys = held
+        .iter()
+        .map(|(_, facts, _)| facts.source_identity().expect("captured file").clone())
+        .collect::<Vec<_>>();
+    let mut parsed = parse_sources_with_keys(&sources[..held.len()], &keys);
+    parsed.extend(parse_sources(&sources[held.len()..]));
     for (manifest, expected) in [(enabled, 1), (disabled, 0)] {
         let mut restored = resolution_from_parsed(
             "rust",
@@ -3709,10 +3737,10 @@ fn rust_module_emissions_recheck_placement_with_the_same_physical_syntax() {
                 .expect("new module"),
             ));
             let sources = [
-                StaticSource { ..docs[0] },
+                StaticSource { ..docs[0].clone() },
                 StaticSource {
                     placement: &child,
-                    ..docs[1]
+                    ..docs[1].clone()
                 },
             ];
             let mut current =
@@ -3845,7 +3873,7 @@ fn captured_rust_returns_rebind_current_factory_owner_and_preserve_work() {
 }
 
 #[test]
-fn captured_static_replay_compares_source_contents_as_well_as_syntax() {
+fn captured_static_replay_follows_changed_file_identity_and_syntax() {
     const BEFORE: [(&str, &str); 1] = [(
         "main.ts",
         "function leaf() {} export function run() { leaf(); }",
@@ -3902,7 +3930,6 @@ fn captured_declaration_and_scope_tables_follow_their_syntax() {
 #[test]
 fn captured_static_replay_restores_checked_rows_after_restart() {
     use std::collections::BTreeMap;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const BASE: [(&str, &str); 2] = [
@@ -3932,36 +3959,7 @@ fn captured_static_replay_restores_checked_rows_after_restart() {
                    parsed: &[ParsedSource],
                    previous: Option<&super::StaticReplay>,
                    artifacts: &BTreeMap<_, crate::StaticReplayArtifact>| {
-        let mut restored = resolution_from_parsed(
-            "typescript",
-            sources,
-            &[],
-            parsed,
-            &|graph, documents, namespace| {
-                let answer = super::resolve_reusing_with_artifacts(
-                    graph,
-                    documents,
-                    &[],
-                    namespace,
-                    previous,
-                    &|path, context| {
-                        lookups.fetch_add(1, Ordering::Relaxed);
-                        artifacts
-                            .get(path)
-                            .filter(|row| row.context.as_ref() == context.as_ref())
-                            .map(|row| Arc::clone(&row.bytes))
-                    },
-                );
-                if previous.is_none() {
-                    assert_call_shares_current_identity(&answer, graph, "other.ts");
-                }
-                answer
-            },
-        );
-        let cold = resolution_from_parsed("typescript", sources, &[], parsed, &resolve_unshared);
-        let replay = restored.replay.take().expect("new replay");
-        assert_eq!(format!("{restored:?}"), format!("{cold:?}"));
-        (restored, replay)
+        resolve_artifact_fixture(sources, parsed, previous, artifacts, &lookups)
     };
 
     let (_, warmed) = resolve(&BASE, &parsed, Some(replay.as_ref()), &artifacts);
@@ -3970,8 +3968,12 @@ fn captured_static_replay_restores_checked_rows_after_restart() {
     assert_eq!(lookups.load(Ordering::Relaxed), 0);
 
     drop(replay);
+    let keys = parsed
+        .iter()
+        .map(|(_, facts, _)| facts.source_identity().expect("captured file").clone())
+        .collect::<Vec<_>>();
     drop(parsed);
-    let parsed = parse_sources(&BASE);
+    let parsed = parse_sources_with_keys(&BASE, &keys);
     let (restored_view, cold_start) = resolve(&BASE, &parsed, None, &artifacts);
     assert_eq!(cold_start.restored, BASE.len());
     assert!(cold_start.references_probe_target("other.ts"));
@@ -3979,7 +3981,14 @@ fn captured_static_replay_restores_checked_rows_after_restart() {
     assert!(cold_start.encode_path(&parsed[1].0, None).is_none());
 
     let with_leaf = [BASE[0], BASE[1], LEAF];
-    let (current, replay) = resolve(&with_leaf, &parse_sources(&with_leaf), None, &artifacts);
+    let mut added_keys = keys.clone();
+    added_keys.push(crate::test_capture::digest(LEAF.1));
+    let (current, replay) = resolve(
+        &with_leaf,
+        &parse_sources_with_keys(&with_leaf, &added_keys),
+        None,
+        &artifacts,
+    );
     assert_eq!(replay.restored, 1, "the negative module lookup changed");
     assert_eq!(calls(&current, BASE[0].0).count(), 1);
 
@@ -3995,7 +4004,7 @@ fn captured_static_replay_restores_checked_rows_after_restart() {
         },
     );
     let (_, replay) = resolve(&BASE, &parsed, None, &artifacts);
-    assert_eq!(replay.restored, 1, "checksum refuses the changed row");
+    assert_eq!(replay.restored, 1, "invalid JSON refuses the changed row");
 
     let wrong_file = artifacts[&parsed[1].0].clone();
     artifacts.insert(main.clone(), wrong_file);
@@ -4004,6 +4013,46 @@ fn captured_static_replay_restores_checked_rows_after_restart() {
         replay.restored, 1,
         "a valid row cannot move to a different file"
     );
+}
+
+fn resolve_artifact_fixture(
+    sources: &[(&str, &str)],
+    parsed: &[ParsedSource],
+    previous: Option<&super::StaticReplay>,
+    artifacts: &std::collections::BTreeMap<ProjectPath, crate::StaticReplayArtifact>,
+    lookups: &std::sync::atomic::AtomicUsize,
+) -> (StaticResolution, std::sync::Arc<super::StaticReplay>) {
+    use std::sync::{Arc, atomic::Ordering};
+    let mut restored = resolution_from_parsed(
+        "typescript",
+        sources,
+        &[],
+        parsed,
+        &|graph, documents, namespace| {
+            let answer = super::resolve_reusing_with_artifacts(
+                graph,
+                documents,
+                &[],
+                namespace,
+                previous,
+                &|path, context| {
+                    lookups.fetch_add(1, Ordering::Relaxed);
+                    artifacts
+                        .get(path)
+                        .filter(|row| row.context.as_ref() == context.as_ref())
+                        .map(|row| Arc::clone(&row.bytes))
+                },
+            );
+            if previous.is_none() {
+                assert_call_shares_current_identity(&answer, graph, "other.ts");
+            }
+            answer
+        },
+    );
+    let cold = resolution_from_parsed("typescript", sources, &[], parsed, &resolve_unshared);
+    let replay = restored.replay.take().expect("new replay");
+    assert_eq!(format!("{restored:?}"), format!("{cold:?}"));
+    (restored, replay)
 }
 
 fn assert_call_shares_current_identity(
@@ -5139,12 +5188,14 @@ fn python_reexport_aliases(sources: &[(&str, &str)]) -> Vec<(String, String)> {
             path,
             source,
             syntax: facts,
-            identity: rift_core::FileDigest::of(source.as_bytes()),
+            identity: facts.source_identity().expect("captured file").clone(),
         })
         .collect::<Vec<_>>();
     let package_sources = selected
         .iter()
-        .map(|source| captured_source(source.path, source.source))
+        .map(|source| {
+            crate::PackageSource::new(source.path, source.source).with_identity(&source.identity)
+        })
         .collect::<Vec<_>>();
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
@@ -6478,7 +6529,6 @@ fn captured_ordinals_preserve_overloads_appended_aliases_and_negative_probes() {
     use super::{CapturedRows, ProjectSymbolOrdinals};
     use rift_protocol::identity::SymbolAddress;
     use std::collections::BTreeMap;
-
     let mut text = concat!(
         "export declare function run(arg: string): string;\n",
         "export declare function run(arg: number): number;\n",
@@ -6564,11 +6614,11 @@ fn captured_ordinals_preserve_overloads_appended_aliases_and_negative_probes() {
         facts: &facts,
         captured: Some(exact),
         placement: &placement,
-        replay_identity: None,
         replay_facts: Some(&facts),
         replay_content: None,
         replay_placement: None,
-        identity: rift_core::FileDigest::of(text.as_bytes()),
+        capture_identity: None,
+        identity: facts.source_identity().expect("captured file").clone(),
     };
     assert_captured_ordinals(&source, &accepted, &fork, count);
     assert_captured_probes(&source, &accepted, &fork);

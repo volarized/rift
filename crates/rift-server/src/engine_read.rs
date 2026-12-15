@@ -2201,7 +2201,11 @@ pub fn captured_graph_references(
         let binding = usage.binding;
         let range = usage.range;
         let path = ProjectPath::new(binding.unit().key().as_str())?;
-        let Some(file) = reads.index().file(&path) else {
+        let Some(file) = reads
+            .index()
+            .file(&path)
+            .filter(|file| file.file_key() == &usage.file_key)
+        else {
             complete = false;
             continue;
         };

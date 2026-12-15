@@ -381,12 +381,18 @@ mod tests {
     }
 
     fn analyze(text: &str) -> SyntaxDocument {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::analyze").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         MarkdownSyntaxProvider::default()
             .analyze(
                 SyntaxSource {
                     path: &path(),
                     text,
-                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -837,12 +843,22 @@ mod tests {
 
     #[test]
     fn test_provider_enforces_source_syntax_element_and_depth_limits() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_provider_enforces_source_syntax_element_and_depth_limits"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let bounded = |limits: SyntaxLimits, text: &str| {
             MarkdownSyntaxProvider::default().analyze(
                 SyntaxSource {
                     path: &path(),
                     text,
-                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 limits,
             )

@@ -4,10 +4,20 @@ use rusqlite::{CachedStatement, Connection, OptionalExtension as _, TransactionB
 
 /// SQL templates mark every history table, index and FTS identifier with `@`.
 /// Only SQLite's integer registry key contributes to an identifier. Revisions remain bound values.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Namespace(Option<i64>);
 
 impl Namespace {
+    pub(crate) const fn id(self) -> Option<i64> {
+        self.0
+    }
+
+    pub(crate) fn all(db: &Connection) -> rusqlite::Result<Vec<(Self, String)>> {
+        db.prepare("SELECT id, revision FROM history_scopes ORDER BY id")?
+            .query_map([], |row| Ok((Self(Some(row.get(0)?)), row.get(1)?)))?
+            .collect()
+    }
+
     pub(crate) fn sql(self, sql: &str) -> String {
         match self.0 {
             Some(id) => sql.replace('@', &format!("history_{id}_")),
@@ -97,9 +107,15 @@ impl Namespace {
         tx.commit()
     }
 
-    pub(crate) fn drop_released(db: &mut Connection, revision: &str) -> rusqlite::Result<()> {
+    pub(crate) fn drop_released(
+        db: &mut Connection,
+        revision: &str,
+        expected: Self,
+    ) -> rusqlite::Result<()> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(scope) = Self::find(&tx, revision)? {
+        if let Some(scope) = Self::find(&tx, revision)?
+            && scope == expected
+        {
             tx.execute_batch(&scope.sql(
                 "DROP TABLE @commit_text; DROP TABLE @contribution_changes; DROP TABLE @changed_paths; DROP TABLE @commits;",
             ))?;

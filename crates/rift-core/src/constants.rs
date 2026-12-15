@@ -69,10 +69,6 @@ pub const SEARCH_RESULTS_DEFAULT: usize = 20;
 pub const FORCE_INCLUDE_FILES_MAX: usize = 256;
 /// Hexadecimal characters in one SHA-256 digest.
 pub const SHA256_HEX_LENGTH: usize = 64;
-/// Hexadecimal characters kept from a SHA-256 digest on the wire. Full-length
-/// hashing stays internal to identity computation; a wire `Digest` truncates
-/// to this width at the boundary.
-pub const DIGEST_WIRE_CHARS: usize = 8;
 /// GitHub API endpoint naming the latest official Rift release.
 pub const RELEASE_API_URL: &str = "https://api.github.com/repos/volarized/rift/releases/latest";
 /// Download service redirecting official Rift release assets to GitHub.

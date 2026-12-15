@@ -206,7 +206,6 @@ fn proxy_with_api(root: &Path, registered_root: &Path) -> TestResult<RiftProxy> 
     let registrations = Registrations::accept(root, &saved, &[], None)?;
     let identity = ProductIdentity {
         version: "0.0.11+b006b8433ba06679f06a3c7f0743d65634d32c34".to_owned(),
-        schema_digest: "c".repeat(64),
     };
     Ok(RiftProxy::with_configuration(
         root,
@@ -439,7 +438,7 @@ fn retained_answer(serial: u64, bytes: usize) -> super::RetainedAnswer {
     let mut key = [0; 32];
     key[..8].copy_from_slice(&serial.to_le_bytes());
     super::RetainedAnswer {
-        key,
+        key: key.to_vec(),
         view: rift_protocol::symbol_read::CapturedView {
             id: rift_protocol::symbol_read::CapturedViewId::parse(&format!("proxy.answer{serial}"))
                 .expect("view"),
@@ -481,17 +480,17 @@ fn query_retention_accepts_more_than_the_default_count() {
 #[test]
 fn query_retention_uses_configured_bytes_and_preserves_views_on_refusal() {
     let store = super::QueryRoutes::default();
-    let limits = rift_server::RetainedViewLimits::new(256, 8);
+    let limits = rift_server::RetainedViewLimits::new(256, 72);
     let now = std::time::SystemTime::UNIX_EPOCH;
     store.retain(retained_answer(0, 4), limits, now);
     store.retain(retained_answer(1, 4), limits, now);
     assert!(store.retained(&retained_answer(0, 4).key, now).is_some());
     store.retain(retained_answer(2, 4), limits, now);
     assert!(store.retained(&retained_answer(1, 4).key, now).is_none());
-    store.retain(retained_answer(3, 9), limits, now);
+    store.retain(retained_answer(3, 73), limits, now);
     assert!(store.retained(&retained_answer(0, 4).key, now).is_some());
     assert!(store.retained(&retained_answer(2, 4).key, now).is_some());
-    assert!(store.retained(&retained_answer(3, 9).key, now).is_none());
+    assert!(store.retained(&retained_answer(3, 73).key, now).is_none());
 }
 
 #[test]

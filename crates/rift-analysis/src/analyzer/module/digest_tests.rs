@@ -4,7 +4,13 @@ use rift_core::{ContributionOrigin, ProjectPath, SourcePath, SourceResolverId, S
 use rift_protocol::read::{SourceKind, SourceLocation};
 use rift_syntax::{PythonSyntaxProvider, SyntaxProvider, SyntaxSource};
 
-fn anchors(text: &str, parsed: &str, captured: bool) -> BTreeMap<String, SymbolAddress> {
+fn anchors(
+    text: &'static str,
+    parsed: &'static str,
+    captured: bool,
+) -> BTreeMap<String, SymbolAddress> {
+    let fixture_file_key_1 = crate::test_capture::static_digest(text);
+    let fixture_file_key_2 = crate::test_capture::static_digest(parsed);
     let path = ProjectPath::new("main.py").expect("selected source");
     let original =
         SourcePath::new("typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/main.pyi")
@@ -16,8 +22,7 @@ fn anchors(text: &str, parsed: &str, captured: bool) -> BTreeMap<String, SymbolA
     .expect("captured unit");
     let origin = ContributionOrigin::new(Some(SourceLocation::External {}), SourceKind::Authored)
         .expect("captured origin");
-    let source =
-        PackageSource::new(&path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()));
+    let source = PackageSource::new(&path, text).with_identity(&fixture_file_key_1);
     let source = if captured {
         source
             .with_captured_source_unit(&unit, &origin, &original)
@@ -39,7 +44,7 @@ fn anchors(text: &str, parsed: &str, captured: bool) -> BTreeMap<String, SymbolA
             SyntaxSource {
                 path: &path,
                 text: parsed,
-                identity: Some(rift_core::FileDigest::of(parsed.as_bytes())),
+                identity: Some(&fixture_file_key_2),
             },
             limits,
         )

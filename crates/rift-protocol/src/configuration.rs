@@ -1651,13 +1651,6 @@ pub const LEXICAL_CONTENT_BYTES_DEFAULT: u64 = 16 << 20;
 pub const LEXICAL_CONTENT_BYTES_MIN: u64 = 1 << 10;
 /// Bytes one lexical document content field holds, at most.
 pub const LEXICAL_CONTENT_BYTES_MAX: u64 = 1 << 30;
-/// Encoded documentation metadata bytes one lexical commit stores, by default.
-pub const LEXICAL_DOCUMENTATION_BYTES_DEFAULT: u64 = 256 << 20;
-/// Encoded documentation metadata bytes one lexical commit stores, at least.
-pub const LEXICAL_DOCUMENTATION_BYTES_MIN: u64 = 1 << 10;
-/// Encoded documentation metadata bytes one lexical commit stores, at most.
-pub const LEXICAL_DOCUMENTATION_BYTES_MAX: u64 = 4 << 30;
-
 /// The `[search.lexical]` table: transaction sizes and database memory mapping.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1666,9 +1659,6 @@ pub struct LexicalSearchConfiguration {
     /// Most bytes one lexical document content field holds, 1kb to 1gb.
     /// A document past this bound refuses the lexical write.
     pub max_content: ByteSize,
-    /// Most encoded documentation metadata one commit stores, 1kb to 4gb.
-    /// A larger collection commits lexical documents without the metadata.
-    pub max_documentation: ByteSize,
     /// Most units one lexical transaction writes, 100 to 1000000. A write
     /// larger than this commits in several transactions, and the tree it
     /// answers for is stamped by the last. One file's units always share a
@@ -1691,7 +1681,6 @@ impl Default for LexicalSearchConfiguration {
     fn default() -> Self {
         Self {
             max_content: ByteSize::from_bytes(LEXICAL_CONTENT_BYTES_DEFAULT),
-            max_documentation: ByteSize::from_bytes(LEXICAL_DOCUMENTATION_BYTES_DEFAULT),
             transaction_units: LEXICAL_TRANSACTION_UNITS_DEFAULT,
             transaction_size: ByteSize::from_bytes(LEXICAL_TRANSACTION_BYTES_DEFAULT),
             mmap_size: ByteSize::from_bytes(LEXICAL_MMAP_BYTES_DEFAULT),
@@ -1708,12 +1697,6 @@ impl LexicalSearchConfiguration {
                 self.max_content.bytes(),
                 LEXICAL_CONTENT_BYTES_MIN,
                 LEXICAL_CONTENT_BYTES_MAX,
-            ),
-            (
-                "search.lexical.max_documentation",
-                self.max_documentation.bytes(),
-                LEXICAL_DOCUMENTATION_BYTES_MIN,
-                LEXICAL_DOCUMENTATION_BYTES_MAX,
             ),
             (
                 "search.lexical.transaction_units",

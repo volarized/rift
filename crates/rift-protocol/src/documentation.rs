@@ -6,21 +6,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::configuration::{ConfigurationViolation, first_out_of_range};
 use crate::read::{
-    Digest, Language, PathPattern, ProjectPath, SourceAddress, SymbolAddress, SymbolOrigin,
-    TextRange,
+    DerivationRevision, Language, PathPattern, ProjectPath, SourceAddress, SymbolAddress,
+    SymbolOrigin, TextRange,
 };
 use crate::source::pattern_list_violation;
 
-/// Full lowercase SHA-256 digest for documentation content and identity.
+/// Structural address of a documentation block or reference.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 #[schemars(transparent)]
-pub struct DocumentationDigest(
-    #[schemars(length(min = 64, max = 64))]
-    #[schemars(example = &"3f9a1c2e7b4d6a09876543210fedcba9876543210fedcba9876543210fedcba")]
-    #[schemars(regex(pattern = r"^[0-9a-f]{64}$"))]
-    pub String,
-);
+pub struct DocumentationRecordKey(#[schemars(length(min = 1), regex(pattern = r"^\["))] pub String);
 
 /// Bytes an authored notebook cell identifier may carry.
 pub const NOTEBOOK_CELL_ID_BYTES_MAX: u32 = 64;
@@ -132,19 +127,17 @@ pub struct DocumentationLicense {
     /// Collection does not infer a license from source text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expression: Option<String>,
-    /// License files whose bytes the adapter verified.
+    /// License files declared by the source adapter.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<DocumentationLicenseFile>,
 }
 
-/// One license file's address and byte digest.
+/// One license file's address.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationLicenseFile {
     /// Path relative to the source's project or package root.
     pub path: ProjectPath,
-    /// Digest of the license file's original bytes.
-    pub digest: DocumentationDigest,
 }
 
 /// Source facts shared by every block belonging to one content owner.
@@ -153,11 +146,6 @@ pub struct DocumentationLicenseFile {
 pub struct DocumentationSource {
     /// Canonical address of the bytes block ranges use.
     pub identity: DocumentationContentIdentity,
-    /// Source revision supplied by the caller.
-    pub revision: DocumentationDigest,
-    /// Identity key of the content owner's bytes: a workspace file's Git blob or stat key,
-    /// or the digest of a notebook cell's exact bytes.
-    pub content_digest: DocumentationDigest,
     /// Ownership and generation facts supplied by the caller.
     pub origin: SymbolOrigin,
     /// Parser selected for these bytes.
@@ -215,12 +203,10 @@ pub struct DocumentationChunk {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationBlock {
-    /// Digest of canonical source identity and structural position.
-    pub identity: DocumentationDigest,
-    /// Source record containing revision, format, origin, and license facts.
+    /// Source, range, kind, and owning declaration of this block.
+    pub identity: DocumentationRecordKey,
+    /// Source record containing format, origin, and license facts.
     pub source: DocumentationContentIdentity,
-    /// Digest of the block's exact bytes.
-    pub content_digest: DocumentationDigest,
     /// Headings owning the block, in increasing depth order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub heading_path: Vec<DocumentationHeading>,
@@ -248,7 +234,7 @@ pub enum DocumentationTarget {
     /// A collected documentation block.
     Block {
         /// Stable block identity.
-        identity: DocumentationDigest,
+        identity: DocumentationRecordKey,
     },
     /// A location inside one content owner.
     Source {
@@ -301,7 +287,7 @@ pub enum DocumentationLinkResolution {
 #[serde(deny_unknown_fields)]
 pub struct DocumentationLink {
     /// Block containing the link.
-    pub block: DocumentationDigest,
+    pub block: DocumentationRecordKey,
     /// Authored destination text.
     pub authored: String,
     /// Destination range in the block's content owner.
@@ -330,10 +316,10 @@ pub enum DocumentationReferenceEvidence {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentationReference {
-    /// Digest of block, target, evidence, spelling, and occurrence ordinal.
-    pub identity: DocumentationDigest,
+    /// Structural key of block, range, target, and evidence.
+    pub identity: DocumentationRecordKey,
     /// Block containing this reference.
-    pub block: DocumentationDigest,
+    pub block: DocumentationRecordKey,
     /// Exact declaration this reference describes.
     pub target: SymbolAddress,
     /// Reference range in its content owner.
@@ -349,7 +335,7 @@ pub struct DocumentationReference {
 #[serde(deny_unknown_fields)]
 pub struct DocumentationReferenceCandidate {
     /// Block containing the candidate.
-    pub block: DocumentationDigest,
+    pub block: DocumentationRecordKey,
     /// Exact source range of the inline code content.
     pub range: TextRange,
     /// Authored declaration spelling.
@@ -435,9 +421,7 @@ pub struct DocumentationWarning {
 #[serde(deny_unknown_fields)]
 pub struct DocumentationIndex {
     /// Revision of extraction, identity, linking, and chunk rules.
-    pub documentation_revision: Digest,
-    /// Digest of sorted source identities, content digests, formats, and origins.
-    pub selection_digest: DocumentationDigest,
+    pub documentation_revision: DerivationRevision,
     /// Source facts in content identity order.
     pub sources: Vec<DocumentationSource>,
     /// Blocks in source, range, kind, and identity order.
@@ -458,10 +442,10 @@ pub struct DocumentationIndex {
 pub struct DocumentationHit {
     /// Exact block metadata, including source identity and range.
     pub block: DocumentationBlock,
-    /// Origin, revision, format, and license of the content owner.
+    /// Origin, format, and license of the content owner.
     pub source: DocumentationSource,
     /// Documentation revision under which this block was published.
-    pub documentation_revision: Digest,
+    pub documentation_revision: DerivationRevision,
 }
 
 /// One exact declaration reference and the documentation containing it.
@@ -482,7 +466,7 @@ pub struct DocumentationReferenceHit {
 #[serde(deny_unknown_fields)]
 pub struct DocumentationContext {
     /// Documentation revision used for the reverse reference lookup.
-    pub documentation_revision: Digest,
+    pub documentation_revision: DerivationRevision,
     /// References ordered by evidence, source, block range, and identity.
     pub references: Vec<DocumentationReferenceHit>,
     /// Source conditions sent to the operator log.
@@ -557,18 +541,18 @@ impl DocumentationConfiguration {
 
 #[cfg(test)]
 mod tests {
-    use super::{DOCUMENTATION_PATTERNS_MAX, DocumentationDigest};
+    use super::{DOCUMENTATION_PATTERNS_MAX, DocumentationRecordKey};
     use crate::configuration::{ConfigurationViolation, WorkspaceConfiguration};
     use crate::read::PathPattern;
 
     #[test]
-    fn documentation_digest_schema_requires_full_sha256() {
-        let schema = serde_json::to_value(schemars::schema_for!(DocumentationDigest))
-            .expect("schema serializes");
-        assert_eq!(schema["type"], "string");
-        assert_eq!(schema["minLength"], 64);
-        assert_eq!(schema["maxLength"], 64);
-        assert_eq!(schema["pattern"], "^[0-9a-f]{64}$");
+    fn documentation_record_keys_carry_structural_addresses() {
+        let key = DocumentationRecordKey("[\"block\",\"README.md\",0,12]".to_owned());
+        let encoded = serde_json::to_string(&key).expect("key encodes");
+        assert_eq!(
+            serde_json::from_str::<DocumentationRecordKey>(&encoded).expect("key decodes"),
+            key
+        );
     }
 
     #[test]
