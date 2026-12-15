@@ -1121,7 +1121,9 @@ class Corpus:
         require(bool(canonical), "symbol pool has no established canonical identities")
         anchor = min(canonical)
         if self.pin.name == "bun":
-            anchor = "rift://symbol/rust/bun_bundler/defines#const_default_define_value/TEST"
+            anchor = (
+                "rift://symbol/rust/bun_bundler/defines#const_default_define_value/TEST"
+            )
             require(
                 anchor in canonical,
                 "Bun lost its established Rust TEST identity",
