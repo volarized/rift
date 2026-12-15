@@ -83,7 +83,12 @@ export const GLOBAL_EXAMPLES: Record<string, ToolExample[]> = {
       label: "Rust struct",
       arguments: {
         fqdn: ITOA_BUFFER,
-        context: { kind: "package", manager: ITOA.manager, registry: ITOA.registry, name: ITOA.name },
+        context: {
+          kind: "package",
+          manager: ITOA.manager,
+          registry: ITOA.registry,
+          name: ITOA.name,
+        },
         revision: ITOA_REVISION,
         include: ["documentation"],
       },
