@@ -12,7 +12,14 @@ fn analyze(filename: &str, text: &str) -> SyntaxDocument {
     let extension = filename.rsplit_once('.').expect("fixture extension").1;
     let provider = registry::provider_for_extension(extension).expect("shipped grammar");
     let document = provider
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("syntax parses within its limits");
     assert!(
         !document.has_errors(),
@@ -156,15 +163,17 @@ fn occurrences(
     text: &str,
     language: JvmLanguage,
     category: JvmOccurrenceKind,
-    maximum: usize,
 ) -> (bool, Vec<&str>) {
     let path = ProjectPath::new("source").expect("fixture path");
     let found = language
         .occurrences(
-            SyntaxSource { path: &path, text },
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
             SyntaxLimits::default(),
             category,
-            maximum,
         )
         .expect("syntax parses within its limits");
     let strings = found
@@ -201,24 +210,23 @@ fun run(last: String) {
 }
 ";
     assert_eq!(
-        occurrences(java, JvmLanguage::Java, JvmOccurrenceKind::Call, 8),
+        occurrences(java, JvmLanguage::Java, JvmOccurrenceKind::Call),
         (true, vec!["super", "of", "String", "size"])
     );
     assert_eq!(
-        occurrences(kotlin, JvmLanguage::Kotlin, JvmOccurrenceKind::Call, 8),
+        occurrences(kotlin, JvmLanguage::Kotlin, JvmOccurrenceKind::Call),
         (true, vec!["items", "joinToString"])
     );
     assert_eq!(
-        occurrences(java, JvmLanguage::Java, JvmOccurrenceKind::Import, 1),
+        occurrences(java, JvmLanguage::Java, JvmOccurrenceKind::Import),
         (true, vec!["List"])
     );
     assert_eq!(
-        occurrences(kotlin, JvmLanguage::Kotlin, JvmOccurrenceKind::Import, 1),
+        occurrences(kotlin, JvmLanguage::Kotlin, JvmOccurrenceKind::Import),
         (true, vec!["listOf"])
     );
-    assert!(!occurrences(java, JvmLanguage::Java, JvmOccurrenceKind::Call, 1).0);
     let (complete, references) =
-        occurrences(kotlin, JvmLanguage::Kotlin, JvmOccurrenceKind::Reference, 8);
+        occurrences(kotlin, JvmLanguage::Kotlin, JvmOccurrenceKind::Reference);
     assert!(complete);
     assert_eq!(references, ["String", "items", "last", "joinToString"]);
 }
@@ -226,7 +234,7 @@ fun run(last: String) {
 #[test]
 fn collection_reports_partial_coverage_for_broken_sources() {
     let java = "class Client { void run() { List.of( } }";
-    let (complete, sites) = occurrences(java, JvmLanguage::Java, JvmOccurrenceKind::Call, 8);
+    let (complete, sites) = occurrences(java, JvmLanguage::Java, JvmOccurrenceKind::Call);
     assert!(!complete);
     assert!(sites.len() <= 1);
 }
@@ -245,7 +253,7 @@ println(greeting.uppercase())
             .any(|symbol| symbol.name == "greeting")
     );
     assert_eq!(
-        occurrences(text, JvmLanguage::Kotlin, JvmOccurrenceKind::Call, 4),
+        occurrences(text, JvmLanguage::Kotlin, JvmOccurrenceKind::Call),
         (true, vec!["println", "uppercase"])
     );
 }
@@ -289,7 +297,7 @@ class Samples {
             Some(expected)
         );
     }
-    let (_, references) = occurrences(text, JvmLanguage::Java, JvmOccurrenceKind::Reference, 128);
+    let (_, references) = occurrences(text, JvmLanguage::Java, JvmOccurrenceKind::Reference);
     assert_eq!(
         references.iter().filter(|&&name| name == "other").count(),
         1
@@ -368,8 +376,7 @@ class Sample {
         let end = usize::try_from(range.end).expect("fixture offset");
         assert_eq!(text.get(start..end), Some(name));
     }
-    let (complete, references) =
-        occurrences(text, JvmLanguage::Java, JvmOccurrenceKind::Reference, 128);
+    let (complete, references) = occurrences(text, JvmLanguage::Java, JvmOccurrenceKind::Reference);
     assert!(complete);
     for name in ["plainArg", "wrappedArg", "item", "opened"] {
         assert_eq!(references.iter().filter(|&&site| site == name).count(), 1);
@@ -441,9 +448,21 @@ class Options {
             .iter()
             .any(|symbol| symbol.qualified_name == "sample.Options.automatic.get")
     );
-    let (_, references) = occurrences(text, JvmLanguage::Kotlin, JvmOccurrenceKind::Reference, 128);
+    let (_, references) = occurrences(text, JvmLanguage::Kotlin, JvmOccurrenceKind::Reference);
     assert_eq!(
         references.iter().filter(|&&name| name == "caught").count(),
         1
     );
+}
+
+#[test]
+fn jvm_collection_retains_every_authored_call() {
+    let text = format!(
+        "class Client {{ void run() {{ {} }} }}",
+        "f();".repeat(20_000)
+    );
+    let (complete, sites) = occurrences(&text, JvmLanguage::Java, JvmOccurrenceKind::Call);
+    assert!(complete);
+    assert_eq!(sites.len(), 20_000);
+    assert!(sites.iter().all(|site| *site == "f"));
 }

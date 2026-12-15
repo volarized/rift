@@ -27,7 +27,6 @@ mod typescript_property_selectors;
 
 use declarations::Declarations;
 use javascript_parameters::{ParameterReads, ScopedParameterReads};
-use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -35,15 +34,15 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "parallel")]
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use rift_core::{
-    ContributionReference, DeclarationBinding, ProjectPath, ProviderId, ProviderSymbolId,
-    ReferenceRole, SourceRange,
+    ContributionReference, DeclarationBinding, FileDigest, ProjectPath, ProviderId,
+    ProviderSymbolId, ReferenceRole, SourceRange,
 };
 use rift_protocol::read::SymbolKind;
 use rift_provider::{NormalizedGraph, NormalizedTarget};
 use rift_syntax::{
     ByteRange, DocumentPlacement, PythonDeletion, RustSymbolKind, SYNTAX_PROVIDER_ID,
-    StaticBinding, StaticBindingKind, StaticCall, StaticFacts, StaticParameter, SyntaxFacts,
-    SyntaxSymbol,
+    ShippedLanguage, StaticBinding, StaticBindingKind, StaticCall, StaticFacts, StaticParameter,
+    SyntaxFacts, SyntaxSymbol,
 };
 
 pub(crate) use captured_rows::{CapturedRows, ProjectSymbolOrdinals};
@@ -68,6 +67,26 @@ pub(crate) struct StaticSource<'source> {
     pub(crate) replay_content: Option<&'source Arc<String>>,
     pub(crate) placement: &'source DocumentPlacement,
     pub(crate) replay_placement: Option<&'source Arc<DocumentPlacement>>,
+    /// Identity key of the file `source` is.
+    pub(crate) identity: rift_core::FileDigest,
+}
+
+impl<'source> StaticSource<'source> {
+    /// The file's source under its identity key.
+    pub(crate) const fn syntax_source(&self) -> rift_syntax::SyntaxSource<'source> {
+        rift_syntax::SyntaxSource {
+            path: self.path,
+            text: self.source,
+            identity: Some(self.identity),
+        }
+    }
+}
+
+impl StaticSource<'_> {
+    /// The shipped language whose resolver semantics this file follows.
+    pub(crate) fn language(&self) -> Option<ShippedLanguage> {
+        ShippedLanguage::of(self.facts.language())
+    }
 }
 
 /// A source occurrence and its established declaration target.
@@ -76,9 +95,10 @@ pub(crate) struct StaticOccurrence {
     pub(crate) binding: DeclarationBinding,
     pub(crate) target: NormalizedTarget,
     pub(crate) target_binding: Option<DeclarationBinding>,
+    pub(crate) source_identity: FileDigest,
     pub(crate) callee_range: ByteRange,
     pub(crate) role: ReferenceRole,
-    pub(crate) edge_from: Option<rift_protocol::identity::SymbolFqdn>,
+    pub(crate) edge_from: Option<rift_protocol::identity::SymbolAddress>,
     pub(crate) edge_kind: Option<rift_protocol::read::EdgeKind>,
 }
 
@@ -87,7 +107,7 @@ pub(crate) struct StaticOccurrence {
 pub(crate) struct StaticResolution {
     pub(crate) occurrences: OccurrenceRows,
     /// Syntactic local candidates proved to be imported constant patterns.
-    pub(crate) rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolFqdn>,
+    pub(crate) rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolAddress>,
     /// First internal and external occurrence from a pass that uses the capacity left by primary edges.
     pub(crate) supplemental_start: Option<(usize, usize)>,
     /// First internal occurrence added after the earlier supplemental passes.
@@ -325,14 +345,9 @@ impl EdgeCallCoverage {
             omitted: BTreeMap::new(),
         };
         if document.facts.has_errors()
-            && matches!(
-                document.facts.shipped_language(),
-                Some(
-                    ShippedLanguage::JavaScript
-                        | ShippedLanguage::TypeScript
-                        | ShippedLanguage::TypeScriptTsx
-                )
-            )
+            && document
+                .language()
+                .is_some_and(ShippedLanguage::is_ecmascript)
         {
             if let Ok(end) = u64::try_from(document.source.len()) {
                 coverage.unresolved.push(ByteRange { start: 0, end });
@@ -840,7 +855,7 @@ impl<'index, 'source> PendingPythonReferences<'index, 'source> {
         } else {
             None
         };
-        let quoted_types = file.document.facts.shipped_language() == Some(ShippedLanguage::Python)
+        let quoted_types = file.language == Some(ShippedLanguage::Python)
             && file.facts.references().iter().any(|reference| {
                 reference.role == ReferenceRole::Type
                     && python_edges::quoted_type_text(file, reference.target).is_some()
@@ -966,12 +981,12 @@ impl Target<'_> {
         Some(self.admitted_identity()?.path().as_components().to_vec())
     }
 
-    fn admitted_identity(self) -> Option<rift_protocol::identity::SymbolFqdn> {
+    fn admitted_identity(self) -> Option<rift_protocol::identity::SymbolAddress> {
         let anchor = self
             .file
             .placement
             .logical_identity_for_symbol(self.symbol)?;
-        rift_protocol::identity::SymbolFqdn::parse(anchor.as_str()).ok()
+        rift_protocol::identity::SymbolAddress::parse(anchor.as_str()).ok()
     }
 }
 
@@ -1053,6 +1068,8 @@ type EcmaScriptParameters<'source> =
 
 struct File<'source> {
     document: &'source StaticSource<'source>,
+    /// The shipped language of `document`, read once for every lookup in the file.
+    language: Option<ShippedLanguage>,
     facts: &'source StaticFacts,
     by_name: Bindings<'source>,
     /// Extern crate aliases are resolved after existing name, call and publication work.
@@ -1265,6 +1282,7 @@ impl<'source> File<'source> {
     ) -> Option<Self> {
         let mut file = Self {
             document,
+            language: document.language(),
             facts,
             by_name: BTreeMap::new(),
             rust_extern_aliases: Vec::new(),
@@ -1337,7 +1355,7 @@ impl<'source> File<'source> {
             conditions: Conditions::default(),
             chain_modules: BTreeMap::new(),
         };
-        if document.facts.shipped_language() == Some(ShippedLanguage::Rust) {
+        if file.language == Some(ShippedLanguage::Rust) {
             file.primary_reference_count = facts.rust_local_reference_start(document.source);
             file.chain_modules = crate::analyzer::module::rust_chain_modules(
                 document.source,
@@ -1363,7 +1381,6 @@ impl<'source> File<'source> {
         Some(file)
     }
 
-    /// Deleted names indexed by function and spelling.
     fn index_python_deletions(&mut self, work: &mut Work) -> Option<()> {
         for deletion in self.facts.python_deletions() {
             work.charge();
@@ -1479,7 +1496,7 @@ impl<'source> File<'source> {
                 ),
             );
         }
-        if self.document.facts.shipped_language() == Some(ShippedLanguage::Python) {
+        if self.language == Some(ShippedLanguage::Python) {
             for call in self.facts.calls() {
                 work.charge();
                 if call.range == call.callee_range {
@@ -1567,9 +1584,7 @@ impl<'source> File<'source> {
         if symbol.is_python_lambda_parameter() {
             self.python_lambda_parameters
                 .insert(name, admitted.then_some(symbol));
-        } else if self.document.facts.shipped_language() == Some(ShippedLanguage::Python)
-            && symbol.is_python_parameter()
-        {
+        } else if self.language == Some(ShippedLanguage::Python) && symbol.is_python_parameter() {
             self.has_python_property_receiver |= admitted && symbol.is_python_property_receiver();
             self.python_parameters
                 .insert(name, admitted.then_some(symbol));
@@ -1743,7 +1758,7 @@ impl<'source> File<'source> {
         let mut ranges = BTreeMap::new();
         let mut package_bindings = Vec::new();
         let mut classes = Vec::new();
-        let python = self.document.facts.shipped_language() == Some(ShippedLanguage::Python);
+        let python = self.language == Some(ShippedLanguage::Python);
         if python
             && self
                 .facts
@@ -1768,7 +1783,7 @@ impl<'source> File<'source> {
             }
             work.charge();
             let candidates = names.entry(symbol.qualified_name.as_str()).or_default();
-            match (self.document.facts.shipped_language(), symbol.kind) {
+            match (self.language, symbol.kind) {
                 (Some(ShippedLanguage::Rust), RustSymbolKind::IMPL) if !candidates.is_empty() => {}
                 (Some(ShippedLanguage::Rust), _)
                     if candidates.first().is_some_and(|&candidate| {
@@ -2100,7 +2115,7 @@ impl<'source> File<'source> {
 
     fn qualified_target(&self, name: &str) -> Option<Target<'source>> {
         let mut candidates = self.named(name);
-        let language = self.document.facts.shipped_language();
+        let language = self.language;
         let symbol = if language == Some(ShippedLanguage::Rust) {
             let mut declarations = candidates
                 .clone()
@@ -2225,7 +2240,7 @@ impl<'source> File<'source> {
         accepts: impl Fn(&StaticBinding) -> bool,
         work: &mut Work,
     ) -> Binding<'source> {
-        let rust = self.document.facts.shipped_language() == Some(ShippedLanguage::Rust);
+        let rust = self.language == Some(ShippedLanguage::Rust);
         let mut best: Option<&StaticBinding> = None;
         let mut ambiguous = false;
         let found = self.innermost_bindings(
@@ -2472,7 +2487,7 @@ impl<'source> Index<'source> {
         let mut has_dataclass_import = false;
         for file in files
             .values()
-            .filter(|file| file.document.facts.shipped_language() == Some(ShippedLanguage::Python))
+            .filter(|file| file.language == Some(ShippedLanguage::Python))
         {
             for binding in file.facts.bindings() {
                 work.charge();
@@ -2773,8 +2788,7 @@ impl<'source> Index<'source> {
                     DeferredReferences::PythonReceivers => &mut python_receiver_sites,
                     DeferredReferences::PythonVariadics => &mut python_variadic_sites,
                     DeferredReferences::EcmaScriptParameters { .. }
-                        if file.document.facts.shipped_language()
-                            == Some(ShippedLanguage::JavaScript) =>
+                        if file.language == Some(ShippedLanguage::JavaScript) =>
                     {
                         &mut javascript_parameter_sites
                     }
@@ -3081,14 +3095,11 @@ impl<'source> Index<'source> {
             }
             work.charge();
             let mut occurrence = self.call_occurrence(file, call, work);
-            if matches!(
-                file.document.facts.shipped_language(),
-                Some(
-                    ShippedLanguage::JavaScript
-                        | ShippedLanguage::TypeScript
-                        | ShippedLanguage::TypeScriptTsx
-                )
-            ) && let Some(occurrence) = &mut occurrence
+            if file
+                .document
+                .language()
+                .is_some_and(ShippedLanguage::is_ecmascript)
+                && let Some(occurrence) = &mut occurrence
             {
                 occurrence.edge_from = self.javascript_call_from(file, call.range, work);
             }
@@ -3109,14 +3120,10 @@ impl<'source> Index<'source> {
             }
             if occurrence.is_none()
                 && call.callee == rift_syntax::StaticCallee::Direct
-                && matches!(
-                    file.document.facts.shipped_language(),
-                    Some(
-                        ShippedLanguage::JavaScript
-                            | ShippedLanguage::TypeScript
-                            | ShippedLanguage::TypeScriptTsx
-                    )
-                )
+                && file
+                    .document
+                    .language()
+                    .is_some_and(ShippedLanguage::is_ecmascript)
             {
                 result
                     .javascript_lexical_alias_candidates
@@ -3190,22 +3197,15 @@ impl<'source> Index<'source> {
             rust_macros,
         } = self.resolve_imports(file, work, result);
         let mut parameter_reads = ParameterReads::default();
-        if matches!(
-            file.document.facts.shipped_language(),
-            Some(
-                ShippedLanguage::JavaScript
-                    | ShippedLanguage::TypeScript
-                    | ShippedLanguage::TypeScriptTsx
-            )
-        ) {
+        if file
+            .document
+            .language()
+            .is_some_and(ShippedLanguage::is_ecmascript)
+        {
             self.javascript_edges(file, work, result, &mut parameter_reads);
         }
-        let deferred = match file.document.facts.shipped_language() {
-            Some(
-                ShippedLanguage::JavaScript
-                | ShippedLanguage::TypeScript
-                | ShippedLanguage::TypeScriptTsx,
-            ) => {
+        let deferred = match file.language {
+            Some(language) if language.is_ecmascript() => {
                 let file_module = self.javascript_has_file_module(file);
                 (file_module
                     || !parameter_reads.functions.is_empty()
@@ -3277,12 +3277,12 @@ impl<'source> Index<'source> {
             if let Some((range, target)) = self.import_target(file, binding, work) {
                 let mut written = None;
                 let occurrence = target.and_then(|target| {
-                    if file.document.facts.shipped_language() == Some(ShippedLanguage::Rust) {
+                    if file.language == Some(ShippedLanguage::Rust) {
                         return self.rust_import_occurrence(file, range, target, work);
                     }
                     let mut occurrence =
                         self.occurrence(file, range, range, ReferenceRole::Import, target)?;
-                    if file.document.facts.shipped_language() == Some(ShippedLanguage::Python) {
+                    if file.language == Some(ShippedLanguage::Python) {
                         occurrence.edge_from =
                             Some(self.python_identity(file, range, file.qualified_target(".")?)?);
                         written = self.python_written_import(file, binding, target, &occurrence);
@@ -3296,14 +3296,11 @@ impl<'source> Index<'source> {
                         {
                             qualifiers.push(qualifier);
                         }
-                    } else if matches!(
-                        file.document.facts.shipped_language(),
-                        Some(
-                            ShippedLanguage::JavaScript
-                                | ShippedLanguage::TypeScript
-                                | ShippedLanguage::TypeScriptTsx
-                        )
-                    ) {
+                    } else if file
+                        .document
+                        .language()
+                        .is_some_and(ShippedLanguage::is_ecmascript)
+                    {
                         occurrence.edge_from = self.javascript_module_from(file, range, work);
                     }
                     Some(occurrence)
@@ -3348,7 +3345,7 @@ impl<'source> Index<'source> {
             ReferenceRole::Call,
             target,
         )?;
-        if file.document.facts.shipped_language() == Some(ShippedLanguage::Python)
+        if file.language == Some(ShippedLanguage::Python)
             && let Some(caller) = file.python_caller(call.range)
         {
             let caller = self.occurrence(
@@ -3372,13 +3369,11 @@ impl<'source> Index<'source> {
         edge: &rift_syntax::HeritageEdge,
         work: &mut Work,
     ) -> Option<StaticOccurrence> {
-        let target = match file.document.facts.shipped_language() {
+        let target = match file.language {
             Some(ShippedLanguage::Python) => self.edge_python_base(file, edge.target, work),
-            Some(
-                ShippedLanguage::JavaScript
-                | ShippedLanguage::TypeScript
-                | ShippedLanguage::TypeScriptTsx,
-            ) => self.javascript_heritage_target(file, edge, work),
+            Some(language) if language.is_ecmascript() => {
+                self.javascript_heritage_target(file, edge, work)
+            }
             _ => self.edge_type_target(file, edge.target, work),
         }?;
         let mut occurrence =
@@ -3397,7 +3392,7 @@ impl<'source> Index<'source> {
         edge: &rift_syntax::HeritageEdge,
         work: &mut Work,
     ) -> Option<NormalizedTarget> {
-        let from = if file.document.facts.shipped_language() == Some(ShippedLanguage::Rust) {
+        let from = if file.language == Some(ShippedLanguage::Rust) {
             self.edge_type_target(file, edge.from, work)?
         } else {
             file.target_at(edge.from)
@@ -3431,17 +3426,19 @@ impl<'source> Index<'source> {
         range: ByteRange,
         callee_range: ByteRange,
         role: ReferenceRole,
-        target: rift_protocol::identity::SymbolFqdn,
+        target: external::ExternalTarget,
     ) -> Option<ExternalOccurrence> {
         file.text(range)?;
         file.text(callee_range)?;
         let range = SourceRange::new(range.start, range.end).ok()?;
-        file.document.facts.source_digest()?;
+        file.document.facts.source_identity()?;
         Some(ExternalOccurrence {
             target_binding: None,
             target_revision: None,
             binding: DeclarationBinding::new(file.document.placement.unit().clone(), range),
-            target,
+            target: target.address,
+            target_owner: target.owner,
+            source_identity: *file.document.facts.source_identity()?,
             callee_range,
             role,
             edge_from: None,
@@ -3497,12 +3494,10 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        match file.document.facts.shipped_language() {
-            Some(
-                ShippedLanguage::JavaScript
-                | ShippedLanguage::TypeScript
-                | ShippedLanguage::TypeScriptTsx,
-            ) => self.edge_javascript_target(file, range, work),
+        match file.language {
+            Some(language) if language.is_ecmascript() => {
+                self.edge_javascript_target(file, range, work)
+            }
             Some(ShippedLanguage::Python) => self.python_type(file, range, work),
             Some(ShippedLanguage::Rust) => self.rust().edge_type_target(file, range, work),
             _ => None,
@@ -3518,12 +3513,8 @@ impl<'source> Index<'source> {
         if file.blocked(call.range.start) {
             return None;
         }
-        match file.document.facts.shipped_language() {
-            Some(
-                ShippedLanguage::JavaScript
-                | ShippedLanguage::TypeScript
-                | ShippedLanguage::TypeScriptTsx,
-            ) => self.javascript_call(file, call, work),
+        match file.language {
+            Some(language) if language.is_ecmascript() => self.javascript_call(file, call, work),
             Some(ShippedLanguage::Rust) => self.rust().call(file, call, work),
             Some(ShippedLanguage::Python) => self.edge_python_call(file, call, work),
             _ => None,
@@ -3570,6 +3561,7 @@ impl<'source> Index<'source> {
             binding: DeclarationBinding::new(file.document.placement.unit().clone(), range),
             target: normalized,
             target_binding: Some(target_binding),
+            source_identity: *file.document.facts.source_identity()?,
             callee_range,
             role,
             edge_from: None,
@@ -3787,18 +3779,12 @@ impl StaticResolution {
 fn admitted_facts<'source>(
     document: &'source StaticSource<'source>,
 ) -> Option<&'source StaticFacts> {
-    if document.facts.source_digest().is_none()
+    if document.facts.source_identity().is_none()
         || (document.facts.has_errors()
             && (document.facts.symbols().is_empty()
-                || !matches!(
-                    document.facts.shipped_language(),
-                    Some(
-                        ShippedLanguage::JavaScript
-                            | ShippedLanguage::TypeScript
-                            | ShippedLanguage::TypeScriptTsx
-                            | ShippedLanguage::Rust
-                    )
-                )))
+                || !document.language().is_some_and(|language| {
+                    language.is_ecmascript() || language == ShippedLanguage::Rust
+                })))
     {
         return None;
     }
@@ -3806,16 +3792,10 @@ fn admitted_facts<'source>(
 }
 
 fn supported_language(facts: &SyntaxFacts) -> bool {
-    matches!(
-        facts.shipped_language(),
-        Some(
-            ShippedLanguage::JavaScript
-                | ShippedLanguage::TypeScript
-                | ShippedLanguage::TypeScriptTsx
-                | ShippedLanguage::Rust
-                | ShippedLanguage::Python
-        )
-    )
+    ShippedLanguage::of(facts.language()).is_some_and(|language| {
+        language.is_ecmascript()
+            || matches!(language, ShippedLanguage::Rust | ShippedLanguage::Python)
+    })
 }
 
 fn source_text(source: &str, range: ByteRange) -> Option<&str> {

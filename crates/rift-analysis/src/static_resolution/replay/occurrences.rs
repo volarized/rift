@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use get_size2::{GetSize, GetSizeTracker};
 use rift_core::{
-    ContributionReference, DeclarationBinding, ReferenceRole, SourceRange, SourceUnitId,
+    ContributionReference, DeclarationBinding, FileDigest, ReferenceRole, SourceRange, SourceUnitId,
 };
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::EdgeKind;
 use rift_provider::NormalizedTarget;
 use rift_syntax::ByteRange;
@@ -36,7 +36,7 @@ struct Occurrence {
     target: u32,
     role: ReferenceRole,
     #[serde(with = "super::codec::optional_symbol")]
-    edge_from: Option<SymbolFqdn>,
+    edge_from: Option<SymbolAddress>,
     edge_kind: Option<EdgeKind>,
 }
 
@@ -64,7 +64,7 @@ impl Occurrence {
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum TargetIdentity<'a> {
-    Symbol(&'a SymbolFqdn),
+    Symbol(&'a SymbolAddress),
     Contribution(&'a ContributionReference),
 }
 
@@ -100,6 +100,7 @@ impl Occurrences {
     pub(super) fn capture(
         groups: [&[StaticOccurrence]; 4],
         unit: &SourceUnitId,
+        digest: FileDigest,
         probes: &[Arc<GraphRead>],
     ) -> Option<Self> {
         let mut ordinals = Self::positive_ordinals(probes)?;
@@ -108,7 +109,7 @@ impl Occurrences {
         for (selected, group) in rows.iter_mut().zip(groups) {
             let mut held = Vec::with_capacity(group.len());
             for occurrence in group {
-                if occurrence.binding.unit() != unit {
+                if occurrence.binding.unit() != unit || occurrence.source_identity != digest {
                     return None;
                 }
                 let ordinal = target_index(targets.len())?;
@@ -183,6 +184,7 @@ impl Occurrences {
         &mut self,
         rows: &[StaticOccurrence],
         unit: &SourceUnitId,
+        digest: FileDigest,
         probes: &[Arc<GraphRead>],
     ) -> Option<()> {
         let mut ordinals = Self::positive_ordinals(probes)?;
@@ -194,7 +196,7 @@ impl Occurrences {
         self.rows[0] = rows
             .iter()
             .map(|row| {
-                if row.binding.unit() != unit {
+                if row.binding.unit() != unit || row.source_identity != digest {
                     return None;
                 }
                 let key = TargetKey::new(&row.target, row.target_binding.as_ref());
@@ -207,6 +209,7 @@ impl Occurrences {
     pub(super) fn append(
         &self,
         unit: &SourceUnitId,
+        digest: FileDigest,
         probes: &[Arc<GraphRead>],
         output: [Option<&mut Vec<StaticOccurrence>>; 4],
     ) {
@@ -223,6 +226,7 @@ impl Occurrences {
                     binding: DeclarationBinding::new(unit.clone(), row.source),
                     target: identity.clone(),
                     target_binding: binding.cloned(),
+                    source_identity: digest,
                     callee_range: row.callee,
                     role: row.role,
                     edge_from: row.edge_from.clone(),
@@ -291,7 +295,7 @@ mod tests {
         ContributionReference, DeclarationBinding, ProjectPath, ProviderId, ProviderSymbolId,
         ReferenceRole, SourceRange, SourceUnitId,
     };
-    use rift_protocol::identity::SymbolFqdn;
+    use rift_protocol::identity::SymbolAddress;
     use rift_provider::NormalizedTarget;
     use rift_syntax::ByteRange;
 
@@ -302,10 +306,10 @@ mod tests {
         let path = ProjectPath::new("entry.ts").expect("project path");
         let unit = SourceUnitId::for_project(&path).expect("project unit");
         let source = "abc";
+        let digest = rift_core::FileDigest::of(source.as_bytes());
         let source_range = SourceRange::new(0, 1).expect("source range");
         let identity = NormalizedTarget::Symbol(
-            SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/entry.ts#leaf")
-                .expect("symbol FQDN"),
+            SymbolAddress::parse("rift://symbol/typescript/entry.ts#leaf").expect("symbol FQDN"),
         );
         let binding = DeclarationBinding::new(unit.clone(), source_range);
         let other = DeclarationBinding::new(
@@ -332,13 +336,14 @@ mod tests {
                     binding: DeclarationBinding::new(unit.clone(), source_range),
                     target: identity.clone(),
                     target_binding,
+                    source_identity: digest,
                     callee_range: ByteRange { start: 0, end: 1 },
                     role: ReferenceRole::Call,
                     edge_from: None,
                     edge_kind: None,
                 }
             });
-        let mut rows = Occurrences::capture([&expected, &[], &[], &[]], &unit, &probes)
+        let mut rows = Occurrences::capture([&expected, &[], &[], &[]], &unit, digest, &probes)
             .expect("occurrences with mixed targets");
         assert_eq!(rows.targets.len(), 2);
         assert_eq!(rows.rows[0][0].target, PROBE_TARGET);
@@ -350,7 +355,7 @@ mod tests {
             expected.len() * std::mem::size_of::<super::Occurrence>()
         );
         assert_eq!(rows.primary_len(), 0);
-        rows.repack_primary(&expected, &unit, &probes)
+        rows.repack_primary(&expected, &unit, digest, &probes)
             .expect("portable primary");
         assert_eq!(
             encoded,
@@ -363,6 +368,7 @@ mod tests {
             std::array::from_fn(|_| Vec::new());
         decoded.append(
             &unit,
+            digest,
             &probes,
             [
                 Some(&mut restored),
@@ -396,9 +402,11 @@ mod tests {
         unit: &SourceUnitId,
         probes: &[Arc<GraphRead>],
     ) {
+        let digest = expected[0].source_identity;
         let supplemental = std::slice::from_ref(&expected[1]);
-        let mut mixed = Occurrences::capture([expected, supplemental, &[], &[]], unit, probes)
-            .expect("tail target");
+        let mut mixed =
+            Occurrences::capture([expected, supplemental, &[], &[]], unit, digest, probes)
+                .expect("tail target");
         let original = serde_json::to_vec(&mixed).expect("original probe order");
         assert_eq!(mixed.tail_probes(probes.len()), [false, false, true]);
         let _ = mixed.omit_primary();
@@ -406,7 +414,7 @@ mod tests {
         assert_eq!(mixed.rows[1][0].target, PROBE_TARGET | 1);
         mixed.remap_tail_probes(&[0, 2]);
         mixed
-            .repack_primary(expected, unit, probes)
+            .repack_primary(expected, unit, digest, probes)
             .expect("portable probe order");
         assert_eq!(
             serde_json::to_vec(&mixed).expect("rehydrated probe order"),

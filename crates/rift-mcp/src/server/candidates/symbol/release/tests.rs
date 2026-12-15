@@ -2,7 +2,7 @@ use super::*;
 use rift_protocol::read::Pagination;
 use serde_json::json;
 
-const ID: &str = "rift://symbol/cargo/demo/~/rust/demo#open";
+const ID: &str = "rift://symbol/rust/demo#open";
 const RELEASE: &str = "rift://revision/cargo/demo@1.0.0";
 
 fn found() -> ExactSymbolResult {
@@ -16,7 +16,7 @@ fn found() -> ExactSymbolResult {
 
 #[test]
 fn remote_symbol_pages_refuse_inconsistent_counts_identity_revision_and_outcome() {
-    let identity = SymbolFqdn::parse(ID).expect("symbol");
+    let identity = SymbolAddress::parse(ID).expect("symbol");
     let revision = Revision::parse(RELEASE).expect("release");
     let expected = Pagination::new(1, 100, 1);
     assert_eq!(
@@ -47,8 +47,7 @@ fn remote_symbol_pages_refuse_inconsistent_counts_identity_revision_and_outcome(
     forged["revision"] = json!("rift://revision/cargo/demo@2.0.0");
     let other = serde_json::from_value(forged).expect("other revision");
     assert!(accept_page(&other, &identity, &revision, &later).is_err());
-    let other =
-        SymbolFqdn::parse("rift://symbol/cargo/demo/~/rust/demo#other").expect("other symbol");
+    let other = SymbolAddress::parse("rift://symbol/rust/demo#other").expect("other symbol");
     assert!(accept_page(&found(), &other, &revision, &expected).is_err());
     let unavailable = ExactSymbolResult::Unavailable {
         fqdn: identity.clone(),
@@ -66,8 +65,13 @@ async fn remote_symbol_collection_checks_page_count_and_exact_declaration_total(
         ..rift_cloud_client::Config::default()
     })
     .expect("client without network");
-    let identity = SymbolFqdn::parse(ID).expect("symbol");
+    let identity = SymbolAddress::parse(ID).expect("symbol");
     let exact = ExactSymbolsParams {
+        context: rift_protocol::identity::SymbolNamespace::Package {
+            manager: "cargo".into(),
+            registry: "crates.io".into(),
+            name: "demo".into(),
+        },
         fqdn: SymbolFqdns::one(identity.clone()),
         registry: None,
         revision: Some(Revision::parse(RELEASE).expect("release")),
@@ -118,7 +122,8 @@ fn remote_found(page: u64) -> serde_json::Value {
         .as_object_mut()
         .expect("declaration")
         .remove("path");
-    answer["declarations"][0]["unit"] = json!("rift://source/cargo/demo/~/src/lib.rs");
+    answer["declarations"][0]["unit"] =
+        json!("rift://source?namespace=cargo&package=demo&path=src/lib.rs");
     answer["declarations"][0]["range"] = json!({"start":page, "end":page+1});
     answer["pagination"] = json!({"page":page,"pages":2,"max_results":1,"total":2});
     answer
@@ -172,8 +177,13 @@ async fn remote_symbol_followup_pages_keep_the_pinned_release_and_total()
             _ => {}
         }
         let (client, service) = remote_client(answer).await?;
-        let identity = SymbolFqdn::parse(ID)?;
+        let identity = SymbolAddress::parse(ID)?;
         let exact = ExactSymbolsParams {
+            context: rift_protocol::identity::SymbolNamespace::Package {
+                manager: "cargo".into(),
+                registry: "crates.io".into(),
+                name: "demo".into(),
+            },
             fqdn: SymbolFqdns::one(identity.clone()),
             registry: None,
             revision: Some(Revision::parse(RELEASE)?),

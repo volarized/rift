@@ -3,9 +3,9 @@
 use rift_error::{RiftError, errors};
 use rift_protocol::identity::{
     Registry, ReleaseOrigin, SourceAddress, SourceNamespace, SymbolAddress, SymbolAddressNamespace,
-    SymbolFqdn, SymbolNamespace, SymbolPath,
+    SymbolNamespace,
 };
-use rift_protocol::read::{Language, Symbol, SymbolInclude};
+use rift_protocol::read::{Symbol, SymbolInclude};
 use rift_protocol::revision::Revision;
 use rift_protocol::source_bytes::selected_source_address;
 use rift_protocol::symbol_read::{
@@ -48,6 +48,46 @@ pub(super) fn release_owner(
     }))
 }
 
+/// The release owner selected by the request context and optional source.
+pub(super) fn selected_owner(
+    context: &SymbolNamespace,
+    source: Option<&SourceAddress>,
+) -> Result<Option<SymbolAddressNamespace>, RiftError> {
+    let source = source.map(release_owner).transpose()?.flatten();
+    let selected = matches!(
+        context,
+        SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
+    )
+    .then(|| context.address_namespace());
+    if selected
+        .as_ref()
+        .zip(source.as_ref())
+        .is_some_and(|(selected, source)| selected != source)
+    {
+        return Err(source_invalid(
+            "the context and source select different owners",
+        ));
+    }
+    Ok(selected.or(source))
+}
+
+/// Selects one registry after checking that source and context agree.
+pub(super) fn select_registry(
+    source: Option<Registry>,
+    context: Option<Registry>,
+) -> Result<Option<Registry>, RiftError> {
+    if source
+        .as_ref()
+        .zip(context.as_ref())
+        .is_some_and(|(source, context)| source != context)
+    {
+        return Err(source_invalid(
+            "the context and source select different registries",
+        ));
+    }
+    Ok(source.or(context))
+}
+
 /// The registry and release `source` pins for `owner`, before the workspace's defaults and
 /// dependency pins fill what it leaves open. A request `revision` must agree with the
 /// source's version.
@@ -88,30 +128,25 @@ pub(super) fn source_release(
     }
 }
 
-/// The first page of the exact read naming the internal identity of each requested address
-/// at one release.
+/// The first page of the exact read of each requested address at one release.
 ///
 /// # Errors
-/// Refuses an address the owner cannot hold, such as a module file the source does not name.
+/// Refuses an invalid address list or registry.
 pub(super) fn exact_request(
     addresses: &[SymbolAddress],
     owner: &SymbolAddressNamespace,
-    source: &SourceAddress,
     registry: Option<Registry>,
     revision: Option<Revision>,
 ) -> Result<ExactSymbolsParams, RiftError> {
-    let bound = owner.with_registry(registry.as_ref())?;
-    let identities = addresses
-        .iter()
-        .map(|address| release_identity(address, &bound, source))
-        .collect::<Result<Vec<_>, _>>()?;
-    let fqdn = SymbolFqdns::new(identities).map_err(|violation| {
+    let context = owner.with_registry(registry.as_ref())?;
+    let fqdn = SymbolFqdns::new(addresses.to_vec()).map_err(|violation| {
         errors::server::read_invalid()
             .field("fqdn")
             .violation(violation.to_string())
             .error()
     })?;
     Ok(ExactSymbolsParams {
+        context,
         fqdn,
         registry,
         include: SymbolInclude::default(),
@@ -125,7 +160,7 @@ pub(super) fn exact_request(
 /// first page established.
 pub(super) fn exact_page(
     first: &ExactSymbolsParams,
-    identity: &SymbolFqdn,
+    identity: &SymbolAddress,
     revision: &Revision,
     page: u64,
 ) -> ExactSymbolsParams {
@@ -139,7 +174,7 @@ pub(super) fn exact_page(
 
 pub(super) fn accept_page(
     answer: &ExactSymbolResult,
-    identity: &SymbolFqdn,
+    identity: &SymbolAddress,
     revision: &Revision,
     expected: &rift_protocol::read::Pagination,
 ) -> Result<u64, RiftError> {
@@ -166,35 +201,6 @@ pub(super) fn invalid_page() -> RiftError {
         .field("pagination")
         .violation("expected all declaration pages for the same symbol and pinned revision")
         .error()
-}
-
-/// The owner-qualified identity `address` names in `owner`. A module whose file is its
-/// module path takes the file `source` names; the identity must project back to `address`.
-fn release_identity(
-    address: &SymbolAddress,
-    owner: &SymbolNamespace,
-    source: &SourceAddress,
-) -> Result<SymbolFqdn, RiftError> {
-    let language = address.language();
-    let path = address.path();
-    let path = match source.target() {
-        rift_protocol::identity::SourceTarget::Path(file) if file_is_module(&language) => {
-            SymbolPath::file(file, path.declarations().to_vec())
-        }
-        _ => path,
-    };
-    let identity = SymbolFqdn::new(owner.clone(), &language, &path)?;
-    if rift_analysis::PackageAnalyzer::owner_address(&identity)? != *address {
-        return Err(source_invalid(
-            "the source's module does not hold the requested address",
-        ));
-    }
-    Ok(identity)
-}
-
-/// Whether `language` names a module by its file.
-fn file_is_module(language: &Language) -> bool {
-    matches!(language.name.as_str(), "javascript" | "typescript")
 }
 
 /// The candidates `request` selects from every page of one exact release answer: the

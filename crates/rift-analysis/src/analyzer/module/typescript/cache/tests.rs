@@ -9,7 +9,14 @@ fn file(path: &str, text: &str) -> IndexedFile {
     let extension = path.as_str().rsplit_once('.').expect("extension").1;
     let facts = registry::provider_for_extension(extension)
         .expect("language provider")
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("source syntax");
     IndexedFile::new(
         path,
@@ -30,10 +37,13 @@ fn run(
     let language = Language::from_identity_segment("typescript").expect("TypeScript language");
     let sources = files
         .iter()
-        .map(|file| PackageSource::new(file.path(), file.source()))
+        .map(|file| PackageSource::new(file.path(), file.source()).with_identity(file.digest()))
         .collect::<Vec<_>>();
     let manifest_path = ProjectPath::new("package.json").expect("manifest path");
-    let metadata = manifest.map(|text| PackageSource::new(&manifest_path, text));
+    let metadata = manifest.map(|text| {
+        PackageSource::new(&manifest_path, text)
+            .with_identity(rift_core::FileDigest::of(text.as_bytes()))
+    });
     let input = ModulePlacementInput::project(
         owner,
         &language,
@@ -49,6 +59,7 @@ fn run(
             path: file.path(),
             source: file.source(),
             syntax: file.syntax(),
+            identity: file.digest(),
         })
         .collect::<Vec<_>>();
     let ordinary = super::super::prepare(&input, &selected);
@@ -75,7 +86,7 @@ fn cached_scope_prefix_requires_the_exact_anchor_map() {
     let first = current.values().next().expect("first symbol");
     let scope = namespace.common_scope(current).expect("relative namespace");
     assert_eq!(Some(scope), scope_prefix(first));
-    assert!(scope.ends_with("/@file/src/nested/a.ts"));
+    assert!(scope.ends_with("/src/nested/a"));
 
     let replacement = Arc::new(current.as_ref().clone());
     assert!(namespace.common_scope(&replacement).is_none());
@@ -202,10 +213,7 @@ fn files_without_local_named_exports_keep_unresolved_external_bindings() {
 #[test]
 fn scoped_owners_recheck_collisions_outside_the_candidate_path() {
     let id = |name| {
-        SymbolFqdn::parse(&format!(
-            "rift://symbol/local/~/typescript/@file/file.ts#{name}"
-        ))
-        .expect("FQDN")
+        SymbolAddress::parse(&format!("rift://symbol/typescript/file.ts#{name}")).expect("FQDN")
     };
     let anchor = id("original");
     let private = id("physical");
@@ -289,7 +297,7 @@ fn scoped_identities_are_carried_with_their_file_and_counted_once() {
         .values()
         .flat_map(BTreeMap::values)
         .chain(namespace.anchors.values())
-        .map(SymbolFqdn::as_str)
+        .map(SymbolAddress::as_str)
         .collect::<std::collections::BTreeSet<_>>();
     let text = identities
         .iter()

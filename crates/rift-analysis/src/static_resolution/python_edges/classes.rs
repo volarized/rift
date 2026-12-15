@@ -297,7 +297,7 @@ impl<'source> Index<'source> {
     pub(super) fn python_files(&self) -> impl Iterator<Item = &File<'source>> {
         self.files
             .values()
-            .filter(|file| file.document.facts.shipped_language() == Some(ShippedLanguage::Python))
+            .filter(|file| file.language == Some(ShippedLanguage::Python))
     }
 
     /// The bases each class of the selected sources names, up to the bound.

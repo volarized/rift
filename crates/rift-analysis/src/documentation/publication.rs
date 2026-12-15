@@ -13,7 +13,7 @@ use rift_protocol::documentation::{
     DocumentationLinkResolution, DocumentationReference, DocumentationSource, DocumentationTarget,
     DocumentationWarning, DocumentationWarningKind,
 };
-use rift_protocol::read::{Digest, SymbolFqdn, TextRange};
+use rift_protocol::read::{Digest, SymbolAddress, TextRange};
 
 use super::identity::{is_digest, is_revision_digest};
 use super::input::{source_selection_digest, validate_identity, validate_source_metadata};
@@ -45,13 +45,9 @@ pub fn validate_documentation_hit(
 /// Refuses mismatched references, revisions, duplicate identities, and output bounds.
 pub fn validate_documentation_context(
     context: &rift_protocol::documentation::DocumentationContext,
-    symbol: &SymbolFqdn,
+    symbol: &SymbolAddress,
 ) -> Result<(), RiftError> {
-    use rift_protocol::documentation::{
-        DOCUMENTATION_EXCERPT_BYTES_MAX, DOCUMENTATION_SYMBOL_REFERENCES_MAX,
-    };
     if !is_revision_digest(&context.documentation_revision)
-        || context.references.len() > DOCUMENTATION_SYMBOL_REFERENCES_MAX as usize
         || context.warnings.len() > DOCUMENTATION_WARNINGS_CEILING as usize
     {
         return errors::analysis::documentation_limit_exceeded()
@@ -61,7 +57,6 @@ pub fn validate_documentation_context(
     let mut identities = BTreeSet::new();
     let mut sources = BTreeMap::new();
     let mut previous = None;
-    let mut excerpt_bytes = 0_usize;
     for hit in &context.references {
         validate_documentation_hit(&hit.documentation)?;
         let reference = &hit.reference;
@@ -101,14 +96,6 @@ pub fn validate_documentation_context(
         }
         previous = Some(order);
         let bytes = hit.excerpt.as_ref().map_or(0, String::len);
-        excerpt_bytes = excerpt_bytes
-            .checked_add(bytes)
-            .filter(|total| *total <= DOCUMENTATION_EXCERPT_BYTES_MAX as usize)
-            .ok_or_else(|| {
-                errors::analysis::documentation_limit_exceeded()
-                    .field("excerpt")
-                    .error()
-            })?;
         if bytes as u64 > block.range.end - block.range.start {
             return errors::analysis::documentation_range_invalid()
                 .field("excerpt")
@@ -125,7 +112,7 @@ pub struct DocumentationCollection {
     #[cfg(feature = "collector")]
     limits: super::DocumentationLimits,
     index: DocumentationIndex,
-    references: BTreeMap<SymbolFqdn, Vec<usize>>,
+    references: BTreeMap<SymbolAddress, Vec<usize>>,
     blocks: BTreeMap<DocumentationDigest, usize>,
     sources: BTreeMap<DocumentationContentIdentity, usize>,
     #[cfg(feature = "collector")]
@@ -447,7 +434,7 @@ impl DocumentationCollection {
     /// Returns references to one exact declaration without repeating name matching.
     pub fn references_to<'collection>(
         &'collection self,
-        symbol: &SymbolFqdn,
+        symbol: &SymbolAddress,
     ) -> impl Iterator<Item = &'collection DocumentationReference> {
         self.references
             .get(symbol)
@@ -1019,9 +1006,9 @@ fn validate_references(
     index: &DocumentationIndex,
     blocks: &BTreeMap<&DocumentationDigest, &DocumentationBlock>,
     limits: Option<&super::DocumentationLimits>,
-) -> Result<BTreeMap<SymbolFqdn, Vec<usize>>, RiftError> {
+) -> Result<BTreeMap<SymbolAddress, Vec<usize>>, RiftError> {
     let mut identities = BTreeSet::new();
-    let mut reverse: BTreeMap<SymbolFqdn, Vec<usize>> = BTreeMap::new();
+    let mut reverse: BTreeMap<SymbolAddress, Vec<usize>> = BTreeMap::new();
     let mut previous = None;
     for (position, reference) in index.references.iter().enumerate() {
         let block = blocks.get(&reference.block).ok_or_else(|| {
@@ -1089,7 +1076,7 @@ mod tests {
         DocumentationSourceIdentity, DocumentationTarget, DocumentationUnresolvedReason,
     };
     use rift_protocol::read::{
-        Digest, ProjectPath, SourceKind, SourceLocationKind, SymbolFqdn, SymbolOrigin, TextRange,
+        Digest, ProjectPath, SourceKind, SourceLocationKind, SymbolAddress, SymbolOrigin, TextRange,
     };
 
     use crate::documentation::{content_digest, documentation_revision};
@@ -1097,10 +1084,10 @@ mod tests {
     use super::DocumentationCollection;
     use crate::documentation::DocumentationViolation;
 
-    fn reference_collection(text: &str) -> (DocumentationCollection, SymbolFqdn) {
+    fn reference_collection(text: &str) -> (DocumentationCollection, SymbolAddress) {
         let mut candidate = index(vec![source("README.md", text)]);
         candidate.blocks[0].range.end = text.len() as u64;
-        let symbol = SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Thing")
+        let symbol = SymbolAddress::parse("rift://symbol/rust/src/lib.rs#Thing")
             .expect("canonical symbol FQDN");
         for start in [0, 6] {
             candidate.references.push(DocumentationReference {
@@ -1144,7 +1131,7 @@ mod tests {
 
         let mut wrong_target = context.clone();
         wrong_target.references[0].reference.target =
-            SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Other")
+            SymbolAddress::parse("rift://symbol/rust/src/lib.rs#Other")
                 .expect("canonical symbol FQDN");
         let mut wrong_block = context.clone();
         wrong_block.references[0].reference.block = content_digest(b"other block");
@@ -1187,45 +1174,34 @@ mod tests {
 
     #[test]
     fn context_refuses_invalid_revision_symbol_and_reference_count() {
-        assert!(SymbolFqdn::parse("invalid").is_err());
+        assert!(SymbolAddress::parse("invalid").is_err());
         let (collection, symbol) = reference_collection("Thing Thing");
         let context = crate::documentation::documentation_context(&collection, &symbol, |_| None);
         let mut bad_revision = context.clone();
         bad_revision.documentation_revision = Digest("invalid".to_owned());
-        let mut too_many = context.clone();
-        too_many.references =
-            vec![
-                context.references[0].clone();
-                rift_protocol::documentation::DOCUMENTATION_SYMBOL_REFERENCES_MAX as usize + 1
-            ];
-        for (refused, target) in [(&bad_revision, &symbol), (&too_many, &symbol)] {
-            let error = super::validate_documentation_context(refused, target)
-                .expect_err("invalid context bounds");
-            assert_refusal(
-                &error,
-                DocumentationViolation::LimitExceeded,
-                "documentation",
-            );
-        }
+        let error = super::validate_documentation_context(&bad_revision, &symbol)
+            .expect_err("invalid context bounds");
+        assert_refusal(
+            &error,
+            DocumentationViolation::LimitExceeded,
+            "documentation",
+        );
     }
 
     #[test]
-    fn context_accepts_exact_excerpt_budget_and_refuses_one_more_byte() {
-        let text =
-            "x".repeat(rift_protocol::documentation::DOCUMENTATION_EXCERPT_BYTES_MAX as usize);
+    fn context_preserves_excerpts_from_every_reference() {
+        let text = "x".repeat(16_384);
         let (collection, symbol) = reference_collection(&text);
-        let mut context =
+        let context =
             crate::documentation::documentation_context(&collection, &symbol, |_| Some(&text));
-        assert_eq!(
-            context.references[0].excerpt.as_deref(),
-            Some(text.as_str())
+        assert_eq!(context.references.len(), 2);
+        assert!(
+            context
+                .references
+                .iter()
+                .all(|hit| hit.excerpt.as_deref() == Some(text.as_str()))
         );
-        assert!(context.references[1].excerpt.is_none());
-        super::validate_documentation_context(&context, &symbol).expect("exact excerpt budget");
-        context.references[1].excerpt = Some("x".to_owned());
-        let error = super::validate_documentation_context(&context, &symbol)
-            .expect_err("total excerpt budget exceeded");
-        assert_refusal(&error, DocumentationViolation::LimitExceeded, "excerpt");
+        super::validate_documentation_context(&context, &symbol).expect("full excerpts");
     }
 
     #[cfg(feature = "collector")]
@@ -1615,9 +1591,8 @@ mod tests {
     fn reverse_references_require_canonical_symbols_and_keep_exact_lookup() {
         let source = source("README.md", "hello world");
         let mut candidate = index(vec![source]);
-        let target =
-            SymbolFqdn::parse("rift://symbol/local/~/rust/@file/crates/rift/src/lib.rs#Thing")
-                .expect("canonical symbol FQDN");
+        let target = SymbolAddress::parse("rift://symbol/rust/crates/rift/src/lib.rs#Thing")
+            .expect("canonical symbol FQDN");
         candidate.references.push(DocumentationReference {
             identity: content_digest(b"reference"),
             block: candidate.blocks[0].identity.clone(),
@@ -1631,7 +1606,7 @@ mod tests {
         assert_eq!(
             accepted
                 .references_to(
-                    &SymbolFqdn::parse("rift://symbol/local/~/rust/other#Thing")
+                    &SymbolAddress::parse("rift://symbol/rust/other#Thing")
                         .expect("canonical absent symbol")
                 )
                 .count(),
@@ -1837,7 +1812,7 @@ mod tests {
         bad_reference.references.push(DocumentationReference {
             identity: content_digest(b"reference"),
             block: bad_reference.blocks[0].identity.clone(),
-            target: SymbolFqdn::parse("rift://symbol/local/~/rust/@file/src/lib.rs#Thing")
+            target: SymbolAddress::parse("rift://symbol/rust/src/lib.rs#Thing")
                 .expect("canonical symbol FQDN"),
             range: TextRange { start: 0, end: 12 },
             authored: "Thing".to_owned(),

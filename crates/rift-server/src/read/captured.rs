@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use rift_core::{DeclarationBinding, ProjectPath, SourceRange, SourceUnitId};
 use rift_error::RiftError;
-use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolFqdn};
+use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolAddress};
 use rift_protocol::index::StoredEdge;
 use rift_protocol::occurrence::StoredOccurrence;
 use rift_protocol::read::{EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions};
@@ -12,27 +12,46 @@ use rift_protocol::read::{EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Ext
 /// One captured use: the symbol that owns it, the symbol it reaches, and where it is written.
 #[derive(Debug)]
 pub struct CapturedEdge {
-    from: SymbolFqdn,
-    to: SymbolFqdn,
+    from: SymbolAddress,
+    to: SymbolAddress,
     kind: EdgeKind,
     occurrence: DeclarationBinding,
     callee: Option<rift_syntax::ByteRange>,
     target_source: Option<DeclarationBinding>,
     target_revision: Option<rift_protocol::revision::Revision>,
+    target_owner: Option<rift_protocol::identity::SymbolAddressNamespace>,
     derivation: EdgeDerivation,
 }
 
 impl CapturedEdge {
     /// The symbol whose contribution owns the use.
     #[must_use]
-    pub const fn from(&self) -> &SymbolFqdn {
+    pub const fn from(&self) -> &SymbolAddress {
         &self.from
     }
 
     /// The symbol the use reaches.
     #[must_use]
-    pub const fn to(&self) -> &SymbolFqdn {
+    pub const fn to(&self) -> &SymbolAddress {
         &self.to
+    }
+
+    /// The publication owner selected by the target's source or revision.
+    #[must_use]
+    pub fn target_owner(&self) -> Option<rift_protocol::identity::SymbolAddressNamespace> {
+        self.target_revision
+            .as_ref()
+            .and_then(rift_protocol::revision::Revision::owner)
+            .or_else(|| {
+                self.target_source.as_ref().map(|binding| {
+                    binding
+                        .unit()
+                        .source_owner()
+                        .cloned()
+                        .unwrap_or(rift_protocol::identity::SymbolNamespace::Local)
+                })
+            })
+            .or_else(|| self.target_owner.clone())
     }
 
     /// The portable relation of the use.
@@ -77,9 +96,9 @@ impl CapturedEdge {
 #[derive(Debug, Default)]
 pub struct CapturedEdges {
     edges: Vec<CapturedEdge>,
-    outgoing: BTreeMap<SymbolFqdn, Vec<usize>>,
-    incoming: BTreeMap<SymbolFqdn, Vec<usize>>,
-    modules: BTreeMap<SourceUnitId, SymbolFqdn>,
+    outgoing: BTreeMap<SymbolAddress, Vec<usize>>,
+    incoming: BTreeMap<SymbolAddress, Vec<usize>>,
+    modules: BTreeMap<SourceUnitId, SymbolAddress>,
 }
 
 impl CapturedEdges {
@@ -127,6 +146,7 @@ impl CapturedEdges {
                     callee: (kind == EdgeKind::Calls).then(|| key_range(key)).flatten(),
                     target_source: target_source.clone(),
                     target_revision: record.target.revision.clone(),
+                    target_owner: None,
                     derivation: record.derivation,
                 });
             }
@@ -151,15 +171,24 @@ impl CapturedEdges {
         Ok(edges)
     }
 
+    pub(crate) fn retain_target_owners(
+        &mut self,
+        owners: &BTreeMap<SymbolAddress, rift_protocol::identity::SymbolAddressNamespace>,
+    ) {
+        for edge in &mut self.edges {
+            edge.target_owner = owners.get(&edge.to).cloned();
+        }
+    }
+
     /// Uses the contributions of `from` own.
     #[must_use]
-    pub fn outgoing(&self, from: &SymbolFqdn) -> Vec<&CapturedEdge> {
+    pub fn outgoing(&self, from: &SymbolAddress) -> Vec<&CapturedEdge> {
         self.at(self.outgoing.get(from))
     }
 
     /// Uses that reach `to`.
     #[must_use]
-    pub fn incoming(&self, to: &SymbolFqdn) -> Vec<&CapturedEdge> {
+    pub fn incoming(&self, to: &SymbolAddress) -> Vec<&CapturedEdge> {
         self.at(self.incoming.get(to))
     }
 
@@ -170,7 +199,7 @@ impl CapturedEdges {
 
     /// The module that owns the module-scope uses of `unit`.
     #[must_use]
-    pub fn edge_module(&self, unit: &SourceUnitId) -> Option<&SymbolFqdn> {
+    pub fn edge_module(&self, unit: &SourceUnitId) -> Option<&SymbolAddress> {
         self.modules.get(unit)
     }
 

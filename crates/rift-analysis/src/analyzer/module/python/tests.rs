@@ -823,7 +823,7 @@ fn published_aliases(selected: &[(&str, &str)]) -> (Vec<(String, String)>, bool)
     .expect("same owner and original layout");
     let analysis = crate::PackageAnalyzer::analyze(input, 1).expect("runtime publication");
     let publication = analysis.publication();
-    let prefix = "rift://symbol/stdlib/python/~/python/";
+    let prefix = "rift://symbol/python/";
     let mut aliases = publication
         .edges
         .iter()

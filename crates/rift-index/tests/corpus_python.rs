@@ -207,9 +207,9 @@ fn test_click_calls_on_container_elements_are_stored() -> Result<(), Box<dyn std
             owned_occurrences(&index).into_iter().any(|edge| {
                 edge.kinds[0] == EdgeKind::Calls
                     && occurrence_owner(&edge).as_str()
-                        == format!("rift://symbol/local/~/python/click/{from}")
+                        == format!("rift://symbol/python/click/{from}")
                     && edge.target.candidate.owner.as_str()
-                        == format!("rift://symbol/local/~/python/click/{to}")
+                        == format!("rift://symbol/python/click/{to}")
             }),
             "{from} -> {to}"
         );

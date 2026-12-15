@@ -191,8 +191,8 @@ impl<'source> PreparedFile<'source> {
         let facts = if let Some(facts) = captured {
             facts
         } else {
-            if document.facts.shipped_language() != Some(ShippedLanguage::Rust)
-                || document.facts.source_digest().is_none()
+            if document.language() != Some(ShippedLanguage::Rust)
+                || document.facts.source_identity().is_none()
             {
                 return Some(Self {
                     file: None,
@@ -255,7 +255,14 @@ mod tests {
         let provider = registry::provider_for_extension("ts").expect("TypeScript provider");
         let parsed = paths.each_ref().map(|path| {
             provider
-                .analyze(SyntaxSource { path, text: source }, SyntaxLimits::default())
+                .analyze(
+                    SyntaxSource {
+                        path,
+                        text: source,
+                        identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                    },
+                    SyntaxLimits::default(),
+                )
                 .expect("fixture source")
                 .into_facts()
         });
@@ -272,6 +279,7 @@ mod tests {
             replay_facts: Some(&parsed[index]),
             replay_content: None,
             replay_placement: None,
+            identity: rift_core::FileDigest::of(source.as_bytes()),
         });
         let sources = paths
             .each_ref()

@@ -11,31 +11,43 @@ use rift_core::{FileDigest, ProviderId, SourceUnitId};
 use tempfile::tempdir;
 
 fn unit(path: &str) -> SourceUnitId {
-    SourceUnitId::parse(&format!("rift://source/project/{path}")).expect("fixture unit")
+    SourceUnitId::parse(&format!("rift://source?namespace=local&path={path}"))
+        .expect("fixture unit")
 }
 
 fn producer(revision: &[u8], context: &[u8]) -> Producer {
     Producer::new(
         ProviderId::new("fixture.collector").expect("fixture provider"),
         FileDigest::of(revision),
-        FileDigest::of(context),
+        context.to_vec(),
     )
 }
 
-fn inventory(dependency: Option<&str>, filename: &str) -> Inventory {
+fn inventory(dependency: Option<(&str, u8)>, filename: &str) -> Inventory {
     let mut inventory = Inventory::default();
-    let mut add = |path: &str, filename: &str, text: &str| {
+    let mut add = |path: &str, filename: &str, text: &str, revision: u8| {
         inventory
             .insert(
-                CollectionSource::new(unit(path), None, None, filename.into(), text.into())
-                    .expect("source"),
+                CollectionSource::new(
+                    rift_core::FileIdentity::Blob {
+                        id: rift_core::GitBlobId::from_bytes([revision; 20]),
+                        length: text.len() as u64,
+                    },
+                    unit(path),
+                    None,
+                    None,
+                    filename.into(),
+                    text.into(),
+                    0,
+                )
+                .expect("source"),
             )
             .expect("distinct source");
     };
-    add("entry.py", filename, "é; f(); f()");
-    add("other.py", "other.py", "g()");
-    if let Some(text) = dependency {
-        add("dependency.py", "dependency.py", text);
+    add("entry.py", filename, "é; f(); f()", 0);
+    add("other.py", "other.py", "g()", 0);
+    if let Some((text, revision)) = dependency {
+        add("dependency.py", "dependency.py", text, revision);
     }
     inventory
 }
@@ -78,6 +90,7 @@ impl Fixture {
         self.requests.push(source.unit().clone());
         if category != Category::Calls {
             return Ok(Batch {
+                bindings: None,
                 coverage: Coverage::Unsupported,
                 observations: vec![],
             });
@@ -89,6 +102,7 @@ impl Fixture {
                 OtherSource::Interrupted => return Err(Error::Deadline),
             };
             return Ok(Batch {
+                bindings: None,
                 coverage,
                 observations: vec![],
             });
@@ -97,10 +111,10 @@ impl Fixture {
             .read(&unit("dependency.py"))?
             .map(|dependency| SourceAnchor {
                 unit: dependency.unit().to_string(),
-                source_sha256: if self.stale_target {
-                    "0".repeat(64)
+                identity: if self.stale_target {
+                    [0; 32]
                 } else {
-                    dependency.sha256().into()
+                    *dependency.identity().as_bytes()
                 },
                 range: ByteRange {
                     start: 0,
@@ -126,6 +140,7 @@ impl Fixture {
             })
             .collect();
         Ok(Batch {
+            bindings: None,
             coverage: Coverage::Complete,
             observations,
         })
@@ -162,7 +177,7 @@ async fn restart_reuses_exact_batches_and_recollects_changed_or_missing_dependen
     let directory = tempdir().expect("fixture directory");
     let path = directory.path().join("facts.sqlite");
     let selected = [unit("entry.py"), unit("other.py")];
-    let first_inventory = inventory(Some("def f(): pass"), "entry.py");
+    let first_inventory = inventory(Some(("def f(): pass", 1)), "entry.py");
     let id = producer(b"one", b"context");
     let mut worker = Fixture::default();
     let cache = CollectionCache::open(&path).await.expect("open");
@@ -200,7 +215,7 @@ async fn restart_reuses_exact_batches_and_recollects_changed_or_missing_dependen
     assert!(worker.requests.is_empty());
     assert_eq!(held, reused);
 
-    let changed = inventory(Some("def f(): return 1"), "entry.py");
+    let changed = inventory(Some(("def f(): return 1", 2)), "entry.py");
     let (delta, after_edit) = collect(
         &cache,
         &id,
@@ -284,7 +299,7 @@ async fn adding_a_previously_absent_unit_invalidates_its_dependent() {
     .await
     .expect("missing");
     worker.requests.clear();
-    let added = inventory(Some("new dependency"), "entry.py");
+    let added = inventory(Some(("new dependency", 3)), "entry.py");
     let (stats, output) = collect(&cache, &id, &mut worker, &added, &selected, Category::Calls)
         .await
         .expect("added");
@@ -456,12 +471,12 @@ async fn refuses_a_split_utf8_boundary_before_checkpointing() {
 }
 
 #[tokio::test]
-async fn a_stale_target_digest_cannot_checkpoint_a_plausible_range() {
+async fn a_stale_target_identity_cannot_checkpoint_a_plausible_range() {
     let cache = CollectionCache::open(std::path::Path::new(":memory:"))
         .await
         .expect("open");
     let selected = [unit("entry.py")];
-    let inputs = inventory(Some("def f(): pass"), "entry.py");
+    let inputs = inventory(Some(("def f(): pass", 1)), "entry.py");
     let id = producer(b"one", b"context");
     let mut invalid = Fixture {
         stale_target: true,
@@ -477,7 +492,11 @@ async fn a_stale_target_digest_cannot_checkpoint_a_plausible_range() {
     )
     .await
     .expect_err("stale target must be refused");
-    assert!(error.to_string().contains("target digest does not match"));
+    assert!(
+        error
+            .to_string()
+            .contains("target file identity does not match")
+    );
     let (stats, _) = collect(
         &cache,
         &id,
@@ -492,16 +511,16 @@ async fn a_stale_target_digest_cannot_checkpoint_a_plausible_range() {
 }
 
 #[tokio::test]
-async fn recollecting_an_old_dependency_promotes_it_into_the_reuse_window() {
+async fn earlier_dependency_selections_remain_reusable() {
     let cache = CollectionCache::open(std::path::Path::new(":memory:"))
         .await
         .expect("open");
     let selected = [unit("entry.py")];
     let id = producer(b"one", b"context");
     let mut worker = Fixture::default();
-    for index in 0..=16 {
+    for index in 0_u8..=16 {
         let dependency = format!("def f(): return {index}");
-        let inputs = inventory(Some(&dependency), "entry.py");
+        let inputs = inventory(Some((&dependency, index)), "entry.py");
         let (stats, _) = collect(
             &cache,
             &id,
@@ -514,7 +533,7 @@ async fn recollecting_an_old_dependency_promotes_it_into_the_reuse_window() {
         .expect("new dependency");
         assert_eq!(stats.collected, 1);
     }
-    let original = inventory(Some("def f(): return 0"), "entry.py");
+    let original = inventory(Some(("def f(): return 0", 0)), "entry.py");
     let (stats, _) = collect(
         &cache,
         &id,
@@ -524,8 +543,8 @@ async fn recollecting_an_old_dependency_promotes_it_into_the_reuse_window() {
         Category::Calls,
     )
     .await
-    .expect("recollect original");
-    assert_eq!(stats.collected, 1);
+    .expect("reuse original dependency selection");
+    assert_eq!(stats.reused, 1);
     let (stats, _) = collect(
         &cache,
         &id,
@@ -540,21 +559,32 @@ async fn recollecting_an_old_dependency_promotes_it_into_the_reuse_window() {
 }
 
 #[test]
-fn inventory_rejects_duplicate_and_oversized_sources() {
+fn inventory_retains_large_sources_and_rejects_duplicates() {
     let id = unit("entry.py");
+    let admit = |filename: &str, text: &str| {
+        CollectionSource::new(
+            super::CAPTURE,
+            id.clone(),
+            None,
+            None,
+            filename.into(),
+            text.into(),
+            7,
+        )
+    };
     let mut sources = Inventory::default();
-    let source = CollectionSource::new(id.clone(), None, None, "entry.py".into(), "f()".into())
-        .expect("admit");
-    assert_eq!(source.digest(), FileDigest::of(b"f()"));
+    let source = admit("entry.py", "f()").expect("admit");
+    assert_eq!(source.identity(), &FileDigest::of_identity(super::CAPTURE));
+    assert_eq!(source.binding_revision(), 7);
     sources.insert(source).expect("insert");
     assert_eq!(sources.units().collect::<Vec<_>>(), [&id]);
-
-    let duplicate = CollectionSource::new(id.clone(), None, None, "other.py".into(), "g()".into())
-        .expect("admit");
-    assert!(sources.insert(duplicate).is_err());
-    assert!(CollectionSource::new(id.clone(), None, None, String::new(), "f()".into()).is_err());
-    let too_long = " ".repeat(rift_collect::SOURCE_BYTES_MAX + 1);
-    assert!(CollectionSource::new(id, None, None, "entry.py".into(), too_long.into()).is_err());
+    assert!(
+        sources
+            .insert(admit("other.py", "g()").expect("admit"))
+            .is_err()
+    );
+    assert!(admit("", "f()").is_err());
+    assert!(admit("entry.py", &" ".repeat((1 << 20) + 1)).is_ok());
     assert!(CollectionInput::new(&sources, &unit("other.py")).is_err());
 }
 
@@ -575,10 +605,6 @@ fn evidence_and_coverage_must_match_admitted_occurrences() {
         (Coverage::Complete, vec![syntax.clone(); 2]),
         (
             Coverage::Complete,
-            vec![syntax.clone(); rift_collect::OBSERVATIONS_MAX + 1],
-        ),
-        (
-            Coverage::Complete,
             vec![Observation {
                 enclosing: Some(ByteRange { start: 5, end: 7 }),
                 ..syntax.clone()
@@ -596,8 +622,8 @@ fn evidence_and_coverage_must_match_admitted_occurrences() {
             vec![Observation {
                 evidence: Evidence::Candidate,
                 target: Some(SourceAnchor {
-                    unit: "rift://source/project/unknown.py".into(),
-                    source_sha256: "0".repeat(64),
+                    unit: "rift://source?namespace=local&path=unknown.py".into(),
+                    identity: [0; 32],
                     range: occurrence,
                 }),
                 ..syntax
@@ -608,6 +634,7 @@ fn evidence_and_coverage_must_match_admitted_occurrences() {
         assert!(
             input
                 .validate(&Batch {
+                    bindings: None,
                     coverage,
                     observations
                 })
@@ -641,6 +668,19 @@ async fn invalid_selection_runs_no_collector() {
         );
     }
     assert!(worker.requests.is_empty());
+    let exact = producer(b"one", &vec![0; 1 << 20]);
+    let (stats, _) = collect(
+        &cache,
+        &exact,
+        &mut worker,
+        &inputs,
+        &[unit("entry.py")],
+        Category::Calls,
+    )
+    .await
+    .expect("large resolver context");
+    assert_eq!(stats.collected, 1);
+    assert_eq!(worker.requests, [unit("entry.py")]);
 }
 
 #[cfg(unix)]
@@ -688,7 +728,8 @@ async fn released_checkpoints_keep_one_unit_under_distinct_origins() {
 
     let directory = tempdir().expect("fixture directory");
     let path = directory.path().join("facts.sqlite");
-    let selected = SourceUnitId::parse("rift://source/pypi/demo/~/entry.py").expect("source unit");
+    let selected = SourceUnitId::parse("rift://source?namespace=pypi&package=demo&path=entry.py")
+        .expect("source unit");
 
     let release = Revision::parse("rift://revision/pypi/demo@1.2.3").expect("release");
     let later = Revision::parse("rift://revision/pypi/demo@1.2.4").expect("later release");
@@ -698,11 +739,13 @@ async fn released_checkpoints_keep_one_unit_under_distinct_origins() {
         inventory
             .insert(
                 CollectionSource::new(
+                    super::CAPTURE,
                     selected.clone(),
                     Some(release.clone()),
                     Some(origin),
                     "entry.py".into(),
                     text.into(),
+                    0,
                 )
                 .expect("released source"),
             )
@@ -735,11 +778,13 @@ async fn released_checkpoints_keep_one_unit_under_distinct_origins() {
     let other = Revision::parse("rift://revision/pypi/other@1.2.3").expect("other release");
     assert!(
         CollectionSource::new(
+            super::CAPTURE,
             selected.clone(),
             Some(other),
             Some(registry("pypi.org")),
             "entry.py".into(),
-            public_bytes.into()
+            public_bytes.into(),
+            0
         )
         .is_err()
     );
@@ -825,4 +870,68 @@ async fn a_cache_of_another_layout_is_dropped_and_collected_again() {
     .expect("cold");
 
     assert_eq!(cold.collected, 1);
+}
+
+#[tokio::test]
+async fn partial_sources_warn_once_per_collection_run() {
+    struct Partial;
+    impl Collector for Partial {
+        type Error = Error;
+        fn collect(
+            &mut self,
+            _: &mut CollectionInput<'_>,
+            _: Category,
+        ) -> impl std::future::Future<Output = Result<Batch, Error>> {
+            std::future::ready(Ok(Batch {
+                bindings: None,
+                coverage: Coverage::Partial,
+                observations: vec![],
+            }))
+        }
+    }
+    let (_recorder, mut logs) = rift_tracing::ScopedRecorder::builder()
+        .capture("warn")
+        .install()
+        .expect("recorder");
+    let directory = tempdir().expect("cache directory");
+    let cache = CollectionCache::open(&directory.path().join("cache.sqlite"))
+        .await
+        .expect("cache");
+    let inputs = inventory(None, "entry.py");
+    let producer = producer(b"partial", b"context");
+    let stats = cache
+        .collect(
+            &producer,
+            &mut Partial,
+            &inputs,
+            &[unit("entry.py"), unit("other.py")],
+            Category::Calls,
+            |_, _| Ok(()),
+        )
+        .await
+        .expect("partial run");
+    assert_eq!(stats.partial, 2);
+    let records = logs.queued_records();
+    assert_eq!(records.len(), 1);
+}
+
+#[test]
+fn admitted_batches_retain_every_distinct_observation() {
+    let sources = inventory(None, "entry.py");
+    let mut input = CollectionInput::new(&sources, &unit("entry.py")).expect("selection");
+    let batch = Batch {
+        bindings: None,
+        coverage: Coverage::Complete,
+        observations: (0..20_000)
+            .map(|id| Observation {
+                id: id.to_string(),
+                occurrence: ByteRange { start: 4, end: 7 },
+                enclosing: None,
+                evidence: Evidence::Syntax,
+                target: None,
+            })
+            .collect(),
+    };
+    input.validate(&batch).expect("all observations admitted");
+    assert_eq!(batch.observations.len(), 20_000);
 }

@@ -31,11 +31,14 @@ macro_rules! identity_path_character {
     () => {
         concat!(
             r"(?:[A-Za-z0-9",
-            identity_path_punctuation!(),
+            $crate::read::identity_path_punctuation!(),
             r"]|%[0-9A-F]{2})"
         )
     };
 }
+
+pub(crate) use identity_path_character;
+pub(crate) use identity_path_punctuation;
 
 /// A character class of what one project path segment holds - anything but the `/`
 /// separator, a backslash, or a control character - less the characters `$excluded` names.
@@ -107,13 +110,13 @@ pub(crate) const LANGUAGE_IDENTITY_BYTES_MAX: usize = LANGUAGE_WORD_BYTES_MAX * 
 // `search` so this module stays below its size bound; re-exporting them here keeps every
 // existing `rift_protocol::read::SearchParams`-style path resolving.
 pub use crate::search::{
-    CHANGE_BASE_FIELD, CHANGE_HEAD_FIELD, COMMIT_MESSAGE_BYTES_MAX, COMMIT_PATHS_MAX, ChangeHead,
-    ChangeTree, CommitHit, GraphHop, HopDirection, MatchedField, PathPattern, PathPatternViolation,
-    PathSelector, ResultOrder, SEARCH_CHANGE_HEAD_DEFAULT, SEARCH_CHANGE_PATHS_MAX,
-    SEARCH_PATTERN_CHARS_MAX, SEARCH_TRAVERSAL_DEPTH_DEFAULT, SEARCH_TRAVERSAL_DEPTH_MAX,
-    SEARCH_TRAVERSAL_DEPTH_MIN, SEARCH_TRAVERSAL_KINDS_MAX, SearchChange, SearchHit,
-    SearchHitTarget, SearchInclude, SearchParams, SearchParamsTarget, SearchResult,
-    SearchTraversal, SymbolChange, TraversalDirection,
+    CHANGE_BASE_FIELD, CHANGE_HEAD_FIELD, ChangeHead, ChangeTree, CommitHit, GraphHop,
+    HopDirection, MatchedField, PathPattern, PathPatternViolation, PathSelector, ResultOrder,
+    SEARCH_CHANGE_HEAD_DEFAULT, SEARCH_CHANGE_PATHS_MAX, SEARCH_PATTERN_CHARS_MAX,
+    SEARCH_TRAVERSAL_DEPTH_DEFAULT, SEARCH_TRAVERSAL_DEPTH_MAX, SEARCH_TRAVERSAL_DEPTH_MIN,
+    SEARCH_TRAVERSAL_KINDS_MAX, SearchChange, SearchHit, SearchHitTarget, SearchInclude,
+    SearchParams, SearchParamsTarget, SearchResult, SearchTraversal, SymbolChange,
+    TraversalDirection,
 };
 // Diagnostic-family models (`Diagnostic`, its context, and their neighbors) live in
 // `diagnostic` so this module stays below its size bound; re-exporting them here keeps every
@@ -277,7 +280,7 @@ pub struct SymbolLookupHit {
     /// Source-catalog unit, present for a declaration that belongs to a dependency or the
     /// standard library. Exactly one of `path` and `unit` is present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<SourceUnitId>,
+    pub unit: Option<SourceAddress>,
     /// Byte range of the declaration within `path` or `unit`.
     pub range: TextRange,
     /// The 1-based source line where the declaration begins.
@@ -352,7 +355,7 @@ impl SymbolInclude {
     }
 ]))]
 pub struct SymbolLookupParams {
-    /// The declaration name to look up - a name, not a full `SymbolFqdn` or free-text
+    /// The declaration name to look up - a name, not a full `SymbolAddress` or free-text
     /// query; `search` takes free text. The server ranks exact original name or qualified-name
     /// spelling first, followed by case-insensitive exact, prefix, and qualified-name substring
     /// matches. Every tier joins the result set, so a substring match still answers after
@@ -414,7 +417,7 @@ fn default_symbol_lookup_params_page() -> u64 {
         "hits": [
             {
                 "symbol": {
-                    "fqdn": "rift://symbol/local/~/rust/app/config#load_config",
+                    "fqdn": "rift://symbol/rust/app/config#load_config",
                     "language": "rust",
                     "name": "load_config",
                     "kind": "function",
@@ -443,7 +446,7 @@ fn default_symbol_lookup_params_page() -> u64 {
                                         "start": 42,
                                         "end": 48
                                     },
-                                    "symbol": "rift://symbol/local/~/rust/app/config#Config"
+                                    "symbol": "rift://symbol/rust/app/config#Config"
                                 }
                             ],
                             "language": "rust",
@@ -490,7 +493,7 @@ fn default_symbol_lookup_params_page() -> u64 {
                     "end": 355
                 },
                 "history": {
-                    "symbol": "rift://symbol/local/~/rust/app/config#load_config",
+                    "symbol": "rift://symbol/rust/app/config#load_config",
                     "edges": [
                         {
                             "edge": "changed_in",
@@ -521,11 +524,11 @@ fn default_symbol_lookup_params_page() -> u64 {
                         },
                         {
                             "edge": "co_changes",
-                            "symbol": "rift://symbol/local/~/rust/app/config#Config",
+                            "symbol": "rift://symbol/rust/app/config#Config",
                             "commits": 2
                         }
                     ],
-                    "complete": true
+
                 }
             }
         ],
@@ -562,10 +565,10 @@ pub struct Language {
 }
 
 impl Language {
-    /// The segment a `SymbolFqdn` files this identity under.
+    /// The segment a `SymbolAddress` files this identity under.
     ///
     /// `name` alone, or `name:dialect` when a dialect is set - the two
-    /// spellings the `SymbolFqdn` pattern advertises after its `rift://symbol/` prefix.
+    /// spellings the `SymbolAddress` pattern advertises after its `rift://symbol/` prefix.
     #[must_use]
     pub fn identity_segment(&self) -> String {
         match &self.dialect {
@@ -675,53 +678,6 @@ fn is_language_word(word: &str) -> bool {
         })
 }
 
-/// One syntax element with its source text. Inside a symbol's contribution, `index` counts from 0 in
-/// the contribution's item subtree. Outside every contribution, `index` counts from 0 in the source unit.
-/// Both counts follow pre-order and skip the subtrees of nested contributions. The address selects a
-/// syntax element at the answer's `revision`.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = schema::declare_syntax_element_empty_defaults)]
-pub struct SyntaxElement {
-    /// Unit and byte range of the enclosing contribution. Absent for syntax outside every contribution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub contribution: Option<SourceUnitSpan>,
-    /// Pre-order position inside the contribution, or inside the unit when `contribution` is absent.
-    /// The contribution's item syntax element and the unit's file syntax element are 0.
-    #[schemars(range(min = 0_u64, max = 9_007_199_254_740_991_u64))]
-    pub index: u64,
-    /// The source unit the syntax element is written in: a project file, as
-    /// `rift://source/project/src/lib.rs`, or a package or runtime source unit for a syntax element of
-    /// a package or runtime symbol. It names no revision; the answer's `revision` does.
-    pub unit: SourceUnitId,
-    /// The grammar that produced this syntax element. It belongs to the identity because two
-    /// providers can produce different trees over the same file bytes.
-    pub language: Language,
-    /// What the syntax element is in the provider's vocabulary, such as `fn_item`, `mapping.key`, or
-    /// `selector.class`.
-    pub kind: ExactKind,
-    /// Portable structural classification, so a query can ask for bodies or imports without
-    /// knowing the grammar that produced them. Absent when empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub kinds: Vec<SyntaxKind>,
-    /// The bytes it spans, as offsets into the file.
-    pub range: TextRange,
-    /// The syntax element's exact source text: the bytes `range` spans at the read's revision.
-    pub source: String,
-    /// The syntax element's named parts, including its function body and documentation. Absent when empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub regions: Vec<SyntaxRegion>,
-    /// `index` of the syntax element this one is nested inside, in the same contribution or unit. Absent
-    /// for syntax element 0.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 0_u64, max = 9_007_199_254_740_991_u64))]
-    pub parent: Option<u64>,
-    /// Syntax facts the model has no field for, namespaced by the provider that emitted
-    /// them. Absent when empty.
-    #[serde(default, skip_serializing_if = "Extensions::is_empty")]
-    pub extensions: Extensions,
-}
-
 /// Portable structural kinds, so a filter can ask for bodies or imports without knowing the
 /// grammar that produced them.
 #[derive(
@@ -786,17 +742,7 @@ impl Language {
     }
 }
 
-/// One named part of a syntax element, and the bytes it spans.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SyntaxRegion {
-    /// Which part of the syntax element this is.
-    pub role: RegionRole,
-    /// Offsets into the file, on the same scale as `SyntaxElement.range`.
-    pub range: TextRange,
-}
-
-/// Most source bytes returned by one source read.
+/// Most bytes in one source read.
 pub const SOURCE_READ_BYTES_MAX: u64 = 1_048_576;
 
 fn default_max_results() -> u64 {
@@ -850,7 +796,7 @@ impl PackageIdentity {
             || self.name.len() > 4096
             || self.version.len() > 4096
         {
-            return Err(crate::identity::SymbolFqdnViolation::Length.into());
+            return Err(crate::identity::SymbolAddressViolation::Length.into());
         }
         let owner = crate::identity::SymbolNamespace::Package {
             manager: self.manager.clone(),
@@ -859,7 +805,7 @@ impl PackageIdentity {
         };
         owner.validate()?;
         if !owner.accepts_release(&self.version) {
-            return Err(crate::identity::SymbolFqdnViolation::Namespace.into());
+            return Err(crate::identity::SymbolAddressViolation::Namespace.into());
         }
         Ok(owner)
     }
@@ -905,14 +851,14 @@ impl RuntimeIdentity {
     /// not a canonical release of this runtime.
     pub fn namespace(&self) -> Result<crate::identity::SymbolNamespace, rift_error::RiftError> {
         if self.runtime.len() > 128 || self.version.len() > 4096 {
-            return Err(crate::identity::SymbolFqdnViolation::Length.into());
+            return Err(crate::identity::SymbolAddressViolation::Length.into());
         }
         let owner = crate::identity::SymbolNamespace::Runtime {
             runtime: self.runtime.clone(),
         };
         owner.validate()?;
         if !owner.accepts_release(&self.version) {
-            return Err(crate::identity::SymbolFqdnViolation::Namespace.into());
+            return Err(crate::identity::SymbolAddressViolation::Namespace.into());
         }
         Ok(owner)
     }
@@ -1051,8 +997,6 @@ pub const SOURCE_WARNINGS_MAX: usize = 8;
 pub enum SyntaxFramework {
     /// Angular templates owned by an imported `Component` decorator.
     Angular,
-    /// Tailwind directives and classes under a known major version.
-    Tailwind,
 }
 
 /// The public field bound that omitted one retained object from a read answer.
@@ -1062,7 +1006,7 @@ pub enum SyntaxFramework {
 pub struct ObjectUnavailable {
     /// Physical source unit, paired with `range`, or absent for a source-less object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<SourceUnitId>,
+    pub unit: Option<SourceAddress>,
     /// Original declaration range, paired with `unit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<TextRange>,
@@ -1080,7 +1024,7 @@ pub struct ObjectUnavailable {
 #[serde(deny_unknown_fields)]
 struct ObjectUnavailableInput {
     #[serde(default, deserialize_with = "crate::index::warning::present")]
-    unit: (bool, Option<SourceUnitId>),
+    unit: (bool, Option<SourceAddress>),
     #[serde(default, deserialize_with = "crate::index::warning::present")]
     range: (bool, Option<TextRange>),
     qualified_name: String,
@@ -1127,7 +1071,7 @@ pub enum ReadWarning {
     /// framework-specific facts whose context is missing are left out.
     FrameworkContextUnresolved {
         /// The source whose framework context is unresolved.
-        unit: SourceUnitId,
+        unit: SourceAddress,
         /// The framework whose context could not be established.
         framework: SyntaxFramework,
         /// The missing package version, configuration, or template source.
@@ -1148,7 +1092,7 @@ pub enum ReadWarning {
         name: String,
         /// Project declaration identities the caller can use to select another name.
         #[schemars(length(max = 3))]
-        alternatives: Vec<SymbolFqdn>,
+        alternatives: Vec<SymbolAddress>,
         /// Why closest declarations could not be selected within the work bound.
         /// Absent when every selected declaration was compared or scope is `global`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1234,7 +1178,7 @@ pub enum ReadWarning {
         matches_per_file: u64,
         /// The files cut at the bound.
         #[schemars(length(max = 8))]
-        files: Vec<SourceUnitId>,
+        files: Vec<SourceAddress>,
     },
     /// The trigram index `pattern` selects its files through lacks rows of stored file
     /// text, and verifying those rows beside the selected ones would pass the `[search]`
@@ -1268,7 +1212,7 @@ pub enum ReadWarning {
         /// The file the warning names. Absent on the one warning that counts the files
         /// past `SOURCE_WARNINGS_MAX`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        unit: Option<SourceUnitId>,
+        unit: Option<SourceAddress>,
         /// Why the warning was raised - prose for a reader; nothing keys on it.
         #[schemars(length(max = 4096))]
         detail: String,
@@ -1294,7 +1238,7 @@ pub enum ReadWarning {
     LargeFileUnparsed {
         /// The files held as text alone.
         #[schemars(length(max = 8))]
-        files: Vec<SourceUnitId>,
+        files: Vec<SourceAddress>,
         /// Why the warning was raised - prose for a reader; nothing keys on it.
         #[schemars(length(max = 4096))]
         detail: String,
@@ -1307,7 +1251,7 @@ pub enum ReadWarning {
     LockfileExcluded {
         /// The selected lockfiles search leaves out.
         #[schemars(length(max = 8))]
-        files: Vec<SourceUnitId>,
+        files: Vec<SourceAddress>,
         /// Why the warning was raised - prose for a reader; nothing keys on it.
         #[schemars(length(max = 4096))]
         detail: String,
@@ -1316,7 +1260,7 @@ pub enum ReadWarning {
     /// field. The answer carries what normalization selected.
     SymbolDisagreement {
         /// The symbol whose presentation facts disagree.
-        symbol: SymbolFqdn,
+        symbol: SymbolAddress,
         /// Providers whose Contribution carries a differing value for at least one
         /// presentation field, sorted and deduplicated.
         #[schemars(length(min = 1))]
@@ -1552,29 +1496,6 @@ pub enum GlobalPageWarningCode {
     Unknown,
 }
 
-/// One named part of a syntax element. A language marks these out inside a declaration, so an
-/// operation can address the body of a function without addressing its documentation.
-#[derive(
-    Clone, Copy, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum RegionRole {
-    /// The stretch that best identifies the syntax element when presented.
-    Selection,
-    /// The name being declared.
-    Name,
-    /// The declaration up to where the body starts.
-    Header,
-    /// The implementation, without documentation or header.
-    Body,
-    /// The interior of the syntax element without its delimiters.
-    Content,
-    /// The doc comment attached to the declaration.
-    Documentation,
-    /// The full extent including what surrounds the syntax element proper.
-    Enclosing,
-}
-
 /// One directed edge between two symbols. Its occurrence is where it was read from, and its
 /// derivation is how much the provider knew when it was read.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -1582,7 +1503,7 @@ pub enum RegionRole {
 #[schemars(transform = schema::declare_edge_empty_defaults)]
 pub struct Edge {
     /// The symbol the edge starts at.
-    pub from: SymbolFqdn,
+    pub from: SymbolAddress,
     /// What the edge is in this provider's vocabulary, such as `import`, `use`, or
     /// `implements`.
     pub kind: ExactKind,
@@ -1592,7 +1513,7 @@ pub struct Edge {
     pub kinds: Vec<EdgeKind>,
     /// The symbol the edge points at. One Rift cannot read carries the `external` origin;
     /// the edge is the same either way.
-    pub to: SymbolFqdn,
+    pub to: SymbolAddress,
     /// Exact physical occurrence when this edge was read from source, independent of
     /// whether the provider supplied a source syntax element.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1952,7 +1873,6 @@ impl JsonSchema for SearchScope {
     fn json_schema(_: &mut schemars::SchemaGenerator) -> Schema {
         schemars::json_schema!({
             "type": "string",
-            "maxLength": crate::identity::SYMBOL_FQDN_BYTES_MAX,
             "anyOf": [
                 {"enum": ["local", "global", "all"]},
                 {
@@ -2011,7 +1931,7 @@ pub struct Signature {
     /// The generic parameters this form declares, each as the symbol that declares it.
     /// Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub type_parameters: Vec<SymbolFqdn>,
+    pub type_parameters: Vec<SymbolAddress>,
     /// Types this form declares it can raise. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub throws: Vec<TypeExpression>,
@@ -2033,7 +1953,7 @@ pub struct SignatureLink {
     /// Offsets into the rendered string in `Signature.display`.
     pub range: TextRange,
     /// The symbol that stretch of text names.
-    pub symbol: SymbolFqdn,
+    pub symbol: SymbolAddress,
 }
 
 /// A copy of source from the catalog. The unit may belong to the project, a dependency, or
@@ -2116,135 +2036,38 @@ pub enum SourceLocationKind {
 #[serde(deny_unknown_fields)]
 pub struct SourceSpan {
     /// Which file the offsets are into.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// The bytes, as offsets into that file.
     pub range: TextRange,
 }
-
-/// Internal lookup identity of one physical source unit: its defining package or runtime owner
-/// and original root-relative path, or its source resolver and canonical unit key. Project sources use
-/// `rift://source/project/src/lib.rs`. The codec validates ownership, UTF-8, relative paths
-/// and canonical percent-encoding before lookup. Content digests remain separate from source
-/// addresses. [`SourceAddress`] selects bytes at an explicit source state.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(transparent)]
-pub struct SourceUnitId(pub String);
-
-impl JsonSchema for SourceUnitId {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        "SourceUnitId".into()
-    }
-
-    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        schemars::json_schema!({
-            "type": "string",
-            "minLength": 17,
-            "maxLength": crate::identity::SYMBOL_FQDN_BYTES_MAX,
-            "pattern": crate::identity::SOURCE_UNIT_ID_PATTERN,
-            "if": {"pattern": "^rift://source/(?:cargo|npm|pypi|stdlib)/"},
-            "then": {"pattern": crate::identity::RELEASED_SOURCE_UNIT_ID_PATTERN},
-            "else": {"pattern": crate::identity::GENERIC_SOURCE_UNIT_ID_PATTERN},
-            "not": {"anyOf": [
-                {"pattern": "/\\.{1,2}(?:/|$)"},
-                {"pattern": "^rift://source/[^/]+/[A-Za-z]:"},
-                {"pattern": "^rift://source/(?:cargo|pypi)/[^/]*@"},
-                {"pattern": "^rift://source/npm/(?:@[^/]+/)?[^/]+@[^/]+/~/"},
-                {"pattern": crate::identity::RELEASED_SOURCE_DRIVE_PATTERN}
-            ]},
-            "description": "Physical source identity with a package or runtime namespace, or a source resolver and canonical unit key. A released source uses `/~/` before its root-relative path. The reader selects revision and origin separately.",
-            "examples": [
-                "rift://source/project/src/lib.rs",
-                "rift://source/npm/@types/node/~/fs.d.ts",
-                "rift://source/stdlib/cpython/~/Lib/sys.py"
-            ]
-        })
-    }
-}
-
-impl SourceUnitId {
-    /// Accepts one canonical physical source identity.
-    ///
-    /// # Errors
-    /// Returns a violation for malformed ownership, paths, UTF-8 or encoding.
-    pub fn parse(value: &str) -> Result<Self, rift_error::RiftError> {
-        crate::identity::parse_source_unit_identity(value)?;
-        Ok(Self(value.to_owned()))
-    }
-
-    /// The source unit of one file of the project tree a read targets, as
-    /// `rift://source/project/src/lib.rs`: the path in the canonical source-unit encoding.
-    /// It validates nothing; every consumer that accepts a unit decodes it through
-    /// [`Self::parse`], which refuses a path no project file can have.
-    #[must_use]
-    pub fn project(path: &str) -> Self {
-        let key = crate::identity::encode_source_unit_key(path);
-        Self(format!("{PROJECT_SOURCE_UNIT_PREFIX}{key}"))
-    }
-
-    /// The project-relative path of a project source unit; absent for a package, runtime,
-    /// or custom resolver unit.
-    #[must_use]
-    pub fn project_path(&self) -> Option<String> {
-        let key = self.0.strip_prefix(PROJECT_SOURCE_UNIT_PREFIX)?;
-        crate::identity::decode_source_unit_key(key).ok()
-    }
-
-    /// Returns the canonical physical source address.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Whether this canonical physical source identity uses the project resolver.
-    #[must_use]
-    pub fn is_project(&self) -> bool {
-        crate::identity::source_unit_is_project(&self.0).is_ok_and(|project| project)
-    }
-}
-
-impl<'de> Deserialize<'de> for SourceUnitId {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        crate::identity::parse_source_unit_identity(&value).map_err(serde::de::Error::custom)?;
-        Ok(Self(value))
-    }
-}
-
-/// The prefix of every project source unit: the `project` resolver of the tree a read
-/// targets.
-const PROJECT_SOURCE_UNIT_PREFIX: &str = "rift://source/project/";
 
 /// One byte range in a source-catalog unit.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceUnitSpan {
     /// Source unit containing the bytes.
-    pub unit: SourceUnitId,
+    pub unit: SourceAddress,
     /// Half-open UTF-8 byte range in that unit.
     pub range: TextRange,
 }
 
 impl SourceUnitSpan {
     /// Addresses these bytes in the served project's saved worktree.
-    /// The source-unit key remains an internal lookup identity; this address selects bytes.
     ///
     /// # Errors
-    /// Refuses a non-project unit, a noncanonical unit or an invalid byte range.
+    /// Refuses a file outside the saved worktree or an invalid byte range.
     pub fn saved_worktree_address(&self) -> Result<SourceAddress, rift_error::RiftError> {
-        SourceUnitId::parse(self.unit.as_str())?;
-        let path = self.unit.project_path().ok_or_else(|| {
-            rift_error::errors::core::source_unit_id_invalid_address()
+        if self.unit.local_path().is_none() {
+            return Err(rift_error::errors::core::source_unit_id_invalid_address()
                 .identity("source_unit")
-                .error()
-        })?;
-        SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path))
-            .range(self.range.clone())
-            .build()
+                .error());
+        }
+        self.unit.with_range(self.range.clone())
     }
 }
 
-/// Readable Symbol assembled from normalized Contributions. Source structure lives in `SyntaxElement`
-/// and is connected through Edge.
+/// Readable Symbol assembled from normalized Contributions. Source structure comes from source
+/// reads, and relations to other symbols are edges.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[schemars(transform = schema::declare_symbol_empty_defaults)]
 pub struct Symbol {
@@ -2252,7 +2075,7 @@ pub struct Symbol {
     /// unestablished symbol: no accepted evidence, or more than one, established its
     /// identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fqdn: Option<SymbolFqdn>,
+    pub fqdn: Option<SymbolAddress>,
     /// Defining registry of a package symbol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<crate::identity::Registry>,
@@ -2280,7 +2103,7 @@ pub struct Symbol {
     /// a function. Ownership is not lexical: a Go method sits beside its type and a Rust
     /// method inside an `impl` block, both naming the type here; absent at the top level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub container: Option<SymbolFqdn>,
+    pub container: Option<SymbolAddress>,
     /// Language keywords qualifying the declaration: `export`, `async`, `const`. Absent
     /// when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2421,15 +2244,6 @@ pub enum SymbolKind {
     Generator,
 }
 
-/// Most declarations one commit may change and still count toward co-change edges. A commit
-/// changing more of them, such as a sweeping rename, counts toward none, and
-/// [`CoChangeTruncation::commits_past_bound`] counts it.
-pub const CO_CHANGE_COMMIT_DECLARATIONS_MAX: usize = 256;
-
-/// Most `co_changes` edges one symbol history answers. The symbols changed in the most shared
-/// commits come first; [`CoChangeTruncation::symbols_past_bound`] counts the rest.
-pub const CO_CHANGE_SYMBOLS_MAX: usize = 32;
-
 /// One symbol's history as edges from the symbol to the points that touched it. A project
 /// symbol's history names commits and the symbols changed beside it: it follows first
 /// parents from the served revision, or the selected releases in version order, through the
@@ -2442,19 +2256,10 @@ pub const CO_CHANGE_SYMBOLS_MAX: usize = 32;
 #[serde(deny_unknown_fields)]
 pub struct SymbolHistory {
     /// The symbol the history is for.
-    pub symbol: SymbolFqdn,
+    pub symbol: SymbolAddress,
     /// The commit edges newest first, then the `co_changes` edges, most shared commits
     /// first. A package or runtime symbol's release edges come newest release first.
     pub edges: Vec<HistoryEdge>,
-    /// Whether the history reached the repository's first commit, or for a package or
-    /// runtime symbol the oldest collected release of its namespace. `false` when the
-    /// `max_revisions` bound, a shallow clone's boundary, or the oldest selected release
-    /// ended it first, or while the history store has not yet analyzed the served
-    /// revision, so commits older than the listed ones may have touched the symbol.
-    pub complete: bool,
-    /// The co-change edges the co-change bounds left out. Absent when they left out none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub co_changes_truncated: Option<CoChangeTruncation>,
 }
 
 /// One edge from a symbol in its history. Every commit edge names the commit as a
@@ -2495,7 +2300,7 @@ pub enum HistoryEdge {
     /// history lists.
     CoChanges {
         /// The other symbol, as the served tree identifies it.
-        symbol: SymbolFqdn,
+        symbol: SymbolAddress,
         /// How many listed commits changed both symbols.
         commits: u64,
     },
@@ -2538,25 +2343,35 @@ impl HistoryEdge {
 }
 
 impl SymbolHistory {
+    /// Checks the selected source owner independently of the logical symbol address.
+    #[must_use]
+    pub fn is_valid_in(
+        &self,
+        requested: &SymbolAddress,
+        owner: &crate::identity::SymbolAddressNamespace,
+    ) -> bool {
+        self.is_valid_for(requested)
+            && self.edges.iter().all(|edge| match edge.release() {
+                Some(revision) => revision.answers_for(owner),
+                None => owner.is_local(),
+            })
+    }
+
     /// Whether this history may answer for `requested`: it names that symbol, a project
     /// symbol's history carries no release edge, and a package or runtime symbol's history
-    /// carries only release edges naming releases of the symbol's namespace and no
-    /// `co_changes_truncated`.
+    /// carries only release edges naming releases of the symbol's namespace.
     #[must_use]
-    pub fn is_valid_for(&self, requested: &SymbolFqdn) -> bool {
-        let owner = requested.namespace();
+    pub fn is_valid_for(&self, requested: &SymbolAddress) -> bool {
         if self.symbol != *requested {
             return false;
         }
-        if owner.is_local() {
-            return self.edges.iter().all(|edge| edge.release().is_none());
+        if self.edges.iter().all(|edge| edge.release().is_none()) {
+            return true;
         }
-        self.co_changes_truncated.is_none()
-            && self.edges.iter().all(|edge| {
-                edge.release().is_some_and(|revision| {
-                    revision.answers_for_symbol(requested) && revision.release_version().is_some()
-                })
-            })
+        self.edges.iter().all(|edge| {
+            edge.release()
+                .is_some_and(|revision| revision.release_version().is_some())
+        })
     }
 }
 
@@ -2595,20 +2410,7 @@ pub enum HistoryChange {
     DecoratorsChanged,
 }
 
-/// The co-change edges a symbol history left out, counted per bound.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct CoChangeTruncation {
-    /// Listed commits that changed too many declarations to count toward any co-change
-    /// edge.
-    pub commits_past_bound: u64,
-    /// Co-changed symbols past the most `co_changes` edges one history answers.
-    pub symbols_past_bound: u64,
-}
-
-pub use crate::identity::{
-    SourceAddress, SourceNamespace, SourceTarget, SymbolAddress, SymbolFqdn,
-};
+pub use crate::identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolAddress};
 
 /// Where a symbol belongs and how its declaration came to exist. Source location and
 /// generation are separate: generated code can belong to the project or to a dependency.
@@ -2775,7 +2577,7 @@ pub struct TypeExpression {
     /// The symbol that declares this type, where one does. Absent for a structural type,
     /// which has a spelling and nothing to open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolved: Option<SymbolFqdn>,
+    pub resolved: Option<SymbolAddress>,
     /// Type facts the model has no field for, namespaced by the provider that emitted them.
     /// Absent when empty.
     #[serde(default, skip_serializing_if = "Extensions::is_empty")]
@@ -2790,7 +2592,7 @@ mod tests {
         Digest, EdgeKind, GLOBAL_WARNING_DETAIL_CHARS_MAX, GlobalFailureClass,
         GlobalPageWarningCode, LANGUAGE_IDENTITY_PATTERN, Language, PAGE_DEFAULT, PAGE_LIMIT_MAX,
         PackageIdentity, REVISION_ID_BYTES_MAX, ReadWarning, RevisionId, RevisionIdViolation,
-        SOURCE_WARNINGS_MAX, SearchScope, SourceUnitId, Symbol, SymbolFqdn, SymbolLookupParams,
+        SOURCE_WARNINGS_MAX, SearchScope, SourceAddress, Symbol, SymbolAddress, SymbolLookupParams,
     };
     use schemars::schema_for;
     use serde_json::json;
@@ -2806,32 +2608,26 @@ mod tests {
         assert!(serde_json::from_value::<super::ExtensionValue>(serde_json::json!({})).is_err());
     }
 
-    /// A project file is a source unit of the `project` resolver: its path round-trips through
-    /// the source unit codec, and a path no project file can have refuses.
+    /// A project file is a saved-worktree source address: its path round-trips through the
+    /// address codec, and a path no project file can have refuses.
     #[test]
     fn a_project_file_is_a_project_source_unit() {
-        let unit = SourceUnitId::project("packages/@scope/caf\u{e9} file.rs");
+        let unit =
+            SourceAddress::local_file("packages/@scope/caf\u{e9} file.rs").expect("local file");
         assert_eq!(
             unit.as_str(),
-            "rift://source/project/packages/@scope/caf%C3%A9%20file.rs"
+            "rift://source?namespace=local&path=packages/@scope/caf%C3%A9%20file.rs"
         );
-        assert!(unit.is_project());
-        assert_eq!(
-            unit.project_path().as_deref(),
-            Some("packages/@scope/caf\u{e9} file.rs")
-        );
-        assert!(SourceUnitId::parse(unit.as_str()).is_ok_and(|parsed| parsed == unit));
+        assert_eq!(unit.local_path(), Some("packages/@scope/caf\u{e9} file.rs"));
+        assert!(SourceAddress::parse(unit.as_str()).is_ok_and(|parsed| parsed == unit));
         let package =
-            SourceUnitId::parse("rift://source/cargo/demo/~/src/lib.rs").expect("package unit");
-        assert_eq!(package.project_path(), None);
+            SourceAddress::parse("rift://source?namespace=cargo&package=demo&path=src/lib.rs")
+                .expect("package unit");
+        assert_eq!(package.local_path(), None);
         for refused in ["", "/src/lib.rs", "src/../lib.rs", "src//lib.rs"] {
-            let spelled = SourceUnitId::project(refused);
-            assert!(
-                SourceUnitId::parse(spelled.as_str()).is_err(),
-                "{refused:?}"
-            );
+            assert!(SourceAddress::local_file(refused).is_err(), "{refused:?}");
         }
-        assert!(serde_json::from_value::<SourceUnitId>(json!("rift://file/src/lib.rs")).is_err());
+        assert!(serde_json::from_value::<SourceAddress>(json!("rift://file/src/lib.rs")).is_err());
     }
 
     #[test]
@@ -2842,16 +2638,19 @@ mod tests {
             (json!({}), true),
             (json!({"unit":null,"range":null}), true),
             (
-                json!({"unit":"rift://source/project/lib.rs","range":{"start":1,"end":8}}),
+                json!({"unit":"rift://source?namespace=local&path=lib.rs","range":{"start":1,"end":8}}),
                 true,
             ),
-            (json!({"unit":"rift://source/project/lib.rs"}), false),
+            (
+                json!({"unit":"rift://source?namespace=local&path=lib.rs"}),
+                false,
+            ),
             (json!({"range":{"start":1,"end":8}}), false),
             (json!({"unit":null}), false),
             (json!({"range":null}), false),
             (json!({"unit":null,"range":{"start":1,"end":8}}), false),
             (
-                json!({"unit":"rift://source/project/lib.rs","range":null}),
+                json!({"unit":"rift://source?namespace=local&path=lib.rs","range":null}),
                 false,
             ),
         ] {
@@ -2884,8 +2683,8 @@ mod tests {
             json!({"field":""}),
             json!({"field":"x".repeat(129)}),
             json!({"bound":0}),
-            json!({"unit":"rift://source/project/lib.rs","range":{"start":8,"end":1}}),
-            json!({"unit":"rift://source/project/../lib.rs","range":{"start":1,"end":8}}),
+            json!({"unit":"rift://source?namespace=local&path=lib.rs","range":{"start":8,"end":1}}),
+            json!({"unit":"rift://source?namespace=local&path=../lib.rs","range":{"start":1,"end":8}}),
             json!({"unexpected":true}),
         ] {
             let mut wire = json!({"code":"object_unavailable", "qualified_name":"start",
@@ -2967,12 +2766,7 @@ mod tests {
             assert!(!validator.is_valid(&json!(wire)));
             assert!(serde_json::from_value::<SearchScope>(json!(wire)).is_err());
         }
-        for name in [
-            String::new(),
-            "global".to_owned(),
-            "Api".to_owned(),
-            "x".repeat(crate::identity::SYMBOL_FQDN_BYTES_MAX + 1),
-        ] {
+        for name in [String::new(), "global".to_owned(), "Api".to_owned()] {
             assert!(serde_json::to_value(SearchScope::NamedLocal { name: name.clone() }).is_err());
             assert!(
                 serde_json::to_value(SearchScope::NamedProfileLocal {
@@ -2990,28 +2784,6 @@ mod tests {
             );
             assert!(serde_json::to_value(SearchScope::ProfileLocal { name }).is_err());
         }
-    }
-
-    #[test]
-    fn search_scope_named_bound_matches_the_shared_codec_and_schema() {
-        let name = "x".repeat(crate::identity::SYMBOL_FQDN_BYTES_MAX - "local@".len());
-        let scope = SearchScope::NamedLocal { name };
-        let wire = serde_json::to_value(&scope).expect("exact bound serializes");
-        assert_eq!(
-            serde_json::from_value::<SearchScope>(wire.clone()).expect("exact bound parses"),
-            scope
-        );
-        let past_bound = format!("{}x", wire.as_str().expect("scope is a string"));
-        assert!(serde_json::from_value::<SearchScope>(json!(past_bound)).is_err());
-        let schema = serde_json::to_value(schema_for!(SearchScope)).expect("schema serializes");
-        assert_eq!(
-            schema["maxLength"],
-            json!(crate::identity::SYMBOL_FQDN_BYTES_MAX)
-        );
-        assert_eq!(
-            schema["anyOf"][1]["pattern"],
-            json!(crate::identity::LOCAL_SCOPE_PATTERN)
-        );
     }
 
     #[test]
@@ -3052,62 +2824,11 @@ mod tests {
     }
 
     #[test]
-    fn search_project_profile_scope_bound_matches_the_shared_codec_and_schema() {
-        let name = "x".repeat(crate::identity::SYMBOL_FQDN_BYTES_MAX - "local@sample:".len());
-        let scope = SearchScope::NamedProfileLocal {
-            project: "sample".to_owned(),
-            name: name.clone(),
-        };
-        let wire = serde_json::to_value(&scope).expect("exact project profile bound serializes");
-        assert_eq!(
-            serde_json::from_value::<SearchScope>(wire.clone())
-                .expect("exact project profile bound parses"),
-            scope
-        );
-        let schema = serde_json::to_value(schema_for!(SearchScope)).expect("scope schema");
-        let validator = jsonschema::validator_for(&schema).expect("scope schema compiles");
-        assert!(validator.is_valid(&wire));
-        let overbound = json!(format!("local@sample:{name}x"));
-        assert!(!validator.is_valid(&overbound));
-        assert!(serde_json::from_value::<SearchScope>(overbound).is_err());
-        assert_eq!(
-            scope.project_namespace(),
-            Some(crate::identity::SymbolNamespace::NamedProfileLocal {
-                project: "sample".to_owned(),
-                name,
-            })
-        );
-        assert!(scope.is_project());
-        assert!(!SearchScope::All.is_project());
-        assert_eq!(SearchScope::Global.project_namespace(), None);
-    }
-
-    #[test]
-    fn search_profile_scope_bound_and_default_preserve_primary_project() {
+    fn search_profile_scope_default_preserves_primary_project() {
         assert_eq!(SearchScope::default(), SearchScope::Local);
         assert_ne!(
             serde_json::from_value::<SearchScope>(json!("local:docs")).expect("profile scope"),
             serde_json::from_value::<SearchScope>(json!("local@docs")).expect("project scope"),
-        );
-        let name = "x".repeat(crate::identity::SYMBOL_FQDN_BYTES_MAX - "local:".len());
-        let scope = SearchScope::ProfileLocal { name: name.clone() };
-        let wire = serde_json::to_value(&scope).expect("exact profile bound serializes");
-        assert_eq!(
-            serde_json::from_value::<SearchScope>(wire.clone())
-                .expect("exact profile bound parses"),
-            scope
-        );
-        let schema = serde_json::to_value(schema_for!(SearchScope)).expect("scope schema");
-        let validator = jsonschema::validator_for(&schema).expect("scope schema compiles");
-        assert!(validator.is_valid(&wire));
-        let overbound = json!(format!("local:{name}x"));
-        assert!(!validator.is_valid(&overbound));
-        assert!(serde_json::from_value::<SearchScope>(overbound).is_err());
-        assert!(
-            serde_json::to_value(SearchScope::ProfileLocal {
-                name: format!("{name}x")
-            })
-            .is_err()
         );
     }
 
@@ -3528,17 +3249,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn source_unit_id_schema_pattern_is_resolver_then_project_path_charset() {
-        let schema = serde_json::to_value(schema_for!(SourceUnitId)).expect("source unit schema");
-        assert_eq!(
-            schema["pattern"],
-            json!(
-                r"^rift://source/[a-z][a-z0-9_.-]{0,127}/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*$"
-            )
-        );
-    }
-
     /// Every served identity accepts an `@` inside its path. `rift_core::encode_path`
     /// keeps `@` literal because RFC
     /// 3986 lists it in the path set, so a pattern that left it out refused an identity the
@@ -3547,21 +3257,20 @@ mod tests {
     fn every_identity_pattern_accepts_the_path_bytes_the_encoder_keeps() {
         let cases = [
             (
-                serde_json::to_value(schema_for!(SourceUnitId)).expect("source unit schema"),
-                "rift://source/project/packages/@scope/name/package.json",
+                serde_json::to_value(schema_for!(SourceAddress)).expect("source unit schema"),
+                "rift://source?namespace=local&path=packages/@scope/name/package.json",
             ),
             (
-                serde_json::to_value(schema_for!(SymbolFqdn)).expect("symbol schema"),
-                "rift://symbol/local/~/json/packages/@scope/name/name",
+                serde_json::to_value(schema_for!(SymbolAddress)).expect("symbol schema"),
+                "rift://symbol/json/packages/@scope/name/name",
             ),
         ];
         for (schema, identity) in cases {
-            let pattern = schema["pattern"].as_str().expect("an advertised pattern");
             let validator = jsonschema::validator_for(&schema)
                 .expect("the advertised identity schema compiles");
             assert!(
                 validator.is_valid(&json!(identity)),
-                "{pattern} must accept {identity}"
+                "{schema} must accept {identity}"
             );
         }
     }
@@ -3595,31 +3304,35 @@ mod tests {
             ),
             (
                 ReadWarning::SourceUnavailable {
-                    unit: Some(SourceUnitId(
-                        "rift://source/project/src/invalid.rs".to_owned(),
-                    )),
+                    unit: Some(
+                        SourceAddress::parse("rift://source?namespace=local&path=src/invalid.rs")
+                            .expect("source address"),
+                    ),
                     detail: "src/invalid.rs is not UTF-8 and is absent from the index".to_owned(),
                 },
                 json!({
                     "code": "source_unavailable",
-                    "unit": "rift://source/project/src/invalid.rs",
+                    "unit": "rift://source?namespace=local&path=src/invalid.rs",
                     "detail": "src/invalid.rs is not UTF-8 and is absent from the index",
                 }),
             ),
             (
                 ReadWarning::LockfileExcluded {
-                    files: vec![SourceUnitId("rift://source/project/Cargo.lock".to_owned())],
+                    files: vec![
+                        SourceAddress::parse("rift://source?namespace=local&path=Cargo.lock")
+                            .expect("source address"),
+                    ],
                     detail: "Cargo.lock is left out of search".to_owned(),
                 },
                 json!({
                     "code": "lockfile_excluded",
-                    "files": ["rift://source/project/Cargo.lock"],
+                    "files": ["rift://source?namespace=local&path=Cargo.lock"],
                     "detail": "Cargo.lock is left out of search",
                 }),
             ),
             (
                 ReadWarning::SymbolDisagreement {
-                    symbol: SymbolFqdn::parse("rift://symbol/local/~/rust/app/Beacon")
+                    symbol: SymbolAddress::parse("rift://symbol/rust/app/Beacon")
                         .expect("canonical symbol FQDN"),
                     providers: vec!["history".to_owned(), "syntax".to_owned()],
                     detail: "normalization selected one presentation for this symbol; \
@@ -3628,7 +3341,7 @@ mod tests {
                 },
                 json!({
                     "code": "symbol_disagreement",
-                    "symbol": "rift://symbol/local/~/rust/app/Beacon",
+                    "symbol": "rift://symbol/rust/app/Beacon",
                     "providers": ["history", "syntax"],
                     "detail": "normalization selected one presentation for this symbol; \
                                history, syntax disagree on at least one field",
@@ -3857,12 +3570,15 @@ mod tests {
     fn the_pattern_matches_truncation_warning_round_trips_and_bounds_its_files() {
         let warning = ReadWarning::PatternMatchesTruncated {
             matches_per_file: 1_000,
-            files: vec![SourceUnitId("rift://source/project/src/many.rs".to_owned())],
+            files: vec![
+                SourceAddress::parse("rift://source?namespace=local&path=src/many.rs")
+                    .expect("source address"),
+            ],
         };
         let wire = json!({
             "code": "pattern_matches_truncated",
             "matches_per_file": 1_000,
-            "files": ["rift://source/project/src/many.rs"],
+            "files": ["rift://source?namespace=local&path=src/many.rs"],
         });
         assert_eq!(serde_json::to_value(&warning).expect("serialize"), wire);
         let parsed: ReadWarning = serde_json::from_value(wire).expect("deserialize");
@@ -3917,12 +3633,15 @@ mod tests {
             ),
             (
                 ReadWarning::LargeFileUnparsed {
-                    files: vec![SourceUnitId("rift://source/project/big.js".to_owned())],
+                    files: vec![
+                        SourceAddress::parse("rift://source?namespace=local&path=big.js")
+                            .expect("source address"),
+                    ],
                     detail: "big.js is past max_file".to_owned(),
                 },
                 json!({
                     "code": "large_file_unparsed",
-                    "files": ["rift://source/project/big.js"],
+                    "files": ["rift://source?namespace=local&path=big.js"],
                     "detail": "big.js is past max_file",
                 }),
             ),
@@ -4038,46 +3757,12 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_symbol_fqdn_serde_and_schema_use_the_canonical_codec() {
-        let schema = serde_json::to_value(schema_for!(SymbolFqdn)).expect("symbol schema");
-        let validator = jsonschema::validator_for(&schema).expect("symbol validator");
-        for value in [
-            "rift://symbol/local/~/python/app#member",
-            "rift://symbol/cargo/example/~/rust/example#member",
-            "rift://symbol/stdlib/python/~/python/sys#version",
-        ] {
-            let parsed: SymbolFqdn = serde_json::from_value(json!(value)).expect("canonical ID");
-            assert_eq!(
-                serde_json::to_value(parsed).expect("symbol serialization"),
-                json!(value)
-            );
-            assert!(validator.is_valid(&json!(value)), "{value}");
-        }
-        for value in [
-            "rift://symbol/rust/src/lib.rs/member#",
-            "rift://symbol/local/~/python/app//member",
-            "rift://symbol/local/~/python/app/../member",
-        ] {
-            assert!(
-                serde_json::from_value::<SymbolFqdn>(json!(value)).is_err(),
-                "{value}"
-            );
-            assert!(SymbolFqdn::parse(value).is_err(), "{value}");
-            assert!(!validator.is_valid(&json!(value)), "{value}");
-        }
-        let overbound = format!("rift://symbol/local/~/python/app/{}", "S".repeat(8192));
-        assert!(serde_json::from_value::<SymbolFqdn>(json!(overbound)).is_err());
-        assert!(SymbolFqdn::parse(&overbound).is_err());
-        assert!(!validator.is_valid(&json!(overbound)));
-    }
-
-    #[test]
     fn source_unit_id_round_trips_a_project_file_and_a_nested_path() {
         for id in [
-            "rift://source/project/lib.rs",
-            "rift://source/project/crates/rift-server/src/read.rs",
+            "rift://source?namespace=local&path=lib.rs",
+            "rift://source?namespace=local&path=crates/rift-server/src/read.rs",
         ] {
-            let parsed: SourceUnitId = serde_json::from_value(json!(id)).expect("deserialize");
+            let parsed: SourceAddress = serde_json::from_value(json!(id)).expect("deserialize");
             assert_eq!(serde_json::to_value(&parsed).expect("serialize"), json!(id));
         }
     }

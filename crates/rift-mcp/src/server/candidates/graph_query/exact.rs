@@ -1,13 +1,14 @@
 //! Revision-pinned facts for an explicitly selected package or runtime symbol.
 
-use rift_error::RiftError;
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
-use rift_protocol::read::{ReadWarning, Symbol, SyntaxElement};
+use rift_error::{RiftError, errors};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
+use rift_protocol::read::{ReadWarning, Symbol};
 use rift_protocol::revision::Revision;
 use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::{ExactSymbolParams, ExactSymbolResult, SymbolUnavailableReason};
 use rift_search::sparql::{
-    GraphDatasetBuilder, GraphFact, GraphQuery, RevisionIri, SymbolAddress, SymbolSelection,
+    GraphDatasetBuilder, GraphFact, GraphQuery, RevisionIri, SymbolNode, SymbolSelection,
+    SyntaxLocation,
 };
 
 use super::super::super::ResolvedWorkspace;
@@ -19,7 +20,7 @@ pub(super) struct ExactFacts {
     revision: RevisionIri,
     symbol: Option<Box<Symbol>>,
     history: Option<rift_protocol::read::SymbolHistory>,
-    kinds: Vec<SyntaxElement>,
+    sources: Vec<crate::global::SelectedSource>,
     source: bool,
     partial: bool,
     warnings: Vec<ReadWarning>,
@@ -44,7 +45,7 @@ impl ExactFacts {
             revision: RevisionIri::parse(&revision.to_string())?,
             symbol: None,
             history: None,
-            kinds: Vec::new(),
+            sources: Vec::new(),
             source,
             partial: false,
             warnings: Vec::new(),
@@ -62,25 +63,28 @@ impl ExactFacts {
         };
         let id = symbol.fqdn.as_ref().ok_or_else(coverage_failure)?;
         dataset.insert(GraphFact::SymbolDetails {
-            address: SymbolAddress::Established(id),
+            address: SymbolNode::Established(id),
             name: &symbol.name,
             kind: &symbol.kind.0,
             language: &symbol.language,
             revision: &self.revision,
         })?;
         if let Some(history) = &self.history {
-            if !history.complete {
-                return Err(coverage_failure());
-            }
             dataset.insert_history(history)?;
         }
-        for syntax_element in &self.kinds {
-            dataset.insert_declared_syntax_element(
-                id,
-                &self.revision,
-                syntax_element,
-                self.source,
-            )?;
+        for selected in &self.sources {
+            for span in &selected.spans {
+                dataset.insert_contribution_syntax(
+                    id,
+                    &self.revision,
+                    SyntaxLocation {
+                        unit: &span.unit,
+                        range: &span.range,
+                    },
+                    &selected.read,
+                    self.source,
+                )?;
+            }
         }
         Ok(())
     }
@@ -105,20 +109,20 @@ impl RiftMcp {
         resolved: &ResolvedWorkspace,
         query: &GraphQuery,
         requested_revision: Option<&Revision>,
+        selected_owner: &SymbolNamespace,
     ) -> Result<Result<Option<ExactFacts>, SearchUnavailable>, RiftError> {
         let contributions = query.syntax_element_selection();
         let Some(id) = selected_symbol(query) else {
             return Ok(Ok(None));
         };
-        let identity = SymbolFqdn::parse(id)?;
-        if identity.namespace().is_local() {
+        if selected_owner.is_local() {
             return Ok(Ok(None));
         }
         let requested_revision =
             requested_revision.filter(|revision| revision.release_version().is_some());
         let configuration = resolved.published.configuration.global_configuration();
         let context = resolved.published.reads.dependency_context();
-        let owner = identity.namespace();
+        let owner = selected_owner.address_namespace();
         let registry = match &owner {
             SymbolNamespace::Package { manager, .. } => {
                 configuration.registries.for_manager(manager)
@@ -135,7 +139,7 @@ impl RiftMcp {
         else {
             return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
         };
-        let id = SymbolFqdn::parse(id)?;
+        let id = SymbolAddress::parse(id)?;
         let mut request = exact_request(&id, &revision, registry.clone());
         request.include.history = query.history_selection().is_some();
         if contributions.is_some() {
@@ -210,13 +214,23 @@ impl RiftMcp {
         request.max_results = SOURCE_SYNTAX_PAGE_MAX;
         let client = self.global.client(configuration).await?;
         loop {
-            let page =
-                crate::global::source_syntax_page(&client, &selected, &mut result.publication)
-                    .await?;
-            if page.revision != revision || page.fqdn != id {
+            let ExactSymbolResult::Found {
+                symbol,
+                revision: answered,
+                pagination,
+                warnings,
+                ..
+            } = &selected
+            else {
+                return errors::server::read_unavailable()
+                    .operation("sources")
+                    .detail("symbol sources are unavailable")
+                    .fail();
+            };
+            if answered != &revision || symbol.fqdn.as_ref() != Some(&id) {
                 return Ok(Some(unavailable(SymbolUnavailableReason::ViewContext)));
             }
-            if page.warnings.iter().any(|warning| {
+            if warnings.iter().any(|warning| {
                 matches!(
                     warning,
                     ReadWarning::SourceUnavailable { .. } | ReadWarning::ObjectUnavailable(_)
@@ -225,20 +239,19 @@ impl RiftMcp {
                 return Ok(Some(SearchUnavailable::Unavailable {
                     reason: SymbolUnavailableReason::NoResultsFound,
                     view: None,
-                    warnings: page.warnings,
+                    warnings: warnings.clone(),
                 }));
             }
-            result.kinds.extend(
-                page.declarations
-                    .into_iter()
-                    .flat_map(|declaration| declaration.syntax),
-            );
-            for warning in page.warnings {
-                if !result.warnings.contains(&warning) {
-                    result.warnings.push(warning);
+            let sources =
+                crate::global::selected_sources(&client, &selected, &mut result.publication)
+                    .await?;
+            result.sources.extend(sources);
+            for warning in warnings {
+                if !result.warnings.contains(warning) {
+                    result.warnings.push(warning.clone());
                 }
             }
-            if request.page >= page.pagination.pages {
+            if request.page >= pagination.pages {
                 return Ok(None);
             }
             request.page += 1;
@@ -252,11 +265,16 @@ impl RiftMcp {
 }
 
 pub(super) fn exact_request(
-    id: &SymbolFqdn,
+    id: &SymbolAddress,
     revision: &Revision,
     registry: Option<rift_protocol::identity::Registry>,
 ) -> ExactSymbolParams {
     ExactSymbolParams {
+        context: revision
+            .owner()
+            .expect("exact release request has an owner")
+            .with_registry(registry.as_ref())
+            .expect("exact release request carries its selected registry"),
         registry,
         fqdn: id.clone(),
         include: rift_protocol::read::SymbolInclude::default(),

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use rift_core::{FileDigest, ProjectPath};
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::read::Language;
 use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
 
@@ -33,7 +33,14 @@ fn source_file(path: &str, text: &str) -> IndexedFile {
     let extension = path.as_str().rsplit_once('.').expect("source extension").1;
     let syntax = registry::provider_for_extension(extension)
         .expect("syntax provider")
-        .analyze(SyntaxSource { path: &path, text }, SyntaxLimits::default())
+        .analyze(
+            SyntaxSource {
+                path: &path,
+                text,
+                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            },
+            SyntaxLimits::default(),
+        )
         .expect("source syntax");
     IndexedFile::new(
         path,
@@ -114,8 +121,8 @@ fn new_forwarder_reaches_an_unchanged_file_with_no_export_bindings() {
     let has_forwarder = |view: &WorkspaceSemantics| {
         view.static_uses().any(|used| {
             used.kind == rift_protocol::read::EdgeKind::Aliases
-                && view.use_owner(&used).is_some_and(|owner| owner.as_str().ends_with("index.ts#forwarded"))
-                && matches!(&used.target, rift_provider::NormalizedTarget::Symbol(to) if to.as_str().contains("target.ts"))
+                && view.use_owner(&used).is_some_and(|owner| owner.as_str().ends_with("index#forwarded"))
+                && matches!(&used.target, rift_provider::NormalizedTarget::Symbol(to) if to.as_str().ends_with("/target"))
         })
     };
     assert!(!has_forwarder(&first));
@@ -266,6 +273,7 @@ fn unchanged_document_anchors_are_shared_only_under_the_captured_owner() {
         path: document.path(),
         source: document.source(),
         syntax: document.syntax(),
+        identity: document.digest(),
     };
     let other = SymbolNamespace::NamedLocal {
         name: "other".into(),
@@ -374,7 +382,10 @@ fn unsupported_rust_use_keeps_independent_static_calls() {
     let metadata = [captured_source(
         &manifest,
         "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n",
-    )];
+    )
+    .with_identity(rift_core::FileDigest::of(
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n".as_bytes(),
+    ))];
     let language = Language::from_identity_segment("typescript").expect("TypeScript language");
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
@@ -422,10 +433,9 @@ fn external_targets_keep_their_physical_usages_and_omissions_by_unit() {
     let load = source_file("load.mjs", text);
     let other = source_file("other.mjs", "export function other() {}");
     let view = static_project(&[&load, &other], 7, None);
-    let target = rift_protocol::identity::SymbolFqdn::parse(
-        "rift://symbol/stdlib/node/~/javascript/fs#readFileSync",
-    )
-    .expect("runtime identity");
+    let target =
+        rift_protocol::identity::SymbolAddress::parse("rift://symbol/javascript/fs#readFileSync")
+            .expect("runtime identity");
     let usages = view
         .static_usages(&target)
         .map(|(binding, range, role)| {
@@ -443,9 +453,8 @@ fn external_targets_keep_their_physical_usages_and_omissions_by_unit() {
         assert!(usages.contains(&("readFileSync", role)), "{usages:?}");
     }
     assert_eq!(usages.len(), 3, "{usages:?}");
-    let absent =
-        rift_protocol::identity::SymbolFqdn::parse("rift://symbol/stdlib/node/~/javascript/fs")
-            .expect("runtime identity");
+    let absent = rift_protocol::identity::SymbolAddress::parse("rift://symbol/javascript/fs")
+        .expect("runtime identity");
     assert_eq!(view.static_usages(&absent).count(), 0);
 
     let omitted = |path: &str| {
@@ -486,9 +495,12 @@ fn static_call_targets_follow_edits_and_held_views_keep_original_occurrences() {
     let edited_view = static_project(&[&edited, &moved_target], 8, Some(&original_view));
     let cold_view = static_project(&[&edited, &moved_target], 8, None);
     for (view, expected) in [
-        (&original_view, "rift://source/project/jobs.mjs"),
-        (&edited_view, "rift://source/project/tasks.mjs"),
-        (&cold_view, "rift://source/project/tasks.mjs"),
+        (
+            &original_view,
+            "rift://source?namespace=local&path=jobs.mjs",
+        ),
+        (&edited_view, "rift://source?namespace=local&path=tasks.mjs"),
+        (&cold_view, "rift://source?namespace=local&path=tasks.mjs"),
     ] {
         let call = view
             .static_occurrences()
@@ -664,8 +676,8 @@ fn changed_captured_metadata_changes_identity_without_changing_source_or_history
             .semantics
             .assembled("rift://declaration/rust/src/lib.rs/start")
             .expect("retained declaration");
-        let expected = SymbolFqdn::new(
-            owner.clone(),
+        let expected = crate::PackageAnalyzer::symbol_address(
+            &(owner.clone()),
             &language,
             &rift_protocol::identity::SymbolPath::declaration(
                 vec![name.to_owned()],
@@ -703,7 +715,10 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
     let context = [captured_source(
         &metadata_path,
         "[package]\nname='beacon'\nversion='1.0.0'\n",
-    )];
+    )
+    .with_identity(rift_core::FileDigest::of(
+        "[package]\nname='beacon'\nversion='1.0.0'\n".as_bytes(),
+    ))];
     let language = Language::from_identity_segment("rust").expect("Rust language");
     for owner in [
         SymbolNamespace::Local,
@@ -726,9 +741,9 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
             .semantics
             .assembled("rift://declaration/rust/src/lib.rs/start")
             .expect("declaration");
-        let logical = SymbolFqdn::parse(assembled.identity().expect("canonical identity").as_str())
+
+        SymbolAddress::parse(assembled.identity().expect("canonical identity").as_str())
             .expect("shared codec");
-        assert!(logical.matches_namespace(&owner));
         for key in assembled.contributions() {
             let contribution = built
                 .semantics
@@ -741,7 +756,7 @@ fn named_owner_preserves_project_unit_and_missing_metadata_does_not_reuse_histor
                     .expect("physical source")
                     .unit()
                     .to_string(),
-                "rift://source/project/src/lib.rs"
+                "rift://source?namespace=local&path=src/lib.rs"
             );
         }
         let input = ModulePlacementInput::project(
@@ -826,14 +841,14 @@ fn typescript_reexports_retain_alias_declarations_and_edges() {
     assert!(
         aliases
             .iter()
-            .any(|edge| edge.0.as_str().ends_with("index.ts#leaf")
-                && edge.1.as_str().ends_with("jobs.ts#leaf"))
+            .any(|edge| edge.0.as_str().ends_with("index#leaf")
+                && edge.1.as_str().ends_with("jobs#leaf"))
     );
     assert!(
         aliases
             .iter()
-            .any(|edge| edge.0.as_str().ends_with("index.ts#run")
-                && edge.1.as_str().ends_with("job.ts#default"))
+            .any(|edge| edge.0.as_str().ends_with("index#run")
+                && edge.1.as_str().ends_with("job#default"))
     );
     for alias in aliases {
         assert!(
@@ -870,13 +885,9 @@ fn captured_project_reexports_recheck_missing_targets_and_ambiguous_stars() {
     assert!(
         edges
             .iter()
-            .any(|(from, to)| from.ends_with("index.ts#added") && to.ends_with("second.ts#added"))
+            .any(|(from, to)| from.ends_with("/index#added") && to.ends_with("/second#added"))
     );
-    assert!(
-        !edges
-            .iter()
-            .any(|(from, _)| from.ends_with("index.ts#kept"))
-    );
+    assert!(!edges.iter().any(|(from, _)| from.ends_with("/index#kept")));
     let changed = source_file("second.ts", "export function other() {}");
     let files = [&barrel, &first, &changed];
     let warm = static_project(&files, 3, Some(&warm));
@@ -884,7 +895,7 @@ fn captured_project_reexports_recheck_missing_targets_and_ambiguous_stars() {
     assert!(
         aliases(&warm)
             .iter()
-            .any(|(from, to)| from.ends_with("index.ts#kept") && to.ends_with("first.ts#kept"))
+            .any(|(from, to)| from.ends_with("/index#kept") && to.ends_with("/first#kept"))
     );
 }
 
@@ -924,7 +935,12 @@ fn a_body_edit_keeps_the_rust_preparation_and_equals_cold() {
             &paths[2],
             "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
              [dependencies]\na = { path = \"../a\" }\n",
-        ),
+        )
+        .with_identity(rift_core::FileDigest::of(
+            ("[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\na = { path = \"../a\" }\n")
+                .as_bytes(),
+        )),
     ];
     let library = source_file("a/src/lib.rs", LIBRARY);
     let caller = source_file(
@@ -1352,7 +1368,10 @@ fn a_configuration_flag_change_with_the_same_files_equals_its_cold_build() {
     let metadata = [captured_source(
         &manifest,
         "[package]\nname = 'first'\nversion = '0.1.0'\n[features]\nprimary = []\n",
-    )];
+    )
+    .with_identity(rift_core::FileDigest::of(
+        "[package]\nname = 'first'\nversion = '0.1.0'\n[features]\nprimary = []\n".as_bytes(),
+    ))];
     let language = Language::from_identity_segment("rust").expect("Rust language");
     let sources = files
         .iter()
@@ -1506,7 +1525,9 @@ fn carried_rust_namespaces_are_built_when_a_rust_file_pass_runs_again() {
     );
 }
 
-fn graph_aliases(view: &WorkspaceSemantics) -> impl Iterator<Item = (&SymbolFqdn, SymbolFqdn)> {
+fn graph_aliases(
+    view: &WorkspaceSemantics,
+) -> impl Iterator<Item = (&SymbolAddress, SymbolAddress)> {
     view.graph().edges().iter().filter_map(|edge| {
         if edge.kind() != rift_core::EdgeKind::Alias {
             return None;

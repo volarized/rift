@@ -9,7 +9,7 @@
 //! whole renders as RFC 8785 canonical JSON, so two runs over the same bytes under the
 //! same analyzer revision compare byte for byte.
 
-use rift_syntax::{EcmaScriptExtension, EcmaScriptLanguage};
+use rift_syntax::EcmaScriptExtension;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::Path;
@@ -35,14 +35,14 @@ use rift_protocol::documentation::{
     DocumentationSource, DocumentationSourceFormat, DocumentationSourceIdentity,
     DocumentationWarningKind, NotebookCellKind,
 };
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::index::{
     PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning, PackageCoverage, PackageDocument,
     PackageDocumentKind, PackageOccurrence, PackagePublication, PackageSourceUnit, PackageSymbol,
 };
 use rift_protocol::producer::{FactCoverage, FactKind};
 use rift_protocol::read::{
-    Digest, EdgeKind, ExactKind, Language, ProjectPath, SourceLocationKind, SourceUnitId, Symbol,
+    Digest, EdgeKind, ExactKind, Language, ProjectPath, SourceAddress, SourceLocationKind, Symbol,
     SymbolKind, SymbolOrigin, TextRange,
 };
 use rift_syntax::{
@@ -72,25 +72,9 @@ mod publication_tests;
 
 #[cfg(test)]
 mod retained_tests;
-mod rust_lsp_declarations;
-mod rust_lsp_macro_items;
-pub use rust_lsp_macro_items::{
-    RustLspForeignDeclarationFile, RustLspForeignDeclarationRole, RustLspMacroAdmission,
-    RustLspMacroConstantFile, RustLspMacroDefinition, RustLspMacroDependency, RustLspMacroFile,
-    RustLspMacroItems, RustLspMacroSite, RustLspTraitMethodFile,
-};
-mod rust_lsp_macro_references;
-pub use rust_lsp_macro_references::{RustLspMacroReference, RustLspMacroReferenceEdges};
-mod rust_lsp_operators;
 
 use join::ModuleRole;
 pub use join::StubForm;
-pub use rust_lsp_declarations::{
-    RustLspDeclaration, RustLspDeclarationAdmission, RustLspDeclarationFile,
-};
-pub use rust_lsp_operators::{
-    RustLspOperatorDefinition, RustLspOperatorEdges, RustLspOperatorSite,
-};
 
 pub(super) fn package_label(owner: &SymbolNamespace) -> String {
     match owner {
@@ -146,6 +130,7 @@ impl AnalyzedFile {
             replay_content: None,
             replay_placement: None,
             placement: &self.placement,
+            identity: self.file.digest(),
         }
     }
 
@@ -301,6 +286,7 @@ fn analyzed_file(
     let source = crate::PackageSyntaxSource::new(
         file,
         input.namespace(),
+        input.release_version(),
         input.language(),
         input.limits().syntax(),
     );
@@ -323,7 +309,9 @@ fn analyzed_file(
             rift_syntax::SyntaxSource {
                 path: file.path(),
                 text: file.text(),
+                identity: Some(source.identity().source_identity),
             },
+            None,
             input.limits().syntax(),
             document,
         )?;
@@ -336,7 +324,7 @@ fn analyzed_file(
     let parsed = IndexedFile::new_with_shared_syntax(
         file.path().clone(),
         file.text().to_owned().into(),
-        source.identity().source_digest,
+        source.identity().source_identity,
         None,
         false,
         facts,
@@ -404,24 +392,6 @@ impl PackageAnalyzer {
         module::symbol_address(namespace, language, path)
     }
 
-    /// Projects an established owner to its public symbol address, as
-    /// [`Self::symbol_address`] does for the owner's namespace under any registry.
-    ///
-    /// # Errors
-    /// Returns [`RiftError`] when the owner's language cannot address its path.
-    pub fn owner_address(
-        owner: &rift_protocol::identity::SymbolFqdn,
-    ) -> Result<rift_protocol::identity::SymbolAddress, RiftError> {
-        module::owner_address(owner)
-    }
-
-    /// Whether an established owner has a public symbol address. A document key, such as
-    /// a Markdown heading or a TOML table keyed by its file, has none.
-    #[must_use]
-    pub fn has_public_address(owner: &rift_protocol::identity::SymbolFqdn) -> bool {
-        module::has_public_address(owner)
-    }
-
     /// Analyzes one exact package's selected files.
     ///
     /// Each file retains its original path under the exact package or runtime source
@@ -472,13 +442,14 @@ impl PackageAnalyzer {
             .files()
             .iter()
             .chain(input.context_sources())
-            .copied()
+            .map(|source| source.with_identity(input.source_identity(*source)))
             .collect::<Vec<_>>();
         let context = crate::FrameworkContext::resolve(
             &sources,
             input.frameworks(),
             input.limits().syntax(),
             &|| false,
+            &|_| None,
         )?;
         let mut warnings = context.warnings().to_vec();
         let mut syntax_work = crate::PackageSyntaxWork {
@@ -526,7 +497,7 @@ impl PackageAnalyzer {
 /// Names the invocation and selected definition on each statically expanded Rust macro object.
 fn attach_rust_macro_expansions(
     publication: &mut PackagePublication,
-    expansions: &BTreeMap<SymbolFqdn, module::RustMacroExpansion>,
+    expansions: &BTreeMap<SymbolAddress, module::RustMacroExpansion>,
 ) {
     if expansions.is_empty() {
         return;
@@ -634,9 +605,7 @@ fn assemble_package_graph(
                 if work > external_work_max {
                     return None;
                 }
-                let parsed =
-                    rift_protocol::identity::SymbolFqdn::parse(export.target.as_str()).ok()?;
-                if parsed.matches_namespace(input.namespace()) {
+                if export.target_owner == input.namespace().address_namespace() {
                     return None;
                 }
                 let target =
@@ -745,15 +714,9 @@ impl BindingDemands {
                         .logical_identity_for_symbol(symbol)
                         .is_some()
             }) {
-                let language = facts.shipped_language();
-                let demand = if matches!(
-                    language,
-                    Some(
-                        ShippedLanguage::JavaScript
-                            | ShippedLanguage::TypeScript
-                            | ShippedLanguage::TypeScriptTsx
-                    )
-                ) && symbol.is_ecmascript_package_binding()
+                let language = ShippedLanguage::of(facts.language());
+                let demand = if language.is_some_and(ShippedLanguage::is_ecmascript)
+                    && symbol.is_ecmascript_package_binding()
                 {
                     demands.ecmascript.classify(
                         symbol,
@@ -1312,6 +1275,7 @@ fn place_namespace(
             path: held.file.path(),
             source: held.file.source(),
             syntax: held.file.syntax(),
+            identity: held.file.digest(),
         })
         .collect::<Vec<_>>();
     let mut namespace = module::prepare(input, &selected);
@@ -1474,14 +1438,8 @@ fn scoped_anchor_source_max(file: &AnalyzedFile, record_limit: u32) -> u64 {
 fn complete_module_bytes(file: &AnalyzedFile, maximum: u64) -> Option<u64> {
     let syntax = file.file.syntax();
     let source = u64::try_from(file.file.source().len()).unwrap_or(u64::MAX);
-    (matches!(
-        syntax.shipped_language(),
-        Some(
-            ShippedLanguage::JavaScript
-                | ShippedLanguage::TypeScript
-                | ShippedLanguage::TypeScriptTsx
-        )
-    ) && file.placement.logical_identity(".").is_some()
+    (ShippedLanguage::of(syntax.language()).is_some_and(ShippedLanguage::is_ecmascript)
+        && file.placement.logical_identity(".").is_some()
         && !syntax.has_errors()
         && syntax.left_out_declaration_count() == 0
         && syntax.primary_symbols_len() > 0
@@ -1489,38 +1447,37 @@ fn complete_module_bytes(file: &AnalyzedFile, maximum: u64) -> Option<u64> {
         .then_some(source)
 }
 
-fn place_rust_library_root(held: &mut AnalyzedFile, root: &SymbolFqdn) {
-    let Ok(identity) = SymbolFqdn::parse(root.as_str()) else {
+fn place_rust_library_root(held: &mut AnalyzedFile, root: &SymbolAddress) {
+    let Ok(identity) = SymbolAddress::parse(root.as_str()) else {
         return;
     };
     let qualified_path = identity.qualified_path();
     let [name] = qualified_path.as_slice() else {
         return;
     };
-    let source = held.file.source();
     let Some(syntax) = held
         .file
         .syntax()
         .clone()
-        .with_rust_library_root(name, source)
+        .with_rust_library_root(name, held.file.syntax_source())
     else {
         return;
     };
     held.placed_syntax = Some(Box::new(syntax));
 }
 
-fn place_rust_module_source(held: &mut AnalyzedFile, module: &SymbolFqdn) {
-    let Ok(identity) = SymbolFqdn::parse(module.as_str()) else {
+fn place_rust_module_source(held: &mut AnalyzedFile, module: &SymbolAddress) {
+    let Ok(identity) = SymbolAddress::parse(module.as_str()) else {
         return;
     };
     let qualified_path = identity.qualified_path();
     let Some(name) = qualified_path.last() else {
         return;
     };
-    held.rust_module_source =
-        held.file
-            .syntax()
-            .rust_module_source(name, held.file.path(), held.file.source());
+    held.rust_module_source = held
+        .file
+        .syntax()
+        .rust_module_source(name, held.file.syntax_source());
 }
 
 /// Renders the canonical publication over the analyzed files.
@@ -1604,7 +1561,7 @@ fn publish(
         .objects
         .iter()
         .filter_map(|object| object.fqdn.as_ref())
-        .filter(|id| revision.answers_for_symbol(id))
+        .filter(|_| revision.answers_for(package))
         .collect::<BTreeSet<_>>();
     for edge in &mut records.edges {
         if edge.occurrence.is_some()
@@ -1696,7 +1653,7 @@ fn publication_coverage(
     let units = records
         .units
         .iter()
-        .map(|unit| (&unit.unit.0, unit.source_complete))
+        .map(|unit| (&unit.unit, unit.source_complete))
         .collect::<BTreeMap<_, _>>();
     languages
         .into_values()
@@ -1707,7 +1664,7 @@ fn publication_coverage(
             let mut inventory_complete = true;
             let mut syntax_complete = true;
             for held in selected {
-                inventory_complete &= units.get(&held.placement.unit().to_string()) == Some(&true);
+                inventory_complete &= units.get(&held.placement.unit().address()) == Some(&true);
                 inventory_complete &= held.file.syntax().left_out_declaration_count() == 0
                     || retained_syntax_complete;
                 syntax_complete &= held.file.syntax().declaration_syntax_complete()
@@ -1984,7 +1941,7 @@ fn add_notebook_document(
     package_language: &Language,
     held: &AnalyzedFile,
     cell: &crate::documentation::notebook::NotebookCellContent,
-    unit: &SourceUnitId,
+    unit: &SourceAddress,
     document_id: String,
     records: &mut Records,
 ) -> Result<(), RiftError> {
@@ -2099,7 +2056,10 @@ fn package_file_input<'source>(
         cell: None,
     };
     let text = held.file.source();
-    let source = documentation_source(identity, text, origin, format, None, Vec::new());
+    let mut source = documentation_source(identity, text, origin, format, None, Vec::new());
+    let digest = crate::documentation::file_identity_digest(held.file.digest());
+    source.revision = digest.clone();
+    source.content_digest = digest;
     let mut input = DocumentationInput::with_limits(source, text, limits)?;
     if matches!(
         format,
@@ -2109,7 +2069,7 @@ fn package_file_input<'source>(
     }
     if u64::try_from(text.len()).unwrap_or(u64::MAX) <= retained_bytes_max && !text.is_empty() {
         input = input.with_chunks(vec![DocumentationChunk {
-            identity: unit.0,
+            identity: unit.to_string(),
             range: TextRange {
                 start: 0,
                 end: u64::try_from(text.len()).unwrap_or(u64::MAX),
@@ -2221,7 +2181,7 @@ fn append_attached_comment<'source>(
             })?;
         return Ok(());
     }
-    let source = documentation_source(
+    let mut source = documentation_source(
         identity.clone(),
         source_text,
         origin,
@@ -2229,6 +2189,9 @@ fn append_attached_comment<'source>(
         Some(held.file.syntax().language().clone()),
         Vec::new(),
     );
+    let digest = crate::documentation::file_identity_digest(held.file.digest());
+    source.revision = digest.clone();
+    source.content_digest = digest;
     let mut input = match DocumentationInput::with_limits(source, source_text, &inputs.limits)
         .and_then(|input| input.with_indexed_syntax(held.file.path(), held.file.syntax_facts()))
     {
@@ -2247,7 +2210,7 @@ fn append_attached_comment<'source>(
     };
     if source_bytes <= inputs.retained_bytes_max && !source_text.is_empty() {
         input = match input.with_chunks(vec![DocumentationChunk {
-            identity: unit.0,
+            identity: unit.to_string(),
             range: TextRange {
                 start: 0,
                 end: u64::try_from(source_text.len()).unwrap_or(u64::MAX),
@@ -2305,7 +2268,7 @@ fn package_declarations<'declaration>(
         let facts = bindings
             .get(&(
                 declaration.symbol.as_str(),
-                declaration.unit.0.clone(),
+                declaration.unit.to_string(),
                 declaration.range.start,
                 declaration.range.end,
             ))
@@ -2497,18 +2460,17 @@ fn javascript_declaration_scopes(syntax: &SyntaxFacts) -> Option<crate::Enclosin
 
 impl Records {
     fn sort_publication(&mut self) {
-        self.units
-            .sort_by(|left, right| left.unit.0.cmp(&right.unit.0));
+        self.units.sort_by(|left, right| left.unit.cmp(&right.unit));
         self.declarations.sort_by(|left, right| {
             (
                 &left.symbol.as_str().to_owned(),
-                &left.unit.0,
+                left.unit.as_str(),
                 left.range.start,
                 left.range.end,
             )
                 .cmp(&(
                     &right.symbol.as_str().to_owned(),
-                    &right.unit.0,
+                    right.unit.as_str(),
                     right.range.start,
                     right.range.end,
                 ))
@@ -2534,7 +2496,7 @@ impl Records {
             let rift_provider::NormalizedTarget::Symbol(target) = &occurrence.target else {
                 continue;
             };
-            let unit = occurrence.binding.unit().to_string();
+            let unit = occurrence.binding.unit().address();
             let range = occurrence.callee_range;
             let Some((source, language)) = sources.get(unit.as_str()) else {
                 continue;
@@ -2561,11 +2523,12 @@ impl Records {
             .map(
                 |((unit, start, end, symbol), contribution)| PackageOccurrence {
                     target_source: contribution.map(Into::into),
-                    target_revision: revision
-                        .answers_for_symbol(symbol)
+                    target_revision: contribution
+                        .and_then(|binding| binding.unit().source_owner())
+                        .is_some_and(|owner| revision.answers_for(owner))
                         .then(|| revision.clone()),
                     symbol: symbol.clone(),
-                    unit: SourceUnitId(unit),
+                    unit,
                     range: TextRange { start, end },
                     producer: None,
                 },
@@ -2597,6 +2560,7 @@ impl Records {
             path: path.clone(),
             language: language.clone(),
             content_digest: content_digest.clone(),
+            file_digest: *held.file.digest().as_bytes(),
             source: if publishes_document {
                 retained.text.clone()
             } else {
@@ -2625,14 +2589,14 @@ impl Records {
         &mut self,
         package: &SymbolNamespace,
         language: &Language,
-        unit: &SourceUnitId,
+        unit: &SourceAddress,
         path: &ProjectPath,
         retained: RetainedSource,
         content_digest: Digest,
     ) -> Result<(), RiftError> {
         let name = file_name(path);
         let document = PackageDocument {
-            identity: unit.0.clone(),
+            identity: unit.to_string(),
             kind: PackageDocumentKind::File,
             unit: unit.clone(),
             language: language.clone(),
@@ -2661,7 +2625,6 @@ impl Records {
         analyzed: &[AnalyzedFile],
     ) -> Result<(), RiftError> {
         let uses = file_modules::uses_by_owner(semantics);
-        let rust = ShippedLanguage::Rust.language();
         let objects = self
             .objects
             .iter()
@@ -2671,7 +2634,7 @@ impl Records {
         let units = self
             .units
             .iter()
-            .map(|unit| (unit.unit.0.clone(), unit.source_complete))
+            .map(|unit| (unit.unit.to_string(), unit.source_complete))
             .collect::<BTreeMap<_, _>>();
         let mut modules = BTreeMap::new();
         let sources = analyzed
@@ -2679,10 +2642,9 @@ impl Records {
             .map(|held| {
                 let unit = held.placement.unit().to_string();
                 let syntax = held.file.syntax();
-                let language = syntax.language();
-                let ecmascript = EcmaScriptLanguage::parse(&language.name);
+                let language = ShippedLanguage::of(syntax.language());
                 if !self.symbols_truncated
-                    && (ecmascript.is_some() || language == &rust)
+                    && language.is_some_and(|it| it.is_ecmascript() || it == ShippedLanguage::Rust)
                     && let Some(module) = held.placement.logical_identity(".")
                     && !objects.contains(module.as_str())
                     && uses
@@ -2691,7 +2653,7 @@ impl Records {
                         .flatten()
                         .any(|edge| !edge.is_file_module_reference())
                 {
-                    let proven = (ecmascript != Some(EcmaScriptLanguage::JavaScript)
+                    let proven = (language != Some(ShippedLanguage::JavaScript)
                         || javascript_module_source(owner, held))
                         && units.get(&unit) == Some(&true)
                         && !syntax.has_errors()
@@ -2726,9 +2688,9 @@ impl Records {
                         .ok()
                         .zip(usize::try_from(span.range.end).ok())
                         .filter(|(start, end)| start <= end)
-                        .and_then(|(start, end)| sources.get(&span.unit.0)?.get(start..end))
+                        .and_then(|(start, end)| sources.get(span.unit.as_str())?.get(start..end))
                         .is_some();
-                    if !units.contains_key(&span.unit.0) {
+                    if !units.contains_key(span.unit.as_str()) {
                         self.identity_incomplete = true;
                         continue;
                     }
@@ -2755,15 +2717,13 @@ impl Records {
         owner: &SymbolNamespace,
         uses: &file_modules::UsesByOwner<'_>,
         objects: &BTreeSet<String>,
-        modules: &BTreeMap<&SymbolFqdn, Option<&AnalyzedFile>>,
+        modules: &BTreeMap<&SymbolAddress, Option<&AnalyzedFile>>,
     ) {
-        let rust = ShippedLanguage::Rust.language();
         let checked = modules
             .iter()
             .filter_map(|(&module, &held)| Some((module, held?)));
-        let javascript = |(_, held): &(&SymbolFqdn, &AnalyzedFile)| {
-            EcmaScriptLanguage::parse(&held.file.syntax().language().name)
-                == Some(EcmaScriptLanguage::JavaScript)
+        let javascript = |(_, held): &(&SymbolAddress, &AnalyzedFile)| {
+            ShippedLanguage::of(held.file.syntax().language()) == Some(ShippedLanguage::JavaScript)
         };
         // Existing TypeScript and Rust imports retain their place under the package caps.
         let existing = checked
@@ -2771,8 +2731,8 @@ impl Records {
             .filter(|entry| !javascript(entry))
             .chain(checked.clone().filter(javascript));
         let runtime = checked.filter(|(_, held)| {
-            let site = held.file.syntax().language();
-            EcmaScriptLanguage::parse(&site.name).is_some()
+            ShippedLanguage::of(held.file.syntax().language())
+                .is_some_and(ShippedLanguage::is_ecmascript)
                 && !crate::static_resolution::is_declaration_file(held.file.path().as_str())
                 && javascript_module_source(owner, held)
         });
@@ -2782,24 +2742,26 @@ impl Records {
         let mut published = BTreeSet::new();
         for ((module, held), supplemental) in passes {
             let language = held.file.syntax().language();
-            if !module.path().declarations().is_empty() {
+            let Ok(identity) = SymbolAddress::parse(module.as_str()) else {
+                continue;
+            };
+            if !identity.path().declarations().is_empty() {
                 continue;
             }
-            let name = module.path().specifier();
-            if !module.matches_namespace(owner) || module.language() != *language {
+            let name = identity.path().specifier();
+            if !unit_has_owner(held.placement.unit(), owner)
+                || identity.language().name != language.name
+            {
                 continue;
             }
-            let direct_roles: &[EdgeKind] =
-                match (EcmaScriptLanguage::parse(&language.name), supplemental) {
-                    (Some(EcmaScriptLanguage::JavaScript), false) => &[EdgeKind::Calls],
-                    (Some(EcmaScriptLanguage::JavaScript), true) => {
-                        &[EdgeKind::Reads, EdgeKind::Writes]
-                    }
-                    (Some(EcmaScriptLanguage::TypeScript), true) => {
-                        &[EdgeKind::Calls, EdgeKind::Reads, EdgeKind::Writes]
-                    }
-                    _ => &[],
-                };
+            let direct_roles: &[EdgeKind] = match (ShippedLanguage::of(language), supplemental) {
+                (Some(ShippedLanguage::JavaScript), false) => &[EdgeKind::Calls],
+                (Some(ShippedLanguage::JavaScript), true) => &[EdgeKind::Reads, EdgeKind::Writes],
+                (Some(ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx), true) => {
+                    &[EdgeKind::Calls, EdgeKind::Reads, EdgeKind::Writes]
+                }
+                _ => &[],
+            };
             let declarations = (!direct_roles.is_empty())
                 .then(|| javascript_declaration_scopes(held.file.syntax()))
                 .flatten();
@@ -2827,15 +2789,15 @@ impl Records {
                     continue;
                 }
                 let external = !local
-                    && SymbolFqdn::parse(file_modules::target(edge).as_str()).is_ok_and(|target| {
-                        !target.matches_namespace(owner)
+                    && edge.target_owner.is_some_and(|target| {
+                        target.address_namespace() != owner.address_namespace()
                             && matches!(
-                                target.namespace(),
+                                target,
                                 SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
                             )
                     });
                 // The crate-root projection is limited to imports owned outside this package.
-                if language == &rust && !external {
+                if ShippedLanguage::of(language) == Some(ShippedLanguage::Rust) && !external {
                     continue;
                 }
                 if !local && !external {
@@ -2888,23 +2850,21 @@ impl Records {
             let syntax = held.file.syntax();
             let language = syntax.language();
             let path = held.file.path().as_str();
-            let ecmascript = EcmaScriptLanguage::parse(&language.name);
-            let javascript = ecmascript == Some(EcmaScriptLanguage::JavaScript);
-            let typescript = ecmascript == Some(EcmaScriptLanguage::TypeScript);
-            let extension = path
-                .rfind('.')
-                .and_then(|dot| EcmaScriptExtension::parse(&path[dot..]));
-            let module_extension = (javascript
-                && matches!(
-                    extension,
+            let module_extension = matches!(
+                (
+                    ShippedLanguage::of(language),
+                    path.rfind('.')
+                        .and_then(|dot| EcmaScriptExtension::parse(&path[dot..]))
+                ),
+                (
+                    Some(ShippedLanguage::JavaScript),
                     Some(EcmaScriptExtension::Mjs | EcmaScriptExtension::Cjs)
-                ))
-                || (typescript
-                    && matches!(
-                        extension,
-                        Some(EcmaScriptExtension::Mts | EcmaScriptExtension::Cts)
-                    ));
-            let proven = (javascript || typescript)
+                ) | (
+                    Some(ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx),
+                    Some(EcmaScriptExtension::Mts | EcmaScriptExtension::Cts)
+                )
+            );
+            let proven = ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript)
                 && (module_extension || javascript_module_source(owner, held))
                 && !crate::static_resolution::is_declaration_file(path)
                 && units.get(&held.placement.unit().to_string()) == Some(&true)
@@ -2929,7 +2889,7 @@ impl Records {
             candidates.remove(identity);
         }
         for (module, language) in candidates {
-            let (Some(language), Ok(identity)) = (language, SymbolFqdn::parse(module.as_str()))
+            let (Some(language), Ok(identity)) = (language, SymbolAddress::parse(module.as_str()))
             else {
                 continue;
             };
@@ -2937,8 +2897,7 @@ impl Records {
                 continue;
             }
             let name = identity.path().specifier();
-            if identity.matches_namespace(owner)
-                && identity.language() == *language
+            if identity.language().name == language.name
                 && !self.publish_file_module(owner, language, &name, module)
             {
                 return;
@@ -2951,7 +2910,7 @@ impl Records {
         owner: &SymbolNamespace,
         language: &Language,
         name: &str,
-        module: &SymbolFqdn,
+        module: &SymbolAddress,
     ) -> bool {
         if self.objects.len() >= bound(self.publication.symbols) {
             self.symbols_truncated = true;
@@ -2964,7 +2923,7 @@ impl Records {
         let origin = ContributionOrigin::new(None, SourceKind::Synthetic)
             .expect("source-less module origin");
         let mut object = rift_provider::AssembledSymbol::wire_facts(&facts, &origin);
-        object.fqdn = Some(SymbolFqdn::parse(module.as_str()).expect("canonical symbol FQDN"));
+        object.fqdn = Some(SymbolAddress::parse(module.as_str()).expect("canonical symbol FQDN"));
         object.registry = owner.registry();
         self.object_unavailable(&object, name, None);
         self.objects.push(object);
@@ -3014,9 +2973,9 @@ impl Records {
                     .ok()
                     .zip(usize::try_from(span.range.end).ok())
                     .filter(|(start, end)| start < end)
-                    .and_then(|(start, end)| sources.get(&span.unit.0)?.get(start..end))
+                    .and_then(|(start, end)| sources.get(span.unit.as_str())?.get(start..end))
                     .is_some();
-                if !units.contains_key(&span.unit.0) {
+                if !units.contains_key(span.unit.as_str()) {
                     self.identity_incomplete = true;
                     continue;
                 }
@@ -3031,12 +2990,12 @@ impl Records {
                 target_source: edge.target_source().map(Into::into),
                 target_revision: None,
                 producer: None,
-                from: SymbolFqdn::parse(from.as_str()).map_err(|_| {
+                from: SymbolAddress::parse(from.as_str()).map_err(|_| {
                     errors::analysis::package_provider_failed()
                         .package(package_label(owner))
                         .error()
                 })?,
-                to: SymbolFqdn::parse(to.as_str()).map_err(|_| {
+                to: SymbolAddress::parse(to.as_str()).map_err(|_| {
                     errors::analysis::package_provider_failed()
                         .package(package_label(owner))
                         .error()
@@ -3073,7 +3032,7 @@ impl Records {
         let admitted = self
             .units
             .iter()
-            .map(|unit| unit.unit.0.clone())
+            .map(|unit| unit.unit.to_string())
             .collect::<BTreeSet<_>>();
         for record in semantics.graph().records() {
             if record
@@ -3098,10 +3057,9 @@ impl Records {
                     .error()
             })?;
             let mut object = assembled.to_protocol_symbol(facts);
-            self.object_identity(owner, origin, &mut object);
+            let (mut has_source, mut identity_validated) = (false, false);
             let document_signature =
                 stub_document_signature(semantics, assembled.contributions(), &files, &admitted);
-            let mut has_source = false;
             for key in assembled.contributions() {
                 let contribution = semantics.graph().contribution(key).ok_or_else(|| {
                     errors::analysis::package_provider_failed()
@@ -3118,11 +3076,15 @@ impl Records {
                     self.identity_incomplete = true;
                     continue;
                 };
+                if !identity_validated {
+                    self.object_identity(owner, origin, &mut object, true);
+                    identity_validated = true;
+                }
                 self.object_unavailable(&object, facts.qualified_name(), Some(contribution));
                 let Some(_) = object
                     .fqdn
                     .as_ref()
-                    .filter(|id| SymbolFqdn::parse(id.as_str()).is_ok())
+                    .filter(|id| SymbolAddress::parse(id.as_str()).is_ok())
                 else {
                     self.identity_incomplete = true;
                     self.warn(PackageAnalysisWarning::IdentityUnresolved {
@@ -3146,6 +3108,9 @@ impl Records {
                     starts,
                 )?;
             }
+            if !identity_validated {
+                self.object_identity(owner, origin, &mut object, false);
+            }
             if object.fqdn.is_none() && !has_source {
                 self.unresolved_object(facts.qualified_name());
             }
@@ -3162,13 +3127,13 @@ impl Records {
         let admitted = self
             .units
             .iter()
-            .map(|unit| unit.unit.0.clone())
+            .map(|unit| unit.unit.to_string())
             .collect::<BTreeSet<_>>();
         for held in analyzed {
             let unit = wire_unit(held.placement.unit());
             complete &= held.file.syntax().left_out_declaration_count()
                 == held.file.syntax().left_out_symbols().len();
-            if !admitted.contains(&unit.0) {
+            if !admitted.contains(unit.as_str()) {
                 complete = false;
                 continue;
             }
@@ -3213,6 +3178,7 @@ impl Records {
         owner: &SymbolNamespace,
         origin: &SymbolOrigin,
         object: &mut Symbol,
+        admitted_source: bool,
     ) {
         let registry = owner.registry();
         let foreign_registry = object
@@ -3220,11 +3186,13 @@ impl Records {
             .as_ref()
             .zip(registry.as_ref())
             .is_some_and(|(actual, expected)| actual != expected);
-        let valid_identity = |id: &rift_protocol::read::SymbolFqdn| {
+        let valid_owner = admitted_source || object_has_owner(object, owner);
+        let object_language = object.language.name.clone();
+        let valid_identity = |id: &rift_protocol::read::SymbolAddress| {
             !foreign_registry
-                && rift_protocol::identity::SymbolFqdn::parse(id.as_str()).is_ok_and(|identity| {
-                    identity.matches_namespace(owner) && identity.language() == object.language
-                })
+                && rift_protocol::identity::SymbolAddress::parse(id.as_str()).is_ok_and(
+                    |identity| valid_owner && identity.language().name == object_language,
+                )
         };
         if object.fqdn.as_ref().is_some_and(|id| !valid_identity(id)) {
             object.fqdn = None;
@@ -3539,6 +3507,39 @@ fn identifier_terms_with_limit(names: &[&str], maximum: u32) -> Vec<String> {
 }
 
 /// The origin every declaration of one analyzed package carries.
+pub(crate) fn unit_has_owner(unit: &rift_core::SourceUnitId, owner: &SymbolNamespace) -> bool {
+    match unit.source_owner() {
+        Some(selected) => selected == &owner.address_namespace(),
+        None => owner.is_local(),
+    }
+}
+
+pub(crate) fn object_has_owner(object: &Symbol, owner: &SymbolNamespace) -> bool {
+    origin_has_owner(&object.origin, owner)
+}
+
+fn origin_has_owner(origin: &SymbolOrigin, owner: &SymbolNamespace) -> bool {
+    match owner {
+        SymbolNamespace::Package { .. } => {
+            origin
+                .package
+                .as_ref()
+                .and_then(|package| package.namespace().ok())
+                .as_ref()
+                == Some(owner)
+        }
+        SymbolNamespace::Runtime { .. } => {
+            origin
+                .runtime
+                .as_ref()
+                .and_then(|runtime| runtime.namespace().ok())
+                .as_ref()
+                == Some(owner)
+        }
+        _ => owner.is_local() && origin.package.is_none() && origin.runtime.is_none(),
+    }
+}
+
 fn symbol_origin(
     owner: &SymbolNamespace,
     origin: &ContributionOrigin,
@@ -3606,8 +3607,8 @@ fn file_digest(digest: crate::FileDigest) -> Digest {
     digest.wire()
 }
 
-fn wire_unit(unit: &CoreSourceUnitId) -> SourceUnitId {
-    SourceUnitId(unit.to_string())
+fn wire_unit(unit: &CoreSourceUnitId) -> SourceAddress {
+    unit.address()
 }
 
 fn wire_path(path: &CoreProjectPath) -> ProjectPath {
@@ -3622,17 +3623,15 @@ fn parsed_file(
     package_language: &Language,
     syntax_limits: rift_syntax::SyntaxLimits,
 ) -> Result<IndexedFile, RiftError> {
+    let source =
+        crate::PackageSyntaxSource::new(file, package, "", package_language, syntax_limits);
     Ok(IndexedFile::new_with_shared_syntax(
         file.path().clone(),
         file.text().to_owned().into(),
-        crate::FileDigest::of(file.text().as_bytes()),
+        source.identity().source_identity,
         None,
         false,
-        std::sync::Arc::clone(
-            crate::PackageSyntaxSource::new(file, package, package_language, syntax_limits)
-                .parse()?
-                .facts(),
-        ),
+        std::sync::Arc::clone(source.parse()?.facts()),
     ))
 }
 
@@ -3672,16 +3671,7 @@ fn placement_of(
                 .error()
         })?,
     };
-    let address = unit.to_string();
-    let identity_path = address
-        .strip_prefix("rift://source/")
-        .ok_or_else(|| {
-            errors::analysis::package_identity_invalid()
-                .package(package_label(package))
-                .path(Path::new(path.as_str()))
-                .error()
-        })?
-        .to_owned();
+    let identity_path = unit.identity_path();
     Ok(DocumentPlacement::new(
         file.origin().unwrap_or(origin).clone(),
         unit,
@@ -3710,9 +3700,9 @@ pub enum PackageLanguage {
     HtmlAngular,
     /// CSS selectors and properties are public declarations.
     Css,
-    /// Vue elements and script declarations are public unless marked private or protected.
+    /// Vue component sources with separate module and instance script scopes.
     Vue,
-    /// Svelte elements and script declarations are public unless marked private or protected.
+    /// Svelte component sources with separate module and instance script scopes.
     Svelte,
     /// C declarations are public.
     C,
@@ -3736,7 +3726,7 @@ impl PackageLanguage {
             ShippedLanguage::Rust => Some(Self::Rust),
             ShippedLanguage::Python => Some(Self::Python),
             ShippedLanguage::Java => Some(Self::Java),
-            ShippedLanguage::Kotlin => Some(Self::Kotlin),
+            ShippedLanguage::Kotlin | ShippedLanguage::KotlinScript => Some(Self::Kotlin),
             ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx => Some(Self::TypeScript),
             ShippedLanguage::Html => Some(Self::Html),
             ShippedLanguage::HtmlAngular => Some(Self::HtmlAngular),
@@ -3760,7 +3750,11 @@ impl PackageLanguage {
         match self {
             Self::Rust => &[ShippedLanguage::Rust],
             Self::Python => &[ShippedLanguage::Python, ShippedLanguage::Cython],
-            Self::Java | Self::Kotlin => &[ShippedLanguage::Java, ShippedLanguage::Kotlin],
+            Self::Java | Self::Kotlin => &[
+                ShippedLanguage::Java,
+                ShippedLanguage::Kotlin,
+                ShippedLanguage::KotlinScript,
+            ],
             Self::TypeScript => &[
                 ShippedLanguage::JavaScript,
                 ShippedLanguage::TypeScript,
@@ -3797,16 +3791,14 @@ impl PackageLanguage {
     fn is_public(self, symbol: &SyntaxSymbol, python: Option<&PythonExports<'_>>) -> bool {
         match self {
             Self::Rust => symbol.visibility.as_deref() == Some(RustKeyword::Pub.as_str()),
-            Self::Java | Self::Kotlin => is_exported(symbol),
+            Self::Java | Self::Kotlin | Self::Vue | Self::Svelte => is_exported(symbol),
             Self::Python | Self::Cython => python.is_some_and(|exports| exports.is_public(symbol)),
-            Self::TypeScript | Self::Vue | Self::Svelte => {
-                !symbol.visibility.as_deref().is_some_and(|visibility| {
-                    matches!(
-                        EcmaScriptKeyword::parse(visibility),
-                        Some(EcmaScriptKeyword::Private | EcmaScriptKeyword::Protected)
-                    )
-                })
-            }
+            Self::TypeScript => !symbol.visibility.as_deref().is_some_and(|visibility| {
+                matches!(
+                    EcmaScriptKeyword::parse(visibility),
+                    Some(EcmaScriptKeyword::Private | EcmaScriptKeyword::Protected)
+                )
+            }),
             Self::Html | Self::HtmlAngular | Self::Css | Self::C | Self::Cpp | Self::Jsonc => true,
         }
     }
@@ -3828,7 +3820,10 @@ impl ExportRule {
     /// The rule for files in `language`. Absent for a language with no export rule, whose
     /// every declaration is public.
     fn for_language(language: &Language) -> Option<Self> {
-        if ShippedLanguage::from_language(language)? == ShippedLanguage::JavaScript {
+        if matches!(
+            ShippedLanguage::of(language)?,
+            ShippedLanguage::JavaScript | ShippedLanguage::Vue | ShippedLanguage::Svelte
+        ) {
             return Some(Self::JavaScriptModule);
         }
         PackageLanguage::for_language(language).map(Self::Language)
@@ -4598,7 +4593,7 @@ mod tests {
                     .expect("release analysis");
                 assert!(publication.publication().declarations.iter().any(|row| {
                     row.symbol.as_str().ends_with("/chosen#serve")
-                        && row.unit.as_str().ends_with("/src/chosen.rs")
+                        && row.unit.as_str().ends_with("src/chosen.rs")
                 }));
             } else {
                 assert!(selected.is_err(), "manifest release differs from the owner");
@@ -4626,7 +4621,7 @@ mod tests {
         let source = "def exit(status: int) -> None: ...\n";
         let readme = "# Runtime\n\nExact selected runtime documentation.\n";
         let files = [
-            PackageSource::new(&path, source),
+            PackageSource::new(&path, source).with_identity(crate::test_capture::digest(source)),
             PackageSource::new(&readme_path, readme),
         ];
         let input = ExactPackageInput::new(
@@ -4645,7 +4640,8 @@ mod tests {
         assert_eq!(publication.namespace, owner);
         assert_eq!(publication.units.len(), 2);
         assert!(publication.units.iter().any(|unit| {
-            unit.unit.as_str() == "rift://source/stdlib/cpython/~/sys/__init__.pyi"
+            unit.unit.as_str()
+                == "rift://source?namespace=stdlib&runtime=cpython&path=sys/__init__.pyi"
         }));
         assert!(!publication.objects.is_empty());
         assert!(publication.objects.iter().all(|object| {
@@ -4663,7 +4659,7 @@ mod tests {
                 && source.origin.runtime.as_ref() == Some(&runtime)
                 && matches!(&source.identity.source,
                     DocumentationSourceIdentity::Package { unit }
-                    if unit.as_str() == "rift://source/stdlib/cpython/~/README.md")
+                    if unit.as_str() == "rift://source?namespace=stdlib&runtime=cpython&path=README.md")
         }));
     }
 
@@ -4746,29 +4742,20 @@ mod tests {
         });
         let files = vec![("pkg/a.py", source.as_str()), ("pkg/b.py", source.as_str())];
         let raised = rift_syntax::SyntaxLimits::new(8 << 20, 4_000_000, 512).expect("bounds");
-        let mut parsed: Option<crate::PackageSyntax> = None;
         let mut provider_calls = 0;
-        let mut reused_files = 0;
         let result = super::fixture::package_result_with_syntax(
             ShippedLanguage::Python,
             files,
             Some(raised),
             None,
             |source| {
-                if let Some(syntax) = &parsed {
-                    assert!(source.accepts(syntax));
-                    reused_files += 1;
-                    return Some(syntax.clone());
-                }
                 let syntax = source.parse().expect("fixture syntax");
                 assert_eq!(syntax.facts().symbols().len(), per_file + 1);
                 provider_calls += 1;
-                parsed = Some(syntax.clone());
                 Some(syntax)
             },
         );
-        assert_eq!(provider_calls, 1);
-        assert_eq!(reused_files, 1);
+        assert_eq!(provider_calls, 2);
         let Err(error) = result else {
             panic!("a package past the declaration bound must be refused");
         };
@@ -4834,7 +4821,7 @@ mod tests {
     #[test]
     fn test_a_publication_that_does_not_decode_is_analyzed_again() {
         let files = vec![("src/lib.rs", "pub fn spawn() {}\n")];
-        let publication = analyzed(ShippedLanguage::Rust, files.clone());
+        let publication = super::fixture::captured_analyzed(ShippedLanguage::Rust, files.clone());
         let stored = rift_core::package_records::encode_package_publication(&publication)
             .expect("publication encodes");
         let mut frame: serde_json::Value =
@@ -4846,7 +4833,7 @@ mod tests {
         let stale = canonical_json(&frame).expect("stale record file");
         assert!(rift_core::package_records::decode_package_publication(stale.as_bytes()).is_err());
 
-        let again = analyzed(ShippedLanguage::Rust, files);
+        let again = super::fixture::captured_analyzed(ShippedLanguage::Rust, files);
         assert_eq!(again, publication);
         let restored = rift_core::package_records::decode_package_publication(
             rift_core::package_records::encode_package_publication(&again)
@@ -4882,12 +4869,12 @@ mod tests {
         assert_eq!(public, ["spawn"], "the export rule keeps `pub` alone");
         assert_eq!(
             document_identities(&publication, PackageDocumentKind::Symbol),
-            ["rift://symbol/cargo/beacon/~/rust/beacon#spawn"],
+            ["rift://symbol/rust/beacon#spawn"],
             "a document stands for every public declaration and no other"
         );
         assert_eq!(
             document_identities(&publication, PackageDocumentKind::File),
-            ["rift://source/cargo/beacon/~/src/lib.rs"]
+            ["rift://source?namespace=cargo&package=beacon&path=src/lib.rs"]
         );
         assert_eq!(
             publication.revision.to_string(),
@@ -4926,7 +4913,7 @@ mod tests {
                 ("Task/Ready", true),
                 ("Run/execute", true),
             ] {
-                let symbol = format!("rift://symbol/cargo/beacon/~/rust/beacon#{name}");
+                let symbol = format!("rift://symbol/rust/beacon#{name}");
                 let declaration = publication
                     .declarations
                     .iter()
@@ -4992,10 +4979,10 @@ mod tests {
         let index = &analysis.publication().documentation;
         let block = index.blocks.first().expect("attached comment block");
         let expected_end = u64::try_from("/// Spawns a task.\n".len()).expect("fixture length");
-        let expected_symbol = rift_protocol::identity::SymbolFqdn::new(
-            super::fixture::identity()
+        let expected_symbol = crate::PackageAnalyzer::symbol_address(
+            &(super::fixture::identity()
                 .namespace()
-                .expect("fixture owner"),
+                .expect("fixture owner")),
             &ShippedLanguage::Rust.language(),
             &rift_protocol::identity::SymbolPath::declaration(
                 vec!["beacon".to_owned()],
@@ -5026,12 +5013,12 @@ mod tests {
             block
                 .symbol
                 .as_ref()
-                .map(rift_protocol::identity::SymbolFqdn::as_str),
+                .map(rift_protocol::identity::SymbolAddress::as_str),
             Some(expected_symbol.as_str())
         );
         assert_eq!(
             block.chunks[0].identity,
-            "rift://source/cargo/beacon/~/src/lib.rs"
+            "rift://source?namespace=cargo&package=beacon&path=src/lib.rs"
         );
     }
 
@@ -5212,6 +5199,45 @@ class Service {
                     .map(|symbol| symbol.qualified_name.clone())
             })
             .collect()
+    }
+
+    #[test]
+    fn component_exports_keep_public_props_and_module_bindings() {
+        for (shipped, path, source, expected) in [
+            (
+                ShippedLanguage::Vue,
+                "Panel.vue",
+                "<script>export function label() {} const hidden = 1;</script><script setup>function label() {} const local = 2;</script>",
+                vec!["label"],
+            ),
+            (
+                ShippedLanguage::Svelte,
+                "Panel.svelte",
+                "<script module>export function label() {} const hidden = 1;</script><script>export function label() {} export let title = '灯'; const local = 2;</script>",
+                vec!["label", "<instance>.label", "<instance>.title"],
+            ),
+        ] {
+            let path = rift_core::ProjectPath::new(path).expect("component path");
+            let document = shipped
+                .definition()
+                .syntax_provider()
+                .analyze(
+                    rift_syntax::SyntaxSource {
+                        path: &path,
+                        text: source,
+                        identity: None,
+                    },
+                    SyntaxLimits::default(),
+                )
+                .expect("component syntax");
+            let names = super::public_qualified_names(
+                document.language(),
+                path.as_str(),
+                source,
+                document.facts(),
+            );
+            assert_eq!(names, expected.into_iter().map(str::to_owned).collect());
+        }
     }
 
     #[test]
@@ -5504,8 +5530,8 @@ class _Hidden(_Alone):
     #[test]
     fn test_equal_package_bytes_produce_an_equal_publication() {
         let source = vec![("src/lib.rs", "pub fn spawn() {}\n")];
-        let first = analyzed(ShippedLanguage::Rust, source.clone());
-        let second = analyzed(ShippedLanguage::Rust, source);
+        let first = super::fixture::captured_analyzed(ShippedLanguage::Rust, source.clone());
+        let second = super::fixture::captured_analyzed(ShippedLanguage::Rust, source);
 
         assert_eq!(first, second);
         assert_eq!(
@@ -5516,21 +5542,15 @@ class _Hidden(_Alone):
 
     #[test]
     fn test_input_file_order_does_not_change_the_publication() {
-        let forward = analyzed(
+        let files = vec![
+            ("src/a.rs", "pub fn alpha() {}\n"),
+            ("src/b.rs", "pub fn beta() {}\n"),
+        ];
+        let forward = super::fixture::captured_analyzed(ShippedLanguage::Rust, files.clone());
+        let reversed = super::fixture::captured_analyzed(
             ShippedLanguage::Rust,
-            vec![
-                ("src/a.rs", "pub fn alpha() {}\n"),
-                ("src/b.rs", "pub fn beta() {}\n"),
-            ],
+            files.into_iter().rev().collect(),
         );
-        let reversed = analyzed(
-            ShippedLanguage::Rust,
-            vec![
-                ("src/b.rs", "pub fn beta() {}\n"),
-                ("src/a.rs", "pub fn alpha() {}\n"),
-            ],
-        );
-
         assert_eq!(
             canonical_json(&forward).expect("canonical"),
             canonical_json(&reversed).expect("canonical")
@@ -5539,20 +5559,21 @@ class _Hidden(_Alone):
 
     #[test]
     fn test_changing_one_declaration_changes_only_its_own_records() {
-        let before = analyzed(
+        let (root, unchanged) = ("mod a; mod b;\n", "pub fn beta() {}\n");
+        let before = super::fixture::captured_analyzed(
             ShippedLanguage::Rust,
             vec![
-                ("src/lib.rs", "mod a; mod b;\n"),
+                ("src/lib.rs", root),
                 ("src/a.rs", "pub fn alpha() {}\n"),
-                ("src/b.rs", "pub fn beta() {}\n"),
+                ("src/b.rs", unchanged),
             ],
         );
-        let after = analyzed(
+        let after = super::fixture::captured_analyzed(
             ShippedLanguage::Rust,
             vec![
-                ("src/lib.rs", "mod a; mod b;\n"),
+                ("src/lib.rs", root),
                 ("src/a.rs", "pub fn alpha(count: u8) {}\n"),
-                ("src/b.rs", "pub fn beta() {}\n"),
+                ("src/b.rs", unchanged),
             ],
         );
 
@@ -5581,8 +5602,8 @@ class _Hidden(_Alone):
         assert_eq!(
             changed_symbols,
             [
-                "rift://symbol/cargo/beacon/~/rust/beacon/a",
-                "rift://symbol/cargo/beacon/~/rust/beacon/a#alpha",
+                "rift://symbol/rust/beacon/a",
+                "rift://symbol/rust/beacon/a#alpha",
             ]
         );
         let added = after
@@ -5598,7 +5619,7 @@ class _Hidden(_Alone):
         let [parameter] = added.as_slice() else {
             panic!("the new formal parameter is the sole addition: {added:?}");
         };
-        let parsed = rift_protocol::identity::SymbolFqdn::parse(parameter.symbol.as_str())
+        let parsed = rift_protocol::identity::SymbolAddress::parse(parameter.symbol.as_str())
             .expect("parameter identity");
         assert_eq!(
             parsed.qualified_path(),
@@ -5625,8 +5646,8 @@ class _Hidden(_Alone):
         assert_eq!(
             changed_documents,
             [
-                "rift://symbol/cargo/beacon/~/rust/beacon/a#alpha",
-                "rift://source/cargo/beacon/~/src/a.rs",
+                "rift://symbol/rust/beacon/a#alpha",
+                "rift://source?namespace=cargo&package=beacon&path=src/a.rs",
             ],
             "the changed declaration's own document and its file's document move"
         );
@@ -5681,9 +5702,9 @@ class _Hidden(_Alone):
         assert_eq!(
             added,
             [
-                "rift://symbol/cargo/beacon/~/rust/beacon/b",
-                "rift://symbol/cargo/beacon/~/rust/beacon/b",
-                "rift://symbol/cargo/beacon/~/rust/beacon/b#beta"
+                "rift://symbol/rust/beacon/b",
+                "rift://symbol/rust/beacon/b",
+                "rift://symbol/rust/beacon/b#beta"
             ]
         );
         let unchanged: Vec<&str> = arrived
@@ -5694,9 +5715,9 @@ class _Hidden(_Alone):
         assert_eq!(
             unchanged,
             [
-                "rift://symbol/cargo/beacon/~/rust/beacon/a",
-                "rift://symbol/cargo/beacon/~/rust/beacon/a",
-                "rift://symbol/cargo/beacon/~/rust/beacon/a#alpha"
+                "rift://symbol/rust/beacon/a",
+                "rift://symbol/rust/beacon/a",
+                "rift://symbol/rust/beacon/a#alpha"
             ],
             "an untouched declaration and source contribution keep their digests"
         );
@@ -5770,7 +5791,7 @@ class _Hidden(_Alone):
         assert_eq!(cells.len(), 2, "{cells:?}");
         assert_eq!(cells[0].unit, cells[1].unit);
         assert_ne!(cells[0].identity, cells[1].identity);
-        assert!(cells.iter().all(|cell| cell.identity != cell.unit.0));
+        assert!(cells.iter().all(|cell| cell.identity != cell.unit.as_str()));
 
         let artifact = rift_core::package_records::encode_package_publication(&publication)
             .expect("notebook cells encode");
@@ -5800,7 +5821,7 @@ class _Hidden(_Alone):
             publication
                 .documents
                 .iter()
-                .all(|document| !document.unit.0.ends_with("/notebooks/broken.ipynb"))
+                .all(|document| !document.unit.as_str().ends_with("notebooks/broken.ipynb"))
         );
         assert!(documentation.coverage.selected >= 3);
         assert_eq!(documentation.coverage.omitted, 1);
@@ -5808,15 +5829,16 @@ class _Hidden(_Alone):
             matches!(
                 &source.identity.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("/README.md")
+                    if unit.as_str().ends_with("README.md")
             )
         }));
         assert!(documentation.blocks.iter().any(|block| {
             block.source.source
                 == DocumentationSourceIdentity::Package {
-                    unit: rift_protocol::read::SourceUnitId(
-                        "rift://source/cargo/beacon/~/README.md".to_owned(),
-                    ),
+                    unit: rift_protocol::read::SourceAddress::parse(
+                        "rift://source?namespace=cargo&package=beacon&path=README.md",
+                    )
+                    .expect("source address"),
                 }
         }));
         assert!(
@@ -5832,13 +5854,13 @@ class _Hidden(_Alone):
                 && matches!(
                     &warning.source.source,
                     DocumentationSourceIdentity::Package { unit }
-                        if unit.0.ends_with("/notebooks/broken.ipynb")
+                        if unit.as_str().ends_with("notebooks/broken.ipynb")
                 )
         }));
     }
 
     #[test]
-    fn long_package_identity_omits_notebook_cell_and_keeps_readme() {
+    fn long_package_identity_keeps_notebook_cell_and_readme() {
         let mut package = identity();
         package.name = "p".repeat(4_040);
         package.registry = format!("r.example/{}", "a".repeat(4_086));
@@ -5863,14 +5885,15 @@ class _Hidden(_Alone):
         let notebook = r#"{"cells":[{"cell_type":"markdown","id":"guide","source":"Notebook text."}],"metadata":{}}"#;
         let files = [
             PackageSource::new(&readme_path, readme),
-            PackageSource::new(&notebook_path, notebook),
+            PackageSource::new(&notebook_path, notebook)
+                .with_identity(crate::test_capture::digest(notebook)),
         ];
         let unit = rift_core::SourceUnitId::for_package(&package, &notebook_path)
             .expect("package source unit accepts exact package name and path");
         assert_eq!(
             unit.to_string(),
             format!(
-                "rift://source/cargo/{}/~/notebooks/{}guide.ipynb",
+                "rift://source?namespace=cargo&package={}&path=notebooks/{}guide.ipynb",
                 package.name,
                 "%25".repeat(percent_bytes)
             )
@@ -5888,7 +5911,7 @@ class _Hidden(_Alone):
         let publication = analysis.publication();
         let notebook_source = DocumentationContentIdentity {
             source: DocumentationSourceIdentity::Package {
-                unit: rift_protocol::read::SourceUnitId(unit.to_string()),
+                unit: unit.address(),
             },
             cell: Some(rift_protocol::documentation::NotebookCell {
                 identity: rift_protocol::documentation::NotebookCellIdentity::Authored {
@@ -5899,17 +5922,17 @@ class _Hidden(_Alone):
         };
 
         assert_eq!(publication.documentation.coverage.selected, 2);
-        assert_eq!(publication.documentation.coverage.parsed, 1);
-        assert_eq!(publication.documentation.coverage.omitted, 1);
+        assert_eq!(publication.documentation.coverage.parsed, 2);
+        assert_eq!(publication.documentation.coverage.omitted, 0);
         assert!(publication.documentation.blocks.iter().any(|block| {
             matches!(
                 &block.source.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("/README.md")
+                    if unit.as_str().ends_with("README.md")
             )
         }));
         assert!(
-            !publication
+            publication
                 .documentation
                 .sources
                 .iter()
@@ -5919,14 +5942,8 @@ class _Hidden(_Alone):
             publication
                 .documents
                 .iter()
-                .all(|document| document.unit.0 != unit.to_string())
+                .any(|document| document.unit.as_str() == unit.to_string())
         );
-        assert!(publication.documentation.warnings.iter().any(|warning| {
-            warning.source == notebook_source
-                && warning.stage == DocumentationStage::Source
-                && warning.kind == DocumentationWarningKind::SourceUnavailable
-                && warning.count == 1
-        }));
     }
 
     #[test]
@@ -5950,7 +5967,7 @@ class _Hidden(_Alone):
             matches!(
                 &source.identity.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("/README.md")
+                    if unit.as_str().ends_with("README.md")
             )
         }));
         assert!(documentation.warnings.iter().any(|warning| {
@@ -5959,7 +5976,7 @@ class _Hidden(_Alone):
                 && matches!(
                     &warning.source.source,
                     DocumentationSourceIdentity::Package { unit }
-                        if unit.0.ends_with("/docs/large.txt")
+                        if unit.as_str().ends_with("docs/large.txt")
                 )
         }));
     }
@@ -5991,9 +6008,11 @@ class _Hidden(_Alone):
         .expect("captured bounded library root");
         let publication = analysis.publication();
         let documentation = &publication.documentation;
-        let markdown_unit = format!("rift://source/cargo/beacon/~/{markdown_path}");
-        let rst_unit = format!("rift://source/cargo/beacon/~/{rst_path}");
-        let attached_unit = format!("rift://source/cargo/beacon/~/{attached_path}");
+        let markdown_unit =
+            format!("rift://source?namespace=cargo&package=beacon&path={markdown_path}");
+        let rst_unit = format!("rift://source?namespace=cargo&package=beacon&path={rst_path}");
+        let attached_unit =
+            format!("rift://source?namespace=cargo&package=beacon&path={attached_path}");
 
         assert_eq!(documentation.coverage.selected, 3);
         assert_eq!(documentation.coverage.parsed, 3);
@@ -6002,35 +6021,35 @@ class _Hidden(_Alone):
             matches!(
                 &source.identity.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0 == markdown_unit
+                    if unit.as_str() == markdown_unit
             )
         }));
         assert!(documentation.sources.iter().any(|source| {
             matches!(
                 &source.identity.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0 == rst_unit
+                    if unit.as_str() == rst_unit
             )
         }));
         assert!(documentation.sources.iter().any(|source| {
             matches!(
                 &source.identity.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0 == attached_unit
+                    if unit.as_str() == attached_unit
             )
         }));
         assert!(documentation.blocks.iter().any(|block| {
             matches!(
                 &block.source.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("README.md")
+                    if unit.as_str().ends_with("README.md")
             )
         }));
         assert!(documentation.blocks.iter().any(|block| {
             matches!(
                 &block.source.source,
                 DocumentationSourceIdentity::Package { unit }
-                    if unit.0.ends_with("guide.rst")
+                    if unit.as_str().ends_with("guide.rst")
             )
         }));
         assert!(documentation.blocks.iter().any(|block| {
@@ -6038,7 +6057,7 @@ class _Hidden(_Alone):
                 && matches!(
                     &block.source.source,
                     DocumentationSourceIdentity::Package { unit }
-                        if unit.0 == attached_unit
+                        if unit.as_str() == attached_unit
                 )
         }));
     }

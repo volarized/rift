@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rift_core::{ContributionReference, ProviderId, ProviderSymbolId};
 use rift_protocol::{
     context::{LocalContext, PublicationEvidence},
-    identity::{SourceAddress, SourceNamespace, SymbolFqdn},
+    identity::{SourceAddress, SourceNamespace, SymbolAddress},
     occurrence::{OccurrenceCandidate, OccurrenceOwner, OccurrenceTarget, StoredOccurrence},
     read::{EdgeKind, EdgeProvider, Pagination, TraversalDirection},
     symbol_read::{
@@ -35,7 +35,7 @@ impl From<&SymbolCandidateIdentity> for OccurrenceCandidate {
 /// # Errors
 /// Returns [`rift_error::RiftError`] when `symbol` is not a symbol address.
 pub fn release_candidate(
-    symbol: &SymbolFqdn,
+    symbol: &SymbolAddress,
 ) -> Result<OccurrenceCandidate, rift_error::RiftError> {
     Ok(OccurrenceCandidate {
         owner: symbol.clone(),

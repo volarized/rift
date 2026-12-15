@@ -2,8 +2,8 @@ use super::{
     Arc, BTreeMap, DocumentationCollection, DocumentationContentIdentity,
     DocumentationSourceIdentity, IdentifierMatcher, IndexDocument, IndexedFile, Language,
     NormalizedGraph, NotebookFiles, Path, PathBuf, ProjectPath, ReadableSymbol, RiftError,
-    SymbolDeclarations, SymbolFqdn, SymbolMatch, SymbolNamespace, TextSourceFile, WorkspaceIndex,
-    WorkspaceIndexLimits, WorkspaceSemantics, errors, symbol_rank,
+    SymbolAddress, SymbolDeclarations, SymbolMatch, SymbolNamespace, TextSourceFile,
+    WorkspaceIndex, WorkspaceIndexLimits, WorkspaceSemantics, errors, symbol_rank,
 };
 
 mod candidates;
@@ -60,10 +60,13 @@ impl WorkspaceIndex {
             files: self.files.clone(),
             frameworks: self
                 .files
-                .iter()
-                .filter_map(|(path, file)| {
+                .keys()
+                .filter_map(|path| {
                     self.frameworks
-                        .for_source(path, file.syntax().source_digest()?)
+                        .for_source(
+                            path,
+                            self.text_files.get(path).and_then(|file| file.identity),
+                        )
                         .map(|context| (path.clone(), context.clone()))
                 })
                 .collect(),
@@ -85,7 +88,7 @@ impl WorkspaceIndex {
 impl SymbolDeclarations {
     pub(super) fn page(
         &self,
-        identity: &SymbolFqdn,
+        identity: &SymbolAddress,
         offset: usize,
         limit: usize,
     ) -> (impl Iterator<Item = &(ProjectPath, usize)>, usize) {
@@ -158,7 +161,7 @@ impl WorkspaceSymbolView {
 
     /// Returns the established identity at one captured declaration position.
     #[must_use]
-    pub fn symbol_fqdn_at(&self, path: &ProjectPath, position: usize) -> Option<&SymbolFqdn> {
+    pub fn symbol_fqdn_at(&self, path: &ProjectPath, position: usize) -> Option<&SymbolAddress> {
         self.declarations.address(path, position)
     }
 
@@ -175,7 +178,7 @@ impl WorkspaceSymbolView {
         &self,
         path: &ProjectPath,
         range: rift_syntax::ByteRange,
-    ) -> Option<&SymbolFqdn> {
+    ) -> Option<&SymbolAddress> {
         let position = self
             .file(path)?
             .syntax()
@@ -216,23 +219,15 @@ impl WorkspaceSymbolView {
                     .path(&absolute)
                     .error()
             })?;
-        let mut syntax = super::analyze_source(
+        let source = rift_syntax::SyntaxSource {
             path,
-            file.source(),
-            &absolute,
-            provider,
-            self.limits.syntax(),
-        )?;
+            text: file.source(),
+            identity: Some(file.digest()),
+        };
+        let mut syntax = super::analyze_source(source, &absolute, provider, self.limits.syntax())?;
         if let Some(context) = self.frameworks.get(path) {
             let (interpreted, _, _) = context
-                .apply(
-                    rift_syntax::SyntaxSource {
-                        path,
-                        text: file.source(),
-                    },
-                    self.limits.syntax(),
-                    syntax,
-                )
+                .apply(source, self.limits.syntax(), syntax)
                 .map_err(|error| {
                     rift_error::errors::index::workspace_syntax()
                         .path(&absolute)
@@ -284,7 +279,7 @@ impl WorkspaceSymbolView {
     /// Returns the original provider failure when the object could not be assembled.
     pub fn object_by_identity(
         &self,
-        identity: &SymbolFqdn,
+        identity: &SymbolAddress,
     ) -> Result<Option<ReadableSymbol>, RiftError> {
         if self.declarations.objects.get(identity) == Some(&None) {
             return errors::server::read_unavailable()
@@ -299,10 +294,19 @@ impl WorkspaceSymbolView {
             .transpose()
     }
 
+    /// The view's own key for an established identity, borrowed for the view's lifetime.
+    #[must_use]
+    pub fn established_identity(&self, identity: &SymbolAddress) -> Option<&SymbolAddress> {
+        self.declarations
+            .assembled
+            .get_key_value(identity)
+            .map(|(identity, _)| identity)
+    }
+
     /// Iterates established objects without cloning their captured presentation.
     pub fn objects(
         &self,
-    ) -> impl Iterator<Item = (&SymbolFqdn, Result<&ReadableSymbol, RiftError>)> {
+    ) -> impl Iterator<Item = (&SymbolAddress, Result<&ReadableSymbol, RiftError>)> {
         self.declarations
             .assembled
             .iter()
@@ -343,7 +347,7 @@ impl WorkspaceSymbolView {
     /// Whether the captured facts establish exact absence for this one identity: its
     /// language is whole, or only packages other than the identity's own are incomplete.
     #[must_use]
-    pub fn exact_coverage_complete(&self, identity: &SymbolFqdn) -> bool {
+    pub fn exact_coverage_complete(&self, identity: &SymbolAddress) -> bool {
         self.identity_complete && self.declarations.exact_complete(identity)
     }
 
@@ -353,7 +357,7 @@ impl WorkspaceSymbolView {
     /// Returns the existing result-limit refusal.
     pub fn symbols_by_identity_page(
         &self,
-        identity: &SymbolFqdn,
+        identity: &SymbolAddress,
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {

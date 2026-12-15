@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, OnceLock, Weak};
 
-use rift_core::{ContributionReference, DeclarationBinding, ProjectPath, SourceUnitId};
+use rift_core::{ContributionReference, DeclarationBinding, FileDigest, ProjectPath, SourceUnitId};
 use rift_protocol::read::EdgeKind;
 use rift_provider::{NormalizedGraph, NormalizedTarget, PublicationSet};
 use rift_syntax::{ByteRange, DocumentPlacement, StaticCall, SyntaxFacts, SyntaxLimits};
@@ -225,6 +225,10 @@ impl<'source> Files<'source> {
     }
 }
 
+/// The captured file's content key, and its shared text while the index holds it.
+///
+/// The key is the index's file identity key: a Git blob or the stat record a read proved.
+/// Equal keys name equal bytes, so replay compares keys and never reads the bytes again.
 #[derive(Debug)]
 struct Source {
     facts: Weak<SyntaxFacts>,
@@ -316,7 +320,7 @@ impl Source {
 #[derive(Debug, PartialEq, Eq)]
 struct JavaScriptContext {
     modules: ModuleContext,
-    dependencies: Vec<(String, BTreeMap<String, String>)>,
+    owners: super::external::JavaScriptOwners,
 }
 
 /// Rust resolution indexes crate names and members across the selected Rust files. Reuse
@@ -465,6 +469,7 @@ impl Entry {
         let mut rows = Vec::with_capacity(self.primary.occurrences.primary_len());
         self.primary.occurrences.append(
             file.document.placement.unit(),
+            self.primary.source_identity,
             &self.targets,
             [Some(&mut rows), None, None, None],
         );
@@ -564,7 +569,7 @@ impl Entry {
         let primary = Arc::make_mut(&mut entry.primary);
         primary
             .occurrences
-            .repack_primary(&rows, unit, &entry.targets)?;
+            .repack_primary(&rows, unit, primary.source_identity, &entry.targets)?;
         Some(Cow::Owned(entry))
     }
 
@@ -962,13 +967,13 @@ impl PrimaryLanguages {
         &mut self,
         language: Option<ShippedLanguage>,
     ) -> Option<&mut PrimaryMeasurements> {
-        match language {
-            Some(ShippedLanguage::JavaScript) => Some(&mut self.javascript),
-            Some(ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx) => {
+        match language? {
+            ShippedLanguage::JavaScript => Some(&mut self.javascript),
+            ShippedLanguage::TypeScript | ShippedLanguage::TypeScriptTsx => {
                 Some(&mut self.typescript)
             }
-            Some(ShippedLanguage::Rust) => Some(&mut self.rust),
-            Some(ShippedLanguage::Python) => Some(&mut self.python),
+            ShippedLanguage::Rust => Some(&mut self.rust),
+            ShippedLanguage::Python => Some(&mut self.python),
             _ => None,
         }
     }
@@ -985,7 +990,7 @@ impl<'index, 'source> Replay<'index, 'source> {
     ) -> Self {
         let javascript = JavaScriptContext {
             modules: index.javascript.context(),
-            dependencies: index.owners.javascript_dependencies().to_vec(),
+            owners: index.owners.javascript_owners(),
         };
         let rust = no_shared_sources
             .then(|| RustContext::captured(namespace))
@@ -1001,7 +1006,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             .0
             .iter()
             .map(|(&path, file)| {
-                if file.document.facts.shipped_language() == Some(ShippedLanguage::Rust) {
+                if file.language == Some(ShippedLanguage::Rust) {
                     rust_paths.push(file.document.path.clone());
                 }
                 let held = previous
@@ -1106,12 +1111,8 @@ impl<'index, 'source> Replay<'index, 'source> {
         edge_calls: &BTreeMap<rift_core::SourceUnitId, EdgeCallCoverage>,
     ) -> FileOutput<'source> {
         let path = file.document.path;
-        let context_matches = match file.document.facts.shipped_language() {
-            Some(
-                ShippedLanguage::JavaScript
-                | ShippedLanguage::TypeScript
-                | ShippedLanguage::TypeScriptTsx,
-            ) => Some(self.javascript_matches),
+        let context_matches = match file.language {
+            Some(language) if language.is_ecmascript() => Some(self.javascript_matches),
             Some(ShippedLanguage::Rust) if self.current.rust.is_some() => Some(self.rust_matches),
             _ => None,
         };
@@ -1168,10 +1169,7 @@ impl<'index, 'source> Replay<'index, 'source> {
 
     /// Counts which computed files produced rows without collecting per-file traces.
     pub(super) fn observe_primary(&mut self, file: &File<'_>, output: &FileOutput<'_>) {
-        let Some(measures) = self
-            .primary
-            .for_language(file.document.facts.shipped_language())
-        else {
+        let Some(measures) = self.primary.for_language(file.language) else {
             return;
         };
         match output {
@@ -1257,6 +1255,7 @@ impl<'index, 'source> Replay<'index, 'source> {
                 let mut rows = Vec::with_capacity(prior.import_charges.len());
                 entry.primary.occurrences.append(
                     file.document.placement.unit(),
+                    entry.primary.source_identity,
                     &entry.targets,
                     [Some(&mut rows), None, None, None],
                 );
@@ -1385,7 +1384,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         } else {
             self.recomputed_work = self.recomputed_work.saturating_add(used);
         }
-        let rust = file.document.facts.shipped_language() == Some(ShippedLanguage::Rust);
+        let rust = file.language == Some(ShippedLanguage::Rust);
         self.reused_rust += usize::from(reused && rust);
         self.rust_recomputed += usize::from(!reused && rust);
         self.reused += usize::from(reused);
@@ -1401,14 +1400,11 @@ impl<'index, 'source> Replay<'index, 'source> {
             {
                 Entry::compact_units(&mut entry, &self.checks.units);
             }
-            if matches!(
-                file.document.facts.shipped_language(),
-                Some(
-                    ShippedLanguage::JavaScript
-                        | ShippedLanguage::TypeScript
-                        | ShippedLanguage::TypeScriptTsx
-                )
-            ) {
+            if file
+                .document
+                .language()
+                .is_some_and(ShippedLanguage::is_ecmascript)
+            {
                 self.ecmascript_tier.offer(path, &entry);
             }
             if self.admit(path, Pass::Primary, &mut entry, 0, false) {
@@ -1531,10 +1527,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         let mut omitted_packed_bytes = 0_usize;
         for (path, entry) in &self.current.entries {
             let file = &self.index.files.0[path.as_str()];
-            if let Some(measures) = self
-                .primary
-                .for_language(file.document.facts.shipped_language())
-            {
+            if let Some(measures) = self.primary.for_language(file.language) {
                 measures.retained += 1;
             }
             if let Some(anchor) = &entry.primary_rows {
@@ -1755,7 +1748,7 @@ impl StaticReplay {
         let mut prior = self.rust_paths.iter();
         let complete = files
             .values()
-            .filter(|file| file.document.facts.shipped_language() == Some(ShippedLanguage::Rust))
+            .filter(|file| file.language == Some(ShippedLanguage::Rust))
             .all(|file| {
                 prior.next().is_some_and(|path| {
                     path == file.document.path
@@ -1806,7 +1799,7 @@ impl StaticReplay {
         let mut prior = self.rust_paths.iter();
         let complete = files
             .values()
-            .filter(|file| file.document.facts.shipped_language() == Some(ShippedLanguage::Rust))
+            .filter(|file| file.language == Some(ShippedLanguage::Rust))
             .all(|file| {
                 prior.next().is_some_and(|path| {
                     path == file.document.path
@@ -2227,8 +2220,10 @@ fn validate_graph_reads<'index>(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Primary {
+    #[serde(with = "codec::source_identity")]
+    source_identity: FileDigest,
     occurrences: Occurrences,
-    rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolFqdn>,
+    rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolAddress>,
     external: Vec<ExternalOccurrence>,
     external_references: Option<Vec<rift_syntax::StaticReference>>,
     lexical_alias_candidates: Option<Vec<StaticCall>>,
@@ -2298,7 +2293,7 @@ impl Primary {
         };
         let resolution = &result.resolution;
         let unit = file.document.placement.unit();
-        file.document.facts.source_digest()?;
+        let source_identity = *file.document.facts.source_identity()?;
         let occurrences = Occurrences::capture(
             [
                 resolution.occurrences.unsealed(),
@@ -2307,9 +2302,11 @@ impl Primary {
                 &resolution.deferred_typescript_union_properties,
             ],
             unit,
+            source_identity,
             probes,
         )?;
         Some(Self {
+            source_identity,
             occurrences,
             rust_pattern_locals: resolution.rust_pattern_locals.clone(),
             external: resolution.external.clone(),
@@ -2349,6 +2346,7 @@ impl Primary {
             && self.external.iter().all(|external| {
                 let span = external.binding.range();
                 external.binding.unit() == unit
+                    && external.source_identity == self.source_identity
                     && codec::valid_range(source, span.start(), span.end())
                     && range(&external.callee_range)
             })
@@ -2399,6 +2397,7 @@ impl Primary {
         });
         self.occurrences.append(
             unit,
+            self.source_identity,
             probes,
             [
                 include_primary.then_some(&mut primary),
@@ -2474,5 +2473,47 @@ fn one_unit<K: Ord, V: Clone>(values: &BTreeMap<K, V>, unit: &K) -> Result<Optio
 fn append_unit<K: Clone + Ord, V: Clone>(map: &mut BTreeMap<K, V>, unit: &K, value: Option<&V>) {
     if let Some(value) = value {
         map.insert(unit.clone(), value.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_replay_context_keys_manifests_by_captured_identity() -> Result<(), rift_error::RiftError>
+    {
+        let path = ProjectPath::new("Cargo.toml")?;
+        let language = ShippedLanguage::Rust.language();
+        let namespace = rift_protocol::identity::SymbolNamespace::Local;
+        let source = crate::PackageSource::new(&path, "[package]\nname='app'\nversion='0.1.0'\n");
+        let digest = crate::source::tests::capture_identity(source.text(), source.text())
+            .expect("captured fixture identity");
+        let files = [source.with_capture_identity(Some(digest))];
+        let input = ModulePlacementInput::project(
+            &namespace,
+            &language,
+            &files,
+            &[],
+            &[],
+            crate::ExactPackageLimits::new(10, 1024),
+        )?;
+        let context = RustContext::captured(&input).expect("captured manifest");
+        assert_eq!(context.manifests, [(path.clone(), digest)]);
+        let input = ModulePlacementInput::project(
+            &namespace,
+            &language,
+            &[],
+            &files,
+            &[],
+            crate::ExactPackageLimits::new(10, 1024),
+        )?;
+        assert_eq!(
+            RustContext::captured(&input)
+                .expect("context manifest")
+                .manifests,
+            [(path, digest)]
+        );
+        Ok(())
     }
 }

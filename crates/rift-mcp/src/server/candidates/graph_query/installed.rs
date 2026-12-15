@@ -6,9 +6,12 @@ use std::sync::Arc;
 
 use rift_analysis::{PackageImportRoot, PackageImportRootOrigin};
 use rift_error::RiftError;
-use rift_protocol::read::{SourceUnitId, SourceUnitSpan, Symbol, SymbolFqdn, SyntaxElement};
+use rift_protocol::read::{SourceAddress, SourceUnitSpan, Symbol, SymbolAddress};
 use rift_protocol::revision::Revision;
-use rift_search::sparql::{GraphDatasetBuilder, GraphFact, RevisionIri, SymbolAddress};
+use rift_search::sparql::{
+    GraphDatasetBuilder, GraphFact, RevisionIri, SymbolNode, SyntaxAddress, SyntaxFact,
+    SyntaxLocation,
+};
 use rift_server::{CalleePackage, CalleeRoots, PackageCallee};
 
 use super::edges::coverage_failure;
@@ -21,7 +24,7 @@ pub(super) struct InstalledTarget {
     pub(super) callee: PackageCallee,
     pub(super) symbol: Symbol,
     pub(super) revision: Revision,
-    pub(super) unit: SourceUnitId,
+    pub(super) unit: SourceAddress,
     pub(super) target_source: SourceUnitSpan,
     pub(super) source: Arc<String>,
     sources: Arc<Sources>,
@@ -182,7 +185,7 @@ impl InstalledTarget {
         })
     }
 
-    pub(super) fn id(&self) -> Result<&SymbolFqdn, RiftError> {
+    pub(super) fn id(&self) -> Result<&SymbolAddress, RiftError> {
         self.symbol.fqdn.as_ref().ok_or_else(coverage_failure)
     }
 
@@ -208,7 +211,7 @@ impl InstalledTarget {
         let id = self.id()?;
         let revision = RevisionIri::parse(&self.revision.to_string())?;
         dataset.insert(GraphFact::SymbolDetails {
-            address: SymbolAddress::Established(id),
+            address: SymbolNode::Established(id),
             name: &self.symbol.name,
             kind: &self.symbol.kind.0,
             language: &self.symbol.language,
@@ -219,36 +222,29 @@ impl InstalledTarget {
                 let range = &declaration.range;
                 let start = usize::try_from(range.start).map_err(|_| coverage_failure())?;
                 let end = usize::try_from(range.end).map_err(|_| coverage_failure())?;
-                let kind = declaration.kind.clone().ok_or_else(coverage_failure)?;
+                let kind = declaration.kind.as_deref().ok_or_else(coverage_failure)?;
                 let source = if include_source {
-                    self.source
-                        .get(start..end)
-                        .ok_or_else(coverage_failure)?
-                        .to_owned()
+                    Some(self.source.get(start..end).ok_or_else(coverage_failure)?)
                 } else {
-                    String::new()
+                    None
                 };
-                dataset.insert_declared_syntax_element(
-                    id,
-                    &revision,
-                    &SyntaxElement {
-                        contribution: Some(SourceUnitSpan {
-                            unit: self.unit.clone(),
-                            range: range.clone(),
-                        }),
+                let location = SyntaxLocation {
+                    unit: &self.unit,
+                    range,
+                };
+                dataset.insert(GraphFact::SyntaxElement(SyntaxFact {
+                    address: SyntaxAddress::Contribution {
+                        symbol: id,
+                        span: location,
+                        revision: &revision,
                         index: 0,
-                        unit: self.unit.clone(),
-                        language: self.symbol.language.clone(),
-                        kind: rift_protocol::read::ExactKind(kind),
-                        kinds: Vec::new(),
-                        range: range.clone(),
-                        source,
-                        regions: Vec::new(),
-                        parent: None,
-                        extensions: rift_protocol::read::Extensions::default(),
                     },
-                    include_source,
-                )?;
+                    kind,
+                    language: &self.symbol.language,
+                    parent: None,
+                    location: Some(location),
+                    source,
+                }))?;
             }
         }
         Ok(())

@@ -5,7 +5,7 @@ fn imports<'source>(
     path: &str,
     source: &'source str,
 ) -> Vec<(&'source str, &'source str)> {
-    let unit = format!("rift://source/project/{path}");
+    let unit = format!("rift://source?namespace=local&path={path}");
     result
         .occurrences
         .iter()
@@ -37,13 +37,13 @@ fn test_python_module_qualifiers_keep_their_tokens_and_terminal_targets() {
         ],
         &[],
     );
-    let module = "rift://symbol/local/~/python/pkg/child";
-    let class = "rift://symbol/local/~/python/pkg/child#Thing";
+    let module = "rift://symbol/python/pkg/child";
+    let class = "rift://symbol/python/pkg/child#Thing";
     assert_eq!(
         imports(&result, path, package),
         [
             ("Thing", class),
-            ("helper", "rift://symbol/local/~/python/pkg/child#helper"),
+            ("helper", "rift://symbol/python/pkg/child#helper"),
             ("child", module),
             ("alias", module),
             (".child", module),
@@ -78,10 +78,7 @@ fn test_python_module_qualifiers_keep_their_tokens_and_terminal_targets() {
             ("child.Thing()", class),
             ("alias.Thing()", class),
             ("Thing()", class),
-            (
-                "child.run()",
-                "rift://symbol/local/~/python/pkg/child#Thing/run"
-            ),
+            ("child.run()", "rift://symbol/python/pkg/child#Thing/run"),
         ],
     );
 }
@@ -107,20 +104,20 @@ fn test_python_package_self_imports_bind_their_submodules() {
     assert_eq!(
         imports(&result, "pkg/__init__.py", package),
         [
-            ("leaf", "rift://symbol/local/~/python/pkg/leaf"),
-            ("other", "rift://symbol/local/~/python/pkg/other"),
+            ("leaf", "rift://symbol/python/pkg/leaf"),
+            ("other", "rift://symbol/python/pkg/other"),
         ],
         "{result:?}"
     );
     assert_eq!(
         imports(&result, "pkg/sibling.py", sibling),
-        [("leaf", "rift://symbol/local/~/python/pkg/leaf")],
+        [("leaf", "rift://symbol/python/pkg/leaf")],
         "{result:?}"
     );
     for path in ["pkg/sibling.py", "main.py"] {
         assert_eq!(
             calls(&result, path).map(target).collect::<Vec<_>>(),
-            ["rift://symbol/local/~/python/pkg/leaf#target"],
+            ["rift://symbol/python/pkg/leaf#target"],
             "{path}: {result:?}"
         );
     }
@@ -144,7 +141,7 @@ fn test_python_package_self_imports_refuse_missing_and_rebound_submodules() {
         assert!(
             imports(&result, "pkg/sibling.py", &sibling)
                 .iter()
-                .all(|(_, target)| *target != "rift://symbol/local/~/python/pkg/absent"),
+                .all(|(_, target)| *target != "rift://symbol/python/pkg/absent"),
             "{package}\n{result:?}"
         );
         assert_eq!(
@@ -197,7 +194,7 @@ fn star_targets(module: &str) -> (Vec<(String, String)>, usize) {
         .map(|edge| {
             let target = target(edge);
             let target = target
-                .strip_prefix("rift://symbol/local/~/python/")
+                .strip_prefix("rift://symbol/python/")
                 .unwrap_or(target);
             let start = edge.binding.range().start();
             (start, source_of(edge, module).to_owned(), target.to_owned())
@@ -316,15 +313,52 @@ fn test_python_star_imports_name_reads_and_leave_builtins_to_calls() {
         })
         .map(|edge| (source_of(edge, module), target(edge)))
         .collect::<Vec<_>>();
-    assert_eq!(reads, [("go", "rift://symbol/local/~/python/p/a#go")]);
+    assert_eq!(reads, [("go", "rift://symbol/python/p/a#go")]);
     let external = result
         .external
         .iter()
         .filter(|edge| edge.role == ReferenceRole::Call)
         .map(|edge| edge.target.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(
-        external,
-        ["rift://symbol/stdlib/cpython/~/python/builtins#len"]
+    assert_eq!(external, ["rift://symbol/python/builtins#len"]);
+}
+
+#[test]
+fn test_python_regular_packages_shadow_module_files_of_the_same_name() {
+    let main = "import pkg\ndef run():\n    pkg.selected()\n    pkg.shadowed()\n";
+    for stub in [
+        None,
+        Some(("pkg/__init__.pyi", "def selected() -> None: ...\n")),
+    ] {
+        let mut files = vec![
+            ("pkg.py", "def shadowed(): pass\n"),
+            ("pkg/__init__.py", "def selected(): pass\n"),
+            ("main.py", main),
+        ];
+        files.extend(stub);
+        let result = resolution("python", &files, &[]);
+        assert_eq!(
+            calls(&result, "main.py").map(target).collect::<Vec<_>>(),
+            ["rift://symbol/python/pkg#selected"],
+            "{stub:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn test_python_modules_in_two_import_roots_stay_unselected() {
+    let main = "import pkg\ndef run(): pkg.target()\n";
+    let result = resolution(
+        "python",
+        &[
+            ("left/pkg.py", "def target(): pass\n"),
+            ("left/main.py", main),
+            ("right/pkg/__init__.py", "def target(): pass\n"),
+            ("right/main.py", main),
+        ],
+        &[],
     );
+    for path in ["left/main.py", "right/main.py"] {
+        assert_eq!(calls(&result, path).count(), 0, "{path}: {result:?}");
+    }
 }

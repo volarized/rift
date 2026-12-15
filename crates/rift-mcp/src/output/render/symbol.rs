@@ -4,8 +4,7 @@ use rift_protocol::documentation::{
     DocumentationContext, DocumentationHit, DocumentationReferenceHit,
 };
 use rift_protocol::read::{
-    CoChangeTruncation, EdgeProvider, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory,
-    SymbolLookupHit,
+    EdgeProvider, HistoryCommit, HistoryEdge, ProjectPath, SymbolHistory, SymbolLookupHit,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
 use rift_protocol::symbol_read::{SymbolBinding, SymbolCandidatesResult};
@@ -68,21 +67,13 @@ fn context_section(lines: &mut Lines<'_>, context: &DocumentationContext) -> Res
     let DocumentationContext {
         documentation_revision: _,
         references,
-        truncated,
         ..
     } = context;
-    if references.is_empty() && !truncated {
+    if references.is_empty() {
         return Ok(());
     }
     lines.blank()?;
-    lines.line(
-        0,
-        if *truncated {
-            "documentation (truncated):"
-        } else {
-            "documentation:"
-        },
-    )?;
+    lines.line(0, "documentation:")?;
     for reference in references {
         reference_entry(lines, reference)?;
     }
@@ -122,36 +113,11 @@ fn history_section(
     history: &SymbolHistory,
     own_path: Option<&ProjectPath>,
 ) -> Result<(), TextError> {
-    let SymbolHistory {
-        symbol: _,
-        edges,
-        complete,
-        co_changes_truncated,
-    } = history;
+    let SymbolHistory { edges, .. } = history;
     lines.blank()?;
-    lines.line(
-        0,
-        if *complete {
-            "history:"
-        } else {
-            "history (incomplete):"
-        },
-    )?;
+    lines.line(0, "history:")?;
     for edge in edges {
         edge_entry(lines, edge, own_path)?;
-    }
-    if let Some(CoChangeTruncation {
-        commits_past_bound,
-        symbols_past_bound,
-    }) = co_changes_truncated
-    {
-        lines.line(
-            ENTRY_INDENT,
-            &format!(
-                "co-changes truncated: {commits_past_bound} commits past bound, \
-                 {symbols_past_bound} symbols past bound"
-            ),
-        )?;
     }
     Ok(())
 }

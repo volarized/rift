@@ -2,7 +2,7 @@
 
 use super::{
     BTreeMap, BTreeSet, ByteRange, FileScopes, LiteralOwners, Scope, ScopedIdentityAnchors,
-    SelectedFile, StaticBindingKind, StaticCallee, StaticFacts, SymbolFqdn, SymbolKind,
+    SelectedFile, StaticBindingKind, StaticCallee, StaticFacts, SymbolAddress, SymbolKind,
     SyntaxSymbol, local_group_identity, ordinary_private_property, unique_declarations,
 };
 use rift_syntax::EcmaScriptKeyword;
@@ -14,9 +14,9 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         repeated: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         owners: &LiteralOwners<'source>,
-        occupied: &mut BTreeSet<SymbolFqdn>,
+        occupied: &mut BTreeSet<SymbolAddress>,
         scoped: &mut ScopedIdentityAnchors,
     ) {
         let Some(facts) = file.syntax.static_facts().filter(|_| !repeated.is_empty()) else {
@@ -110,7 +110,7 @@ impl<'source> FileScopes<'source> {
 fn exact_initializer_scopes<'source>(
     file: &SelectedFile<'source>,
     facts: &StaticFacts,
-    anchors: &BTreeMap<String, SymbolFqdn>,
+    anchors: &BTreeMap<String, SymbolAddress>,
 ) -> BTreeMap<ByteRange, &'source str> {
     let named = named_function_scopes(file, facts);
     let mut values = BTreeMap::new();

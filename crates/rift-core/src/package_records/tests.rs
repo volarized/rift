@@ -3,16 +3,30 @@ use serde_json::{Value, json};
 
 use super::{decode_package_publication, encode_package_publication, record_digest};
 
-const UNIT: &str = "rift://source/pypi/demo/~/demo/__init__.py";
-const OTHER_UNIT: &str = "rift://source/pypi/demo/~/demo/other.py";
-const MODULE: &str = "rift://symbol/pypi/demo/~/python/demo";
-const LEAF: &str = "rift://symbol/pypi/demo/~/python/demo#leaf";
-const INNER: &str = "rift://symbol/pypi/demo/~/python/demo/inner";
-const INNER_ITEM: &str = "rift://symbol/pypi/demo/~/python/demo/inner#item";
-const OTHER: &str = "rift://symbol/pypi/demo/~/python/other#helper";
-const EXTERNAL: &str = "rift://symbol/stdlib/cpython/~/python/builtins#len";
+const UNIT: &str = "rift://source?namespace=pypi&package=demo&path=demo/__init__.py";
+const OTHER_UNIT: &str = "rift://source?namespace=pypi&package=demo&path=demo/other.py";
+const MODULE: &str = "rift://symbol/python/demo";
+const LEAF: &str = "rift://symbol/python/demo#leaf";
+const INNER: &str = "rift://symbol/python/demo/inner";
+const INNER_ITEM: &str = "rift://symbol/python/demo/inner#item";
+const OTHER: &str = "rift://symbol/python/other#helper";
+const EXTERNAL: &str = "rift://symbol/python/builtins#len";
 const SOURCE: &str = "def leaf():\n    return len(())\n";
 const OTHER_SOURCE: &str = "def helper():\n    return 0\n";
+
+fn captured_key(source: &str) -> [u8; 32] {
+    use rift_protocol::file_identity::{FileIdentity, FileStat};
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "rift-record-capture-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&path, source).expect("fixture bytes");
+    let stat = FileStat::of(&std::fs::metadata(&path).expect("fixture stat"));
+    std::fs::remove_file(path).expect("remove fixture");
+    *crate::FileDigest::of_identity(FileIdentity::Stat(stat)).as_bytes()
+}
 
 fn publication() -> PackagePublication {
     let owner = json!({
@@ -40,7 +54,8 @@ fn publication() -> PackagePublication {
         "revision": "rift://revision/pypi/demo@1.0.0",
         "units": [{
             "unit": UNIT, "path": "demo/__init__.py", "language": "python",
-            "content_digest": "00000000", "source": SOURCE, "source_complete": true,
+            "content_digest": "00000000", "file_digest": captured_key(SOURCE),
+            "source": SOURCE, "source_complete": true,
             "digest": "00000000"
         }],
         "objects": [
@@ -107,7 +122,8 @@ fn with_other_unit(publication: &mut PackagePublication) {
     publication.units.push(
         serde_json::from_value(json!({
             "unit": OTHER_UNIT, "path": "demo/other.py", "language": "python",
-            "content_digest": "00000000", "source": OTHER_SOURCE, "source_complete": true,
+            "content_digest": "00000000", "file_digest": captured_key(OTHER_SOURCE),
+            "source": OTHER_SOURCE, "source_complete": true,
             "digest": "00000000"
         }))
         .expect("second unit"),
@@ -143,7 +159,7 @@ fn package_records_restore_unit_paths_origins_and_source() {
     assert!(unit["declarations"][0].get("origin").is_none());
     assert!(unit["declarations"][0].get("source").is_none());
     assert_eq!(unit["edges"][0]["from"], ".#leaf");
-    assert_eq!(unit["edges"][0]["to"], EXTERNAL);
+    assert_eq!(unit["edges"][0]["to"], "python/builtins#len");
     assert_eq!(unit["documents"][0]["kind"], "file");
     assert!(unit["documents"][0].get("identity").is_none());
     assert_eq!(unit["documents"][0]["file_content_from_unit"], true);
@@ -190,7 +206,12 @@ fn package_records_round_trip_every_symbol_form() {
         .iter()
         .map(|edge| edge["to"].as_str().expect("target").to_owned())
         .collect();
-    for written in [EXTERNAL, "./inner", "./inner#item", "python/other#helper"] {
+    for written in [
+        "python/builtins#len",
+        "./inner",
+        "./inner#item",
+        "python/other#helper",
+    ] {
         assert!(
             targets.iter().any(|target| target == written),
             "{targets:?}"
@@ -215,11 +236,11 @@ fn package_records_keep_the_stored_edge_order_across_units() {
     // Under the stored order these interleave the top level and both units, while the
     // record form groups them by unit.
     expected.edges = vec![
+        edge(EXTERNAL, Some((UNIT, 0))),
+        edge(EXTERNAL, Some((OTHER_UNIT, 0))),
         edge(INNER, None),
         edge(INNER, Some((OTHER_UNIT, 1))),
         edge(OTHER, Some((UNIT, 2))),
-        edge(EXTERNAL, Some((UNIT, 0))),
-        edge(EXTERNAL, Some((OTHER_UNIT, 0))),
     ];
     assert!(
         expected
@@ -265,22 +286,24 @@ fn package_records_preserve_explicit_cuts_and_unit_origin() {
 #[test]
 fn package_records_preserve_a_foreign_or_custom_unit_identity() {
     for id in [
-        "rift://source/pypi/companion/~/demo/__init__.py",
-        "rift://source/external/demo/__init__.py",
+        "rift://source?namespace=pypi&package=companion&path=demo/__init__.py",
+        "rift://source?namespace=local&path=demo/__init__.py",
     ] {
         let mut expected = publication();
-        expected.units[0].unit.0 = id.into();
+        expected.units[0].unit =
+            rift_protocol::identity::SourceAddress::parse(id).expect("source address");
         for declaration in &mut expected.declarations {
-            declaration.unit.0 = id.into();
+            declaration.unit =
+                rift_protocol::identity::SourceAddress::parse(id).expect("source address");
         }
         expected.documents[0].identity = id.into();
-        expected.documents[0].unit.0 = id.into();
+        expected.documents[0].unit =
+            rift_protocol::identity::SourceAddress::parse(id).expect("source address");
         expected.edges[0]
             .occurrence
             .as_mut()
             .expect("source occurrence")
-            .unit
-            .0 = id.into();
+            .unit = rift_protocol::identity::SourceAddress::parse(id).expect("source address");
         refresh_digests(&mut expected);
         let bytes = encode_package_publication(&expected).expect("write publication");
         assert_eq!(compact(&bytes)["records"]["units"][0]["unit"], id);
@@ -377,7 +400,7 @@ fn package_records_refuse_rows_their_unit_cannot_restore() {
     let refused: [fn(&mut Value); 6] = [
         |unit| unit["declarations"][1]["symbol"] = json!(".x"),
         |unit| unit["base"] = json!(MODULE),
-        |unit| unit["base"] = json!("rift://symbol/pypi/other/~/python/other"),
+        |unit| unit["base"] = json!("rift://symbol/python/other"),
         |unit| unit["documents"][0]["file_content_from_unit"] = json!(false),
         |unit| unit["declarations"][0]["unit"] = json!(UNIT),
         |unit| unit["unit"] = json!(UNIT),
@@ -487,10 +510,7 @@ fn package_records_conform_to_the_publication_schema() {
     for (path, value) in [
         ("/records/units/0/edges/0/occurrence", json!([1, 2, 3])),
         ("/records/units/0/declarations/0/symbol", json!(".x")),
-        (
-            "/records/units/0/base",
-            json!("rift://symbol/pypi/demo/~/python/demo"),
-        ),
+        ("/records/units/0/base", json!("rift://symbol/python/demo")),
         (
             "/records/units/0/documents/0/file_content_from_unit",
             json!(false),

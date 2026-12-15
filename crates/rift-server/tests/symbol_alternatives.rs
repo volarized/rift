@@ -15,8 +15,7 @@ use serde_json::{Value, json};
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 fn identity(namespace: &[&str], declaration: &str) -> String {
-    rift_protocol::identity::SymbolFqdn::new(
-        rift_protocol::identity::SymbolNamespace::Local,
+    rift_protocol::identity::SymbolAddress::new(
         &rift_protocol::read::Language {
             name: "rust".to_owned(),
             dialect: None,
@@ -68,7 +67,7 @@ fn alternatives(result: &SymbolLookupResult) -> TestResult<Vec<&str>> {
         .ok_or("symbol_not_found absent")?;
     Ok(alternatives
         .iter()
-        .map(rift_protocol::identity::SymbolFqdn::as_str)
+        .map(rift_protocol::identity::SymbolAddress::as_str)
         .collect())
 }
 

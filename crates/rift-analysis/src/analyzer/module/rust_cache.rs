@@ -201,6 +201,10 @@ fn prepare_rust(
 /// or differs from it by a body edit (`SyntaxFacts::body_edit`): one change inside one
 /// function body that moves every row the namespace pass reads without changing it. The
 /// export positions of a body-edited file then move through its shift.
+///
+/// A source is the one the preparation was built from when its identity key, the Git blob
+/// or stat record the index read it under, is unchanged. Only a source whose identity moved
+/// has its bytes compared, by the body-edit check.
 fn reuse_preparation(
     previous: Option<&Arc<RustModuleCache>>,
     inventory: &str,
@@ -302,14 +306,8 @@ fn source_witnesses(documents: &[&IndexedFile]) -> Vec<SourceWitness> {
 /// the key. The resolver validates the Rust language before reading that source as Rust.
 /// Cargo configuration and every other context input are checked in full.
 fn checks_source(file: &IndexedFile) -> bool {
-    let ecmascript = matches!(
-        file.syntax().shipped_language(),
-        Some(
-            ShippedLanguage::JavaScript
-                | ShippedLanguage::TypeScript
-                | ShippedLanguage::TypeScriptTsx
-        )
-    );
+    let ecmascript =
+        ShippedLanguage::of(file.syntax().language()).is_some_and(ShippedLanguage::is_ecmascript);
     let extension = file
         .path()
         .as_str()
@@ -335,9 +333,9 @@ fn inventory_key(input: &ModulePlacementInput<'_>, documents: &[&IndexedFile]) -
         || !input.import_roots().is_empty()
         || !input.modules().is_empty()
         || input.files().len() != documents.len()
-        || !documents
-            .iter()
-            .any(|file| file.syntax().shipped_language() == Some(ShippedLanguage::Rust))
+        || !documents.iter().any(|file| {
+            ShippedLanguage::of(file.syntax().language()) == Some(ShippedLanguage::Rust)
+        })
     {
         return None;
     }

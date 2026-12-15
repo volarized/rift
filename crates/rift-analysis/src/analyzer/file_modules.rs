@@ -9,7 +9,7 @@ use rift_core::{SourceKind, SourceUnitId as CoreSourceUnitId};
 use crate::{StaticUse, WorkspaceSemantics};
 use rift_error::RiftError;
 use rift_protocol::{
-    identity::{SymbolFqdn, SymbolNamespace},
+    identity::{SymbolAddress, SymbolNamespace},
     index::{PACKAGE_SOURCE_BYTES_MAX, PackageAnalysisWarning, PackageSourceUnit, PackageSymbol},
     read::{Digest, EdgeKind, SymbolKind, TextRange},
 };
@@ -148,7 +148,7 @@ impl Records {
         if admitted.is_empty() {
             return Ok(());
         }
-        let new_endpoint = |(_, edge): &(&SymbolFqdn, StaticUse<'_>)| {
+        let new_endpoint = |(_, edge): &(&SymbolAddress, StaticUse<'_>)| {
             semantics
                 .unit_module(edge.source.unit())
                 .is_some_and(|module| admitted.contains(module.as_str()))
@@ -397,7 +397,7 @@ impl Records {
             .iter()
             .filter(|row| row.kinds.contains(&SymbolKind::Type))
             .filter_map(|row| row.fqdn.as_ref())
-            .map(SymbolFqdn::as_str)
+            .map(SymbolAddress::as_str)
             .collect::<BTreeSet<_>>();
         for (from, edge) in references {
             let owner = from;
@@ -484,8 +484,8 @@ impl Records {
                 continue;
             };
             let syntax = file.file.syntax();
-            let proven = rift_syntax::EcmaScriptLanguage::parse(&syntax.language().name)
-                == Some(rift_syntax::EcmaScriptLanguage::TypeScript)
+            let proven = ShippedLanguage::of(syntax.language())
+                .is_some_and(ShippedLanguage::is_typescript)
                 && crate::static_resolution::is_declaration_file(file.file.path().as_str())
                 && !file.file.source().is_empty()
                 && !syntax.has_errors()
@@ -574,7 +574,7 @@ impl Records {
 
     fn retain_file_module_edge_rows<'a>(
         &mut self,
-        references: impl Iterator<Item = (&'a SymbolFqdn, StaticUse<'a>)>,
+        references: impl Iterator<Item = (&'a SymbolAddress, StaticUse<'a>)>,
     ) {
         let mut references = references.peekable();
         let Some(first) = references.peek() else {
@@ -613,7 +613,7 @@ impl Records {
             .objects
             .iter()
             .filter_map(|object| object.fqdn.as_ref())
-            .map(SymbolFqdn::as_str)
+            .map(SymbolAddress::as_str)
             .collect::<BTreeSet<_>>();
         for (from, edge) in references {
             let unit = edge.source.unit().to_string();
@@ -699,8 +699,8 @@ impl Records {
             }
             let name = module.path().specifier();
             let language = file.file.syntax().language();
-            if !module.matches_namespace(owner)
-                || module.language() != *language
+            if !super::unit_has_owner(file.placement.unit(), owner)
+                || module.language().name != language.name
                 || declared.contains(module)
             {
                 continue;
@@ -779,7 +779,8 @@ impl Records {
     }
 }
 
-type FileModuleCandidates<'file> = BTreeMap<&'file SymbolFqdn, Option<(&'file AnalyzedFile, bool)>>;
+type FileModuleCandidates<'file> =
+    BTreeMap<&'file SymbolAddress, Option<(&'file AnalyzedFile, bool)>>;
 
 fn commonjs_expression_entries<'file>(
     owner: &SymbolNamespace,
@@ -804,13 +805,12 @@ fn commonjs_expression_entries<'file>(
         };
         let syntax = file.file.syntax();
         let path = file.file.path().as_str();
-        let proven = rift_syntax::EcmaScriptLanguage::parse(&syntax.language().name)
-            == Some(rift_syntax::EcmaScriptLanguage::JavaScript)
+        let proven = ShippedLanguage::of(syntax.language()) == Some(ShippedLanguage::JavaScript)
             && !path.contains('/')
             && path.ends_with(EcmaScriptExtension::Js.as_str())
             && syntax.declaration_syntax_complete()
             && complete.contains(file.placement.unit().to_string().as_str())
-            && module.matches_namespace(owner)
+            && super::unit_has_owner(file.placement.unit(), owner)
             && module.path().declarations().is_empty()
             && module.path().specifier() == *name
             && syntax.static_facts().is_some_and(|facts| {
@@ -825,7 +825,7 @@ fn commonjs_expression_entries<'file>(
 }
 
 struct CheckedRelativeRequire<'edge> {
-    edge: (&'edge SymbolFqdn, StaticUse<'edge>),
+    edge: (&'edge SymbolAddress, StaticUse<'edge>),
     source_complete: bool,
     target_complete: bool,
 }
@@ -861,16 +861,16 @@ fn checked_relative_require_sources<'file, 'edge>(
         let existing = entries.get(module.as_str());
         let source_complete =
             existing.is_some_and(|surface| surface.as_deref() == Some(physical.as_str()));
-        let complete_source = rift_syntax::EcmaScriptLanguage::parse(&syntax.language().name)
-            == Some(rift_syntax::EcmaScriptLanguage::JavaScript)
+        let complete_source = ShippedLanguage::of(syntax.language())
+            == Some(ShippedLanguage::JavaScript)
             && path.ends_with(EcmaScriptExtension::Js.as_str())
             && syntax.declaration_syntax_complete()
             && (existing.is_none() || source_complete)
             && complete.contains(physical.as_str())
-            && module.matches_namespace(owner)
+            && super::unit_has_owner(file.placement.unit(), owner)
             && module.path().declarations().is_empty()
             && module.path().specifier() == format!("{name}/{path}");
-        let mut loads = BTreeMap::<_, Option<(&SymbolFqdn, StaticUse<'_>)>>::new();
+        let mut loads = BTreeMap::<_, Option<(&SymbolAddress, StaticUse<'_>)>>::new();
         if complete_source {
             let ranges = written_relative_require_ranges(file);
             for (from, load) in uses
@@ -974,7 +974,7 @@ fn file_module_candidates<'file>(
     let mut modules = BTreeMap::new();
     for file in analyzed {
         let syntax = file.file.syntax();
-        let language = syntax.shipped_language();
+        let language = ShippedLanguage::of(syntax.language());
         let path = file.file.path().as_str();
         let Some(module) = file.placement.logical_identity(".") else {
             continue;
@@ -994,14 +994,8 @@ fn file_module_candidates<'file>(
             )
         );
         let previous = explicit || javascript_module_source(owner, file);
-        let written = matches!(
-            language,
-            Some(
-                ShippedLanguage::JavaScript
-                    | ShippedLanguage::TypeScript
-                    | ShippedLanguage::TypeScriptTsx
-            )
-        ) && syntax.primary_symbols_len() > 0
+        let written = language.is_some_and(ShippedLanguage::is_ecmascript)
+            && syntax.primary_symbols_len() > 0
             && (previous || proven_receivers.contains(file.placement.unit()));
         let authored_module = !file.file.source().is_empty()
             && match language {
@@ -1050,7 +1044,7 @@ fn ecmascript_file_module_edges<'graph>(
     semantics: &'graph WorkspaceSemantics,
     kinds: &'graph [EdgeKind],
     deferred_exports: bool,
-) -> impl Iterator<Item = (&'graph SymbolFqdn, StaticUse<'graph>)> {
+) -> impl Iterator<Item = (&'graph SymbolAddress, StaticUse<'graph>)> {
     kinds.iter().copied().flat_map(move |kind| {
         owned_uses(semantics).filter(move |(_, edge)| {
             edge.is_file_module_reference()
@@ -1079,8 +1073,8 @@ fn commonjs_module_source_units(semantics: &WorkspaceSemantics) -> BTreeSet<&Cor
 fn documented_type_edge_key(
     row: &rift_protocol::index::StoredEdge,
 ) -> (
-    SymbolFqdn,
-    SymbolFqdn,
+    SymbolAddress,
+    SymbolAddress,
     rift_protocol::read::ExactKind,
     Option<rift_protocol::read::SourceUnitSpan>,
 ) {
@@ -1092,12 +1086,12 @@ fn documented_type_edge_key(
     )
 }
 
-pub(super) type UsesByOwner<'a> = BTreeMap<&'a SymbolFqdn, Vec<StaticUse<'a>>>;
+pub(super) type UsesByOwner<'a> = BTreeMap<&'a SymbolAddress, Vec<StaticUse<'a>>>;
 
 /// Uses with their owner, in publication order.
 pub(super) fn owned_uses(
     semantics: &WorkspaceSemantics,
-) -> impl Iterator<Item = (&SymbolFqdn, StaticUse<'_>)> {
+) -> impl Iterator<Item = (&SymbolAddress, StaticUse<'_>)> {
     semantics.static_uses().filter_map(|used| {
         if !matches!(&used.target, rift_provider::NormalizedTarget::Symbol(_)) {
             return None;
@@ -1114,7 +1108,7 @@ pub(super) fn uses_by_owner(semantics: &WorkspaceSemantics) -> UsesByOwner<'_> {
     owners
 }
 
-pub(super) fn target<'a>(used: &'a StaticUse<'_>) -> &'a SymbolFqdn {
+pub(super) fn target<'a>(used: &'a StaticUse<'_>) -> &'a SymbolAddress {
     let rift_provider::NormalizedTarget::Symbol(target) = &used.target else {
         unreachable!("owned uses have symbol targets")
     };
@@ -1122,7 +1116,7 @@ pub(super) fn target<'a>(used: &'a StaticUse<'_>) -> &'a SymbolFqdn {
 }
 
 pub(super) fn protocol_use(
-    (from, used): (&SymbolFqdn, StaticUse<'_>),
+    (from, used): (&SymbolAddress, StaticUse<'_>),
 ) -> rift_protocol::index::StoredEdge {
     rift_protocol::index::StoredEdge {
         producer: None,
@@ -1148,7 +1142,7 @@ mod documented_type_tests {
     #[test]
     fn documented_type_retention_joins_provider_rows() {
         let analysis = super::super::fixture::package_result_with_metadata(
-            rift_syntax::ShippedLanguage::JavaScript,
+            ShippedLanguage::JavaScript,
             vec![("index.js", "/** @type {import('x').T} */\nexports.value = function() {};\n")],
             None,
             Some(("package.json", r#"{"name":"beacon","version":"1.0.0","main":"index.js","type":"commonjs","dependencies":{"x":"1.0.0"}}"#)),
@@ -1224,10 +1218,10 @@ mod documented_type_tests {
     #[test]
     fn documented_type_edge_identity_joins_provider_metadata() {
         let first: rift_protocol::index::StoredEdge = serde_json::from_value(serde_json::json!({
-            "from": "rift://symbol/local/~/javascript/@file/main.js",
-            "to": "rift://symbol/npm/x/~/javascript/x#Foo",
+            "from": "rift://symbol/javascript/main.js",
+            "to": "rift://symbol/javascript/x#Foo",
             "kind": "has_type", "kinds": ["has_type"],
-            "occurrence": {"unit": "rift://source/project/main.js", "range": {"start": 10, "end": 13}},
+            "occurrence": {"unit": "rift://source?namespace=local&path=main.js", "range": {"start": 10, "end": 13}},
             "provider": "static", "derivation": "resolution"
         })).expect("type edge");
         let mut second = first.clone();

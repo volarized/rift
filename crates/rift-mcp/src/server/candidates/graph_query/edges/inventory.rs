@@ -6,7 +6,7 @@ use std::sync::Arc;
 use futures_util::{StreamExt, stream};
 use rift_error::RiftError;
 use rift_protocol::edge_read::QueryOccurrence;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::{EdgeKind, ReadWarning, TraversalDirection};
 
 use super::{AcquiredAdjacency, RequestDeadline, ResolvedWorkspace, RiftMcp, coverage_failure};
@@ -17,7 +17,7 @@ pub(crate) use cache::EngineInventoryCache;
 /// The declarations a whole-inventory read walks and the facts it reads for each.
 #[derive(Clone, Copy)]
 struct InventorySelection<'seeds> {
-    seeds: &'seeds [SymbolFqdn],
+    seeds: &'seeds [SymbolAddress],
     facts: rift_server::EngineInventorySelection,
 }
 
@@ -26,32 +26,32 @@ struct InventorySelection<'seeds> {
 #[derive(Debug, Default)]
 pub(super) struct InventoryRead {
     pub(super) local: Vec<QueryOccurrence>,
-    pub(super) outgoing_references: BTreeMap<SymbolFqdn, Vec<usize>>,
-    pub(super) calls: BTreeMap<SymbolFqdn, rift_server::GraphCalls>,
+    pub(super) outgoing_references: BTreeMap<SymbolAddress, Vec<usize>>,
+    pub(super) calls: BTreeMap<SymbolAddress, rift_server::GraphCalls>,
     packages: Vec<rift_server::PackageEdge>,
-    pub(super) installed: BTreeMap<SymbolFqdn, Arc<super::InstalledTarget>>,
+    pub(super) installed: BTreeMap<SymbolAddress, Arc<super::InstalledTarget>>,
     pub(super) named_package_symbols: BTreeMap<
-        SymbolFqdn,
+        SymbolAddress,
         (
             rift_protocol::read::Symbol,
             rift_search::sparql::RevisionIri,
         ),
     >,
     pub(super) edge_facts: Vec<rift_protocol::index::StoredEdge>,
-    outgoing_edges: BTreeMap<SymbolFqdn, Vec<usize>>,
-    incoming_edges: BTreeMap<SymbolFqdn, Vec<usize>>,
+    outgoing_edges: BTreeMap<SymbolAddress, Vec<usize>>,
+    incoming_edges: BTreeMap<SymbolAddress, Vec<usize>>,
     pub(super) warnings: Vec<ReadWarning>,
     pub(super) partial: bool,
     pub(super) records: usize,
     missing: MissingKinds,
-    reference_pairs: BTreeSet<(SymbolFqdn, SymbolFqdn)>,
+    reference_pairs: BTreeSet<(SymbolAddress, SymbolAddress)>,
 }
 
 /// The kinds some selected declaration's captured or engine answer left incomplete.
 #[derive(Debug, Default)]
 struct MissingKinds {
-    calls: BTreeSet<SymbolFqdn>,
-    references: BTreeSet<SymbolFqdn>,
+    calls: BTreeSet<SymbolAddress>,
+    references: BTreeSet<SymbolAddress>,
 }
 
 impl InventoryRead {
@@ -107,7 +107,7 @@ impl InventoryRead {
 
     pub(super) fn edges(
         &self,
-        seed: &SymbolFqdn,
+        seed: &SymbolAddress,
         kind: EdgeKind,
         direction: TraversalDirection,
     ) -> impl Iterator<Item = &rift_protocol::index::StoredEdge> {
@@ -122,17 +122,17 @@ impl InventoryRead {
             .filter(move |edge| edge.kinds.contains(&kind))
     }
 
-    fn admit_references(&mut self, seed: &SymbolFqdn, occurrences: Vec<QueryOccurrence>) {
+    fn admit_references(&mut self, seed: &SymbolAddress, occurrences: Vec<QueryOccurrence>) {
         self.admit_reference_read(seed, occurrences, false);
     }
 
-    fn admit_occurrences(&mut self, seed: &SymbolFqdn, occurrences: Vec<QueryOccurrence>) {
+    fn admit_occurrences(&mut self, seed: &SymbolAddress, occurrences: Vec<QueryOccurrence>) {
         self.admit_reference_read(seed, occurrences, true);
     }
 
     fn admit_reference_read(
         &mut self,
-        seed: &SymbolFqdn,
+        seed: &SymbolAddress,
         occurrences: Vec<QueryOccurrence>,
         physical: bool,
     ) {
@@ -160,7 +160,7 @@ impl InventoryRead {
         }
     }
 
-    fn admit_calls(&mut self, seed: &SymbolFqdn, calls: rift_server::GraphCalls, replace: bool) {
+    fn admit_calls(&mut self, seed: &SymbolAddress, calls: rift_server::GraphCalls, replace: bool) {
         self.charge(calls.record_count());
         if replace || !self.calls.contains_key(seed) {
             self.calls.insert(seed.clone(), calls);
@@ -485,7 +485,7 @@ impl RiftMcp {
         &self,
         resolved: &ResolvedWorkspace,
         kind: EdgeKind,
-        seed: Option<&SymbolFqdn>,
+        seed: Option<&SymbolAddress>,
         occurrences: Option<rift_search::sparql::OccurrenceSelection>,
         end: tokio::time::Instant,
     ) -> Result<Arc<InventoryRead>, RiftError> {
@@ -552,9 +552,9 @@ impl RiftMcp {
 #[derive(Default)]
 struct EngineCoverage {
     occurrences: bool,
-    seen_calls: BTreeSet<SymbolFqdn>,
-    calls: BTreeMap<SymbolFqdn, bool>,
-    references: BTreeMap<SymbolFqdn, bool>,
+    seen_calls: BTreeSet<SymbolAddress>,
+    calls: BTreeMap<SymbolAddress, bool>,
+    references: BTreeMap<SymbolAddress, bool>,
 }
 
 impl EngineCoverage {

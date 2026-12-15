@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::RiftError;
 use rift_protocol::occurrence::OccurrenceCandidate;
-use rift_protocol::read::{Language, SymbolFqdn};
+use rift_protocol::read::{Language, SymbolAddress};
 use rift_protocol::symbol_read::{SymbolBinding, SymbolUnavailableReason};
 
 use super::super::{
@@ -10,19 +10,19 @@ use super::super::{
     SymbolRelation,
 };
 
-const PARSER: &str = "rift://symbol/local/~/java/com/acme/util#Parser";
-const PARSE: &str = "rift://symbol/local/~/java/com/acme/util#Parser/parse";
-const READER: &str = "rift://symbol/local/~/java/com/acme/reader#Main";
-const WRITER: &str = "rift://symbol/local/~/java/com/acme/writer#Main";
-const DECODE: &str = "rift://symbol/local/~/java/com/acme/codec#decode";
-const ENCODE: &str = "rift://symbol/local/~/java/com/acme/codec#encode";
+const PARSER: &str = "rift://symbol/java/com/acme/util#Parser";
+const PARSE: &str = "rift://symbol/java/com/acme/util#Parser/parse";
+const READER: &str = "rift://symbol/java/com/acme/reader#Main";
+const WRITER: &str = "rift://symbol/java/com/acme/writer#Main";
+const DECODE: &str = "rift://symbol/java/com/acme/codec#decode";
+const ENCODE: &str = "rift://symbol/java/com/acme/codec#encode";
 
 type Outcome = Result<GraphAnswer, SymbolUnavailableReason>;
 /// The IRIs of one row and the modules it holds under.
 type Observed = (Vec<String>, Vec<String>);
 
-fn symbol(id: &str) -> SymbolFqdn {
-    SymbolFqdn::parse(id).expect("canonical symbol FQDN")
+fn symbol(id: &str) -> SymbolAddress {
+    SymbolAddress::parse(id).expect("canonical symbol FQDN")
 }
 
 /// The candidate of `id` that `module` compiles, told apart by `member` inside one module.

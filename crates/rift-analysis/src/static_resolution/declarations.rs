@@ -1,5 +1,6 @@
 //! Lookup tables that keep syntax ordinals across captured publications.
 
+use rift_syntax::ShippedLanguage;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -23,10 +24,9 @@ impl Declarations {
         // Smaller files take less work to assemble than maintaining a retained table.
         const SYMBOLS_MIN: usize = 24;
         document.replay_facts.is_some()
-            && matches!(
-                document.facts.language().name.as_str(),
-                "javascript" | "typescript"
-            )
+            && document
+                .language()
+                .is_some_and(ShippedLanguage::is_ecmascript)
             && document.facts.symbols().len() >= SYMBOLS_MIN
             && facts.conditional_items().is_empty()
     }

@@ -107,7 +107,7 @@ pub(super) fn observed_files<'input>(
     metadata: &PackageMetadata,
     selected: &[SelectedFile<'_>],
     imported: &BTreeSet<&str>,
-) -> BTreeMap<(&'static str, &'input str), BTreeSet<&'input ProjectPath>> {
+) -> BTreeMap<(EcmaScriptLanguage, &'input str), BTreeSet<&'input ProjectPath>> {
     let mut observed = BTreeMap::<_, BTreeSet<_>>::new();
     for observation in input.modules() {
         let Some(implementation) = javascript_file(files, selected, observation) else {
@@ -129,11 +129,11 @@ pub(super) fn observed_files<'input>(
         };
         if admitted {
             observed
-                .entry((EcmaScriptLanguage::JavaScript.as_str(), module))
+                .entry((EcmaScriptLanguage::JavaScript, module))
                 .or_default()
                 .insert(observation.implementation().path());
             observed
-                .entry((EcmaScriptLanguage::TypeScript.as_str(), module))
+                .entry((EcmaScriptLanguage::TypeScript, module))
                 .or_default()
                 .extend(joined);
         }
@@ -411,6 +411,7 @@ mod tests {
                     SyntaxSource {
                         path: &path,
                         text: source,
+                        identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                     },
                     rift_syntax::SyntaxLimits::default(),
                 )
@@ -420,6 +421,7 @@ mod tests {
                 path: &path,
                 source,
                 syntax: &facts,
+                identity: rift_core::FileDigest::of(source.as_bytes()),
             };
             assert_eq!(
                 ambient_containers(&selected, "fs").len(),

@@ -9,7 +9,7 @@
 //! # Examples
 //!
 //! ```
-//! use rift_protocol::read::{Language, SymbolFqdn};
+//! use rift_protocol::read::{Language, SymbolAddress};
 //! use rift_search::sparql::{
 //!     GraphAnswer, GraphDataset, GraphFact, GraphLimits, GraphQuery, GraphTerm,
 //!     QueryCancellation, SymbolRelation,
@@ -17,8 +17,8 @@
 //!
 //! let limits = GraphLimits::default();
 //! let rust = Language { name: "rust".to_owned(), dialect: None };
-//! let main = SymbolFqdn::parse("rift://symbol/local/~/rust/app#main").expect("canonical symbol FQDN");
-//! let parse = SymbolFqdn::parse("rift://symbol/local/~/rust/app/parser#parse").expect("canonical symbol FQDN");
+//! let main = SymbolAddress::parse("rift://symbol/rust/app#main").expect("canonical symbol FQDN");
+//! let parse = SymbolAddress::parse("rift://symbol/rust/app/parser#parse").expect("canonical symbol FQDN");
 //! let mut graph = GraphDataset::builder(limits);
 //! graph.insert(GraphFact::Symbol { symbol: &main, kind: "function", language: &rust })?;
 //! graph.insert(GraphFact::Relation {
@@ -61,8 +61,8 @@ pub const LOCAL_GRAPH: &str = "urn:rift:graph:local";
 
 pub use dataset::{
     GraphDataset, GraphDatasetBuilder, GraphFact, HistoryEvent, QueryFlows, RevisionIri,
-    SymbolAddress, SymbolRelation, SyntaxAddress, SyntaxFact, SyntaxLocation,
-    occurrence_candidates, occurrence_edge,
+    SymbolNode, SymbolRelation, SyntaxAddress, SyntaxFact, SyntaxLocation, occurrence_candidates,
+    occurrence_edge,
 };
 pub use evaluation::{GraphAnswer, GraphTerm, QueryCancellation, SolutionTable};
 pub use inventory::{

@@ -6,6 +6,7 @@ use crate::{
     PackageSource,
 };
 use rift_core::ProjectPath;
+use rift_syntax::ShippedLanguage;
 
 mod aliases;
 mod annotations;
@@ -80,7 +81,9 @@ fn publication_with_configuration(
     let sources = paths
         .iter()
         .zip(files)
-        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .map(|(path, (_, text))| {
+            PackageSource::new(path, text).with_identity(crate::test_capture::digest(text))
+        })
         .collect::<Vec<_>>();
     let roots = if modules.is_empty() {
         Vec::new()
@@ -139,16 +142,16 @@ fn declaration_bound_keeps_original_units_and_reports_incomplete_coverage() {
             ..rift_protocol::configuration::PackageConfiguration::default()
         },
     );
-    let id = "rift://symbol/pypi/click/~/python/click/core";
+    let id = "rift://symbol/python/click/core";
     assert_eq!(result.objects.len(), 1);
     assert_eq!(
-        result.objects[0].fqdn.as_ref().map(SymbolFqdn::as_str),
+        result.objects[0].fqdn.as_ref().map(SymbolAddress::as_str),
         Some(id)
     );
     assert_eq!(result.declarations.len(), 1);
     let binding = &result.declarations[0];
     assert_eq!(binding.symbol.as_str(), id);
-    assert!(binding.unit.0.ends_with("/src/click/core.py"));
+    assert!(binding.unit.as_str().ends_with("src/click/core.py"));
     let start = usize::try_from(binding.range.start).expect("source start");
     let end = usize::try_from(binding.range.end).expect("source end");
     assert_eq!(binding.source, files[0].1[start..end]);
@@ -200,7 +203,7 @@ fn same_module_keeps_implementation_and_stub_bindings_on_one_object() {
         Some("src"),
         &["click"],
     );
-    let id = "rift://symbol/pypi/click/~/python/click/core#echo";
+    let id = "rift://symbol/python/click/core#echo";
     let objects = result
         .objects
         .iter()
@@ -221,12 +224,12 @@ fn same_module_keeps_implementation_and_stub_bindings_on_one_object() {
     assert!(
         bindings
             .iter()
-            .any(|binding| binding.unit.0.ends_with("/src/click/core.py"))
+            .any(|binding| binding.unit.as_str().ends_with("src/click/core.py"))
     );
     assert!(
         bindings
             .iter()
-            .any(|binding| binding.unit.0.ends_with("/src/click/core.pyi"))
+            .any(|binding| binding.unit.as_str().ends_with("src/click/core.pyi"))
     );
     for binding in bindings {
         assert!(binding.signature_indices.iter().all(|index| {
@@ -274,7 +277,7 @@ fn unproved_namespace_keeps_object_facts_and_refuses_directory_binding() {
     assert!(result.declarations.is_empty());
     assert!(!result.coverage[0].identity_complete);
     assert!(result.warnings.iter().any(|warning| matches!(warning, PackageAnalysisWarning::IdentityUnresolved { qualified_name, unit, .. }
-        if qualified_name == "echo" && unit.as_ref().is_some_and(|unit| unit.0.ends_with("/src/click/core.py")))));
+        if qualified_name == "echo" && unit.as_ref().is_some_and(|unit| unit.as_str().ends_with("src/click/core.py")))));
 }
 
 #[test]
@@ -301,7 +304,7 @@ fn malformed_and_omitted_declarations_cannot_prove_complete_coverage() {
             assert_eq!(result.declarations.len(), 1);
             assert_eq!(
                 result.declarations[0].symbol.as_str(),
-                "rift://symbol/pypi/click/~/python/click/core"
+                "rift://symbol/python/click/core"
             );
             let range = result
                 .warnings
@@ -352,16 +355,15 @@ fn coverage_retains_each_actual_selected_language() {
         .collect::<Vec<_>>();
     assert_eq!(languages, ["javascript", "python"]);
     assert!(
-        result
-            .objects
-            .iter()
-            .any(|object| object.language.name == "javascript")
+        result.objects.iter().any(
+            |object| ShippedLanguage::of(&object.language) == Some(ShippedLanguage::JavaScript)
+        )
     );
     assert!(
         result
             .objects
             .iter()
-            .any(|object| object.language.name == "python")
+            .any(|object| ShippedLanguage::of(&object.language) == Some(ShippedLanguage::Python))
     );
     assert!(
         result
@@ -435,9 +437,8 @@ fn logical_runtime_object_keeps_released_physical_binding() {
         .find(|object| object.name == "open")
         .expect("logical object");
     let id = object.fqdn.as_ref().expect("established runtime identity");
-    let parsed =
-        rift_protocol::identity::SymbolFqdn::parse(id.as_str()).expect("canonical identity");
-    assert!(parsed.matches_namespace(&owner));
+
+    rift_protocol::identity::SymbolAddress::parse(id.as_str()).expect("canonical identity");
     assert_eq!(object.origin.runtime, Some(runtime));
     assert!(object.origin.package.is_none());
     assert_eq!(
@@ -449,7 +450,7 @@ fn logical_runtime_object_keeps_released_physical_binding() {
         .iter()
         .find(|declaration| &declaration.symbol == id)
         .expect("physical binding");
-    assert_eq!(declaration.unit.0, unit.to_string());
+    assert_eq!(declaration.unit.as_str(), unit.to_string());
     assert_eq!(declaration.origin.package.as_ref(), Some(&package));
     assert!(declaration.origin.runtime.is_none());
     assert_eq!(declaration.source, source.trim_end());
@@ -542,7 +543,10 @@ fn assert_archive_script_facts(publication: &PackagePublication, text: &str) {
         .find(|record| record.path.0 == "bin/demo")
         .expect("original script source");
     assert_eq!(physical.source, text);
-    assert_eq!(physical.unit.as_str(), "rift://source/pypi/demo/~/bin/demo");
+    assert_eq!(
+        physical.unit.as_str(),
+        "rift://source?namespace=pypi&package=demo&path=bin/demo"
+    );
     let declarations = publication
         .declarations
         .iter()
@@ -553,10 +557,13 @@ fn assert_archive_script_facts(publication: &PackagePublication, text: &str) {
         .iter()
         .find(|row| row.symbol.as_str().ends_with("#greet"))
         .expect("script declaration");
-    let identity = SymbolFqdn::parse(greet.symbol.as_str()).expect("file-based identity");
+    let identity = SymbolAddress::parse(greet.symbol.as_str()).expect("file-based identity");
     assert_eq!(
         identity.path(),
-        rift_protocol::identity::SymbolPath::file("bin/demo", vec!["greet".into()],)
+        rift_protocol::identity::SymbolPath::declaration(
+            vec!["bin".into(), "demo".into()],
+            vec!["greet".into()]
+        )
     );
     assert_eq!(
         greet.range.start,
@@ -567,7 +574,7 @@ fn assert_archive_script_facts(publication: &PackagePublication, text: &str) {
         .iter()
         .filter(|edge| edge.kinds == [EdgeKind::Calls] && edge.to == greet.symbol)
         .collect::<Vec<_>>();
-    assert_eq!(local_calls.len(), 1);
+    assert_eq!(local_calls.len(), 1, "{local_calls:?}");
     assert!(local_calls[0].from.as_str().ends_with("#invoke"));
     assert!(publication.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Calls]
@@ -613,12 +620,12 @@ fn a_selected_python_script_under_an_import_root_retains_its_written_path() {
     for (path, owner) in [
         (
             "src/runner/hooks/hook-run.py",
-            "./src/runner/hooks/hook-run.py",
+            "src/runner/hooks/hook-run.py",
         ),
         ("src/runner/hooks/hook_run.py", "runner"),
         (
             "src/runner/hooks/hook-run.extra.py",
-            "./src/runner/hooks/hook-run.extra.py",
+            "src/runner/hooks/hook-run.extra.py",
         ),
     ] {
         let unit = publication
@@ -632,13 +639,13 @@ fn a_selected_python_script_under_an_import_root_retains_its_written_path() {
                 .iter()
                 .find(|row| row.unit == unit.unit && row.symbol.as_str().ends_with(name))
                 .expect("written function declaration");
-            let identity = SymbolFqdn::parse(row.symbol.as_str()).expect("function identity");
+            let identity = SymbolAddress::parse(row.symbol.as_str()).expect("function identity");
             assert_eq!(
                 identity.path().specifier(),
-                if owner.starts_with("./") {
-                    owner.to_owned()
-                } else {
+                if owner == "runner" {
                     "runner/hooks/hook_run".to_owned()
+                } else {
+                    owner.to_owned()
                 }
             );
             &row.symbol
@@ -758,12 +765,7 @@ fn python_qualified_member_calls_keep_class_and_runtime_reads() {
             "/demo/parents#Base/make",
             "Tone",
         ),
-        (
-            "time.time()",
-            "/cpython/~/python/time",
-            "/cpython/~/python/time#time",
-            "time",
-        ),
+        ("time.time()", "/python/time", "/python/time#time", "time"),
     ] {
         let start =
             u64::try_from(SOURCE.find(written).expect("written call")).expect("call offset");
@@ -933,8 +935,8 @@ fn python_annotations_keep_their_checked_root_module_tokens() {
         "    return demo.members.Item()\n",
         "def shadowed(demo):\n    item: demo.members.Item\n    return item\n",
     );
-    const ROOT: &str = "rift://symbol/pypi/click/~/python/demo";
-    const TYPE: &str = "rift://symbol/pypi/click/~/python/demo/members#Item";
+    const ROOT: &str = "rift://symbol/python/demo";
+    const TYPE: &str = "rift://symbol/python/demo/members#Item";
     let files = [
         ("demo/__init__.py", ""),
         ("demo/members.py", "class Item: pass\n"),
@@ -1065,7 +1067,7 @@ fn python_wildcard_imports_keep_the_written_module_and_star() {
             && edge
                 .occurrence
                 .as_ref()
-                .is_some_and(|site| site.unit.0.ends_with(module))
+                .is_some_and(|site| site.unit.as_str().ends_with(module))
     };
     let module_ranges = |path| {
         let mut ranges = complete
@@ -1080,10 +1082,10 @@ fn python_wildcard_imports_keep_the_written_module_and_star() {
         ranges.sort_unstable();
         ranges
     };
-    assert_eq!(module_ranges("/demo/wild.py"), [(5, 10), (18, 19)]);
-    assert_eq!(module_ranges("/demo/named.py"), [(5, 10)]);
+    assert_eq!(module_ranges("demo/wild.py"), [(5, 10), (18, 19)]);
+    assert_eq!(module_ranges("demo/named.py"), [(5, 10)]);
     assert!(complete.edges.iter().any(|edge| {
-        target(edge, "/demo/named.py", "/demo/leaf#Item")
+        target(edge, "demo/named.py", "/demo/leaf#Item")
             && edge
                 .occurrence
                 .as_ref()
@@ -1092,8 +1094,8 @@ fn python_wildcard_imports_keep_the_written_module_and_star() {
     assert!(complete.edges.iter().all(|edge| {
         edge.kinds != [EdgeKind::Imports]
             || edge.occurrence.as_ref().is_none_or(|site| {
-                !site.unit.0.ends_with("/demo/absent.py")
-                    && (!site.unit.0.ends_with("/demo/relative.py") || site.range.start != 5)
+                !site.unit.as_str().ends_with("demo/absent.py")
+                    && (!site.unit.as_str().ends_with("demo/relative.py") || site.range.start != 5)
             })
     }));
 }
@@ -1212,8 +1214,12 @@ fn static_edges<'a>(
     revision: &'a rift_protocol::revision::Revision,
 ) -> impl Iterator<Item = rift_protocol::index::StoredEdge> + 'a {
     super::file_modules::owned_uses(semantics).map(move |used| {
+        let selected = used
+            .1
+            .target_owner
+            .is_none_or(|owner| revision.answers_for(owner));
         let mut edge = super::file_modules::protocol_use(used);
-        if edge.target_revision.is_none() && revision.answers_for_symbol(&edge.to) {
+        if edge.target_revision.is_none() && selected {
             edge.target_revision = Some(revision.clone());
         }
         edge
@@ -1225,7 +1231,11 @@ fn before_release_binding(
 ) -> rift_protocol::index::StoredEdge {
     let mut edge = edge.clone();
     if edge.target_revision.as_ref().is_some_and(|revision| {
-        revision.answers_for_symbol(&edge.from) && revision.answers_for_symbol(&edge.to)
+        edge.occurrence
+            .as_ref()
+            .and_then(|occurrence| rift_core::SourceUnitId::parse(occurrence.unit.as_str()).ok())
+            .and_then(|unit| unit.source_owner().cloned())
+            == revision.owner()
     }) {
         edge.target_revision = None;
     }

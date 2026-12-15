@@ -32,19 +32,16 @@ fn rust_sites_name_registry_crates_and_the_standard_library() {
     let result = resolution("rust", &[("src/lib.rs", source)], &[("Cargo.toml", CARGO)]);
     let calls = targets(&result, ReferenceRole::Call);
     assert!(
-        calls.contains("rift://symbol/cargo/serde_json/~/rust/serde_json#to_string"),
+        calls.contains("rift://symbol/rust/serde_json#to_string"),
         "{calls:?}"
     );
-    assert!(calls.contains("rift://symbol/cargo/real-name/~/rust/real_name#open"));
-    assert!(calls.contains("rift://symbol/stdlib/rust/~/rust/alloc/vec#Vec/new"));
-    assert!(calls.contains("rift://symbol/stdlib/rust/~/rust/core/result#Result/Ok"));
-    assert!(calls.contains("rift://symbol/stdlib/rust/~/rust/std/fmt#Display/fmt"));
+    assert!(calls.contains("rift://symbol/rust/real_name#open"));
+    assert!(calls.contains("rift://symbol/rust/alloc/vec#Vec/new"));
+    assert!(calls.contains("rift://symbol/rust/core/result#Result/Ok"));
+    assert!(calls.contains("rift://symbol/rust/std/fmt#Display/fmt"));
     assert!(!calls.iter().any(|target| target.contains("sibling")));
     let imports = targets(&result, ReferenceRole::Import);
-    assert_eq!(
-        imports,
-        BTreeSet::from(["rift://symbol/stdlib/rust/~/rust/std/fmt"])
-    );
+    assert_eq!(imports, BTreeSet::from(["rift://symbol/rust/std/fmt"]));
     let implemented = result
         .external
         .iter()
@@ -54,7 +51,7 @@ fn rust_sites_name_registry_crates_and_the_standard_library() {
                 occurrence
                     .edge_from
                     .as_ref()
-                    .map(rift_protocol::identity::SymbolFqdn::as_str),
+                    .map(rift_protocol::identity::SymbolAddress::as_str),
                 occurrence.target.as_str(),
             )
         })
@@ -62,8 +59,8 @@ fn rust_sites_name_registry_crates_and_the_standard_library() {
     assert_eq!(
         implemented,
         [(
-            Some("rift://symbol/local/~/rust/fixture#Task"),
-            "rift://symbol/stdlib/rust/~/rust/std/fmt#Display"
+            Some("rift://symbol/rust/fixture#Task"),
+            "rift://symbol/rust/std/fmt#Display"
         )]
     );
     assert!(
@@ -111,25 +108,22 @@ fn python_sites_name_distributions_builtins_and_standard_modules() {
     assert_eq!(
         calls,
         BTreeSet::from([
-            "rift://symbol/pypi/greeting/~/python/greeting/core#greet",
-            "rift://symbol/stdlib/cpython/~/python/builtins#len",
-            "rift://symbol/stdlib/cpython/~/python/json#dumps",
+            "rift://symbol/python/greeting/core#greet",
+            "rift://symbol/python/builtins#len",
+            "rift://symbol/python/json#dumps",
         ])
     );
     let imports = targets(&result, ReferenceRole::Import);
-    assert!(imports.contains("rift://symbol/stdlib/cpython/~/python/os"));
-    assert!(imports.contains("rift://symbol/stdlib/cpython/~/python/json"));
-    assert!(imports.contains("rift://symbol/pypi/greeting/~/python/greeting/core#Base"));
+    assert!(imports.contains("rift://symbol/python/os"));
+    assert!(imports.contains("rift://symbol/python/json"));
+    assert!(imports.contains("rift://symbol/python/greeting/core#Base"));
     let extended = result
         .external
         .iter()
         .filter(|occurrence| occurrence.edge_kind == Some(EdgeKind::Extends))
         .map(|occurrence| occurrence.target.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(
-        extended,
-        ["rift://symbol/pypi/greeting/~/python/greeting/core#Base"]
-    );
+    assert_eq!(extended, ["rift://symbol/python/greeting/core#Base"]);
 }
 
 #[test]
@@ -140,15 +134,15 @@ fn test_python_dotted_imports_retain_same_name_alias_targets() {
     assert_eq!(
         targets(&result, ReferenceRole::Import),
         BTreeSet::from([
-            "rift://symbol/stdlib/cpython/~/python/http/client",
-            "rift://symbol/stdlib/cpython/~/python/http/server",
+            "rift://symbol/python/http/client",
+            "rift://symbol/python/http/server",
         ]),
     );
     assert_eq!(
         targets(&result, ReferenceRole::Call),
         BTreeSet::from([
-            "rift://symbol/stdlib/cpython/~/python/http/client#HTTPConnection",
-            "rift://symbol/stdlib/cpython/~/python/http/server#HTTPServer",
+            "rift://symbol/python/http/client#HTTPConnection",
+            "rift://symbol/python/http/server#HTTPServer",
         ]),
     );
 }
@@ -163,15 +157,15 @@ fn test_python_dotted_imports_resolve_authored_external_module_paths() {
     assert_eq!(
         targets(&result, ReferenceRole::Import),
         BTreeSet::from([
-            "rift://symbol/stdlib/cpython/~/python/http/client",
-            "rift://symbol/stdlib/cpython/~/python/http/cookies",
+            "rift://symbol/python/http/client",
+            "rift://symbol/python/http/cookies",
         ]),
     );
     assert_eq!(
         targets(&result, ReferenceRole::Call),
         BTreeSet::from([
-            "rift://symbol/stdlib/cpython/~/python/http/client#HTTPConnection",
-            "rift://symbol/stdlib/cpython/~/python/http/cookies#SimpleCookie",
+            "rift://symbol/python/http/client#HTTPConnection",
+            "rift://symbol/python/http/cookies#SimpleCookie",
         ]),
     );
 }
@@ -199,14 +193,14 @@ fn typescript_sites_name_packages_and_node_modules() {
     assert_eq!(
         calls,
         BTreeSet::from([
-            "rift://symbol/npm/@scope/parser/~/typescript/@scope/parser/sub#default",
-            "rift://symbol/npm/real/~/typescript/real#other",
-            "rift://symbol/npm/zod/~/typescript/zod#z/string",
-            "rift://symbol/stdlib/node/~/javascript/fs#readFileSync",
+            "rift://symbol/typescript/@scope/parser/sub#default",
+            "rift://symbol/typescript/real#other",
+            "rift://symbol/typescript/zod#z/string",
+            "rift://symbol/javascript/fs#readFileSync",
         ])
     );
     let imports = targets(&result, ReferenceRole::Import);
-    assert!(imports.contains("rift://symbol/npm/zod/~/typescript/zod#ZodType"));
+    assert!(imports.contains("rift://symbol/typescript/zod#ZodType"));
     assert!(!imports.iter().any(|target| target.contains("undeclared")));
     let implemented = result
         .external
@@ -214,10 +208,7 @@ fn typescript_sites_name_packages_and_node_modules() {
         .filter(|occurrence| occurrence.edge_kind == Some(EdgeKind::Implements))
         .map(|occurrence| occurrence.target.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(
-        implemented,
-        ["rift://symbol/npm/zod/~/typescript/zod#ZodType"]
-    );
+    assert_eq!(implemented, ["rift://symbol/typescript/zod#ZodType"]);
     assert!(
         result
             .omitted
@@ -268,22 +259,18 @@ export function scoped<Imported>(value: Imported): Imported { return value; }
     assert_eq!(
         external,
         BTreeSet::from([
-            (
-                schema,
-                "Imported",
-                "rift://symbol/npm/zod/~/typescript/zod#ZodType",
-            ),
+            (schema, "Imported", "rift://symbol/typescript/zod#ZodType",),
             (
                 encoder,
                 "node.TextEncoder",
-                "rift://symbol/stdlib/node/~/javascript/util#TextEncoder",
+                "rift://symbol/javascript/util#TextEncoder",
             ),
         ])
     );
     assert!(result.occurrences.iter().any(|occurrence| {
         occurrence.role == ReferenceRole::Type
             && matches!(&occurrence.target, rift_provider::NormalizedTarget::Symbol(id)
-                if id.as_str() == "rift://symbol/local/~/typescript/@file/near.ts#Local")
+                if id.as_str() == "rift://symbol/typescript/near#Local")
     }));
     // `Missing`, `Linked`, and the ambiguous `Contested` name no owner.
     assert_eq!(result.omitted.get(&EdgeKind::HasType), Some(&3));
@@ -302,11 +289,11 @@ fn python_annotation_sites_name_owned_types_without_crossing_generic_bindings() 
     );
     let types = targets(&result, ReferenceRole::Type);
     assert!(
-        types.contains("rift://symbol/pypi/greeting/~/python/greeting#Base"),
+        types.contains("rift://symbol/python/greeting#Base"),
         "{types:?}"
     );
     assert!(
-        !types.contains("rift://symbol/pypi/greeting/~/python/greeting#T"),
+        !types.contains("rift://symbol/python/greeting#T"),
         "{types:?}"
     );
 }
@@ -342,25 +329,23 @@ fn ecmascript_module_imports_and_reexports_name_the_package_module() {
         &[("src/app.ts", source)],
         &[("package.json", ZOD)],
     );
-    let module = "rift://symbol/npm/zod/~/typescript/zod";
+    let module = "rift://symbol/typescript/zod";
     assert_eq!(
         sites(&result, ReferenceRole::Import, source),
         BTreeSet::from([
             ("z", module),
             ("export * from \"zod\";", module),
             ("export { ZodError as Failure } from \"zod\";", module),
-            (
-                "ZodError",
-                "rift://symbol/npm/zod/~/typescript/zod#ZodError"
-            ),
+            ("ZodError", "rift://symbol/typescript/zod#ZodError"),
             ("export * as all from \"zod\";", module),
         ])
     );
     assert_eq!(result.omitted.get(&EdgeKind::Imports), Some(&2));
     assert!(result.external.iter().all(|occurrence| {
-        occurrence.edge_from.as_ref().is_some_and(|from| {
-            from.as_str() == "rift://symbol/local/~/typescript/@file/src/app.ts"
-        })
+        occurrence
+            .edge_from
+            .as_ref()
+            .is_some_and(|from| from.as_str() == "rift://symbol/typescript/src/app")
     }));
 }
 
@@ -373,7 +358,7 @@ fn commonjs_requires_name_the_package_module_and_its_members() {
         &[("src/app.cjs", source)],
         &[("package.json", ZOD)],
     );
-    let prefix = "rift://symbol/npm/zod/~/javascript/zod";
+    let prefix = "rift://symbol/javascript/zod";
     assert_eq!(
         sites(&result, ReferenceRole::Import, source),
         BTreeSet::from([
@@ -400,7 +385,7 @@ fn value_accesses_of_imports_name_dependency_declarations() {
         &[("src/app.mjs", source)],
         &[("package.json", ZOD)],
     );
-    let prefix = "rift://symbol/npm/zod/~/javascript/zod";
+    let prefix = "rift://symbol/javascript/zod";
     let reads = sites(&result, ReferenceRole::Read, source);
     assert!(reads.contains(&("limit", format!("{prefix}#limit").as_str())));
     assert!(reads.contains(&("schema.shape", format!("{prefix}#schema/shape").as_str())));
@@ -420,7 +405,7 @@ fn value_accesses_of_imports_name_dependency_declarations() {
             "[project]\nname='app'\nversion='1.0.0'\ndependencies=['greeting']\n",
         )],
     );
-    let prefix = "rift://symbol/pypi/greeting/~/python/greeting/core";
+    let prefix = "rift://symbol/python/greeting/core";
     let reads = sites(&result, ReferenceRole::Read, source);
     assert!(reads.contains(&("alias.LIMIT", format!("{prefix}#LIMIT").as_str())));
     assert!(
@@ -436,7 +421,7 @@ fn value_accesses_of_imports_name_dependency_declarations() {
             .all(|occurrence| occurrence
                 .edge_from
                 .as_ref()
-                .is_some_and(|from| from.as_str() == "rift://symbol/local/~/python/app#run"))
+                .is_some_and(|from| from.as_str() == "rift://symbol/python/app#run"))
     );
 }
 
@@ -455,14 +440,11 @@ fn python_dotted_and_repeated_imports_spell_one_root() {
     assert_eq!(
         targets(&result, ReferenceRole::Call),
         BTreeSet::from([
-            "rift://symbol/stdlib/cpython/~/python/os/path#join",
-            "rift://symbol/stdlib/cpython/~/python/xml/dom#minidom",
+            "rift://symbol/python/os/path#join",
+            "rift://symbol/python/xml/dom#minidom",
         ])
     );
-    assert!(
-        targets(&result, ReferenceRole::Import)
-            .contains("rift://symbol/stdlib/cpython/~/python/xml/dom")
-    );
+    assert!(targets(&result, ReferenceRole::Import).contains("rift://symbol/python/xml/dom"));
     assert_eq!(result.omitted.get(&EdgeKind::Calls), Some(&1));
 }
 
@@ -498,7 +480,7 @@ fn wildcard_imports_name_their_module_and_leave_names_under_them_unnamed() {
     );
     assert_eq!(
         targets(&result, ReferenceRole::Import),
-        BTreeSet::from(["rift://symbol/pypi/greeting/~/python/greeting"])
+        BTreeSet::from(["rift://symbol/python/greeting"])
     );
     assert!(targets(&result, ReferenceRole::Call).is_empty());
     assert_eq!(result.omitted.get(&EdgeKind::Calls), Some(&1));
@@ -507,7 +489,7 @@ fn wildcard_imports_name_their_module_and_leave_names_under_them_unnamed() {
     let result = resolution("rust", &[("src/lib.rs", source)], &[("Cargo.toml", CARGO)]);
     assert_eq!(
         targets(&result, ReferenceRole::Import),
-        BTreeSet::from(["rift://symbol/cargo/serde_json/~/rust/serde_json"])
+        BTreeSet::from(["rift://symbol/rust/serde_json"])
     );
     assert!(targets(&result, ReferenceRole::Call).is_empty());
     assert_eq!(result.omitted.get(&EdgeKind::Imports), Some(&1));
@@ -517,19 +499,25 @@ fn wildcard_imports_name_their_module_and_leave_names_under_them_unnamed() {
 #[test]
 fn one_target_has_one_language_in_every_file_that_spells_it() {
     let source = "import { parse } from \"zod\";\nimport { plain } from \"plain\";\n\
+                  import { typed } from \"typed\";\n\
                   import { readFileSync } from \"node:fs\";\nimport fs, * as all from \"fs\";\n\
-                  export function run() { parse(); plain(); readFileSync(\"a\"); fs.readFileSync(\"a\"); all.readFileSync(\"a\"); }\n";
+                  export function run() { parse(); plain(); typed(); readFileSync(\"a\"); fs.readFileSync(\"a\"); all.readFileSync(\"a\"); }\n";
     let result = resolution(
         "typescript",
         &[("src/app.ts", source), ("src/other.mjs", source)],
         &[
             (
                 "package.json",
-                "{\"name\":\"app\",\"dependencies\":{\"zod\":\"^4\",\"plain\":\"^1\"}}",
+                "{\"name\":\"app\",\"dependencies\":{\"zod\":\"^4\",\"plain\":\"^1\",\"typed\":\"^1\"}}",
             ),
             (
                 "node_modules/zod/package.json",
-                "{\"name\":\"zod\",\"exports\":{\".\":{\"import\":[\"./index.d.mts\"]}}}",
+                "{\"name\":\"zod\",\"exports\":{\".\":{\"types\":\"./index.d.mts\",\"import\":[\"./index.mts\"]}}}",
+            ),
+            // Declarations describe types alone: the JavaScript entry decides the target.
+            (
+                "node_modules/typed/package.json",
+                "{\"name\":\"typed\",\"types\":\"./index.d.ts\",\"main\":\"./index.js\"}",
             ),
             (
                 "node_modules/plain/package.json",
@@ -540,9 +528,10 @@ fn one_target_has_one_language_in_every_file_that_spells_it() {
     assert_eq!(
         targets(&result, ReferenceRole::Call),
         BTreeSet::from([
-            "rift://symbol/npm/plain/~/javascript/plain#plain",
-            "rift://symbol/npm/zod/~/typescript/zod#parse",
-            "rift://symbol/stdlib/node/~/javascript/fs#readFileSync",
+            "rift://symbol/javascript/plain#plain",
+            "rift://symbol/javascript/typed#typed",
+            "rift://symbol/typescript/zod#parse",
+            "rift://symbol/javascript/fs#readFileSync",
         ])
     );
 }
@@ -582,7 +571,7 @@ fn packages_of_the_selection_and_other_sources_name_no_registry() {
     );
     assert_eq!(
         targets(&result, ReferenceRole::Import),
-        BTreeSet::from(["rift://symbol/pypi/plain/~/python/plain"])
+        BTreeSet::from(["rift://symbol/python/plain"])
     );
     assert_eq!(result.omitted.get(&EdgeKind::Imports), Some(&3));
 }
@@ -602,7 +591,7 @@ fn cargo_uses_the_package_name_as_published() {
     );
     assert_eq!(
         targets(&result, ReferenceRole::Call),
-        BTreeSet::from(["rift://symbol/cargo/Inflector/~/rust/Inflector#to_plural"])
+        BTreeSet::from(["rift://symbol/rust/Inflector#to_plural"])
     );
     assert_eq!(result.omitted.get(&EdgeKind::Calls), None);
 }
@@ -678,8 +667,8 @@ fn python_names_a_star_import_reexports_from_a_library_name_its_declarations() {
     assert_eq!(
         direct,
         [(
-            "rift://symbol/pypi/pyasn1/~/python/pyasn1/type#univ/Integer".to_owned(),
-            Some("rift://symbol/local/~/python/pkg/api#make".to_owned()),
+            "rift://symbol/python/pyasn1/type#univ/Integer".to_owned(),
+            Some("rift://symbol/python/pkg/api#make".to_owned()),
         )]
     );
     assert_eq!(
@@ -770,7 +759,7 @@ fn javascript_jsdoc_types_name_external_require_bindings() {
     );
     assert_eq!(
         targets(&result, ReferenceRole::Type),
-        BTreeSet::from(["rift://symbol/npm/x/~/javascript/x#Thing"])
+        BTreeSet::from(["rift://symbol/javascript/x#Thing"])
     );
 }
 
@@ -787,7 +776,7 @@ fn javascript_jsdoc_import_types_name_external_exports() {
     );
     assert_eq!(
         targets(&result, ReferenceRole::Type),
-        BTreeSet::from(["rift://symbol/npm/x/~/javascript/x#T"])
+        BTreeSet::from(["rift://symbol/javascript/x#T"])
     );
 }
 
@@ -804,6 +793,6 @@ fn javascript_jsdoc_required_alias_uses_property_and_namespace_names_no_type() {
     );
     assert_eq!(
         targets(&result, ReferenceRole::Type),
-        BTreeSet::from(["rift://symbol/npm/x/~/javascript/x#Thing"])
+        BTreeSet::from(["rift://symbol/javascript/x#Thing"])
     );
 }

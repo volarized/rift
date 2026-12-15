@@ -4940,9 +4940,8 @@ async fn prepare_initial_workspace_steps(
             operation = "index.build",
             total,
             taken = initial.preparation.files_taken_from_peer(),
-            equal = initial.preparation.files_equal_to_peer(),
             "index prepared beside another checkout of the repository; taken counts the \
-             files whose bytes were not read, equal the files read and found unchanged"
+             files whose bytes were not read"
         );
     }
     let current = Arc::clone(&read_published(&context.published).await.current);
@@ -9208,7 +9207,7 @@ pub(crate) mod tests {
         let (after, changes) = rebuilt_naming(root, &before, &path)?;
         assert_eq!(changed_paths(&changes), Some(vec!["lib.rs".to_owned()]));
         assert_ne!(before.revision, after.revision);
-        assert_eq!(
+        assert_ne!(
             before.reads.file_digest(&path),
             after.reads.file_digest(&path)
         );

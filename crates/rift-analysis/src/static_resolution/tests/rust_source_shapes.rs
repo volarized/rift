@@ -8,7 +8,7 @@ const MANIFEST: (&str, &str) = (
     "Cargo.toml",
     "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n[features]\noff=[]\n",
 );
-const ROOT: &str = "rift://symbol/local/~/rust/fixture";
+const ROOT: &str = "rift://symbol/rust/fixture";
 
 fn rust(source: &str) -> StaticResolution {
     resolution("rust", &[("src/lib.rs", source)], &[MANIFEST])
@@ -757,7 +757,7 @@ fn rust_formatting_trait_paths_and_long_runtime_paths() {
     let result = rust(source);
     assert_eq!(
         external(&result, source, "fmt::UpperHex::fmt(&self.0, f)"),
-        ["rift://symbol/stdlib/rust/~/rust/std/fmt#UpperHex/fmt"]
+        ["rift://symbol/rust/std/fmt#UpperHex/fmt"]
     );
     // Four segments name no module boundary unless the trait is a formatting trait.
     assert!(external(&result, source, "std::sync::Arc::new(1)").is_empty());
@@ -817,7 +817,7 @@ fn rust_extern_aliases_skip_conditional_and_crate_relative_calls() {
     let result = rust(source);
     assert_eq!(
         external(&result, source, "platform::thread::yield_now()"),
-        ["rift://symbol/stdlib/rust/~/rust/std/thread#yield_now"]
+        ["rift://symbol/rust/std/thread#yield_now"]
     );
     assert!(external(&result, source, "platform::thread::park()").is_empty());
     assert!(external(&result, source, "crate::missing()").is_empty());
@@ -855,7 +855,7 @@ fn rust_local_path_dependencies_name_the_dependency_crate_from_edition_2018() {
     let result = resolution("rust", &files, &manifests);
 
     let from = |unit: &str| {
-        let unit = format!("rift://source/project/{unit}");
+        let unit = format!("rift://source?namespace=local&path={unit}");
         result
             .occurrences
             .iter()
@@ -965,4 +965,37 @@ fn rust_cloned_and_function_field_values_keep_only_a_known_owner() {
     );
     // A called call names no field whose function type states the returned owner.
     assert!(call(&result, source, "picked.render()").is_empty());
+}
+
+#[test]
+fn rust_calls_select_the_function_in_the_value_namespace_beside_a_type_alias() {
+    let source = "pub type Beacon = u32;\n\
+                  #[allow(non_snake_case)]\n\
+                  pub fn Beacon() -> Beacon { 7 }\n\
+                  pub fn run() -> Beacon { Beacon() }\n";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "Beacon()"),
+        [format!("{ROOT}#Beacon")]
+    );
+    assert_eq!(
+        called_declarations(&result, source, "Beacon()"),
+        ["pub fn Beacon() -> Beacon { 7 }"]
+    );
+}
+
+#[test]
+fn rust_calls_through_a_renamed_import_select_the_imported_function() {
+    let source = "mod inner { pub fn helper() -> u8 { 1 } }\n\
+                  use inner::helper as renamed;\n\
+                  pub fn run() -> u8 { renamed() }\n";
+    let result = rust(source);
+    assert_eq!(
+        call(&result, source, "renamed()"),
+        [format!("{ROOT}/inner#helper")]
+    );
+    assert_eq!(
+        called_declarations(&result, source, "renamed()"),
+        ["pub fn helper() -> u8 { 1 }"]
+    );
 }

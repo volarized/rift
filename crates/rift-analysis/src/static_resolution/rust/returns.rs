@@ -156,6 +156,6 @@ fn rust_files<'a, 'source>(
 ) -> Vec<&'a File<'source>> {
     files
         .values()
-        .filter(|file| file.document.facts.shipped_language() == Some(ShippedLanguage::Rust))
+        .filter(|file| file.language == Some(ShippedLanguage::Rust))
         .collect()
 }

@@ -8,7 +8,7 @@ use rift_protocol::edge_read::{
     EdgeInclude, EdgeSearchPage, EdgeSearchRequest, EdgeSearchResult, EdgeSelection,
     QueryOccurrence,
 };
-use rift_protocol::identity::{Registry, SymbolAddressNamespace, SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{Registry, SymbolAddress, SymbolAddressNamespace, SymbolNamespace};
 use rift_protocol::occurrence::StoredOccurrence;
 use rift_protocol::read::{
     EdgeKind, PackageIdentity, ReadWarning, RuntimeIdentity, Symbol, TraversalDirection,
@@ -18,7 +18,7 @@ use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::{CapturedView, SymbolUnavailableReason};
 use rift_search::sparql::{
     AdjacencySelection, AdjacencyStep, EdgeReification, GraphDatasetBuilder, GraphFact,
-    OccurrenceSelection, ReachedContributions, RevisionIri, SymbolAddress, SymbolRelation,
+    OccurrenceSelection, ReachedContributions, RevisionIri, SymbolNode, SymbolRelation,
     SyntaxLocation,
 };
 
@@ -49,10 +49,11 @@ pub(super) struct AcquiredAdjacency {
     /// Captured occurrence records a walk reached, with the relation each step read.
     records: Vec<(StoredOccurrence, SymbolRelation)>,
     captured_inventory: Option<rift_search::sparql::SemanticInventory>,
-    named_package_symbols: BTreeMap<SymbolFqdn, (Symbol, RevisionIri)>,
-    installed: BTreeMap<SymbolFqdn, Arc<InstalledTarget>>,
+    named_package_symbols: BTreeMap<SymbolAddress, (Symbol, RevisionIri)>,
+    installed: BTreeMap<SymbolAddress, Arc<InstalledTarget>>,
     installed_witnesses: Vec<Arc<InstalledTarget>>,
     revisions: RemoteRevisions,
+    owners: BTreeMap<SymbolAddress, SymbolAddressNamespace>,
     view: Option<CapturedView>,
     pub(super) publication: rift_protocol::context::PublicationAgreement,
     warnings: Vec<ReadWarning>,
@@ -68,7 +69,7 @@ impl AcquiredAdjacency {
         self.local.extend(read.local.iter().cloned());
         for calls in read.calls.values() {
             self.edge_facts.extend(calls.edges.iter().cloned());
-            self.local.extend(call_occurrences(&calls.edges));
+            self.local.extend(call_occurrences(calls));
         }
         for warning in &read.warnings {
             if !self.warnings.contains(warning) {
@@ -219,6 +220,12 @@ impl AcquiredAdjacency {
         mut self,
         reads: &rift_server::ReadService,
     ) -> Result<Self, RiftError> {
+        let context = reads.local_context()?;
+        for occurrence in &mut self.local {
+            occurrence.source.unit = context
+                .qualify_source(&occurrence.source.unit)
+                .map_err(|_| coverage_failure())?;
+        }
         if self.edge_facts.is_empty() {
             return Ok(self);
         }
@@ -240,7 +247,7 @@ impl AcquiredAdjacency {
         Ok(self)
     }
 
-    pub(super) fn local_endpoints(&self) -> BTreeSet<&SymbolFqdn> {
+    pub(super) fn local_endpoints(&self) -> BTreeSet<&SymbolAddress> {
         let records = self.records.iter().flat_map(|(record, _)| {
             let owner = record.owner.iter().map(|owner| &owner.candidate.owner);
             owner.chain([&record.target.candidate.owner])
@@ -271,7 +278,7 @@ impl AcquiredAdjacency {
         )?;
         for (id, (symbol, revision)) in &self.named_package_symbols {
             dataset.insert(GraphFact::SymbolDetails {
-                address: SymbolAddress::Established(id),
+                address: SymbolNode::Established(id),
                 name: &symbol.name,
                 kind: &symbol.kind.0,
                 language: &symbol.language,
@@ -282,7 +289,7 @@ impl AcquiredAdjacency {
         if let Some(syntax_elements) = selected.syntax_elements {
             captured = self.project_captured_declarations(dataset, syntax_elements)?;
             for endpoint in self.local_endpoints() {
-                if !SymbolFqdn::parse(endpoint.as_str())?.namespace().is_local()
+                if self.owner(endpoint).is_some_and(|owner| !owner.is_local())
                     && !captured.contains(endpoint)
                     && !self.installed.contains_key(endpoint)
                 {
@@ -394,7 +401,7 @@ impl AcquiredAdjacency {
         &self,
         dataset: &mut GraphDatasetBuilder,
         syntax_elements: ReachedContributions,
-    ) -> Result<BTreeSet<&SymbolFqdn>, RiftError> {
+    ) -> Result<BTreeSet<&SymbolAddress>, RiftError> {
         if syntax_elements.syntax_metadata && !self.pages.is_empty() {
             return Err(coverage_failure());
         }
@@ -475,7 +482,7 @@ impl AcquiredAdjacency {
                         return Err(coverage_failure());
                     }
                     dataset.insert(GraphFact::SymbolDetails {
-                        address: SymbolAddress::Established(symbol),
+                        address: SymbolNode::Established(symbol),
                         name: &item.symbol.name,
                         kind: &item.symbol.kind.0,
                         language: &item.symbol.language,
@@ -533,9 +540,36 @@ impl AcquiredAdjacency {
         Ok(())
     }
 
-    fn remote_revision(&self, identity: &SymbolFqdn) -> Result<&RemoteRevision, RiftError> {
+    fn owner(&self, id: &SymbolAddress) -> Option<SymbolAddressNamespace> {
+        if let Some(owner) = self.owners.get(id) {
+            return Some(owner.clone());
+        }
+        if let Some(target) = self.installed.get(id) {
+            return target
+                .callee
+                .package()
+                .namespace()
+                .map(|owner| owner.address_namespace());
+        }
+        let symbol = &self.named_package_symbols.get(id)?.0;
+        symbol
+            .origin
+            .package
+            .as_ref()
+            .and_then(|package| package.namespace().ok())
+            .or_else(|| {
+                symbol
+                    .origin
+                    .runtime
+                    .as_ref()
+                    .and_then(|runtime| runtime.namespace().ok())
+            })
+            .map(|owner| owner.address_namespace())
+    }
+
+    fn remote_revision(&self, identity: &SymbolAddress) -> Result<&RemoteRevision, RiftError> {
         self.revisions
-            .get(&identity.namespace())
+            .get(&self.owner(identity).ok_or_else(coverage_failure)?)
             .and_then(Option::as_ref)
             .ok_or_else(coverage_failure)
     }
@@ -543,9 +577,45 @@ impl AcquiredAdjacency {
         &mut self,
         mut page: EdgeSearchPage,
         step: AdjacencyStep,
-        frontier: &mut BTreeSet<SymbolFqdn>,
+        frontier: &mut BTreeSet<SymbolAddress>,
     ) -> Result<(), RiftError> {
-        self.partial |= page.groups.iter().any(|group| !group.complete);
+        let selected_owners = page
+            .groups
+            .iter()
+            .map(|group| self.owner(&group.seed).ok_or_else(coverage_failure))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        for item in &page.symbols {
+            let id = item.symbol.fqdn.as_ref().ok_or_else(coverage_failure)?;
+            let owner = item
+                .symbol
+                .origin
+                .package
+                .as_ref()
+                .map(PackageIdentity::namespace)
+                .or_else(|| {
+                    item.symbol
+                        .origin
+                        .runtime
+                        .as_ref()
+                        .map(rift_protocol::read::RuntimeIdentity::namespace)
+                })
+                .transpose()?
+                .map(|owner| owner.address_namespace())
+                .or_else(|| {
+                    (item.symbol.origin.source_kind == rift_protocol::read::SourceKind::Synthetic
+                        && selected_owners.len() == 1)
+                        .then(|| selected_owners.first().cloned())
+                        .flatten()
+                })
+                .ok_or_else(coverage_failure)?;
+            if self
+                .owners
+                .insert(id.clone(), owner.clone())
+                .is_some_and(|held| held != owner)
+            {
+                return Err(coverage_failure());
+            }
+        }
         for group in &page.groups {
             let endpoints = group
                 .edges
@@ -557,7 +627,7 @@ impl AcquiredAdjacency {
             for endpoint in endpoints {
                 if self
                     .revisions
-                    .get(&endpoint.namespace())
+                    .get(&self.owner(endpoint).ok_or_else(coverage_failure)?)
                     .is_some_and(Option::is_none)
                 {
                     return Err(coverage_failure());
@@ -584,9 +654,21 @@ impl RiftMcp {
         resolved: &ResolvedWorkspace,
         selected: &AdjacencySelection,
         deadline: RequestDeadline,
+        context: &rift_protocol::identity::SymbolNamespace,
     ) -> Result<Result<AcquiredAdjacency, SearchUnavailable>, RiftError> {
         let mut walk =
             AdjacencyWalk::new(self, resolved, Some(selected), selected.step(0), deadline);
+        walk.acquired
+            .owners
+            .insert(selected.seed.clone(), context.address_namespace());
+        for edge in resolved.published.reads.edges()?.edges() {
+            if let Some(owner) = edge.target_owner() {
+                walk.acquired
+                    .owners
+                    .entry(edge.to().clone())
+                    .or_insert(owner);
+            }
+        }
         let mut frontier = BTreeSet::from([selected.seed.clone()]);
         let mut visited = BTreeSet::new();
         let mut depth = 0u32;
@@ -599,7 +681,10 @@ impl RiftMcp {
                     frontier.extend(cached.iter().cloned());
                     continue;
                 }
-                if SymbolFqdn::parse(seed.as_str())?.namespace().is_local()
+                if walk
+                    .acquired
+                    .owner(&seed)
+                    .is_none_or(|owner| owner.is_local())
                     || (walk.step.direction == TraversalDirection::Out
                         && walk.acquired.installed.contains_key(&seed))
                 {
@@ -677,10 +762,10 @@ struct AdjacencyWalk<'request> {
         std::sync::Arc<rift_server::EnginePool>,
         rift_server::CalleeRoots,
     )>,
-    neighbors: BTreeMap<(SymbolFqdn, AdjacencyStep), Vec<SymbolFqdn>>,
+    neighbors: BTreeMap<(SymbolAddress, AdjacencyStep), Vec<SymbolAddress>>,
     /// Every captured occurrence record of the snapshot, read at the first static step.
     captured: Option<Vec<StoredOccurrence>>,
-    local_reverse: Option<BTreeMap<SymbolFqdn, BTreeSet<SymbolFqdn>>>,
+    local_reverse: Option<BTreeMap<SymbolAddress, BTreeSet<SymbolAddress>>>,
     /// Each local step has proved it used only its accepted capture after a readiness refusal.
     use_installed: Option<bool>,
     /// Package analyses this walk's installed targets were placed in, one per source set.
@@ -736,8 +821,8 @@ impl<'request> AdjacencyWalk<'request> {
 
     async fn local_step(
         &mut self,
-        seed: &SymbolFqdn,
-        frontier: &mut BTreeSet<SymbolFqdn>,
+        seed: &SymbolAddress,
+        frontier: &mut BTreeSet<SymbolAddress>,
     ) -> Result<(), RiftError> {
         self.ensure_local().await?;
         let direction = self.step.direction;
@@ -761,9 +846,9 @@ impl<'request> AdjacencyWalk<'request> {
 
     async fn heritage_step(
         &mut self,
-        seed: &SymbolFqdn,
+        seed: &SymbolAddress,
         kind: EdgeKind,
-        frontier: &mut BTreeSet<SymbolFqdn>,
+        frontier: &mut BTreeSet<SymbolAddress>,
     ) -> Result<(), RiftError> {
         let direction = self.step.direction;
         let selected = (direction == TraversalDirection::Out).then_some(seed);
@@ -804,8 +889,8 @@ impl<'request> AdjacencyWalk<'request> {
 
     async fn type_step(
         &mut self,
-        seed: &SymbolFqdn,
-        frontier: &mut BTreeSet<SymbolFqdn>,
+        seed: &SymbolAddress,
+        frontier: &mut BTreeSet<SymbolAddress>,
     ) -> Result<(), RiftError> {
         let direction = self.step.direction;
         let selected = (direction == TraversalDirection::Out).then_some(seed);
@@ -848,8 +933,8 @@ impl<'request> AdjacencyWalk<'request> {
 
     async fn incoming_references(
         &mut self,
-        seed: &SymbolFqdn,
-        frontier: &mut BTreeSet<SymbolFqdn>,
+        seed: &SymbolAddress,
+        frontier: &mut BTreeSet<SymbolAddress>,
     ) -> Result<(), RiftError> {
         let reads = &self.resolved.published.reads;
         let (engines, _) = self.local.as_ref().ok_or_else(coverage_failure)?;
@@ -883,8 +968,8 @@ impl<'request> AdjacencyWalk<'request> {
 
     async fn outgoing_references(
         &mut self,
-        seed: &SymbolFqdn,
-        frontier: &mut BTreeSet<SymbolFqdn>,
+        seed: &SymbolAddress,
+        frontier: &mut BTreeSet<SymbolAddress>,
     ) -> Result<(), RiftError> {
         let deadline = self.deadline.graph_walk_end(self.resolved.capture_elapsed);
         let inventory = Box::pin(self.server.inventory_for_kind(
@@ -925,8 +1010,8 @@ impl<'request> AdjacencyWalk<'request> {
 
     async fn edge_call_step(
         &mut self,
-        seed: &SymbolFqdn,
-        frontier: &mut BTreeSet<SymbolFqdn>,
+        seed: &SymbolAddress,
+        frontier: &mut BTreeSet<SymbolAddress>,
     ) -> Result<(), RiftError> {
         let reads = &self.resolved.published.reads;
         let (engines, roots) = self.local.as_ref().ok_or_else(coverage_failure)?;
@@ -1003,9 +1088,9 @@ impl<'request> AdjacencyWalk<'request> {
     /// Reads one step of `kind` from the captured occurrence records, read once per walk.
     fn edge_static_step(
         &mut self,
-        seed: &SymbolFqdn,
+        seed: &SymbolAddress,
         kind: EdgeKind,
-        frontier: &mut BTreeSet<SymbolFqdn>,
+        frontier: &mut BTreeSet<SymbolAddress>,
     ) -> Result<(), RiftError> {
         if self.captured.is_none() {
             self.captured = Some(captured_records(&self.resolved.published.reads)?);
@@ -1043,9 +1128,9 @@ impl<'request> AdjacencyWalk<'request> {
 
     fn admit_local_calls(
         &mut self,
-        seed: &SymbolFqdn,
+        seed: &SymbolAddress,
         calls: rift_server::GraphCalls,
-        frontier: &mut BTreeSet<SymbolFqdn>,
+        frontier: &mut BTreeSet<SymbolAddress>,
     ) {
         for conflict in calls.corroboration.iter().filter(|record| !record.agrees) {
             let engine_target = match &conflict.engine_target {
@@ -1088,7 +1173,7 @@ impl<'request> AdjacencyWalk<'request> {
             .selected
             .is_none_or(|selection| selection.occurrences.is_some())
         {
-            self.acquired.local.extend(call_occurrences(&calls.edges));
+            self.acquired.local.extend(call_occurrences(&calls));
         }
         self.acquired.edge_facts.extend(calls.edges);
 
@@ -1135,7 +1220,7 @@ impl<'request> AdjacencyWalk<'request> {
             })
             .await?;
         let deadline = self.deadline.graph_walk_end(self.resolved.capture_elapsed);
-        let mut callers = BTreeMap::<SymbolFqdn, BTreeSet<SymbolFqdn>>::new();
+        let mut callers = BTreeMap::<SymbolAddress, BTreeSet<SymbolAddress>>::new();
         for seed in seeds {
             let (engines, roots) = self.local.as_ref().ok_or_else(coverage_failure)?;
             let mut calls = Box::pin(rift_server::graph_calls(
@@ -1156,8 +1241,11 @@ impl<'request> AdjacencyWalk<'request> {
 
             self.acquired.edge_facts.extend(calls.edges);
             for (target, _) in calls.local {
-                let owner = SymbolFqdn::parse(target.as_str())?;
-                if !owner.namespace().is_local() {
+                if self
+                    .acquired
+                    .owner(&target)
+                    .is_some_and(|owner| !owner.is_local())
+                {
                     callers.entry(target).or_default().insert(seed.clone());
                 }
             }
@@ -1168,8 +1256,8 @@ impl<'request> AdjacencyWalk<'request> {
 
     fn admit_local_reverse(
         &mut self,
-        seeds: &[SymbolFqdn],
-        frontier: &mut BTreeSet<SymbolFqdn>,
+        seeds: &[SymbolAddress],
+        frontier: &mut BTreeSet<SymbolAddress>,
     ) -> Result<(), RiftError> {
         let captured = self.local_reverse.as_ref().ok_or_else(coverage_failure)?;
         for seed in seeds {
@@ -1226,8 +1314,8 @@ impl<'request> AdjacencyWalk<'request> {
 
     async fn remote_steps(
         &mut self,
-        remote_seeds: &[SymbolFqdn],
-        frontier: &mut BTreeSet<SymbolFqdn>,
+        remote_seeds: &[SymbolAddress],
+        frontier: &mut BTreeSet<SymbolAddress>,
     ) -> Result<Option<SearchUnavailable>, RiftError> {
         let selected = self.selected.ok_or_else(coverage_failure)?;
         let step = self.step;
@@ -1262,7 +1350,7 @@ impl<'request> AdjacencyWalk<'request> {
             let remote = self.remote.as_ref().ok_or_else(coverage_failure)?;
             for seed in seeds {
                 self.acquired
-                    .remote_revision(&SymbolFqdn::parse(seed.as_str())?)?;
+                    .remote_revision(&SymbolAddress::parse(seed.as_str())?)?;
             }
             let request = EdgeSearchRequest {
                 edges: EdgeSelection {
@@ -1311,8 +1399,23 @@ impl<'request> AdjacencyWalk<'request> {
     }
 }
 
-fn call_occurrences(edges: &[rift_protocol::index::StoredEdge]) -> Vec<QueryOccurrence> {
-    let calls = edges
+fn call_occurrences(calls: &rift_server::GraphCalls) -> Vec<QueryOccurrence> {
+    let mut authored = BTreeMap::<_, Vec<_>>::new();
+    for (target, ranges) in &calls.local {
+        for source in ranges {
+            authored.entry((target, &source.unit)).or_default().push((
+                source.range.start,
+                source.range.end,
+                source,
+            ));
+        }
+    }
+    let authored = authored
+        .into_iter()
+        .map(|(key, ranges)| (key, rift_analysis::EnclosingDefinitions::new(ranges)))
+        .collect::<BTreeMap<_, _>>();
+    let calls = calls
+        .edges
         .iter()
         .filter(|edge| edge.kinds.contains(&EdgeKind::Calls));
     let mut occurrences = BTreeMap::new();
@@ -1320,6 +1423,15 @@ fn call_occurrences(edges: &[rift_protocol::index::StoredEdge]) -> Vec<QueryOccu
         let Some(source) = &edge.occurrence else {
             continue;
         };
+        let source = [&edge.to, &edge.from]
+            .into_iter()
+            .find_map(|target| {
+                authored
+                    .get(&(target, &source.unit))
+                    .and_then(|ranges| ranges.resolve(source.range.start, source.range.end))
+                    .copied()
+            })
+            .unwrap_or(source);
         let key = (&edge.from, &edge.to, source, &edge.target_revision);
         let held = occurrences.entry(key).or_insert_with(|| QueryOccurrence {
             target: edge.to.clone(),
@@ -1380,9 +1492,9 @@ fn relation(kind: EdgeKind) -> Result<SymbolRelation, RiftError> {
 }
 
 fn endpoint<'edge>(
-    (from, to): (&'edge SymbolFqdn, &'edge SymbolFqdn),
+    (from, to): (&'edge SymbolAddress, &'edge SymbolAddress),
     direction: TraversalDirection,
-) -> &'edge SymbolFqdn {
+) -> &'edge SymbolAddress {
     match direction {
         TraversalDirection::Out => to,
         TraversalDirection::In => from,
@@ -1494,7 +1606,7 @@ pub(super) fn coverage_failure() -> RiftError {
 }
 
 /// The distinct subjects of `seeds`, in first-seen order.
-fn distinct_seeds(seeds: &[SymbolFqdn]) -> Vec<SymbolFqdn> {
+fn distinct_seeds(seeds: &[SymbolAddress]) -> Vec<SymbolAddress> {
     let mut distinct = BTreeSet::new();
     seeds
         .iter()
@@ -1504,7 +1616,7 @@ fn distinct_seeds(seeds: &[SymbolFqdn]) -> Vec<SymbolFqdn> {
 }
 
 /// `seeds` as one edge request's subject list.
-fn seed_ids(seeds: &[SymbolFqdn]) -> Result<rift_protocol::symbol_read::SymbolFqdns, RiftError> {
+fn seed_ids(seeds: &[SymbolAddress]) -> Result<rift_protocol::symbol_read::SymbolFqdns, RiftError> {
     rift_protocol::symbol_read::SymbolFqdns::new(seeds.to_vec()).map_err(|violation| {
         errors::server::read_invalid()
             .field("edges.id")
@@ -1524,7 +1636,10 @@ fn occurrence_key(occurrence: &QueryOccurrence) -> String {
         range.start,
         range.end,
         occurrence.kind.as_ref(),
-        occurrence.enclosing.as_ref().map_or("", SymbolFqdn::as_str),
+        occurrence
+            .enclosing
+            .as_ref()
+            .map_or("", SymbolAddress::as_str),
         occurrence
             .target_revision
             .as_ref()
@@ -1535,7 +1650,7 @@ fn occurrence_key(occurrence: &QueryOccurrence) -> String {
 
 #[cfg(test)]
 mod domain_tests {
-    use super::{AcquiredAdjacency, SymbolFqdn, exact_domain};
+    use super::{AcquiredAdjacency, SymbolAddress, exact_domain};
 
     #[test]
     fn remote_adjacency_refuses_a_symbol_address_shared_by_two_registries() {
@@ -1550,15 +1665,19 @@ mod domain_tests {
         };
         let public = requested("npmjs.org");
         let other = requested("registry.example/npm");
-        let symbol = SymbolFqdn::parse(
-            "rift://symbol/npm/@scope/parser/~/typescript/@scope/parser/sub#default",
-        )
-        .expect("canonical package symbol");
+        let symbol = SymbolAddress::parse("rift://symbol/typescript/@scope/parser/sub#default")
+            .expect("canonical package symbol");
         let workspace = DependencyContext::default();
         let unique = exact_domain(&workspace.with_requested(std::slice::from_ref(&public), 2))
             .expect("exact package domain");
         assert!(unique.complete);
+        let owner = rift_protocol::identity::SymbolNamespace::Package {
+            manager: "npm".to_owned(),
+            registry: (),
+            name: "@scope/parser".to_owned(),
+        };
         let acquired = AcquiredAdjacency {
+            owners: std::collections::BTreeMap::from([(symbol.clone(), owner.clone())]),
             revisions: unique.revisions,
             ..AcquiredAdjacency::default()
         };
@@ -1576,6 +1695,7 @@ mod domain_tests {
         assert!(!ambiguous.complete);
         assert!(ambiguous.packages.is_empty());
         let acquired = AcquiredAdjacency {
+            owners: std::collections::BTreeMap::from([(symbol.clone(), owner)]),
             revisions: ambiguous.revisions,
             ..AcquiredAdjacency::default()
         };

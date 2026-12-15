@@ -1,7 +1,7 @@
 //! Symbol candidate and presence reads at the revision a service serves.
 
 use rift_error::{RiftError, errors};
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::revision::Revision;
 use rift_protocol::symbol_read::SymbolUnavailableReason;
 
@@ -122,7 +122,7 @@ impl ReadService {
     /// index read failure.
     pub fn symbol_presence(
         &self,
-        id: &SymbolFqdn,
+        id: &SymbolAddress,
         revision: Option<&Revision>,
     ) -> Result<SymbolPresence, RiftError> {
         self.accept_revision(revision)?;
@@ -142,13 +142,12 @@ impl ReadService {
     }
 }
 
-fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolFqdn) -> bool {
+fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolAddress) -> bool {
     if !index.exact_coverage_complete(identity) {
         return false;
     }
     if rift_syntax::ShippedLanguage::from_language(&identity.language())
         != Some(rift_syntax::ShippedLanguage::JavaScript)
-        || !identity.namespace().is_local()
     {
         return true;
     }
@@ -178,10 +177,23 @@ impl ReadService {
     > {
         let records = self.index.occurrence_records(&self.local_context()?);
         Ok(records.and_then(|mut records| {
+            let owners = self
+                .index
+                .static_uses()
+                .filter_map(|row| {
+                    let owner = row.target_owner?;
+                    let rift_provider::NormalizedTarget::Symbol(target) = row.target else {
+                        return None;
+                    };
+                    Some((target, owner.clone()))
+                })
+                .collect::<std::collections::BTreeMap<_, _>>();
             let mut releases = std::collections::BTreeMap::new();
             for record in &mut records {
                 let target = &mut record.target;
-                let owner = target.candidate.owner.namespace();
+                let Some(owner) = owners.get(&target.candidate.owner) else {
+                    continue;
+                };
                 if target.revision.is_some()
                     || !matches!(
                         owner,

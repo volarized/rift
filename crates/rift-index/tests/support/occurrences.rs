@@ -33,7 +33,7 @@ pub(crate) fn binding(source: &SourceAddress) -> DeclarationBinding {
     )
 }
 
-pub(crate) fn owner(row: &StoredOccurrence) -> &rift_protocol::identity::SymbolFqdn {
+pub(crate) fn owner(row: &StoredOccurrence) -> &rift_protocol::identity::SymbolAddress {
     &row.owner
         .as_ref()
         .expect("occurrence owner")

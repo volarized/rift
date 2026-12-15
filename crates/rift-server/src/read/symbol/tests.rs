@@ -2,20 +2,11 @@ use super::*;
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::HistoryConfiguration;
-use rift_protocol::read::SymbolFqdn;
+use rift_protocol::read::SymbolAddress;
 use rift_protocol::revision::Revision;
 use rift_protocol::symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-/// An answer without the revision it names, which two services over one tree name apart.
-fn unrevised<T: serde::Serialize>(answer: &T) -> serde_json::Value {
-    let mut value = serde_json::to_value(answer).expect("answer serializes");
-    if let Some(object) = value.as_object_mut() {
-        object.remove("revision");
-    }
-    value
-}
 
 const OVERLOADS: &str = "/** First overload. */\nexport declare function open(path: string): void;\n/** Second overload. */\nexport declare function open(path: number): void;\n";
 
@@ -45,7 +36,7 @@ fn build(directory: &std::path::Path) -> TestResult<ReadService> {
     )?)
 }
 
-fn open_identity(service: &ReadService) -> TestResult<SymbolFqdn> {
+fn open_identity(service: &ReadService) -> TestResult<SymbolAddress> {
     let matched = service.index.symbols("open", 1)?[0];
     let identity = service
         .index
@@ -54,11 +45,11 @@ fn open_identity(service: &ReadService) -> TestResult<SymbolFqdn> {
         .ok_or("canonical identity")?
         .as_str()
         .to_owned();
-    Ok(SymbolFqdn::parse(&(identity)).expect("canonical symbol FQDN"))
+    Ok(SymbolAddress::parse(&(identity)).expect("canonical symbol FQDN"))
 }
 
 fn presence(service: &ReadService, fqdn: &str) -> TestResult<SymbolPresence> {
-    Ok(service.symbol_presence(&SymbolFqdn::parse(fqdn)?, None)?)
+    Ok(service.symbol_presence(&SymbolAddress::parse(fqdn)?, None)?)
 }
 
 fn open_candidates(revision: Option<Revision>) -> TestResult<SymbolCandidatesParams> {
@@ -69,37 +60,6 @@ fn open_candidates(revision: Option<Revision>) -> TestResult<SymbolCandidatesPar
     }))?;
     request.revision = revision;
     Ok(request)
-}
-
-#[test]
-fn singleton_contributions_match_the_full_declaration_directory() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("index.ts");
-    let source = r#"
-        import { mkdirSync, rmSync } from "node:fs";
-        const root = import.meta.dir + "/suite";
-        rmSync(root, { recursive: true, force: true });
-        mkdirSync(root, { recursive: true });
-        export function known() { return 1; }
-        export function nearby() { return known(); }
-    "#;
-    std::fs::write(&path, source)?;
-    let reads = build(directory.path())?;
-    let id = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#known")?;
-    let direct = crate::read::syntax_test::read(&reads, &id, 1, 1, None)?;
-    let pinned = crate::read::syntax_test::read(&reads, &id, 1, 1, Some(reads.served_revision()?))?;
-    assert_eq!(direct, pinned);
-
-    std::fs::write(&path, source.replace("return 1", "return 2"))?;
-    let cold = build(directory.path())?;
-    let changes =
-        rift_index::PathChanges::between(&reads.workspace_digests(), &cold.workspace_digests());
-    let current = reads.rebuilt(&changes)?;
-    let fresh = crate::read::syntax_test::read(&current, &id, 1, 1, None)?;
-    assert_ne!(fresh, direct);
-    let rebuilt = crate::read::syntax_test::read(&cold, &id, 1, 1, Some(cold.served_revision()?))?;
-    assert_eq!(unrevised(&fresh), unrevised(&rebuilt));
-    Ok(())
 }
 
 #[test]
@@ -184,7 +144,7 @@ fn a_miss_needs_complete_identity_coverage() -> TestResult {
     for metadata in [true, false] {
         let directory = tempfile::tempdir()?;
         let service = service(directory.path(), metadata)?;
-        let result = presence(&service, "rift://symbol/local/~/javascript/beacon#missing")?;
+        let result = presence(&service, "rift://symbol/javascript/beacon#missing")?;
         if metadata {
             assert!(matches!(result, SymbolPresence::Missing(_)));
         } else {
@@ -251,10 +211,7 @@ fn rust_package(directory: &std::path::Path, library: &str) -> TestResult {
 }
 
 fn rust_miss(service: &ReadService) -> TestResult<SymbolPresence> {
-    presence(
-        service,
-        "rift://symbol/local/~/rust/beacon/config#load_confg",
-    )
+    presence(service, "rift://symbol/rust/beacon/config#load_confg")
 }
 
 // Declarations in binary targets carry no identity; an exact miss in such a package
@@ -315,22 +272,7 @@ fn a_rust_miss_inside_the_broken_package_stays_unavailable() -> TestResult {
     rust_package_beside_a_broken_package(directory.path())?;
     let service = build(directory.path())?;
     assert_eq!(
-        presence(&service, "rift://symbol/local/~/rust/other#missing")?,
-        insufficient()
-    );
-    Ok(())
-}
-
-#[test]
-fn a_non_local_rust_miss_beside_a_broken_package_stays_unavailable() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    rust_package_beside_a_broken_package(directory.path())?;
-    let service = build(directory.path())?;
-    assert_eq!(
-        presence(
-            &service,
-            "rift://symbol/cargo/beacon/~/rust/beacon/config#load_confg"
-        )?,
+        presence(&service, "rift://symbol/rust/other#missing")?,
         insufficient()
     );
     Ok(())
@@ -406,10 +348,7 @@ fn a_module_a_library_and_a_binary_share_keeps_its_library_identity() -> TestRes
     )?;
     let service = build(directory.path())?;
     assert!(matches!(
-        presence(
-            &service,
-            "rift://symbol/local/~/rust/beacon/config#load_config"
-        )?,
+        presence(&service, "rift://symbol/rust/beacon/config#load_config")?,
         SymbolPresence::Found(_)
     ));
     assert!(matches!(rust_miss(&service)?, SymbolPresence::Missing(_)));
@@ -445,7 +384,7 @@ fn a_rust_miss_beside_an_open_package_answers_missing() -> TestResult {
     let directory = tempfile::tempdir()?;
     rust_package_beside_an_open_package(directory.path())?;
     let service = build(directory.path())?;
-    let result = presence(&service, "rift://symbol/local/~/rust/beacon#main")?;
+    let result = presence(&service, "rift://symbol/rust/beacon#main")?;
     assert!(
         matches!(result, SymbolPresence::Missing(_)),
         "a miss in a closed package is definite: {result:?}"
@@ -460,7 +399,7 @@ fn a_rust_miss_inside_an_open_package_stays_unavailable() -> TestResult {
     rust_package_beside_an_open_package(directory.path())?;
     let service = build(directory.path())?;
     assert_eq!(
-        presence(&service, "rift://symbol/local/~/rust/other#missing")?,
+        presence(&service, "rift://symbol/rust/other#missing")?,
         insufficient()
     );
     Ok(())
@@ -480,7 +419,7 @@ fn an_unreached_file_under_no_package_with_an_open_walk_keeps_rust_misses_unavai
     )?;
     let service = build(directory.path())?;
     assert_eq!(
-        presence(&service, "rift://symbol/local/~/rust/beacon#main")?,
+        presence(&service, "rift://symbol/rust/beacon#main")?,
         insufficient()
     );
     Ok(())
@@ -523,8 +462,8 @@ fn a_rust_miss_in_a_library_name_two_packages_share_stays_unavailable() -> TestR
     let directory = tempfile::tempdir()?;
     rust_package_beside_unwalked_libraries(directory.path())?;
     let service = build(directory.path())?;
-    assert_insufficient(&service, "rift://symbol/local/~/rust/dup#present")?;
-    let result = presence(&service, "rift://symbol/local/~/rust/beacon#main")?;
+    assert_insufficient(&service, "rift://symbol/rust/dup#present")?;
+    let result = presence(&service, "rift://symbol/rust/beacon#main")?;
     assert!(
         matches!(result, SymbolPresence::Missing(_)),
         "a miss in a walked closed package is definite: {result:?}"
@@ -539,7 +478,7 @@ fn a_rust_miss_in_a_package_whose_library_root_is_absent_stays_unavailable() -> 
     let directory = tempfile::tempdir()?;
     rust_package_beside_unwalked_libraries(directory.path())?;
     let service = build(directory.path())?;
-    assert_insufficient(&service, "rift://symbol/local/~/rust/ghost#present")
+    assert_insufficient(&service, "rift://symbol/rust/ghost#present")
 }
 
 // Cargo infers a library from a root that exists on disk, captured or not. A gitignored
@@ -570,9 +509,9 @@ fn a_rust_miss_in_a_package_whose_inferred_library_root_is_ignored_stays_unavail
     write("binary/src/main.rs", "fn main() {}\n")?;
     write("binary/src/extra.rs", "pub fn extra() {}\n")?;
     let service = build(directory.path())?;
-    assert_insufficient(&service, "rift://symbol/local/~/rust/hidden/item#absent")?;
-    assert_insufficient(&service, "rift://symbol/local/~/rust/hidden#absent")?;
-    let result = presence(&service, "rift://symbol/local/~/rust/binary#absent")?;
+    assert_insufficient(&service, "rift://symbol/rust/hidden/item#absent")?;
+    assert_insufficient(&service, "rift://symbol/rust/hidden#absent")?;
+    let result = presence(&service, "rift://symbol/rust/binary#absent")?;
     assert!(
         matches!(result, SymbolPresence::Missing(_)),
         "a binary-only package stays closed: {result:?}"
@@ -1210,8 +1149,9 @@ fn engine_claims_compare_with_static_uses_at_one_call_site() -> TestResult {
         .owner
         .clone();
     let first = call.target.candidate.owner.clone();
-    let second =
-        rift_protocol::identity::SymbolFqdn::parse(&first.as_str().replace("#first", "#second"))?;
+    let second = rift_protocol::identity::SymbolAddress::parse(
+        &first.as_str().replace("#first", "#second"),
+    )?;
     let claim = |to| engine_call(&owner, to, &call.key);
     let mut rows = vec![claim(first.clone())?, claim(second)?];
     for kind in [EdgeKind::Reads, EdgeKind::Writes] {
@@ -1290,7 +1230,7 @@ fn assert_engine_claim_projections(
 
 fn assert_competing_engine_claims(
     candidate: &rift_provider::CandidateOccurrences,
-    first: &SymbolFqdn,
+    first: &SymbolAddress,
     key: &str,
 ) -> TestResult {
     use rift_protocol::read::{EdgeKind, EdgeProvider};
@@ -1436,7 +1376,7 @@ fn incoming_edges_keep_competing_claims_at_a_selected_use() -> TestResult {
     let call = &static_only.candidates[0].records[0];
     let owner = &call.owner.as_ref().ok_or("call owner")?.candidate.owner;
     let first = call.target.candidate.owner.as_str();
-    let second = SymbolFqdn::parse(&first.replace("#first", "#second"))?;
+    let second = SymbolAddress::parse(&first.replace("#first", "#second"))?;
     let claims = rift_index::ProviderClaims {
         rows: vec![engine_call(owner, second, &call.key)?],
         coverage: BTreeMap::from([(EdgeProvider::Engine, true)]),
@@ -1523,7 +1463,7 @@ fn assert_dispute_pages(
 /// the claim names. A static claim stays with the captured records.
 #[test]
 fn claim_records_bind_engine_claims_at_their_use() -> TestResult {
-    use rift_protocol::{identity::SymbolFqdn, read::EdgeProvider};
+    use rift_protocol::{identity::SymbolAddress, read::EdgeProvider};
     let directory = tempfile::tempdir()?;
     std::fs::write(
         directory.path().join("index.ts"),
@@ -1540,7 +1480,7 @@ fn claim_records_bind_engine_claims_at_their_use() -> TestResult {
         .ok_or("the captured call")?;
     let owner = &call.owner.as_ref().ok_or("call owner")?.candidate.owner;
     let first = call.target.candidate.owner.as_str();
-    let second = SymbolFqdn::parse(&first.replace("#first", "#second"))?;
+    let second = SymbolAddress::parse(&first.replace("#first", "#second"))?;
     let claim = engine_call(owner, second.clone(), &call.key)?;
     let mut captured = claim.clone();
     captured.provider = EdgeProvider::Static;
@@ -1566,23 +1506,21 @@ fn claim_records_bind_engine_claims_at_their_use() -> TestResult {
 
 /// A language engine call claim from `from` to `to` at the range `key` of `index.ts`.
 fn engine_call(
-    from: &SymbolFqdn,
-    to: SymbolFqdn,
+    from: &SymbolAddress,
+    to: SymbolAddress,
     key: &str,
 ) -> TestResult<rift_protocol::index::StoredEdge> {
     use rift_protocol::read::{
-        EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceUnitId,
-        SourceUnitSpan, TextRange,
+        EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceUnitSpan, TextRange,
     };
     let (start, end) = key.split_once('-').ok_or("range key")?;
-    let unit = rift_core::SourceUnitId::for_project(&rift_core::ProjectPath::new("index.ts")?)?;
     Ok(rift_protocol::index::StoredEdge {
         from: from.clone(),
         kind: ExactKind("calls".to_owned()),
         kinds: vec![EdgeKind::Calls],
         to,
         occurrence: Some(SourceUnitSpan {
-            unit: SourceUnitId(unit.to_string()),
+            unit: rift_protocol::identity::SourceAddress::local_file("index.ts")?,
             range: TextRange {
                 start: start.parse()?,
                 end: end.parse()?,
@@ -1912,8 +1850,8 @@ fn flow_evidence_walks_callers_and_engine_claims_both_ways() -> TestResult {
     let call = body.find("return 2").ok_or("extra body")?;
     let claims = rift_index::ProviderClaims {
         rows: vec![engine_call(
-            &SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#extra")?,
-            SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/index.ts#leaf")?,
+            &SymbolAddress::parse("rift://symbol/typescript/index#extra")?,
+            SymbolAddress::parse("rift://symbol/typescript/index#leaf")?,
             &format!("{call}-{}", call + 8),
         )?],
         coverage: std::collections::BTreeMap::new(),
@@ -1951,12 +1889,9 @@ fn assert_captured_release_revision(
     assert_eq!(
         release.target.revision.as_ref(),
         Some(&Revision::release(
-            &release
-                .target
-                .candidate
-                .owner
-                .namespace()
-                .with_registry(None)?,
+            &rift_protocol::identity::SymbolNamespace::Runtime {
+                runtime: "rust".to_owned()
+            },
             version
         )?)
     );
@@ -2021,19 +1956,19 @@ fn occurrence_records_bind_file_modules_and_release_targets() -> TestResult {
             )
         })
         .collect::<std::collections::BTreeSet<_>>();
-    let entry = "rift://symbol/local/~/typescript/@file/entry.ts";
-    let tools = "rift://symbol/local/~/typescript/@file/tools.ts";
+    let entry = "rift://symbol/typescript/entry";
+    let tools = "rift://symbol/typescript/tools";
     for expected in [
         ("imports", Some(entry), tools),
         (
             "aliases",
-            Some("rift://symbol/local/~/typescript/@file/entry.ts#tools"),
+            Some("rift://symbol/typescript/entry#tools"),
             tools,
         ),
         (
             "contains",
             Some(tools),
-            "rift://symbol/local/~/typescript/@file/tools.ts#value",
+            "rift://symbol/typescript/tools#value",
         ),
     ] {
         assert!(ends.contains(&expected), "{expected:?} in {ends:#?}");
@@ -2051,14 +1986,7 @@ fn occurrence_records_bind_file_modules_and_release_targets() -> TestResult {
     );
     let bare = records
         .iter()
-        .find(|record| {
-            record
-                .target
-                .candidate
-                .owner
-                .as_str()
-                .ends_with("@file/bare.ts")
-        })
+        .find(|record| record.target.candidate.owner.as_str().ends_with("/bare"))
         .ok_or_else(|| format!("an import of a module that owns no use in {ends:#?}"))?;
     assert_eq!(bare.kind.0, "imports");
     assert!(bare.target.source.is_none(), "the module has no member");
@@ -2076,7 +2004,7 @@ fn occurrence_records_bind_file_modules_and_release_targets() -> TestResult {
             .candidate
             .owner
             .as_str()
-            .starts_with("rift://symbol/stdlib/")
+            .starts_with("rift://symbol/rust/")
     );
     assert_captured_release_revision(&service, &records, release)?;
     Ok(())

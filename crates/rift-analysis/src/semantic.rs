@@ -60,7 +60,7 @@ pub struct PlacedFacts<'a> {
 pub struct WorkspaceSemantics {
     graph: NormalizedGraph,
     modules:
-        std::collections::BTreeMap<rift_core::SourceUnitId, rift_protocol::identity::SymbolFqdn>,
+        std::collections::BTreeMap<rift_core::SourceUnitId, rift_protocol::identity::SymbolAddress>,
     syntax_provider: ProviderId,
     static_resolution: StaticResolution,
     static_occurrence_order: Arc<crate::static_resolution::UsageOrder>,
@@ -81,6 +81,8 @@ pub struct StaticUsage<'a> {
     pub binding: &'a rift_core::DeclarationBinding,
     /// Byte range of the target token in the source.
     pub range: rift_syntax::ByteRange,
+    /// Identity key of the captured source.
+    pub digest: rift_core::FileDigest,
     /// Role the resolver established at the source token.
     pub role: rift_core::ReferenceRole,
     /// Target declaration address when it was established by the resolver.
@@ -124,9 +126,11 @@ pub struct StaticUse<'a> {
     /// `syntax` for a structural relation, `resolution` for a resolved reference.
     pub derivation: rift_protocol::read::EdgeDerivation,
     /// Owner the syntax names explicitly, before the enclosing declaration.
-    pub owner: Option<&'a rift_protocol::identity::SymbolFqdn>,
+    pub owner: Option<&'a rift_protocol::identity::SymbolAddress>,
     /// Established target, before selection by logical address.
     pub target: rift_provider::NormalizedTarget,
+    /// Publication owner established for an external target.
+    pub target_owner: Option<&'a rift_protocol::identity::SymbolNamespace>,
     /// Exact target contribution when established.
     pub target_source: Option<&'a rift_core::DeclarationBinding>,
     /// Selected package or runtime release.
@@ -202,7 +206,7 @@ pub struct BuiltSemantics {
 pub struct PreparedSemantics {
     publications: Arc<PublicationSet>,
     modules:
-        std::collections::BTreeMap<rift_core::SourceUnitId, rift_protocol::identity::SymbolFqdn>,
+        std::collections::BTreeMap<rift_core::SourceUnitId, rift_protocol::identity::SymbolAddress>,
     revision: u64,
     previous_static: Option<Arc<StaticReplay>>,
     previous_usages: Option<Arc<crate::static_resolution::UsageOrder>>,
@@ -308,7 +312,7 @@ impl PreparedSemantics {
     }
 }
 
-type ExternalTarget<'input> = dyn Fn(&rift_core::ContributionReference) -> Option<rift_protocol::identity::SymbolFqdn>
+type ExternalTarget<'input> = dyn Fn(&rift_core::ContributionReference) -> Option<rift_protocol::identity::SymbolAddress>
     + 'input;
 type StaticInputs<'call, 'source> = (
     &'call [StaticSource<'source>],
@@ -717,14 +721,14 @@ impl WorkspaceSemantics {
     pub(crate) fn unit_module(
         &self,
         unit: &rift_core::SourceUnitId,
-    ) -> Option<&rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<&rift_protocol::identity::SymbolAddress> {
         self.modules.get(unit)
     }
 
     pub(crate) fn use_owner<'a>(
         &'a self,
         used: &StaticUse<'a>,
-    ) -> Option<&'a rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<&'a rift_protocol::identity::SymbolAddress> {
         used.owner
             .or_else(|| self.definitions.enclosing_owner(used.source))
             .or_else(|| self.unit_module(used.source.unit()))
@@ -757,7 +761,7 @@ impl WorkspaceSemantics {
     /// Whether semantic resolution classified a syntactic local as a constant pattern.
     pub(crate) fn rust_pattern_local(
         &self,
-        identity: &rift_protocol::identity::SymbolFqdn,
+        identity: &rift_protocol::identity::SymbolAddress,
     ) -> bool {
         self.static_resolution
             .rust_pattern_locals
@@ -801,6 +805,7 @@ impl WorkspaceSemantics {
                         },
                         owner: row.edge_from.as_ref(),
                         target: row.target.clone(),
+                        target_owner: None,
                         target_source: row.target_binding.as_ref(),
                         target_revision: None,
                         file_module: rows.mode,
@@ -819,6 +824,7 @@ impl WorkspaceSemantics {
                     },
                     owner: row.edge_from.as_ref(),
                     target: rift_provider::NormalizedTarget::Symbol(row.target.clone()),
+                    target_owner: Some(&row.target_owner),
                     target_source: row.target_binding.as_ref(),
                     target_revision: row.target_revision.as_ref(),
                     file_module: FileModuleUse::None,
@@ -865,7 +871,7 @@ impl WorkspaceSemantics {
     /// Resolved occurrences for one canonical target in this captured publication.
     pub fn static_usages(
         &self,
-        target: &rift_protocol::identity::SymbolFqdn,
+        target: &rift_protocol::identity::SymbolAddress,
     ) -> impl Iterator<
         Item = (
             &rift_core::DeclarationBinding,
@@ -880,7 +886,7 @@ impl WorkspaceSemantics {
     /// Resolved physical usages, including each exact target coordinate the resolver selected.
     pub fn static_usage_evidence(
         &self,
-        target: &rift_protocol::identity::SymbolFqdn,
+        target: &rift_protocol::identity::SymbolAddress,
     ) -> impl Iterator<Item = StaticUsage<'_>> {
         let declared = self
             .static_occurrence_order
@@ -888,7 +894,7 @@ impl WorkspaceSemantics {
             .map(|occurrence| StaticUsage {
                 binding: &occurrence.binding,
                 range: occurrence.callee_range,
-
+                digest: occurrence.source_identity,
                 role: occurrence.role,
                 target_source: occurrence.target_binding.as_ref(),
                 target_revision: None,
@@ -907,7 +913,7 @@ impl WorkspaceSemantics {
                 StaticUsage {
                     binding: &occurrence.binding,
                     range: occurrence.callee_range,
-
+                    digest: occurrence.source_identity,
                     role: occurrence.role,
                     target_source: occurrence.target_binding.as_ref(),
                     target_revision: occurrence.target_revision.as_ref(),
@@ -1018,7 +1024,7 @@ impl WorkspaceSemantics {
     pub fn readable_identity_at(
         &self,
         position: usize,
-    ) -> Option<&rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<&rift_protocol::identity::SymbolAddress> {
         let identity = self.graph.record_state(position)?.1?;
         self.graph
             .record_assembles_facts(position)
@@ -1169,6 +1175,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "pub fn beacon() {}\n",
+                    identity: Some(rift_core::FileDigest::of("pub fn beacon() {}\n".as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -1188,6 +1195,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: &text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -1197,8 +1205,8 @@ mod tests {
     #[test]
     fn syntax_graph_assembles_existing_symbol_fqdn() {
         let document = document();
-        let identity = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolNamespace::Local,
+        let identity = crate::PackageAnalyzer::symbol_address(
+            &(rift_protocol::identity::SymbolNamespace::Local),
             document.language(),
             &rift_protocol::identity::SymbolPath::declaration(
                 vec!["fixture".to_owned()],
@@ -1206,8 +1214,8 @@ mod tests {
             ),
         )
         .expect("canonical fixture identity");
-        let identity =
-            rift_protocol::identity::SymbolFqdn::parse(identity.as_str()).expect("fixture symbol");
+        let identity = rift_protocol::identity::SymbolAddress::parse(identity.as_str())
+            .expect("fixture symbol");
         let placement = DocumentPlacement::project(&document)
             .expect("physical project placement")
             .with_identity_anchors(std::collections::BTreeMap::from([(
@@ -1231,7 +1239,7 @@ mod tests {
         assert_eq!(
             assembled
                 .identity()
-                .map(rift_protocol::identity::SymbolFqdn::as_str),
+                .map(rift_protocol::identity::SymbolAddress::as_str),
             Some(identity.as_str())
         );
         assert_eq!(assembled.index_revision().get(), 7);

@@ -4,10 +4,10 @@ use std::io::{self, Write};
 use std::sync::Arc;
 
 use rift_core::{
-    ContributionReference, DeclarationBinding, ProjectPath, ProviderId, ProviderSymbolId,
-    SourceRange, SourceUnitId,
+    ContributionReference, DeclarationBinding, FileDigest, ProjectPath, ProviderId,
+    ProviderSymbolId, SourceRange, SourceUnitId,
 };
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_provider::{NormalizedGraph, NormalizedTarget};
 use rift_syntax::{SYNTAX_PROVIDER_ID, ShippedLanguage};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -89,7 +89,7 @@ impl StaticReplay {
     ) -> Option<StaticReplayArtifact> {
         let source = self.sources.get(path)?.as_ref()?;
         let language = source.facts.upgrade()?;
-        let context = self.portable_context(language.shipped_language())?;
+        let context = self.portable_context(ShippedLanguage::of(language.language()))?;
         let entry = self
             .entries
             .get(path)?
@@ -136,12 +136,9 @@ impl StaticReplay {
                     let context = self.javascript.as_ref()?;
                     Some(Arc::new(StaticReplayContext {
                         language: ShippedLanguage::JavaScript,
-                        bytes: serde_json::to_vec(&(
-                            context.modules.witness(),
-                            &context.dependencies,
-                        ))
-                        .ok()?
-                        .into(),
+                        bytes: serde_json::to_vec(&(context.modules.witness(), &context.owners))
+                            .ok()?
+                            .into(),
                     }))
                 })
                 .clone(),
@@ -258,6 +255,8 @@ pub(super) fn restore(
             .targets
             .iter_mut()
             .all(|read| Arc::get_mut(read).is_some_and(|read| read.rebind(index)))
+        // The facts record the identity key of the source they were parsed from.
+        || *document.facts.source_identity()? != entry.primary.source_identity
         || entry.primary.analyzed_sources > 1
         || entry
             .primary
@@ -324,8 +323,8 @@ impl StoredTarget {
     }
 }
 
-fn restore_symbol(value: &str) -> Option<SymbolFqdn> {
-    SymbolFqdn::parse(value).ok()
+fn restore_symbol(value: &str) -> Option<SymbolAddress> {
+    SymbolAddress::parse(value).ok()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -433,11 +432,11 @@ pub(super) mod range {
 
 pub(in crate::static_resolution) mod symbol {
     use super::{
-        Deserialize, Deserializer, Serialize, Serializer, SymbolFqdn, invalid, restore_symbol,
+        Deserialize, Deserializer, Serialize, Serializer, SymbolAddress, invalid, restore_symbol,
     };
 
     pub(in crate::static_resolution) fn serialize<S: Serializer>(
-        value: &SymbolFqdn,
+        value: &SymbolAddress,
         s: S,
     ) -> Result<S::Ok, S::Error> {
         value.as_str().serialize(s)
@@ -445,27 +444,27 @@ pub(in crate::static_resolution) mod symbol {
 
     pub(in crate::static_resolution) fn deserialize<'de, D: Deserializer<'de>>(
         d: D,
-    ) -> Result<SymbolFqdn, D::Error> {
+    ) -> Result<SymbolAddress, D::Error> {
         restore_symbol(&String::deserialize(d)?).ok_or_else(invalid)
     }
 }
 
 pub(in crate::static_resolution) mod optional_symbol {
     use super::{
-        Deserialize, Deserializer, Serialize, Serializer, SymbolFqdn, invalid, restore_symbol,
+        Deserialize, Deserializer, Serialize, Serializer, SymbolAddress, invalid, restore_symbol,
     };
 
     #[expect(clippy::ref_option, reason = "Serde passes a reference to the field")]
     pub(in crate::static_resolution) fn serialize<S: Serializer>(
-        value: &Option<SymbolFqdn>,
+        value: &Option<SymbolAddress>,
         s: S,
     ) -> Result<S::Ok, S::Error> {
-        value.as_ref().map(SymbolFqdn::as_str).serialize(s)
+        value.as_ref().map(SymbolAddress::as_str).serialize(s)
     }
 
     pub(in crate::static_resolution) fn deserialize<'de, D: Deserializer<'de>>(
         d: D,
-    ) -> Result<Option<SymbolFqdn>, D::Error> {
+    ) -> Result<Option<SymbolAddress>, D::Error> {
         Option::<String>::deserialize(d)?
             .map(|value| restore_symbol(&value).ok_or_else(invalid))
             .transpose()
@@ -540,5 +539,23 @@ pub(super) mod graph_read {
                 Ok((target, binding))
             })
             .transpose()
+    }
+}
+
+pub(in crate::static_resolution) mod source_identity {
+    use super::{Deserialize, Deserializer, FileDigest, Serialize, Serializer};
+    const DIGEST_BYTES: usize = 32;
+
+    pub(in crate::static_resolution) fn serialize<S: Serializer>(
+        value: &FileDigest,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.as_bytes().serialize(s)
+    }
+
+    pub(in crate::static_resolution) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<FileDigest, D::Error> {
+        <[u8; DIGEST_BYTES]>::deserialize(d).map(FileDigest::from_bytes)
     }
 }

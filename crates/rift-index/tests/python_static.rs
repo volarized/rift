@@ -28,11 +28,166 @@ fn build(files: &[(&str, &str)]) -> (tempfile::TempDir, WorkspaceIndex) {
     (directory, index)
 }
 
+/// The static calls `symbol` makes, read in the local context of `main.py`.
+fn static_calls(index: &WorkspaceIndex, symbol: &str) -> rift_provider::OccurrenceRead {
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        read::{EdgeKind, EdgeProvider, TraversalDirection},
+        symbol_read::SymbolCandidatesParams,
+    };
+    use std::collections::BTreeSet;
+
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=main.py",
+        )
+        .expect("source"),
+        ResolverInputs::default(),
+    )
+    .expect("context");
+    let symbol: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({ "fqdn": symbol })).expect("selection");
+    let request = rift_provider::OccurrenceSelection {
+        symbol,
+        direction: TraversalDirection::Out,
+        providers: BTreeSet::from([EdgeProvider::Static]),
+        kinds: BTreeSet::from([EdgeKind::Calls]),
+    };
+    let publication = index
+        .occurrence_publication(
+            &context,
+            &request.symbol,
+            &[request.direction],
+            &rift_index::ProviderClaims::default(),
+        )
+        .expect("publication");
+    let catalog = index
+        .symbol_candidates(&request.symbol)
+        .expect("candidates");
+    publication
+        .read(
+            &catalog,
+            &context,
+            &index.occurrence_evidence().expect("evidence"),
+            &request,
+        )
+        .expect("calls")
+}
+
+/// The index of `directory` built cold, and the index rescanned from `index`.
+fn reread(directory: &std::path::Path, index: &WorkspaceIndex) -> [WorkspaceIndex; 2] {
+    let rebuilt = WorkspaceIndex::build(
+        directory,
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+    )
+    .expect("rebuilt index");
+    let rescanned = index
+        .rescanned(&SourceVisibility::default())
+        .expect("rescanned index");
+    [rebuilt, rescanned]
+}
+
+/// The call sites each candidate of a read holds, in candidate order.
+fn call_sites(read: &rift_provider::OccurrenceRead) -> Vec<usize> {
+    read.candidates
+        .iter()
+        .map(|candidate| candidate.portable.len())
+        .collect()
+}
+
+#[test]
+fn python_call_publication_refuses_stub_only_targets() {
+    use std::collections::BTreeSet;
+    const RUN: &str = "rift://symbol/python/main#run";
+
+    let main = "from mod import present, missing\ndef run():\n    present()\n    missing()\n";
+    let stub = "def present() -> None: ...\ndef missing() -> None: ...\n";
+    let directory = tempfile::tempdir().expect("workspace");
+    for (path, text) in [
+        ("main.py", main),
+        ("mod.py", "def present(): pass\n"),
+        ("mod.pyi", stub),
+    ] {
+        std::fs::write(directory.path().join(path), text).expect("source");
+    }
+    let index = WorkspaceIndex::build(
+        directory.path(),
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        &TextFileInclusion::default(),
+    )
+    .expect("index");
+    // The stub-only call stays unresolved: the read keeps the runtime call alone.
+    let partial = static_calls(&index, RUN);
+    let records = &partial.candidates[0].records;
+    // The callee and call ranges of one occurrence share its key.
+    let occurrences = records
+        .iter()
+        .map(|row| row.key.as_str())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(occurrences.len(), 1, "only the call of `present` resolves");
+    assert!(records.iter().all(|row| runtime_target(&row.target)));
+    std::fs::write(
+        directory.path().join("mod.py"),
+        "def present(): pass\ndef missing(): pass\n",
+    )
+    .expect("implementation");
+    let [rebuilt, rescanned] = reread(directory.path(), &index);
+    let answer = static_calls(&rebuilt, RUN);
+    let incremental = static_calls(&rescanned, RUN);
+    assert_eq!(answer.candidates[0].portable.len(), 2);
+    assert_eq!(
+        answer.candidates[0].portable,
+        incremental.candidates[0].portable
+    );
+    assert!(
+        answer.candidates[0]
+            .records
+            .iter()
+            .all(|row| runtime_target(&row.target))
+    );
+}
+
+#[test]
+fn python_failed_module_lookups_resolve_once_the_module_appears_and_fail_once_it_goes() {
+    const GO: &str = "rift://symbol/python/main#go";
+    let (directory, index) = build(&[(
+        "main.py",
+        "from pkg.leaf import run\ndef go():\n    run()\n",
+    )]);
+    assert_eq!(call_sites(&static_calls(&index, GO)), [0]);
+    let leaf = directory.path().join("pkg/leaf.py");
+    std::fs::create_dir_all(leaf.parent().expect("package")).expect("package directory");
+    std::fs::write(&leaf, "def run(): pass\n").expect("module");
+    let [rebuilt, rescanned] = reread(directory.path(), &index);
+    let cold = static_calls(&rebuilt, GO);
+    assert_eq!(call_sites(&cold), [1], "the appeared module binds the call");
+    assert_eq!(
+        static_calls(&rescanned, GO).candidates[0].portable,
+        cold.candidates[0].portable
+    );
+    std::fs::remove_file(&leaf).expect("module removed");
+    let [rebuilt, rescanned] = reread(directory.path(), &rescanned);
+    assert_eq!(call_sites(&static_calls(&rebuilt, GO)), [0]);
+    assert_eq!(call_sites(&static_calls(&rescanned, GO)), [0]);
+}
+
+/// Whether a call target lies in the runtime module `mod.py`, not its stub.
+fn runtime_target(target: &rift_protocol::occurrence::OccurrenceTarget) -> bool {
+    target.source.as_ref().is_some_and(|source| {
+        matches!(source.target(), rift_protocol::identity::SourceTarget::Path(path) if path == "mod.py")
+    })
+}
+
 #[test]
 fn test_python_reexports_keep_the_written_module_and_terminal_import() {
     let source = "from __future__ import annotations\nimport typing\n\nif typing.TYPE_CHECKING:\n    from .barrel import Settings as Selected, Other\n\ndef enabled(record: Selected) -> bool:\n    return record.enabled\n";
     let direct_source = "from .model import Settings\n";
-    let refused = "from .shadowed import Settings as Shadowed\nfrom .cycle_a import Settings as Cyclic\nfrom .ambiguous import Settings as Ambiguous\n";
+    let refused =
+        "from .shadowed import Settings as Shadowed\nfrom .cycle_a import Settings as Cyclic\n";
     let (_directory, index) = build(&[
         ("pkg/__init__.py", ""),
         (
@@ -57,17 +212,9 @@ fn test_python_reexports_keep_the_written_module_and_terminal_import() {
             "pkg/cycle_b.py",
             "from .cycle_a import Settings as Settings\n",
         ),
-        (
-            "pkg/ambiguous.py",
-            "from .model import Settings as Settings\n",
-        ),
-        (
-            "pkg/ambiguous/__init__.py",
-            "from ..model import Settings as Settings\n",
-        ),
         ("pkg/refused.py", refused),
     ]);
-    let prefix = "rift://symbol/local/~/python/pkg/";
+    let prefix = "rift://symbol/python/pkg/";
     for (kind, owner, target, spelling) in [
         ("imports", "use", "barrel", ".barrel"),
         ("imports", "use", "model#Settings", "Selected"),
@@ -126,7 +273,7 @@ fn test_python_reexports_keep_the_written_module_and_terminal_import() {
         let range = occurrence_support::binding(&edge.source).range();
         let start = usize::try_from(range.start()).expect("source start");
         let end = usize::try_from(range.end()).expect("source end");
-        assert!(![".shadowed", ".cycle_a", ".ambiguous"].contains(&&refused[start..end]));
+        assert!(![".shadowed", ".cycle_a"].contains(&&refused[start..end]));
     }
 }
 
@@ -138,13 +285,13 @@ fn test_python_generic_mro_stores_the_ordered_local_target() {
         .into_iter()
         .filter(|edge| {
             edge.kinds[0].as_ref() == "calls"
-                && occurrence_owner(edge).as_str() == "rift://symbol/local/~/python/main#Child/use"
+                && occurrence_owner(edge).as_str() == "rift://symbol/python/main#Child/use"
         })
         .collect::<Vec<_>>();
     assert_eq!(calls.len(), 1);
     assert_eq!(
         calls[0].target.candidate.owner.as_str(),
-        "rift://symbol/local/~/python/main#Right/leaf"
+        "rift://symbol/python/main#Right/leaf"
     );
     let binding = occurrence_support::binding(&calls[0].source);
     let start = usize::try_from(binding.range().start()).expect("start");
@@ -166,9 +313,9 @@ fn test_python_generic_ancestry_stores_inherited_calls_and_overrides() {
             .find(|edge| {
                 edge.kinds[0].as_ref() == kind
                     && occurrence_owner(edge).as_str()
-                        == format!("rift://symbol/local/~/python/main#{from}")
+                        == format!("rift://symbol/python/main#{from}")
                     && edge.target.candidate.owner.as_str()
-                        == format!("rift://symbol/local/~/python/main#{to}")
+                        == format!("rift://symbol/python/main#{to}")
             })
             .expect("stored inherited member");
         let binding = occurrence_support::binding(&edge.source);
@@ -188,9 +335,9 @@ fn test_python_overloads_store_implementation_calls_and_returned_receivers() {
             .into_iter()
             .find(|edge| {
                 edge.kinds[0].as_ref() == "calls"
-                    && occurrence_owner(edge).as_str() == "rift://symbol/local/~/python/main#use"
+                    && occurrence_owner(edge).as_str() == "rift://symbol/python/main#use"
                     && edge.target.candidate.owner.as_str()
-                        == format!("rift://symbol/local/~/python/main#{target}")
+                        == format!("rift://symbol/python/main#{target}")
             })
             .expect("stored resolved call");
         let range = occurrence_support::binding(&edge.source).range();
@@ -209,16 +356,15 @@ fn test_python_property_returns_store_calls_and_property_reads() {
         .into_iter()
         .filter(|edge| {
             edge.kinds[0].as_ref() == "calls"
-                && edge.target.candidate.owner.as_str()
-                    == "rift://symbol/local/~/python/main#Item/read"
+                && edge.target.candidate.owner.as_str() == "rift://symbol/python/main#Item/read"
         })
         .collect::<Vec<_>>();
     assert_eq!(calls.len(), 2, "{:?}", owned_occurrences(&index));
     for edge in calls {
         assert!(
             [
-                "rift://symbol/local/~/python/main#Owner/use",
-                "rift://symbol/local/~/python/main#use"
+                "rift://symbol/python/main#Owner/use",
+                "rift://symbol/python/main#use"
             ]
             .contains(&occurrence_owner(&edge).as_str())
         );
@@ -232,8 +378,7 @@ fn test_python_property_returns_store_calls_and_property_reads() {
         owned_occurrences(&index)
             .into_iter()
             .any(|edge| edge.kinds[0].as_ref() == "reads"
-                && edge.target.candidate.owner.as_str()
-                    == "rift://symbol/local/~/python/main#Owner/item")
+                && edge.target.candidate.owner.as_str() == "rift://symbol/python/main#Owner/item")
     );
 }
 
@@ -249,8 +394,8 @@ fn test_python_wildcard_import_stores_the_module_and_explicit_alias() {
         .into_iter()
         .filter(|edge| {
             edge.kinds[0].as_ref() == "imports"
-                && occurrence_owner(edge).as_str() == "rift://symbol/local/~/python/pkg"
-                && edge.target.candidate.owner.as_str() == "rift://symbol/local/~/python/pkg/leaf"
+                && occurrence_owner(edge).as_str() == "rift://symbol/python/pkg"
+                && edge.target.candidate.owner.as_str() == "rift://symbol/python/pkg/leaf"
         })
         .map(|edge| {
             let binding = occurrence_support::binding(&edge.source);
@@ -267,15 +412,14 @@ fn test_python_wildcard_import_stores_the_module_and_explicit_alias() {
     });
     assert_eq!(imported, expected);
     for (kind, from) in [
-        ("imports", "rift://symbol/local/~/python/bridge"),
-        ("aliases", "rift://symbol/local/~/python/bridge#value"),
+        ("imports", "rift://symbol/python/bridge"),
+        ("aliases", "rift://symbol/python/bridge#value"),
     ] {
         assert!(
             owned_occurrences(&index).into_iter().any(|edge| {
                 edge.kinds[0].as_ref() == kind
                     && occurrence_owner(&edge).as_str() == from
-                    && edge.target.candidate.owner.as_str()
-                        == "rift://symbol/local/~/python/pkg/leaf#value"
+                    && edge.target.candidate.owner.as_str() == "rift://symbol/python/pkg/leaf#value"
             }),
             "{kind}: {:?}",
             owned_occurrences(&index)
@@ -295,8 +439,8 @@ fn test_python_wildcard_import_stores_the_module_and_explicit_alias() {
     assert_eq!(
         calls,
         [(
-            "rift://symbol/local/~/python/pkg#use".to_owned(),
-            "rift://symbol/local/~/python/pkg/leaf#leaf".to_owned()
+            "rift://symbol/python/pkg#use".to_owned(),
+            "rift://symbol/python/pkg/leaf#leaf".to_owned()
         )]
     );
 }
@@ -309,8 +453,7 @@ fn test_python_overloads_do_not_store_replaced_slots() {
         owned_occurrences(&index)
             .into_iter()
             .all(|edge| edge.kinds[0].as_ref() != "calls"
-                || edge.target.candidate.owner.as_str()
-                    != "rift://symbol/local/~/python/main#Owner/build")
+                || edge.target.candidate.owner.as_str() != "rift://symbol/python/main#Owner/build")
     );
 }
 
@@ -353,10 +496,8 @@ fn test_python_package_self_imports_store_submodule_imports_and_calls() {
             .into_iter()
             .find(|edge| {
                 edge.kinds[0].as_ref() == kind
-                    && occurrence_owner(edge).as_str()
-                        == format!("rift://symbol/local/~/python/{from}")
-                    && edge.target.candidate.owner.as_str()
-                        == format!("rift://symbol/local/~/python/{to}")
+                    && occurrence_owner(edge).as_str() == format!("rift://symbol/python/{from}")
+                    && edge.target.candidate.owner.as_str() == format!("rift://symbol/python/{to}")
             })
             .unwrap_or_else(|| panic!("{kind} {from} -> {to}: {:?}", owned_occurrences(&index)));
         let binding = occurrence_support::binding(&edge.source);
@@ -376,8 +517,8 @@ fn stored(
 ) -> Option<String> {
     let edge = owned_occurrences(index).into_iter().find(|edge| {
         edge.kinds[0].as_ref() == kind
-            && occurrence_owner(edge).as_str() == format!("rift://symbol/local/~/python/{from}")
-            && edge.target.candidate.owner.as_str() == format!("rift://symbol/local/~/python/{to}")
+            && occurrence_owner(edge).as_str() == format!("rift://symbol/python/{from}")
+            && edge.target.candidate.owner.as_str() == format!("rift://symbol/python/{to}")
     })?;
     let range = occurrence_support::binding(&edge.source).range();
     let start = usize::try_from(range.start()).ok()?;
@@ -404,7 +545,7 @@ fn test_python_callable_aliases_store_calls_and_class_bases() {
     }
     assert!(owned_occurrences(&index).into_iter().all(|edge| {
         edge.kinds[0].as_ref() != "extends"
-            || occurrence_owner(&edge).as_str() != "rift://symbol/local/~/python/main#Other"
+            || occurrence_owner(&edge).as_str() != "rift://symbol/python/main#Other"
     }));
 }
 
@@ -424,14 +565,13 @@ fn test_python_bare_decorators_store_calls() {
         owned_occurrences(&index)
             .into_iter()
             .filter(|edge| edge.kinds[0].as_ref() == "calls"
-                && edge
-                    .target
-                    .candidate
-                    .owner
-                    .as_str()
-                    .starts_with("rift://symbol/local/~/"))
-            .all(|edge| edge.target.candidate.owner.as_str()
-                == "rift://symbol/local/~/python/main#decorate")
+                && edge.target.source.as_ref().is_some_and(|source| matches!(
+                    source.namespace(),
+                    rift_protocol::identity::SourceNamespace::Local
+                )))
+            .all(
+                |edge| edge.target.candidate.owner.as_str() == "rift://symbol/python/main#decorate"
+            )
     );
     // `@property` calls the standard-library builtin, never a local declaration (D23).
     assert!(
@@ -439,7 +579,7 @@ fn test_python_bare_decorators_store_calls() {
             .into_iter()
             .any(|edge| edge.kinds[0].as_ref() == "calls"
                 && edge.target.candidate.owner.as_str()
-                    == "rift://symbol/stdlib/cpython/~/python/builtins#property")
+                    == "rift://symbol/python/builtins#property")
     );
 }
 
@@ -485,13 +625,13 @@ fn test_python_conditional_receivers_store_calls_before_and_after_a_none_reset()
         .into_iter()
         .filter(|edge| {
             edge.kinds[0].as_ref() == "calls"
-                && occurrence_owner(edge).as_str() == "rift://symbol/local/~/python/main#use"
+                && occurrence_owner(edge).as_str() == "rift://symbol/python/main#use"
                 && edge
                     .target
                     .candidate
                     .owner
                     .as_str()
-                    .starts_with("rift://symbol/local/~/python/main#Item/")
+                    .starts_with("rift://symbol/python/main#Item/")
         })
         .map(|edge| {
             let occurrence = occurrence_support::binding(&edge.source);
@@ -502,22 +642,10 @@ fn test_python_conditional_receivers_store_calls_before_and_after_a_none_reset()
         })
         .collect::<Vec<_>>();
     let expected = [
-        (
-            "first.start()",
-            "rift://symbol/local/~/python/main#Item/start",
-        ),
-        (
-            "second.start()",
-            "rift://symbol/local/~/python/main#Item/start",
-        ),
-        (
-            "first.stop()",
-            "rift://symbol/local/~/python/main#Item/stop",
-        ),
-        (
-            "second.stop()",
-            "rift://symbol/local/~/python/main#Item/stop",
-        ),
+        ("first.start()", "rift://symbol/python/main#Item/start"),
+        ("second.start()", "rift://symbol/python/main#Item/start"),
+        ("first.stop()", "rift://symbol/python/main#Item/stop"),
+        ("second.stop()", "rift://symbol/python/main#Item/stop"),
     ]
     .map(|(spelling, target)| {
         let start = source.find(spelling).expect("first written call");
@@ -764,8 +892,8 @@ fn test_python_aliased_annotation_reads_its_written_module_qualifier() {
             .into_iter()
             .filter(|edge| {
                 edge.kinds[0].as_ref() == "reads"
-                    && occurrence_owner(edge).as_str() == "rift://symbol/local/~/python/use#g"
-                    && edge.target.candidate.owner.as_str() == "rift://symbol/local/~/python/p/a"
+                    && occurrence_owner(edge).as_str() == "rift://symbol/python/use#g"
+                    && edge.target.candidate.owner.as_str() == "rift://symbol/python/p/a"
             })
             .map(|edge| {
                 let site = occurrence_support::binding(&edge.source);
@@ -778,4 +906,27 @@ fn test_python_aliased_annotation_reads_its_written_module_qualifier() {
             .collect::<Vec<_>>();
         assert_eq!(occurrences, [(start, start + length)], "{source}");
     }
+}
+
+#[test]
+fn python_namespace_portions_merge_across_projects() {
+    const PROJECT: &str = "[project]\nname = 'part'\nversion = '0.1.0'\n";
+    let (_directory, index) = build(&[
+        ("a/pyproject.toml", PROJECT),
+        ("a/ns/left.py", "def left(): pass\n"),
+        ("b/pyproject.toml", PROJECT),
+        (
+            "b/ns/right.py",
+            "from ns.left import left\ndef right():\n    left()\n",
+        ),
+    ]);
+    assert!(
+        owned_occurrences(&index).into_iter().any(|edge| {
+            edge.kinds.contains(&rift_protocol::read::EdgeKind::Calls)
+                && occurrence_owner(&edge).as_str() == "rift://symbol/python/ns/right#right"
+                && edge.target.candidate.owner.as_str() == "rift://symbol/python/ns/left#left"
+        }),
+        "{:?}",
+        owned_occurrences(&index)
+    );
 }

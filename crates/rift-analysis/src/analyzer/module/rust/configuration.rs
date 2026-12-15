@@ -173,12 +173,28 @@ impl Manifest {
             })
             .map(|(name, _)| name.clone())
             .collect::<BTreeSet<_>>();
-        for name in optional {
+        for name in &optional {
             let explicit = format!("dep:{name}");
             if features.values().flatten().any(|value| *value == explicit) {
                 continue;
             }
-            features.entry(name).or_insert_with(|| vec![explicit]);
+            features
+                .entry(name.clone())
+                .or_insert_with(|| vec![explicit]);
+        }
+        // A dependency feature enables an optional dependency's feature; `name?/feature`
+        // does not enable the dependency.
+        let declared = features.keys().cloned().collect::<BTreeSet<_>>();
+        for dependencies in features.values_mut() {
+            let enabled = dependencies
+                .iter()
+                .filter_map(|value| value.split_once('/'))
+                .filter(|(name, feature)| {
+                    !feature.is_empty() && optional.contains(*name) && declared.contains(*name)
+                })
+                .map(|(name, _)| name.to_owned())
+                .collect::<Vec<_>>();
+            dependencies.extend(enabled);
         }
         features
     }
@@ -624,6 +640,21 @@ pub(super) fn split<'tokens, 'source>(
 mod tests {
     use super::{Configuration, Features};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn dependency_feature_enables_only_its_optional_dependency_feature() {
+        let manifest: super::Manifest = toml::from_str(
+            "[package]\nname='fixture'\nversion='0.1.0'\n\
+             [dependencies]\nrenamed={package='other',version='1',optional=true}\n\
+             weak={version='1',optional=true}\nrequired='1'\n\
+             [features]\ndefault=['renamed/inner','weak?/inner','required/inner']\nrequired=[]\n",
+        )
+        .expect("manifest");
+        let features = Features::new(manifest.declared_features());
+        assert_eq!(features.contains("\"renamed\""), Some(true));
+        assert_eq!(features.contains("\"weak\""), Some(false));
+        assert_eq!(features.contains("\"required\""), Some(false));
+    }
 
     #[test]
     fn test_rust_captured_configuration_stays_with_its_manifest() {

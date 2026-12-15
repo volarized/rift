@@ -165,7 +165,7 @@ async fn a_source_the_release_does_not_hold_reports_unavailable() {
 #[tokio::test]
 async fn unavailable_source_results_refuse_unknown_fields_and_reasons() {
     for value in [
-        json!({"outcome":"unavailable","reason":"no_results_found","uri":UNIT}),
+        json!({"outcome":"unavailable","reason":"exact_release","uri":UNIT}),
         json!({"outcome":"unavailable","reason":"unknown"}),
     ] {
         let error = source_answer(value, &source_request())

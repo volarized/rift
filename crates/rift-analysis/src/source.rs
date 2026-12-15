@@ -122,10 +122,20 @@ impl IndexedFile {
         &self.source
     }
 
-    /// Returns the digest of the bytes this file was indexed from.
+    /// Returns the identity key of the bytes this file was indexed from.
     #[must_use]
     pub const fn digest(&self) -> FileDigest {
         self.digest
+    }
+
+    /// Returns the file's source under its identity key, as its syntax facts were parsed.
+    #[must_use]
+    pub fn syntax_source(&self) -> rift_syntax::SyntaxSource<'_> {
+        rift_syntax::SyntaxSource {
+            path: &self.path,
+            text: &self.source,
+            identity: Some(self.digest),
+        }
     }
 
     /// Returns the digest of the captured source bytes and executable bit.
@@ -237,7 +247,9 @@ pub(crate) mod tests {
         path: &'a ProjectPath,
         text: &'a str,
     ) -> crate::PackageSource<'a> {
-        crate::PackageSource::new(path, text).with_capture_identity(capture_identity(text, text))
+        crate::PackageSource::new(path, text)
+            .with_identity(rift_core::FileDigest::of(text.as_bytes()))
+            .with_capture_identity(capture_identity(text, text))
     }
 
     #[test]
@@ -250,6 +262,7 @@ pub(crate) mod tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
+                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -287,6 +300,7 @@ pub(crate) mod tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
+                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )

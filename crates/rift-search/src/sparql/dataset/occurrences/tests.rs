@@ -5,7 +5,7 @@ use rift_protocol::identity::{SourceAddress, SymbolAddress};
 use rift_protocol::occurrence::{
     OccurrenceCandidate, OccurrenceOwner, OccurrenceTarget, StoredOccurrence,
 };
-use rift_protocol::read::{EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, SymbolFqdn};
+use rift_protocol::read::{EdgeDerivation, EdgeKind, EdgeProvider, ExactKind};
 use rift_protocol::symbol_read::{SymbolBinding, SymbolUnavailableReason};
 
 use crate::sparql::{
@@ -22,7 +22,7 @@ const DECODE: (&str, &str) = ("codec#decode", "src/codec/Codec.java");
 const ENCODE: (&str, &str) = ("codec#encode", "src/codec/Codec.java");
 
 fn iri(name: &str) -> String {
-    format!("rift://symbol/local/~/java/com/acme/{name}")
+    format!("rift://symbol/java/com/acme/{name}")
 }
 
 fn source(path: &str, start: u64) -> SourceAddress {
@@ -37,7 +37,7 @@ fn source(path: &str, start: u64) -> SourceAddress {
 fn candidate(name: &str, module: &str) -> OccurrenceCandidate {
     let facts = BTreeMap::from([("module".to_owned(), module.to_owned())]);
     OccurrenceCandidate {
-        owner: SymbolFqdn::parse(&iri(name)).expect("symbol"),
+        owner: SymbolAddress::parse(&iri(name)).expect("symbol"),
         binding: SymbolBinding::new(facts).expect("resolver facts"),
         provider: "syntax".to_owned(),
         member: format!("{module}:{name}"),

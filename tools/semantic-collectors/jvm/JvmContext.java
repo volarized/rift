@@ -8,17 +8,29 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
-final class GradleContext {
-    private static final int BYTES_MAX = 8 << 20;
+final class JvmContext {
     private static final Pattern VERSION = Pattern.compile("[0-9]+(?:\\.[0-9]+)?");
     private static final String IDENTIFIER = "[\\p{L}_][\\p{L}\\p{Nd}_]*";
     private static final Pattern OPT_IN = Pattern.compile(IDENTIFIER + "(?:\\." + IDENTIFIER + ")*");
-    private static final Scope DEFAULT = new Scope(List.of(), List.of(), KotlinLanguageSettings.DEFAULT);
+    private static final Scope DEFAULT = new Scope(List.of(), List.of(), List.of(), KotlinLanguageSettings.DEFAULT);
 
-    record Scope(List<String> support, List<Path> classpath, KotlinLanguageSettings kotlin) {}
+    record Scope(List<String> support, List<Path> classpath, List<Artifact> artifacts, KotlinLanguageSettings kotlin) {}
+    record Coordinate(String group, String name, String version, String extension, String classifier) {
+        Coordinate {
+            for (String value : List.of(group, name, version, extension, classifier)) {
+                if (value.chars().anyMatch(Character::isISOControl)) {
+                    throw new IllegalArgumentException("invalid artifact coordinate");
+                }
+            }
+            if (group.isEmpty() || name.isEmpty() || version.isEmpty() || extension.isEmpty()) {
+                throw new IllegalArgumentException("incomplete artifact coordinate");
+            }
+        }
+    }
+    record Artifact(String binary, List<String> sources, Coordinate coordinate) {}
     private record Report(List<Compilation> compilations) {}
     private record Compilation(String task, List<String> selected, List<String> support,
-        List<String> classpath, KotlinOptions kotlin) {}
+        List<String> classpath, List<Artifact> artifacts, KotlinOptions kotlin) {}
     private record KotlinOptions(List<String> optIns, String languageVersion, String apiVersion,
         String jvmTarget, List<String> friendPaths) {
         KotlinLanguageSettings settings() {
@@ -37,39 +49,51 @@ final class GradleContext {
     private final Map<String, Scope> scopes;
     private final boolean supplied;
 
-    private GradleContext(Map<String, Scope> scopes, boolean supplied) {
+    private JvmContext(Map<String, Scope> scopes, boolean supplied) {
         this.scopes = Map.copyOf(scopes);
         this.supplied = supplied;
     }
 
-    static GradleContext read(Path path) throws IOException {
+    static JvmContext read(Path path) throws IOException {
         if (path == null) {
-            return new GradleContext(Map.of(), false);
+            return new JvmContext(Map.of(), false);
         }
         Report report;
         try (var input = Files.newInputStream(path)) {
-            byte[] bytes = input.readNBytes(BYTES_MAX + 1);
-            if (bytes.length > BYTES_MAX) {
-                throw new IOException("Gradle context exceeds its byte bound");
-            }
+            byte[] bytes = input.readAllBytes();
+
             String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
             report = CollectorProtocol.JSON.fromJson(text, Report.class);
         }
         var scopes = new HashMap<String, Scope>();
         for (Compilation compilation : report.compilations()) {
+            if (compilation.artifacts() == null) {
+                throw new IOException("invalid JVM artifact selection");
+            }
+            var binaries = new java.util.HashSet<Path>();
+            var classpath = paths(compilation.classpath());
+            var classpathEntries = new java.util.HashSet<Path>();
+            for (Path entry : classpath) classpathEntries.add(entry.toRealPath());
+            for (var artifact : compilation.artifacts()) {
+                Path binary = Path.of(artifact.binary()).toRealPath();
+                if (!binaries.add(binary) ||
+                    !classpathEntries.contains(binary)) {
+                    throw new IOException("artifact does not belong to one selected classpath entry");
+                }
+            }
             var kotlin = compilation.kotlin() == null ? KotlinLanguageSettings.DEFAULT : compilation.kotlin().settings();
-            var scope = new Scope(List.copyOf(compilation.support()), paths(compilation.classpath()), kotlin);
+            var scope = new Scope(List.copyOf(compilation.support()), classpath, List.copyOf(compilation.artifacts()), kotlin);
             for (String unit : compilation.selected()) {
                 if (scopes.putIfAbsent(unit, scope) != null) {
-                    throw new IOException("ambiguous Gradle compilation for " + unit + " in " + compilation.task());
+                    throw new IOException("ambiguous JVM compilation for " + unit + " in " + compilation.task());
                 }
             }
         }
-        return new GradleContext(scopes, true);
+        return new JvmContext(scopes, true);
     }
 
     private static List<Path> paths(List<String> paths) {
-        return paths.stream().map(Path::of).toList();
+        return paths.stream().map(Path::of).map(path -> path.toAbsolutePath().normalize()).toList();
     }
 
     Scope scope(String unit) throws IOException {
@@ -78,7 +102,7 @@ final class GradleContext {
         }
         Scope scope = scopes.get(unit);
         if (scope == null) {
-            throw new IOException("no Gradle compilation for " + unit);
+            throw new IOException("no JVM compilation for " + unit);
         }
         return scope;
     }

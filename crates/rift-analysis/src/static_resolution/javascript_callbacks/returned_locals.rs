@@ -8,8 +8,7 @@ use rift_core::ReferenceRole;
 use rift_protocol::read::EdgeKind;
 use rift_provider::NormalizedTarget;
 use rift_syntax::{
-    ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee, SyntaxElement,
-    SyntaxSource, registry,
+    ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee, SyntaxElement, registry,
 };
 
 use super::super::javascript::js_binding;
@@ -38,10 +37,7 @@ impl SourceTree {
         let document =
             registry::provider_for_extension(&rift_syntax::EcmaScriptExtension::Js.as_str()[1..])?
                 .analyze(
-                    SyntaxSource {
-                        path: file.document.path,
-                        text: file.document.source,
-                    },
+                    file.document.syntax_source(),
                     file.document.facts.syntax_limits()?,
                 )
                 .ok()?;

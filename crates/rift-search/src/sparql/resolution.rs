@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use oxrdf::dataset::CanonicalizationAlgorithm;
 use oxrdf::{Graph, GraphName, NamedNode, Triple};
 use rift_protocol::occurrence::OccurrenceCandidate;
-use rift_protocol::read::SymbolFqdn;
+use rift_protocol::read::SymbolAddress;
 use rift_protocol::symbol_read::SymbolUnavailableReason;
 use spargebra::Query;
 
@@ -20,7 +20,7 @@ use super::query::GraphQuery;
 
 type Row = Vec<Option<GraphTerm>>;
 /// The candidate kept per shared IRI; `None` where the resolver facts admit none.
-type Picks<'a> = BTreeMap<&'a SymbolFqdn, Option<&'a OccurrenceCandidate>>;
+type Picks<'a> = BTreeMap<&'a SymbolAddress, Option<&'a OccurrenceCandidate>>;
 
 /// Every viable resolution of one dataset, and the graphs each evaluates over.
 pub(super) struct Resolutions<'a> {
@@ -38,7 +38,7 @@ impl<'a> Resolutions<'a> {
         choices: &'a BTreeMap<BTreeSet<OccurrenceCandidate>, NamedNode>,
         resolutions_max: usize,
     ) -> Result<Self, SymbolUnavailableReason> {
-        let mut shared = BTreeMap::<&SymbolFqdn, BTreeSet<&OccurrenceCandidate>>::new();
+        let mut shared = BTreeMap::<&SymbolAddress, BTreeSet<&OccurrenceCandidate>>::new();
         for candidate in choices.keys().flatten() {
             shared
                 .entry(&candidate.owner)
@@ -201,7 +201,7 @@ impl<'a> Resolutions<'a> {
                 .iter()
                 .filter_map(|(symbol, pick)| Some((*symbol, (*pick)?)))
         };
-        let named = |symbol: &SymbolFqdn| {
+        let named = |symbol: &SymbolAddress| {
             row.iter()
                 .any(|term| matches!(term, Some(GraphTerm::Iri(iri)) if iri == symbol.as_str()))
         };

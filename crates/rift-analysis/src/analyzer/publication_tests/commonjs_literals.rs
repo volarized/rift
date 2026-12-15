@@ -111,7 +111,7 @@ fn assert_constructor_export(caller: &str, owner: &str, calls: bool, reads: bool
             found(EdgeKind::Reads, "library.Bus")
                 && publication.declarations.iter().any(|row| {
                     row.symbol.as_str().ends_with(target)
-                        && row.unit.as_str().ends_with("/literal.js")
+                        && row.unit.as_str().ends_with("literal.js")
                         && row.source_complete
                         && row.source == "class Bus {}"
                 }),
@@ -144,7 +144,7 @@ fn direct_literal_of_a_file_no_entry_names_keeps_its_path_module() {
 
 fn occurrence(edge: &StoredEdge, source: &str, written: &str) -> bool {
     edge.occurrence.as_ref().is_some_and(|occurrence| {
-        occurrence.unit.as_str().ends_with("/index.js")
+        occurrence.unit.as_str().ends_with("index.js")
             && source.get(offset_in(occurrence.range.start)..offset_in(occurrence.range.end))
                 == Some(written)
     })

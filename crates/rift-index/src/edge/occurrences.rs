@@ -7,7 +7,7 @@ use rift_analysis::EnclosingDefinitions;
 use rift_core::{ContributionReference, DeclarationBinding, ProviderId, SourceUnitId};
 use rift_protocol::{
     context::LocalContext,
-    identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolFqdn},
+    identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolAddress},
     index::StoredEdge,
     occurrence::{OccurrenceCandidate, OccurrenceOwner, OccurrenceTarget, StoredOccurrence},
     read::{EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, TextRange, TraversalDirection},
@@ -63,14 +63,14 @@ impl crate::WorkspaceIndex {
         let revision = provider.revision().get();
         let mut languages = BTreeMap::new();
         for file in self.files() {
-            let language = file.syntax().language();
-            if produces_calls(language) {
-                languages.insert(language.identity_segment(), &language.name);
+            let language = Self::occurrence_language(file.syntax().language());
+            if produces_calls(&language) {
+                languages.insert(language.identity_segment(), language.name);
             }
         }
         let mut records = Vec::new();
         for language in languages.into_values() {
-            let members = self.record_members(language, context)?;
+            let members = self.record_members(&language, context)?;
             let mut repeats = BTreeMap::new();
             for row in self.static_uses() {
                 let mut found = members.static_use(&row, context)?;
@@ -115,13 +115,14 @@ impl crate::WorkspaceIndex {
             let local = row
                 .occurrence
                 .as_ref()
-                .and_then(span_coordinate)
+                .and_then(|span| span_coordinate(span, context))
                 .is_some_and(|(unit, ..)| project_unit(&unit));
             if row.provider == EdgeProvider::Static || !local {
                 records.push(Vec::new());
                 continue;
             }
-            let language = &row.from.language().name;
+            let language = Self::occurrence_language(&row.from.language());
+            let language = &language.name;
             if !languages.contains_key(language) {
                 languages.insert(language.clone(), self.record_members(language, context)?);
             }
@@ -245,7 +246,7 @@ pub(crate) struct OccurrenceMembers {
     coordinates: Vec<Coordinate>,
     members: BTreeMap<Coordinate, Vec<usize>>,
     scopes: Owners,
-    by_owner: BTreeMap<SymbolFqdn, Vec<usize>>,
+    by_owner: BTreeMap<SymbolAddress, Vec<usize>>,
     by_reference: BTreeMap<ContributionReference, Vec<usize>>,
     locals: BTreeMap<Coordinate, Coordinate>,
 }
@@ -267,7 +268,10 @@ pub(crate) struct Use {
     targets: Vec<(usize, Option<SourceAddress>)>,
     /// The package, runtime or file module symbol reached when the snapshot holds no member
     /// of it.
-    unresolved: Option<SymbolFqdn>,
+    unresolved: Option<(
+        SymbolAddress,
+        Option<rift_protocol::identity::SymbolAddressNamespace>,
+    )>,
     revision: Option<rift_protocol::revision::Revision>,
 }
 
@@ -303,7 +307,7 @@ impl OccurrenceMembers {
             }
         }
         let mut members = BTreeMap::<Coordinate, Vec<usize>>::new();
-        let mut by_owner = BTreeMap::<SymbolFqdn, Vec<usize>>::new();
+        let mut by_owner = BTreeMap::<SymbolAddress, Vec<usize>>::new();
         let mut by_reference = BTreeMap::<ContributionReference, Vec<usize>>::new();
         for (position, contribution) in contributions.iter().enumerate() {
             members
@@ -406,7 +410,7 @@ impl OccurrenceMembers {
     }
 
     /// Positions of the contributions whose candidate owner is `fqdn`.
-    pub(crate) fn owned_by(&self, fqdn: &SymbolFqdn) -> &[usize] {
+    pub(crate) fn owned_by(&self, fqdn: &SymbolAddress) -> &[usize] {
         self.by_owner.get(fqdn).map_or(&[], Vec::as_slice)
     }
 
@@ -422,7 +426,7 @@ impl OccurrenceMembers {
     /// Positions of the owner a relation names: the ones enclosing `at` when any do, else its
     /// contributions in the unit of `at`, else all of them. A Rust module file names its module,
     /// whose contribution is the `mod` declaration in the parent file.
-    fn named(&self, owner: &SymbolFqdn, (unit, start, end): &Coordinate) -> Vec<usize> {
+    fn named(&self, owner: &SymbolAddress, (unit, start, end): &Coordinate) -> Vec<usize> {
         let named = self.owned_by(owner);
         let local = named
             .iter()
@@ -477,7 +481,13 @@ impl OccurrenceMembers {
             provider: EdgeProvider::Static,
             owners,
             revision: row.target_revision.cloned(),
-            unresolved: unresolved(&row.target, &targets),
+            unresolved: unresolved(
+                &row.target,
+                &targets,
+                row.target_owner
+                    .map(rift_protocol::identity::SymbolNamespace::address_namespace)
+                    .as_ref(),
+            ),
             targets,
         })
     }
@@ -518,7 +528,7 @@ impl OccurrenceMembers {
                 .cloned()
                 .unwrap_or_default(),
             revision: None,
-            unresolved: unresolved(edge.target(), &targets),
+            unresolved: unresolved(edge.target(), &targets, None),
             targets,
         }))
     }
@@ -531,16 +541,38 @@ impl OccurrenceMembers {
         row: &StoredEdge,
         context: &LocalContext,
     ) -> Result<Option<Use>, SymbolUnavailableReason> {
-        let Some(unit) = row.occurrence.as_ref().and_then(span_coordinate) else {
+        let Some(unit) = row
+            .occurrence
+            .as_ref()
+            .and_then(|span| span_coordinate(span, context))
+        else {
             return Ok(None);
         };
         let mut owners = self.named(&row.from, &unit);
         if owners.is_empty() {
             owners = self.owning(&unit).to_vec();
         }
-        let target = row.target_source.as_ref().and_then(span_coordinate);
-        let named = NormalizedTarget::Symbol(row.to.clone());
-        let targets = self.normalized_targets(&named, target.as_ref(), context)?;
+        let target = row
+            .target_source
+            .as_ref()
+            .and_then(|span| span_coordinate(span, context));
+        let target_owner = row
+            .target_revision
+            .as_ref()
+            .and_then(rift_protocol::revision::Revision::owner)
+            .or_else(|| {
+                row.target_source.as_ref().and_then(|span| {
+                    SourceUnitId::parse(span.unit.as_str())
+                        .ok()?
+                        .source_owner()
+                        .cloned()
+                })
+            });
+        let targets = self.normalized_targets(
+            &NormalizedTarget::Symbol(row.to.clone()),
+            target.as_ref(),
+            context,
+        )?;
         Ok(Some(Use {
             source: local_source(&unit, context)?,
             key: format!("{}-{}", unit.1, unit.2),
@@ -554,7 +586,11 @@ impl OccurrenceMembers {
             provider: row.provider,
             owners,
             revision: row.target_revision.clone(),
-            unresolved: unresolved(&named, &targets),
+            unresolved: unresolved(
+                &NormalizedTarget::Symbol(row.to.clone()),
+                &targets,
+                target_owner.as_ref(),
+            ),
             targets,
         }))
     }
@@ -661,8 +697,11 @@ impl OccurrenceMembers {
         });
         // The snapshot selects no release publication and holds no file of the module, so
         // the target names no source.
-        let unresolved = found.unresolved.as_ref().map(|symbol| {
-            let candidate = if symbol.namespace().is_local() {
+        let unresolved = found.unresolved.as_ref().map(|(symbol, owner)| {
+            let candidate = if owner
+                .as_ref()
+                .is_none_or(rift_protocol::identity::SymbolNamespace::is_local)
+            {
                 OccurrenceCandidate::from(&crate::workspace::module_identity(symbol).ok()?)
             } else {
                 rift_provider::release_candidate(symbol).ok()?
@@ -670,7 +709,7 @@ impl OccurrenceMembers {
             Some(OccurrenceTarget {
                 revision: found.revision.clone(),
                 candidate,
-                symbol: rift_analysis::PackageAnalyzer::owner_address(symbol).ok()?,
+                symbol: symbol.clone(),
                 source: None,
                 scope: None,
             })
@@ -762,19 +801,23 @@ impl Publication<'_> {
 fn unresolved(
     target: &NormalizedTarget,
     targets: &[(usize, Option<SourceAddress>)],
-) -> Option<SymbolFqdn> {
-    use rift_protocol::identity::SymbolNamespace;
+    owner: Option<&rift_protocol::identity::SymbolAddressNamespace>,
+) -> Option<(
+    SymbolAddress,
+    Option<rift_protocol::identity::SymbolAddressNamespace>,
+)> {
     let NormalizedTarget::Symbol(symbol) = target else {
         return None;
     };
-    let release = matches!(
-        symbol.namespace(),
-        SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
-    );
-    let module = symbol.namespace().is_local()
-        && symbol.path().declarations().is_empty()
-        && rift_analysis::PackageAnalyzer::has_public_address(symbol);
-    (targets.is_empty() && (release || module)).then(|| symbol.clone())
+    let release = owner.is_some_and(|owner| {
+        matches!(
+            owner,
+            rift_protocol::identity::SymbolNamespace::Package { .. }
+                | rift_protocol::identity::SymbolNamespace::Runtime { .. }
+        )
+    });
+    let module = !release && symbol.path().declarations().is_empty();
+    (targets.is_empty() && (release || module)).then(|| (symbol.clone(), owner.cloned()))
 }
 
 fn membership(member: &CandidateContribution) -> Membership {
@@ -797,9 +840,13 @@ fn number_use(
 }
 
 /// The coordinate of a span in a workspace unit, absent for another source.
-fn span_coordinate(span: &rift_protocol::read::SourceUnitSpan) -> Option<Coordinate> {
-    let unit = span.unit.0.parse::<SourceUnitId>().ok()?;
-    Some((unit, span.range.start, span.range.end))
+fn span_coordinate(
+    span: &rift_protocol::read::SourceUnitSpan,
+    context: &LocalContext,
+) -> Option<Coordinate> {
+    context.accept_source(&span.unit).ok()?;
+    let source = span.unit.with_range(span.range.clone()).ok()?;
+    local_coordinate(&source).ok().flatten()
 }
 
 fn coordinate(binding: &DeclarationBinding) -> Coordinate {

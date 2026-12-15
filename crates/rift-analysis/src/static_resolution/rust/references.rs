@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_syntax::{
     ByteRange, RustKeyword, RustStdName, RustSymbolKind, StaticBindingKind, StaticCall,
@@ -39,7 +39,7 @@ pub(super) enum ReceiverOwner<'source> {
 #[derive(Default)]
 struct ImportQualifierSites {
     seen: BTreeSet<ByteRange>,
-    sources: BTreeMap<rift_syntax::ScopeRange, Option<SymbolFqdn>>,
+    sources: BTreeMap<rift_syntax::ScopeRange, Option<SymbolAddress>>,
 }
 
 impl<'source> Index<'source> {
@@ -817,7 +817,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         range: ByteRange,
         work: &mut Work,
-    ) -> Option<rift_protocol::identity::SymbolFqdn> {
+    ) -> Option<rift_protocol::identity::SymbolAddress> {
         let imported = file
             .facts
             .rust_uses()

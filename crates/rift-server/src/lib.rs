@@ -41,7 +41,7 @@ pub use read::{
     CandidateEdgeProjection, CapturedEdge, CapturedEdges, DependencyContextState,
     InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, ReadService, ReadServiceBuild,
     RetainedViewLimits, SourceStateSelection, SymbolPresence, accept_page, accepted_limit,
-    accepted_max_results, page_candidate_edges, selected_source_syntax, wire_digest,
+    accepted_max_results, page_candidate_edges, wire_digest,
 };
 pub use recommendations::{
     LspRecommendation, LspRecommendationBatch, LspRecommendationInputs, LspRecommendationStatus,

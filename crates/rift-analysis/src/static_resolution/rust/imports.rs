@@ -146,7 +146,7 @@ impl Imports {
     ) -> Option<()> {
         for file in files
             .values()
-            .filter(|file| file.document.facts.shipped_language() == Some(ShippedLanguage::Rust))
+            .filter(|file| file.language == Some(ShippedLanguage::Rust))
         {
             for imported in file.facts.rust_uses() {
                 work.charge();
@@ -250,7 +250,7 @@ impl Imports {
         let mut declarations = BTreeMap::new();
         for file in files
             .values()
-            .filter(|file| file.document.facts.shipped_language() == Some(ShippedLanguage::Rust))
+            .filter(|file| file.language == Some(ShippedLanguage::Rust))
         {
             for (ordinal, symbol) in file.document.facts.symbols().iter().enumerate() {
                 work.charge();
@@ -269,7 +269,7 @@ impl Imports {
                     continue;
                 }
                 let identity = rift_core::declaration_address(
-                    "rust",
+                    ShippedLanguage::Rust.name(),
                     file.document.placement.identity_path(),
                     &symbol.qualified_name,
                     0,
@@ -282,7 +282,7 @@ impl Imports {
         }
         for file in files
             .values()
-            .filter(|file| file.document.facts.shipped_language() == Some(ShippedLanguage::Rust))
+            .filter(|file| file.language == Some(ShippedLanguage::Rust))
         {
             for alias in file.document.placement.aliases() {
                 work.charge();
@@ -291,7 +291,7 @@ impl Imports {
                 else {
                     continue;
                 };
-                let path = rift_protocol::identity::SymbolFqdn::parse(alias.identity.as_str())
+                let path = rift_protocol::identity::SymbolAddress::parse(alias.identity.as_str())
                     .ok()?
                     .qualified_path()
                     .clone();

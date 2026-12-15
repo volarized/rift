@@ -2658,7 +2658,7 @@ pub(crate) fn analyze_included(
         // Leaving out a body does not make the original source complete.
         recovered || tree.root_node().has_error(),
     )
-    .with_source_witness(source.text)
+    .with_source_witness(source)
     .with_variance_errors_only(variance_errors_only)
     .with_export_bindings(export_bindings)
     .with_static_facts(static_facts)

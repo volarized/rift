@@ -8,7 +8,7 @@ use rift_core::{
     ContributionReference, DeclarationBinding, ProviderSymbolId, SourceRange, SourceRevision,
     SourceUnitId, SymbolResolution, TreeRevision,
 };
-use rift_protocol::{identity::SymbolFqdn, retained_arc_material};
+use rift_protocol::{identity::SymbolAddress, retained_arc_material};
 
 use super::{NormalizedGraph, NormalizedTarget, admitted};
 use crate::{PublicationSet, SourceBindings};
@@ -36,7 +36,7 @@ struct Observation {
     symbol: ProviderSymbolId,
     range: SourceRange,
     state: SymbolResolution,
-    identity: Option<SymbolFqdn>,
+    identity: Option<SymbolAddress>,
 }
 
 impl PartialEq for SyntaxUnitKey {

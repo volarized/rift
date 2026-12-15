@@ -421,6 +421,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text,
+                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
                 },
                 SyntaxLimits::default(),
             )
@@ -955,6 +956,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text: "let x = 1;",
+                    identity: Some(rift_core::FileDigest::of("let x = 1;".as_bytes())),
                 },
                 SyntaxLimits::new(3, 10, 10).expect("positive limits"),
             )
@@ -969,6 +971,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text: "let x = 1;",
+                    identity: Some(rift_core::FileDigest::of("let x = 1;".as_bytes())),
                 },
                 SyntaxLimits::new(100, 1, 10).expect("positive limits"),
             )
@@ -983,6 +986,9 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text: "function f() { if (x) { y(); } }",
+                    identity: Some(rift_core::FileDigest::of(
+                        "function f() { if (x) { y(); } }".as_bytes(),
+                    )),
                 },
                 SyntaxLimits::new(100, 50, 1).expect("positive limits"),
             )
@@ -1103,8 +1109,8 @@ mod tests {
         let changed = analyze(&source.replace("return 2", "return 3"));
         assert_eq!(changed.symbols().len(), document.symbols().len());
         assert_ne!(
-            changed.facts().source_digest(),
-            document.facts().source_digest()
+            changed.facts().source_identity(),
+            document.facts().source_identity()
         );
     }
 

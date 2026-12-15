@@ -2,7 +2,7 @@
 
 use super::{
     BTreeMap, BTreeSet, ByteRange, FileScopes, LiteralOwners, Scope, ScopedIdentityAnchors,
-    SelectedFile, StaticBindingKind, StaticBodyMember, StaticCallee, SymbolFqdn, SyntaxSymbol,
+    SelectedFile, StaticBindingKind, StaticBodyMember, StaticCallee, SymbolAddress, SyntaxSymbol,
     local_group_identity, ordinary_private_property, private_variable_declaration,
 };
 use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind};
@@ -13,7 +13,7 @@ impl<'source> FileScopes<'source> {
         &self,
         file: &SelectedFile<'source>,
         repeated: &BTreeSet<&str>,
-        anchors: &BTreeMap<String, SymbolFqdn>,
+        anchors: &BTreeMap<String, SymbolAddress>,
         placed: &mut ScopedIdentityAnchors,
     ) {
         let Some(facts) = file.syntax.static_facts().filter(|_| {

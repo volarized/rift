@@ -37,10 +37,10 @@ fn rust_members_inherit_workspace_dependencies_by_their_library_name() {
     );
     let targets = external_targets(&result);
     assert!(
-        targets.contains("rift://symbol/cargo/serde_json/~/rust/serde_json#to_string"),
+        targets.contains("rift://symbol/rust/serde_json#to_string"),
         "{targets:?}"
     );
-    assert!(targets.contains("rift://symbol/cargo/real-name/~/rust/real_name#open"));
+    assert!(targets.contains("rift://symbol/rust/real_name#open"));
     // A path dependency selects no registry package.
     assert!(!targets.iter().any(|target| target.contains("local")));
 }
@@ -54,7 +54,7 @@ fn rust_two_segment_runtime_calls_name_the_crate_root_declaration() {
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
     );
     assert!(
-        external_targets(&result).contains("rift://symbol/stdlib/rust/~/rust/test#black_box"),
+        external_targets(&result).contains("rift://symbol/rust/test#black_box"),
         "{:?}",
         external_targets(&result)
     );
@@ -75,7 +75,7 @@ fn python_requirements_with_extras_name_their_distribution() {
     );
     let targets = external_targets(&result);
     assert!(
-        targets.contains("rift://symbol/pypi/httpx/~/python/httpx#get"),
+        targets.contains("rift://symbol/python/httpx#get"),
         "{targets:?}"
     );
     // A direct reference names no registry distribution.
@@ -89,8 +89,8 @@ fn typescript_bare_node_module_names_select_the_node_runtime() {
     let result = resolution("typescript", &[("src/app.ts", source)], &[]);
     let targets = external_targets(&result);
     assert!(
-        targets.contains("rift://symbol/stdlib/node/~/javascript/fs#readFileSync"),
+        targets.contains("rift://symbol/javascript/fs#readFileSync"),
         "{targets:?}"
     );
-    assert!(targets.contains("rift://symbol/stdlib/node/~/javascript/path/posix#join"));
+    assert!(targets.contains("rift://symbol/javascript/path/posix#join"));
 }

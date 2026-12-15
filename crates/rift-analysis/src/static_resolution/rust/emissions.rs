@@ -89,7 +89,7 @@ impl Saved {
             .logical_identity_for_symbol(target.symbol)
             .expect("same syntax, placement, and previously admitted symbol");
         if self.path_start == u16::MAX {
-            return rift_protocol::identity::SymbolFqdn::parse(identity.as_str())
+            return rift_protocol::identity::SymbolAddress::parse(identity.as_str())
                 .expect("previously checked identity")
                 .qualified_path()
                 .clone();
@@ -235,7 +235,8 @@ impl<'source> Namespaces<'source> {
                 let Some(id) = file.document.placement.logical_identity_for_symbol(symbol) else {
                     continue;
                 };
-                let Ok(identity) = rift_protocol::identity::SymbolFqdn::parse(id.as_str()) else {
+                let Ok(identity) = rift_protocol::identity::SymbolAddress::parse(id.as_str())
+                else {
                     continue;
                 };
                 let path = identity.qualified_path().clone();
@@ -431,32 +432,26 @@ mod tests {
             )
             .path_start
         };
-        let raw = "rift://symbol/local/~/rust/fixture/Thing/method";
+        let raw = "rift://symbol/rust/fixture/Thing/method";
         assert_eq!(
             &raw[usize::from(start(raw, &["fixture", "Thing", "method"]))..],
             "fixture/Thing/method"
         );
-        let raw = "rift://symbol/local/~/rust/fixture#Thing/method";
+        let raw = "rift://symbol/rust/fixture#Thing/method";
         assert_eq!(
             &raw[usize::from(start(raw, &["fixture", "Thing", "method"]))..],
             "fixture#Thing/method"
         );
         assert_eq!(
-            start(
-                "rift://symbol/local/~/rust/fixture/a%2Fb",
-                &["fixture", "a/b"]
-            ),
+            start("rift://symbol/rust/fixture/a%2Fb", &["fixture", "a/b"]),
             u16::MAX
         );
         assert_eq!(
-            start(
-                "rift://symbol/local/~/rust/fixture/a/b",
-                &["fixture", "a/b"]
-            ),
+            start("rift://symbol/rust/fixture/a/b", &["fixture", "a/b"]),
             u16::MAX
         );
         assert_eq!(
-            start("rift://symbol/local/~/rust/fixture/%25", &["fixture", "%"]),
+            start("rift://symbol/rust/fixture/%25", &["fixture", "%"]),
             u16::MAX
         );
     }

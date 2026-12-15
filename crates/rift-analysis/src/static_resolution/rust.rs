@@ -21,7 +21,7 @@ use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
     ByteRange, RustKeyword, RustSymbolKind, StaticBindingKind, StaticCall, StaticCallLookup,
@@ -66,7 +66,7 @@ pub(super) enum ExternCallee<'source> {
 #[derive(Default)]
 pub(super) struct Namespaces<'source> {
     files: BTreeMap<&'source str, FileModulePaths<'source>>,
-    shared_files: BTreeMap<(&'source str, &'source SymbolFqdn), FileModulePaths<'source>>,
+    shared_files: BTreeMap<(&'source str, &'source SymbolAddress), FileModulePaths<'source>>,
     /// The file scopes where type aliases declare their right-hand types.
     source_files: super::replay::Files<'source>,
     values: BTreeMap<Vec<String>, Option<Target<'source>>>,
@@ -350,9 +350,10 @@ impl<'source> Namespaces<'source> {
                     }
                 );
                 let mut emissions = Emissions::default();
-                for file in files.values().filter(|file| {
-                    file.document.facts.shipped_language() == Some(ShippedLanguage::Rust)
-                }) {
+                for file in files
+                    .values()
+                    .filter(|file| file.language == Some(ShippedLanguage::Rust))
+                {
                     if alternatives.contains(file.document.path.as_str()) {
                         continue;
                     }
@@ -513,9 +514,10 @@ impl<'source> Namespaces<'source> {
         files: &BTreeMap<&'source str, File<'source>>,
         work: &mut Work,
     ) -> Option<()> {
-        for (&path, file) in files.iter().filter(|(_, file)| {
-            file.document.facts.shipped_language() == Some(ShippedLanguage::Rust)
-        }) {
+        for (&path, file) in files
+            .iter()
+            .filter(|(_, file)| file.language == Some(ShippedLanguage::Rust))
+        {
             let deref_traits = deref::trait_headers(file, work)?;
             for implementation in file.facts.inherent_impls() {
                 work.charge();
@@ -592,9 +594,10 @@ impl<'source> Namespaces<'source> {
         files: &BTreeMap<&'source str, File<'source>>,
         work: &mut Work,
     ) -> Option<()> {
-        for (&path, file) in files.iter().filter(|(_, file)| {
-            file.document.facts.shipped_language() == Some(ShippedLanguage::Rust)
-        }) {
+        for (&path, file) in files
+            .iter()
+            .filter(|(_, file)| file.language == Some(ShippedLanguage::Rust))
+        {
             for &(name, bound) in file.facts.declared_types() {
                 if file
                     .target_at(name)
@@ -1991,7 +1994,7 @@ fn unadmitted_alternatives<'source>(
     let mut declared = Vec::new();
     for (&path, file) in files
         .iter()
-        .filter(|(_, file)| file.document.facts.shipped_language() == Some(ShippedLanguage::Rust))
+        .filter(|(_, file)| file.language == Some(ShippedLanguage::Rust))
     {
         for symbol in file.document.facts.symbols() {
             work.charge();
@@ -2069,7 +2072,7 @@ fn unadmitted_chain_modules<'source>(
     let mut declared = BTreeSet::<Vec<String>>::new();
     for (&path, file) in files
         .iter()
-        .filter(|(_, file)| file.document.facts.shipped_language() == Some(ShippedLanguage::Rust))
+        .filter(|(_, file)| file.language == Some(ShippedLanguage::Rust))
     {
         let base = file.document.placement.module_path();
         if !base.is_empty() {

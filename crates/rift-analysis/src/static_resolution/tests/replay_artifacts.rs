@@ -89,24 +89,24 @@ fn dependency_and_assigned_member_rows_restore_after_restart() {
             .external
             .iter()
             .any(|occurrence| occurrence.target.as_str()
-                == "rift://symbol/npm/zod/~/typescript/zod#z/string"),
+                == "rift://symbol/typescript/zod#z/string"),
         "{:?}",
         initial.external
     );
     assert_eq!(restored_rows(&artifacts), SOURCES.len());
 
-    // A stored dependency target that is no symbol FQDN refuses only its own row.
+    // A stored dependency target that is no symbol address refuses only its own row.
     let main = ProjectPath::new("main.ts").expect("fixture path");
     let text = String::from_utf8(artifacts[&main].bytes.to_vec()).expect("textual row");
-    assert!(text.contains("rift://symbol/npm/zod/~/typescript/zod#z/string"));
+    assert!(text.contains("rift://symbol/typescript/zod#z/string"));
     let mut damaged = artifacts.clone();
     damaged.insert(
         main.clone(),
         crate::StaticReplayArtifact {
             bytes: Arc::from(
                 text.replace(
-                    "rift://symbol/npm/zod/~/typescript/zod#z/string",
-                    "rift://symbol/npm/zod/~/typescript/zod#",
+                    "rift://symbol/typescript/zod#z/string",
+                    "rift://symbol/typescript/zod#%",
                 )
                 .into_bytes(),
             ),
@@ -129,7 +129,9 @@ fn stored_source_keys_require_the_current_placement_and_binding_admission() {
     for member in ["placement", "package_binding_admission"] {
         let mut row = original.clone();
         match member {
-            "placement" => row["source"][member][2] = "rift://source/project/other.ts".into(),
+            "placement" => {
+                row["source"][member][2] = "rift://source?namespace=local&path=other.ts".into();
+            }
             _ => row["source"][member]
                 .as_array_mut()
                 .expect("admissions")

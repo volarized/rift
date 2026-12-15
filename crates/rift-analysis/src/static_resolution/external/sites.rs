@@ -1,7 +1,7 @@
 //! Records the sites resolution against the selected sources left without a target.
 
 use rift_core::ReferenceRole;
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::EdgeKind;
 use rift_syntax::ShippedLanguage;
 use rift_syntax::{
@@ -71,7 +71,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let language = file.document.facts.shipped_language();
+        let language = file.language;
         let occurrence = (language != Some(ShippedLanguage::Rust)
             && reference.role != ReferenceRole::Type)
             .then(|| self.external_type(file, reference.target, work))
@@ -234,7 +234,7 @@ impl<'source> Index<'source> {
         let Some(text) = file.text(reference.target) else {
             return false;
         };
-        let rust = file.document.facts.shipped_language() == Some(ShippedLanguage::Rust);
+        let rust = file.language == Some(ShippedLanguage::Rust);
         if rust && text.contains(['.', ':']) {
             return true;
         }
@@ -298,7 +298,7 @@ impl<'source> Index<'source> {
         range: ByteRange,
         callee_range: ByteRange,
         role: ReferenceRole,
-        target: SymbolFqdn,
+        target: super::ExternalTarget,
         work: &mut Work,
     ) -> Option<ExternalOccurrence> {
         let mut occurrence = Self::external_site(file, range, callee_range, role, target)?;
@@ -314,32 +314,15 @@ impl<'source> Index<'source> {
         range: ByteRange,
         role: ReferenceRole,
         work: &mut Work,
-    ) -> Option<SymbolFqdn> {
-        match (file.document.facts.shipped_language(), role) {
-            (
-                Some(
-                    ShippedLanguage::JavaScript
-                    | ShippedLanguage::TypeScript
-                    | ShippedLanguage::TypeScriptTsx,
-                ),
-                ReferenceRole::Call,
-            ) => self.javascript_call_from(file, range, work),
-            (
-                Some(
-                    ShippedLanguage::JavaScript
-                    | ShippedLanguage::TypeScript
-                    | ShippedLanguage::TypeScriptTsx,
-                ),
-                ReferenceRole::Import,
-            ) => self.javascript_module_from(file, range, work),
-            (
-                Some(
-                    ShippedLanguage::JavaScript
-                    | ShippedLanguage::TypeScript
-                    | ShippedLanguage::TypeScriptTsx,
-                ),
-                _,
-            ) => self
+    ) -> Option<SymbolAddress> {
+        match (file.language, role) {
+            (Some(language), ReferenceRole::Call) if language.is_ecmascript() => {
+                self.javascript_call_from(file, range, work)
+            }
+            (Some(language), ReferenceRole::Import) if language.is_ecmascript() => {
+                self.javascript_module_from(file, range, work)
+            }
+            (Some(language), _) if language.is_ecmascript() => self
                 .javascript_assignment_reference_from(file, range, role, work)
                 .or_else(|| self.javascript_module_from(file, range, work)),
             (Some(ShippedLanguage::Python), ReferenceRole::Call) => {

@@ -105,10 +105,10 @@ fn drop_local_examples_in(value: &mut serde_json::Value) {
 }
 
 /// Whether `example` names what only a project index answers: a project path, a symbol whose
-/// owner is neither a package nor a runtime, a `@file` module, a revision other than a release,
+/// owner is neither a package nor a runtime, a revision other than a release,
 /// or a project source unit.
 fn names_a_project(example: &serde_json::Value) -> bool {
-    use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+    use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
     use rift_protocol::revision::{Revision, RevisionPoint};
 
     if has_path_field(example) {
@@ -118,21 +118,18 @@ fn names_a_project(example: &serde_json::Value) -> bool {
     example_addresses(example, &mut addresses);
     addresses.iter().any(|address| {
         if address.starts_with("rift://symbol/") {
-            if rift_protocol::identity::SymbolAddress::parse(address).is_ok() {
-                return false;
-            }
-            address.contains("/@file/")
-                || !SymbolFqdn::parse(address).is_ok_and(|identity| {
-                    matches!(
-                        identity.namespace(),
-                        SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
-                    )
-                })
+            SymbolAddress::parse(address).is_err()
+                || example
+                    .get("context")
+                    .and_then(|value| serde_json::from_value::<SymbolNamespace>(value.clone()).ok())
+                    .is_none_or(|context| context.is_local())
         } else if address.starts_with("rift://revision/") {
             !Revision::parse(address)
                 .is_ok_and(|revision| matches!(revision.point(), RevisionPoint::Release(..)))
         } else {
-            address.starts_with("rift://source/project/")
+            rift_protocol::identity::SourceAddress::parse(address).is_ok_and(|source| {
+                source.namespace() == rift_protocol::identity::SourceNamespace::Local
+            })
         }
     })
 }

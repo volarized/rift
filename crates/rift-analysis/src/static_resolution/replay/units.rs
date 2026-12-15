@@ -267,6 +267,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: "export function leaf() {}",
+                    identity: None,
                 },
                 SyntaxLimits::default(),
             )

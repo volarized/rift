@@ -3,9 +3,9 @@
 use std::collections::BTreeSet;
 
 use rift_error::RiftError;
-use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
+use rift_protocol::identity::SourceAddress;
 use rift_protocol::occurrence::{OccurrenceCandidate, StoredOccurrence};
-use rift_protocol::read::{Edge, Extensions, SourceUnitId, SourceUnitSpan};
+use rift_protocol::read::{Edge, Extensions, SourceUnitSpan};
 
 use super::{GraphDatasetBuilder, SymbolRelation};
 use crate::sparql::EdgeReification;
@@ -78,15 +78,10 @@ pub fn occurrence_edge(record: &StoredOccurrence) -> Option<Edge> {
     })
 }
 
-/// The project unit and byte range `source` selects; `None` for an address without a range
-/// or outside the project's files.
+/// The source unit and byte range selected by `source`.
 fn span(source: &SourceAddress) -> Option<SourceUnitSpan> {
-    let (SourceNamespace::Local, SourceTarget::Path(path)) = (source.namespace(), source.target())
-    else {
-        return None;
-    };
     Some(SourceUnitSpan {
-        unit: SourceUnitId::project(path),
+        unit: source.without_range(),
         range: source.range()?.clone(),
     })
 }

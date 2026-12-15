@@ -2,7 +2,7 @@
 
 use crate::EnclosingDefinitions;
 use rift_core::{DeclarationBinding, SourceUnitId};
-use rift_protocol::identity::{SymbolFqdn, SymbolPath};
+use rift_protocol::identity::{SymbolAddress, SymbolPath};
 use rift_provider::NormalizedGraph;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -20,11 +20,11 @@ use std::sync::Arc;
 pub(crate) struct UnitDefinitions {
     publication: std::sync::Weak<rift_provider::PublicationSet>,
     pub(crate) spans: DefinitionSpans,
-    pub(crate) edge_modules: BTreeMap<SourceUnitId, SymbolFqdn>,
+    pub(crate) edge_modules: BTreeMap<SourceUnitId, SymbolAddress>,
 }
 
 #[derive(Debug)]
-pub(crate) struct DefinitionSpans(BTreeMap<SourceUnitId, Arc<EnclosingDefinitions<SymbolFqdn>>>);
+pub(crate) struct DefinitionSpans(BTreeMap<SourceUnitId, Arc<EnclosingDefinitions<SymbolAddress>>>);
 
 /// Admitted syntax rows for each physical unit and the previous checked definition spans.
 #[derive(Debug, Default)]
@@ -50,9 +50,9 @@ impl UnitDefinitions {
         positions: impl IntoIterator<Item = usize>,
         units: Option<&BTreeSet<SourceUnitId>>,
     ) -> Self {
-        let mut by_unit: BTreeMap<SourceUnitId, Vec<(u64, u64, SymbolFqdn)>> = BTreeMap::new();
-        let mut namespaces = BTreeMap::<SourceUnitId, (SymbolFqdn, usize)>::new();
-        let mut declared_edge_modules = BTreeMap::<SourceUnitId, SymbolFqdn>::new();
+        let mut by_unit: BTreeMap<SourceUnitId, Vec<(u64, u64, SymbolAddress)>> = BTreeMap::new();
+        let mut namespaces = BTreeMap::<SourceUnitId, (SymbolAddress, usize)>::new();
+        let mut declared_edge_modules = BTreeMap::<SourceUnitId, SymbolAddress>::new();
         let rust = rift_syntax::ShippedLanguage::Rust.language();
         let python = rift_syntax::ShippedLanguage::Python.language();
         // A Rust source module shares its record with the `mod` item of its parent file,
@@ -205,7 +205,10 @@ impl UnitDefinitions {
         )
     }
 
-    pub(crate) fn enclosing_owner(&self, occurrence: &DeclarationBinding) -> Option<&SymbolFqdn> {
+    pub(crate) fn enclosing_owner(
+        &self,
+        occurrence: &DeclarationBinding,
+    ) -> Option<&SymbolAddress> {
         let range = occurrence.range();
         self.spans
             .0
@@ -224,8 +227,12 @@ impl UnitDefinitions {
 }
 
 /// Number of leading namespace components the unit's declarations share.
-pub(crate) fn shared_namespace_len(first: &SymbolFqdn, next: &SymbolFqdn, limit: usize) -> usize {
-    if first.namespace() != next.namespace() || first.language() != next.language() {
+pub(crate) fn shared_namespace_len(
+    first: &SymbolAddress,
+    next: &SymbolAddress,
+    limit: usize,
+) -> usize {
+    if first.language() != next.language() {
         return 0;
     }
     let first = first.path();
@@ -256,7 +263,7 @@ mod tests {
         ProviderSymbolId, SourceApplicability, SourceKind, SourceLocation, SourcePath, SourceRange,
         SourceResolverId, SourceRevision, SourceUnitId, TreeRevision,
     };
-    use rift_protocol::identity::SymbolFqdn;
+    use rift_protocol::identity::SymbolAddress;
     use rift_provider::{
         NormalizedGraph, Normalizer, ProviderPublication, PublicationLimits, PublicationSet,
     };
@@ -296,9 +303,8 @@ mod tests {
         .expect("fixture origin")
     }
 
-    fn fixture_symbol(name: &str) -> SymbolFqdn {
-        let identity = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolNamespace::Local,
+    fn fixture_symbol(name: &str) -> SymbolAddress {
+        let identity = rift_protocol::identity::SymbolAddress::new(
             &Language {
                 name: "rust".to_owned(),
                 dialect: None,
@@ -309,7 +315,7 @@ mod tests {
             ),
         )
         .expect("canonical fixture identity");
-        SymbolFqdn::parse(identity.as_str()).expect("fixture symbol")
+        SymbolAddress::parse(identity.as_str()).expect("fixture symbol")
     }
 
     /// One definition contribution: an established identity, anchored at `range` in `path`.
@@ -345,7 +351,7 @@ mod tests {
         )
         .source(binding(path, range.0, range.1));
         if let Some(anchor) = anchor {
-            builder = builder.identity_anchor(SymbolFqdn::parse(anchor).expect("fixture FQDN"));
+            builder = builder.identity_anchor(SymbolAddress::parse(anchor).expect("fixture FQDN"));
         }
         builder.build().expect("fixture definition contribution")
     }
@@ -481,59 +487,59 @@ mod tests {
         let unit = source_unit(path);
         let cases = [
             (
-                "rift://symbol/local/~/rust/crate/a%2Fb#one",
-                "rift://symbol/local/~/rust/crate/a%2Fb#two/child",
-                Some("rift://symbol/local/~/rust/crate/a%2Fb"),
+                "rift://symbol/rust/crate/a%2Fb#one",
+                "rift://symbol/rust/crate/a%2Fb#two/child",
+                Some("rift://symbol/rust/crate/a%2Fb"),
             ),
             (
-                "rift://symbol/local/~/rust/crate/mod#one",
-                "rift://symbol/local/~/rust/crate/modx#two",
-                Some("rift://symbol/local/~/rust/crate"),
+                "rift://symbol/rust/crate/mod#one",
+                "rift://symbol/rust/crate/modx#two",
+                Some("rift://symbol/rust/crate"),
             ),
             (
-                "rift://symbol/local/~/rust/crate#one",
-                "rift://symbol/local/~/rust/crate/child#two",
-                Some("rift://symbol/local/~/rust/crate"),
+                "rift://symbol/rust/crate#one",
+                "rift://symbol/rust/crate/child#two",
+                Some("rift://symbol/rust/crate"),
             ),
             (
-                "rift://symbol/local/~/rust/one#item",
-                "rift://symbol/local/~/rust/two#item",
+                "rift://symbol/rust/one#item",
+                "rift://symbol/rust/two#item",
                 None,
             ),
             (
-                "rift://symbol/local/~/rust/crate#one",
-                "rift://symbol/local@other/~/rust/crate#two",
+                "rift://symbol/rust/crate#one",
+                "rift://symbol/rust/crate#two",
+                Some("rift://symbol/rust/crate"),
+            ),
+            (
+                "rift://symbol/rust/crate#one",
+                "rift://symbol/python/crate#two",
                 None,
             ),
             (
-                "rift://symbol/local/~/rust/crate#one",
-                "rift://symbol/local/~/python/crate#two",
-                None,
+                "rift://symbol/typescript/node#one",
+                "rift://symbol/typescript/node#two",
+                Some("rift://symbol/typescript/node"),
             ),
             (
-                "rift://symbol/npm/@types/node/~/typescript/node#one",
-                "rift://symbol/npm/@types/node/~/typescript/node#two",
-                Some("rift://symbol/npm/@types/node/~/typescript/node"),
+                "rift://symbol/python/builtins#one",
+                "rift://symbol/python/builtins#two",
+                Some("rift://symbol/python/builtins"),
             ),
             (
-                "rift://symbol/stdlib/cpython/~/python/builtins#one",
-                "rift://symbol/stdlib/cpython/~/python/builtins#two",
-                Some("rift://symbol/stdlib/cpython/~/python/builtins"),
+                "rift://symbol/typescript/src/lib.ts#one",
+                "rift://symbol/typescript/src/lib.ts#two/child",
+                Some("rift://symbol/typescript/src/lib.ts"),
             ),
             (
-                "rift://symbol/local/~/typescript/@file/src/lib.ts#one",
-                "rift://symbol/local/~/typescript/@file/src/lib.ts#two/child",
-                Some("rift://symbol/local/~/typescript/@file/src/lib.ts"),
+                "rift://symbol/typescript/src/lib.ts#one",
+                "rift://symbol/typescript/src/main.ts#two",
+                Some("rift://symbol/typescript/src"),
             ),
             (
-                "rift://symbol/local/~/typescript/@file/src/lib.ts#one",
-                "rift://symbol/local/~/typescript/@file/src/main.ts#two",
-                None,
-            ),
-            (
-                "rift://symbol/local/~/typescript/@file/src/lib.ts#one",
-                "rift://symbol/local/~/typescript/src/lib.ts#two",
-                None,
+                "rift://symbol/typescript/src/lib.ts#one",
+                "rift://symbol/typescript/src/lib.ts#two",
+                Some("rift://symbol/typescript/src/lib.ts"),
             ),
         ];
         for (left, right, expected) in cases {
@@ -545,20 +551,20 @@ mod tests {
                 UnitDefinitions::build(&graph)
                     .edge_modules
                     .get(&unit)
-                    .map(SymbolFqdn::as_str),
+                    .map(SymbolAddress::as_str),
                 expected
             );
         }
         let graph = graph(vec![
-            definition("left", "rift://symbol/local/~/rust/crate#one", path, (0, 4)),
+            definition("left", "rift://symbol/rust/crate#one", path, (0, 4)),
             definition_with_anchor("right", None, path, (5, 9)),
         ]);
         assert_eq!(
             UnitDefinitions::build(&graph)
                 .edge_modules
                 .get(&unit)
-                .map(SymbolFqdn::as_str),
-            Some("rift://symbol/local/~/rust/crate")
+                .map(SymbolAddress::as_str),
+            Some("rift://symbol/rust/crate")
         );
     }
 
@@ -610,7 +616,7 @@ mod tests {
         );
         assert_eq!(
             definitions.edge_modules.get(&source_unit("src/lib.rs")),
-            Some(&SymbolFqdn::parse("rift://symbol/local/~/rust/fixture").expect("module"))
+            Some(&SymbolAddress::parse("rift://symbol/rust/fixture").expect("module"))
         );
     }
 }

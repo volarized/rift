@@ -10,13 +10,13 @@ fn test_python_overloads_select_the_implementation_and_its_return_receiver() {
         .collect::<Vec<_>>();
     for call in ["build(1)", "build('a')"] {
         assert!(
-            observed.contains(&(call, "rift://symbol/local/~/python/main#build")),
+            observed.contains(&(call, "rift://symbol/python/main#build")),
             "{result:?}"
         );
     }
     for call in ["item.leaf()", "build('a').leaf()"] {
         assert!(
-            observed.contains(&(call, "rift://symbol/local/~/python/main#Item/leaf")),
+            observed.contains(&(call, "rift://symbol/python/main#Item/leaf")),
             "{result:?}"
         );
     }
@@ -50,8 +50,7 @@ fn test_python_overloads_refuse_replaced_ambiguous_and_shadowed_bindings() {
     ] {
         let result = resolution("python", &[("main.py", source)], &[]);
         assert!(
-            calls(&result, "main.py")
-                .all(|edge| target(edge) != "rift://symbol/local/~/python/main#leaf"),
+            calls(&result, "main.py").all(|edge| target(edge) != "rift://symbol/python/main#leaf"),
             "{source}\n{result:?}"
         );
     }
@@ -62,8 +61,7 @@ fn test_python_overloads_keep_the_named_generic_return_owner() {
     let source = "from typing import Generic, TypeVar, overload\nT = TypeVar('T')\nclass Item(Generic[T]):\n    def leaf(self): pass\n@overload\ndef build(value: int) -> Item[int]: ...\n@overload\ndef build(value: str) -> Item[str]: ...\ndef build(value) -> Item[object]: pass\ndef use(): return build(1).leaf()\n";
     let result = resolution("python", &[("main.py", source)], &[]);
     assert!(
-        calls(&result, "main.py")
-            .any(|edge| target(edge) == "rift://symbol/local/~/python/main#Item/leaf"),
+        calls(&result, "main.py").any(|edge| target(edge) == "rift://symbol/python/main#Item/leaf"),
         "{result:?}"
     );
 }
@@ -74,7 +72,7 @@ fn test_python_overloads_resolve_methods_without_choosing_between_return_types()
     let result = resolution("python", &[("main.py", source)], &[]);
     assert_eq!(
         calls(&result, "main.py").map(target).collect::<Vec<_>>(),
-        ["rift://symbol/local/~/python/main#Owner/build"; 2],
+        ["rift://symbol/python/main#Owner/build"; 2],
         "{result:?}"
     );
 }
@@ -91,8 +89,7 @@ fn test_python_overloads_refuse_a_local_typing_module() {
         &[],
     );
     assert!(
-        calls(&result, "main.py")
-            .all(|edge| target(edge) != "rift://symbol/local/~/python/main#leaf"),
+        calls(&result, "main.py").all(|edge| target(edge) != "rift://symbol/python/main#leaf"),
         "{result:?}"
     );
 }
@@ -124,8 +121,7 @@ fn test_python_overloads_refuse_replaced_module_exports_and_decorators() {
     ] {
         let result = resolution("python", &[("main.py", source), ("use.py", imported)], &[]);
         assert!(
-            calls(&result, "use.py")
-                .all(|edge| target(edge) != "rift://symbol/local/~/python/main#leaf"),
+            calls(&result, "use.py").all(|edge| target(edge) != "rift://symbol/python/main#leaf"),
             "{result:?}"
         );
     }
@@ -146,7 +142,7 @@ fn test_python_overloads_refuse_replaced_module_exports_and_decorators() {
         );
         assert!(
             calls(&result, "use.py")
-                .all(|edge| target(edge) != "rift://symbol/local/~/python/main#Owner/build"),
+                .all(|edge| target(edge) != "rift://symbol/python/main#Owner/build"),
             "{result:?}"
         );
     }
@@ -164,7 +160,7 @@ fn test_python_overloads_keep_unrelated_slots_and_class_descriptors() {
         let result = resolution("python", &[("main.py", &source)], &[]);
         assert!(
             calls(&result, "main.py").any(|edge| source_of(edge, &source) == "Owner.build(1)"
-                && target(edge) == "rift://symbol/local/~/python/main#Owner/build"),
+                && target(edge) == "rift://symbol/python/main#Owner/build"),
             "{result:?}"
         );
     }
@@ -178,10 +174,7 @@ fn test_python_member_slots_ignore_unresolved_writers() {
         calls(&result, "main.py")
             .map(|edge| (source_of(edge, source), target(edge)))
             .collect::<Vec<_>>(),
-        [(
-            "self.request()",
-            "rift://symbol/local/~/python/main#Owner/request"
-        )],
+        [("self.request()", "rift://symbol/python/main#Owner/request")],
         "{result:?}"
     );
 }
@@ -199,13 +192,13 @@ fn test_python_property_setters_keep_their_member_slot() {
                 super::ReferenceRole::Read | super::ReferenceRole::Write
             )
         })
-        .filter(|edge| target(edge) == "rift://symbol/local/~/python/main#Response/elapsed")
+        .filter(|edge| target(edge) == "rift://symbol/python/main#Response/elapsed")
         .map(|edge| {
             (
                 edge.role,
                 edge.edge_from
                     .as_ref()
-                    .map(rift_protocol::identity::SymbolFqdn::as_str),
+                    .map(rift_protocol::identity::SymbolAddress::as_str),
                 source_of(edge, source),
             )
         })
@@ -213,17 +206,17 @@ fn test_python_property_setters_keep_their_member_slot() {
     for expected in [
         (
             super::ReferenceRole::Write,
-            Some("rift://symbol/local/~/python/main#Bound/close"),
+            Some("rift://symbol/python/main#Bound/close"),
             "self._response.elapsed",
         ),
         (
             super::ReferenceRole::Write,
-            Some("rift://symbol/local/~/python/main#direct"),
+            Some("rift://symbol/python/main#direct"),
             "response.elapsed",
         ),
         (
             super::ReferenceRole::Read,
-            Some("rift://symbol/local/~/python/main#direct"),
+            Some("rift://symbol/python/main#direct"),
             "response.elapsed",
         ),
     ] {

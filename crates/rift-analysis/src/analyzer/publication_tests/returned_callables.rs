@@ -95,7 +95,7 @@ fn assert_named_return_inspect_calls(found: &PackagePublication, source: &str, f
                 edge.kinds == [EdgeKind::Calls]
                     && edge.to.as_str().ends_with("#inspect")
                     && edge.occurrence.as_ref().is_some_and(|site| {
-                        site.unit.as_str().ends_with("/worker.mjs")
+                        site.unit.as_str().ends_with("worker.mjs")
                             && source.get(offset_in(site.range.start)..offset_in(site.range.end))
                                 == Some(written)
                     })
@@ -262,7 +262,7 @@ fn analyze_returned_calls(index: &str, route: &str) -> PackageAnalysis {
 
 fn occurrence_in_index(edge: &StoredEdge, source: &str, written: &str) -> bool {
     edge.occurrence.as_ref().is_some_and(|occurrence| {
-        occurrence.unit.as_str().ends_with("/index.js")
+        occurrence.unit.as_str().ends_with("index.js")
             && source.get(offset_in(occurrence.range.start)..offset_in(occurrence.range.end))
                 == Some(written)
     })
