@@ -424,7 +424,7 @@ impl TextSourceFile {
         HeldRecord {
             read: self.read.as_ref(),
             state: self.file_key.file_state(self.executable),
-            length: self.content.len(),
+            bytes: self.content.as_bytes(),
         }
     }
 
@@ -1327,7 +1327,7 @@ impl LeftOutFileState {
         HeldRecord {
             read: self.read.as_ref(),
             state: self.content.file_state(self.executable),
-            length: self.source.len(),
+            bytes: self.source.as_bytes(),
         }
     }
 }
@@ -9884,7 +9884,7 @@ mod tests {
             .expect("complete index");
         fs::write(&moving, "pub fn moved() {}\npub fn again() {}\n").expect("stable rewrite");
         let (captured, _) = preparation
-            .capture_prepared_paths(&index, &LastCapture::default(), &|| false)
+            .capture_prepared_paths(&index, &unverified_status_change_time(), &|| false)
             .expect("capture of a stable tree");
         let changes = captured.into_changes();
         assert_eq!(changes.len(), 1);
@@ -18665,11 +18665,16 @@ mod tests {
             (captured, next)
         };
         let (initial, mut last) = paired(start, "initial capture");
-        assert_eq!(
-            initial.is_current(),
-            start.boundary_at(root).is_some(),
-            "{initial:?}"
-        );
+        assert!(initial.is_current(), "{initial:?}");
+        for _ in 0..3 {
+            let (unchanged, next) = paired(&last, "unchanged publication");
+            assert!(unchanged.is_current(), "{unchanged:?}");
+            if start.status_change_time_at(root) == StatusChangeTime::Unverified {
+                assert_eq!(next.read_paths(), 1, "unproven stats require fresh bytes");
+            }
+            assert_eq!(unchanged.revision, initial.revision);
+            last = next;
+        }
         fs::write(&source, b"fn bravo() {}\n").expect("ordinary edit");
         let (captured, next) = paired(&last, "ordinary edit");
         assert!(!captured.is_current(), "ordinary edit changes the capture");

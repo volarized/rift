@@ -394,8 +394,8 @@ pub(crate) struct HeldRecord<'a> {
     pub(crate) read: Option<&'a ReadRecord>,
     /// The record's identity key with its executable bit, what observations compare.
     pub(crate) state: FileState,
-    /// Number of bytes held by the publication.
-    pub(crate) length: usize,
+    /// Source bytes already held by the publication.
+    pub(crate) bytes: &'a [u8],
 }
 
 impl HeldRecord<'_> {
@@ -455,7 +455,7 @@ fn capture_path_with(
             CapturedPath {
                 stat,
                 verdict: Verdict::Held,
-                length: record.length,
+                length: record.bytes.len(),
                 compared: Some(record.state.clone()),
                 boundary: None,
             },
@@ -529,7 +529,7 @@ impl CapturedPath {
 pub(crate) struct CapturedFile;
 
 impl CapturedFile {
-    /// Reads an unproven file as changed under the stat its open handle reports first.
+    /// Reads the file under its open handle's stat and compares with the held bytes.
     /// The file is left out when the index leaves it out: past
     /// `file_bytes_max`, holding a NUL byte, or not UTF-8.
     fn read(
@@ -543,6 +543,11 @@ impl CapturedFile {
         let verdict = if !within_bound || bytes.contains(&0) || std::str::from_utf8(&bytes).is_err()
         {
             Verdict::LeftOut
+        } else if held
+            .as_ref()
+            .is_some_and(|record| record.holds(stat) && record.bytes == bytes)
+        {
+            Verdict::Held
         } else {
             Verdict::Differs
         };
