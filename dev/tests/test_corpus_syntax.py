@@ -91,7 +91,7 @@ class CorpusSyntaxTests(unittest.IsolatedAsyncioTestCase):
         corpus = Corpus.__new__(Corpus)
         await corpus.require_symbol_item(
             client,
-            "rift://symbol/local/~/python/probe#lamp",
+            "rift://symbol/python/probe#lamp",
             "probe.py",
             0,
             4,

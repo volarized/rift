@@ -189,33 +189,6 @@ impl OccurrenceRows {
             .zip(at(other, path))
             .is_some_and(|(left, right)| Arc::ptr_eq(left, right))
     }
-
-    /// Compacts rows without a replay owner after they have contributed their edges.
-    pub(crate) fn retain_usages(
-        &mut self,
-        anchored: impl Fn(usize) -> bool,
-        keep: impl Fn(&StaticOccurrence) -> bool,
-    ) {
-        let mut start = 0;
-        self.chunks.retain_mut(|chunk| {
-            if !anchored(Arc::as_ptr(&chunk.rows).addr()) {
-                if let Some(rows) = Arc::get_mut(&mut chunk.rows) {
-                    rows.retain(&keep);
-                    shrink_spare(rows);
-                } else if chunk.rows.iter().any(|row| !keep(row)) {
-                    let rows = Arc::make_mut(&mut chunk.rows);
-                    rows.retain(&keep);
-                    shrink_spare(rows);
-                }
-            }
-            chunk.start = start;
-            start += chunk.rows.len();
-            !chunk.rows.is_empty()
-        });
-        self.sealed_len = start;
-        self.open.retain(keep);
-        shrink_spare(&mut self.open);
-    }
 }
 
 pub(super) fn shrink_spare(rows: &mut Vec<StaticOccurrence>) {
@@ -276,22 +249,9 @@ pub(crate) struct OccurrenceRange<'rows> {
 }
 
 impl<'rows> OccurrenceRange<'rows> {
+    #[cfg(test)]
     pub(crate) fn len(self) -> usize {
         self.end - self.start
-    }
-
-    pub(crate) fn is_empty(self) -> bool {
-        self.start == self.end
-    }
-
-    #[cfg(feature = "parallel")]
-    pub(crate) fn subrange(self, range: Range<usize>) -> Self {
-        assert!(range.start <= range.end && range.end <= self.len());
-        Self {
-            start: self.start + range.start,
-            end: self.start + range.end,
-            ..self
-        }
     }
 
     pub(crate) fn slices(self) -> OccurrenceSlices<'rows> {
@@ -309,29 +269,6 @@ impl<'rows> OccurrenceRange<'rows> {
             start: self.start,
             end: self.end,
         }
-    }
-
-    /// A complete sealed allocation has a stable primary-row identity. Clipped and open
-    /// slices are visited normally.
-    pub(crate) fn parts(
-        self,
-    ) -> impl Iterator<
-        Item = (
-            Option<&'rows Arc<Vec<StaticOccurrence>>>,
-            &'rows [StaticOccurrence],
-        ),
-    > {
-        let mut slices = self.slices();
-        std::iter::from_fn(move || {
-            if let Some(chunk) = slices.chunks.next() {
-                let rows = slices.clip(chunk);
-                return Some((
-                    (rows.len() == chunk.rows.len()).then_some(&chunk.rows),
-                    rows,
-                ));
-            }
-            slices.open.take().map(|rows| (None, rows))
-        })
     }
 
     pub(crate) fn iter(self) -> OccurrenceIter<'rows> {
@@ -380,7 +317,7 @@ mod tests {
     use rift_core::{
         DeclarationBinding, FileDigest, ProjectPath, ReferenceRole, SourceRange, SourceUnitId,
     };
-    use rift_protocol::identity::SymbolFqdn;
+    use rift_protocol::identity::SymbolAddress;
     use rift_protocol::read::EdgeKind;
     use rift_provider::NormalizedTarget;
     use rift_syntax::ByteRange;
@@ -397,8 +334,7 @@ mod tests {
                 SourceRange::new(start, end).expect("test span"),
             ),
             target: NormalizedTarget::Symbol(
-                SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/file.ts#run")
-                    .expect("target"),
+                SymbolAddress::parse("rift://symbol/typescript/file.ts#run").expect("target"),
             ),
             target_binding: None,
             source_identity: FileDigest::of(b"contents"),
@@ -424,31 +360,6 @@ mod tests {
             after.chunks.capacity() * std::mem::size_of::<super::Chunk>()
         );
         assert!(first >= second + std::mem::size_of::<StaticOccurrence>());
-    }
-
-    #[test]
-    fn only_the_current_primary_witness_keeps_edge_only_rows_hidden() {
-        let mut edge_only = occurrence(0);
-        edge_only.edge_kind = Some(EdgeKind::Contains);
-        let mut rows = OccurrenceRows::default();
-        rows.push(edge_only);
-        rows.push(occurrence(1));
-        let primary = rows.seal().expect("mixed primary rows");
-        let address = Arc::as_ptr(primary).addr();
-        let prior = Arc::downgrade(primary);
-        let (hidden, charge) = hidden_usage_charge(primary);
-        assert_eq!(hidden, 1);
-        assert!(charge >= std::mem::size_of::<StaticOccurrence>());
-
-        rows.retain_usages(|value| value == address, StaticOccurrence::is_usage);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows.iter().filter(|row| row.is_usage()).count(), 1);
-        assert!(prior.upgrade().is_some());
-
-        rows.retain_usages(|_| false, StaticOccurrence::is_usage);
-        assert_eq!(rows.len(), 1);
-        assert!(rows[0].is_usage());
-        assert!(prior.upgrade().is_none());
     }
 
     #[test]
@@ -489,15 +400,5 @@ mod tests {
                 assert_eq!(range.iter().map(start).collect::<Vec<_>>(), flat[low..high]);
             }
         }
-
-        let borrowed = Arc::clone(&rows.chunks[1].rows);
-        rows.retain_usages(|_| false, |row| !matches!(start(row), 0 | 1 | 6));
-        assert_eq!(observed(&rows), [2, 3, 4, 5]);
-        assert!(Arc::ptr_eq(&rows.chunks[0].rows, &borrowed));
-        assert_eq!(rows[3].binding.range().start(), 5);
-        assert_eq!(
-            rows.range(1..4).iter().map(start).collect::<Vec<_>>(),
-            [3, 4, 5]
-        );
     }
 }

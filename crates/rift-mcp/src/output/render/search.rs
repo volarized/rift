@@ -3,7 +3,7 @@
 //! Hits an edge walk reached are written as a tree by the `walk` module.
 
 use rift_protocol::documentation::DocumentationHit;
-use rift_protocol::read::{ProjectPath, SourceAddress, Symbol, SymbolFqdn, TextRange};
+use rift_protocol::read::{ProjectPath, SourceAddress, Symbol, SymbolAddress, TextRange};
 use rift_protocol::revision::Revision;
 use rift_protocol::search::{CommitHit, GraphHop, MatchedField, SearchHit, SearchHitTarget};
 
@@ -90,7 +90,7 @@ pub(super) fn walked(hit: &SearchHit) -> Option<(&GraphHop, &[GraphHop])> {
 }
 
 /// The identity of the symbol of `hit`, when its target is a symbol that has one.
-pub(super) fn symbol_fqdn(hit: &SearchHit) -> Option<&SymbolFqdn> {
+pub(super) fn symbol_fqdn(hit: &SearchHit) -> Option<&SymbolAddress> {
     match split(hit).0 {
         SearchHitTarget::Symbol { symbol } => symbol.fqdn.as_ref(),
         _ => None,

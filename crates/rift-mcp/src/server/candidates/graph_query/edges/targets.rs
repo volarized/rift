@@ -3,17 +3,17 @@
 use std::sync::Arc;
 
 use rift_error::RiftError;
-use rift_protocol::identity::{Registry, ReleaseOrigin, SymbolFqdn};
+use rift_protocol::identity::{Registry, ReleaseOrigin, SymbolAddress};
 use rift_protocol::read::{EdgeKind, ReadWarning, SourceUnitSpan, SymbolKind};
 use rift_protocol::revision::Revision;
 use rift_search::sparql::RevisionIri;
 use rift_server::{CalleePackage, PackageCallee};
 
-use super::{AdjacencyWalk, claim_request, coverage_failure, exact_request};
+use super::{AdjacencyWalk, coverage_failure, exact_request};
 
 #[derive(Clone)]
 pub(super) struct NamedTarget {
-    pub(super) id: SymbolFqdn,
+    pub(super) id: SymbolAddress,
     pub(super) contribution: Option<SourceUnitSpan>,
     pub(super) revision: Revision,
 }
@@ -76,10 +76,6 @@ impl AdjacencyWalk<'_> {
             installed
         } else {
             let installed = if self.configuration.enabled {
-                if self.remaining.requests_max == 0 {
-                    return Ok(vec![None; callees.len()]);
-                }
-                claim_request(&mut self.remaining, &mut self.reached)?;
                 let client = self.server.global.client(&self.configuration).await?;
                 let capabilities = client.capabilities().await?;
                 !capabilities
@@ -107,12 +103,7 @@ impl AdjacencyWalk<'_> {
         lookup_details: bool,
     ) -> Result<Vec<Option<NamedTarget>>, RiftError> {
         let client = self.server.global.client(&self.configuration).await?;
-        let declarations = crate::global::callee_declarations_bounded(
-            &client,
-            callees,
-            &mut self.remaining.requests_max,
-        )
-        .await?;
+        let declarations = crate::global::callee_declarations(&client, callees).await?;
         self.acquired
             .publication
             .join(&declarations.publication)
@@ -133,7 +124,7 @@ impl AdjacencyWalk<'_> {
                 .as_ref()
                 .and_then(ReleaseOrigin::registry);
             if let CalleePackage::Installed(package) = callee.package()
-                && declaration.id.matches_namespace(&package.namespace()?)
+                && declaration.revision.answers_for(&package.namespace()?)
                 && registry.map(Registry::as_str) != Some(package.registry.as_str())
             {
                 named.push(None);
@@ -147,11 +138,6 @@ impl AdjacencyWalk<'_> {
                 continue;
             }
             if (lookup_details || type_target(kind)) && held.is_none() {
-                if self.remaining.requests_max == 0 {
-                    named.push(None);
-                    continue;
-                }
-                claim_request(&mut self.remaining, &mut self.reached)?;
                 let answer = client
                     .symbol_with_evidence(&exact_request(
                         &declaration.id,
@@ -212,37 +198,27 @@ impl AdjacencyWalk<'_> {
             .accepted_for_tool(super::super::super::super::wire::ErrorPhase::Read)
             .map_err(|_| coverage_failure())?;
         let callees = callees.to_vec();
-        let maximum = usize::try_from(self.remaining.bytes_max).unwrap_or(usize::MAX);
         let end = self.deadline.at();
         let mut analyses = std::mem::take(&mut self.installed_analyses);
         let (targets, analyses) = self
             .server
             .blocking
             .run("capture installed engine targets", move || {
-                let mut retained = 0usize;
                 let mut targets = Vec::with_capacity(callees.len());
                 for callee in callees {
-                    if tokio::time::Instant::now() >= end || retained == maximum {
-                        targets.push(None);
-                        continue;
+                    if tokio::time::Instant::now() >= end {
+                        return Err(rift_error::errors::server::read_unavailable()
+                            .operation("edge target capture")
+                            .detail(
+                                "the readiness deadline expired while capturing installed targets",
+                            )
+                            .error());
                     }
                     let target = analyses.target(callee, &roots, &tree, &configuration).ok();
                     let target = target.filter(|target| {
                         !type_target(kind) || target.symbol.kinds.contains(&SymbolKind::Type)
                     });
-                    if let Some(target) = target {
-                        if let Some(bytes) = retained
-                            .checked_add(target.retained_bytes())
-                            .filter(|bytes| *bytes <= maximum)
-                        {
-                            retained = bytes;
-                            targets.push(Some(target));
-                        } else {
-                            targets.push(None);
-                        }
-                    } else {
-                        targets.push(None);
-                    }
+                    targets.push(target);
                 }
                 Ok((targets, analyses))
             })
@@ -271,13 +247,6 @@ impl AdjacencyWalk<'_> {
                 named.push(None);
                 continue;
             }
-            self.remaining.bytes_max = self
-                .remaining
-                .bytes_max
-                .checked_sub(
-                    u64::try_from(target.retained_bytes()).map_err(|_| coverage_failure())?,
-                )
-                .ok_or_else(coverage_failure)?;
             named.push(Some(NamedTarget {
                 id: identity.clone(),
                 contribution: Some(target.target_source.clone()),
@@ -323,22 +292,22 @@ fn type_target(kind: EdgeKind) -> bool {
 
 fn release_matches(
     callee: &PackageCallee,
-    identity: &SymbolFqdn,
+    identity: &SymbolAddress,
     revision: &Revision,
     context: &rift_dependency::DependencyContext,
 ) -> Result<bool, RiftError> {
-    let identity = SymbolFqdn::parse(identity.as_str())?;
+    SymbolAddress::parse(identity.as_str())?;
+    let Some(owner) = revision.owner() else {
+        return Ok(false);
+    };
     let observed = match callee.package() {
-        CalleePackage::Installed(package) if identity.matches_namespace(&package.namespace()?) => {
+        CalleePackage::Installed(package) if revision.answers_for(&package.namespace()?) => {
             Some(package.release()?)
         }
-        CalleePackage::Runtime(runtime) if identity.matches_namespace(&runtime.namespace()?) => {
+        CalleePackage::Runtime(runtime) if revision.answers_for(&runtime.namespace()?) => {
             Some(runtime.release()?)
         }
-        _ => context
-            .select_release(&identity.namespace(), None)
-            .ok()
-            .flatten(),
+        _ => context.select_release(&owner, None).ok().flatten(),
     };
     Ok(observed.as_ref() == Some(revision))
 }

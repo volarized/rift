@@ -15,7 +15,7 @@ use rift_protocol::{
     change::{
         ChangeIdentity, ChangeKind, ChangeParams, ChangeResult, ContributionChange, LocalState,
     },
-    identity::SymbolFqdn,
+    identity::SymbolAddress,
     read::{MatchedField, SearchHit, SearchParams, SearchResult},
 };
 use std::{
@@ -492,7 +492,7 @@ impl Side<'_> {
                 if !self.paths.contains(path.as_str()) {
                     continue;
                 }
-                let public = owner.and_then(|owner| index.public_symbol_address(owner).ok());
+                let public = owner.cloned();
                 let Some(file) = index.file(&path) else {
                     coverage.paths.insert(path);
                     continue;
@@ -602,7 +602,7 @@ impl From<FileIdentity> for Stamp {
     }
 }
 struct Row<'a> {
-    owner: Option<&'a SymbolFqdn>,
+    owner: Option<&'a SymbolAddress>,
     member: &'a Contribution,
     stamp: Stamp,
     text: Option<&'a str>,

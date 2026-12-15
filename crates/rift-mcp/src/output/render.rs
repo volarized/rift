@@ -210,13 +210,11 @@ impl Render for rift_protocol::mcp_symbol::SymbolsResult {
 
 impl Render for rift_protocol::mcp_edges::EdgesResult {
     fn log_warnings(&mut self) {
-        for symbol in &mut self.symbols {
-            record_warnings(symbol.warnings_mut());
-        }
+        record_warnings(&mut self.warnings);
     }
 
-    /// Writes the edges of each requested symbol in request order, a blank line between two
-    /// symbols.
+    /// Writes the candidate edges of each requested address in request order, a blank line
+    /// between two addresses.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         for (index, symbol) in self.symbols.iter().enumerate() {
             if index > 0 {
@@ -228,35 +226,53 @@ impl Render for rift_protocol::mcp_edges::EdgesResult {
     }
 }
 
-impl Render for rift_protocol::mcp_flows::FlowsResult {
+impl Render for rift_protocol::mcp_flows::FlowsToolResult {
     fn log_warnings(&mut self) {
-        record_warnings(&mut self.warnings);
+        record_warnings(self.warnings_mut());
     }
 
     /// Writes one numbered block per flow, a blank line between two flows: the first step, then
-    /// each further step led by the kind of the edge that reaches it. Then the release or commit
-    /// the flows were read at.
+    /// each further step led by the exact kind of the edge that reaches it. Then each stopped
+    /// branch and the revision the walk read.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        if self.flows.is_empty() {
-            out.raw_line(
-                0,
-                &format!(
-                    "no flow from {} to {}",
-                    self.from.as_str(),
-                    self.to.as_str()
-                ),
-            )?;
-        }
-        for (index, flow) in self.flows.iter().enumerate() {
-            if index > 0 {
-                out.blank_line()?;
+        use rift_protocol::mcp_flows::FlowsToolResult;
+
+        let (from, to) = self.endpoints();
+        let (from, to) = (flow::endpoint(from), flow::endpoint(to));
+        match self {
+            FlowsToolResult::Unavailable {
+                reason: rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound,
+                ..
+            } => out.raw_line(0, &format!("no flow from {from} to {to}"))?,
+            FlowsToolResult::Unavailable { reason, .. } => {
+                out.raw_line(0, &format!("flows from {from} to {to}"))?;
+                out.raw_line(0, &unavailable::line(*reason))?;
             }
-            let Some((first, rest)) = flow.steps.split_first() else {
-                continue;
-            };
-            let hops = rest.iter().map(|step| (step.kind, step.symbol.as_str()));
-            flow::chain(out, index.saturating_add(1), first.symbol.as_str(), hops)?;
+            FlowsToolResult::Flows {
+                flows, next_cursor, ..
+            } => {
+                for (index, candidate) in flows.iter().enumerate() {
+                    if index > 0 {
+                        out.blank_line()?;
+                    }
+                    flow::candidate(out, index.saturating_add(1), candidate)?;
+                }
+                if let Some(cursor) = next_cursor {
+                    out.raw_line(0, &format!("next_cursor {cursor}"))?;
+                }
+            }
         }
-        layout::selected_revision(out, Some(&self.revision))
+        for edge in self.unresolved() {
+            let line = format!(
+                "unresolved: {} [{}] {}",
+                edge.from,
+                edge.kind.0,
+                edge.to.as_str()
+            );
+            out.raw_line(0, &line)?;
+        }
+        let (FlowsToolResult::Unavailable { revision, .. }
+        | FlowsToolResult::Flows { revision, .. }) = self;
+        layout::selected_revision(out, Some(revision))
     }
 }

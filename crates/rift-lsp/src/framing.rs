@@ -48,6 +48,15 @@ impl Default for Framing {
 }
 
 impl Framing {
+    /// Frames a stream whose complete messages must be retained.
+    #[must_use]
+    pub const fn unbounded() -> Self {
+        Self {
+            buffer: Vec::new(),
+            message_bytes_max: usize::MAX,
+        }
+    }
+
     /// Bytes still held for an incomplete frame.
     pub(crate) const fn pending_bytes(&self) -> usize {
         self.buffer.len()
@@ -125,11 +134,14 @@ impl Framing {
                 .required(body_bytes)
                 .fail();
         }
-        if self.buffer.len() < header_end + body_bytes {
+        let Some(message_end) = header_end.checked_add(body_bytes) else {
+            return errors::lsp::framing_header_malformed().fail();
+        };
+        if self.buffer.len() < message_end {
             return Ok(None);
         }
-        let message = self.buffer[header_end..header_end + body_bytes].to_vec();
-        self.buffer.drain(..header_end + body_bytes);
+        let message = self.buffer[header_end..message_end].to_vec();
+        self.buffer.drain(..message_end);
         Ok(Some(message))
     }
 }
@@ -180,6 +192,21 @@ mod tests {
             .feed(b"Content-Length: 3\r\n\r\n")
             .expect_err("announced body crosses custom limit");
         assert_eq!(error.slug(), errors::lsp::framing_message_too_long::SLUG);
+    }
+
+    #[test]
+    fn unbounded_stream_retains_large_messages_and_checks_length_overflow() {
+        let payload = vec![b'x'; MESSAGE_BYTES_MAX + 1];
+        let mut codec = Framing::unbounded();
+        assert_eq!(fed(&mut codec, &Framing::frame(&payload)), [payload]);
+        let header = format!("Content-Length: {}\r\n\r\n", usize::MAX);
+        assert_eq!(
+            codec
+                .feed(header.as_bytes())
+                .expect_err("invalid representational length")
+                .slug(),
+            errors::lsp::framing_header_malformed::SLUG
+        );
     }
 
     #[test]

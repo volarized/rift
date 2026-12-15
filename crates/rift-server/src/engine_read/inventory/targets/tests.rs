@@ -17,7 +17,6 @@ fn selection() -> EngineInventorySelection {
             implements: true,
         },
         batch_inputs: 3,
-        records_max: 100,
     }
 }
 
@@ -32,7 +31,7 @@ fn fixture(root: &Path) -> Result<ReadService, RiftError> {
 }
 
 #[test]
-fn authored_sites_share_reference_type_and_heritage_positions_with_a_bound() -> TestResult {
+fn authored_sites_share_reference_type_and_heritage_positions() -> TestResult {
     let directory = tempfile::tempdir()?;
     std::fs::write(
         directory.path().join("graph.py"),
@@ -64,11 +63,6 @@ fn authored_sites_share_reference_type_and_heritage_positions_with_a_bound() -> 
             .iter()
             .any(|site| site.kinds.contains(&EdgeKind::References))
     );
-    let bounded = EngineInventorySelection {
-        records_max: 1,
-        ..selection()
-    };
-    assert!(sites(&reads, file, &seeds, bounded).is_err());
     let calls_only = EngineInventorySelection {
         calls: true,
         references: false,
@@ -141,7 +135,7 @@ fn external_types_and_heritage_never_reenter_the_local_mapper() -> TestResult {
         assert!(found.heritage.is_empty());
         assert!(found.warnings.is_empty());
         assert_eq!(found.packages.len(), 3);
-        let id = SymbolFqdn::parse("rift://symbol/pypi/greeting/~/python/core#Foreign")
+        let id = SymbolAddress::parse("rift://symbol/python/core#Foreign")
             .expect("canonical symbol FQDN");
         for target in found.packages {
             assert_eq!(target.target.path().as_str(), "core.py");
@@ -378,7 +372,7 @@ fn engine_targets_at_statically_named_sites_take_the_static_name_of_their_owner(
             },
         ],
     )?;
-    let int = "rift://symbol/stdlib/cpython/~/python/builtins#int";
+    let int = "rift://symbol/python/builtins#int";
     let mut named = resolved
         .packages
         .iter()
@@ -387,7 +381,7 @@ fn engine_targets_at_statically_named_sites_take_the_static_name_of_their_owner(
                 edge.source.as_ref().map(|source| source.range.start),
                 edge.target.path().as_str(),
                 edge.kind,
-                edge.static_target.as_ref().map(SymbolFqdn::as_str),
+                edge.static_target.as_ref().map(SymbolAddress::as_str),
             )
         })
         .collect::<Vec<_>>();

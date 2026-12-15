@@ -37,9 +37,7 @@ impl<'source> Index<'source> {
             .values()
             .filter(|file| !file.facts.rust_argument_value_reads().is_empty())
         {
-            if !work.charge() {
-                break;
-            }
+            work.charge();
             let candidates =
                 file.facts
                     .rust_argument_value_reads()
@@ -50,9 +48,6 @@ impl<'source> Index<'source> {
                         plain_let: false,
                     });
             self.rust_value_candidates(file, candidates, work, result);
-            if work.exhausted {
-                break;
-            }
         }
         result.rust_argument_value_start = (result.occurrences.len() != start).then_some(start);
     }
@@ -65,17 +60,15 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         let mut reads = reads.peekable();
-        let local_values = reads.peek().and_then(|_| file.rust_value_scopes(work));
+        let local_values = reads.peek().map(|_| file.rust_value_scopes(work));
         let Some(local_values) = local_values else {
             return;
         };
         for read in reads {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             let position = read.range.start;
-            if file.conditional(read.range, work)
-                || file.blocked(position, work)
+            if file.conditional(read.range)
+                || file.blocked(position)
                 || replaced_item_use(file, read.range)
             {
                 continue;
@@ -117,11 +110,10 @@ impl<'source> Index<'source> {
                     if !pattern_lookup
                         && local_values.get(*name).is_some_and(|scopes| {
                             scopes.iter().any(|scope| {
-                                !work.charge()
-                                    || (scope.contains(position)
-                                        && narrowed.is_none_or(|inner| {
-                                            *scope == inner || !scope.encloses(inner)
-                                        }))
+                                scope.contains(position)
+                                    && narrowed.is_none_or(|inner| {
+                                        *scope == inner || !scope.encloses(inner)
+                                    })
                             })
                         })
                     {
@@ -180,7 +172,7 @@ impl<'source> Index<'source> {
                 let Some(value) = file.target_at(binding.name).filter(|target| {
                     (read.pattern || file.is_module_item(target.symbol))
                         && self.rust().available(*target)
-                        && !file.conditional(target.symbol.item_range, work)
+                        && !file.conditional(target.symbol.item_range)
                 }) else {
                     return ControlFlow::Break(());
                 };
@@ -189,7 +181,6 @@ impl<'source> Index<'source> {
                     value,
                     binding.name,
                     read.pattern,
-                    work,
                 ))
             }
             Some(Binding::Found(binding))
@@ -215,7 +206,6 @@ impl<'source> Index<'source> {
         value: Target<'source>,
         name: ByteRange,
         pattern_lookup: bool,
-        work: &mut Work,
     ) -> Option<Target<'source>> {
         match value.symbol.kind {
             text if RustSymbolKind::Constant.matches(text) => Some(value),
@@ -227,7 +217,7 @@ impl<'source> Index<'source> {
                 Some(value)
             }
             text if RustSymbolKind::Function.matches(text) && !pattern_lookup => {
-                Namespaces::local_callable(file, name, work)
+                Namespaces::local_callable(file, name)
             }
             _ => None,
         }
@@ -296,7 +286,7 @@ impl<'source> Namespaces<'source> {
                     let StaticBindingKind::RustUse { path } = binding.kind else {
                         return None;
                     };
-                    if file.conditional(path, work) {
+                    if file.conditional(path) {
                         return None;
                     }
                     let imported = file.use_parts(path, work)?;
@@ -391,19 +381,17 @@ fn value_constructor(target: Target<'_>) -> bool {
 }
 
 impl<'source> File<'source> {
-    fn rust_value_scopes(&self, work: &mut Work) -> Option<BTreeMap<&'source str, Vec<ByteRange>>> {
+    fn rust_value_scopes(&self, work: &mut Work) -> BTreeMap<&'source str, Vec<ByteRange>> {
         let mut local_values: BTreeMap<&str, Vec<ByteRange>> = BTreeMap::new();
         for &(name, scope) in self.facts.rust_local_values() {
-            if !work.charge() {
-                return None;
-            }
-            if !self.inactive(name, work)
+            work.charge();
+            if !self.inactive(name)
                 && let Some(name) = self.text(name)
             {
                 local_values.entry(name).or_default().push(scope);
             }
         }
-        Some(local_values)
+        local_values
     }
 
     /// One scope lookup rejects ordinary bindings before allocating a value path.

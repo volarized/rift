@@ -52,7 +52,9 @@ mod property;
 mod scoped_aliases;
 mod text;
 
-pub use text::{PythonBuiltin, PythonKeyword, PythonModule, PythonName, PythonNodeKind};
+pub use text::{
+    PythonBuiltin, PythonExtension, PythonKeyword, PythonModule, PythonName, PythonNodeKind,
+};
 mod variable_scopes;
 
 pub(crate) use assignment_expressions::{

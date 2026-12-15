@@ -52,7 +52,7 @@ def preparing_local(
 
     >>> preparing_local({"outcome": "unavailable", "reason": "index_preparing"}, selection="current")
     True
-    >>> preparing_local({"fqdn": "rift://symbol/local/~/rust/lib#a", "reason": "index_preparing"}, selection="current")
+    >>> preparing_local({"fqdn": "rift://symbol/rust/lib#a", "reason": "index_preparing"}, selection="current")
     True
     >>> preparing_local({"outcome": "unavailable", "reason": "no_results_found"}, selection="current")
     False

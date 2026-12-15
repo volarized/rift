@@ -15,8 +15,8 @@ use crate::identity::{Registry, SymbolNamespace};
 use crate::producer::FactProducer;
 use crate::read::{
     Digest, Documentation, EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions,
-    IDENTITY_PATH_CHARACTER, LANGUAGE_IDENTITY_PATTERN, Language, ProjectPath, Signature,
-    SourceAddress, SourceUnitSpan, SymbolFqdn, SymbolKind, SymbolOrigin, TypeBinding,
+    IDENTITY_PATH_CHARACTER, Language, ProjectPath, Signature, SourceAddress, SourceUnitSpan,
+    SymbolAddress, SymbolKind, SymbolOrigin, TypeBinding,
 };
 use crate::revision::Revision;
 
@@ -113,8 +113,10 @@ pub struct PackageUnitRecord {
     pub path: ProjectPath,
     /// The language whose provider parsed it.
     pub language: Language,
-    /// The digest of the file's whole bytes, whatever `source` retained.
+    /// The short display of the captured file key.
     pub content_digest: Digest,
+    /// The complete Git or stat key retained by source capture.
+    pub file_digest: [u8; 32],
     /// The file's source, cut at the analyzer's retained-source bound.
     #[schemars(length(max = 67_108_864))]
     pub source: String,
@@ -425,8 +427,8 @@ pub struct RecordRange(pub u64, pub u64);
 pub enum RecordSymbol {
     /// The part of the FQDN after the namespace's prefix, as `python/demo#leaf`.
     Namespace(NamespaceSymbolPath),
-    /// The full FQDN of a symbol of another namespace.
-    Full(SymbolFqdn),
+    /// The full logical address of a symbol.
+    Full(SymbolAddress),
 }
 
 /// A symbol FQDN inside a unit block, relative to the unit's `base` or publication namespace,
@@ -436,13 +438,13 @@ pub enum UnitRecordSymbol {
     /// The part of the FQDN after the unit's `base`: `.` for the base itself, `./path` for a deeper
     /// path, `.#fragment` for a declaration inside it.
     Unit(UnitSymbolSuffix),
-    /// The part of the FQDN after the namespace's `rift://symbol/<namespace>/~/` prefix.
+    /// The part of the FQDN after the `rift://symbol/` prefix.
     Namespace(NamespaceSymbolPath),
-    /// The full FQDN of a symbol of another namespace.
-    Full(SymbolFqdn),
+    /// The full logical address of a symbol.
+    Full(SymbolAddress),
 }
 
-/// The part of an FQDN after the namespace's `rift://symbol/<namespace>/~/` prefix. It starts at the
+/// The part of an FQDN after the `rift://symbol/` prefix. It starts at the
 /// language segment, as `python/demo#leaf`, so it never starts with `.` or a scheme.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct NamespaceSymbolPath(String);
@@ -461,12 +463,12 @@ impl NamespaceSymbolPath {
     /// # Errors
     /// Returns a description of the violation.
     pub fn new(path: String) -> Result<Self, &'static str> {
-        let (language, rest) = path
-            .split_once('/')
-            .ok_or("a namespace-relative symbol names its language, then a path")?;
-        if rest.is_empty() || Language::from_identity_segment(language).is_err() {
-            return Err("a namespace-relative symbol starts at its language segment");
-        }
+        crate::identity::SymbolAddress::parse(&format!(
+            "{}{}",
+            crate::identity::SYMBOL_URI_PREFIX,
+            path
+        ))
+        .map_err(|_| "a symbol path must have a canonical language, module and members")?;
         Ok(Self(path))
     }
 
@@ -500,7 +502,7 @@ impl UnitSymbolSuffix {
 impl RecordSymbol {
     fn parse(value: String) -> Result<Self, String> {
         if value.starts_with(SYMBOL_SCHEME) {
-            SymbolFqdn::parse(&value)
+            SymbolAddress::parse(&value)
                 .map(Self::Full)
                 .map_err(|error| error.to_string())
         } else {
@@ -588,24 +590,14 @@ fn identity_path() -> String {
     format!("{IDENTITY_PATH_CHARACTER}+(?:/{IDENTITY_PATH_CHARACTER}+)*")
 }
 
-fn language_segment() -> &'static str {
-    LANGUAGE_IDENTITY_PATTERN
-        .strip_prefix('^')
-        .and_then(|pattern| pattern.strip_suffix('$'))
-        .expect("the language pattern is anchored")
-}
-
 impl JsonSchema for NamespaceSymbolPath {
     fn schema_name() -> std::borrow::Cow<'static, str> {
         "NamespaceSymbolPath".into()
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        let path = identity_path();
-        json_schema!({
-            "type": "string",
-            "pattern": format!("^{}/{path}(?:#{path})?$", language_segment()),
-        })
+        let pattern = crate::identity::SYMBOL_ADDRESS_PATTERN.replacen("^rift://symbol/", "^", 1);
+        json_schema!({ "type": "string", "pattern": pattern })
     }
 }
 
@@ -617,7 +609,7 @@ impl JsonSchema for RecordSymbol {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         json_schema!({"anyOf": [
             generator.subschema_for::<NamespaceSymbolPath>(),
-            generator.subschema_for::<SymbolFqdn>(),
+            generator.subschema_for::<SymbolAddress>(),
         ]})
     }
 }
@@ -632,7 +624,7 @@ impl JsonSchema for UnitRecordSymbol {
         json_schema!({"anyOf": [
             {"type": "string", "pattern": format!("^\\.(?:/{path})?(?:#{path})?$")},
             generator.subschema_for::<NamespaceSymbolPath>(),
-            generator.subschema_for::<SymbolFqdn>(),
+            generator.subschema_for::<SymbolAddress>(),
         ]})
     }
 }
@@ -651,7 +643,7 @@ mod tests {
             let symbol = unit(value).expect(value);
             assert_eq!(serde_json::to_value(&symbol).expect(value), value);
         }
-        let full = "rift://symbol/stdlib/cpython/~/python/builtins#len";
+        let full = "rift://symbol/python/builtins#len";
         assert!(matches!(
             unit(full).expect("full"),
             UnitRecordSymbol::Full(_)
@@ -664,21 +656,13 @@ mod tests {
 
     #[test]
     fn record_symbols_refuse_ambiguous_spellings() {
-        for value in [
-            ".x",
-            "..",
-            "~",
-            "python",
-            "Python/demo",
-            "/demo",
-            "rift://symbol/bogus",
-        ] {
+        for value in [".x", "..", "~", "Python/demo", "/demo"] {
             assert!(unit(value).is_err(), "{value}");
         }
         assert!(serde_json::from_value::<RecordSymbol>(serde_json::json!(".")).is_err());
         assert!(
             serde_json::from_value::<NamespaceSymbolPath>(serde_json::json!(
-                "rift://symbol/pypi/demo/~/python/demo"
+                "rift://symbol/python/demo"
             ))
             .is_err()
         );

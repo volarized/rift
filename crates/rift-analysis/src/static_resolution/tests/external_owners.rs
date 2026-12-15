@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{WORK_MAX, resolution};
+use super::resolution;
 use crate::static_resolution::StaticResolution;
 
 fn external_targets(result: &StaticResolution) -> BTreeSet<&str> {
@@ -34,14 +34,13 @@ fn rust_members_inherit_workspace_dependencies_by_their_library_name() {
                  local.workspace = true\nmissing.workspace = true\n",
             ),
         ],
-        WORK_MAX,
     );
     let targets = external_targets(&result);
     assert!(
-        targets.contains("rift://symbol/cargo/serde_json/~/rust/serde_json#to_string"),
+        targets.contains("rift://symbol/rust/serde_json#to_string"),
         "{targets:?}"
     );
-    assert!(targets.contains("rift://symbol/cargo/real-name/~/rust/real_name#open"));
+    assert!(targets.contains("rift://symbol/rust/real_name#open"));
     // A path dependency selects no registry package.
     assert!(!targets.iter().any(|target| target.contains("local")));
 }
@@ -53,10 +52,9 @@ fn rust_two_segment_runtime_calls_name_the_crate_root_declaration() {
         "rust",
         &[("src/lib.rs", source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
-        WORK_MAX,
     );
     assert!(
-        external_targets(&result).contains("rift://symbol/stdlib/rust/~/rust/test#black_box"),
+        external_targets(&result).contains("rift://symbol/rust/test#black_box"),
         "{:?}",
         external_targets(&result)
     );
@@ -74,11 +72,10 @@ fn python_requirements_with_extras_name_their_distribution() {
             "[project]\nname = \"app\"\nversion = \"1\"\n\
              dependencies = [\"HTTPX[http2] >= 0.27\", \"direct[extra] @ https://example.invalid/d.whl\"]\n",
         )],
-        WORK_MAX,
     );
     let targets = external_targets(&result);
     assert!(
-        targets.contains("rift://symbol/pypi/httpx/~/python/httpx#get"),
+        targets.contains("rift://symbol/python/httpx#get"),
         "{targets:?}"
     );
     // A direct reference names no registry distribution.
@@ -89,11 +86,11 @@ fn python_requirements_with_extras_name_their_distribution() {
 fn typescript_bare_node_module_names_select_the_node_runtime() {
     let source = "import { readFileSync } from \"fs\";\nimport { join } from \"path/posix\";\n\
                   export function run() { readFileSync(\"a\"); join(\"a\", \"b\"); }\n";
-    let result = resolution("typescript", &[("src/app.ts", source)], &[], WORK_MAX);
+    let result = resolution("typescript", &[("src/app.ts", source)], &[]);
     let targets = external_targets(&result);
     assert!(
-        targets.contains("rift://symbol/stdlib/node/~/javascript/fs#readFileSync"),
+        targets.contains("rift://symbol/javascript/fs#readFileSync"),
         "{targets:?}"
     );
-    assert!(targets.contains("rift://symbol/stdlib/node/~/javascript/path/posix#join"));
+    assert!(targets.contains("rift://symbol/javascript/path/posix#join"));
 }

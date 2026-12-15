@@ -8,6 +8,28 @@ use rift_syntax::{SyntaxDocument, SyntaxFacts, SyntaxSymbol};
 
 use crate::EnclosingDefinitions;
 
+/// Shared resolver inputs under which a stored file pass was derived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticReplayContext {
+    /// Resolver language after dialect normalization.
+    pub language: rift_syntax::ShippedLanguage,
+    /// Ordered structural resolver inputs, shared by every file in this context.
+    pub bytes: Arc<[u8]>,
+}
+
+/// One stored file pass and its shared resolver inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticReplayArtifact {
+    /// Resolver inputs stored once for all files using them.
+    pub context: Arc<StaticReplayContext>,
+    /// Checked per-file input witnesses and derived rows.
+    pub bytes: Arc<[u8]>,
+}
+
+/// Loads a file pass only from storage with exactly these structural resolver inputs.
+pub type StaticReplaySource<'a> =
+    dyn Fn(&ProjectPath, &Arc<StaticReplayContext>) -> Option<Arc<[u8]>> + Sync + 'a;
+
 /// One immutable file enriched with syntax facts.
 ///
 /// `Eq` is not derived: `syntax` carries [`SyntaxFacts`], which is not `Eq`.
@@ -17,6 +39,7 @@ pub struct IndexedFile {
     source: Arc<String>,
     digest: FileDigest,
     state_digest: FileDigest,
+    capture_identity: Option<rift_protocol::file_identity::FileIdentity>,
     executable: bool,
     syntax: Arc<SyntaxFacts>,
     /// Each declaration's complete span, keyed by its position in `syntax`'s symbols.
@@ -30,10 +53,18 @@ impl IndexedFile {
         path: ProjectPath,
         source: Arc<String>,
         digest: FileDigest,
+        capture_identity: Option<rift_protocol::file_identity::FileIdentity>,
         executable: bool,
         syntax: SyntaxDocument,
     ) -> Self {
-        Self::new_with_shared_syntax(path, source, digest, executable, syntax.into_facts())
+        Self::new_with_shared_syntax(
+            path,
+            source,
+            digest,
+            capture_identity,
+            executable,
+            syntax.into_facts(),
+        )
     }
 
     /// Constructs an indexed file from captured source and shared syntax facts.
@@ -42,6 +73,7 @@ impl IndexedFile {
         path: ProjectPath,
         source: Arc<String>,
         digest: FileDigest,
+        capture_identity: Option<rift_protocol::file_identity::FileIdentity>,
         executable: bool,
         syntax: Arc<SyntaxFacts>,
     ) -> Self {
@@ -59,10 +91,17 @@ impl IndexedFile {
             source,
             digest,
             state_digest,
+            capture_identity,
             executable,
             syntax,
             declarations,
         }
+    }
+
+    /// The Git or stat identity retained with the parsed source, when capture supplied one.
+    #[must_use]
+    pub const fn capture_identity(&self) -> Option<rift_protocol::file_identity::FileIdentity> {
+        self.capture_identity
     }
 
     /// Returns project-relative path.
@@ -169,11 +208,49 @@ impl get_size2::GetSize for IndexedFile {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use rift_core::ProjectPath;
     use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
 
     use super::*;
+
+    pub(crate) fn capture_identity(
+        text: &str,
+        observed: &str,
+    ) -> Option<rift_protocol::file_identity::FileIdentity> {
+        use rift_protocol::file_identity::{FileIdentity, GitBlobId};
+        use std::{
+            collections::BTreeMap,
+            sync::{Mutex, OnceLock},
+        };
+        static BLOBS: OnceLock<Mutex<BTreeMap<String, GitBlobId>>> = OnceLock::new();
+        if text != observed {
+            return None;
+        }
+        let mut blobs = BLOBS
+            .get_or_init(Mutex::default)
+            .lock()
+            .expect("fixture captures");
+        let ordinal = u64::try_from(blobs.len() + 1).expect("fixture ordinal");
+        let id = *blobs.entry(text.to_owned()).or_insert_with(|| {
+            let mut bytes = [0; 20];
+            bytes[..8].copy_from_slice(&ordinal.to_le_bytes());
+            GitBlobId::from_bytes(bytes)
+        });
+        Some(FileIdentity::Blob {
+            id,
+            length: u64::try_from(text.len()).expect("fixture length"),
+        })
+    }
+
+    pub(crate) fn captured_source<'a>(
+        path: &'a ProjectPath,
+        text: &'a str,
+    ) -> crate::PackageSource<'a> {
+        crate::PackageSource::new(path, text)
+            .with_identity(rift_core::FileDigest::of(text.as_bytes()))
+            .with_capture_identity(capture_identity(text, text))
+    }
 
     #[test]
     fn indexed_file_keeps_the_existing_rust_enclosing_owner() {
@@ -200,9 +277,11 @@ mod tests {
             path,
             Arc::new(source.to_owned()),
             FileDigest::of(source.as_bytes()),
+            capture_identity(source, source),
             false,
             document,
         );
+        assert_eq!(file.capture_identity(), capture_identity(source, source));
         assert_eq!(
             file.enclosing_symbol(local.start, local.end)
                 .expect("existing owner")
@@ -241,6 +320,7 @@ mod tests {
             path,
             Arc::new(source.to_owned()),
             FileDigest::of(source.as_bytes()),
+            None,
             false,
             document,
         );

@@ -523,9 +523,8 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
         "#/components/schemas/ExactSymbolsResult" => {
             let result =
                 serde_json::from_value::<rift_protocol::symbol_read::ExactSymbolsResult>(value)?;
-            let identity = rift_protocol::read::SymbolFqdn::parse(
-                "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
-            )?;
+            let identity =
+                rift_protocol::read::SymbolAddress::parse("rift://symbol/rust/itoa#Buffer")?;
             assert!(
                 result
                     .symbols
@@ -534,12 +533,14 @@ fn decode_generated_response_example(reference: &str, value: Value) -> TestResul
             );
         }
         "#/components/schemas/EdgeSearchPage" => {
-            let page: rift_protocol::edge_read::EdgeSearchPage = serde_json::from_value(value)?;
-            assert!(page.groups.iter().all(|group| group.complete));
+            serde_json::from_value::<rift_protocol::edge_read::EdgeSearchPage>(value)?;
         }
         "#/components/schemas/FlowsResult" => {
             let result = serde_json::from_value::<rift_protocol::mcp_flows::FlowsResult>(value)?;
             let request = rift_protocol::mcp_flows::FlowsParams {
+                context: rift_protocol::identity::SymbolNamespace::registry_package(
+                    "pypi", "pypi.org", "idna",
+                )?,
                 from: result.from.clone(),
                 to: result.to.clone(),
                 registry: None,
@@ -737,33 +738,22 @@ fn exact_symbol_contract_answers_each_outcome_in_the_list() -> TestResult {
 }
 
 #[test]
-fn merged_edges_validate_with_optional_provider_sets() -> TestResult {
-    use rift_protocol::edge_read::EdgeInclude;
-    use rift_protocol::index::StoredEdge;
+fn edges_validate_with_optional_provider_sets() -> TestResult {
     let document = contract();
     let schema = json!({"$ref":"#/components/schemas/Edge", "components": document["components"]});
     let validator = jsonschema::validator_for(&schema)?;
-    let mut rows = Vec::new();
-    for provider in ["static", "engine", "lsp"] {
-        rows.push(serde_json::from_value::<StoredEdge>(json!({
-            "from":"rift://symbol/cargo/demo/~/rust/demo#caller",
-            "to":"rift://symbol/cargo/demo/~/rust/demo#callee",
-            "kind":"calls", "kinds":["calls"], "provider":provider, "derivation":"resolution"
-        }))?);
-    }
     for included in [false, true] {
-        let edges = StoredEdge::project(
-            rows.clone(),
-            EdgeInclude {
-                providers: included,
-                ..Default::default()
-            },
-        );
-        assert_eq!(edges.len(), 1);
-        let mut edge = serde_json::to_value(&edges[0])?;
+        let mut edge = json!({
+            "from":"rift://symbol/rust/demo#caller",
+            "to":"rift://symbol/rust/demo#callee",
+            "kind":"calls", "kinds":["calls"], "derivation":"resolution"
+        });
+        if included {
+            edge["providers"] = json!(["engine", "lsp", "static"]);
+        }
         assert!(validator.is_valid(&edge), "{edge}");
         let page: rift_cloud_client::EdgeSearchPage = serde_json::from_value(json!({
-            "groups": [{"seed":edge["from"], "complete":true, "edges":[{"id":"a".repeat(8), "edge":edge}]}],
+            "groups": [{"seed":edge["from"], "edges":[{"id":"a".repeat(8), "edge":edge}]}],
             "analyzer_revision":"fixture", "corpus_revision":"fixture",
             "view":{"id":"fixture.view", "expires_at":"2099-01-01T00:00:00Z"}
         }))?;
@@ -805,7 +795,7 @@ fn traversal_search_accepts_typed_provider_projection() -> TestResult {
         ..Default::default()
     };
     request.traversal.get_or_insert_default().seed =
-        Some("rift://symbol/cargo/demo/~/rust/demo#caller".to_owned());
+        Some("rift://symbol/rust/demo#caller".to_owned());
     let mut value = serde_json::to_value(request)?;
     assert!(validator.is_valid(&value), "{value}");
     assert_eq!(value["include"], json!({"providers":true}));
@@ -874,13 +864,7 @@ fn source_contract_uses_source_and_logical_addresses_throughout() -> TestResult 
     }
     assert!(visited.contains("SourceAddress"));
     assert!(visited.contains("SymbolAddress"));
-    for internal in [
-        "SourceUnitSpan",
-        "SymbolFqdn",
-        "Revision",
-        "ReleaseOrigin",
-        "ReadWarning",
-    ] {
+    for internal in ["SourceUnitSpan", "Revision", "ReleaseOrigin", "ReadWarning"] {
         assert!(
             !visited.contains(internal),
             "source boundary contains internal lookup model {internal}"

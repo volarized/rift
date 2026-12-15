@@ -29,8 +29,7 @@ pub use engine_read::{
     CallCorroboration, CallDestination, CallProvider, DocumentSources, EngineInventory,
     EngineInventoryAnswer, EngineInventoryFile, EngineInventorySelection, EngineReferences,
     GraphCalls, GraphReferences, PackageEdge, captured_graph_calls, captured_graph_references,
-    graph_calls, graph_heritage_edges, graph_heritage_inventory, graph_references, graph_type_uses,
-    installed_graph_calls, outgoing_reference_edges, resolve_engine_references,
+    graph_calls, graph_references, installed_graph_calls, resolve_engine_references,
     uses_engine_references,
 };
 pub use history::{FillCounts, FillProgress, StoredHistory};
@@ -38,9 +37,10 @@ pub use history_fill::{
     AnalyzedCommit, FillPlan, HistoryAnalysis, PendingCommit, UnversionedTag, release_version,
 };
 pub use read::{
-    DependencyContextState, InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, ReadService,
-    ReadServiceBuild, RetainedViewLimits, SourceStateSelection, SymbolPresence, accept_page,
-    accepted_limit, accepted_max_results, wire_digest,
+    CandidateEdgeProjection, CapturedEdge, CapturedEdges, DependencyContextState,
+    InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, ReadService, ReadServiceBuild,
+    RetainedViewLimits, SourceStateSelection, SymbolPresence, accept_page, accepted_limit,
+    accepted_max_results, page_candidate_edges, wire_digest,
 };
 pub use recommendations::{
     LspRecommendation, LspRecommendationBatch, LspRecommendationInputs, LspRecommendationStatus,

@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::workspace_client::query;
-use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::query::{QueryLanguage, QueryParams};
 use rift_protocol::symbol_read::SymbolCandidatesResult;
 use serde_json::{Value, json};
@@ -94,14 +94,15 @@ async fn configure_engine(root: &Path, profile: Option<&str>, script: &str) -> T
 fn search() -> TestResult<Value> {
     let selected = |scope: &str| {
         format!(
-            r#"{{ SERVICE <{}> {{ ?hit :query "beacon"; :target "symbol"; :scope "{scope}"; :paths '{{"include":["lib.rs"]}}'^^rdf:JSON; :order "path"; :include '["source"]'^^rdf:JSON; :symbol ?symbol; :source ?source; :path ?path . ?symbol :name ?name . }} }}"#,
+            r#"{{ SERVICE <{}> {{ ?hit :query "beacon"; :target "symbol"; :scope "{scope}"; :paths '{{"include":["lib.rs"]}}'^^rdf:JSON; :order "path"; :include '["source"]'^^rdf:JSON; :symbol ?symbol; :source ?source; :path ?path . ?symbol :name ?name . }} BIND("{scope}" AS ?scope) }}"#,
             "urn:rift:vocabulary:search",
         )
     };
     Ok(serde_json::to_value(QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         query: format!(
-            "PREFIX : <{}> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> SELECT ?symbol ?source ?path ?name WHERE {{ {} UNION {} }} ORDER BY ?path ?symbol",
+            "PREFIX : <{}> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> SELECT ?symbol ?source ?path ?name ?scope WHERE {{ {} UNION {} }} ORDER BY ?path ?symbol",
             rift_search::sparql::VOCABULARY_NAMESPACE,
             selected("local"),
             selected("local:docs"),
@@ -113,8 +114,9 @@ fn search() -> TestResult<Value> {
 
 #[derive(Debug)]
 struct ProfileSymbol {
-    id: SymbolFqdn,
+    id: SymbolAddress,
     source: String,
+    context: SymbolNamespace,
 }
 
 fn hit(answer: &Value) -> TestResult<ProfileSymbol> {
@@ -123,6 +125,13 @@ fn hit(answer: &Value) -> TestResult<ProfileSymbol> {
     Ok(ProfileSymbol {
         id: serde_json::from_value(json!(query::iri(&rows[0], "symbol")?))?,
         source: query::literal(&rows[0], "source")?.to_owned(),
+        context: if query::literal(&rows[0], "source")? == DOCS_SOURCE.trim() {
+            SymbolNamespace::ProfileLocal {
+                name: "docs".into(),
+            }
+        } else {
+            SymbolNamespace::Local
+        },
     })
 }
 
@@ -130,7 +139,7 @@ async fn symbol_read(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
     hit: &ProfileSymbol,
 ) -> TestResult<Value> {
-    let request = crate::workspace_client::symbol_source_request(hit.id.as_str(), "lib.rs")?;
+    let request = json!({"fqdn": hit.id, "context": hit.context});
     let answer = proxied_call(client, "symbols", &request).await?;
     let result: SymbolCandidatesResult = serde_json::from_value(answer.clone())?;
     let SymbolCandidatesResult::Candidates {
@@ -152,13 +161,27 @@ async fn symbol_read(
         &rift_protocol::identity::SourceTarget::Path("lib.rs".into()),
         "{answer}"
     );
-    let syntax = crate::workspace_client::syntax_rows(client, hit.id.as_str(), None).await?;
-    let root = syntax
+    let root = syntax_root(client, hit.id.as_str(), &hit.context).await?;
+    assert_eq!(query::literal(&root, "source")?, hit.source.as_str());
+    Ok(answer)
+}
+
+/// The syntax root of `id` in the project or profile `context` selects.
+async fn syntax_root(
+    client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
+    id: &str,
+    context: &SymbolNamespace,
+) -> TestResult<Value> {
+    let answer = proxied_call(client, "search", &json!({
+        "context": context,
+        "query": format!("SELECT ?index ?source {{ ?element a :SyntaxElement; :of <{id}>; :index ?index; :source ?source }}")
+    }))
+    .await?;
+    query::rows(&answer)?
         .iter()
         .find(|row| row["index"]["value"] == "0")
-        .ok_or("source syntax root")?;
-    assert_eq!(query::literal(root, "source")?, hit.source.as_str());
-    Ok(answer)
+        .cloned()
+        .ok_or_else(|| format!("syntax root: {answer}").into())
 }
 
 async fn named_missing_read(
@@ -166,12 +189,15 @@ async fn named_missing_read(
     hit: &ProfileSymbol,
 ) -> TestResult {
     let found = &hit.id;
-    let identity = SymbolFqdn::parse(found.as_str())?;
+    let identity = SymbolAddress::parse(found.as_str())?;
     let mut declarations = identity.path().declarations().to_vec();
     "beacpn".clone_into(declarations.last_mut().ok_or("symbol declaration absent")?);
-    let missing = identity.with_path(&identity.path().with_declarations(declarations))?;
+    let missing = SymbolAddress::new(
+        &identity.language(),
+        &identity.path().with_declarations(declarations),
+    )?;
     for _ in 0..2 {
-        let arguments = crate::workspace_client::symbol_source_request(missing.as_str(), "lib.rs")?;
+        let arguments = json!({"fqdn": missing, "context": hit.context});
         let response = within(
             "named missing symbol",
             client.call_tool(
@@ -181,22 +207,17 @@ async fn named_missing_read(
         )
         .await??;
         assert_eq!(response.is_error, Some(false), "{response:?}");
-        let text = &response.content[0]
-            .as_text()
-            .ok_or("compact candidate response")?
-            .text;
-        assert!(text.contains("unavailable"), "{response:?}");
         let value = response
             .structured_content
             .ok_or("typed missing answer absent")?;
         let result: SymbolCandidatesResult = serde_json::from_value(value["symbols"][0].clone())?;
-        assert!(matches!(
-            result,
-            SymbolCandidatesResult::Unavailable {
-                reason: rift_protocol::symbol_read::SymbolUnavailableReason::Selection,
-                ..
-            }
-        ));
+        assert!(
+            matches!(
+                result,
+                SymbolCandidatesResult::Candidates { ref candidates, .. } if candidates.is_empty()
+            ),
+            "{value}"
+        );
     }
     Ok(())
 }
@@ -208,7 +229,7 @@ async fn caller_read(
 ) -> TestResult {
     let seed = oxrdf::NamedNodeRef::new(hit.id.as_str())?;
     // Module imports also reference the symbol; select the calling function.
-    let arguments = json!({"query":format!(
+    let arguments = json!({"context":hit.context,"query":format!(
         "SELECT DISTINCT ?symbol {{ ?symbol :references {seed}; :kind 'function' }}"
     )});
     let answer = match proxied_call(client, "search", &arguments).await {
@@ -222,8 +243,12 @@ async fn caller_read(
     let rows = query::rows(&answer)?;
     assert_eq!(rows.len(), 1, "{answer}");
     let caller = query::iri(&rows[0], "symbol")?;
-    let request = crate::workspace_client::symbol_source_request(caller, "caller.rs")?;
-    let candidates = proxied_call(client, "symbols", &request).await?;
+    let candidates = proxied_call(
+        client,
+        "symbols",
+        &json!({"fqdn": caller, "context": hit.context}),
+    )
+    .await?;
     assert_eq!(
         candidates["candidates"]
             .as_array()
@@ -231,20 +256,12 @@ async fn caller_read(
             .len(),
         1
     );
-    let syntax = crate::workspace_client::syntax_rows(client, caller, None).await?;
-    let root = syntax
-        .iter()
-        .find(|row| row["index"]["value"] == "0")
-        .ok_or("caller syntax root")?;
+    let root = syntax_root(client, caller, &hit.context).await?;
     assert_eq!(
-        query::literal(root, "source")?,
+        query::literal(&root, "source")?,
         "pub fn caller() -> u32 {\n    beacon()\n}"
     );
-    assert_eq!(
-        SymbolFqdn::parse(query::iri(&rows[0], "symbol")?)?.namespace(),
-        SymbolFqdn::parse(hit.id.as_str())?.namespace(),
-        "{answer}"
-    );
+    assert_eq!(SymbolAddress::parse(caller)?.language(), hit.id.language());
     Ok(())
 }
 
@@ -268,6 +285,7 @@ async fn require_profile_source_scope(
     client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
 ) -> TestResult {
     let arguments = serde_json::to_value(QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
         query:
             "PREFIX : <urn:rift:vocabulary:> SELECT ?symbol { ?symbol a :Symbol; :language 'toml' }"
@@ -292,10 +310,7 @@ async fn require_profile_scope(
     }))?)?;
     let scoped = proxied_call(client, "search", &serde_json::to_value(arguments)?).await?;
     assert!(
-        hit(&scoped)?
-            .id
-            .as_str()
-            .starts_with("rift://symbol/local:docs/~/"),
+        hit(&scoped)?.id.as_str().starts_with("rift://symbol/"),
         "profile identities retain their owner: {scoped}"
     );
     require_profile_pattern(client).await?;
@@ -330,9 +345,9 @@ async fn require_profile_pattern(
     let patterned = proxied_call(client, "search", &serde_json::to_value(arguments)?).await?;
     let symbol = hit(&patterned)?;
     assert_eq!(
-        SymbolFqdn::parse(symbol.id.as_str())?.namespace(),
+        symbol.context,
         SymbolNamespace::ProfileLocal {
-            name: "docs".to_owned()
+            name: "docs".into()
         }
     );
     symbol_read(client, &symbol).await?;
@@ -346,8 +361,8 @@ async fn require_original_profile_hit(
     owners: &mut BTreeSet<&'static str>,
 ) -> TestResult {
     let id = &hit.id;
-    let identity = SymbolFqdn::parse(id.as_str())?;
-    let expected = match identity.namespace() {
+    SymbolAddress::parse(id.as_str())?;
+    let expected = match &hit.context {
         SymbolNamespace::Local => {
             owners.insert("main");
             MAIN_SOURCE.trim()
@@ -360,7 +375,7 @@ async fn require_original_profile_hit(
     };
     assert_eq!(hit.source.as_str(), expected, "{hit:?}");
     symbol_read(client, hit).await?;
-    if matches!(identity.namespace(), SymbolNamespace::ProfileLocal { .. }) {
+    if matches!(hit.context, SymbolNamespace::ProfileLocal { .. }) {
         named_missing_read(client, hit).await?;
     }
     Ok(())

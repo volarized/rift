@@ -20,6 +20,64 @@ fn analyze(provider: &dyn SyntaxProvider, text: &str) -> SyntaxDocument {
 }
 
 #[test]
+fn component_module_and_instance_names_keep_distinct_scopes() {
+    for (provider, text) in [
+        (
+            &VueSyntaxProvider::default() as &dyn SyntaxProvider,
+            "<script>export function label() { return 'module'; }</script><script setup lang=\"ts\">function label() { return '灯'; } function outer() { function inner() {} }</script>",
+        ),
+        (
+            &SvelteSyntaxProvider::default() as &dyn SyntaxProvider,
+            "<script module>export function label() { return 'module'; }</script><script lang=\"ts\">function label() { return '灯'; } function outer() { function inner() {} }</script>",
+        ),
+        (
+            &SvelteSyntaxProvider::default() as &dyn SyntaxProvider,
+            "<script context=\"module\">export function label() { return 'module'; }</script><script>function label() { return '灯'; } function outer() { function inner() {} }</script>",
+        ),
+    ] {
+        let document = analyze(provider, text);
+        assert!(!document.has_errors());
+        let names = document
+            .symbols()
+            .iter()
+            .map(|symbol| symbol.qualified_name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "label",
+                "<instance>.label",
+                "<instance>.outer",
+                "<instance>.outer.inner"
+            ]
+        );
+        let encoded = document.facts().encode().expect("component facts");
+        let identity = *document.source_identity().expect("captured identity");
+        let restored =
+            rift_syntax::SyntaxFacts::decode(text, identity, SyntaxLimits::default(), &encoded)
+                .expect("component scopes restore");
+        assert_eq!(restored.symbols(), document.symbols());
+        for symbol in document.symbols().iter().skip(1) {
+            assert!(
+                symbol
+                    .container
+                    .as_deref()
+                    .is_some_and(|scope| scope.starts_with("<instance>"))
+            );
+            assert!(
+                !symbol
+                    .kinds
+                    .contains(&rift_protocol::read::SymbolKind::Public)
+            );
+            let range = symbol.name_range.expect("authored identifier");
+            let start = usize::try_from(range.start).expect("bounded source offset");
+            let end = usize::try_from(range.end).expect("bounded source offset");
+            assert_eq!(&text[start..end], symbol.name);
+        }
+    }
+}
+
+#[test]
 fn vue_setup_and_ordinary_scripts_keep_original_unicode_offsets_and_styles() {
     let text = "<template><section>λ {{ title }}</section></template>\n<script setup lang=\"ts\">\nexport function beam(value: number): number { return value; }\n</script>\n<script>const title = '灯';</script>\n<style>.beacon { --color: red; color: var(--color); }</style>";
     let document = analyze(&VueSyntaxProvider::default(), text);

@@ -7,39 +7,59 @@ use rift_core::{
     ContributionReference, DeclarationBinding, FileDigest, ProjectPath, ProviderId,
     ProviderSymbolId, SourceRange, SourceUnitId,
 };
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_provider::{NormalizedGraph, NormalizedTarget};
-use rift_syntax::SYNTAX_PROVIDER_ID;
+use rift_syntax::{SYNTAX_PROVIDER_ID, ShippedLanguage};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::value::RawValue;
 
 use super::{Entry, File, Index, Source, StaticReplay};
+use crate::{StaticReplayArtifact, StaticReplayContext};
 
 /// Maximum encoded bytes of one optional replay row.
 pub(crate) const STATIC_REPLAY_BYTES_MAX: usize = 16 << 20;
 
-/// Fetches immutable rows from a prepared local generation.
-pub(crate) type StaticReplaySource<'a> = dyn Fn(&ProjectPath) -> Option<Arc<[u8]>> + Sync + 'a;
-
 // The store keeps the artifact bytes; a damaged payload fails to decode, so the format
 // carries no checksum of its own.
-const FORMAT: &[u8] = b"rift-static-replay\x04";
-const DIGEST_BYTES: usize = 32;
+const HEADER: &[u8] = b"rift-static-replay";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Artifact<E> {
+struct Artifact<E, K = Box<RawValue>> {
     analyzer: String,
     path: String,
-    context: [u8; DIGEST_BYTES],
-    source: [u8; DIGEST_BYTES],
-    paths: Vec<PathWitness>,
+    source: K,
+    paths: Vec<PathWitness<K>>,
     entry: E,
 }
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
-enum PathWitness {
+#[derive(Serialize, Deserialize)]
+enum PathWitness<K> {
     Absent,
-    Present([u8; DIGEST_BYTES]),
+    Present(K),
+}
+
+impl<K: std::ops::Deref<Target = RawValue>, O: std::ops::Deref<Target = RawValue>>
+    PartialEq<PathWitness<O>> for PathWitness<K>
+{
+    fn eq(&self, other: &PathWitness<O>) -> bool {
+        match (self, other) {
+            (Self::Absent, PathWitness::Absent) => true,
+            (Self::Present(left), PathWitness::Present(right)) => left.get() == right.get(),
+            _ => false,
+        }
+    }
+}
+
+/// The exact per-file inputs of a stored pass, compared without an aggregate digest.
+#[derive(Serialize)]
+struct SourceKey {
+    identity: rift_protocol::file_identity::FileIdentity,
+    language: rift_protocol::read::Language,
+    bounds: (u64, u64, u64),
+    placement: serde_json::Value,
+    framework: Option<serde_json::Value>,
+    package_binding_admission: Vec<bool>,
 }
 
 struct ArtifactBytes(Vec<u8>);
@@ -66,10 +86,10 @@ impl StaticReplay {
         &self,
         path: &ProjectPath,
         graph: Option<&NormalizedGraph>,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<StaticReplayArtifact> {
         let source = self.sources.get(path)?.as_ref()?;
         let language = source.facts.upgrade()?;
-        let context = self.portable_context(language.language().name.as_str())?;
+        let context = self.portable_context(ShippedLanguage::of(language.language()))?;
         let entry = self
             .entries
             .get(path)?
@@ -82,86 +102,120 @@ impl StaticReplay {
         let artifact = Artifact {
             analyzer: env!("RIFT_ANALYZER_DIGEST").to_owned(),
             path: path.as_str().to_owned(),
-            context,
             source: source.portable()?,
             paths,
             entry: entry.as_ref(),
         };
-        let mut bytes = ArtifactBytes(FORMAT.to_vec());
+        let mut bytes = ArtifactBytes(HEADER.to_vec());
         serde_json::to_writer(&mut bytes, &artifact).ok()?;
-        Some(bytes.0)
+        Some(StaticReplayArtifact {
+            context,
+            bytes: bytes.0.into(),
+        })
     }
 
-    fn path_witness(&self, path: &str) -> Option<PathWitness> {
+    fn path_witness(&self, path: &str) -> Option<PathWitness<&RawValue>> {
         match self.sources.get(path) {
             None => Some(PathWitness::Absent),
             Some(source) => Some(PathWitness::Present(source.as_ref()?.portable()?)),
         }
     }
 
-    fn portable_context(&self, language: &str) -> Option<[u8; DIGEST_BYTES]> {
+    pub(super) fn portable_context(
+        &self,
+        language: Option<ShippedLanguage>,
+    ) -> Option<Arc<StaticReplayContext>> {
         match language {
-            "javascript" | "typescript" => *self.portable_javascript.get_or_init(|| {
-                let context = self.javascript.as_ref()?;
-                digest_json(&(context.modules.witness(), &context.dependencies))
-            }),
-            "rust" => *self.portable_rust.get_or_init(|| {
-                let context = self.rust.as_ref()?;
-                let manifests = context
-                    .manifests
-                    .iter()
-                    .map(|(path, digest)| (path.as_str(), digest.as_bytes()))
-                    .collect::<Vec<_>>();
-                let config = context
-                    .configuration
-                    .as_ref()
-                    .map(|(path, flags)| (path.as_str(), flags));
-                let syntax = context.syntax;
-                let bounds = (
-                    syntax.source_bytes_max(),
-                    syntax.syntax_elements_max(),
-                    syntax.syntax_depth_max(),
-                );
-                let sources = self
-                    .rust_paths
-                    .iter()
-                    .map(|path| {
-                        Some((path.as_str(), self.sources.get(path)?.as_ref()?.portable()?))
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                digest_json(&(
-                    manifests,
-                    config,
-                    context.target.map(crate::RustTarget::triple),
-                    bounds,
-                    &context.owner,
-                    sources,
-                ))
-            }),
+            Some(
+                ShippedLanguage::JavaScript
+                | ShippedLanguage::TypeScript
+                | ShippedLanguage::TypeScriptTsx,
+            ) => self
+                .portable_javascript
+                .get_or_init(|| {
+                    let context = self.javascript.as_ref()?;
+                    Some(Arc::new(StaticReplayContext {
+                        language: ShippedLanguage::JavaScript,
+                        bytes: serde_json::to_vec(&(context.modules.witness(), &context.owners))
+                            .ok()?
+                            .into(),
+                    }))
+                })
+                .clone(),
+            Some(ShippedLanguage::Rust) => self
+                .portable_rust
+                .get_or_init(|| {
+                    let context = self.rust.as_ref()?;
+                    let manifests = context
+                        .manifests
+                        .iter()
+                        .map(|(path, identity)| (path.as_str(), identity))
+                        .collect::<Vec<_>>();
+                    let config = context
+                        .configuration
+                        .as_ref()
+                        .map(|(path, flags)| (path.as_str(), flags));
+                    let syntax = context.syntax;
+                    let bounds = (
+                        syntax.source_bytes_max(),
+                        syntax.syntax_elements_max(),
+                        syntax.syntax_depth_max(),
+                    );
+                    let sources = self
+                        .rust_paths
+                        .iter()
+                        .map(|path| {
+                            Some((path.as_str(), self.sources.get(path)?.as_ref()?.portable()?))
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    let bytes = serde_json::to_vec(&(
+                        manifests,
+                        config,
+                        context.target.map(crate::RustTarget::triple),
+                        bounds,
+                        &context.owner,
+                        sources,
+                    ))
+                    .ok()?;
+                    Some(Arc::new(StaticReplayContext {
+                        language: ShippedLanguage::Rust,
+                        bytes: bytes.into(),
+                    }))
+                })
+                .clone(),
             _ => None,
         }
     }
 }
 
 impl Source {
-    fn portable(&self) -> Option<[u8; DIGEST_BYTES]> {
-        *self.portable.get_or_init(|| {
-            let facts = self.facts.upgrade()?;
-            facts.source_identity()?;
-            let syntax = FileDigest::of(&facts.encode().ok()?);
-            let placement = self.placement.placement_digest()?;
-            digest_json(&(
-                syntax.as_bytes(),
-                placement.as_bytes(),
-                &self.package_binding_admission,
-            ))
+    fn portable(&self) -> Option<&RawValue> {
+        self.portable
+            .get_or_init(|| serde_json::value::to_raw_value(&self.portable_key()?).ok())
+            .as_deref()
+    }
+
+    fn portable_key(&self) -> Option<SourceKey> {
+        let facts = self.facts.upgrade()?;
+        let bounds = facts.syntax_limits()?;
+        Some(SourceKey {
+            identity: self.identity?,
+            language: facts.language().clone(),
+            bounds: (
+                u64::try_from(bounds.source_bytes_max()).ok()?,
+                u64::try_from(bounds.syntax_elements_max()).ok()?,
+                u64::try_from(bounds.syntax_depth_max()).ok()?,
+            ),
+            placement: self.placement.placement_key()?,
+            framework: match facts.origin() {
+                rift_syntax::SyntaxOrigin::Provider => None,
+                rift_syntax::SyntaxOrigin::Framework => {
+                    Some(serde_json::to_value(facts.as_ref()).ok()?)
+                }
+            },
+            package_binding_admission: self.package_binding_admission.clone(),
         })
     }
-}
-
-fn digest_json(value: &impl Serialize) -> Option<[u8; DIGEST_BYTES]> {
-    let bytes = serde_json::to_vec(value).ok()?;
-    Some(*FileDigest::of(&bytes).as_bytes())
 }
 
 pub(super) fn restore(
@@ -169,16 +223,14 @@ pub(super) fn restore(
     replay: &StaticReplay,
     index: &Index<'_>,
     file: &File<'_>,
-    budget: usize,
 ) -> Option<Arc<Entry>> {
     if bytes.len() > STATIC_REPLAY_BYTES_MAX {
         return None;
     }
-    let payload = bytes.strip_prefix(FORMAT)?;
+    let payload = bytes.strip_prefix(HEADER)?;
     let Artifact {
         analyzer,
         path,
-        context,
         source,
         paths,
         mut entry,
@@ -186,12 +238,7 @@ pub(super) fn restore(
     let document = file.document;
     if analyzer != env!("RIFT_ANALYZER_DIGEST")
         || document.path.as_str() != path
-        || replay.portable_context(document.facts.language().name.as_str())? != context
         || replay.path_witness(&path)? != PathWitness::Present(source)
-        || !entry.budget_matches(budget)
-        || entry.budget > super::super::FileWork::CAPTURED.max(file)
-        || entry.used > entry.budget
-        || (entry.exhausted && entry.used != entry.budget)
         || entry.files.len().saturating_add(entry.targets.len()) > super::READS_MAX
         || !entry.files.windows(2).all(|pair| pair[0] < pair[1])
         || !entry
@@ -199,11 +246,11 @@ pub(super) fn restore(
             .windows(2)
             .all(|pair| pair[0].reference < pair[1].reference)
         || paths.len() != entry.files.len()
-        || !entry
-            .files
-            .iter()
-            .zip(paths)
-            .all(|(path, expected)| replay.path_witness(path) == Some(expected))
+        || !entry.files.iter().zip(paths).all(|(path, expected)| {
+            replay
+                .path_witness(path)
+                .is_some_and(|actual| actual == expected)
+        })
         || !entry
             .targets
             .iter_mut()
@@ -211,7 +258,6 @@ pub(super) fn restore(
         // The facts record the identity key of the source they were parsed from.
         || *document.facts.source_identity()? != entry.primary.source_identity
         || entry.primary.analyzed_sources > 1
-        || entry.primary.unresolved_sites > entry.budget
         || entry
             .primary
             .edge_calls
@@ -277,8 +323,8 @@ impl StoredTarget {
     }
 }
 
-fn restore_symbol(value: &str) -> Option<SymbolFqdn> {
-    SymbolFqdn::parse(value).ok()
+fn restore_symbol(value: &str) -> Option<SymbolAddress> {
+    SymbolAddress::parse(value).ok()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -386,11 +432,11 @@ pub(super) mod range {
 
 pub(in crate::static_resolution) mod symbol {
     use super::{
-        Deserialize, Deserializer, Serialize, Serializer, SymbolFqdn, invalid, restore_symbol,
+        Deserialize, Deserializer, Serialize, Serializer, SymbolAddress, invalid, restore_symbol,
     };
 
     pub(in crate::static_resolution) fn serialize<S: Serializer>(
-        value: &SymbolFqdn,
+        value: &SymbolAddress,
         s: S,
     ) -> Result<S::Ok, S::Error> {
         value.as_str().serialize(s)
@@ -398,27 +444,27 @@ pub(in crate::static_resolution) mod symbol {
 
     pub(in crate::static_resolution) fn deserialize<'de, D: Deserializer<'de>>(
         d: D,
-    ) -> Result<SymbolFqdn, D::Error> {
+    ) -> Result<SymbolAddress, D::Error> {
         restore_symbol(&String::deserialize(d)?).ok_or_else(invalid)
     }
 }
 
 pub(in crate::static_resolution) mod optional_symbol {
     use super::{
-        Deserialize, Deserializer, Serialize, Serializer, SymbolFqdn, invalid, restore_symbol,
+        Deserialize, Deserializer, Serialize, Serializer, SymbolAddress, invalid, restore_symbol,
     };
 
     #[expect(clippy::ref_option, reason = "Serde passes a reference to the field")]
     pub(in crate::static_resolution) fn serialize<S: Serializer>(
-        value: &Option<SymbolFqdn>,
+        value: &Option<SymbolAddress>,
         s: S,
     ) -> Result<S::Ok, S::Error> {
-        value.as_ref().map(SymbolFqdn::as_str).serialize(s)
+        value.as_ref().map(SymbolAddress::as_str).serialize(s)
     }
 
     pub(in crate::static_resolution) fn deserialize<'de, D: Deserializer<'de>>(
         d: D,
-    ) -> Result<Option<SymbolFqdn>, D::Error> {
+    ) -> Result<Option<SymbolAddress>, D::Error> {
         Option::<String>::deserialize(d)?
             .map(|value| restore_symbol(&value).ok_or_else(invalid))
             .transpose()
@@ -497,7 +543,8 @@ pub(super) mod graph_read {
 }
 
 pub(in crate::static_resolution) mod source_identity {
-    use super::{DIGEST_BYTES, Deserialize, Deserializer, FileDigest, Serialize, Serializer};
+    use super::{Deserialize, Deserializer, FileDigest, Serialize, Serializer};
+    const DIGEST_BYTES: usize = 32;
 
     pub(in crate::static_resolution) fn serialize<S: Serializer>(
         value: &FileDigest,

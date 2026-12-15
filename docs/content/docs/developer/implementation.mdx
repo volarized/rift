@@ -1381,8 +1381,10 @@ adding a language is one definition plus one list entry.
 
 Java and Kotlin use separate grammars for `.java`, `.kt`, and `.kts` files. Declarations keep their
 names, package and enclosing type, and authored byte ranges. `rift-collect static` records the
-names at call, reference, and import sites. `rift-collect lsp` uses those positions to resolve
-targets in its supplied source inventory.
+names at call, reference, and import sites. The compiler collector resolves
+those occurrences under the selected compilation. JVM semantic publication requires exact
+candidate bindings and retains unmatched physical observations as unresolved. Module-path
+entries remain separate from the classpath, and javac applies the selected root modules' graph.
 
 <VersionBadge version="v0.0.66" languages={["HTML", "CSS", "Vue", "Svelte", "Angular", "C", "C++", "Cython", "JSONC"]} />
 
@@ -1418,24 +1420,8 @@ owns literal inline templates and external templates inside that component's pac
 unrelated HTML file keeps ordinary HTML syntax. Dynamic or escaped templates, missing templates,
 and template sources outside the component package produce `framework_context_unresolved` warnings.
 
-Tailwind context requires an exact supported package version or an npm lockfile version, plus
-applicable configuration or stylesheet evidence. A captured npm lockfile pin takes precedence
-over the declared version. An invalid or unsupported pin leaves context unresolved. Version 3
-uses `tailwind.config.*` or captured
-`@tailwind` syntax. Version 4 uses a captured CSS import of `tailwindcss`. Explicit
-[`providers.syntax.frameworks`](/docs/developer/configuration#providers) entries supply context
-when captured evidence leaves it unresolved.
-
-Under that context, static HTML, JSX, Angular, Vue, and Svelte classes publish authored utility
-and variant names. CSS publishes `@apply` names, version 3 custom utilities inside
-`@layer utilities`, and version 4 `@utility`, `@custom-variant`, and `@theme` names. Configuration,
-stylesheet, and theme references retain their authored ranges. Dynamic class expressions keep
-their original syntax and produce warnings. Rift does not choose a conditional branch or
-construct names from an expression. These facts do not establish whether a compiler generates
-a utility.
-
 Context applies after raw parsing. Raw cached facts keep their parser identity and source
-digest. Changed package, component, configuration, or stylesheet evidence rebuilds framework
+digest. Changed package or component evidence rebuilds framework
 facts over the current bytes. `SyntaxFacts` records `SyntaxOrigin::Provider` for raw facts and
 `SyntaxOrigin::Framework` for contextual facts. `SyntaxFactsParts` retains that origin through
 checked restoration. Package raw reuse accepts only provider origin, including raw embedded
@@ -1526,7 +1512,7 @@ come from the global index.
 `ExactPackageLimits::with_declarations` sets the declaration bound for semantic assembly.
 Stub and implementation declarations both count.
 `ExactPackageLimits::from_configuration` validates the configuration and uses the file, aggregate
-byte, declaration, and edge bounds from [`[source]`](/docs/developer/configuration#source).
+byte and declaration bounds from [`[source]`](/docs/developer/configuration#source).
 
 The adapter also applies per-file parsing bounds from
 [`[providers.syntax]`](/docs/developer/configuration#providers), documentation collection
@@ -1670,11 +1656,11 @@ The stored artifact opens with a `header`: the namespace, the release, coverage,
 count of each record kind, and the retained source bytes, which a reader checks before it decodes
 any record. `records` follows. Each source unit holds the
 declarations, edges, occurrences, and search documents read from it, and writes once what its rows
-share: its identity when the namespace and path spell it, the origin of its declarations, the source a
-complete unit already holds, and `base`, the module whose declaration spans the unit. Objects and
-edges without an occurrence follow the units. A symbol inside a unit is written relative to `base`
-(`.`, `./path`, `.#fragment`), any other symbol of the namespace from its language segment
-(`python/demo#leaf`), and a symbol of another namespace whole.
+share: its source address, the origin of its declarations, the source a complete unit already
+holds, and `base`, the module whose declaration spans the unit. Objects and edges without an
+occurrence follow the units. A symbol inside a unit is written relative to `base`
+(`.`, `./path`, `.#fragment`), and another symbol from its language segment (`python/demo#leaf`).
+The declaration's structured origin supplies its package or runtime context.
 
 The `rift-analysis` build computes `analyzer_revision` from the same inputs as the manifest. The
 publication's own schema is exported to
@@ -1727,7 +1713,7 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
     {
       "kind": "call",
       "kinds": ["calls"],
-      "to": "rift://symbol/pypi/demo/~/python/demo/core#echo",
+      "to": "rift://symbol/python/demo/core#echo",
       "occurrence": {
         "unit": "rift://source?namespace=pypi&package=demo&path=demo/core.py",
         "range": { "start": 64, "end": 68 }
@@ -1741,7 +1727,7 @@ them before writing. Its output is one `ProducerFacts` JSON value per language:
   ],
   "occurrences": [
     {
-      "symbol": "rift://symbol/pypi/demo/~/python/demo/core#echo",
+      "symbol": "rift://symbol/python/demo/core#echo",
       "unit": "rift://source?namespace=pypi&package=demo&path=demo/core.py",
       "range": { "start": 4, "end": 8 }
     }

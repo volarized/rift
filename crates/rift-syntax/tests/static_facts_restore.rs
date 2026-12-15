@@ -7,10 +7,9 @@ use std::collections::BTreeMap;
 
 use rift_core::ProjectPath;
 use rift_syntax::{
-    ByteRange, CssSyntaxProvider, DocumentPlacement, JavaScriptSyntaxProvider, PlacedAlias,
-    ShippedLanguage, StaticBindingKind, StaticCommonJsExport, StaticFacts, StaticFactsParts,
-    StaticFunctionContext, SyntaxDocument, SyntaxExportKind, SyntaxFacts, SyntaxFactsParts,
-    SyntaxLimits, SyntaxProvider, SyntaxSource, TypeScriptDialect, tailwind_symbols,
+    ByteRange, DocumentPlacement, JavaScriptSyntaxProvider, PlacedAlias, ShippedLanguage,
+    StaticBindingKind, StaticCommonJsExport, StaticFacts, StaticFactsParts, StaticFunctionContext,
+    SyntaxDocument, SyntaxExportKind, SyntaxFacts, SyntaxFactsParts, SyntaxLimits, SyntaxSource,
 };
 
 fn parsed(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
@@ -589,16 +588,16 @@ fn macro_module_items_need_a_closing_semicolon() {
     assert_eq!(modules, [vec!["mod declared;"], vec![]]);
 }
 
-/// Placements that differ only in an export alias have different digests.
+/// Placements that differ only in an export alias have different keys.
 #[test]
-fn placement_digest_covers_every_alias_field() {
+fn placement_key_covers_every_alias_field() {
     let path = ProjectPath::new("src/facade.rs").expect("path");
     let alias = |target: &str| PlacedAlias {
         target_source: None,
         name: "Job".to_owned(),
         qualified_name: "Job".to_owned(),
-        identity: rift_protocol::identity::SymbolFqdn::parse(
-            "rift://symbol/local/~/rust/fixture/facade/Job",
+        identity: rift_protocol::identity::SymbolAddress::parse(
+            "rift://symbol/rust/fixture/facade/Job",
         )
         .expect("alias identity"),
         target_identity: rift_core::declaration_address(
@@ -615,8 +614,8 @@ fn placement_digest_covers_every_alias_field() {
         DocumentPlacement::project_path(&path)
             .expect("placement")
             .with_aliases(aliases)
-            .placement_digest()
-            .expect("digest")
+            .placement_key()
+            .expect("key")
     };
     let bare = placed(Vec::new());
     let task = placed(vec![alias("task")]);
@@ -651,43 +650,6 @@ fn class_export_initializations_refuse_other_object_calls() {
     assert!(!initialization(&format!(
         "{marker}{placeholder}Object.keys(exports);\n"
     )));
-}
-
-#[test]
-fn tailwind_reads_expression_class_literals_and_leaves_other_rules() {
-    let limits = SyntaxLimits::default();
-    let tsx = TypeScriptDialect::Tsx.provider();
-    let text = "const panel = <section className={\"flex\"} />;";
-    let path = ProjectPath::new("src/panel.tsx").expect("fixture path");
-    let source = SyntaxSource {
-        path: &path,
-        text,
-        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
-    };
-    let document = tsx.analyze(source, limits).expect("source document");
-    let facts = tailwind_symbols(source, &document, 4, limits).expect("Tailwind facts");
-    assert!(facts.symbols.iter().any(|symbol| symbol.name == "flex"));
-
-    let css = CssSyntaxProvider::default();
-    let text = "@media (min-width: 1px) { .panel { color: rgb(0 0 0); } }\n@unknown-rule thing;\n.mark { color: theme(colors.red); }\n";
-    let path = ProjectPath::new("src/panel.css").expect("fixture path");
-    let source = SyntaxSource {
-        path: &path,
-        text,
-        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
-    };
-    let document = css.analyze(source, limits).expect("source document");
-    let facts = tailwind_symbols(source, &document, 4, limits).expect("Tailwind facts");
-    let names = facts
-        .symbols
-        .iter()
-        .map(|symbol| symbol.name.as_str())
-        .collect::<Vec<_>>();
-    assert!(
-        !names
-            .iter()
-            .any(|name| name.contains("media") || name.contains("unknown") || name.contains("rgb"))
-    );
 }
 
 #[test]

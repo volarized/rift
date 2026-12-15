@@ -555,7 +555,7 @@ fn edges() -> Value {
                             "summary": "Exact edge request",
                             "value": {
                                 "edges": {
-                                    "fqdn": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
+                                    "fqdn": "rift://symbol/python/idna/codec#Codec",
                                     "direction": "out",
                                     "kinds": ["contains"],
                                 },
@@ -628,8 +628,9 @@ fn flows() -> Value {
                         "pair": {
                             "summary": "Flows between two package symbols",
                             "value": {
-                                "from": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode",
-                                "to": "rift://symbol/pypi/idna/~/python/idna/core#encode",
+                                "from": "rift://symbol/python/idna/codec#Codec/encode",
+                                "to": "rift://symbol/python/idna/core#encode",
+                                "context": {"kind":"package","manager":"pypi","registry":"pypi.org","name":"idna"},
                                 "registry": "pypi.org",
                                 "revision": "rift://revision/pypi/idna@3.12",
                             },
@@ -648,12 +649,12 @@ fn flows() -> Value {
                             "pair": {
                                 "summary": "One flow",
                                 "value": {
-                                    "from": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode",
-                                    "to": "rift://symbol/pypi/idna/~/python/idna/core#encode",
+                                    "from": "rift://symbol/python/idna/codec#Codec/encode",
+                                    "to": "rift://symbol/python/idna/core#encode",
                                     "revision": "rift://revision/pypi/idna@3.12",
                                     "flows": [{"steps": [
-                                        {"symbol": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode"},
-                                        {"symbol": "rift://symbol/pypi/idna/~/python/idna/core#encode", "kind": "calls"},
+                                        {"symbol": "rift://symbol/python/idna/codec#Codec/encode"},
+                                        {"symbol": "rift://symbol/python/idna/core#encode", "kind": "calls"},
                                     ]}],
                                 },
                             },
@@ -678,7 +679,8 @@ fn symbols() -> Value {
                     "examples": {
                         "exact": {
                             "value": {
-                                "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
+                                "fqdn": "rift://symbol/rust/itoa#Buffer",
+                                "context": {"kind":"package","manager":"cargo","registry":"crates.io","name":"itoa"},
                                 "registry": "crates.io",
                                 "revision": "rift://revision/cargo/itoa@1.0.18",
                                 "max_results": 5,
@@ -831,7 +833,7 @@ fn search_200_valid_value_items_1() -> Value {
             "version": "1.0.18",
         },
         "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
+            "fqdn": "rift://symbol/rust/itoa#Buffer",
             "registry": "crates.io",
             "language": "rust",
             "name": "Buffer",
@@ -880,7 +882,7 @@ fn search_200_valid_value_items_2() -> Value {
             "version": "1.0.18",
         },
         "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer/format",
+            "fqdn": "rift://symbol/rust/itoa#Buffer/format",
             "registry": "crates.io",
             "language": "rust",
             "name": "format",
@@ -896,7 +898,7 @@ fn search_200_valid_value_items_2() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
+            "container": "rift://symbol/rust/itoa#Buffer",
             "modifiers": [],
             "visibility": "pub",
             "types": [],
@@ -941,7 +943,7 @@ fn search_200_valid_value_items_3() -> Value {
             "version": "1.0.18",
         },
         "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer/new",
+            "fqdn": "rift://symbol/rust/itoa#Buffer/new",
             "registry": "crates.io",
             "language": "rust",
             "name": "new",
@@ -957,7 +959,7 @@ fn search_200_valid_value_items_3() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
+            "container": "rift://symbol/rust/itoa#Buffer",
             "modifiers": [],
             "visibility": "pub",
             "types": [],
@@ -1002,7 +1004,7 @@ fn search_200_valid_value_items_4() -> Value {
             "version": "1.0.18",
         },
         "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa/private#Sealed/write",
+            "fqdn": "rift://symbol/rust/itoa/private#Sealed/write",
             "registry": "crates.io",
             "language": "rust",
             "name": "write",
@@ -1018,7 +1020,7 @@ fn search_200_valid_value_items_4() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/cargo/itoa/~/rust/itoa/private#Sealed",
+            "container": "rift://symbol/rust/itoa/private#Sealed",
             "modifiers": [],
             "visibility": "private",
             "types": [],
@@ -1058,7 +1060,7 @@ fn search_200_valid_value_items_5() -> Value {
             "version": "1.0.18",
         },
         "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Integer",
+            "fqdn": "rift://symbol/rust/itoa#Integer",
             "registry": "crates.io",
             "language": "rust",
             "name": "Integer",
@@ -1107,7 +1109,7 @@ fn search_200_valid_value_items_6() -> Value {
             "version": "1.0.18",
         },
         "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa/private#Sealed",
+            "fqdn": "rift://symbol/rust/itoa/private#Sealed",
             "registry": "crates.io",
             "language": "rust",
             "name": "Sealed",
@@ -1123,7 +1125,7 @@ fn search_200_valid_value_items_6() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/cargo/itoa/~/rust/itoa/private",
+            "container": "rift://symbol/rust/itoa/private",
             "modifiers": [],
             "visibility": "pub",
             "types": [],
@@ -1283,7 +1285,7 @@ fn search_200_documentation_value_items_2_documentation() -> Value {
                     },
                 },
             ],
-            "symbol": "rift://symbol/cargo/itoa/~/rust/itoa#Integer",
+            "symbol": "rift://symbol/rust/itoa#Integer",
         },
         "source": {
             "identity": {
@@ -1354,7 +1356,7 @@ fn search_200_documentation_value_items_3_documentation() -> Value {
                     },
                 },
             ],
-            "symbol": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
+            "symbol": "rift://symbol/rust/itoa#Buffer",
         },
         "source": {
             "identity": {
@@ -1438,7 +1440,7 @@ fn search_200_documentation() -> Value {
 fn edges_200_value_symbols_1() -> Value {
     json!({
         "symbol": {
-            "fqdn": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
+            "fqdn": "rift://symbol/python/idna/codec#Codec",
             "registry": "pypi.org",
             "language": "python",
             "name": "Codec",
@@ -1484,7 +1486,7 @@ fn edges_200_value_symbols_1() -> Value {
 fn edges_200_value_symbols_2() -> Value {
     json!({
         "symbol": {
-            "fqdn": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/decode",
+            "fqdn": "rift://symbol/python/idna/codec#Codec/decode",
             "registry": "pypi.org",
             "language": "python",
             "name": "decode",
@@ -1500,7 +1502,7 @@ fn edges_200_value_symbols_2() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
+            "container": "rift://symbol/python/idna/codec#Codec",
             "signatures": [
                 {
                     "display": "def decode(self, data: bytes, errors: str = \"strict\") -> Tuple[str, int]:",
@@ -1537,7 +1539,7 @@ fn edges_200_value_symbols_2() -> Value {
 fn edges_200_value_symbols_3() -> Value {
     json!({
         "symbol": {
-            "fqdn": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode",
+            "fqdn": "rift://symbol/python/idna/codec#Codec/encode",
             "registry": "pypi.org",
             "language": "python",
             "name": "encode",
@@ -1553,7 +1555,7 @@ fn edges_200_value_symbols_3() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
+            "container": "rift://symbol/python/idna/codec#Codec",
             "signatures": [
                 {
                     "display": "def encode(self, data: str, errors: str = \"strict\") -> Tuple[bytes, int]:",
@@ -1599,15 +1601,15 @@ fn edges_200_value() -> Value {
     json!({
         "groups": [
             {
-                "seed": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
+                "seed": "rift://symbol/python/idna/codec#Codec",
                 "edges": [
                     {
                         "id": "158b56c8",
                         "edge": {
-                            "from": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
+                            "from": "rift://symbol/python/idna/codec#Codec",
                             "kind": "contains",
                             "kinds": ["contains"],
-                            "to": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/decode",
+                            "to": "rift://symbol/python/idna/codec#Codec/decode",
                             "derivation": "resolution",
                             "producer": {
                                 "name": "canonical-containment",
@@ -1618,10 +1620,10 @@ fn edges_200_value() -> Value {
                     {
                         "id": "31fe0ffe",
                         "edge": {
-                            "from": "rift://symbol/pypi/idna/~/python/idna/codec#Codec",
+                            "from": "rift://symbol/python/idna/codec#Codec",
                             "kind": "contains",
                             "kinds": ["contains"],
-                            "to": "rift://symbol/pypi/idna/~/python/idna/codec#Codec/encode",
+                            "to": "rift://symbol/python/idna/codec#Codec/encode",
                             "derivation": "resolution",
                             "producer": {
                                 "name": "canonical-containment",
@@ -1630,8 +1632,7 @@ fn edges_200_value() -> Value {
                         },
                     },
                 ],
-                "complete": true,
-            },
+                },
         ],
         "symbols": edges_200_value_symbols(),
         "sources": [
@@ -1660,7 +1661,7 @@ fn symbols_200_exact_value() -> Value {
     json!({
         "outcome": "found",
         "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
+            "fqdn": "rift://symbol/rust/itoa#Buffer",
             "registry": "crates.io",
             "language": "rust",
             "name": "Buffer",
@@ -1726,7 +1727,7 @@ fn symbols_200_exact() -> Value {
 fn patterns_200_valid_value_items_1_declaration() -> Value {
     json!({
         "symbol": {
-            "fqdn": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer/format",
+            "fqdn": "rift://symbol/rust/itoa#Buffer/format",
             "registry": "crates.io",
             "language": "rust",
             "name": "format",
@@ -1742,7 +1743,7 @@ fn patterns_200_valid_value_items_1_declaration() -> Value {
                 },
                 "source_kind": "authored",
             },
-            "container": "rift://symbol/cargo/itoa/~/rust/itoa#Buffer",
+            "container": "rift://symbol/rust/itoa#Buffer",
             "modifiers": [],
             "visibility": "pub",
             "types": [],

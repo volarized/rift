@@ -1,20 +1,10 @@
-//! Read projection of producer rows into logical edges.
+//! Target evidence of logical edges.
 
-use std::collections::BTreeMap;
-
-use crate::read::{Edge, ExactKind, SourceAddress, SourceUnitSpan, SymbolFqdn};
+use crate::read::{Edge, SourceUnitSpan, SymbolAddress};
 use crate::revision::Revision;
 
-type EdgeIdentity = (
-    SymbolFqdn,
-    ExactKind,
-    SymbolFqdn,
-    Option<(SourceAddress, u64, u64)>,
-    Option<Revision>,
-);
-
 pub(crate) fn valid_target_evidence(
-    target: &SymbolFqdn,
+    _target: &SymbolAddress,
     contribution: Option<&SourceUnitSpan>,
     release: Option<&Revision>,
 ) -> bool {
@@ -22,7 +12,14 @@ pub(crate) fn valid_target_evidence(
         contribution.range.start <= contribution.range.end
             && contribution.range.end <= 9_007_199_254_740_991
     }) && release.is_none_or(|release| {
-        release.release_version().is_some() && release.answers_for_symbol(target)
+        release.release_version().is_some()
+            && contribution.is_none_or(|span| {
+                release.owner().is_some_and(|owner| {
+                    span.unit
+                        .released_path()
+                        .is_some_and(|(source_owner, _)| source_owner == owner)
+                })
+            })
     })
 }
 
@@ -49,37 +46,5 @@ impl Edge {
                 .map(|span| (&span.unit, span.range.start, span.range.end)),
             self.target_revision.as_ref(),
         )
-    }
-
-    /// Merges producer rows by endpoints, exact kind, occurrence and target release.
-    /// The first row supplies evidence in first-seen order. A later row can supply an
-    /// absent target contribution. `providers` is the sorted set from every row.
-    /// Work is O(n log n) for the caller's bounded input of n rows.
-    #[must_use]
-    pub fn merged(edges: impl IntoIterator<Item = Self>) -> Vec<Self> {
-        let mut positions = BTreeMap::<EdgeIdentity, usize>::new();
-        let mut merged: Vec<Self> = Vec::new();
-        for edge in edges {
-            let key = (
-                edge.from.clone(),
-                edge.kind.clone(),
-                edge.to.clone(),
-                edge.occurrence
-                    .as_ref()
-                    .map(|span| (span.unit.clone(), span.range.start, span.range.end)),
-                edge.target_revision.clone(),
-            );
-            if let Some(position) = positions.get(&key) {
-                let existing = &mut merged[*position];
-                existing.providers.extend(edge.providers);
-                if existing.target_source.is_none() {
-                    existing.target_source = edge.target_source;
-                }
-            } else {
-                positions.insert(key, merged.len());
-                merged.push(edge);
-            }
-        }
-        merged
     }
 }

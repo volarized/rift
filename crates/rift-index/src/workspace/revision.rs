@@ -399,17 +399,18 @@ impl BuildRead {
     }
 
     /// The file at `path`, with the content the peer holds there, when the open `file`
-    /// holds the same blob: its stat equals its Git index entry under Git's racy rule,
-    /// and the peer holds that blob, with the same executable bit, at the same path. No
-    /// byte of the file is read. Every other file answers nothing and is read.
+    /// holds the same blob: its stat proves its Git index entry as [`Self::stat_blob`]
+    /// reads it, and the peer holds that blob, with the same executable bit, at the same
+    /// path. No byte of the file is read. Every other file answers nothing and is read.
     pub(crate) fn take_from_peer(
         &self,
         path: &ProjectPath,
         file: &fs::File,
         metadata: &fs::Metadata,
+        held: Option<FileStat>,
     ) -> Option<TextSourceFile> {
         let peer = self.peer.as_ref()?;
-        let identity = self.git.as_ref()?.blob(path.as_str(), file)?;
+        let identity = self.stat_blob(path, file, FileStat::of(metadata), held)?;
         let executable = metadata_is_executable(metadata);
         let content = peer.index.held_content(
             path,
@@ -430,6 +431,24 @@ impl BuildRead {
         ))
     }
 
+    /// The blob the Git index entry at `path` stages, when the stat of the open `file`
+    /// equals the entry's under Git's racy rule and `stat` has not moved from `held`, the
+    /// stat the publication proved there. A same-length rewrite that restores the
+    /// modification time leaves Git's entry matching while the full stat moved, so the
+    /// stat Rift proved outranks the entry's.
+    fn stat_blob(
+        &self,
+        path: &ProjectPath,
+        file: &fs::File,
+        stat: FileStat,
+        held: Option<FileStat>,
+    ) -> Option<FileIdentity> {
+        if held.is_some_and(|held| held != stat) {
+            return None;
+        }
+        self.git.as_ref()?.blob(path.as_str(), file)
+    }
+
     /// The proof these reads give a capture.
     pub(crate) fn proof(&self) -> ReadProof {
         self.proof.clone()
@@ -440,15 +459,15 @@ impl BuildRead {
     ///
     /// A file whose stat moved during the read has no identity its bytes are known to
     /// match, so it keeps an unproven stat identity and the next capture reads it again.
-    /// A tracked file holds the blob its Git index entry stages when its stat proves it,
-    /// or else when its bytes are that blob's, so one tree state keys each tracked file
-    /// by its blob whichever build reads it. Every other file is keyed by its stat.
+    /// A tracked file holds the blob its Git index entry stages when its stat proves it
+    /// as [`Self::stat_blob`] reads it against `held`, or else when its bytes are that
+    /// blob's. Every other file is keyed by its stat.
     pub(crate) fn record(
         &self,
         path: &ProjectPath,
         (file, bytes): (&fs::File, &[u8]),
-        before: FileStat,
-        after: FileStat,
+        (before, after): (FileStat, FileStat),
+        held: Option<FileStat>,
     ) -> ReadRecord {
         if before != after {
             return ReadRecord {
@@ -468,7 +487,7 @@ impl BuildRead {
                 proven: stat_proven,
             };
         };
-        if let Some(identity) = git.blob(path.as_str(), file) {
+        if let Some(identity) = self.stat_blob(path, file, before, held) {
             return ReadRecord {
                 identity,
                 stat: before,

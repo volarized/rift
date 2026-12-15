@@ -20,12 +20,13 @@ pub(super) use initializers::{InitializerCalls, InitializerLibrary};
 pub(super) use names::ReassignedLocalRead;
 pub(super) use references::PythonNameSites;
 
+use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
-    ByteRange, PythonBuiltin, PythonKeyword, StaticBinding, StaticBindingKind, StaticCall,
-    StaticCallee, SyntaxSymbol,
+    ByteRange, PythonBuiltin, PythonExtension, PythonKeyword, PythonName, StaticBinding,
+    StaticBindingKind, StaticCall, StaticCallee, SyntaxSymbol,
 };
 
 pub(super) use self::star_imports::Read;
@@ -37,7 +38,7 @@ use crate::analyzer::module::python::{importable_namespace, python_import_target
 pub(super) struct PythonImportQualifier<'source> {
     pub(super) module: ByteRange,
     terminal: Target<'source>,
-    from: rift_protocol::identity::SymbolFqdn,
+    from: rift_protocol::identity::SymbolAddress,
 }
 
 impl<'source> PythonImportQualifier<'source> {
@@ -67,20 +68,17 @@ pub(super) struct EdgePythonModules {
 }
 
 impl EdgePythonModules {
-    pub(super) fn build_edge(files: &BTreeMap<&str, File<'_>>, work: &mut Work) -> Option<Self> {
-        let mut paths = BTreeMap::<_, Option<String>>::new();
-        let mut stubs = BTreeMap::new();
+    pub(super) fn build_edge(files: &BTreeMap<&str, File<'_>>, work: &mut Work) -> Self {
+        let mut found = BTreeMap::<String, BTreeMap<&str, RootFiles<'_>>>::new();
         for file in files
             .values()
-            .filter(|file| file.document.facts.language().name == "python")
+            .filter(|file| file.document.facts.shipped_language() == Some(ShippedLanguage::Python))
         {
-            if !work.charge() {
-                return None;
+            work.charge();
+            if file.document.placement.unit().key().as_str() != file.document.path.as_str() {
+                continue;
             }
-            let Some(identity) = file
-                .qualified_target(".")
-                .and_then(Target::admitted_identity)
-            else {
+            let Some(identity) = file.document.placement.logical_identity(".") else {
                 continue;
             };
             let logical_path = identity.path();
@@ -88,25 +86,49 @@ impl EdgePythonModules {
                 continue;
             };
             let path = file.document.path.as_str();
-            paths
+            let Some((stem, extension)) = PythonExtension::split(path) else {
+                continue;
+            };
+            let (directory, package) = match stem.rsplit_once('/') {
+                Some((directory, name)) if PythonName::DunderInit.matches(name) => {
+                    (directory, true)
+                }
+                None if PythonName::DunderInit.matches(stem) => ("", true),
+                _ => (stem, false),
+            };
+            let relative = module.join("/");
+            // A file whose directory does not end in its module path forms its own root.
+            let root = directory
+                .strip_suffix(relative.as_str())
+                .filter(|root| root.is_empty() || root.ends_with('/'))
+                .unwrap_or(directory);
+            found
                 .entry(module.join("."))
-                .and_modify(|entry| {
-                    if let Some(implementation) = entry.as_deref() {
-                        // Physical path order visits a .py file before its adjacent .pyi.
-                        if path
-                            .strip_suffix(".pyi")
-                            .is_some_and(|stem| implementation.strip_suffix(".py") == Some(stem))
-                        {
-                            stubs.insert(implementation.to_owned(), path.to_owned());
-                            return;
-                        }
-                        stubs.remove(implementation);
-                    }
-                    *entry = None;
-                })
-                .or_insert_with(|| Some(path.to_owned()));
+                .or_default()
+                .entry(root)
+                .or_default()
+                .insert(path, package, extension);
         }
-        Some(Self { paths, stubs })
+        let mut paths = BTreeMap::new();
+        let mut stubs = BTreeMap::new();
+        for (name, roots) in found {
+            // The order of several import roots is unknown here, so their module stays unselected.
+            let selected = match roots.into_values().collect::<Vec<_>>().as_slice() {
+                [files] => files.select(),
+                _ => (None, None),
+            };
+            let path = match selected {
+                (Some(runtime), Some(checked)) => {
+                    if checked != runtime {
+                        stubs.insert(runtime.to_owned(), checked.to_owned());
+                    }
+                    Some(runtime)
+                }
+                (runtime, checked) => runtime.or(checked),
+            };
+            paths.insert(name, path.map(str::to_owned));
+        }
+        Self { paths, stubs }
     }
 
     fn path(&self, name: &str) -> Option<&str> {
@@ -142,6 +164,40 @@ impl EdgePythonModules {
             .next()
             .is_some_and(|name| matches!(name, "__init__.py" | "__init__.pyi"));
         Some(python_import_target(anchor, package, module)?.join("."))
+    }
+}
+
+/// The files one import root holds for a module name.
+#[derive(Default)]
+struct RootFiles<'path> {
+    package_py: Option<&'path str>,
+    package_pyi: Option<&'path str>,
+    module_py: Option<&'path str>,
+    module_pyi: Option<&'path str>,
+}
+
+impl<'path> RootFiles<'path> {
+    fn insert(&mut self, path: &'path str, package: bool, extension: PythonExtension) {
+        let slot = match (package, extension) {
+            (true, PythonExtension::Py) => &mut self.package_py,
+            (true, PythonExtension::Pyi) => &mut self.package_pyi,
+            (false, PythonExtension::Py) => &mut self.module_py,
+            (false, PythonExtension::Pyi) => &mut self.module_pyi,
+        };
+        *slot = Some(path);
+    }
+
+    /// The file the runtime path finder imports and the one a type checker reads. Both take a
+    /// regular package before a module file of the same name; the checker takes a stub first
+    /// in each place, so it differs from the runtime file only where it reads a stub.
+    fn select(&self) -> (Option<&'path str>, Option<&'path str>) {
+        let runtime = self.package_py.or(self.module_py);
+        let checked = self
+            .package_pyi
+            .or(self.package_py)
+            .or(self.module_pyi)
+            .or(self.module_py);
+        (runtime, checked)
     }
 }
 
@@ -227,7 +283,11 @@ impl<'source> Index<'source> {
             }
             _ => self.edge_python_name(file, call.callee_range, work)?,
         };
-        self.python_callable_alias(target, work)
+        // A stub declaration gives type evidence alone; a call binds at runtime.
+        self.python_callable_alias(target, work).filter(|target| {
+            PythonExtension::split(target.file.path.as_str())
+                .is_none_or(|(_, extension)| !extension.is_stub())
+        })
     }
 
     /// A local name bound more than once in one callable scope, by assignments that all
@@ -258,9 +318,7 @@ impl<'source> Index<'source> {
         let mut count = 0_usize;
         let mut has_none = false;
         for binding in candidates {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if matches!(mode, ReceiverJoin::NonNone)
                 && binding.kind == StaticBindingKind::PythonNone
             {
@@ -331,7 +389,7 @@ impl<'source> Index<'source> {
                 return Some(target);
             }
             let name = target.symbol.name_range?;
-            if !work.charge() || !visited.insert((target.file.path.as_str(), name.start)) {
+            if !visited.insert((target.file.path.as_str(), name.start)) {
                 return None;
             }
             if let Some(class) = self.python_aliases.target(target) {
@@ -360,7 +418,7 @@ impl<'source> Index<'source> {
             .into_iter()
             .flatten()
         {
-            if !work.charge() || binding.scope.contains(receiver.start) {
+            if binding.scope.contains(receiver.start) {
                 return None;
             }
         }
@@ -373,9 +431,7 @@ impl<'source> Index<'source> {
         let caller = file.enclosing_callable(call.range)?;
         let receivers = file.python_receivers.get(&caller.symbol.item_range)?;
         for &binding in receivers {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if let StaticBindingKind::PythonReceiver { class_name } = binding.kind {
                 let selected = edge_python_binding(
                     self,
@@ -418,9 +474,7 @@ impl<'source> Index<'source> {
             .map(str::trim)
             .filter(|name| !name.is_empty())
         {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             value = match value {
                 Value::Module(name) => match self
                     .edge_python
@@ -442,9 +496,7 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<(Value<'source>, &'source str)> {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         if let Some(call) = file.python_longest_call(range) {
             let target = self.edge_python_call(file, call, work)?;
             let class = self.python_call_result(target, work)?;
@@ -497,7 +549,6 @@ impl<'source> Index<'source> {
         binding: &StaticBinding,
         terminal: Target<'source>,
         original: &StaticOccurrence,
-        work: &mut Work,
     ) -> Option<StaticOccurrence> {
         let StaticBindingKind::PythonImport {
             module,
@@ -514,7 +565,6 @@ impl<'source> Index<'source> {
         if self
             .edge_python
             .same_module(terminal.file.path.as_str(), written.document.path.as_str())
-            || !work.charge()
         {
             return None;
         }
@@ -554,10 +604,8 @@ impl<'source> Index<'source> {
                 {
                     continue;
                 }
-                if !work.charge() {
-                    return;
-                }
-                if file.inactive(binding.name, work) {
+                work.charge();
+                if file.inactive(binding.name) {
                     continue;
                 }
                 if let Some((_, Some(target))) = self.import_target(file, binding, work)
@@ -717,12 +765,10 @@ impl<'source> Index<'source> {
     ) -> Option<(ImportTargets<'source>, ModuleAliases<'source>)> {
         let mut targets = ImportTargets::default();
         let mut aliases = Vec::new();
-        let collect_aliases = work.budget.remaining() > super::FILE_WORK_FLOOR;
+
         for file in self.python_files() {
             for binding in file.facts.bindings() {
-                if !work.charge() {
-                    return None;
-                }
+                work.charge();
                 if matches!(
                     binding.kind,
                     StaticBindingKind::PythonImport {
@@ -731,9 +777,8 @@ impl<'source> Index<'source> {
                     }
                 ) {
                     let name = (file.document.path.as_str(), file.text(binding.name)?);
-                    self.follow_imports(name, &mut targets, work)?;
-                } else if collect_aliases
-                    && matches!(binding.kind, StaticBindingKind::PythonAlias { .. })
+                    self.follow_imports(name, &mut targets, work);
+                } else if matches!(binding.kind, StaticBindingKind::PythonAlias { .. })
                     && file.python_module_binding(binding)
                 {
                     aliases.push((file.document.path.as_str(), binding));
@@ -750,12 +795,10 @@ impl<'source> Index<'source> {
         mut name: ModuleName<'source>,
         targets: &mut ImportTargets<'source>,
         work: &mut Work,
-    ) -> Option<()> {
+    ) {
         let mut chain = BTreeSet::new();
         let target = loop {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if let Some(known) = targets.0.get(&name) {
                 break *known;
             }
@@ -764,14 +807,12 @@ impl<'source> Index<'source> {
             }
             match self.imported_name(name, work) {
                 Some(next) => name = next,
-                None if work.exhausted => return None,
                 None => break Some(name),
             }
         };
         targets
             .0
             .extend(chain.into_iter().map(|name| (name, target)));
-        Some(())
     }
 
     /// The name of a selected module that the one binding of `name` imports.
@@ -830,7 +871,7 @@ impl<'source> Index<'source> {
         };
         if implementation.document.facts.has_errors()
             || implementation.python_globals.contains_key(name)
-            || implementation.blocked(0, work)
+            || implementation.blocked(0)
             || !matches!(
                 self.python_star_export(implementation, name, work),
                 StarName::None
@@ -839,9 +880,7 @@ impl<'source> Index<'source> {
             return Some(implementation);
         }
         for binding in implementation.by_name.get(name).into_iter().flatten() {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if implementation.python_module_binding(binding)
                 && !matches!(binding.kind, StaticBindingKind::PythonGuard { .. })
             {
@@ -869,7 +908,7 @@ impl<'source> Index<'source> {
         }
         let mut visited = BTreeSet::new();
         loop {
-            if !work.charge() || !visited.insert((file.document.path.as_str(), name)) {
+            if !visited.insert((file.document.path.as_str(), name)) {
                 return None;
             }
             let identity = file.qualified_target(".")?.admitted_identity()?;
@@ -1023,7 +1062,7 @@ impl<'source> Index<'source> {
         position: u64,
         work: &mut Work,
     ) -> Binding<'source> {
-        if file.blocked(position, work) {
+        if file.blocked(position) {
             return Binding::Blocked;
         }
         let Some(end) = position.checked_add(1) else {
@@ -1063,10 +1102,8 @@ impl<'source> Index<'source> {
                 file.python_deletion_before(name, selected.scope, position, work),
             ),
         };
-        if work.exhausted {
-            return None;
-        }
-        let later = later_bindings(file, bindings, scope, position, work)?;
+
+        let later = later_bindings(file, bindings, scope, position, work);
         let candidates = bindings.iter().copied().filter(|binding| {
             Scope::of(file, binding) == scope
                 && !later.contains(&binding.name.start)
@@ -1086,10 +1123,10 @@ impl<'source> Index<'source> {
         });
         if deletion.is_some() {
             // A guard can narrow a rebound value. It cannot give a deleted name a value.
-            let rebound = candidates.clone().any(|binding| {
-                !work.charge() || !matches!(binding.kind, StaticBindingKind::PythonGuard { .. })
-            });
-            if !rebound || work.exhausted {
+            let rebound = candidates
+                .clone()
+                .any(|binding| !matches!(binding.kind, StaticBindingKind::PythonGuard { .. }));
+            if !rebound {
                 return None;
             }
         }
@@ -1104,7 +1141,7 @@ impl<'source> Index<'source> {
         // A star import can bind the `isinstance` a guard reads.
         let guard = matches!(selected.kind, StaticBindingKind::PythonGuard { .. });
         (selected.available_from <= position
-            && file.python_guard_available(selected, position, work)
+            && file.python_guard_available(selected, position)
             && (!guard
                 || matches!(
                     self.python_star(file, PythonBuiltin::Isinstance.as_str(), position, work),
@@ -1140,9 +1177,7 @@ impl File<'_> {
         }
         let mut latest = None;
         for deletion in deletions {
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if deletion.name.end <= position && deletion.block.contains(position) {
                 latest = latest.max(Some(deletion.name.end));
             }
@@ -1165,9 +1200,7 @@ impl File<'_> {
         loop {
             let mut best: Option<Scope> = None;
             for &binding in bindings {
-                if !work.charge() {
-                    return ScopeLookup::Blocked;
-                }
+                work.charge();
                 let scope = Scope::of(self, binding);
                 if !scope.range.contains(position)
                     || excluded.contains(&scope)
@@ -1190,9 +1223,7 @@ impl File<'_> {
             let mut declaration = None;
             let mut selected = false;
             for &binding in bindings {
-                if !work.charge() {
-                    return ScopeLookup::Blocked;
-                }
+                work.charge();
                 if Scope::of(self, binding) != scope {
                     continue;
                 }
@@ -1271,7 +1302,7 @@ fn later_bindings(
     scope: Scope,
     position: u64,
     work: &mut Work,
-) -> Option<BTreeSet<u64>> {
+) -> BTreeSet<u64> {
     let mut later = BTreeSet::new();
     let end = position.saturating_add(1);
     let callable = file.enclosing_callable(ByteRange {
@@ -1288,12 +1319,10 @@ fn later_bindings(
         || (scope.module && !in_body && !file.in_python_annotation(position)))
         && file.python_expressions.resolve(position, end).is_none();
     if !ordered {
-        return Some(later);
+        return later;
     }
     for &binding in bindings {
-        if !work.charge() {
-            return None;
-        }
+        work.charge();
         let repeated = file
             .facts
             .loops()
@@ -1303,7 +1332,7 @@ fn later_bindings(
             later.insert(binding.name.start);
         }
     }
-    Some(later)
+    later
 }
 
 impl File<'_> {
@@ -1316,12 +1345,7 @@ impl File<'_> {
             .is_some_and(|(_, &end)| position < end)
     }
 
-    pub(super) fn python_guard_available(
-        &self,
-        selected: &StaticBinding,
-        position: u64,
-        work: &mut Work,
-    ) -> bool {
+    pub(super) fn python_guard_available(&self, selected: &StaticBinding, position: u64) -> bool {
         if !matches!(selected.kind, StaticBindingKind::PythonGuard { .. }) {
             return true;
         }
@@ -1330,7 +1354,7 @@ impl File<'_> {
             .get(PythonBuiltin::Isinstance.as_str())
             .into_iter()
             .flatten()
-            .any(|binding| !work.charge() || binding.scope.contains(selected.name.start));
+            .any(|binding| binding.scope.contains(selected.name.start));
         if shadowed {
             return false;
         }
@@ -1352,7 +1376,7 @@ impl File<'_> {
         self.by_name.get(name).into_iter().flatten().all(|binding| {
             let later =
                 binding.name.start >= selected.available_from && binding.name.start < position;
-            work.charge() && !later
+            !later
         })
     }
 }

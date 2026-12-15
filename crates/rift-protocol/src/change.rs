@@ -61,6 +61,7 @@ impl LocalState {
 /// Independent local states compared by both change surfaces.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("rift:since" = "v0.0.126"))]
 #[schemars(extend("examples" = [{"from":{"revision":"HEAD"},"to":{}}]))]
 pub struct ChangeParams {
     /// State before the change; omitted selectors use Source defaults.

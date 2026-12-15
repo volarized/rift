@@ -4352,11 +4352,12 @@ dependencies = [
 name = "rift-collect"
 version = "0.0.125"
 dependencies = [
- "lsp-types",
  "rift-core",
  "rift-error",
  "rift-lsp",
+ "rift-protocol",
  "rift-syntax",
+ "rift-tracing",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -4518,6 +4519,7 @@ dependencies = [
  "rift-history-store",
  "rift-index",
  "rift-protocol",
+ "rift-provider",
  "rift-ranking",
  "rift-search",
  "rift-server",
@@ -4574,7 +4576,6 @@ dependencies = [
  "rift-error",
  "rift-protocol",
  "serde_json",
- "sha2",
 ]
 
 [[package]]
@@ -4613,10 +4614,12 @@ dependencies = [
  "data-encoding",
  "oxrdf",
  "oxttl",
+ "rift-analysis",
  "rift-core",
  "rift-error",
  "rift-index",
  "rift-protocol",
+ "rift-provider",
  "rift-ranking",
  "rift-tracing",
  "serde",

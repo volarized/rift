@@ -1,5 +1,7 @@
 //! A Python file that starts with spaces keeps its module-level names.
 
+use super::occurrence_support::{owned_occurrences, owner as occurrence_owner};
+
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::{WorkspaceIndex, WorkspaceIndexLimits};
 
@@ -25,15 +27,14 @@ fn rows(files: &[(&str, &str)]) -> (Vec<String>, u64) {
         &TextFileInclusion::default(),
     )
     .expect("index");
-    let mut rows = index
-        .edges()
-        .edges()
+    let mut rows = owned_occurrences(&index)
+        .into_iter()
         .map(|edge| {
             format!(
                 "{} {} {}",
-                edge.kind().as_ref(),
-                edge.from().as_str(),
-                edge.to().as_str()
+                edge.kinds[0].as_ref(),
+                occurrence_owner(&edge).as_str(),
+                edge.target.candidate.owner.as_str()
             )
         })
         .collect::<Vec<_>>();
@@ -64,14 +65,14 @@ fn started(first: &str, package: &str) -> (Vec<String>, u64) {
 fn python_names_do_not_depend_on_the_first_bytes_of_their_file() {
     let expected = started("", "");
     for row in [
-        "calls rift://symbol/local/~/python/pkg/b#use rift://symbol/local/~/python/pkg/a#leaf",
-        "calls rift://symbol/local/~/python/pkg/b#use rift://symbol/local/~/python/pkg/a#Item/read",
-        "extends rift://symbol/local/~/python/pkg/b#Sub rift://symbol/local/~/python/pkg/a#Item",
-        "imports rift://symbol/local/~/python/pkg/b rift://symbol/local/~/python/pkg/a",
-        "imports rift://symbol/local/~/python/pkg/b rift://symbol/local/~/python/pkg/a#leaf",
-        "imports rift://symbol/local/~/python/pkg/b rift://symbol/local/~/python/pkg/a#Item",
-        "reads rift://symbol/local/~/python/pkg/b#use rift://symbol/local/~/python/pkg/a#LIMIT",
-        "aliases rift://symbol/local/~/python/pkg#leaf rift://symbol/local/~/python/pkg/a#leaf",
+        "calls rift://symbol/python/pkg/b#use rift://symbol/python/pkg/a#leaf",
+        "calls rift://symbol/python/pkg/b#use rift://symbol/python/pkg/a#Item/read",
+        "extends rift://symbol/python/pkg/b#Sub rift://symbol/python/pkg/a#Item",
+        "imports rift://symbol/python/pkg/b rift://symbol/python/pkg/a",
+        "imports rift://symbol/python/pkg/b rift://symbol/python/pkg/a#leaf",
+        "imports rift://symbol/python/pkg/b rift://symbol/python/pkg/a#Item",
+        "reads rift://symbol/python/pkg/b#use rift://symbol/python/pkg/a#LIMIT",
+        "aliases rift://symbol/python/pkg#leaf rift://symbol/python/pkg/a#leaf",
     ] {
         assert!(expected.0.iter().any(|stored| stored == row), "{row}");
     }
@@ -99,18 +100,18 @@ fn python_scopes_of_one_definition_files_stay_apart_from_the_module() {
             "class Item:\n    def read(self): return Item()",
             "from .a import Item, read, self\ndef use(x: Item):\n    x.read()\n    read()\n",
             vec![
-                "calls rift://symbol/local/~/python/pkg/a#Item/read rift://symbol/local/~/python/pkg/a#Item",
-                "calls rift://symbol/local/~/python/pkg/b#use rift://symbol/local/~/python/pkg/a#Item/read",
-                "imports rift://symbol/local/~/python/pkg/b rift://symbol/local/~/python/pkg/a#Item",
+                "calls rift://symbol/python/pkg/a#Item/read rift://symbol/python/pkg/a#Item",
+                "calls rift://symbol/python/pkg/b#use rift://symbol/python/pkg/a#Item/read",
+                "imports rift://symbol/python/pkg/b rift://symbol/python/pkg/a#Item",
             ],
         ),
         (
             "def f(x):\n    y = 1\n    return f(x)",
             "from .a import f, x, y\ndef use():\n    f()\n    x()\n    y()\n",
             vec![
-                "calls rift://symbol/local/~/python/pkg/a#f rift://symbol/local/~/python/pkg/a#f",
-                "calls rift://symbol/local/~/python/pkg/b#use rift://symbol/local/~/python/pkg/a#f",
-                "imports rift://symbol/local/~/python/pkg/b rift://symbol/local/~/python/pkg/a#f",
+                "calls rift://symbol/python/pkg/a#f rift://symbol/python/pkg/a#f",
+                "calls rift://symbol/python/pkg/b#use rift://symbol/python/pkg/a#f",
+                "imports rift://symbol/python/pkg/b rift://symbol/python/pkg/a#f",
             ],
         ),
         (
@@ -149,8 +150,8 @@ fn python_scopes_of_one_definition_files_stay_apart_from_the_module() {
 fn python_member_reads_keep_their_class_when_its_span_matches_the_module() {
     let class = "class x:\n    from pkg.model import Other\n    y = Other()\n    y.leaf";
     let module = "from pkg.model import Other\ny = Other()\ny.leaf";
-    let target = "rift://symbol/local/~/python/pkg/model#Other/leaf";
-    let from = |owner| format!("reads rift://symbol/local/~/python/{owner} {target}");
+    let target = "rift://symbol/python/pkg/model#Other/leaf";
+    let from = |owner| format!("reads rift://symbol/python/{owner} {target}");
     let owners = |source: &str| {
         let (rows, _) = rows(&[
             ("pkg/__init__.py", ""),
@@ -164,14 +165,22 @@ fn python_member_reads_keep_their_class_when_its_span_matches_the_module() {
             .filter(|row| row.starts_with("reads ") && row.ends_with(target))
             .collect::<Vec<_>>()
     };
-    for text in [
-        class.to_owned(),
-        format!("{class}\n"),
-        format!("\n{class}"),
-        format!("{class}\nafter = 0"),
-        format!("\n{}", class.replace("    y.leaf", "    del x\n    y.leaf")),
+    for (text, shared_span) in [
+        (class.to_owned(), true),
+        (format!("{class}\n"), false),
+        (format!("\n{class}"), true),
+        (format!("{class}\nafter = 0"), false),
+        (
+            format!("\n{}", class.replace("    y.leaf", "    del x\n    y.leaf")),
+            true,
+        ),
     ] {
-        assert_eq!(owners(&text), [from("pkg/use#x")], "{text:?}");
+        let expected = if shared_span {
+            vec![from("pkg/use"), from("pkg/use#x")]
+        } else {
+            vec![from("pkg/use#x")]
+        };
+        assert_eq!(owners(&text), expected, "{text:?}");
     }
     assert_eq!(owners(module), [from("pkg/use")]);
     assert_eq!(

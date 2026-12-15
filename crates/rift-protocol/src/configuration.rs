@@ -1222,19 +1222,6 @@ pub struct SyntaxFrameworkConfiguration {
     pub include: Vec<crate::read::PathPattern>,
     /// Treat matching HTML sources and owned TypeScript templates as Angular.
     pub angular: bool,
-    /// Tailwind major version whose directives and static classes are interpreted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tailwind: Option<TailwindVersion>,
-}
-
-/// Tailwind versions with distinct stylesheet and configuration syntax.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TailwindVersion {
-    /// Tailwind 3 uses configuration files and `@tailwind` directives.
-    V3,
-    /// Tailwind 4 uses stylesheet imports, theme declarations, and custom utilities.
-    V4,
 }
 
 impl Default for SyntaxConfiguration {
@@ -3447,7 +3434,6 @@ mod tests {
         let selection = SyntaxFrameworkConfiguration {
             include: vec![PathPattern("app/**".to_owned()); SYNTAX_FRAMEWORK_PATTERNS_MAX],
             angular: true,
-            tailwind: Some(TailwindVersion::V4),
         };
         configuration.providers.syntax.frameworks = vec![selection; SYNTAX_FRAMEWORKS_MAX];
         assert_eq!(configuration.validate(), Ok(()));
@@ -3481,14 +3467,6 @@ mod tests {
         assert_eq!(
             schema["$defs"]["SyntaxFrameworkConfiguration"]["properties"]["include"]["maxItems"],
             serde_json::json!(SYNTAX_FRAMEWORK_PATTERNS_MAX)
-        );
-        assert_eq!(
-            serde_json::to_value(TailwindVersion::V3).expect("version serializes"),
-            serde_json::json!("v3")
-        );
-        assert_eq!(
-            serde_json::to_value(TailwindVersion::V4).expect("version serializes"),
-            serde_json::json!("v4")
         );
     }
 
@@ -4804,7 +4782,12 @@ mod tests {
                 "max": ByteSize::from_bytes(QUERY_RETAINED_BYTES_MAX),
             })
         );
-        let cases: [(&str, PatternSetter, [u64; 2]); 2] = [
+        let cases: [(&str, PatternSetter, [u64; 2]); 3] = [
+            (
+                "search.query.resolutions",
+                |search, value| search.query.resolutions = value,
+                [1, crate::query::QUERY_RESOLUTIONS_MAX],
+            ),
             (
                 "search.query.retained_views",
                 |search, value| search.query.retained_views = value,

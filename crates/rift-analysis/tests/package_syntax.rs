@@ -408,21 +408,34 @@ fn captured_static_occurrences_survive_package_fact_restoration() {
     let source = "pub fn target() {}\npub fn caller() { target(); target(); }\n";
     let files = [("src/lib.rs", source)];
     let mut retained = Vec::new();
-    let first = analyze(
+    let first = analyze_with_library(
         "1.0.0",
         ShippedLanguage::Rust,
         &files,
         SyntaxLimits::default(),
         |source| capture(source, &mut retained),
+        Some("src/lib.rs"),
     )
     .expect("first package");
+    assert_eq!(
+        first
+            .publication()
+            .edges
+            .iter()
+            .filter(|edge| edge.kinds.contains(&EdgeKind::Calls))
+            .count(),
+        2,
+        "fresh publication: {:?}",
+        first.publication()
+    );
     let restored = [checked_restored(&retained[0], source)];
-    let reused = analyze(
+    let reused = analyze_with_library(
         "1.0.0",
         ShippedLanguage::Rust,
         &files,
         SyntaxLimits::default(),
         |source| lookup(source, &restored),
+        Some("src/lib.rs"),
     )
     .expect("restored package");
     let publication = reused.publication();
@@ -533,7 +546,7 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
             .expect("root object")
             .as_str()
             .to_owned(),
-        "rift://symbol/cargo/beacon/~/rust/beacon#open"
+        "rift://symbol/rust/beacon#open"
     );
     assert_eq!(
         object_at(&reused, "src/changed.rs", "close")
@@ -542,7 +555,7 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
             .expect("module object")
             .as_str()
             .to_owned(),
-        "rift://symbol/cargo/beacon/~/rust/beacon/changed#close"
+        "rift://symbol/rust/beacon/changed#close"
     );
     assert_eq!(
         reused.publication().revision.to_string(),
@@ -550,9 +563,10 @@ fn changed_version_moved_file_and_changed_source_rebuild_current_identities() {
     );
     for symbol in &reused.publication().declarations {
         assert!(
-            rift_protocol::identity::SymbolFqdn::parse(symbol.symbol.as_str())
-                .expect("canonical declaration")
-                .matches_namespace(&reused.publication().namespace),
+            reused
+                .publication()
+                .revision
+                .answers_for(&reused.publication().namespace),
             "{}",
             symbol.symbol.as_str().to_owned()
         );

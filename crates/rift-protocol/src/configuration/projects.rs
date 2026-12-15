@@ -5,7 +5,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
 use super::{CONFIGURATION_FILE_BYTES_MAX, ConfigurationViolation};
-use crate::identity::{SYMBOL_FQDN_BYTES_MAX, SymbolNamespace, parse_local_scope};
+use crate::identity::{SymbolNamespace, parse_local_scope};
 
 /// The `[projects]` table: other local projects served under this root, by registration
 /// name and path.
@@ -129,7 +129,6 @@ impl JsonSchema for ProjectsConfiguration {
             "description": "Other local projects served under this root, by registration name and path. Aggregate UTF-8 name and path bytes must fit the configuration document byte budget before roots are resolved.",
             "propertyNames": {
                 "pattern": "^[a-z][a-z0-9_-]*$",
-                "maxLength": SYMBOL_FQDN_BYTES_MAX - "local@".len(),
                 "not": {"enum": ["local", "global", "all"]}
             },
             "additionalProperties": {

@@ -3,9 +3,9 @@
 use super::*;
 use rift_protocol::read::{EdgeDerivation, EdgeProvider};
 
-const ROOT: &str = "rift://symbol/cargo/beacon/~/rust/beacon";
-const DEBUG: &str = "rift://symbol/stdlib/rust/~/rust/std/fmt#Debug";
-const VEC_NEW: &str = "rift://symbol/stdlib/rust/~/rust/alloc/vec#Vec/new";
+const ROOT: &str = "rift://symbol/rust/beacon";
+const DEBUG: &str = "rift://symbol/rust/std/fmt#Debug";
+const VEC_NEW: &str = "rift://symbol/rust/alloc/vec#Vec/new";
 const MANIFEST: &str = "[package]\nname='beacon'\nversion='1.0.0'\nedition='2024'\n";
 const SOURCE: &str = "// é\nuse std::fmt::Debug;\nuse untracked::Thing;\n\
     pub mod sibling;\nuse crate::sibling::Local;\n\
@@ -188,7 +188,7 @@ pub fn caller() -> u8 { platform::hint::black_box(1u8) }
 fn package_publishes_stdlib_imports_and_calls_through_rust_extern_crate_aliases() {
     use rift_protocol::read::EdgeKind;
 
-    const RUNTIME: &str = "rift://symbol/stdlib/rust/~/rust";
+    const RUNTIME: &str = "rift://symbol/rust";
     for (source, runtime, written_call, target) in [
         (
             RUST_RUNTIME_ALIAS_SOURCE,
@@ -333,7 +333,7 @@ pub mod outer {
     pub mod child { pub fn caller() -> u8 { core::beacon::run() } }
 }
 ";
-    const RUNTIME: &str = "rift://symbol/stdlib/rust/~/rust/core/hint#spin_loop";
+    const RUNTIME: &str = "rift://symbol/rust/core/hint#spin_loop";
     let package_target = format!("{ROOT}/beacon#run");
     let shadow_target = format!("{ROOT}/core/beacon#run");
     for (source, caller, target, invocation) in [
@@ -448,10 +448,7 @@ fn disjoint_same_name_extern_bindings_keep_the_ordinary_runtime_call() {
     let [call] = calls.as_slice() else {
         panic!("one ordinary runtime Call");
     };
-    assert_eq!(
-        call.to.as_str(),
-        "rift://symbol/stdlib/rust/~/rust/core/hint#spin_loop"
-    );
+    assert_eq!(call.to.as_str(), "rift://symbol/rust/core/hint#spin_loop");
     let site = call.occurrence.as_ref().expect("physical call range");
     let start = caller_start + CALLER.find("core::").expect("written path");
     let end = start + "core::hint::spin_loop()".len();
@@ -636,14 +633,14 @@ fn library_root_publishes_stored_external_import_and_preserves_authored_rows() {
         MANIFEST,
     )
     .into_parts();
-    let module = SymbolFqdn::parse(ROOT).expect("library identity");
+    let module = SymbolAddress::parse(ROOT).expect("library identity");
     let source = files
         .iter()
         .find(|source| source.file().path().as_str() == "src/lib.rs")
         .expect("library root");
     let unit = source.placement().unit();
     assert_eq!(source.placement().logical_identity("."), Some(&module));
-    assert_eq!(semantics.edges().edge_module(unit), Some(&module));
+    assert_eq!(semantics.unit_module(unit), Some(&module));
     let mut objects = publication
         .objects
         .iter()
@@ -660,7 +657,7 @@ fn library_root_publishes_stored_external_import_and_preserves_authored_rows() {
         .filter(|edge| {
             edge.from.as_str() == ROOT
                 && edge.kinds == [EdgeKind::Imports]
-                && edge.to.as_str().starts_with("rift://symbol/stdlib/")
+                && edge.to.as_str().starts_with("rift://symbol/rust/std/")
         })
         .collect::<Vec<_>>();
     assert_eq!(root_imports.len(), 1);
@@ -671,10 +668,12 @@ fn library_root_publishes_stored_external_import_and_preserves_authored_rows() {
     let occurrence = external.occurrence.as_ref().expect("written import span");
     assert_eq!(occurrence.unit.as_str(), unit.to_string());
     assert_eq!(occurrence.range, TextRange { start: 10, end: 25 });
-    let captured = semantics.edges().outgoing(&module);
-    assert!(captured.iter().any(|edge| &edge.to_protocol() == external));
+    let captured = super::static_edges(&semantics, &publication.revision)
+        .filter(|row| row.from == module)
+        .collect::<Vec<_>>();
+    assert!(captured.iter().any(|edge| edge == external));
     assert!(captured.iter().any(|edge| {
-        edge.kind() == EdgeKind::Imports && edge.to().as_str() == format!("{ROOT}/sibling#Local")
+        edge.kinds == [EdgeKind::Imports] && edge.to.as_str() == format!("{ROOT}/sibling#Local")
     }));
     assert_eq!(
         semantics.static_targets_omitted().get(&EdgeKind::Imports),
@@ -704,7 +703,7 @@ fn library_root_publishes_stored_external_import_and_preserves_authored_rows() {
     assert!(sibling.placement().logical_identity(".").is_none());
     assert!(publication.edges.iter().any(|edge| {
         edge.from.as_str() == format!("{ROOT}/sibling")
-            && edge.to.as_str() == "rift://symbol/stdlib/rust/~/rust/std/fmt#Write"
+            && edge.to.as_str() == "rift://symbol/rust/std/fmt#Write"
             && edge.kinds == [EdgeKind::Imports]
             && edge.occurrence.as_ref().is_some_and(|span| {
                 span.unit.as_str() == sibling.placement().unit().to_string()
@@ -920,11 +919,13 @@ fn named_macro_imports_keep_the_written_path_and_defining_module() {
     );
 
     let root_macro = format!("{ROOT}/definitions#root_export");
-    assert!(analysis.semantics.edges().edges().any(|edge| {
-        edge.from().as_str() == ROOT
-            && edge.to().as_str() == root_macro
-            && edge.kind() == EdgeKind::Imports
-    }));
+    assert!(
+        super::static_edges(&analysis.semantics, &publication.revision).any(|edge| {
+            edge.from.as_str() == ROOT
+                && edge.to.as_str() == root_macro
+                && edge.kinds == [EdgeKind::Imports]
+        })
+    );
     assert!(publication.edges.iter().any(|edge| {
         edge.from.as_str() == ROOT
             && edge.to.as_str() == root_macro

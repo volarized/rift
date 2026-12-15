@@ -54,9 +54,6 @@ impl<'source> Index<'source> {
         let mut candidates = std::mem::take(&mut result.rust_extern_candidates);
         let start = (result.occurrences.len(), result.external.len());
         for path in &self.rust_extern_files {
-            if work.exhausted {
-                break;
-            }
             let Some(file) = self.files.get(path) else {
                 continue;
             };
@@ -64,9 +61,7 @@ impl<'source> Index<'source> {
             let mut resolved = BTreeSet::new();
             if let Some(calls) = candidates.remove(unit) {
                 for call in calls {
-                    if !work.charge() {
-                        break;
-                    }
+                    work.charge();
                     if self.resolve_extern_call(file, &call, work, result) {
                         resolved.insert(call.range);
                     }
@@ -90,9 +85,7 @@ impl<'source> Index<'source> {
                 recovered.push((unit.clone(), resolved));
             }
             for &binding in &file.rust_extern_aliases {
-                if !work.charge() {
-                    break;
-                }
+                work.charge();
                 if let Some(occurrence) = self.extern_import(file, binding, work) {
                     result.external.push(occurrence);
                 }
@@ -160,7 +153,7 @@ impl<'source> Index<'source> {
         };
         let name = file.text(crate_name)?;
         if !RUST_RUNTIME_CRATES.contains(&name)
-            || file.conditional(crate_name, work)
+            || file.conditional(crate_name)
             || crate::analyzer::module::rust_file_scope(file.document.source) != Some(binding.scope)
         {
             return None;
@@ -181,7 +174,7 @@ impl<'source> Namespaces<'source> {
         call: &StaticCall,
         work: &mut Work,
     ) -> Option<ExternCallee<'source>> {
-        if file.conditional(call.range, work) || file.blocked(call.range.start, work) {
+        if file.conditional(call.range) || file.blocked(call.range.start) {
             return None;
         }
         let parts = super::path_segments(file.text(call.callee_range)?, work)?;
@@ -276,7 +269,7 @@ impl<'source> Namespaces<'source> {
         let Some(spelling) = file.text(binding.name) else {
             return false;
         };
-        if file.conditional(crate_name, work) {
+        if file.conditional(crate_name) {
             return false;
         }
         match file.binding(spelling, position, is_type_binding, work) {
@@ -285,9 +278,12 @@ impl<'source> Namespaces<'source> {
                 if other.scope != binding.scope && other.scope.encloses(binding.scope) => {}
             _ => return false,
         }
-        if file.facts.rust_local_types().iter().any(|&(name, scope)| {
-            !work.charge() || (scope.contains(position) && file.text(name) == Some(spelling))
-        }) {
+        if file
+            .facts
+            .rust_local_types()
+            .iter()
+            .any(|&(name, scope)| scope.contains(position) && file.text(name) == Some(spelling))
+        {
             return false;
         }
         let mut local = module.to_vec();
@@ -304,7 +300,6 @@ impl<'source> Namespaces<'source> {
                     work,
                 )
                 .is_none()
-            && !work.exhausted
     }
 
     pub(super) fn extern_local_callee(
@@ -341,16 +336,14 @@ impl<'source> Namespaces<'source> {
         let mut selected: Option<&StaticBinding> = None;
         let mut ambiguous = false;
         for candidate in bindings {
-            if !work.charge() {
-                return Binding::Blocked;
-            }
+            work.charge();
             if !candidate.scope.contains(position) || file.text(candidate.name) != Some(name) {
                 continue;
             }
             let StaticBindingKind::RustExternCrate { crate_name } = candidate.kind else {
                 continue;
             };
-            if file.inactive(crate_name, work) {
+            if file.inactive(crate_name) {
                 continue;
             }
             let Some((origin, inline)) = self.module_with_scope(file, crate_name.start, work)
@@ -372,7 +365,7 @@ impl<'source> Namespaces<'source> {
                 }
             }
         }
-        if ambiguous || work.exhausted {
+        if ambiguous {
             Binding::Blocked
         } else {
             selected.map_or(Binding::Missing, Binding::Found)

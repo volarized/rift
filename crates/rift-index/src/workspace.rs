@@ -4,6 +4,7 @@ mod walk;
 pub use revision::WorkspaceRevision;
 pub(crate) use revision::{BuildRead, IndexLineage, ReadProof};
 pub use symbol_view::WorkspaceSymbolView;
+pub(crate) use symbol_view::module_identity;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -33,7 +34,7 @@ use rift_core::{
 use rift_error::{ErrorSlug, RiftError, ctx, errors};
 use rift_protocol::configuration::{LargeFileStrategy, SyntaxConfiguration};
 use rift_protocol::documentation::{DocumentationContentIdentity, DocumentationSourceIdentity};
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::Language;
 use rift_protocol::search::FORCE_INCLUDE_FIELD;
@@ -71,7 +72,6 @@ use crate::content_cache::WorkspaceContentCache;
 use crate::documentation::{
     AcceptedDeclarations, AttachmentSelection, DeclarationFiles, NotebookFiles,
 };
-use crate::edge::EdgeStore;
 use crate::language::{ClassifiedPath, WorkspaceLanguagePolicy};
 use crate::semantic::{BuiltSemantics, WorkspaceSemantics};
 use rift_analysis::{DocumentationSelection, ForceIncludeReach, PathMatcher, PathVerdict};
@@ -91,7 +91,6 @@ pub struct WorkspaceIndexLimits {
     file_bytes_max: usize,
     workspace_bytes_max: usize,
     declarations_max: usize,
-    edges_max: usize,
     directory_depth_max: usize,
     results_max: usize,
     symbol_alternatives_work_max: usize,
@@ -122,8 +121,6 @@ impl WorkspaceIndexLimits {
             file_bytes_max,
             workspace_bytes_max,
             declarations_max: WORKSPACE_DECLARATIONS_MAX_DEFAULT,
-            edges_max: usize::try_from(rift_protocol::source::SOURCE_EDGES_DEFAULT)
-                .unwrap_or(usize::MAX),
             directory_depth_max,
             results_max,
             symbol_alternatives_work_max: usize::try_from(
@@ -152,13 +149,12 @@ impl WorkspaceIndexLimits {
         Ok(self)
     }
 
-    const fn bounds(self) -> [usize; 9] {
+    const fn bounds(self) -> [usize; 8] {
         [
             self.files_max,
             self.file_bytes_max,
             self.workspace_bytes_max,
             self.declarations_max,
-            self.edges_max,
             self.directory_depth_max,
             self.results_max,
             self.symbol_alternatives_work_max,
@@ -282,22 +278,9 @@ impl WorkspaceIndexLimits {
         self.declarations_max
     }
 
-    /// Returns maximum edges held by the adjacency index.
-    #[must_use]
-    pub const fn edges_max(self) -> usize {
-        self.edges_max
-    }
-
-    /// Applies caller-selected edge capacity.
-    ///
-    /// # Errors
-    /// Returns a registered error for zero capacity.
-    pub fn with_edges(self, edges_max: usize) -> Result<Self, RiftError> {
-        Self { edges_max, ..self }.validated()
-    }
-
     /// Returns maximum bytes accepted for one source file.
-    pub(crate) const fn file_bytes_max(self) -> usize {
+    #[must_use]
+    pub const fn file_bytes_max(self) -> usize {
         self.file_bytes_max
     }
 
@@ -384,8 +367,6 @@ impl Default for WorkspaceIndexLimits {
             file_bytes_max: registry::file_bytes_max_default(),
             workspace_bytes_max: WORKSPACE_BYTES_MAX_DEFAULT,
             declarations_max: WORKSPACE_DECLARATIONS_MAX_DEFAULT,
-            edges_max: usize::try_from(rift_protocol::source::SOURCE_EDGES_DEFAULT)
-                .unwrap_or(usize::MAX),
             directory_depth_max: usize::try_from(
                 rift_protocol::source::SOURCE_DIRECTORY_DEPTH_DEFAULT,
             )
@@ -434,16 +415,11 @@ pub struct TextSourceFile {
     path: ProjectPath,
     content: Arc<String>,
     digest: FileDigest,
+    identity: Option<FileIdentity>,
     state_digest: FileDigest,
     executable: bool,
-    read: CapturedFileIdentity,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CapturedFileIdentity {
-    Object(FileIdentity),
-    Working(ReadRecord),
-    Unknown,
+    read: Option<ReadRecord>,
+    capture_identity: Option<FileIdentity>,
 }
 
 /// What one build read of a working-tree file observed: the file's identity, the stat
@@ -465,17 +441,12 @@ impl TextSourceFile {
     #[cfg(test)]
     pub(crate) fn from_content(path: ProjectPath, content: String) -> Self {
         let digest = FileDigest::of(content.as_bytes());
-        Self::keyed(path, content, digest, false, CapturedFileIdentity::Unknown)
+        Self::keyed(path, content, digest, false, None, None, None)
     }
 
     /// One catalog file keyed by `identity`, which names its content without a read:
     /// a committed blob, or the stat a build read under.
     ///
-    /// A stat read no boundary proved names nothing: its file is no tracked blob, and its
-    /// stat may be the stat of other bytes written in the same clock tick, as on every
-    /// filesystem whose status change time is not verified. Nothing but the bytes names
-    /// such a file, so it is keyed by a digest of its content, the last resort: a start
-    /// then keys the unchanged file as the earlier one did and does not index it again.
     pub(crate) fn from_identity(
         path: ProjectPath,
         content: String,
@@ -483,22 +454,15 @@ impl TextSourceFile {
         executable: bool,
         read: Option<ReadRecord>,
     ) -> Self {
-        let unproven_stat =
-            matches!(identity, FileIdentity::Stat(_)) && read.is_some_and(|read| !read.proven);
-        let digest = if unproven_stat {
-            FileDigest::of(content.as_bytes())
-        } else {
-            FileDigest::of_identity(identity)
-        };
+        let digest = FileDigest::of_identity(identity);
         Self::keyed(
             path,
             content,
             digest,
             executable,
-            read.map_or(
-                CapturedFileIdentity::Object(identity),
-                CapturedFileIdentity::Working,
-            ),
+            Some(identity),
+            read,
+            read.is_none_or(|record| record.proven).then_some(identity),
         )
     }
 
@@ -507,12 +471,16 @@ impl TextSourceFile {
         content: String,
         digest: FileDigest,
         executable: bool,
-        read: CapturedFileIdentity,
+        identity: Option<FileIdentity>,
+        read: Option<ReadRecord>,
+        capture_identity: Option<FileIdentity>,
     ) -> Self {
         Self {
             path,
+            capture_identity,
             content: Arc::new(content),
             digest,
+            identity,
             state_digest: digest.file_state(executable),
             executable,
             read,
@@ -532,9 +500,11 @@ impl TextSourceFile {
             path,
             content,
             digest,
+            identity: Some(read.identity),
             state_digest: digest.file_state(executable),
             executable,
-            read: CapturedFileIdentity::Working(read),
+            read: Some(read),
+            capture_identity: read.proven.then_some(read.identity),
         }
     }
 
@@ -545,26 +515,24 @@ impl TextSourceFile {
         Self {
             state_digest: self.digest.file_state(executable),
             executable,
-            read: read.map_or(self.read, CapturedFileIdentity::Working),
+            capture_identity: match read {
+                Some(record) => record.proven.then_some(record.identity),
+                None => self.capture_identity,
+            },
+            read,
             ..self.clone()
         }
     }
 
     /// What the build read observed, `None` for a file read from Git objects.
     pub(crate) const fn read_record(&self) -> Option<ReadRecord> {
-        match self.read {
-            CapturedFileIdentity::Working(read) => Some(read),
-            CapturedFileIdentity::Object(_) | CapturedFileIdentity::Unknown => None,
-        }
+        self.read
     }
 
     /// The record a capture compares this file against.
     pub(crate) fn held(&self) -> HeldRecord<'_> {
         HeldRecord {
-            read: match &self.read {
-                CapturedFileIdentity::Working(read) => Some(read),
-                _ => None,
-            },
+            read: self.read.as_ref(),
             state: self.state_digest,
             content: self.content.as_bytes(),
             executable: self.executable,
@@ -649,7 +617,7 @@ impl ReadableSymbol {
 
     /// Returns established normalized symbol FQDN when available.
     #[must_use]
-    pub const fn identity(&self) -> Option<&SymbolFqdn> {
+    pub const fn identity(&self) -> Option<&SymbolAddress> {
         self.assembled.identity()
     }
 
@@ -1581,6 +1549,7 @@ impl IndexContents {
             .map(|file| {
                 rift_analysis::PackageSource::new(file.path(), file.source())
                     .with_identity(file.digest())
+                    .with_capture_identity(file.capture_identity())
             })
             .collect::<Vec<_>>();
         let metadata = self
@@ -1600,6 +1569,7 @@ impl IndexContents {
         let manifests = files.iter().copied().chain(metadata.values().map(|file| {
             rift_analysis::PackageSource::new(file.path(), file.content())
                 .with_identity(file.digest())
+                .with_capture_identity(file.capture_identity)
         }));
         // The entry paths of a package manifest come last: they fit the remaining bounds or
         // stay unobserved, which leaves the entry unresolved and never refuses the build.
@@ -1702,6 +1672,7 @@ impl IndexContents {
             .map(|file| {
                 rift_analysis::PackageSource::new(file.path(), file.content())
                     .with_identity(file.digest())
+                    .with_capture_identity(file.capture_identity)
             })
             .collect::<Vec<_>>();
         let context = rift_analysis::FrameworkContext::resolve(
@@ -1709,6 +1680,12 @@ impl IndexContents {
             language.frameworks(),
             limits,
             cancelled,
+            &|path| {
+                self.text_files
+                    .get(path)
+                    .or_else(|| self.framework_sources.get(path))
+                    .and_then(|file| file.identity)
+            },
         )?;
         for source in &sources {
             self.warnings
@@ -1743,9 +1720,7 @@ impl IndexContents {
             .collect::<Vec<_>>();
         for path in paths {
             check_cancelled(cancelled)?;
-            let Some(file) = self.files.get(&path).cloned() else {
-                continue;
-            };
+            let file = Arc::clone(&self.files[&path]);
             if let Some(previous) = previous
                 && let Some(current) = context.for_path(&path)
                 && previous.frameworks.for_path(&path) == Some(current)
@@ -1781,6 +1756,7 @@ impl IndexContents {
                         path,
                         Arc::clone(file.source_content()),
                         file.digest(),
+                        file.capture_identity(),
                         file.executable(),
                         raw,
                     )),
@@ -1788,7 +1764,8 @@ impl IndexContents {
                 continue;
             }
 
-            match framework_syntax(&context, file.syntax_source(), &absolute, provider, limits) {
+            let captured = self.text_files.get(&path).map(AsRef::as_ref);
+            match framework_syntax(&context, &file, captured, &absolute, provider, limits) {
                 Ok((document, warnings)) => {
                     let warnings = framework_warnings(&path, &warnings);
                     self.warnings.extend(warnings.iter().cloned());
@@ -1805,6 +1782,7 @@ impl IndexContents {
                             path,
                             Arc::clone(file.source_content()),
                             file.digest(),
+                            file.capture_identity(),
                             file.executable(),
                             document,
                         )),
@@ -1863,14 +1841,17 @@ impl IndexContents {
 
 fn framework_syntax(
     context: &rift_analysis::FrameworkContext,
-    source: SyntaxSource<'_>,
+    file: &IndexedFile,
+    captured: Option<&TextSourceFile>,
     absolute: &Path,
     provider: &dyn SyntaxProvider,
     limits: SyntaxLimits,
 ) -> Result<(SyntaxDocument, Vec<rift_protocol::read::ReadWarning>), RiftError> {
+    let source = file.syntax_source();
+    let identity = captured.and_then(|file| file.identity);
     let document = analyze_source(source, absolute, provider, limits)?;
     context
-        .apply_for_publication(source, limits, document)
+        .apply_for_publication(source, identity, limits, document)
         .map(|(document, warnings, _)| (document, warnings))
         .map_err(|error| {
             errors::index::workspace_syntax()
@@ -1884,7 +1865,10 @@ fn framework_warnings(
     path: &ProjectPath,
     warnings: &[rift_protocol::read::ReadWarning],
 ) -> Vec<WorkspaceIndexWarning> {
-    let unit = rift_protocol::read::SourceAddress::local_file(path.as_str());
+    let unit =
+        rift_protocol::read::SourceAddress::local_file(path.as_str()).unwrap_or_else(|error| {
+            panic!("a nonempty validated project file path must form a source address: {error}")
+        });
     warnings
         .iter()
         .filter_map(|warning| match warning {
@@ -2024,7 +2008,7 @@ impl PreparationProgress {
             Ordering::Relaxed,
         );
         self.edges
-            .store(wide(index.edges().edges().count()), Ordering::Relaxed);
+            .store(wide(index.static_uses().count()), Ordering::Relaxed);
     }
 }
 
@@ -2950,6 +2934,7 @@ impl IndexContents {
             .map(|file| {
                 rift_analysis::PackageSource::new(file.path(), file.source())
                     .with_identity(file.digest())
+                    .with_capture_identity(file.capture_identity())
             })
             .collect::<Vec<_>>();
         let metadata = self
@@ -2960,6 +2945,7 @@ impl IndexContents {
             .map(|(_, file)| {
                 rift_analysis::PackageSource::new(file.path(), file.content())
                     .with_identity(file.digest())
+                    .with_capture_identity(file.capture_identity)
             })
             .collect::<Vec<_>>();
         rift_analysis::ModulePlacementInput::workspace(
@@ -3451,7 +3437,7 @@ pub struct WorkspaceIndex {
     symbol_declarations: OnceLock<Result<Arc<SymbolDeclarations>, RiftError>>,
     symbol_view: OnceLock<Result<Arc<WorkspaceSymbolView>, RiftError>>,
     candidate_reads: Arc<symbol_view::CandidateReads>,
-    canonical_examples: Vec<SymbolFqdn>,
+    canonical_examples: Vec<SymbolAddress>,
     /// The held text files holding a line longer than `[search.text] max_chunk`, found by
     /// the first pattern search that asks; the next publication is a new index and finds
     /// its own.
@@ -3468,11 +3454,11 @@ struct SymbolDeclarations {
     /// Packages, by language segment, holding a declaration without identity in a file
     /// whose package is known. Their language stays complete for the other packages.
     incomplete_packages: BTreeMap<String, BTreeSet<String>>,
-    canonical: BTreeMap<SymbolFqdn, Vec<(ProjectPath, usize)>>,
+    canonical: BTreeMap<SymbolAddress, Vec<(ProjectPath, usize)>>,
     provider: BTreeMap<String, Vec<(ProjectPath, usize)>>,
-    objects: BTreeMap<SymbolFqdn, Option<usize>>,
-    assembled: BTreeMap<SymbolFqdn, Result<ReadableSymbol, RiftError>>,
-    addresses: BTreeMap<(ProjectPath, usize), SymbolFqdn>,
+    objects: BTreeMap<SymbolAddress, Option<usize>>,
+    assembled: BTreeMap<SymbolAddress, Result<ReadableSymbol, RiftError>>,
+    addresses: BTreeMap<(ProjectPath, usize), SymbolAddress>,
 }
 
 impl SymbolDeclarations {
@@ -3513,8 +3499,9 @@ impl SymbolDeclarations {
     /// Whether exact absence of `identity` is decidable: its language has no file of
     /// unknown package lacking identity, and its own package, the first path component of
     /// a local identity, is not incomplete.
-    fn exact_complete(&self, identity: &SymbolFqdn) -> bool {
-        let (namespace, language, path) = identity.parts();
+    fn exact_complete(&self, identity: &SymbolAddress) -> bool {
+        let language = identity.language();
+        let path = identity.path();
         let segment = language.identity_segment();
         if self.incomplete_languages.contains(&segment) {
             return false;
@@ -3522,11 +3509,9 @@ impl SymbolDeclarations {
         self.incomplete_packages
             .get(&segment)
             .is_none_or(|packages| {
-                namespace.is_local()
-                    && path
-                        .as_components()
-                        .first()
-                        .is_some_and(|package| !packages.contains(package))
+                path.as_components()
+                    .first()
+                    .is_some_and(|package| !packages.contains(package))
             })
     }
 }
@@ -3543,13 +3528,13 @@ enum HeldRecordObject<'a> {
 
 impl SymbolDeclarations {
     /// The established symbol one declaration binds.
-    pub(super) fn address(&self, path: &ProjectPath, position: usize) -> Option<&SymbolFqdn> {
+    pub(super) fn address(&self, path: &ProjectPath, position: usize) -> Option<&SymbolAddress> {
         self.addresses.get(&(path.clone(), position))
     }
 
     fn object_positions<'a>(
-        identities: impl Iterator<Item = Option<&'a SymbolFqdn>>,
-    ) -> BTreeMap<SymbolFqdn, Option<usize>> {
+        identities: impl Iterator<Item = Option<&'a SymbolAddress>>,
+    ) -> BTreeMap<SymbolAddress, Option<usize>> {
         let mut positions = BTreeMap::new();
         for (position, identity) in identities.enumerate() {
             let Some(identity) = identity else {
@@ -3938,6 +3923,7 @@ impl WorkspaceIndex {
                 text_file.path().clone(),
                 Arc::clone(held.source_content()),
                 text_file.digest(),
+                text_file.capture_identity,
                 text_file.executable(),
                 Arc::new(held.syntax().rekeyed(text_file.digest())),
             ))
@@ -4267,7 +4253,7 @@ impl WorkspaceIndex {
         absolute: &Path,
         read: &BuildRead,
     ) -> Result<IndexRead<TextSourceFile>, RiftError> {
-        Ok(catalog_file(&self.root, absolute, self.limits, read)?.map(|file| self.reread(file)))
+        catalog_file_beside(&self.root, absolute, self.limits, read, Some(self))
     }
 
     /// `file`, just read, as the file this index holds at its path when the read keyed it
@@ -4295,11 +4281,14 @@ impl WorkspaceIndex {
                     path: path.clone(),
                     content: Arc::clone(&state.source),
                     digest: state.content,
+                    identity: state.read.map(|read| read.identity),
                     state_digest: state.state,
                     executable: state.executable,
-                    read: state
+                    read: state.read,
+                    capture_identity: state
                         .read
-                        .map_or(CapturedFileIdentity::Unknown, CapturedFileIdentity::Working),
+                        .filter(|read| read.proven)
+                        .map(|read| read.identity),
                 })
             })
     }
@@ -4430,21 +4419,6 @@ impl WorkspaceIndex {
             notebooks,
             warnings,
         })
-    }
-
-    /// Projects one established lookup identity into its public symbol address.
-    ///
-    /// # Errors
-    /// Refuses an identity whose module cannot be established.
-    pub fn public_symbol_address(
-        &self,
-        identity: &SymbolFqdn,
-    ) -> Result<rift_protocol::identity::SymbolAddress, RiftError> {
-        rift_analysis::PackageAnalyzer::symbol_address(
-            &identity.namespace().with_registry(None)?,
-            &identity.language(),
-            &identity.path(),
-        )
     }
 
     /// Shares the captured source and syntax cache with bounded selected reads.
@@ -4715,17 +4689,16 @@ impl WorkspaceIndex {
         self.files.len()
     }
 
-    /// How many source files this index holds as the very parsed file `other` holds at the
-    /// same path: the files one of the two took from the other instead of parsing them.
+    /// How many source files share their text and parsed syntax with `other` at the same path.
     #[must_use]
     pub fn sources_shared_with(&self, other: &Self) -> usize {
         self.files
             .iter()
             .filter(|(path, file)| {
-                other
-                    .files
-                    .get(*path)
-                    .is_some_and(|held| Arc::ptr_eq(held, file))
+                other.files.get(*path).is_some_and(|held| {
+                    Arc::ptr_eq(held.source_content(), file.source_content())
+                        && Arc::ptr_eq(held.syntax_facts(), file.syntax_facts())
+                })
             })
             .count()
     }
@@ -5030,7 +5003,9 @@ impl WorkspaceIndex {
                     .file
                     .map(|file| crate::repository_generation::GenerationFile {
                         lexical: Some(projections.get(change.path).map_or(b"[]", Vec::as_slice)),
-                        semantic: semantic.get(change.path).map(Vec::as_slice),
+                        semantic: semantic
+                            .get(change.path)
+                            .map(|artifact| (artifact.context.as_ref(), artifact.bytes.as_ref())),
                         ..file
                     }),
             })
@@ -5139,7 +5114,6 @@ impl WorkspaceIndex {
     }
 
     fn lexical_context(&self, path: &ProjectPath) -> FileDigest {
-        use rift_protocol::configuration::TailwindVersion;
         let mut hash = Sha256::new();
         hash.update([
             u8::from(self.files.contains_key(path)),
@@ -5147,15 +5121,7 @@ impl WorkspaceIndex {
             u8::from(self.notebooks.contains_key(path)),
         ]);
         if let Some(context) = self.frameworks.for_path(path) {
-            hash.update([
-                1,
-                u8::from(context.angular),
-                match context.tailwind {
-                    None => 0,
-                    Some(TailwindVersion::V3) => 3,
-                    Some(TailwindVersion::V4) => 4,
-                },
-            ]);
+            hash.update([1, u8::from(context.angular)]);
             for range in &context.templates {
                 hash.update(range.start.to_le_bytes());
                 hash.update(range.end.to_le_bytes());
@@ -5258,7 +5224,9 @@ impl WorkspaceIndex {
             file.source.to_owned(),
             file.digest,
             file.executable,
-            CapturedFileIdentity::Unknown,
+            None,
+            None,
+            None,
         );
         let read = self
             .language
@@ -5386,11 +5354,7 @@ impl WorkspaceIndex {
     /// Returns the captured stat or Git identity without reading source bytes.
     #[must_use]
     pub fn captured_file_identity(&self, path: &ProjectPath) -> Option<FileIdentity> {
-        self.text_files.get(path).and_then(|file| match file.read {
-            CapturedFileIdentity::Object(identity) => Some(identity),
-            CapturedFileIdentity::Working(read) => Some(read.identity),
-            CapturedFileIdentity::Unknown => None,
-        })
+        self.text_files.get(path).and_then(|file| file.identity)
     }
 
     /// Whether this publication read `path` from the bytes `identity` names, without reading
@@ -5657,12 +5621,6 @@ impl WorkspaceIndex {
         self.semantics.graph()
     }
 
-    /// Returns the symbol reference adjacency built from this index's normalized graph.
-    #[must_use]
-    pub fn edges(&self) -> &EdgeStore {
-        self.semantics.edges()
-    }
-
     /// Sites the static pass left without a target, counted per edge kind.
     #[must_use]
     pub fn static_targets_omitted(&self) -> &BTreeMap<rift_protocol::read::EdgeKind, u64> {
@@ -5685,18 +5643,17 @@ impl WorkspaceIndex {
         self.warnings.is_empty()
             && self
                 .semantics
-                .static_edge_calls_complete(unit.unit(), range)
+                .static_call_evidence_complete(unit.unit(), range)
     }
 
     /// Resolved physical usages of one established target in this publication.
     pub fn static_usages(
         &self,
-        target: &rift_protocol::identity::SymbolFqdn,
+        target: &rift_protocol::identity::SymbolAddress,
     ) -> impl Iterator<
         Item = (
             &rift_core::DeclarationBinding,
             rift_syntax::ByteRange,
-            rift_core::FileDigest,
             rift_core::ReferenceRole,
         ),
     > {
@@ -5706,9 +5663,41 @@ impl WorkspaceIndex {
     /// Resolved physical usages, including each exact target contribution the resolver selected.
     pub fn static_usage_evidence(
         &self,
-        target: &rift_protocol::identity::SymbolFqdn,
+        target: &rift_protocol::identity::SymbolAddress,
     ) -> impl Iterator<Item = rift_analysis::StaticUsage<'_>> {
         self.semantics.static_usage_evidence(target)
+    }
+
+    /// Original use evidence of every kind from the captured static pass, before graph
+    /// projection.
+    pub fn static_uses(&self) -> impl Iterator<Item = rift_analysis::StaticUse<'_>> {
+        self.semantics.static_uses()
+    }
+
+    pub(crate) fn static_call_evidence_complete(&self, path: &ProjectPath) -> bool {
+        let Ok(unit) = rift_syntax::DocumentPlacement::project_path(path) else {
+            return false;
+        };
+        self.warnings.is_empty()
+            && self
+                .semantics
+                .static_call_evidence_complete(unit.unit(), None)
+    }
+
+    /// Whether static call evidence covers every call inside one contribution: no build
+    /// warning, and no unresolved call site overlapping its byte range.
+    pub(crate) fn static_call_evidence_complete_within(
+        &self,
+        (unit, start, end): &(rift_core::SourceUnitId, u64, u64),
+    ) -> bool {
+        let range = rift_syntax::ByteRange {
+            start: *start,
+            end: *end,
+        };
+        self.warnings.is_empty()
+            && self
+                .semantics
+                .static_call_evidence_complete(unit, Some(range))
     }
 
     /// Assembles readable symbol through its normalized record.
@@ -5740,8 +5729,8 @@ impl WorkspaceIndex {
     /// [`HeldRecordObject::Unknown`], and the caller assembles it as before.
     fn held_record_object<'a>(
         &self,
-        objects: &BTreeMap<SymbolFqdn, Option<usize>>,
-        assembled: &'a BTreeMap<SymbolFqdn, Result<ReadableSymbol, RiftError>>,
+        objects: &BTreeMap<SymbolAddress, Option<usize>>,
+        assembled: &'a BTreeMap<SymbolAddress, Result<ReadableSymbol, RiftError>>,
         provider: &str,
     ) -> HeldRecordObject<'a> {
         let graph = self.semantics.graph();
@@ -5774,8 +5763,8 @@ impl WorkspaceIndex {
         &self,
         matched: SymbolMatch<'_>,
         provider: &str,
-        objects: &BTreeMap<SymbolFqdn, Option<usize>>,
-        assembled: &'a BTreeMap<SymbolFqdn, Result<ReadableSymbol, RiftError>>,
+        objects: &BTreeMap<SymbolAddress, Option<usize>>,
+        assembled: &'a BTreeMap<SymbolAddress, Result<ReadableSymbol, RiftError>>,
     ) -> Result<Option<Cow<'a, ReadableSymbol>>, RiftError> {
         Ok(
             match self.held_record_object(objects, assembled, provider) {
@@ -5835,7 +5824,7 @@ impl WorkspaceIndex {
     ///
     /// # Errors
     /// Returns [`RiftError`] for an invalid result limit.
-    pub fn canonical_examples(&self, limit: usize) -> Result<Vec<SymbolFqdn>, RiftError> {
+    pub fn canonical_examples(&self, limit: usize) -> Result<Vec<SymbolAddress>, RiftError> {
         self.validate_result_limit(limit)?;
         Ok(self
             .canonical_examples
@@ -5854,7 +5843,7 @@ impl WorkspaceIndex {
     /// Returns [`RiftError`] for an invalid result limit or failed symbol assembly.
     pub fn symbols_by_identity(
         &self,
-        identity: &SymbolFqdn,
+        identity: &SymbolAddress,
         limit: usize,
     ) -> Result<Vec<SymbolMatch<'_>>, RiftError> {
         Ok(self.symbols_by_identity_page(identity, 0, limit)?.0)
@@ -5945,7 +5934,7 @@ impl WorkspaceIndex {
     /// Returns [`RiftError`] when an established record cannot supply readable facts.
     pub fn object_by_identity(
         &self,
-        identity: &SymbolFqdn,
+        identity: &SymbolAddress,
     ) -> Result<Option<ReadableSymbol>, RiftError> {
         let declarations = self
             .symbol_declarations
@@ -5973,7 +5962,7 @@ impl WorkspaceIndex {
         &self,
         path: &ProjectPath,
         position: usize,
-    ) -> Result<Option<SymbolFqdn>, RiftError> {
+    ) -> Result<Option<SymbolAddress>, RiftError> {
         let declarations = self
             .symbol_declarations
             .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
@@ -5988,7 +5977,7 @@ impl WorkspaceIndex {
     /// Returns [`RiftError`] for an invalid result limit or failed symbol assembly.
     pub fn symbols_by_identity_page(
         &self,
-        identity: &SymbolFqdn,
+        identity: &SymbolAddress,
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<SymbolMatch<'_>>, usize), RiftError> {
@@ -6072,7 +6061,7 @@ impl WorkspaceIndex {
     ///
     /// # Errors
     /// Returns the captured provider failure if the immutable directory cannot be built.
-    pub fn exact_coverage_complete(&self, identity: &SymbolFqdn) -> Result<bool, RiftError> {
+    pub fn exact_coverage_complete(&self, identity: &SymbolAddress) -> Result<bool, RiftError> {
         let declarations = self
             .symbol_declarations
             .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
@@ -6085,8 +6074,8 @@ impl WorkspaceIndex {
     /// graph's references and edges are read once for all of them.
     fn assembled_objects(
         &self,
-        objects: &BTreeMap<SymbolFqdn, Option<usize>>,
-    ) -> BTreeMap<SymbolFqdn, Result<ReadableSymbol, RiftError>> {
+        objects: &BTreeMap<SymbolAddress, Option<usize>>,
+    ) -> BTreeMap<SymbolAddress, Result<ReadableSymbol, RiftError>> {
         let sources = self.semantics.assembly_sources();
         objects
             .iter()
@@ -6290,7 +6279,7 @@ impl WorkspaceIndex {
             match analyze_source(source, &absolute, provider, self.limits.syntax()).and_then(
                 |document| {
                     self.frameworks
-                        .apply(source, self.limits.syntax(), document)
+                        .apply(source, text_file.identity, self.limits.syntax(), document)
                         .map(|(document, warnings, _)| (document, warnings))
                         .map_err(|error| {
                             errors::index::workspace_syntax()
@@ -6315,6 +6304,7 @@ impl WorkspaceIndex {
             text_file.path().clone(),
             Arc::clone(&text_file.content),
             text_file.digest(),
+            None,
             text_file.executable(),
             syntax,
         );
@@ -6418,7 +6408,12 @@ impl WorkspaceIndex {
         let syntax = analyze_source(source, &absolute, provider, self.limits.syntax())?;
         let (syntax, _, _) = self
             .frameworks
-            .apply(source, self.limits.syntax(), syntax)
+            .apply(
+                source,
+                self.text_files.get(path).and_then(|file| file.identity),
+                self.limits.syntax(),
+                syntax,
+            )
             .map_err(|error| {
                 errors::index::workspace_syntax()
                     .path(&absolute)
@@ -6861,10 +6856,9 @@ fn captured_project_semantics(
             phase = "WorkspaceSemantics::build_project_facts",
             files = 0,
             {
-                WorkspaceSemantics::build_project_facts_with_edges(
+                WorkspaceSemantics::build_project_facts(
                     std::iter::empty(),
                     limits.declarations_max(),
-                    limits.edges_max(),
                     revision,
                     previous.map(WorkspaceSemantics::graph),
                 )
@@ -6877,6 +6871,7 @@ fn captured_project_semantics(
         .map(|file| {
             rift_analysis::PackageSource::new(file.path(), file.source())
                 .with_identity(file.digest())
+                .with_capture_identity(file.capture_identity())
         })
         .collect::<Vec<_>>();
     let metadata = contents
@@ -6890,6 +6885,7 @@ fn captured_project_semantics(
         .map(|file| {
             rift_analysis::PackageSource::new(file.path(), file.content())
                 .with_identity(file.digest())
+                .with_capture_identity(file.capture_identity)
         })
         .collect::<Vec<_>>();
     let input = rift_analysis::ModulePlacementInput::workspace(
@@ -6926,20 +6922,20 @@ fn captured_project_semantics(
         files = documents.len(),
         {
             if contents.partial {
-                prepared.build_deferring_static(
-                    limits.edges_max(),
-                    previous.map(WorkspaceSemantics::graph),
-                )
+                prepared.build_deferring_static(previous.map(WorkspaceSemantics::graph))
             } else if previous.is_none_or(|previous| !previous.holds_static_replay()) {
                 prepared.build_with_replay(
-                    limits.edges_max(),
                     previous.map(WorkspaceSemantics::graph),
-                    &|path| {
-                        content_cache.semantic_candidate(path, contents.files.get(path)?.digest())
+                    &|path, context| {
+                        content_cache.semantic_candidate(
+                            path,
+                            contents.files.get(path)?.digest(),
+                            context,
+                        )
                     },
                 )
             } else {
-                prepared.build(limits.edges_max(), previous.map(WorkspaceSemantics::graph))
+                prepared.build(previous.map(WorkspaceSemantics::graph))
             }
         }
     )
@@ -7178,7 +7174,7 @@ fn accepted_declarations<'source>(
     owner: &SymbolNamespace,
     attachments: AttachmentSelection,
     previous: Option<&DeclarationFiles>,
-) -> (AcceptedDeclarations<'source>, Vec<SymbolFqdn>) {
+) -> (AcceptedDeclarations<'source>, Vec<SymbolAddress>) {
     rift_tracing::traced!(
         component = "documentation",
         operation = "documentation.declarations",
@@ -9036,6 +9032,7 @@ pub(crate) fn indexed_file_from_catalog(
         file.path().clone(),
         Arc::clone(&file.content),
         file.digest(),
+        file.capture_identity,
         file.executable(),
         syntax,
     ))
@@ -9111,6 +9108,7 @@ pub(crate) fn included_file(
         project_path,
         Arc::new(source),
         FileDigest::of_identity(identity),
+        Some(identity),
         executable,
         syntax,
     ))
@@ -9279,6 +9277,7 @@ impl ParsedSource {
                     text_file.path().clone(),
                     Arc::clone(&text_file.content),
                     digest,
+                    text_file.capture_identity,
                     text_file.executable(),
                     syntax,
                 ),
@@ -9325,13 +9324,17 @@ fn cache_indexed_file(
         entries_max,
     );
     text_file.content = Arc::clone(&source);
-    if Arc::ptr_eq(file.source_content(), &source) && Arc::ptr_eq(file.syntax_facts(), &syntax) {
+    if Arc::ptr_eq(file.source_content(), &source)
+        && Arc::ptr_eq(file.syntax_facts(), &syntax)
+        && file.capture_identity() == text_file.capture_identity
+    {
         file
     } else {
         Arc::new(IndexedFile::new_with_shared_syntax(
             text_file.path().clone(),
             source,
             file.digest(),
+            text_file.capture_identity,
             text_file.executable(),
             syntax,
         ))
@@ -9346,7 +9349,7 @@ fn read_catalog_file(
     limits: WorkspaceIndexLimits,
     workspace_bytes: &mut usize,
 ) -> Result<IndexRead<TextSourceFile>, RiftError> {
-    let read = catalog_file(root, path, limits, &BuildRead::default())?;
+    let read = catalog_file(root, path, limits, &BuildRead::default(), None)?;
     if let IndexRead::Included(file) = &read {
         count_workspace_bytes(workspace_bytes, file.content().len(), path, limits)?;
     }
@@ -9362,7 +9365,7 @@ fn catalog_file_beside(
     read: &BuildRead,
     previous: Option<&WorkspaceIndex>,
 ) -> Result<IndexRead<TextSourceFile>, RiftError> {
-    let file = catalog_file(root, path, limits, read)?;
+    let file = catalog_file(root, path, limits, read, previous)?;
     Ok(match previous {
         Some(index) => file.map(|file| index.reread(file)),
         None => file,
@@ -9373,19 +9376,26 @@ fn catalog_file_beside(
 ///
 /// The file is keyed by its identity: the blob the Git index names when the read proves
 /// the file clean, by its stat or by Git's racy-clean comparison of its bytes, otherwise
-/// the stat the read observed.
+/// the stat the read observed. The stat `previous` proved at the path of this root, when
+/// the file's stat moved from it, outranks the Git index entry's stat.
 fn catalog_file(
     root: &Path,
     path: &Path,
     limits: WorkspaceIndexLimits,
     read: &BuildRead,
+    previous: Option<&WorkspaceIndex>,
 ) -> Result<IndexRead<TextSourceFile>, RiftError> {
     let mut handle = fs::File::open(path).map_err(|error| capture_io_error(path, error))?;
     let metadata = handle
         .metadata()
         .map_err(|error| capture_io_error(path, error))?;
     let project_path = project_path_below(root, path)?;
-    if let Some(file) = read.take_from_peer(&project_path, &handle, &metadata) {
+    let held = previous
+        .filter(|index| index.root() == root)
+        .and_then(|index| index.held_record(&project_path)?.read)
+        .filter(|record| record.proven)
+        .map(|record| record.stat);
+    if let Some(file) = read.take_from_peer(&project_path, &handle, &metadata, held) {
         return Ok(IndexRead::Included(file));
     }
     let bytes = read_file_bytes(&mut handle, path, limits)?;
@@ -9427,8 +9437,8 @@ fn catalog_file(
     let record = read.record(
         &project_path,
         (&handle, content.as_bytes()),
-        FileStat::of(&metadata),
-        FileStat::of(&after),
+        (FileStat::of(&metadata), FileStat::of(&after)),
+        held,
     );
     Ok(IndexRead::Included(TextSourceFile::from_identity(
         project_path,
@@ -9546,7 +9556,7 @@ fn symbol_rank(symbol: &SyntaxSymbol, matcher: &IdentifierMatcher<'_>) -> Option
     matcher.matches(&symbol.name, &symbol.qualified_name)
 }
 
-/// One declaration's ranking identity: the same `SymbolFqdn` a read answers with, so a
+/// One declaration's ranking identity: the same `SymbolAddress` a read answers with, so a
 /// ranked identity and a read address are one value.
 #[must_use]
 pub fn declaration_identity(matched: SymbolMatch<'_>) -> DocumentIdentity {
@@ -9918,7 +9928,7 @@ mod tests {
             .expect("sibling source");
         let index = indexed(root, &TextFileInclusion::default());
         let caller =
-            rift_protocol::identity::SymbolFqdn::parse("rift://symbol/local/~/rust/beacon#caller")
+            rift_protocol::identity::SymbolAddress::parse("rift://symbol/rust/beacon#caller")
                 .expect("caller identity");
         let sources = |name: &str| {
             let request: rift_protocol::symbol_read::SymbolCandidatesParams =
@@ -9954,7 +9964,11 @@ mod tests {
             "pub fn caller() -> u8 { sibling::callee() }"
         );
         assert_eq!(sources("ambiguous").len(), 2);
-        assert!(!index.edges().outgoing(&caller).is_empty());
+        assert!(
+            crate::test_occurrences::owned_occurrences(&index)
+                .iter()
+                .any(|row| { crate::test_occurrences::owner(row) == &caller })
+        );
     }
 
     #[test]
@@ -10269,7 +10283,7 @@ mod tests {
             let index = preparation.advance_to(target, &|| false).expect("prepared");
             assert_eq!(progress.files(), target);
             let symbols = u64::try_from(index.normalized_graph().record_count()).expect("count");
-            let edges = u64::try_from(index.edges().edges().count()).expect("count");
+            let edges = u64::try_from(index.static_uses().count()).expect("count");
             assert!(symbols > 0);
             assert_eq!(progress.symbols(), Some(symbols), "true counts at {target}");
             assert_eq!(progress.edges(), Some(edges), "true counts at {target}");
@@ -10630,7 +10644,7 @@ mod tests {
             lazy_view.retained_material_bytes()
         );
         assert!(prepared.documentation_layer().is_ok());
-        let leaf = "rift://symbol/local/~/typescript/@file/a.ts#leaf";
+        let leaf = "rift://symbol/typescript/a#leaf";
         assert_eq!(
             prepared
                 .symbols_by_provider_identity(leaf, 2)
@@ -10693,8 +10707,8 @@ mod tests {
         );
         let leaf = ProjectPath::new("a.ts").expect("leaf path");
         let caller = ProjectPath::new("b.ts").expect("caller path");
-        let target = SymbolFqdn::parse("rift://symbol/local/~/typescript/@file/a.ts#leaf")
-            .expect("leaf identity");
+        let target =
+            SymbolAddress::parse("rift://symbol/typescript/a#leaf").expect("leaf identity");
 
         // The file a partial publication holds has no call at all. A static pass over it
         // alone would answer complete coverage; the publication answers unavailable.
@@ -10723,7 +10737,7 @@ mod tests {
         let usages = |index: &WorkspaceIndex| {
             index
                 .static_usages(&target)
-                .map(|(binding, range, _, role)| (binding.clone(), range, role))
+                .map(|(binding, range, role)| (binding.clone(), range, role))
                 .collect::<Vec<_>>()
         };
         assert!(!usages(&cold).is_empty());
@@ -11573,6 +11587,50 @@ mod tests {
             Some(&before.digest()),
             "the old publication retains its syntax identity"
         );
+    }
+
+    #[test]
+    fn test_a_rewrite_git_cannot_see_is_keyed_by_the_stat_the_publication_proved() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        if !crate::capture::supports_stat_reuse(root) {
+            eprintln!("skipped: filesystem does not verify stat identities");
+            return;
+        }
+        let absolute = root.join("lib.rs");
+        fs::write(&absolute, "pub fn alpha() {}\n").expect("source");
+        commit_settled(root, std::slice::from_ref(&absolute));
+        // Git compares length and modification time alone, so a same-length rewrite that
+        // restores the modification time leaves its entry matching.
+        rift_history::fixture::git(root, &["config", "core.trustctime", "false"]);
+        let path = project("lib.rs");
+        let published = indexed(root, &TextFileInclusion::default());
+        assert!(matches!(
+            published
+                .text_file(&path)
+                .and_then(TextSourceFile::read_record),
+            Some(ReadRecord {
+                identity: FileIdentity::Blob { .. },
+                proven: true,
+                ..
+            })
+        ));
+        let modified = fs::metadata(&absolute)
+            .and_then(|metadata| metadata.modified())
+            .expect("modification time");
+        rewrite(&absolute, b"pub fn gamma() {}\n", modified);
+
+        let (captured, _) = captured_against(root, &published, &LastCapture::default());
+        let next = published.rebuilt(captured.changes()).expect("publication");
+        let file = next.text_file(&path).expect("rewritten source");
+        assert_eq!(file.content(), "pub fn gamma() {}\n");
+        assert!(matches!(
+            file.read_record(),
+            Some(ReadRecord {
+                identity: FileIdentity::Stat(_),
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -13350,7 +13408,7 @@ mod tests {
         )
         .source(current.source().expect("physical declaration").clone())
         .identity_anchor(
-            rift_protocol::identity::SymbolFqdn::parse(identity).expect("bounded anchor"),
+            rift_protocol::identity::SymbolAddress::parse(identity).expect("bounded anchor"),
         )
         .build()
         .expect("current anchored contribution");
@@ -13404,8 +13462,7 @@ mod tests {
         assert_eq!(readable.facts().name(), "update");
         assert!(!readable.assembled().contributions().is_empty());
 
-        let identity = rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolNamespace::Local,
+        let identity = rift_protocol::identity::SymbolAddress::new(
             &rift_protocol::read::Language::from_identity_segment("rust").expect("Rust language"),
             &SymbolPath::declaration(vec!["fixture".into()], vec!["Rift".into(), "update".into()]),
         )
@@ -13416,7 +13473,7 @@ mod tests {
         assert_eq!(
             anchored_readable
                 .identity()
-                .map(rift_protocol::identity::SymbolFqdn::as_str),
+                .map(rift_protocol::identity::SymbolAddress::as_str),
             Some(identity.as_str())
         );
         assert_eq!(anchored_readable.facts().name(), readable.facts().name());
@@ -15090,7 +15147,7 @@ mod tests {
         let inclusion = TextFileInclusion::default();
         fs::write(
             root.join("README.md"),
-            "# Guide\n\nCall `original` or `soughtCall`. See [original](api.ts#original).\n",
+            "# Guide\n\nCall `original` or `soughtCall`. See [original](api#original).\n",
         )
         .expect("guide");
         let src = root.join("api.ts");
@@ -15975,11 +16032,8 @@ mod tests {
             .identity()
             .expect("proved named identity")
             .clone();
-        let parsed = rift_protocol::identity::SymbolFqdn::parse(identity.as_str())
-            .expect("canonical named identity");
-        assert!(parsed.matches_namespace(owner));
         assert_eq!(named.namespace(), owner);
-        assert_ne!(
+        assert_eq!(
             primary
                 .semantics
                 .assembled(&provider)
@@ -16213,8 +16267,8 @@ mod tests {
                 .assembled(&provider)
                 .expect("retained facts")
                 .identity()
-                .map(rift_protocol::identity::SymbolFqdn::as_str),
-            Some("rift://symbol/local/~/python/fastapi#serve")
+                .map(rift_protocol::identity::SymbolAddress::as_str),
+            Some("rift://symbol/python/fastapi#serve")
         );
     }
 
@@ -16291,7 +16345,7 @@ mod tests {
         Option<&'static str>,
     );
 
-    const COMMONJS_FOLDER_INDEX: &str = "rift://symbol/local/~/javascript/@file/sub/index.js#open";
+    const COMMONJS_FOLDER_INDEX: &str = "rift://symbol/javascript/sub/index#open";
 
     #[test]
     fn captured_commonjs_folder_observes_earlier_runtime_paths() {
@@ -16357,28 +16411,28 @@ mod tests {
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js"),
                 true,
-                Some("rift://symbol/local/~/javascript/@file/sub/entry.js#open"),
+                Some("rift://symbol/javascript/sub/entry#open"),
             ),
             (
                 "",
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js"),
                 false,
-                Some("rift://symbol/local/~/javascript/@file/sub/entry.js#open"),
+                Some("rift://symbol/javascript/sub/entry#open"),
             ),
             (
                 "",
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js.js"),
                 true,
-                Some("rift://symbol/local/~/javascript/@file/sub/entry.js.js#open"),
+                Some("rift://symbol/javascript/sub/entry.js#open"),
             ),
             (
                 "",
                 WRITTEN_SCRIPT,
                 Some("sub/entry.js/index.js"),
                 true,
-                Some("rift://symbol/local/~/javascript/@file/sub/entry.js/index.js#open"),
+                Some("rift://symbol/javascript/sub/entry.js/index#open"),
             ),
         ]);
     }
@@ -16432,34 +16486,31 @@ mod tests {
             )
             .expect("full workspace capture");
             for (kind, source) in [
-                (
-                    EdgeKind::Aliases,
-                    "rift://symbol/local/~/javascript/beacon#open",
-                ),
-                (
-                    EdgeKind::Calls,
-                    "rift://symbol/local/~/javascript/@file/user.js#use",
-                ),
+                (EdgeKind::Aliases, "rift://symbol/javascript/beacon#open"),
+                (EdgeKind::Calls, "rift://symbol/javascript/user#use"),
             ] {
                 let source =
-                    rift_protocol::identity::SymbolFqdn::parse(source).expect("source identity");
-                let edges = workspace
-                    .edges()
-                    .outgoing(&source)
-                    .iter()
-                    .filter(|edge| edge.kind() == kind)
+                    rift_protocol::identity::SymbolAddress::parse(source).expect("source identity");
+                let edges = crate::test_occurrences::owned_occurrences(&workspace)
+                    .into_iter()
+                    .filter(|row| {
+                        row.owner
+                            .as_ref()
+                            .is_some_and(|_| crate::test_occurrences::owner(row) == &source)
+                    })
+                    .filter(|edge| edge.kinds[0] == kind)
                     .collect::<Vec<_>>();
                 assert_eq!(
                     edges
                         .iter()
-                        .map(|edge| edge.to().as_str())
+                        .map(|edge| edge.target.candidate.owner.as_str().to_owned())
                         .collect::<Vec<_>>(),
                     expected.into_iter().collect::<Vec<_>>(),
                     "{suffix} {manifest} {earlier_file:?} {kind:?}",
                 );
                 if kind == EdgeKind::Calls {
                     for edge in edges {
-                        let range = edge.occurrence().range();
+                        let range = crate::test_occurrences::binding(&edge.source).range();
                         let start = usize::try_from(range.start()).expect("fixture call start");
                         let end = usize::try_from(range.end()).expect("fixture call end");
                         assert_eq!(CALLER.get(start..end), Some("i.open()"));
@@ -16514,20 +16565,22 @@ mod tests {
             ("javascript", None),
             (
                 "typescript",
-                Some("rift://symbol/local/~/typescript/@file/sub/types.d.ts#open"),
+                Some("rift://symbol/typescript/sub/types#open"),
             ),
         ] {
-            let source = rift_protocol::identity::SymbolFqdn::parse(&format!(
-                "rift://symbol/local/~/{language}/beacon#open"
+            let source = rift_protocol::identity::SymbolAddress::parse(&format!(
+                "rift://symbol/{language}/beacon#open"
             ))
             .expect("entry identity");
             assert_eq!(
-                workspace
-                    .edges()
-                    .outgoing(&source)
-                    .iter()
-                    .filter(|edge| edge.kind() == EdgeKind::Aliases)
-                    .map(|edge| edge.to().as_str())
+                crate::test_occurrences::owned_occurrences(&workspace)
+                    .into_iter()
+                    .filter(|row| row
+                        .owner
+                        .as_ref()
+                        .is_some_and(|_| crate::test_occurrences::owner(row) == &source))
+                    .filter(|edge| edge.kinds[0] == EdgeKind::Aliases)
+                    .map(|edge| edge.target.candidate.owner.as_str().to_owned())
                     .collect::<Vec<_>>(),
                 expected.into_iter().collect::<Vec<_>>(),
                 "{language}",
@@ -16666,8 +16719,8 @@ mod tests {
                 .assembled(&provider)
                 .expect("retained facts")
                 .identity()
-                .map(rift_protocol::identity::SymbolFqdn::as_str),
-            Some("rift://symbol/local/~/python/main#serve")
+                .map(rift_protocol::identity::SymbolAddress::as_str),
+            Some("rift://symbol/python/main#serve")
         );
         contents
             .capture_build_paths(root.path(), WorkspaceIndexLimits::default(), &|| false)
@@ -16697,8 +16750,8 @@ mod tests {
                 .assembled(&provider)
                 .expect("retained facts")
                 .identity()
-                .map(rift_protocol::identity::SymbolFqdn::as_str),
-            Some("rift://symbol/local/~/python/main#serve")
+                .map(rift_protocol::identity::SymbolAddress::as_str),
+            Some("rift://symbol/python/main#serve")
         );
     }
 
@@ -16726,8 +16779,7 @@ mod tests {
             .assembled(&provider)
             .expect("current symbol");
         let expected = |name: &str| {
-            rift_protocol::identity::SymbolFqdn::new(
-                SymbolNamespace::Local,
+            rift_protocol::identity::SymbolAddress::new(
                 &rift_protocol::read::Language::from_identity_segment("rust")
                     .expect("Rust language"),
                 &SymbolPath::declaration(vec![name.to_owned()], vec!["beacon_0".into()]),
@@ -16737,11 +16789,11 @@ mod tests {
             .to_owned()
         };
         assert_eq!(
-            before.identity().map(SymbolFqdn::as_str),
+            before.identity().map(SymbolAddress::as_str),
             Some(expected("beacon").as_str())
         );
         assert_eq!(
-            after.identity().map(SymbolFqdn::as_str),
+            after.identity().map(SymbolAddress::as_str),
             Some(expected("compass").as_str())
         );
         assert_ne!(first.text_files, second.text_files);
@@ -16761,7 +16813,7 @@ mod tests {
 
     fn assert_canonical_physical_bindings(
         index: &WorkspaceIndex,
-        id: &rift_protocol::identity::SymbolFqdn,
+        id: &rift_protocol::identity::SymbolAddress,
     ) {
         let bindings = index.symbols_by_identity(id, 10).expect("exact bindings");
         assert_eq!(bindings.len(), 2);
@@ -16844,33 +16896,28 @@ mod tests {
         };
         let primary_id = identity(&primary);
         let named_id = identity(&named);
-        assert_ne!(primary_id, named_id);
-        let package_name = |id: &SymbolFqdn| {
-            let owner = rift_protocol::identity::SymbolFqdn::parse(id.as_str())
-                .expect("owner")
-                .namespace()
-                .with_registry(None)
-                .expect("local owner");
+        assert_eq!(primary_id, named_id);
+        assert_ne!(primary.namespace(), named.namespace());
+        let package_name = || {
             let language = rift_protocol::read::Language::from_identity_segment("json")
                 .expect("JSON language");
-            let identity = rift_protocol::identity::SymbolFqdn::new(
-                owner,
+            let identity = rift_protocol::identity::SymbolAddress::new(
                 &language,
                 &SymbolPath::file("package.json", vec!["name".into()]),
             )
             .expect("document identity");
-            SymbolFqdn::parse(identity.as_str()).expect("canonical identity")
+            SymbolAddress::parse(identity.as_str()).expect("canonical identity")
         };
         assert_eq!(
             primary.canonical_examples(2).expect("deduplicated sample"),
-            [primary_id.clone(), package_name(&primary_id)]
+            [primary_id.clone(), package_name()]
         );
         assert_eq!(
             named.canonical_examples(2).expect("named sample"),
-            [named_id.clone(), package_name(&named_id)]
+            [named_id.clone(), package_name()]
         );
         assert_eq!(
-            rift_protocol::identity::SymbolFqdn::parse(primary_id.as_str())
+            rift_protocol::identity::SymbolAddress::parse(primary_id.as_str())
                 .expect("established logical identity")
                 .language()
                 .name,
@@ -16879,18 +16926,8 @@ mod tests {
         for (index, id) in [(&primary, &primary_id), (&named, &named_id)] {
             assert_canonical_physical_bindings(index, id);
         }
-        assert!(
-            primary
-                .symbols_by_identity(&named_id, 10)
-                .expect("foreign owner")
-                .is_empty()
-        );
-        assert!(
-            named
-                .symbols_by_identity(&primary_id, 10)
-                .expect("foreign owner")
-                .is_empty()
-        );
+        assert_canonical_physical_bindings(&primary, &named_id);
+        assert_canonical_physical_bindings(&named, &primary_id);
     }
 
     fn split_documentation_fixture(module: &str) -> (tempfile::TempDir, WorkspaceIndex) {
@@ -17177,9 +17214,6 @@ mod tests {
                 .all(|pair| pair[0].as_str() < pair[1].as_str())
         );
         for identity in &examples {
-            let parsed = rift_protocol::identity::SymbolFqdn::parse(identity.as_str())
-                .expect("canonical sample");
-            assert!(parsed.matches_namespace(index.namespace()));
             assert_eq!(
                 index
                     .symbols_by_identity(identity, 1)
@@ -17194,7 +17228,7 @@ mod tests {
         );
         assert!(index.canonical_examples(0).is_err());
         assert!(index.canonical_examples(index.results_max() + 1).is_err());
-        let (_, foreign) = crate::documentation::declarations(
+        let (_, named_examples) = crate::documentation::declarations(
             &index.files,
             &index.semantics,
             &SymbolNamespace::NamedLocal {
@@ -17203,7 +17237,7 @@ mod tests {
             crate::documentation::AttachmentSelection::Scan,
             None,
         );
-        assert!(foreign.is_empty());
+        assert_eq!(named_examples, examples);
     }
 
     #[test]
@@ -17234,8 +17268,7 @@ mod tests {
         assert!(index.symbol_declarations.get().is_none());
         let examples = index.canonical_examples(2).expect("cold first request");
         assert_eq!(examples.len(), 2, "one code symbol and one document symbol");
-        let document = rift_protocol::identity::SymbolFqdn::new(
-            index.namespace().clone(),
+        let document = rift_protocol::identity::SymbolAddress::new(
             &rift_protocol::read::Language::from_identity_segment("json").expect("language"),
             &SymbolPath::file("package.json", vec!["name".into()]),
         )
@@ -17391,13 +17424,12 @@ mod tests {
         };
         use rift_protocol::read::Language;
 
-        let identity = rift_protocol::identity::SymbolFqdn::new(
-            SymbolNamespace::Local,
+        let identity = rift_protocol::identity::SymbolAddress::new(
             &Language::from_identity_segment("rust").expect("language"),
             &SymbolPath::declaration(vec!["beacon".into()], vec!["kept".into()]),
         )
         .expect("canonical identity");
-        let identity = SymbolFqdn::parse(identity.as_str()).expect("symbol");
+        let identity = SymbolAddress::parse(identity.as_str()).expect("symbol");
         let key = ContributionKey::new(
             ProviderId::new("object.fixture").expect("provider"),
             ProviderRevision::new(1).expect("provider revision"),
@@ -17468,13 +17500,12 @@ mod tests {
             assert_eq!(bindings[0].file.path().as_str(), "src/lib.rs");
             assert_eq!(bindings[0].symbol.item_range, matched[0].symbol.item_range);
         }
-        let missing = rift_protocol::identity::SymbolFqdn::new(
-            SymbolNamespace::Local,
+        let missing = rift_protocol::identity::SymbolAddress::new(
             &Language::from_identity_segment("rust").expect("language"),
             &SymbolPath::declaration(vec!["beacon".into()], vec!["missing".into()]),
         )
         .expect("valid exact miss");
-        let missing = SymbolFqdn::parse(missing.as_str()).expect("symbol");
+        let missing = SymbolAddress::parse(missing.as_str()).expect("symbol");
         assert!(
             index
                 .object_by_identity(&missing)
@@ -17751,7 +17782,8 @@ mod tests {
                 }))
         );
         for record in wide_records {
-            assert!(record.identity().is_none());
+            let identity = record.identity().expect("long canonical address");
+            assert_eq!(identity.path().declarations(), std::slice::from_ref(&name));
             assert_eq!(record.contributions().len(), 1);
             let key = &record.contributions()[0];
             assert_eq!(key.reference().symbol().as_str().len(), 71);
@@ -17851,7 +17883,7 @@ mod tests {
             index.normalized_graph().references().is_empty(),
             "the syntax publication carries declarations alone"
         );
-        assert!(index.edges().is_empty());
+        assert_eq!(index.static_uses().count(), 0);
     }
 
     #[test]
@@ -19806,7 +19838,7 @@ mod tests {
     /// The contributions of every identity `index` samples.
     fn sampled_contributions(
         index: &WorkspaceIndex,
-    ) -> Vec<(SymbolFqdn, Vec<ComparedContribution>)> {
+    ) -> Vec<(SymbolAddress, Vec<ComparedContribution>)> {
         index
             .canonical_examples
             .iter()
@@ -19876,7 +19908,15 @@ mod tests {
             declarations(&cold),
             "declarations: {case}"
         );
-        assert_eq!(published.edges(), cold.edges(), "edges: {case}");
+        let uses = |index: &WorkspaceIndex| {
+            let mut rows = index
+                .static_uses()
+                .map(|row| format!("{row:?}"))
+                .collect::<Vec<_>>();
+            rows.sort();
+            rows
+        };
+        assert_eq!(uses(published), uses(&cold), "static uses: {case}");
         assert_eq!(
             published.index_documents(),
             cold.index_documents(),
@@ -19997,7 +20037,7 @@ mod tests {
                 !peer
                     .files
                     .get(*path)
-                    .is_some_and(|held| Arc::ptr_eq(held, file))
+                    .is_some_and(|held| Arc::ptr_eq(held.syntax_facts(), file.syntax_facts()))
             })
             .map(|(path, _)| path.as_str())
             .collect()
@@ -20438,7 +20478,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_with_no_proven_record_is_keyed_by_its_content() {
+    fn a_file_with_no_proven_record_is_keyed_by_its_captured_stat() {
         let directory = tempfile::tempdir().expect("temporary workspace");
         let root = directory.path();
         fs::write(
@@ -20460,22 +20500,17 @@ mod tests {
                 .map(TextSourceFile::digest)
         };
         assert!(key(&published).is_some());
-        // No blob id and no proven stat name the racy file, so its content does, and
-        // another start keys it the same.
-        assert_eq!(key(&published), Some(FileDigest::of(b"pub fn racy() {}\n")));
+        let identity = FileIdentity::Stat(rift_core::FileStat::of(
+            &fs::metadata(root.join("racy.rs")).expect("captured stat"),
+        ));
+        assert_eq!(key(&published), Some(FileDigest::of_identity(identity)));
         let restarted = indexed(root, &TextFileInclusion::default());
         assert_eq!(key(&restarted), key(&published));
-        // A file a boundary proved keeps the key of its record, where the filesystem
-        // gives a boundary.
         let manifest = published
             .text_file(&project("Cargo.toml"))
             .expect("manifest");
-        if manifest.read_record().is_some_and(|read| read.proven) {
-            assert_ne!(
-                manifest.digest(),
-                FileDigest::of(manifest.content().as_bytes())
-            );
-        }
+        let read = manifest.read_record().expect("captured record");
+        assert_eq!(manifest.digest(), FileDigest::of_identity(read.identity));
     }
 
     #[test]
@@ -20529,11 +20564,7 @@ mod framework_cache_tests {
     fn ordinary_edits_keep_framework_context_and_component_edits_replace_it() {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();
-        fs::write(
-            root.join("package.json"),
-            r#"{"dependencies":{"tailwindcss":"^3.4.0"}}"#,
-        )
-        .expect("manifest");
+        fs::write(root.join("package.json"), "{}").expect("manifest");
         let source = ProjectPath::new("component.ts").expect("source path");
         let template = ProjectPath::new("view.html").expect("template path");
         fs::write(root.join(source.as_str()), "export class Beacon {}").expect("source");
@@ -20545,12 +20576,6 @@ mod framework_cache_tests {
             &TextFileInclusion::default(),
         )
         .expect("index");
-        assert!(
-            first
-                .warnings
-                .iter()
-                .any(|warning| warning.path() == &source)
-        );
 
         let rebuild = |previous: &WorkspaceIndex, text: &str| {
             fs::write(root.join(source.as_str()), text).expect("save source");
@@ -20589,14 +20614,10 @@ mod framework_cache_tests {
     fn framework_facts_keep_raw_cache_alive_across_publications() {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();
-        std::fs::write(
-            root.join("package.json"),
-            r#"{"dependencies":{"tailwindcss":"3.4.0"}}"#,
-        )
-        .expect("manifest");
-        std::fs::write(root.join("tailwind.config.js"), "export default {};")
-            .expect("configuration");
-        std::fs::write(root.join("view.html"), "<div class=\"flex\"></div>").expect("source");
+        std::fs::write(root.join("package.json"), "{}").expect("manifest");
+        std::fs::write(root.join("component.ts"), "import {Component} from '@angular/core'; @Component({templateUrl:'./view.html'}) export class Beacon {}")
+            .expect("component");
+        std::fs::write(root.join("view.html"), "<div>{{title}}</div>").expect("source");
         let limits = WorkspaceIndexLimits::default();
         let cache = WorkspaceContentCache::default();
         let first = WorkspaceIndex::build_with_languages_cancellable_and_cache(
@@ -20617,15 +20638,13 @@ mod framework_cache_tests {
             provider,
         );
         let raw = raw.expect("raw facts remain alive after contextual facts replace file");
-        assert!(raw.symbols().iter().all(|symbol| symbol.kind != "utility"));
-        assert!(
-            first
-                .file(&path)
-                .expect("file")
-                .syntax()
-                .symbols()
-                .iter()
-                .any(|symbol| symbol.kind == "utility")
+        assert_eq!(
+            raw.language(),
+            &rift_syntax::ShippedLanguage::Html.language()
+        );
+        assert_eq!(
+            first.file(&path).expect("file").syntax().language(),
+            &rift_syntax::ShippedLanguage::HtmlAngular.language()
         );
         let notes = ProjectPath::new("NOTES.txt").expect("notes path");
         let source = "Project notes.";
@@ -20655,7 +20674,8 @@ mod framework_cache_tests {
             &raw,
             &retained.expect("next publication retains raw facts")
         ));
-        std::fs::write(root.join("package.json"), "{}").expect("remove evidence");
+        std::fs::write(root.join("component.ts"), "export class Beacon {}")
+            .expect("remove component ownership");
         let ordinary = second
             .rescanned(&SourceVisibility::default())
             .expect("ordinary rescan");

@@ -2,7 +2,7 @@
 
 use crate::read::{
     Edge, EdgeKind, PackageIdentity, RuntimeIdentity, SourceAddress, SourceUnitSpan, Symbol,
-    SymbolFqdn, TraversalDirection,
+    SymbolAddress, TraversalDirection,
 };
 use crate::symbol_read::{CapturedView, CapturedViewId, SymbolContribution, SymbolFqdns};
 use schemars::JsonSchema;
@@ -104,11 +104,11 @@ pub enum EdgeRecordIdentity<'a> {
     /// target, physical occurrence and target release.
     Edge {
         /// The symbol the edge starts at.
-        from: &'a SymbolFqdn,
+        from: &'a SymbolAddress,
         /// The provider's exact kind.
         kind: &'a crate::read::ExactKind,
         /// The symbol the edge points at.
-        to: &'a SymbolFqdn,
+        to: &'a SymbolAddress,
         /// The physical occurrence, when the edge was read from source.
         occurrence: Option<&'a SourceUnitSpan>,
         /// The package or runtime release selected for the target.
@@ -118,11 +118,11 @@ pub enum EdgeRecordIdentity<'a> {
     /// target release.
     Usage {
         /// The enclosing declaration, when established.
-        enclosing: Option<&'a SymbolFqdn>,
+        enclosing: Option<&'a SymbolAddress>,
         /// The portable kind the usage establishes.
         kind: EdgeKind,
         /// The symbol referenced at this location.
-        target: &'a SymbolFqdn,
+        target: &'a SymbolAddress,
         /// The exact source unit and byte range.
         source: &'a SourceUnitSpan,
         /// The package or runtime release selected for the target.
@@ -217,7 +217,7 @@ impl EdgeRecordId {
                 target_revision,
             } => {
                 field(&mut hasher, "usage");
-                optional(&mut hasher, enclosing.map(SymbolFqdn::as_str));
+                optional(&mut hasher, enclosing.map(SymbolAddress::as_str));
                 field(&mut hasher, kind.as_ref());
                 field(&mut hasher, target.as_str());
                 span(&mut hasher, source);
@@ -323,10 +323,10 @@ impl EdgeInclude {
 #[serde(deny_unknown_fields)]
 pub struct QueryOccurrence {
     /// The canonical symbol referenced at this location.
-    pub target: SymbolFqdn,
+    pub target: SymbolAddress,
     /// The enclosing declaration, when the provider can establish it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enclosing: Option<SymbolFqdn>,
+    pub enclosing: Option<SymbolAddress>,
     /// The exact source unit and UTF-8 byte range of the occurrence.
     pub source: SourceUnitSpan,
     /// The exact target contribution established by the resolver.
@@ -419,7 +419,7 @@ pub struct EdgeSearchRequest {
 #[serde(deny_unknown_fields)]
 pub struct EdgeGroup {
     /// Requested canonical subject, including when its adjacency is empty.
-    pub seed: SymbolFqdn,
+    pub seed: SymbolAddress,
     /// Merged records, preserving distinct kinds and physical occurrences. Producer rows of the same edge consume one slot.
     pub edges: Vec<EdgeRecord>,
     /// Physical usages, including recursive and file-level locations without a caller symbol.
@@ -428,9 +428,6 @@ pub struct EdgeGroup {
     /// consume separate slots even when their payloads or locations are equal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub occurrences: Vec<EdgeOccurrence>,
-    /// Provider exhausted this subject's adjacency and established complete coverage.
-    /// A page with `edge_coverage_missing` can carry retained witnesses with `complete: false`.
-    pub complete: bool,
 }
 
 /// One raw edge page from an immutable selected publication.
@@ -479,14 +476,14 @@ pub enum EdgeSearchResult {
 #[cfg(test)]
 mod tests {
     use super::{EDGE_RECORD_ID_HEX_LEN, EdgeRecordId, EdgeRecordIdentity};
-    use crate::identity::SymbolFqdn;
+    use crate::identity::SymbolAddress;
     use crate::read::{EdgeKind, ExactKind, SourceAddress, SourceUnitSpan, TextRange};
     use crate::revision::Revision;
 
-    const FROM: &str = "rift://symbol/pypi/idna/~/python/idna/codec#Codec";
-    const TO: &str = "rift://symbol/pypi/idna/~/python/idna/codec#Codec/decode";
+    const FROM: &str = "rift://symbol/python/idna/codec#Codec";
+    const TO: &str = "rift://symbol/python/idna/codec#Codec/decode";
 
-    fn fqdn(value: &str) -> SymbolFqdn {
+    fn fqdn(value: &str) -> SymbolAddress {
         serde_json::from_value(serde_json::json!(value)).expect("fqdn")
     }
 
@@ -569,8 +566,8 @@ mod tests {
     fn derived_id_is_stable_eight_lowercase_hex_characters() {
         let first = edge_id(EDGE);
         assert_eq!(first, edge_id(EDGE));
-        assert_eq!(first, "158b56c8");
-        assert_eq!(usage_id(EDGE, EdgeKind::Calls), "cb81e3d9");
+        assert_eq!(first, "52440f7e");
+        assert_eq!(usage_id(EDGE, EdgeKind::Calls), "c66d3add");
         let anonymous = Case { from: "", ..EDGE };
         for id in [first, usage_id(anonymous, EdgeKind::Calls)] {
             assert_eq!(id.len(), EDGE_RECORD_ID_HEX_LEN);

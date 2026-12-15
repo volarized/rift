@@ -15,7 +15,7 @@ const FILE_SIZE: u64 = 64;
 
 fn pattern_hit_json(unit: &str, start: u64) -> Value {
     let mut symbol = symbol_json("demo", "first");
-    symbol["fqdn"] = json!(pattern_symbol_fqdn("demo", "rust"));
+    symbol["fqdn"] = json!(pattern_symbol_fqdn("rust"));
     json!({
         "package": package_json("demo"), "unit": unit,
         "range": {"start": start, "end": start + 4}, "line": 2, "size": FILE_SIZE,
@@ -23,13 +23,8 @@ fn pattern_hit_json(unit: &str, start: u64) -> Value {
     })
 }
 
-fn pattern_symbol_fqdn(package: &str, language: &str) -> String {
-    rift_protocol::identity::SymbolFqdn::new(
-        rift_protocol::identity::SymbolNamespace::Package {
-            manager: "cargo".to_owned(),
-            registry: "crates.io".to_owned(),
-            name: package.to_owned(),
-        },
+fn pattern_symbol_fqdn(language: &str) -> String {
+    rift_protocol::identity::SymbolAddress::new(
         &rift_protocol::read::Language::from_identity_segment(language).expect("fixture language"),
         &rift_protocol::identity::SymbolPath::declaration(
             vec!["library".into()],
@@ -437,7 +432,7 @@ fn test_pattern_declarations_validate_canonical_owner_and_language() {
         symbol
             .fqdn
             .as_ref()
-            .map(rift_protocol::identity::SymbolFqdn::as_str),
+            .map(rift_protocol::identity::SymbolAddress::as_str),
         hit.declaration
             .as_ref()
             .and_then(|declaration| declaration.symbol.fqdn.as_deref())
@@ -447,22 +442,18 @@ fn test_pattern_declarations_validate_canonical_owner_and_language() {
         ("symbol.fqdn", "not-an-identity".to_owned(), "crates.io"),
         (
             "symbol.fqdn",
-            "rift://symbol/rust/cargo/demo/src/first.rs/demo".to_owned(),
+            "rift://symbol/rust/demo%2fdemo".to_owned(),
             "crates.io",
         ),
         (
             "symbol.fqdn",
-            pattern_symbol_fqdn("other", "rust"),
+            "rift://symbol/rust/demo%ZZ".to_owned(),
             "crates.io",
         ),
-        (
-            "registry",
-            pattern_symbol_fqdn("demo", "rust"),
-            "other.example",
-        ),
+        ("registry", pattern_symbol_fqdn("rust"), "other.example"),
         (
             "symbol.fqdn",
-            pattern_symbol_fqdn("demo", "typescript"),
+            pattern_symbol_fqdn("typescript"),
             "crates.io",
         ),
     ];

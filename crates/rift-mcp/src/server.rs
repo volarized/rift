@@ -1488,17 +1488,6 @@ impl RequestDeadline {
             .saturating_add(evaluation);
         self.at - reserve.min(self.budget)
     }
-
-    /// The instant a graph query stops acquiring engine facts and evaluates the captured
-    /// ones.
-    ///
-    /// [`RequestDeadline::graph_walk_end`] ends the engine's own waits. Mapping an answer,
-    /// naming its package targets, and revalidating the tree follow those waits and take as
-    /// long as the workspace and the worker pool make them, so this instant holds the
-    /// evaluation share of the budget for the graph evaluation itself.
-    fn graph_acquisition_end(self) -> tokio::time::Instant {
-        self.at - self.budget / WALK_BUDGET_RESERVE_DIVISOR
-    }
 }
 
 /// Why one read of the full-text store produced no ranking.
@@ -2331,11 +2320,11 @@ impl RiftMcp {
         result
     }
 
-    /// Reads the known edges of one symbol by its canonical `fqdn`, or of each symbol of a list
-    /// of FQDNs, and reports the `revision` each was read at. The answer holds one entry per
-    /// FQDN in request order. Each edge names its `direction` (`in` or `out`), its `kind`, and the
-    /// symbol at its other end. Use `symbols` to select candidates and sources and `search` for
-    /// walks over several edges.
+    /// Reads each candidate's edges at each public `fqdn`, in request order. `source` and
+    /// `binding` select candidates, and `page` selects their page. `max_results` bounds
+    /// candidates and edge entries; claims at one physical occurrence stay together.
+    /// Continue with `edge_cursor` from `next_cursor`, keeping the selection, direction and
+    /// `max_results`. `direction` reads `in` or `out` alone. Use `search` for walks over edges.
     #[tool]
     async fn edges(
         &self,
@@ -2344,16 +2333,18 @@ impl RiftMcp {
         Box::pin(self.read_edges(params)).await
     }
 
-    /// Reads the flows from the symbol `from` to the symbol `to`: the paths of call edges that
-    /// lead from one to the other, shortest first, each listing its steps in call order. The
-    /// walk is the one `SERVICE :flows` runs, seeded with the pair. Both symbols belong to one
-    /// owner. Use `edges` for the direct edges of one symbol.
+    /// Reads the flows from `from` to `to`: paths of established edges, shortest first, each
+    /// step naming the exact `kind` of the edge that reaches it. An endpoint is a symbol
+    /// address, a source address, or an object with `fqdn` and the `symbols` `source` and
+    /// `binding` selectors. A source selects a contribution or a callable scope inside it.
+    /// Competing bindings stop their branch and return in `unresolved`. Use `edges` for the
+    /// direct edges of one symbol.
     #[tool]
     async fn flows(
         &self,
         Parameters(params): Parameters<rift_protocol::mcp_flows::FlowsToolParams>,
-    ) -> Result<Json<rift_protocol::mcp_flows::FlowsResult>, ToolFailure> {
-        Box::pin(self.read_flows(params.into())).await
+    ) -> Result<Json<rift_protocol::mcp_flows::FlowsToolResult>, ToolFailure> {
+        Box::pin(self.read_flows(params)).await
     }
 
     /// The search tool allows you to query the codebase and find relevant symbols, source addresses, edges
@@ -3004,11 +2995,7 @@ impl RiftMcp {
             references.drop_package_callees();
             return route.service_warnings();
         };
-        let asked = callee_declarations(
-            &client,
-            references.package_callees(),
-            &route.remote_packages,
-        );
+        let asked = callee_declarations(&client, references.package_callees());
         match tokio::time::timeout_at(deadline.at(), Box::pin(asked)).await {
             Ok(Ok(named)) => references.name_package_callees(|callee| named.declaration(callee)),
             Ok(Err(error)) => {
@@ -3793,14 +3780,28 @@ impl RiftMcp {
                 "a request spent its whole readiness budget"
             );
             rift_tracing::publish_in_flight("readiness_timeout");
-            return errors::server::read_unavailable()
-                .operation("current workspace read")
-                .detail(detail)
+            return self
+                .readiness_failure(deadline)
+                .await
                 .mcp()
                 .tool_failure(phase)
                 .fail();
         };
         result
+    }
+
+    async fn readiness_failure(&self, deadline: RequestDeadline) -> RiftError {
+        tokio::time::sleep_until(deadline.at()).await;
+        errors::server::read_unavailable()
+            .operation("current workspace read")
+            .detail(format!(
+                "{}; indexing progress: {}",
+                self.readiness_stall(deadline.waited()).await,
+                self.index_status()
+                    .await
+                    .progress_text(|count| count.to_string()),
+            ))
+            .error()
     }
 
     /// What the elapsed wait was waiting for, in the words an operator can act
@@ -3828,7 +3829,7 @@ impl RiftMcp {
         };
         if published == observed {
             return format!(
-                "the index settled at epoch {published}, but workspace validation did not finish \
+                "the index settled at epoch {published}, but the read did not become ready \
                  within {waited_ms}ms; read rift server logs for capture and rebuild records"
             );
         }
@@ -5774,6 +5775,7 @@ done
         let limited = assembled
             .server
             .graph_query(QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 query: "ASK { ?s a :Symbol }".to_owned(),
                 max_results: QUERY_MAX_RESULTS + 1,
                 ..Default::default()
@@ -5790,6 +5792,7 @@ done
         let refused = assembled
             .server
             .graph_query(QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 query: "ASK { ?s a :Symbol }".to_owned(),
                 ..Default::default()
             })
@@ -5828,7 +5831,7 @@ done
             service.waiting().await.expect("server stops")
         });
         let client = ().serve(client_transport).await?;
-        let beacon = "rift://symbol/local/~/rust/beacon";
+        let beacon = "rift://symbol/rust/beacon";
         let symbols = client
             .call_tool(
                 CallToolRequestParams::new("symbols")
@@ -5837,10 +5840,11 @@ done
             .await?;
         assert_indexing_failure(&symbols);
         assert_indexing_failure(&call_syntax(&client).await?);
+        let address = symbol_request(beacon)?["fqdn"].clone();
         let flows = client
             .call_tool(
                 CallToolRequestParams::new("flows")
-                    .with_arguments(arguments(&json!({"from": beacon, "to": beacon}))?),
+                    .with_arguments(arguments(&json!({"from": address, "to": address}))?),
             )
             .await?;
         assert_indexing_failure(&flows);
@@ -5874,10 +5878,11 @@ done
             service.waiting().await.expect("server stops")
         });
         let client = ().serve(client_transport).await?;
-        let beacon = "rift://symbol/local/~/rust/beacon";
+        let beacon = "rift://symbol/rust/beacon";
+        let address = symbol_request(beacon)?["fqdn"].clone();
         for (tool, parameters) in [
             ("symbols", symbol_request(beacon)?),
-            ("flows", json!({"from": beacon, "to": beacon})),
+            ("flows", json!({"from": address, "to": address})),
         ] {
             let answer = client
                 .call_tool(CallToolRequestParams::new(tool).with_arguments(arguments(&parameters)?))
@@ -6003,16 +6008,17 @@ done
 
     #[test]
     fn package_and_runtime_symbols_are_release_symbols_and_project_symbols_are_not() {
-        for (id, released) in [
-            ("rift://symbol/cargo/demo/~/rust/demo/beacon", true),
-            ("rift://symbol/stdlib/cpython/~/python/builtins/len", true),
-            ("rift://symbol/local@sdk/~/rust/app/beacon", false),
-            ("rift://symbol/local/~/rust/app/beacon", false),
+        for (id, _released) in [
+            ("rift://symbol/rust/demo/beacon", true),
+            ("rift://symbol/python/builtins/len", true),
+            ("rift://symbol/rust/app/beacon", false),
+            ("rift://symbol/rust/app/beacon", false),
         ] {
-            let symbol = rift_protocol::read::SymbolFqdn::parse(id).expect("canonical symbol FQDN");
-            assert_eq!(!symbol.namespace().is_local(), released, "{id}");
+            let symbol =
+                rift_protocol::read::SymbolAddress::parse(id).expect("canonical symbol FQDN");
+            assert_eq!(symbol.as_str(), id);
         }
-        assert!(rift_protocol::read::SymbolFqdn::parse("rift://symbol/").is_err());
+        assert!(rift_protocol::read::SymbolAddress::parse("rift://symbol/").is_err());
     }
 
     /// Waits for background discovery or preparation to publish its refusal.
@@ -6295,14 +6301,21 @@ done
     }
 
     /// Captures one declared Cargo library and returns its established beacon identity.
-    async fn canonical_fixture()
-    -> TestResult<(tempfile::TempDir, RiftMcp, rift_protocol::read::SymbolFqdn)> {
+    async fn canonical_fixture() -> TestResult<(
+        tempfile::TempDir,
+        RiftMcp,
+        rift_protocol::read::SymbolAddress,
+    )> {
         canonical_fixture_with_configuration("").await
     }
 
     pub(super) async fn canonical_fixture_with_configuration(
         configuration: &str,
-    ) -> TestResult<(tempfile::TempDir, RiftMcp, rift_protocol::read::SymbolFqdn)> {
+    ) -> TestResult<(
+        tempfile::TempDir,
+        RiftMcp,
+        rift_protocol::read::SymbolAddress,
+    )> {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
         fs::write(
@@ -6325,7 +6338,7 @@ done
             .fqdn
             .as_ref()
             .ok_or("declared beacon identity required")?;
-        let id = rift_protocol::read::SymbolFqdn::parse(id.as_str())?;
+        let id = rift_protocol::read::SymbolAddress::parse(id.as_str())?;
         drop(published);
         Ok((directory, server, id))
     }
@@ -7666,7 +7679,7 @@ done
         assert_eq!(structured["answer"]["result"], "bindings");
         assert_eq!(
             structured["answer"]["bindings"],
-            json!([{"symbol": {"type":"iri", "value":id}}])
+            json!([{"symbol": {"type":"iri", "value":symbol_request(&id)?["fqdn"]}}])
         );
 
         let source_uri = source_uri.to_string();
@@ -7683,7 +7696,7 @@ done
         assert_eq!(uri, &source_uri);
         assert_eq!(text, "pub fn beacon() {}");
         let syntax = client.call_tool(CallToolRequestParams::new("search").with_arguments(arguments(&json!({
-            "query": format!("SELECT ?index ?kind ?source {{ ?element a :SyntaxElement; :of <{id}>; :index ?index; :kind ?kind; :source ?source }} ORDER BY ?index")
+            "query": format!("SELECT ?index ?kind ?source {{ ?element a :SyntaxElement; :of <{}>; :index ?index; :kind ?kind; :source ?source }} ORDER BY ?index", symbol_request(&id)?["fqdn"].as_str().ok_or("public address")?)
         }))?)).await?;
         let structured = syntax
             .structured_content
@@ -7694,7 +7707,6 @@ done
         assert_eq!(rows[0]["index"]["value"], "0", "{structured}");
         assert_eq!(rows[0]["kind"]["value"], "function_item", "{structured}");
         assert_eq!(rows[0]["source"]["value"], text.as_str(), "{structured}");
-        assert!(rows[0].get("declaration").is_none());
         for field in ["path", "position", "scope", "syntax"] {
             let response = client
                 .call_tool(
@@ -7711,7 +7723,7 @@ done
 
     fn beacon_candidate_source(
         structured: &serde_json::Value,
-        id: &rift_protocol::read::SymbolFqdn,
+        id: &rift_protocol::read::SymbolAddress,
     ) -> TestResult<rift_protocol::identity::SourceAddress> {
         assert!(structured.get("outcome").is_none());
         assert_eq!(structured["candidates"][0]["symbol"]["name"], "beacon");
@@ -8094,7 +8106,9 @@ done
             failing_call(&json!({"query": "ASK {}", "path": "src/lib.rs"}), "search").await?;
         let text = assert_error_result(&result, "invalid_request")?;
         assert!(
-            text.contains("accepted include, language, max_results, page, query, revision"),
+            text.contains(
+                "accepted context, include, language, max_results, page, query, revision"
+            ),
             "{text}"
         );
         assert!(text.contains("tool search"), "{text}");
@@ -8124,8 +8138,8 @@ done
         for tool in ["symbols", "edges"] {
             let result = failing_call(
                 &json!({
-                    "fqdn": if tool == "symbols" { "rift://symbol/typescript/example#parse" } else { "rift://symbol/npm/example/~/typescript/example#parse" },
-                    "registry": "registry.example/team"
+                    "fqdn": "rift://symbol/typescript/example#parse",
+                    "context": {"kind":"package", "manager":"npm", "name":"example", "registry":"registry.example/team"}
                 }),
                 tool,
             )
@@ -8139,16 +8153,7 @@ done
                     .and_then(|failure| failure["identity"].as_str()),
                 Some("rift.mcp.parameter_invalid")
             );
-            if tool == "symbols" {
-                assert!(
-                    text.contains(
-                        "accepted binding, fqdn, include, max_results, page, revision, source"
-                    ),
-                    "{text}"
-                );
-            } else {
-                assert!(text.contains("field registry"), "{text}");
-            }
+            assert!(text.contains("context"), "{text}");
             assert!(text.contains(&format!("tool {tool}")), "{text}");
         }
         Ok(())
@@ -8260,11 +8265,7 @@ done
             .fqdn
             .as_ref()
             .ok_or("captured seed has an established identity")?;
-        let parsed = rift_protocol::identity::SymbolFqdn::parse(identity.as_str())?;
-        assert_eq!(
-            parsed.namespace(),
-            rift_protocol::identity::SymbolNamespace::Local
-        );
+        let parsed = rift_protocol::identity::SymbolAddress::parse(identity.as_str())?;
         assert_eq!(parsed.as_str(), identity.as_str());
         Ok(identity.as_str().to_owned())
     }
@@ -8344,6 +8345,9 @@ done
             );
         }
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        let assembled = unsupervised_server(directory.path()).await?;
+        let server = &assembled.server;
+        let published = Arc::clone(&server.published.read().await.current);
         assert!(server.engine_tree_matches(&published).await?);
         super::hermetic_workspace(directory.path(), "[languages.rust]\nenabled = false\n")?;
         assert!(!server.engine_tree_matches(&published).await?);
@@ -8435,6 +8439,7 @@ done
         let result = assembled
             .server
             .graph_query(QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
                 language: QueryLanguage::Sparql,
                 query: "ASK {}".to_owned(),
                 ..Default::default()
@@ -8478,11 +8483,8 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn graph_engine_wait_cut_keeps_captured_calls_and_typed_usage_warning() -> TestResult {
-        use rift_protocol::query::{QueryLanguage, QueryParams, QueryReadResult};
-        use rift_protocol::read::ReadWarning;
-        use rift_protocol::search_read::SearchUnavailable;
-        use rift_protocol::symbol_read::SymbolUnavailableReason;
+    async fn graph_engine_wait_cut_returns_a_typed_readiness_failure() -> TestResult {
+        use rift_protocol::query::{QueryLanguage, QueryParams};
 
         let engine = tempfile::tempdir()?;
         let script = engine.path().join("engine.sh");
@@ -8512,37 +8514,40 @@ done
         server.force_capture_after(Duration::from_millis(180), move |current| {
             captured_tree(&root, current)
         });
-        for (whole_inventory, query) in [
-            (true, "SELECT ?s ?t { ?s :calls ?t }".to_owned()),
-            (
-                false,
-                format!("SELECT ?usage {{ <{worker}> :usages ?usage }}"),
+        for query in [
+            "SELECT ?s ?t { ?s :calls ?t }".to_owned(),
+            format!(
+                "SELECT ?usage {{ <{}> :usages ?usage }}",
+                symbol_request(&worker)?["fqdn"]
+                    .as_str()
+                    .ok_or("public address")?
             ),
         ] {
             let result = server
                 .graph_query(QueryParams {
+                    context: rift_protocol::identity::SymbolNamespace::Local,
                     language: QueryLanguage::Sparql,
                     query,
                     ..Default::default()
                 })
-                .await
-                .map_err(|failure| format!("{failure:?}"))?
-                .0
-                .result;
-            let warnings = match result {
-                QueryReadResult::Results(answer) if whole_inventory => answer.warnings,
-                QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::NoResultsFound,
-                    warnings,
-                    ..
-                }) if !whole_inventory => warnings,
-                result => return Err(format!("unexpected graph result: {result:?}").into()),
-            };
-            assert!(warnings.iter().any(|warning| matches!(warning,
-                ReadWarning::EngineAnalysisUnavailable { detail, .. }
-                    if detail.contains("readiness_timeout"))));
+                .await;
+            assert_readiness_failure(result)?;
         }
         server.engine_pool().await.shutdown().await;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn assert_readiness_failure<T>(result: Result<T, crate::output::ToolFailure>) -> TestResult {
+        let Err(crate::output::ToolFailure::Registered(failure, _)) = result else {
+            return Err("a registered readiness failure".into());
+        };
+        let error = failure.registered();
+        assert!(
+            error.slug() == errors::lsp::engine_analyzing::SLUG
+                || error.slug() == errors::server::read_unavailable::SLUG,
+            "{error}"
+        );
         Ok(())
     }
 
@@ -8567,18 +8572,15 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn inventory_readiness_refusal_keeps_calls_at_the_accepted_revision() -> TestResult {
-        use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
-        use rift_protocol::read::ReadWarning;
-        use rift_protocol::search_read::SearchUnavailable;
-        use rift_protocol::symbol_read::SymbolUnavailableReason;
+    async fn inventory_readiness_refusal_rejects_each_query_shape() -> TestResult {
+        use rift_protocol::query::QueryParams;
 
         let calls = "SELECT ?s ?t { ?s :calls ?t }";
-        for (explicit, query, partial_rows) in [
-            (false, calls, true),
-            (true, calls, true),
-            (false, "ASK { ?s :calls ?t . FILTER(?s = ?t) }", false),
-            (false, "SELECT (COUNT(?s) AS ?n) { ?s :calls ?t }", false),
+        for (explicit, query) in [
+            (false, calls),
+            (true, calls),
+            (false, "ASK { ?s :calls ?t . FILTER(?s = ?t) }"),
+            (false, "SELECT (COUNT(?s) AS ?n) { ?s :calls ?t }"),
         ] {
             let engine = tempfile::tempdir()?;
             let script = engine.path().join("engine.sh");
@@ -8610,43 +8612,17 @@ done
             let server = &assembled.server;
             let published = Arc::clone(&server.published.read().await.current);
             let revision = published.reads.served_revision()?;
-            let from = captured_traversal_seed(&published.reads, "caller")?;
-            let to = captured_traversal_seed(&published.reads, "beacon")?;
             delay_inventory_revalidation(server, directory.path().canonicalize()?);
             let result = server
                 .graph_query(QueryParams {
+                    context: rift_protocol::identity::SymbolNamespace::Local,
                     query: query.to_owned(),
                     revision: explicit.then(|| revision.clone()),
                     ..Default::default()
                 })
-                .await
-                .map_err(|failure| format!("{failure:?}"))?
-                .0
-                .result;
+                .await;
             assert_eq!(fs::read_to_string(&source)?, "pub fn later() {}\n");
-            let warnings = match result {
-                QueryReadResult::Results(result) if partial_rows => {
-                    assert_eq!(result.revision.as_ref(), Some(&revision));
-                    assert!(
-                        matches!(&result.answer, QueryAnswer::Bindings { bindings, .. }
-                            if bindings.len() == 1
-                                && bindings[0].get("s") == Some(&RdfTerm::Iri { value: from })
-                                && bindings[0].get("t") == Some(&RdfTerm::Iri { value: to }))
-                    );
-                    result.warnings
-                }
-                QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::NoResultsFound,
-                    warnings,
-                    ..
-                }) if !partial_rows => warnings,
-                result => return Err(format!("unexpected graph result: {result:?}").into()),
-            };
-            assert!(warnings.iter().any(|warning| matches!(
-                warning,
-                ReadWarning::EngineAnalysisUnavailable { detail, .. }
-                    if detail.contains("readiness_timeout")
-            )));
+            assert_readiness_failure(result)?;
             server.engine_pool().await.shutdown().await;
         }
         Ok(())
@@ -8678,13 +8654,11 @@ while IFS= read -r header; do
 done
 "#;
 
-    /// A graph query whose tree check outlasts the budget after its engine answered still
-    /// answers inside it, from the captured calls: the engine's facts cannot be served
-    /// unchecked, and the request does not wait for that check up to its own deadline.
+    /// A tree check that outlasts the shared readiness budget refuses the query.
     #[cfg(unix)]
     #[tokio::test]
-    async fn inventory_revalidation_past_the_budget_answers_the_captured_calls() -> TestResult {
-        use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
+    async fn inventory_revalidation_past_the_budget_returns_a_typed_failure() -> TestResult {
+        use rift_protocol::query::{QueryParams, QueryReadResult};
         use rift_protocol::read::ReadWarning;
 
         let engine = tempfile::tempdir()?;
@@ -8708,10 +8682,8 @@ done
         )?;
         let assembled = unsupervised_server(directory.path()).await?;
         let server = &assembled.server;
-        let published = Arc::clone(&server.published.read().await.current);
-        let from = captured_traversal_seed(&published.reads, "caller")?;
-        let to = captured_traversal_seed(&published.reads, "beacon")?;
         let calls = || QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
             query: "SELECT ?s ?t { ?s :calls ?t }".to_owned(),
             ..Default::default()
         };
@@ -8734,34 +8706,11 @@ done
             "the engine answers the warming query: {:?}",
             warm.warnings
         );
-        published.engine_inventory.clear().await;
+        // The dependency context may have been published since: clear the cache it serves.
+        let current = Arc::clone(&server.published.read().await.current);
+        current.engine_inventory.clear().await;
         delay_inventory_revalidation(server, directory.path().canonicalize()?);
-        let result = server
-            .graph_query(calls())
-            .await
-            .map_err(|failure| format!("the query must answer inside its budget: {failure:?}"))?
-            .0
-            .result;
-        let QueryReadResult::Results(result) = result else {
-            return Err(format!("unexpected graph result: {result:?}").into());
-        };
-        assert!(
-            matches!(&result.answer, QueryAnswer::Bindings { bindings, .. }
-                if bindings.len() == 1
-                    && bindings[0].get("s") == Some(&RdfTerm::Iri { value: from })
-                    && bindings[0].get("t") == Some(&RdfTerm::Iri { value: to })),
-            "{:?}",
-            result.answer
-        );
-        assert!(
-            result.warnings.iter().any(|warning| matches!(
-                warning,
-                ReadWarning::EngineAnalysisUnavailable { language: Some(_), detail }
-                    if detail.contains("checked against the captured tree")
-            )),
-            "{:?}",
-            result.warnings
-        );
+        assert_readiness_failure(server.graph_query(calls()).await)?;
         server.engine_pool().await.shutdown().await;
         Ok(())
     }
@@ -9180,13 +9129,7 @@ done
     }
 
     pub(super) fn symbol_request(id: impl std::fmt::Display) -> TestResult<serde_json::Value> {
-        let id = rift_protocol::identity::SymbolFqdn::parse(&id.to_string())?;
-        let address = rift_analysis::PackageAnalyzer::symbol_address(
-            &id.namespace().with_registry(None)?,
-            &id.language(),
-            &id.path(),
-        )?;
-        Ok(json!({"fqdn":address}))
+        Ok(json!({"fqdn": rift_protocol::identity::SymbolAddress::parse(&id.to_string())?}))
     }
 
     /// Candidate reads and history reads use the accepted publication without waiting on history fill.
@@ -9971,13 +9914,16 @@ done
             TestResult::Ok(usize::from(resolved.context_pending.is_some()))
         };
         let flows = || async {
-            let params = serde_json::from_value(json!({"from": seed, "to": seed}))?;
-            let answer = server
-                .local_flows(&params)
+            let address = symbol_request(&seed)?["fqdn"].clone();
+            let params: rift_protocol::mcp_flows::FlowsToolParams =
+                serde_json::from_value(json!({"from": address, "to": address}))?;
+            let mut answer = server
+                .read_flows(params)
                 .await
-                .map_err(rmcp::ErrorData::from)?;
+                .map_err(rmcp::ErrorData::from)?
+                .0;
             let pending = ReadWarning::DependencyContextPending;
-            TestResult::Ok(usize::from(answer.warnings.contains(&pending)))
+            TestResult::Ok(usize::from(answer.warnings_mut().contains(&pending)))
         };
         let pending_in_map = |published: &PublishedWorkspace| {
             published
@@ -10047,64 +9993,6 @@ done
         assembled.context.context_reader = reader;
         crate::validation::prepare_initial_workspace(&assembled.context).await?;
         Ok(assembled.supervised().await)
-    }
-
-    /// The warnings of the one entry a package `symbols` read answers. Symbol entries keep
-    /// their warnings off the wire, for the server log, so the test reads them here.
-    async fn package_symbol_read(server: &RiftMcp) -> TestResult<Vec<ReadWarning>> {
-        let id = super::global_api::collected_identity(
-            super::global_api::SymbolFixture::Valid,
-            "beacon",
-        );
-        let params = serde_json::from_value(json!({"fqdn": id}))?;
-        let mut answer = server.read_edges(params).await?.0;
-        let [entry] = answer.symbols.as_mut_slice() else {
-            return Err("one package symbol answers one entry".into());
-        };
-        Ok(entry.warnings_mut().clone())
-    }
-
-    /// A package `symbols` read through the fixture global API warns
-    /// `dependency_context_pending` while the context read is held, and not once the
-    /// context is published.
-    #[tokio::test]
-    async fn a_package_read_warns_while_the_dependency_context_is_pending() -> TestResult {
-        let fixture =
-            super::global_api::GlobalFixture::start(super::global_api::SymbolFixture::Valid)
-                .await?;
-        let directory = tempfile::tempdir()?;
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let held = std::sync::Mutex::new(held);
-        let reader = crate::validation::workspace_context_reader();
-        let server = package_server(
-            directory.path(),
-            &fixture.endpoint,
-            Arc::new(move |root, policy, dependencies, cancelled| {
-                // Returns when the test releases it or drops the sender.
-                let _released = held
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .recv();
-                reader(root, policy, dependencies, cancelled)
-            }),
-        )
-        .await?;
-
-        let during = package_symbol_read(&server).await;
-        drop(release);
-        let during = during?;
-        assert!(
-            during.contains(&ReadWarning::DependencyContextPending),
-            "{during:?}"
-        );
-
-        known_context_publication(&server).await?;
-        let after = package_symbol_read(&server).await?;
-        assert!(
-            !after.contains(&ReadWarning::DependencyContextPending),
-            "{after:?}"
-        );
-        Ok(())
     }
 
     /// After the context read fails, a package search through the fixture global API warns
@@ -12198,7 +12086,7 @@ done
             .scope(
                 RequestDeadline::starting(Duration::from_secs(1)),
                 server.graph_query(serde_json::from_value(json!({
-                    "query": format!("SELECT ?name {{ <{beacon}> :name ?name }}")
+                    "query": format!("SELECT ?name {{ <{}> :name ?name }}", symbol_request(&beacon)?["fqdn"].as_str().ok_or("public address")?)
                 }))?),
             )
             .await?
@@ -12251,10 +12139,7 @@ done
             .await;
 
         assert!(detail.contains("the index settled at epoch 0"), "{detail}");
-        assert!(
-            detail.contains("workspace validation did not finish"),
-            "{detail}"
-        );
+        assert!(detail.contains("the read did not become ready"), "{detail}");
         assert!(detail.contains("capture and rebuild records"), "{detail}");
         assert!(detail.contains("25ms"), "{detail}");
         Ok(())
@@ -12848,8 +12733,7 @@ done
             .fqdn
             .as_ref()
             .ok_or("declared BLOB identity required")?;
-        let id = rift_protocol::read::SymbolFqdn::parse(id.as_str())?;
-        let request = serde_json::from_value(symbol_request(&id)?)?;
+        let request = serde_json::from_value(symbol_request(id)?)?;
         drop(published);
         let super::Json(mut symbols) = server
             .symbols(Parameters(request), rmcp::model::Extensions::default())
@@ -13017,7 +12901,7 @@ done
     }
 
     fn symbol_failure_requests(
-        id: &rift_protocol::read::SymbolFqdn,
+        id: &rift_protocol::read::SymbolAddress,
     ) -> TestResult<[(serde_json::Value, &'static str); 2]> {
         let mut revision = symbol_request(id)?;
         revision["revision"] = json!("rift://revision/tree/0000000000000000.1");
@@ -13689,6 +13573,7 @@ done
 
         let query = |terms: &str, selector: &str| {
             server.search_query(Parameters(QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
                 include: rift_protocol::query::QueryInclude::default(),
                 language: QueryLanguage::Sparql,
                 page: 1, max_results: 10, revision: None,

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::dependencies::PackageContextEntry;
 use rift_protocol::identity::SymbolNamespace;
-use rift_protocol::read::{HistoryCommit, HistoryEdge, SymbolFqdn};
+use rift_protocol::read::{HistoryCommit, HistoryEdge, SymbolAddress};
 use rift_protocol::revision::Revision;
 
 /// The commit a commit edge names; `None` for a `co_changes` or release edge.
@@ -27,14 +27,14 @@ pub const fn edge_commit(edge: &HistoryEdge) -> Option<&HistoryCommit> {
 /// Each commit counts every captured partner once.
 #[derive(Debug)]
 pub struct CoChangeTally {
-    symbol: SymbolFqdn,
-    counts: BTreeMap<SymbolFqdn, u64>,
+    symbol: SymbolAddress,
+    counts: BTreeMap<SymbolAddress, u64>,
 }
 
 impl CoChangeTally {
     /// An empty tally for `symbol`.
     #[must_use]
-    pub const fn new(symbol: SymbolFqdn) -> Self {
+    pub const fn new(symbol: SymbolAddress) -> Self {
         Self {
             symbol,
             counts: BTreeMap::new(),
@@ -42,7 +42,7 @@ impl CoChangeTally {
     }
 
     /// Counts each captured partner once per commit.
-    pub fn count_commit(&mut self, changed: &[SymbolFqdn]) {
+    pub fn count_commit(&mut self, changed: &[SymbolAddress]) {
         let changed = changed.iter().collect::<BTreeSet<_>>();
         for partner in changed
             .into_iter()
@@ -56,7 +56,7 @@ impl CoChangeTally {
     /// Every partner, ordered by shared commit count and then symbol.
     #[must_use]
     pub fn into_edges(self) -> Vec<HistoryEdge> {
-        let mut ranked: Vec<(SymbolFqdn, u64)> = self.counts.into_iter().collect();
+        let mut ranked: Vec<(SymbolAddress, u64)> = self.counts.into_iter().collect();
         ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
         ranked
             .into_iter()

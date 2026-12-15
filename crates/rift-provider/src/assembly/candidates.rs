@@ -2,7 +2,7 @@
 
 use rift_core::{ContributionReference, PortableSymbolFacts};
 use rift_protocol::{
-    identity::{SourceAddress, SymbolAddress, SymbolFqdn},
+    identity::{SourceAddress, SymbolAddress},
     symbol_read::{
         CandidateSymbol, SYMBOL_MAX_RESULTS, SymbolBinding, SymbolCandidate,
         SymbolCandidatesParams, SymbolCandidatesResult, SymbolSource, SymbolSourceInclude,
@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 /// Public addresses and physical coordinates cannot replace this identity in graph reads.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct SymbolCandidateIdentity {
-    owner: SymbolFqdn,
+    owner: SymbolAddress,
     binding: SymbolBinding,
     member: ContributionReference,
 }
@@ -24,7 +24,7 @@ impl SymbolCandidateIdentity {
     /// Captures an internal owner and the provider's stable representative for an established group.
     #[must_use]
     pub const fn new(
-        owner: SymbolFqdn,
+        owner: SymbolAddress,
         binding: SymbolBinding,
         member: ContributionReference,
     ) -> Self {
@@ -36,7 +36,7 @@ impl SymbolCandidateIdentity {
     }
     /// Internal owner-qualified identity, independent of the public address.
     #[must_use]
-    pub const fn owner(&self) -> &SymbolFqdn {
+    pub const fn owner(&self) -> &SymbolAddress {
         &self.owner
     }
     /// Complete resolver facts under which this candidate applies.
@@ -123,6 +123,21 @@ impl CandidateContribution {
     pub const fn source(&self) -> &SymbolSource {
         &self.source
     }
+    /// Matches retained source metadata using the same selectors as candidate reads.
+    #[must_use]
+    pub fn matches_source(&self, source: &SourceAddress) -> bool {
+        SymbolCandidatesParams::accepts_selected_source(source, &self.source.uri)
+    }
+    /// Portable categories of the candidate this contribution belongs to.
+    #[must_use]
+    pub fn source_kinds(&self) -> &[rift_protocol::read::SymbolKind] {
+        &self.symbol.kinds
+    }
+    /// Portable symbol facts established for this candidate.
+    #[must_use]
+    pub const fn symbol(&self) -> &CandidateSymbol {
+        &self.symbol
+    }
     /// Public symbol address established by the language provider.
     #[must_use]
     pub const fn address(&self) -> &SymbolAddress {
@@ -155,32 +170,8 @@ impl SymbolCandidateCatalog {
         mut self,
         context: &rift_protocol::context::LocalContext,
     ) -> Result<Self, rift_protocol::context::SelectionUnavailable> {
-        use rift_protocol::{context::SelectionUnavailable, identity::SourceNamespace};
         for row in &mut self.contributions {
-            let uri = &row.source.uri;
-            if uri.namespace() != SourceNamespace::Local {
-                continue;
-            }
-            context.accept_source(uri)?;
-            let mut selected = SourceAddress::builder(SourceNamespace::Local, uri.target().clone());
-            for key in [
-                "project",
-                "worktree",
-                "submodule",
-                "profile",
-                "revision",
-                "cached",
-            ] {
-                if let Some(value) = context.source().selector(key) {
-                    selected = selected.selector(key, value);
-                }
-            }
-            if let Some(range) = uri.range() {
-                selected = selected.range(range.clone());
-            }
-            row.source.uri = selected
-                .build()
-                .map_err(|_| SelectionUnavailable::Unavailable)?;
+            row.source.uri = context.qualify_source(&row.source.uri)?;
         }
         Ok(self)
     }
@@ -189,6 +180,20 @@ impl SymbolCandidateCatalog {
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         self.complete
+    }
+    /// Every retained contribution, before selection.
+    pub fn contributions(&self) -> impl Iterator<Item = &CandidateContribution> {
+        self.contributions.iter()
+    }
+    /// Retains selected original members before candidate paging, under the symbol source bound.
+    ///
+    /// # Errors
+    /// Refuses the same source, binding and source-count failures as candidate reads.
+    pub fn selected_contributions(
+        &self,
+        request: &SymbolCandidatesParams,
+    ) -> Result<Vec<&CandidateContribution>, SymbolUnavailableReason> {
+        Ok(self.selected(request)?.into_values().flatten().collect())
     }
     /// Reads selected candidates without dropping retained locator metadata.
     #[must_use]

@@ -186,7 +186,7 @@ impl VocabularyClass {
         match self {
             Self::Edge => "One directed edge between symbols, with its provider and derivation.",
             Self::Symbol => {
-                "A logical, timeless unit of code: `rift://symbol/<namespace>/~/<language>/<module>[#<fragment>]`. Several declarations of one path are several contributions of one symbol."
+                "A logical, timeless unit of code: `rift://symbol/<language>/<module>[#<fragment>]`. Several declarations of one path are several contributions of one symbol."
             }
             Self::Namespace => {
                 "A source namespace, such as `rift://namespace/local` or `rift://namespace/npm/@types/node`."
@@ -201,7 +201,7 @@ impl VocabularyClass {
                 "A point on the history axis: `rift://revision/git/<commit sha>`, a package or runtime release such as `rift://revision/cargo/demo@1.0.0`, or a served working tree `rift://revision/tree/<origin>.<serial>`."
             }
             Self::SourceUnit => {
-                "A physical file with a revision-free identity, such as `rift://source?namespace=local&path=src/lib.rs`."
+                "A physical file or fileless origin. Flow evidence retains its canonical source address, including namespace and state selectors, without a byte range."
             }
             Self::Commit => {
                 "A git revision `rift://revision/git/<commit sha>`, typed both `Commit` and `Revision`."

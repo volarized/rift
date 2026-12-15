@@ -32,7 +32,7 @@ use crate::documentation::DocumentationIndex;
 use crate::identity::SymbolNamespace;
 use crate::producer::{FactCoverage, FactKind, FactProducer};
 use crate::read::{
-    Digest, EdgeKind, Language, ProjectPath, SourceAddress, Symbol, SymbolFqdn, SymbolOrigin,
+    Digest, EdgeKind, Language, ProjectPath, SourceAddress, Symbol, SymbolAddress, SymbolOrigin,
     TextRange,
 };
 use crate::revision::Revision;
@@ -158,7 +158,7 @@ impl PackageCoverage {
 #[serde(deny_unknown_fields)]
 pub struct PackageOccurrence {
     /// The symbol the source names at `range`.
-    pub symbol: SymbolFqdn,
+    pub symbol: SymbolAddress,
     /// The unit carrying the occurrence.
     pub unit: SourceAddress,
     /// The occurrence's byte range inside its unit. It resolves to a syntax element of the
@@ -196,13 +196,15 @@ pub struct PackageSourceUnit {
     pub path: ProjectPath,
     /// The language whose provider parsed it.
     pub language: Language,
-    /// The digest of the file's whole bytes, whatever `source` retained.
+    /// The short display of the captured file key.
     pub content_digest: Digest,
+    /// The complete Git or stat key retained by source capture.
+    pub file_digest: [u8; 32],
     /// The file's source, cut at the analyzer's retained-source bound.
     #[schemars(length(max = 67_108_864))]
     pub source: String,
     /// Whether `source` holds the whole file. `false` means the bytes were cut at the
-    /// bound; `content_digest` still covers the whole file.
+    /// bound; `file_digest` still identifies the whole captured file.
     pub source_complete: bool,
     /// The digest of this record's canonical content, so two publications compare record
     /// by record.
@@ -217,7 +219,7 @@ pub struct PackageSourceUnit {
 #[serde(deny_unknown_fields)]
 pub struct PackageSymbol {
     /// The declaration's identity.
-    pub symbol: SymbolFqdn,
+    pub symbol: SymbolAddress,
     /// Where the declaration came from: the package, and whether it was authored.
     pub origin: SymbolOrigin,
     /// The unit the declaration was read from.

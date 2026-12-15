@@ -2,17 +2,19 @@
 
 use std::sync::{Arc, Weak};
 
-use rift_syntax::{EcmaScriptExtension, SyntaxFacts};
-use sha2::{Digest as _, Sha256};
+use rift_protocol::file_identity::FileIdentity;
+use rift_syntax::{EcmaScriptExtension, ShippedLanguage, SyntaxFacts};
 
 use crate::{ArchiveMemberKind, IndexedFile, ModulePlacementInput};
 
 use super::{PreparedModule, SelectedFile, finish_context, prepare_partitions, rust};
 
+type SourceWitness = (Weak<String>, Weak<SyntaxFacts>, Option<FileIdentity>);
+
 #[derive(Debug)]
 pub(crate) struct RustModuleCache {
-    inventory: [u8; 32],
-    sources: Vec<(Weak<String>, Weak<SyntaxFacts>)>,
+    inventory: String,
+    sources: Vec<SourceWitness>,
     prepared: Arc<PreparedModule>,
 }
 
@@ -21,8 +23,8 @@ impl RustModuleCache {
         let mut bytes = self
             .sources
             .capacity()
-            .saturating_mul(std::mem::size_of::<(Weak<String>, Weak<SyntaxFacts>)>());
-        for (source, facts) in &self.sources {
+            .saturating_mul(std::mem::size_of::<SourceWitness>());
+        for (source, facts, _) in &self.sources {
             if source.strong_count() == 0 && tracker.track(source.as_ptr().cast::<()>()) {
                 bytes = bytes.saturating_add(
                     std::mem::size_of::<String>() + 2 * std::mem::size_of::<usize>(),
@@ -39,7 +41,12 @@ impl RustModuleCache {
             tracker,
             Self::retained_preparation,
         );
-        (bytes.saturating_add(prepared), tracker)
+        (
+            bytes
+                .saturating_add(prepared)
+                .saturating_add(self.inventory.capacity()),
+            tracker,
+        )
     }
 
     #[cfg(test)]
@@ -170,7 +177,7 @@ fn prepare_rust(
     let Some(inventory) = inventory_key(input, documents) else {
         return (rust::prepare(input, selected), None, "scope");
     };
-    let outcome = match reuse_preparation(previous, inventory, documents) {
+    let outcome = match reuse_preparation(previous, &inventory, documents) {
         Ok(held) => return (held.prepared.as_ref().clone(), Some(held), "reused"),
         Err(outcome) => outcome,
     };
@@ -200,9 +207,13 @@ fn prepare_rust(
 /// or differs from it by a body edit (`SyntaxFacts::body_edit`): one change inside one
 /// function body that moves every row the namespace pass reads without changing it. The
 /// export positions of a body-edited file then move through its shift.
+///
+/// A source is the one the preparation was built from when its identity key, the Git blob
+/// or stat record the index read it under, is unchanged. Only a source whose identity moved
+/// has its bytes compared, by the body-edit check.
 fn reuse_preparation(
     previous: Option<&Arc<RustModuleCache>>,
-    inventory: [u8; 32],
+    inventory: &str,
     documents: &[&IndexedFile],
 ) -> Result<Arc<RustModuleCache>, &'static str> {
     let previous = previous.ok_or("initial")?;
@@ -215,7 +226,7 @@ fn reuse_preparation(
     }
     let mut reopened = false;
     let mut shifts = Vec::new();
-    for (file, (source, facts)) in checked().zip(&previous.sources) {
+    for (file, (source, facts, identity)) in checked().zip(&previous.sources) {
         let same_bytes = std::ptr::eq(source.as_ptr(), file.source_content().as_ref());
         let same_facts = std::ptr::eq(facts.as_ptr(), file.syntax());
         if same_bytes && same_facts {
@@ -227,7 +238,10 @@ fn reuse_preparation(
             .upgrade()
             .zip(facts.upgrade())
             .and_then(|(old, facts)| {
-                if old.as_str() == file.source() && facts.as_ref() == file.syntax() {
+                if identity.is_some()
+                    && *identity == file.capture_identity()
+                    && facts.as_ref() == file.syntax()
+                {
                     Some(None)
                 } else {
                     facts
@@ -274,13 +288,13 @@ fn reuse_preparation(
         Arc::new(prepared)
     };
     Ok(Arc::new(RustModuleCache {
-        inventory,
+        inventory: inventory.to_owned(),
         sources: source_witnesses(documents),
         prepared,
     }))
 }
 
-fn source_witnesses(documents: &[&IndexedFile]) -> Vec<(Weak<String>, Weak<SyntaxFacts>)> {
+fn source_witnesses(documents: &[&IndexedFile]) -> Vec<SourceWitness> {
     documents
         .iter()
         .filter(|file| checks_source(file))
@@ -288,6 +302,7 @@ fn source_witnesses(documents: &[&IndexedFile]) -> Vec<(Weak<String>, Weak<Synta
             (
                 Arc::downgrade(file.source_content()),
                 Arc::downgrade(file.syntax_facts()),
+                file.capture_identity(),
             )
         })
         .collect()
@@ -297,10 +312,8 @@ fn source_witnesses(documents: &[&IndexedFile]) -> Vec<(Weak<String>, Weak<Synta
 /// the key. The resolver validates the Rust language before reading that source as Rust.
 /// Cargo configuration and every other context input are checked in full.
 fn checks_source(file: &IndexedFile) -> bool {
-    let ecmascript = matches!(
-        file.syntax().language().name.as_str(),
-        "javascript" | "typescript"
-    );
+    let ecmascript =
+        ShippedLanguage::of(file.syntax().language()).is_some_and(ShippedLanguage::is_ecmascript);
     let extension = file
         .path()
         .as_str()
@@ -317,7 +330,7 @@ fn checks_source(file: &IndexedFile) -> bool {
         ))
 }
 
-fn inventory_key(input: &ModulePlacementInput<'_>, documents: &[&IndexedFile]) -> Option<[u8; 32]> {
+fn inventory_key(input: &ModulePlacementInput<'_>, documents: &[&IndexedFile]) -> Option<String> {
     if !input.namespace().is_local()
         || input.rust_configuration().is_some()
         || input.library().is_some()
@@ -326,65 +339,54 @@ fn inventory_key(input: &ModulePlacementInput<'_>, documents: &[&IndexedFile]) -
         || !input.import_roots().is_empty()
         || !input.modules().is_empty()
         || input.files().len() != documents.len()
-        || !documents
-            .iter()
-            .any(|file| file.syntax().language().name == "rust")
+        || !documents.iter().any(|file| {
+            ShippedLanguage::of(file.syntax().language()) == Some(ShippedLanguage::Rust)
+        })
     {
         return None;
     }
-    let mut hash = Sha256::new();
-    add(&mut hash, &serde_json::to_vec(input.namespace()).ok()?);
-    add(&mut hash, input.language().identity_segment().as_bytes());
-    add(
-        &mut hash,
-        input
-            .rust_target()
-            .map_or("", crate::RustTarget::triple)
-            .as_bytes(),
-    );
     let syntax = input.syntax();
-    for limit in [
-        syntax.source_bytes_max(),
-        syntax.syntax_depth_max(),
-        syntax.syntax_elements_max(),
-    ] {
-        hash.update(u64::try_from(limit).ok()?.to_le_bytes());
-    }
-    hash.update(u64::try_from(documents.len()).ok()?.to_le_bytes());
-    for file in documents {
-        add(&mut hash, file.path().as_str().as_bytes());
-        hash.update([u8::from(checks_source(file))]);
-    }
-    for file in input.files() {
-        add(&mut hash, file.path().as_str().as_bytes());
-    }
-    hash.update(
-        u64::try_from(input.context_sources().len())
-            .ok()?
-            .to_le_bytes(),
-    );
-    for file in input.context_sources() {
-        add(&mut hash, file.path().as_str().as_bytes());
-        add(&mut hash, file.text().as_bytes());
-    }
-    if let Some(paths) = input.build_paths() {
-        hash.update([1]);
-        for (path, kind) in paths {
-            add(&mut hash, path.0.as_bytes());
-            hash.update([match kind {
-                None => 0,
-                Some(ArchiveMemberKind::File) => 1,
-                Some(ArchiveMemberKind::Directory) => 2,
-                Some(ArchiveMemberKind::Link) => 3,
-            }]);
-        }
-    } else {
-        hash.update([0]);
-    }
-    Some(hash.finalize().into())
-}
-
-fn add(hash: &mut Sha256, value: &[u8]) {
-    hash.update(value.len().to_le_bytes());
-    hash.update(value);
+    let contexts = input
+        .context_sources()
+        .iter()
+        .map(|file| Some((file.path().as_str(), file.capture_identity()?)))
+        .collect::<Option<Vec<_>>>()?;
+    let build_paths = input.build_paths().map(|paths| {
+        paths
+            .iter()
+            .map(|(path, kind)| {
+                (
+                    path.0.as_str(),
+                    match kind {
+                        None => 0,
+                        Some(ArchiveMemberKind::File) => 1,
+                        Some(ArchiveMemberKind::Directory) => 2,
+                        Some(ArchiveMemberKind::Link) => 3,
+                    },
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    serde_json::to_string(&(
+        input.namespace(),
+        input.language(),
+        input.rust_target().map(crate::RustTarget::triple),
+        (
+            syntax.source_bytes_max(),
+            syntax.syntax_depth_max(),
+            syntax.syntax_elements_max(),
+        ),
+        documents
+            .iter()
+            .map(|file| (file.path().as_str(), checks_source(file)))
+            .collect::<Vec<_>>(),
+        input
+            .files()
+            .iter()
+            .map(|file| file.path().as_str())
+            .collect::<Vec<_>>(),
+        contexts,
+        build_paths,
+    ))
+    .ok()
 }

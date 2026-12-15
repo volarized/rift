@@ -20,9 +20,9 @@ use crate::located_syntax_element::SyntaxAddress;
 
 const SOURCE: &str =
     "def echo(value):\n    return value\n\ndef shout(value):\n    return echo(value)\n";
-const ECHO: &str = "rift://symbol/pypi/click/~/python/click/core#echo";
-const MODULE: &str = "rift://symbol/pypi/click/~/python/click/core";
-const SHOUT: &str = "rift://symbol/pypi/click/~/python/click/core#shout";
+const ECHO: &str = "rift://symbol/python/click/core#echo";
+const MODULE: &str = "rift://symbol/python/click/core";
+const SHOUT: &str = "rift://symbol/python/click/core#shout";
 /// A plain-text unit, which no syntax provider parses.
 const NOTES: &str = "echo returns its value\n";
 /// The `echo` call inside `shout`.
@@ -50,9 +50,17 @@ fn click() -> PackagePublication {
     .expect("authored package");
     let path = ProjectPath::new("click/core.py".to_owned()).expect("package path");
     let notes = ProjectPath::new("click/notes.txt".to_owned()).expect("notes path");
+    let captured = tempfile::NamedTempFile::new().expect("notes fixture");
+    std::fs::write(captured.path(), NOTES).expect("notes bytes");
+    let digest =
+        rift_core::FileDigest::of_identity(rift_protocol::file_identity::FileIdentity::Stat(
+            rift_protocol::file_identity::FileStat::of(
+                &captured.as_file().metadata().expect("notes stat"),
+            ),
+        ));
     let sources = [
         PackageSource::new(&path, SOURCE),
-        PackageSource::new(&notes, NOTES),
+        PackageSource::new(&notes, NOTES).with_identity(digest),
     ];
     let roots = [PackageImportRoot::new(
         None,

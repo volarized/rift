@@ -32,6 +32,7 @@ pub mod mcp_flows;
 mod mcp_projection;
 pub mod mcp_symbol;
 pub mod message;
+pub mod occurrence;
 pub mod producer;
 pub mod query;
 pub mod read;

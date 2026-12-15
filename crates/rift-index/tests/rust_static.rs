@@ -1,8 +1,11 @@
 //! Stored Rust edges from captured source without a language engine.
 
+use super::occurrence_support;
+use super::occurrence_support::{owned_occurrences, owner as occurrence_owner};
+
 use rift_core::{SourceVisibility, TextFileInclusion};
 use rift_index::{WorkspaceIndex, WorkspaceIndexLimits};
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::EdgeKind;
 
 #[test]
@@ -24,19 +27,18 @@ fn test_rust_static_edges_keep_declared_types_and_members() {
         &TextFileInclusion::default(),
     )
     .expect("index");
-    let view = index.symbol_view().expect("symbols");
-    let mut kinds = std::collections::BTreeSet::new();
-    for record in view.normalized_graph().records() {
-        if let Some(id) = record.identity() {
-            kinds.extend(
-                index
-                    .edges()
-                    .outgoing(id)
-                    .iter()
-                    .map(rift_index::Edge::kind),
-            );
-        }
-    }
+    let owners = index
+        .normalized_graph()
+        .records()
+        .iter()
+        .filter_map(|record| record.identity())
+        .collect::<std::collections::BTreeSet<_>>();
+    let uses = owned_occurrences(&index);
+    let kinds = uses
+        .iter()
+        .filter(|row| owners.contains(occurrence_owner(row)))
+        .flat_map(|row| row.kinds.iter().copied())
+        .collect::<std::collections::BTreeSet<_>>();
     for kind in [
         EdgeKind::Calls,
         EdgeKind::Contains,
@@ -49,18 +51,14 @@ fn test_rust_static_edges_keep_declared_types_and_members() {
     ] {
         assert!(kinds.contains(&kind), "missing {kind:?}: {kinds:?}");
     }
-    assert!(
-        view.normalized_graph()
-            .records()
-            .iter()
-            .filter_map(|record| record.identity())
-            .flat_map(|id| index.edges().outgoing(id))
-            .any(|edge| edge.kind() == EdgeKind::Calls
-                && edge.from().as_str().ends_with("#Task/read")
-                && edge.to().as_str().ends_with("#Value/open"))
-    );
-    assert!(index.edges().is_complete());
-    assert_eq!(index.edges().dropped_edges(), 0);
+    assert!(uses.iter().any(|row| {
+        row.kinds.contains(&EdgeKind::Calls)
+            && row
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.candidate.owner.as_str().ends_with("#Task/read"))
+            && row.target.candidate.owner.as_str().ends_with("#Value/open")
+    }));
 }
 
 #[test]
@@ -90,23 +88,32 @@ fn test_rust_impl_only_module_keeps_imported_calls_and_type_members() {
         &TextFileInclusion::default(),
     )
     .expect("index");
-    assert!(index.edges().edges().any(
-        |edge| edge.kind() == EdgeKind::Calls && edge.to().as_str().ends_with("/fixture#leaf")
-    ));
+    assert!(owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Calls
+            && edge
+                .target
+                .candidate
+                .owner
+                .as_str()
+                .ends_with("/fixture#leaf")
+    }));
+    assert!(owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Contains
+            && occurrence_owner(&edge).as_str().ends_with("/fixture#Task")
+            && edge
+                .target
+                .candidate
+                .owner
+                .as_str()
+                .ends_with("/fixture#Task/run")
+    }));
     assert!(
-        index
-            .edges()
-            .edges()
-            .any(|edge| edge.kind() == EdgeKind::Contains
-                && edge.from().as_str().ends_with("/fixture#Task")
-                && edge.to().as_str().ends_with("/fixture#Task/run"))
-    );
-    assert!(
-        index
-            .edges()
-            .edges()
-            .all(|edge| !edge.from().as_str().contains("/jobs#Task")
-                && !edge.to().as_str().contains("/jobs#Task")),
+        owned_occurrences(&index)
+            .into_iter()
+            .all(
+                |edge| !occurrence_owner(&edge).as_str().contains("/jobs#Task")
+                    && !edge.target.candidate.owner.as_str().contains("/jobs#Task")
+            ),
         "the implementation belongs to the imported type"
     );
 }
@@ -154,8 +161,6 @@ fn test_rust_reexporting_module_that_implements_the_type_is_indexed() {
         let index = reexporting_module(facade).unwrap_or_else(|error| {
             panic!("{facade}: {error:?}");
         });
-        assert!(index.edges().is_complete(), "{facade}");
-        assert_eq!(index.edges().dropped_edges(), 0, "{facade}");
         let view = index.symbol_view().expect("symbols");
         let mut keys = std::collections::BTreeSet::new();
         for record in view.normalized_graph().records() {
@@ -167,12 +172,18 @@ fn test_rust_reexporting_module_that_implements_the_type_is_indexed() {
             }
         }
         assert!(
-            index
-                .edges()
-                .edges()
-                .any(|edge| edge.kind() == EdgeKind::HasType
-                    && edge.from().as_str().ends_with("/fixture/outer#take")
-                    && edge.to().as_str().ends_with("/fixture/task#Task")),
+            owned_occurrences(&index)
+                .into_iter()
+                .any(|edge| edge.kinds[0] == EdgeKind::HasType
+                    && occurrence_owner(&edge)
+                        .as_str()
+                        .ends_with("/fixture/outer#take")
+                    && edge
+                        .target
+                        .candidate
+                        .owner
+                        .as_str()
+                        .ends_with("/fixture/task#Task")),
             "{facade}"
         );
     }
@@ -223,10 +234,10 @@ fn test_rust_reexport_and_implementation_of_one_type_are_two_symbols() {
             "{facade}: the reexport is a symbol of its own"
         );
         let edge = |kind: EdgeKind, from: &str, to: &str| {
-            index.edges().edges().any(|edge| {
-                edge.kind() == kind
-                    && edge.from().as_str().ends_with(from)
-                    && edge.to().as_str().ends_with(to)
+            owned_occurrences(&index).into_iter().any(|edge| {
+                edge.kinds[0] == kind
+                    && occurrence_owner(&edge).as_str().ends_with(from)
+                    && edge.target.candidate.owner.as_str().ends_with(to)
             })
         };
         for (kind, from, to) in [
@@ -247,10 +258,10 @@ fn test_rust_reexport_and_implementation_of_one_type_are_two_symbols() {
 
 fn candidate_source_spans(
     index: &WorkspaceIndex,
-    id: &SymbolFqdn,
+    id: &SymbolAddress,
 ) -> Vec<rift_protocol::read::SourceUnitSpan> {
     let request = serde_json::from_value(serde_json::json!({
-        "fqdn": rift_analysis::PackageAnalyzer::owner_address(id).expect("public address"),
+        "fqdn": id,
     }))
     .expect("candidate request");
     let rift_protocol::symbol_read::SymbolCandidatesResult::Candidates { candidates, .. } = index
@@ -268,7 +279,12 @@ fn candidate_source_spans(
                 panic!("physical source")
             };
             rift_protocol::read::SourceUnitSpan {
-                unit: rift_protocol::read::SourceAddress::local_file(path),
+                unit: rift_protocol::identity::SourceAddress::builder(
+                    rift_protocol::identity::SourceNamespace::Local,
+                    rift_protocol::identity::SourceTarget::Path(path.clone()),
+                )
+                .build()
+                .expect("project source"),
                 range: source.uri.range().expect("source range").clone(),
             }
         })
@@ -300,8 +316,8 @@ fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
             ("task#Task", "struct", 4),
             ("task#Task/size", "field_declaration", 2),
         ] {
-            let id = rift_protocol::identity::SymbolFqdn::parse(&format!(
-                "rift://symbol/local/~/rust/fixture/{name}"
+            let id = rift_protocol::identity::SymbolAddress::parse(&format!(
+                "rift://symbol/rust/fixture/{name}"
             ))
             .expect("identity");
             let object = view
@@ -340,6 +356,7 @@ fn test_rust_definition_is_the_first_declaration_in_every_file_order() {
                     rift_protocol::read::SourceAddress::local_file(
                         contribution.file.path().as_str()
                     )
+                    .expect("fixture file")
                 );
                 assert_eq!(
                     (span.range.start, span.range.end),
@@ -388,11 +405,15 @@ fn test_rust_binding_does_not_shadow_its_own_initializer() {
     )
     .expect("index");
     assert_eq!(
-        index
-            .edges()
-            .edges()
-            .filter(|edge| edge.kind() == EdgeKind::Calls
-                && edge.to().as_str().ends_with("/fixture#leaf"))
+        owned_occurrences(&index)
+            .into_iter()
+            .filter(|edge| edge.kinds[0] == EdgeKind::Calls
+                && edge
+                    .target
+                    .candidate
+                    .owner
+                    .as_str()
+                    .ends_with("/fixture#leaf"))
             .count(),
         2
     );
@@ -417,12 +438,10 @@ fn test_rust_assignment_keeps_the_declared_receiver_type() {
     )
     .expect("index");
     assert_eq!(
-        index
-            .edges()
-            .edges()
-            .filter(
-                |edge| edge.kind() == EdgeKind::Calls && edge.to().as_str().ends_with("#Task/open")
-            )
+        owned_occurrences(&index)
+            .into_iter()
+            .filter(|edge| edge.kinds[0] == EdgeKind::Calls
+                && edge.target.candidate.owner.as_str().ends_with("#Task/open"))
             .count(),
         1
     );
@@ -452,19 +471,19 @@ fn test_rust_local_type_keeps_its_members_and_nested_callables() {
     .expect("index");
     for (from, to) in [("#root/Task", "/Task/open"), ("/Task/open", "/open/next")] {
         assert!(
-            index
-                .edges()
-                .edges()
-                .any(|edge| edge.kind() == EdgeKind::Contains
-                    && edge.from().as_str().ends_with(from)
-                    && edge.to().as_str().ends_with(to)),
+            owned_occurrences(&index)
+                .into_iter()
+                .any(|edge| edge.kinds[0] == EdgeKind::Contains
+                    && occurrence_owner(&edge).as_str().ends_with(from)
+                    && edge.target.candidate.owner.as_str().ends_with(to)),
             "missing {from} -> {to}"
         );
     }
     assert!(
-        index.edges().edges().any(
-            |edge| edge.kind() == EdgeKind::Calls && edge.to().as_str().ends_with("/open/next")
-        )
+        owned_occurrences(&index)
+            .into_iter()
+            .any(|edge| edge.kinds[0] == EdgeKind::Calls
+                && edge.target.candidate.owner.as_str().ends_with("/open/next"))
     );
 }
 
@@ -493,9 +512,10 @@ fn test_rust_associated_type_use_keeps_its_declared_member() {
     .expect("index");
     for target in ["#Task/Output", "#Run/Output"] {
         assert!(
-            index.edges().edges().any(
-                |edge| edge.kind() == EdgeKind::HasType && edge.to().as_str().ends_with(target)
-            ),
+            owned_occurrences(&index)
+                .into_iter()
+                .any(|edge| edge.kinds[0] == EdgeKind::HasType
+                    && edge.target.candidate.owner.as_str().ends_with(target)),
             "missing {target}"
         );
     }
@@ -529,26 +549,35 @@ fn test_rust_trait_defaults_and_bounded_receivers_keep_stored_targets() {
     for from in ["#Count/get", "/fixture#generic", "/fixture#bounded"] {
         for kind in [EdgeKind::Calls, EdgeKind::Reads] {
             assert!(
-                index.edges().edges().any(|edge| edge.kind() == kind
-                    && edge.from().as_str().ends_with(from)
-                    && edge.to().as_str().ends_with("#Count/remaining")),
+                owned_occurrences(&index)
+                    .into_iter()
+                    .any(|edge| edge.kinds[0] == kind
+                        && occurrence_owner(&edge).as_str().ends_with(from)
+                        && edge
+                            .target
+                            .candidate
+                            .owner
+                            .as_str()
+                            .ends_with("#Count/remaining")),
                 "missing {kind:?} {from} -> Count.remaining"
             );
         }
     }
-    assert!(
-        index
-            .edges()
-            .edges()
-            .any(|edge| edge.kind() == EdgeKind::Implements
-                && edge.from().as_str().ends_with("/fixture#Item")
-                && edge.to().as_str().ends_with("/fixture#Count"))
-    );
-    assert!(!index.edges().edges().any(|edge| {
-        edge.kind() == EdgeKind::Calls
+    assert!(owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Implements
+            && occurrence_owner(&edge).as_str().ends_with("/fixture#Item")
+            && edge
+                .target
+                .candidate
+                .owner
+                .as_str()
+                .ends_with("/fixture#Count")
+    }));
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Calls
             && ["/fixture#shadow", "/fixture#ambiguous"]
                 .iter()
-                .any(|from| edge.from().as_str().ends_with(from))
+                .any(|from| occurrence_owner(&edge).as_str().ends_with(from))
     }));
 }
 
@@ -587,37 +616,43 @@ fn test_rust_default_features_keep_active_facts_and_refuse_unknown_conditions() 
         ("/fixture#module_call", "/active#child", EdgeKind::Calls),
     ] {
         assert!(
-            index.edges().edges().any(|edge| edge.kind() == kind
-                && edge.from().as_str().ends_with(from)
-                && edge.to().as_str().ends_with(to)),
+            owned_occurrences(&index)
+                .into_iter()
+                .any(|edge| edge.kinds[0] == kind
+                    && occurrence_owner(&edge).as_str().ends_with(from)
+                    && edge.target.candidate.owner.as_str().ends_with(to)),
             "missing {from} -> {to}"
         );
     }
-    assert!(
-        index
-            .edges()
-            .edges()
-            .any(|edge| edge.kind() == EdgeKind::Imports
-                && edge.to().as_str().ends_with("/active#child"))
-    );
-    assert!(!index.edges().edges().any(|edge| {
-        edge.kind() == EdgeKind::Calls
+    assert!(owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Imports
+            && edge
+                .target
+                .candidate
+                .owner
+                .as_str()
+                .ends_with("/active#child")
+    }));
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Calls
             && ["/fixture#inactive", "/fixture#unknown_call"]
                 .iter()
-                .any(|from| edge.from().as_str().ends_with(from))
+                .any(|from| occurrence_owner(&edge).as_str().ends_with(from))
     }));
-    assert!(!index.edges().edges().any(|edge| {
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
         ["/inactive_module", "/uncertain_module"]
             .iter()
-            .any(|part| edge.from().as_str().contains(part))
+            .any(|part| occurrence_owner(&edge).as_str().contains(part))
     }));
-    assert!(
-        index
-            .edges()
-            .edges()
-            .any(|edge| edge.kind() == EdgeKind::Aliases
-                && edge.to().as_str().ends_with("/fixture#leaf"))
-    );
+    assert!(owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Aliases
+            && edge
+                .target
+                .candidate
+                .owner
+                .as_str()
+                .ends_with("/fixture#leaf")
+    }));
 }
 
 #[test]
@@ -639,10 +674,9 @@ fn test_rust_unknown_method_alternatives_do_not_select_an_active_decoy() {
     )
     .expect("index");
     assert!(
-        !index
-            .edges()
-            .edges()
-            .any(|edge| edge.kind() == EdgeKind::Calls)
+        !owned_occurrences(&index)
+            .into_iter()
+            .any(|edge| edge.kinds[0] == EdgeKind::Calls)
     );
 }
 
@@ -683,32 +717,50 @@ fn test_rust_reexport_chains_keep_terminal_trait_facts() {
     );
     for kind in [EdgeKind::Implements, EdgeKind::Imports, EdgeKind::Aliases] {
         assert!(
-            index.edges().edges().any(|edge| edge.kind() == kind
-                && edge.to().as_str().ends_with("/fixture/inner/traits#Count")),
+            owned_occurrences(&index)
+                .into_iter()
+                .any(|edge| edge.kinds[0] == kind
+                    && edge
+                        .target
+                        .candidate
+                        .owner
+                        .as_str()
+                        .ends_with("/fixture/inner/traits#Count")),
             "missing {kind:?} to the authored trait: {:?}",
-            index
-                .edges()
-                .edges()
-                .map(|edge| (edge.kind(), edge.from().as_str(), edge.to().as_str()))
+            owned_occurrences(&index)
+                .into_iter()
+                .map(|edge| (
+                    edge.kinds[0],
+                    occurrence_owner(&edge).as_str().to_owned(),
+                    edge.target.candidate.owner.as_str().to_owned()
+                ))
                 .collect::<Vec<_>>()
         );
     }
     for kind in [EdgeKind::Calls, EdgeKind::Reads, EdgeKind::Overrides] {
         assert!(
-            index.edges().edges().any(|edge| edge.kind() == kind
-                && edge
-                    .to()
-                    .as_str()
-                    .ends_with("/fixture/inner/traits#Count/read")),
+            owned_occurrences(&index)
+                .into_iter()
+                .any(|edge| edge.kinds[0] == kind
+                    && edge
+                        .target
+                        .candidate
+                        .owner
+                        .as_str()
+                        .ends_with("/fixture/inner/traits#Count/read")),
             "missing {kind:?} to the authored member"
         );
     }
     assert!(
-        index
-            .edges()
-            .edges()
-            .filter(|edge| edge.kind() == EdgeKind::Aliases
-                && edge.to().as_str().ends_with("/fixture/inner/traits#Count"))
+        owned_occurrences(&index)
+            .into_iter()
+            .filter(|edge| edge.kinds[0] == EdgeKind::Aliases
+                && edge
+                    .target
+                    .candidate
+                    .owner
+                    .as_str()
+                    .ends_with("/fixture/inner/traits#Count"))
             .count()
             >= 2
     );
@@ -749,18 +801,14 @@ fn test_rust_reexport_cycles_and_ambiguous_entries_stay_unresolved() {
         )
         .expect("index");
         assert!(
-            !index
-                .edges()
-                .edges()
-                .any(|edge| edge.kind() == EdgeKind::Implements)
+            !owned_occurrences(&index)
+                .into_iter()
+                .any(|edge| edge.kinds[0] == EdgeKind::Implements)
         );
-        assert!(
-            !index
-                .edges()
-                .edges()
-                .any(|edge| edge.kind() == EdgeKind::Aliases
-                    && edge.from().as_str().ends_with("/fixture#Count"))
-        );
+        assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+            edge.kinds[0] == EdgeKind::Aliases
+                && occurrence_owner(&edge).as_str().ends_with("/fixture#Count")
+        }));
     }
 }
 
@@ -792,19 +840,21 @@ fn test_rust_local_declared_returns_keep_stored_receivers_and_shadowing() {
     for from in ["#Item/use_copy", "#Item/alias", "/fixture#free"] {
         for kind in [EdgeKind::Calls, EdgeKind::Reads] {
             assert!(
-                index.edges().edges().any(|edge| edge.kind() == kind
-                    && edge.from().as_str().ends_with(from)
-                    && edge.to().as_str().ends_with("#Item/read")),
+                owned_occurrences(&index)
+                    .into_iter()
+                    .any(|edge| edge.kinds[0] == kind
+                        && occurrence_owner(&edge).as_str().ends_with(from)
+                        && edge.target.candidate.owner.as_str().ends_with("#Item/read")),
                 "missing {kind:?} {from} -> Item.read"
             );
         }
     }
-    assert!(!index.edges().edges().any(|edge| {
-        edge.kind() == EdgeKind::Calls
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Calls
             && ["#Item/shadow", "#Item/unknown"]
                 .iter()
-                .any(|from| edge.from().as_str().ends_with(from))
-            && edge.to().as_str().ends_with("#Item/read")
+                .any(|from| occurrence_owner(&edge).as_str().ends_with(from))
+            && edge.target.candidate.owner.as_str().ends_with("#Item/read")
     }));
 }
 
@@ -831,12 +881,17 @@ fn test_rust_reference_and_slice_impls_keep_distinct_stored_identities() {
     for record in view.normalized_graph().records() {
         assert!(record.identity().is_some(), "missing identity: {record:?}");
     }
-    let edges = index.edges().edges().collect::<Vec<_>>();
+    let edges = owned_occurrences(&index).into_iter().collect::<Vec<_>>();
     assert_eq!(
         edges
             .iter()
-            .filter(|edge| edge.kind() == EdgeKind::Implements
-                && edge.to().as_str().ends_with("/fixture#Count"))
+            .filter(|edge| edge.kinds[0] == EdgeKind::Implements
+                && edge
+                    .target
+                    .candidate
+                    .owner
+                    .as_str()
+                    .ends_with("/fixture#Count"))
             .count(),
         4,
         "{edges:?}"
@@ -844,14 +899,21 @@ fn test_rust_reference_and_slice_impls_keep_distinct_stored_identities() {
     assert_eq!(
         edges
             .iter()
-            .filter(|edge| edge.kind() == EdgeKind::Overrides
-                && edge.to().as_str().ends_with("#Count/read"))
+            .filter(|edge| edge.kinds[0] == EdgeKind::Overrides
+                && edge
+                    .target
+                    .candidate
+                    .owner
+                    .as_str()
+                    .ends_with("#Count/read"))
             .count(),
         4,
         "{edges:?}"
     );
-    assert!(!edges.iter().any(|edge| edge.kind() == EdgeKind::Implements
-        && edge.from().as_str().ends_with("/fixture#Item")));
+    assert!(!edges.iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Implements
+            && occurrence_owner(edge).as_str().ends_with("/fixture#Item")
+    }));
 }
 
 #[test]
@@ -885,20 +947,30 @@ fn test_rust_restricted_module_visibility_keeps_stored_imports() {
     );
     for kind in [EdgeKind::Imports, EdgeKind::Calls, EdgeKind::Reads] {
         assert!(
-            index
-                .edges()
-                .edges()
-                .any(|edge| edge.kind() == kind
-                    && edge.to().as_str().contains("/provider/nested#Count")),
+            owned_occurrences(&index)
+                .into_iter()
+                .any(|edge| edge.kinds[0] == kind
+                    && edge
+                        .target
+                        .candidate
+                        .owner
+                        .as_str()
+                        .contains("/provider/nested#Count")),
             "missing {kind:?}: {:?}",
-            index.edges().edges().collect::<Vec<_>>()
+            owned_occurrences(&index).into_iter().collect::<Vec<_>>()
         );
     }
-    assert!(!index.edges().edges().any(|edge| matches!(
-        edge.kind(),
-        EdgeKind::Imports | EdgeKind::Calls | EdgeKind::Reads
-    )
-        && edge.to().as_str().contains("/provider/private#Hidden")));
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+        matches!(
+            edge.kinds[0],
+            EdgeKind::Imports | EdgeKind::Calls | EdgeKind::Reads
+        ) && edge
+            .target
+            .candidate
+            .owner
+            .as_str()
+            .contains("/provider/private#Hidden")
+    }));
 }
 
 #[test]
@@ -930,30 +1002,33 @@ fn test_rust_field_reads_keep_stored_calls_and_refuse_method_values() {
     );
     for from in ["#Item/value", "#Item/call"] {
         assert!(
-            index
-                .edges()
-                .edges()
-                .any(|edge| edge.kind() == EdgeKind::Reads
-                    && edge.from().as_str().ends_with(from)
-                    && edge.to().as_str().ends_with("#Item/value")),
+            owned_occurrences(&index)
+                .into_iter()
+                .any(|edge| edge.kinds[0] == EdgeKind::Reads
+                    && occurrence_owner(&edge).as_str().ends_with(from)
+                    && edge
+                        .target
+                        .candidate
+                        .owner
+                        .as_str()
+                        .ends_with("#Item/value")),
             "missing read from {from}"
         );
     }
-    assert!(
-        index
-            .edges()
-            .edges()
-            .any(|edge| edge.kind() == EdgeKind::Calls
-                && edge.from().as_str().ends_with("#Item/call")
-                && edge.to().as_str().ends_with("#Item/value"))
-    );
-    assert!(
-        !index
-            .edges()
-            .edges()
-            .any(|edge| edge.kind() == EdgeKind::Reads
-                && edge.from().as_str().ends_with("#Item/invalid"))
-    );
+    assert!(owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Calls
+            && occurrence_owner(&edge).as_str().ends_with("#Item/call")
+            && edge
+                .target
+                .candidate
+                .owner
+                .as_str()
+                .ends_with("#Item/value")
+    }));
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Reads
+            && occurrence_owner(&edge).as_str().ends_with("#Item/invalid")
+    }));
 }
 
 #[test]
@@ -986,9 +1061,11 @@ fn test_rust_macro_token_errors_keep_unaffected_stored_facts() {
         (EdgeKind::Reads, "#Item/read", "#Item/value"),
     ] {
         assert!(
-            index.edges().edges().any(|edge| edge.kind() == kind
-                && edge.from().as_str().ends_with(from)
-                && edge.to().as_str().ends_with(to)),
+            owned_occurrences(&index)
+                .into_iter()
+                .any(|edge| edge.kinds[0] == kind
+                    && occurrence_owner(&edge).as_str().ends_with(from)
+                    && edge.target.candidate.owner.as_str().ends_with(to)),
             "missing {kind:?} {from} -> {to}"
         );
     }
@@ -1025,23 +1102,29 @@ fn test_rust_private_associated_calls_use_the_declaring_module() {
     );
     for from in ["#Item/run", "/child#nested"] {
         assert!(
-            index
-                .edges()
-                .edges()
-                .any(|edge| edge.kind() == EdgeKind::Calls
-                    && edge.from().as_str().ends_with(from)
-                    && edge.to().as_str().ends_with("#Item/hidden")),
+            owned_occurrences(&index)
+                .into_iter()
+                .any(|edge| edge.kinds[0] == EdgeKind::Calls
+                    && occurrence_owner(&edge).as_str().ends_with(from)
+                    && edge
+                        .target
+                        .candidate
+                        .owner
+                        .as_str()
+                        .ends_with("#Item/hidden")),
             "missing helper call from {from}"
         );
     }
-    assert!(
-        !index
-            .edges()
-            .edges()
-            .any(|edge| edge.kind() == EdgeKind::Calls
-                && edge.from().as_str().ends_with("#denied")
-                && edge.to().as_str().ends_with("#Item/hidden"))
-    );
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Calls
+            && occurrence_owner(&edge).as_str().ends_with("#denied")
+            && edge
+                .target
+                .candidate
+                .owner
+                .as_str()
+                .ends_with("#Item/hidden")
+    }));
 }
 
 #[test]
@@ -1084,29 +1167,31 @@ fn test_rust_reexport_imports_keep_the_written_module() {
         ("/fixture/client", "/fixture/bridge"),
     ] {
         assert!(
-            index
-                .edges()
-                .edges()
-                .any(|edge| edge.kind() == EdgeKind::Imports
-                    && edge.from().as_str().ends_with(from)
-                    && edge.to().as_str().ends_with(to)),
+            owned_occurrences(&index)
+                .into_iter()
+                .any(|edge| edge.kinds[0] == EdgeKind::Imports
+                    && occurrence_owner(&edge).as_str().ends_with(from)
+                    && edge.target.candidate.owner.as_str().ends_with(to)),
             "missing {from} -> {to}"
         );
     }
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Imports
+            && occurrence_owner(&edge)
+                .as_str()
+                .ends_with("/fixture/denied")
+    }));
     assert!(
-        !index
-            .edges()
-            .edges()
-            .any(|edge| edge.kind() == EdgeKind::Imports
-                && edge.from().as_str().ends_with("/fixture/denied"))
-    );
-    assert!(
-        index
-            .edges()
-            .edges()
-            .any(|edge| edge.kind() == EdgeKind::Aliases
-                && edge.from().as_str().ends_with("/bridge#Item")
-                && edge.to().as_str().ends_with("/fixture#Item")),
+        owned_occurrences(&index)
+            .into_iter()
+            .any(|edge| edge.kinds[0] == EdgeKind::Aliases
+                && occurrence_owner(&edge).as_str().ends_with("/bridge#Item")
+                && edge
+                    .target
+                    .candidate
+                    .owner
+                    .as_str()
+                    .ends_with("/fixture#Item")),
         "missing reexport alias"
     );
 }
@@ -1143,15 +1228,17 @@ fn test_rust_function_pointer_results_keep_declared_member_owners() {
     for from in ["/fixture#run", "/fixture#chain", "/fixture#local"] {
         for kind in [EdgeKind::Calls, EdgeKind::Reads] {
             assert!(
-                index.edges().edges().any(|edge| edge.kind() == kind
-                    && edge.from().as_str().ends_with(from)
-                    && edge.to().as_str().ends_with("#Item/read")),
+                owned_occurrences(&index)
+                    .into_iter()
+                    .any(|edge| edge.kinds[0] == kind
+                        && occurrence_owner(&edge).as_str().ends_with(from)
+                        && edge.target.candidate.owner.as_str().ends_with("#Item/read")),
                 "missing {kind:?} {from} -> Item.read"
             );
         }
     }
-    assert!(!index.edges().edges().any(|edge| {
-        edge.kind() == EdgeKind::Calls
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Calls
             && [
                 "/fixture#unknown",
                 "/fixture#shadow",
@@ -1160,24 +1247,29 @@ fn test_rust_function_pointer_results_keep_declared_member_owners() {
                 "/fixture#other",
             ]
             .iter()
-            .any(|from| edge.from().as_str().ends_with(from))
-            && edge.to().as_str().ends_with("#Item/read")
+            .any(|from| occurrence_owner(&edge).as_str().ends_with(from))
+            && edge.target.candidate.owner.as_str().ends_with("#Item/read")
     }));
     assert!(
-        index
-            .edges()
-            .edges()
-            .any(|edge| edge.kind() == EdgeKind::Calls
-                && edge.from().as_str().ends_with("/fixture#other")
-                && edge.to().as_str().ends_with("#Other/read")),
+        owned_occurrences(&index)
+            .into_iter()
+            .any(|edge| edge.kinds[0] == EdgeKind::Calls
+                && occurrence_owner(&edge).as_str().ends_with("/fixture#other")
+                && edge
+                    .target
+                    .candidate
+                    .owner
+                    .as_str()
+                    .ends_with("#Other/read")),
         "other field keeps its own return owner"
     );
     assert!(
-        !index
-            .edges()
-            .edges()
-            .any(|edge| edge.kind() == EdgeKind::Reads
-                && edge.from().as_str().ends_with("/fixture#private")),
+        !owned_occurrences(&index)
+            .into_iter()
+            .any(|edge| edge.kinds[0] == EdgeKind::Reads
+                && occurrence_owner(&edge)
+                    .as_str()
+                    .ends_with("/fixture#private")),
         "private fields stay refused outside their declaration module"
     );
 }
@@ -1232,17 +1324,18 @@ fn test_rust_local_traits_take_precedence_over_glob_imports() {
         (EdgeKind::Overrides, "#Item/run", "/inner#Bound/run"),
     ] {
         assert!(
-            index.edges().edges().any(|edge| edge.kind() == kind
-                && edge.from().as_str().ends_with(from)
-                && edge.to().as_str().ends_with(to)),
+            owned_occurrences(&index)
+                .into_iter()
+                .any(|edge| edge.kinds[0] == kind
+                    && occurrence_owner(&edge).as_str().ends_with(from)
+                    && edge.target.candidate.owner.as_str().ends_with(to)),
             "missing {kind:?} {from} -> {to}"
         );
     }
     assert_eq!(
         index
-            .edges()
-            .edges()
-            .filter(|edge| edge.kind() == EdgeKind::Implements)
+            .static_uses()
+            .filter(|row| row.kind == EdgeKind::Implements)
             .count(),
         1
     );
@@ -1276,20 +1369,28 @@ fn test_rust_tuple_impls_keep_structural_identities_and_calls() {
         assert!(record.identity().is_some(), "missing identity: {record:?}");
     }
     assert_eq!(
-        index
-            .edges()
-            .edges()
-            .filter(|edge| edge.kind() == EdgeKind::Implements
-                && edge.to().as_str().ends_with("/fixture#Pair"))
+        owned_occurrences(&index)
+            .into_iter()
+            .filter(|edge| edge.kinds[0] == EdgeKind::Implements
+                && edge
+                    .target
+                    .candidate
+                    .owner
+                    .as_str()
+                    .ends_with("/fixture#Pair"))
             .count(),
         4
     );
     assert_eq!(
-        index
-            .edges()
-            .edges()
-            .filter(|edge| edge.kind() == EdgeKind::Overrides
-                && edge.to().as_str().ends_with("#Pair/total"))
+        owned_occurrences(&index)
+            .into_iter()
+            .filter(|edge| edge.kinds[0] == EdgeKind::Overrides
+                && edge
+                    .target
+                    .candidate
+                    .owner
+                    .as_str()
+                    .ends_with("#Pair/total"))
             .count(),
         4
     );
@@ -1300,27 +1401,25 @@ fn test_rust_tuple_impls_keep_structural_identities_and_calls() {
         "/fixture#unit",
     ] {
         assert!(
-            index
-                .edges()
-                .edges()
-                .any(|edge| edge.kind() == EdgeKind::Calls
-                    && edge.from().as_str().ends_with(from)
-                    && edge.to().as_str().ends_with("/total")),
+            owned_occurrences(&index)
+                .into_iter()
+                .any(|edge| edge.kinds[0] == EdgeKind::Calls
+                    && occurrence_owner(&edge).as_str().ends_with(from)
+                    && edge.target.candidate.owner.as_str().ends_with("/total")),
             "missing tuple call from {from}"
         );
     }
-    assert!(
-        !index
-            .edges()
-            .edges()
-            .any(|edge| edge.kind() == EdgeKind::Calls
-                && edge.from().as_str().ends_with("/fixture#denied"))
-    );
-    assert!(!index.edges().edges().any(|edge| {
-        edge.kind() == EdgeKind::Implements
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Calls
+            && occurrence_owner(&edge)
+                .as_str()
+                .ends_with("/fixture#denied")
+    }));
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Implements
             && ["/fixture#usize", "/fixture#u8"]
                 .iter()
-                .any(|suffix| edge.from().as_str().ends_with(suffix))
+                .any(|suffix| occurrence_owner(&edge).as_str().ends_with(suffix))
     }));
 }
 
@@ -1375,13 +1474,12 @@ fn test_rust_multiline_member_reads_keep_captured_receiver_ranges() {
         ),
     ] {
         for kind in [EdgeKind::Calls, EdgeKind::Reads] {
-            let edge = index
-                .edges()
-                .edges()
+            let edge = owned_occurrences(&index)
+                .into_iter()
                 .find(|edge| {
-                    edge.kind() == kind
-                        && edge.from().as_str().ends_with("/fixture#run")
-                        && edge.to().as_str().ends_with(target)
+                    edge.kinds[0] == kind
+                        && occurrence_owner(edge).as_str().ends_with("/fixture#run")
+                        && edge.target.candidate.owner.as_str().ends_with(target)
                 })
                 .unwrap_or_else(|| panic!("missing {kind:?} -> {target}"));
             let expected = if kind == EdgeKind::Calls {
@@ -1389,7 +1487,7 @@ fn test_rust_multiline_member_reads_keep_captured_receiver_ranges() {
             } else {
                 read.to_owned()
             };
-            let range = edge.occurrence().range();
+            let range = occurrence_support::binding(&edge.source).range();
             assert_eq!(
                 &source[usize::try_from(range.start()).expect("start")
                     ..usize::try_from(range.end()).expect("end")],
@@ -1397,13 +1495,12 @@ fn test_rust_multiline_member_reads_keep_captured_receiver_ranges() {
             );
         }
     }
-    assert!(
-        !index
-            .edges()
-            .edges()
-            .any(|edge| edge.from().as_str().ends_with("/fixture#denied")
-                && matches!(edge.kind(), EdgeKind::Calls | EdgeKind::Reads))
-    );
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+        occurrence_owner(&edge)
+            .as_str()
+            .ends_with("/fixture#denied")
+            && matches!(edge.kinds[0], EdgeKind::Calls | EdgeKind::Reads)
+    }));
 }
 
 fn fixture_index(manifest: &str, files: &[(&str, &str)]) -> (tempfile::TempDir, WorkspaceIndex) {
@@ -1578,10 +1675,10 @@ fn assert_hidden_library_file_keeps_coverage_incomplete(library: &str, path: &st
 }
 
 fn has_edge(index: &WorkspaceIndex, kind: EdgeKind, from: &str, to: &str) -> bool {
-    index.edges().edges().any(|edge| {
-        edge.kind() == kind
-            && edge.from().as_str().ends_with(from)
-            && edge.to().as_str().ends_with(to)
+    owned_occurrences(index).into_iter().any(|edge| {
+        edge.kinds[0] == kind
+            && occurrence_owner(&edge).as_str().ends_with(from)
+            && edge.target.candidate.owner.as_str().ends_with(to)
     })
 }
 
@@ -1648,13 +1745,16 @@ fn test_rust_alternative_path_modules_keep_every_declaration_identity() {
     }
     // Inactive alternatives contribute no resolved facts, and the unrelated `item::Item`
     // keeps its own identity.
-    for edge in index.edges().edges() {
-        let unit = edge.occurrence().unit().to_string();
+    for edge in owned_occurrences(&index) {
+        let unit = occurrence_support::binding(&edge.source).unit().to_string();
         assert!(
             !unit.ends_with("other.rs") && !unit.ends_with("second.rs"),
             "fact from an inactive alternative: {edge:?}"
         );
-        assert!(!edge.to().as_str().ends_with("/item#Item") || edge.kind() == EdgeKind::Contains);
+        assert!(
+            !edge.target.candidate.owner.as_str().ends_with("/item#Item")
+                || edge.kinds[0] == EdgeKind::Contains
+        );
     }
 }
 
@@ -1679,14 +1779,13 @@ fn test_rust_reference_receivers_reach_the_referent_members() {
             "missing {kind:?} visit -> {to}"
         );
     }
-    let visit_targets = index
-        .edges()
-        .edges()
+    let visit_targets = owned_occurrences(&index)
+        .into_iter()
         .filter(|edge| {
-            edge.from().as_str().ends_with("/visit")
-                && matches!(edge.kind(), EdgeKind::Calls | EdgeKind::Reads)
+            occurrence_owner(edge).as_str().ends_with("/visit")
+                && matches!(edge.kinds[0], EdgeKind::Calls | EdgeKind::Reads)
         })
-        .map(|edge| edge.to().as_str().to_owned())
+        .map(|edge| edge.target.candidate.owner.as_str().to_owned())
         .collect::<Vec<_>>();
     assert!(
         visit_targets
@@ -1704,14 +1803,13 @@ fn test_rust_associated_types_stay_outside_lexical_scope() {
     // implementation's associated type.
     let source = "pub struct Error;\npub trait Source { type Error; fn read(&self) -> Result<u8, Self::Error>; fn other(&self) -> Self::Error; }\npub struct Item;\nimpl Source for Item {\n    type Error = Error;\n    fn read(&self) -> Result<u8, Error> { Err(Error) }\n    fn other(&self) -> Self::Error { Error }\n}\npub fn local() { struct Error; let _value: Error = Error; }\n";
     let (_directory, index) = fixture_index(PLAIN_MANIFEST, &[("src/lib.rs", source)]);
-    let types = index
-        .edges()
-        .edges()
-        .filter(|edge| edge.kind() == EdgeKind::HasType)
+    let types = owned_occurrences(&index)
+        .into_iter()
+        .filter(|edge| edge.kinds[0] == EdgeKind::HasType)
         .map(|edge| {
             (
-                edge.from().as_str().to_owned(),
-                edge.to().as_str().to_owned(),
+                occurrence_owner(&edge).as_str().to_owned(),
+                edge.target.candidate.owner.as_str().to_owned(),
             )
         })
         .collect::<Vec<_>>();
@@ -1726,7 +1824,7 @@ fn test_rust_associated_types_stay_outside_lexical_scope() {
     );
     assert!(
         !read.iter().any(|to| {
-            let identity = SymbolFqdn::parse(to).expect("identity");
+            let identity = SymbolAddress::parse(to).expect("identity");
             identity
                 .path()
                 .declarations()
@@ -1779,17 +1877,18 @@ fn test_rust_inactive_alternative_modules_are_never_endpoints() {
         "/fixture#run",
         "/local#Flush"
     ));
-    let in_alternative = |id: &rift_protocol::identity::SymbolFqdn| {
-        SymbolFqdn::parse(id.as_str())
+    let in_alternative = |id: &rift_protocol::identity::SymbolAddress| {
+        SymbolAddress::parse(id.as_str())
             .expect("identity")
             .path()
             .module()
             .iter()
             .any(|part| part == "imp")
     };
-    for edge in index.edges().edges() {
+    for edge in owned_occurrences(&index) {
         assert!(
-            !in_alternative(edge.to()) || in_alternative(edge.from()),
+            !in_alternative(&edge.target.candidate.owner)
+                || in_alternative(occurrence_owner(&edge)),
             "inactive alternative endpoint: {edge:?}"
         );
     }
@@ -1807,10 +1906,10 @@ fn test_rust_enclosing_trait_implementation_selects_its_member() {
         "#Error/wrap",
         "#Error/make"
     ));
-    assert!(!index.edges().edges().any(|edge| {
-        edge.kind() == EdgeKind::Calls
-            && edge.from().as_str().ends_with("/outside#build")
-            && edge.to().as_str().ends_with("/make")
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Calls
+            && occurrence_owner(&edge).as_str().ends_with("/outside#build")
+            && edge.target.candidate.owner.as_str().ends_with("/make")
     }));
 }
 
@@ -1860,20 +1959,15 @@ fn test_rust_trait_path_calls_select_the_argument_implementation() {
     // No local implementation answers them; the trait method itself is a standard-library
     // target (D23), spelled through `use std::fmt`.
     for (from, spelled) in [
-        (
-            "#Reader/pointer",
-            "rift://symbol/stdlib/rust/~/rust/std/fmt#Pointer/fmt",
-        ),
-        (
-            "#Reader/unknown",
-            "rift://symbol/stdlib/rust/~/rust/std/fmt#Display/fmt",
-        ),
+        ("#Reader/pointer", "rift://symbol/rust/std/fmt#Pointer/fmt"),
+        ("#Reader/unknown", "rift://symbol/rust/std/fmt#Display/fmt"),
     ] {
-        let calls = index
-            .edges()
-            .edges()
-            .filter(|edge| edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with(from))
-            .map(|edge| edge.to().as_str().to_owned())
+        let calls = owned_occurrences(&index)
+            .into_iter()
+            .filter(|edge| {
+                edge.kinds[0] == EdgeKind::Calls && occurrence_owner(edge).as_str().ends_with(from)
+            })
+            .map(|edge| edge.target.candidate.owner.as_str().to_owned())
             .collect::<Vec<_>>();
         assert_eq!(calls, [spelled], "{from}");
     }
@@ -1886,14 +1980,13 @@ fn test_rust_reference_receivers_follow_the_probing_order() {
     // `Value`'s `&self` method first.
     let source = "pub trait Source { fn read(self) -> u8; fn copy(self) -> u8; }\npub struct Value;\nimpl Value { pub fn peek(&self) -> u8 { 0 } }\nimpl Source for Value { fn read(self) -> u8 { 1 } fn copy(self) -> u8 { self.read() } }\nimpl<'a> Source for &'a Value { fn read(self) -> u8 { self.peek() } fn copy(self) -> u8 { self.read() } }\n";
     let (_directory, index) = fixture_index(PLAIN_MANIFEST, &[("src/lib.rs", source)]);
-    let calls = index
-        .edges()
-        .edges()
-        .filter(|edge| edge.kind() == EdgeKind::Calls)
+    let calls = owned_occurrences(&index)
+        .into_iter()
+        .filter(|edge| edge.kinds[0] == EdgeKind::Calls)
         .map(|edge| {
             (
-                edge.from().as_str().to_owned(),
-                edge.to().as_str().to_owned(),
+                occurrence_owner(&edge).as_str().to_owned(),
+                edge.target.candidate.owner.as_str().to_owned(),
             )
         })
         .collect::<Vec<_>>();
@@ -1927,11 +2020,12 @@ fn test_rust_reference_receivers_see_implementations_in_other_modules() {
     // that implementation's by-value `walk` before `Map`'s by-value `walk`.
     let source = "pub trait Walk { fn walk(self) -> u8; }\npub struct Map;\nimpl Walk for Map { fn walk(self) -> u8 { 1 } }\nimpl<'a> Walk for &'a Map { fn walk(self) -> u8 { 2 } }\npub mod de {\n    pub trait Read { fn read(self) -> u8; }\n    impl<'a> Read for &'a super::Map { fn read(self) -> u8 { use super::Walk; self.walk() } }\n}\n";
     let (_directory, index) = fixture_index(PLAIN_MANIFEST, &[("src/lib.rs", source)]);
-    let targets = index
-        .edges()
-        .edges()
-        .filter(|edge| edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with("/read"))
-        .map(|edge| edge.to().as_str().to_owned())
+    let targets = owned_occurrences(&index)
+        .into_iter()
+        .filter(|edge| {
+            edge.kinds[0] == EdgeKind::Calls && occurrence_owner(edge).as_str().ends_with("/read")
+        })
+        .map(|edge| edge.target.candidate.owner.as_str().to_owned())
         .collect::<Vec<_>>();
     assert_eq!(targets.len(), 1, "{targets:?}");
     assert!(targets[0].ends_with("/fixture#&Map/walk"), "{targets:?}");
@@ -1992,8 +2086,9 @@ fn test_rust_tuple_struct_constructors_are_calls() {
         "/fixture#local",
         "/fixture#Wrapper"
     ));
-    assert!(!index.edges().edges().any(|edge| {
-        edge.kind() == EdgeKind::Calls && edge.from().as_str().ends_with("/fixture#value")
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Calls
+            && occurrence_owner(&edge).as_str().ends_with("/fixture#value")
     }));
 }
 
@@ -2064,13 +2159,13 @@ fn test_rust_modules_declared_by_a_conditional_chain_keep_identities() {
         "/fixture/group/base#read",
         "/fixture/group/base#Item"
     ));
-    for edge in index.edges().edges() {
-        let unit = edge.occurrence().unit().to_string();
+    for edge in owned_occurrences(&index) {
+        let unit = occurrence_support::binding(&edge.source).unit().to_string();
         assert!(
             !unit.ends_with("group/alt.rs") && !unit.contains("src/chain/"),
             "fact from a branch the configuration does not select: {edge:?}"
         );
-        let target = SymbolFqdn::parse(edge.to().as_str()).expect("identity");
+        let target = SymbolAddress::parse(edge.target.candidate.owner.as_str()).expect("identity");
         assert!(
             !matches!(
                 target.path().module(),
@@ -2163,12 +2258,16 @@ fn test_rust_reexports_of_crate_visible_items_keep_their_scope() {
         );
     }
     assert!(
-        index
-            .edges()
-            .edges()
-            .any(|edge| edge.kind() == EdgeKind::Imports
-                && edge.from().as_str().contains("consumer")
-                && edge.to().as_str().ends_with("/control/tag#Tag")),
+        owned_occurrences(&index)
+            .into_iter()
+            .any(|edge| edge.kinds[0] == EdgeKind::Imports
+                && occurrence_owner(&edge).as_str().contains("consumer")
+                && edge
+                    .target
+                    .candidate
+                    .owner
+                    .as_str()
+                    .ends_with("/control/tag#Tag")),
         "missing import of the re-exported Tag"
     );
     assert!(!has_edge(
@@ -2261,11 +2360,18 @@ fn test_rust_derived_clones_keep_the_receiver_type() {
             "missing {kind:?} {from} -> {to}"
         );
     }
-    assert!(!index.edges().edges().any(|edge| {
-        edge.from().as_str().ends_with("/fixture#custom")
-            && edge.kind() == EdgeKind::Calls
-            && edge.to().as_str().ends_with("/step")
-            && !edge.to().as_str().ends_with("#Other/step")
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+        occurrence_owner(&edge)
+            .as_str()
+            .ends_with("/fixture#custom")
+            && edge.kinds[0] == EdgeKind::Calls
+            && edge.target.candidate.owner.as_str().ends_with("/step")
+            && !edge
+                .target
+                .candidate
+                .owner
+                .as_str()
+                .ends_with("#Other/step")
     }));
 }
 
@@ -2287,11 +2393,16 @@ fn test_rust_typed_self_receivers_reach_the_implementation_type() {
             "missing {kind:?} {from} -> {to}"
         );
     }
-    assert!(!index.edges().edges().any(|edge| {
-        matches!(edge.kind(), EdgeKind::Calls | EdgeKind::Reads)
-            && (edge.to().as_str().ends_with("#Other/into_entries")
-                || (edge.from().as_str().ends_with("#Slice/wrapped")
-                    && edge.to().as_str().ends_with("#Slice/len")))
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+        matches!(edge.kinds[0], EdgeKind::Calls | EdgeKind::Reads)
+            && (edge
+                .target
+                .candidate
+                .owner
+                .as_str()
+                .ends_with("#Other/into_entries")
+                || (occurrence_owner(&edge).as_str().ends_with("#Slice/wrapped")
+                    && edge.target.candidate.owner.as_str().ends_with("#Slice/len")))
     }));
 }
 
@@ -2359,12 +2470,24 @@ impl Through for &Value {
         );
     }
     for kind in [EdgeKind::Calls, EdgeKind::Reads] {
-        assert!(!index.edges().edges().any(|edge| edge.kind() == kind
-            && [*boxed, *pinned].contains(&edge.occurrence().range().start())));
-        assert!(index.edges().edges().any(|edge| edge.kind() == kind
-            && edge.occurrence().range().start() == *explicit_reference
-            && edge.from().as_str().ends_with("#&Value/through_reference")
-            && edge.to().as_str().ends_with("#&Value/pick")));
+        assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+            edge.kinds[0] == kind
+                && [*boxed, *pinned]
+                    .contains(&occurrence_support::binding(&edge.source).range().start())
+        }));
+        assert!(owned_occurrences(&index).into_iter().any(|edge| {
+            edge.kinds[0] == kind
+                && occurrence_support::binding(&edge.source).range().start() == *explicit_reference
+                && occurrence_owner(&edge)
+                    .as_str()
+                    .ends_with("#&Value/through_reference")
+                && edge
+                    .target
+                    .candidate
+                    .owner
+                    .as_str()
+                    .ends_with("#&Value/pick")
+        }));
     }
 }
 
@@ -2384,14 +2507,13 @@ fn test_rust_paths_through_private_imports_of_a_parent_module() {
             "missing {kind:?} {from} -> {to}"
         );
     }
-    let blocked_site_edges = index
-        .edges()
-        .edges()
+    let blocked_site_edges = owned_occurrences(&index)
+        .into_iter()
         .filter(|edge| {
-            (edge.from().as_str().ends_with("/other#outside")
-                || edge.from().as_str().ends_with("/first#run"))
+            (occurrence_owner(edge).as_str().ends_with("/other#outside")
+                || occurrence_owner(edge).as_str().ends_with("/first#run"))
                 && matches!(
-                    edge.kind(),
+                    edge.kinds[0],
                     EdgeKind::Calls | EdgeKind::Reads | EdgeKind::Writes
                 )
         })
@@ -2401,11 +2523,28 @@ fn test_rust_paths_through_private_imports_of_a_parent_module() {
     };
     let start = source.find("crate::map::Bucket").expect("outside path") + "crate::".len();
     let start = u64::try_from(start).expect("qualifier start");
-    assert_eq!(prefix.kind(), EdgeKind::Reads);
-    assert!(prefix.from().as_str().ends_with("/other#outside"));
-    assert!(prefix.to().as_str().ends_with("/fixture/map"));
-    assert_eq!(prefix.occurrence().range().start(), start);
-    assert_eq!(prefix.occurrence().range().end(), start + 3);
+    assert_eq!(prefix.kinds[0], EdgeKind::Reads);
+    assert!(
+        occurrence_owner(prefix)
+            .as_str()
+            .ends_with("/other#outside")
+    );
+    assert!(
+        prefix
+            .target
+            .candidate
+            .owner
+            .as_str()
+            .ends_with("/fixture/map")
+    );
+    assert_eq!(
+        occurrence_support::binding(&prefix.source).range().start(),
+        start
+    );
+    assert_eq!(
+        occurrence_support::binding(&prefix.source).range().end(),
+        start + 3
+    );
 }
 
 #[test]
@@ -2420,13 +2559,15 @@ fn test_rust_type_parameter_paths_follow_their_bounds() {
             "missing {from} -> Array.size"
         );
     }
-    assert!(
-        !index
-            .edges()
-            .edges()
-            .any(|edge| edge.kind() == EdgeKind::Calls
-                && edge.to().as_str().ends_with("#Other/size"))
-    );
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Calls
+            && edge
+                .target
+                .candidate
+                .owner
+                .as_str()
+                .ends_with("#Other/size")
+    }));
 }
 
 #[test]
@@ -2449,10 +2590,15 @@ fn test_rust_closure_parameters_and_guards_typed_by_a_generic_callee() {
         );
     }
     // `unbound` declares no `Fn*` bound for its closure parameter, and `0` has no owner.
-    assert!(!index.edges().edges().any(|edge| {
-        edge.from().as_str().ends_with("#Table/loose")
-            && edge.kind() == EdgeKind::Calls
-            && edge.to().as_str().ends_with("#Table/reset")
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+        occurrence_owner(&edge).as_str().ends_with("#Table/loose")
+            && edge.kinds[0] == EdgeKind::Calls
+            && edge
+                .target
+                .candidate
+                .owner
+                .as_str()
+                .ends_with("#Table/reset")
     }));
 }
 
@@ -2577,22 +2723,18 @@ fn test_rust_target_conditions_store_facts_of_the_host_target() {
             .all(|record| record.identity().is_some()),
         "every declaration keeps its identity"
     );
-    assert!(index.edges().is_complete());
-    assert_eq!(index.edges().dropped_edges(), 0);
 }
 
 /// Every stored edge of one fixture without its occurrence.
 fn edge_rows(files: &[(&str, &str)]) -> std::collections::BTreeSet<(String, String, String)> {
     let (_directory, index) = fixture_index(PLAIN_MANIFEST, files);
-    assert!(index.edges().is_complete());
-    index
-        .edges()
-        .edges()
+    owned_occurrences(&index)
+        .into_iter()
         .map(|edge| {
             (
-                format!("{:?}", edge.kind()),
-                edge.from().as_str().to_owned(),
-                edge.to().as_str().to_owned(),
+                format!("{:?}", edge.kinds[0]),
+                occurrence_owner(&edge).as_str().to_owned(),
+                edge.target.candidate.owner.as_str().to_owned(),
             )
         })
         .collect()
@@ -2682,20 +2824,28 @@ fn test_rust_leading_bom_keeps_reexports_and_original_byte_ranges() {
             let mut files = files.to_vec();
             files.extend([("src/other.rs", OTHER), (path, source.as_str())]);
             let (_directory, index) = fixture_index(PLAIN_MANIFEST, &files);
-            assert!(index.edges().is_complete());
             let prefix_bytes = u64::try_from(prefix.len()).expect("prefix bytes");
-            let aliases = index
-                .edges()
-                .edges()
-                .filter(|edge| edge.kind() == EdgeKind::Aliases)
+            let aliases = owned_occurrences(&index)
+                .into_iter()
+                .filter(|edge| edge.kinds[0] == EdgeKind::Aliases)
                 .collect::<Vec<_>>();
-            assert_eq!(aliases.len(), alias_count, "{path} {prefix:?}");
+            assert_eq!(
+                aliases
+                    .iter()
+                    .map(|row| (
+                        row.source.to_string(),
+                        row.owner.as_ref().map(|owner| &owner.candidate),
+                        &row.target.candidate,
+                    ))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
+                alias_count,
+                "{path} {prefix:?}"
+            );
             for alias in aliases {
-                let occurrence = alias.occurrence();
-                assert_eq!(occurrence.unit().key().as_str(), path);
-                let range = occurrence.range();
-                let name = alias
-                    .from()
+                assert_eq!(occurrence_support::path(&alias.source), path);
+                let range = alias.source.range().expect("alias range");
+                let name = occurrence_owner(&alias)
                     .as_str()
                     .rsplit_once('#')
                     .expect("alias name")
@@ -2707,27 +2857,25 @@ fn test_rust_leading_bom_keeps_reexports_and_original_byte_ranges() {
                 };
                 let start = u64::try_from(source.find(statement).expect("written statement"))
                     .expect("statement start");
-                assert_eq!(range.start(), start, "{path} {prefix:?} {name}");
+                assert_eq!(range.start, start, "{path} {prefix:?} {name}");
                 assert_eq!(
-                    range.end(),
+                    range.end,
                     start + u64::try_from(statement.len()).expect("statement length")
                 );
             }
-            index
-                .edges()
-                .edges()
+            owned_occurrences(&index)
+                .into_iter()
                 .map(|edge| {
-                    let occurrence = edge.occurrence();
-                    let range = occurrence.range();
-                    let unit = occurrence.unit().key().as_str();
+                    let range = edge.source.range().expect("occurrence range");
+                    let unit = occurrence_support::path(&edge.source);
                     let offset = if unit == path { prefix_bytes } else { 0 };
                     (
-                        edge.kind(),
-                        edge.from().as_str().to_owned(),
-                        edge.to().as_str().to_owned(),
+                        edge.kinds[0],
+                        occurrence_owner(&edge).as_str().to_owned(),
+                        edge.target.candidate.owner.as_str().to_owned(),
                         unit.to_owned(),
-                        range.start().checked_sub(offset),
-                        range.end().checked_sub(offset),
+                        range.start.checked_sub(offset),
+                        range.end.checked_sub(offset),
                     )
                 })
                 .collect::<std::collections::BTreeSet<_>>()
@@ -2795,14 +2943,13 @@ fn test_rust_target_conditions_on_modules_keep_every_row_of_the_active_target() 
     let rows = |library: &str, module: &str| {
         let (_directory, index) =
             fixture_index(manifest, &[("src/lib.rs", library), ("src/m.rs", module)]);
-        index
-            .edges()
-            .edges()
+        owned_occurrences(&index)
+            .into_iter()
             .map(|edge| {
                 (
-                    edge.kind(),
-                    edge.from().as_str().to_owned(),
-                    edge.to().as_str().to_owned(),
+                    edge.kinds[0],
+                    occurrence_owner(&edge).as_str().to_owned(),
+                    edge.target.candidate.owner.as_str().to_owned(),
                 )
             })
             .collect::<Vec<_>>()
@@ -2878,13 +3025,18 @@ fn test_rust_associated_types_come_from_their_own_implementation() {
             ),
         ],
     );
-    let used = index
-        .edges()
-        .edges()
+    let used = owned_occurrences(&index)
+        .into_iter()
         .filter(|edge| {
-            edge.kind() == EdgeKind::HasType && edge.to().as_str().ends_with("/fixture#Id/Error")
+            edge.kinds[0] == EdgeKind::HasType
+                && edge
+                    .target
+                    .candidate
+                    .owner
+                    .as_str()
+                    .ends_with("/fixture#Id/Error")
         })
-        .map(|edge| edge.from().as_str().to_owned())
+        .map(|edge| occurrence_owner(&edge).as_str().to_owned())
         .collect::<Vec<_>>();
     assert_eq!(used.len(), 3, "{used:?}");
     assert!(used.iter().all(|from| from.ends_with("/fixture#Id/from")));
@@ -2912,12 +3064,10 @@ fn test_rust_implementation_headers_are_contained_where_their_owner_is() {
     assert!(contains("/user/deep", "/user/deep#Inner"));
     assert!(!contains("/fixture/user", "/user/deep#Inner"));
     assert!(!contains("/fixture/user", "/fixture#Own"));
-    assert!(
-        !index
-            .edges()
-            .edges()
-            .any(|edge| { edge.kind() == EdgeKind::Contains && edge.from() == edge.to() })
-    );
+    assert!(!owned_occurrences(&index).into_iter().any(|edge| {
+        edge.kinds[0] == EdgeKind::Contains
+            && occurrence_owner(&edge) == &edge.target.candidate.owner
+    }));
 }
 
 /// A crate whose one unreadable place is `unread`, after or before readable items.
@@ -3035,12 +3185,16 @@ fn method_targets(header: &str, member: &str, caller: &str) -> Vec<String> {
     );
     let (_directory, index) = fixture_index(PLAIN_MANIFEST, &[("src/lib.rs", &source)]);
     let targets = |kind: EdgeKind| {
-        index
-            .edges()
-            .edges()
-            .filter(|edge| edge.kind() == kind && edge.from().as_str().ends_with("/n"))
+        owned_occurrences(&index)
+            .into_iter()
+            .filter(|edge| edge.kinds[0] == kind && occurrence_owner(edge).as_str().ends_with("/n"))
             .filter_map(|edge| {
-                let (_, name) = edge.to().as_str().split_once("/rust/fixture#")?;
+                let (_, name) = edge
+                    .target
+                    .candidate
+                    .owner
+                    .as_str()
+                    .split_once("/rust/fixture#")?;
                 Some(name.to_owned())
             })
             .collect::<Vec<_>>()

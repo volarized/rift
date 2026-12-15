@@ -209,7 +209,7 @@ fn declaration_keyof_index_recovers_every_checked_nested_member() {
                     let expected = ["Routes".to_owned(), route.to_owned(), member.to_owned()];
                     assert!(
                         references.iter().any(|target| {
-                            rift_protocol::identity::SymbolFqdn::parse(target)
+                            rift_protocol::identity::SymbolAddress::parse(target)
                                 .expect("checked member identity")
                                 .qualified_path()
                                 .ends_with(&expected)
@@ -624,7 +624,7 @@ fn assert_local_export_bounds(
         .cloned()
         .collect::<Vec<_>>();
     assert!(!prior.is_empty());
-    for spare in [0, 1, references.len()] {
+    {
         let mut records = Records {
             objects: publication.objects.clone(),
             declarations: publication.declarations.clone(),
@@ -632,14 +632,14 @@ fn assert_local_export_bounds(
             edges: prior.clone(),
             ..Records::default()
         };
-        records.retain_incomplete_local_export_references(semantics, prior.len() + spare);
+        records.retain_incomplete_local_export_references(semantics);
         assert_eq!(&records.edges[..prior.len()], prior.as_slice());
-        assert_eq!(records.edges.len(), prior.len() + spare);
-        assert!(
-            records.edges[prior.len()..]
+        assert_eq!(records.edges.len(), prior.len() + references.len());
+        assert!(records.edges[prior.len()..].iter().all(|edge| {
+            references
                 .iter()
-                .all(|edge| references.contains(edge))
-        );
+                .any(|reference| before_release_binding(reference) == *edge)
+        }));
     }
     let mut records = Records {
         objects: publication.objects.clone(),
@@ -653,7 +653,7 @@ fn assert_local_export_bounds(
             retained.source_complete = false;
         }
     }
-    records.retain_incomplete_local_export_references(semantics, prior.len() + references.len());
+    records.retain_incomplete_local_export_references(semantics);
     assert_eq!(records.edges, prior);
 }
 #[test]

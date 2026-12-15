@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use rift_analysis::{PackageImportRoot, PackageImportRootOrigin};
 use rift_error::RiftError;
-use rift_protocol::read::{SourceAddress, SourceUnitSpan, Symbol, SymbolFqdn};
+use rift_protocol::read::{SourceAddress, SourceUnitSpan, Symbol, SymbolAddress};
 use rift_protocol::revision::Revision;
 use rift_search::sparql::{
-    GraphDatasetBuilder, GraphFact, RevisionIri, SymbolAddress, SyntaxAddress, SyntaxFact,
+    GraphDatasetBuilder, GraphFact, RevisionIri, SymbolNode, SyntaxAddress, SyntaxFact,
     SyntaxLocation,
 };
 use rift_server::{CalleePackage, CalleeRoots, PackageCallee};
@@ -26,7 +26,6 @@ pub(super) struct InstalledTarget {
     pub(super) revision: Revision,
     pub(super) unit: SourceAddress,
     pub(super) target_source: SourceUnitSpan,
-    pub(super) multiple_contributions: bool,
     pub(super) source: Arc<String>,
     sources: Arc<Sources>,
     declarations: Vec<InstalledDeclaration>,
@@ -162,10 +161,6 @@ impl InstalledTarget {
             .find(|symbol| symbol.fqdn.as_ref() == Some(&selected.symbol))
             .ok_or_else(coverage_failure)?
             .clone();
-        let multiple_contributions = publication.declarations.iter().any(|contribution| {
-            contribution.symbol == selected.symbol
-                && (contribution.unit != selected.unit || contribution.range != selected.range)
-        });
         let declarations = publication
             .declarations
             .iter()
@@ -184,19 +179,14 @@ impl InstalledTarget {
                 unit: selected.unit.clone(),
                 range: selected.range.clone(),
             },
-            multiple_contributions,
             source,
             sources: Arc::clone(&captured.sources),
             declarations,
         })
     }
 
-    pub(super) fn id(&self) -> Result<&SymbolFqdn, RiftError> {
+    pub(super) fn id(&self) -> Result<&SymbolAddress, RiftError> {
         self.symbol.fqdn.as_ref().ok_or_else(coverage_failure)
-    }
-
-    pub(super) fn retained_bytes(&self) -> usize {
-        self.sources.retained_bytes()
     }
 
     pub(super) fn same_origin(&self, other: &Self) -> bool {
@@ -221,7 +211,7 @@ impl InstalledTarget {
         let id = self.id()?;
         let revision = RevisionIri::parse(&self.revision.to_string())?;
         dataset.insert(GraphFact::SymbolDetails {
-            address: SymbolAddress::Established(id),
+            address: SymbolNode::Established(id),
             name: &self.symbol.name,
             kind: &self.symbol.kind.0,
             language: &self.symbol.language,

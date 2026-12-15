@@ -180,7 +180,14 @@ impl Sources {
                 let digest = *document.source_identity().ok_or_else(coverage_failure)?;
                 parsed.insert(
                     path.clone(),
-                    IndexedFile::new(path.clone(), Arc::clone(source), digest, false, document),
+                    IndexedFile::new(
+                        path.clone(),
+                        Arc::clone(source),
+                        digest,
+                        None,
+                        false,
+                        document,
+                    ),
                 );
             }
             let documents = parsed.values().collect::<Vec<_>>();
@@ -369,7 +376,7 @@ fn target_language(owner: &SymbolNamespace, extension: &str) -> Result<&'static 
 
 #[cfg(test)]
 mod tests {
-    use rift_protocol::identity::SymbolFqdn;
+    use rift_protocol::identity::SymbolAddress;
 
     use super::*;
 
@@ -414,7 +421,7 @@ mod tests {
         ["native", "other"].map(|callee| {
             analysis.publication().edges.iter().any(|edge| {
                 edge.kinds.contains(&rift_protocol::read::EdgeKind::Calls)
-                    && SymbolFqdn::parse(edge.to.as_str()).is_ok_and(|identity| {
+                    && SymbolAddress::parse(edge.to.as_str()).is_ok_and(|identity| {
                         identity.path().declarations().last().map(String::as_str) == Some(callee)
                     })
             })

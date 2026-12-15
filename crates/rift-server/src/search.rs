@@ -40,7 +40,7 @@ use rift_index::{
 use rift_protocol::read::{
     MatchedField, PathPattern, PathSelector, ProjectPath as WireProjectPath, ReadWarning,
     ResultOrder, SOURCE_WARNINGS_MAX, SearchHit, SearchHitTarget, SearchParams, SearchParamsTarget,
-    SearchResult, SearchScope, SearchTraversal, Symbol, SymbolFqdn,
+    SearchResult, SearchScope, SearchTraversal, Symbol, SymbolAddress,
 };
 use rift_ranking::{
     DocumentIdentity, FileRowFrequencies, FusedCandidate, IdentifierMatchClass, IdentifierRanking,
@@ -56,9 +56,7 @@ use crate::read::{
     project_path, results_truncation_warning, source_warnings, text_range,
     validate_requested_packages, wire_symbol,
 };
-use crate::traversal::{
-    TraversalReport, collect_traversal_hits, traversal_truncation_warning, validate_traversal,
-};
+use crate::traversal::{collect_traversal_hits, validate_traversal};
 
 /// What the search store answered for one request, and the shares the three ranking
 /// inputs fuse under.
@@ -467,7 +465,6 @@ impl ReadService {
                 (&mut results, &mut warnings),
             )?;
         }
-        let mut traversal_report = TraversalReport::default();
         // `validate_search` refuses a `traversal` naming no `seed`, and one beside
         // `change`, so a walk here always starts at its `seed`.
         if let Some(traversal) = params.traversal.as_ref()
@@ -477,7 +474,7 @@ impl ReadService {
                 SearchParamsTarget::All | SearchParamsTarget::Symbol
             )
         {
-            traversal_report = collect_traversal_hits(
+            collect_traversal_hits(
                 self,
                 selected.matcher.as_ref(),
                 self.index().root(),
@@ -499,10 +496,7 @@ impl ReadService {
             order_and_bound_hits(&mut results, params.order, fetch_limit).or(ranked_truncated_at);
         let (output, payload_warnings) = finish(results, &selected, payloads, limit)?;
         warnings.extend(payload_warnings);
-        Ok((
-            output,
-            Self::search_warnings(warnings, traversal_report, results_max_reached),
-        ))
+        Ok((output, Self::search_warnings(warnings, results_max_reached)))
     }
 
     fn populate_search_payloads(
@@ -603,13 +597,8 @@ impl ReadService {
     /// lane reported, and the result bound when the pool reached it.
     fn search_warnings(
         mut warnings: Vec<ReadWarning>,
-        traversal: TraversalReport,
         results_max_reached: Option<usize>,
     ) -> Vec<ReadWarning> {
-        warnings.extend(traversal.coverage_missing);
-        if traversal.truncated {
-            warnings.push(traversal_truncation_warning());
-        }
         if let Some(results_max) = results_max_reached {
             warnings.push(results_truncation_warning(results_max));
         }
@@ -1303,7 +1292,7 @@ fn resolve_ranked_hits(
     results: &mut Vec<SearchHit>,
 ) -> Result<(), RiftError> {
     let mut answered: Vec<ProjectPath> = Vec::new();
-    let mut symbols: BTreeMap<SymbolFqdn, usize> = results
+    let mut symbols: BTreeMap<SymbolAddress, usize> = results
         .iter()
         .enumerate()
         .filter_map(|(position, hit)| Some((hit_symbol_fqdn(hit)?.clone(), position)))
@@ -1403,7 +1392,7 @@ fn history_hit(matched: &HistoryMatch, candidate: &FusedCandidate) -> Result<Sea
 /// Keeps the best-ranked contribution and combines fields that matched the same symbol.
 fn append_ranked_hit(
     results: &mut Vec<SearchHit>,
-    symbols: &mut BTreeMap<SymbolFqdn, usize>,
+    symbols: &mut BTreeMap<SymbolAddress, usize>,
     hit: SearchHit,
 ) {
     if let Some(identity) = hit_symbol_fqdn(&hit) {
@@ -1843,7 +1832,7 @@ pub(crate) fn find_symbol_hit_mut<'a>(
 }
 
 /// One hit's declaration identity: absent for a file, documentation, or commit hit, and for a symbol hit whose identity no accepted evidence established.
-pub(crate) fn hit_symbol_fqdn(hit: &SearchHit) -> Option<&SymbolFqdn> {
+pub(crate) fn hit_symbol_fqdn(hit: &SearchHit) -> Option<&SymbolAddress> {
     match &hit.hit {
         SearchHitTarget::Symbol { symbol } => symbol.fqdn.as_ref(),
         SearchHitTarget::File { .. }
@@ -1891,7 +1880,7 @@ fn retained_hit_qualified_name(
         return Ok(qualified);
     }
     if let Some(id) = &symbol.fqdn {
-        let id = rift_protocol::identity::SymbolFqdn::parse(id.as_str())?;
+        let id = rift_protocol::identity::SymbolAddress::parse(id.as_str())?;
         for index in indices.iter().flatten() {
             if let Some(readable) = index.object_by_identity(&id)? {
                 return Ok(readable.facts().qualified_name().to_owned());

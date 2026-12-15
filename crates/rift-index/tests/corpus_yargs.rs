@@ -1,5 +1,7 @@
 //! Static collection floors for the pinned yargs corpus.
 
+use super::occurrence_support::{owned_occurrences, owner as occurrence_owner};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -58,11 +60,11 @@ fn test_yargs_static_collection_floors() -> Result<(), Box<dyn std::error::Error
         );
     }
     let mut pairs = BTreeMap::<_, BTreeSet<_>>::new();
-    for edge in index.edges().edges() {
-        pairs
-            .entry(edge.kind())
-            .or_default()
-            .insert((edge.from(), edge.to()));
+    for edge in owned_occurrences(&index) {
+        pairs.entry(edge.kinds[0]).or_default().insert((
+            occurrence_owner(&edge).clone(),
+            edge.target.candidate.owner.clone(),
+        ));
     }
     for (kind, floor) in FLOOR_EDGES {
         let count = pairs.get(kind).map_or(0, BTreeSet::len);
@@ -72,8 +74,6 @@ fn test_yargs_static_collection_floors() -> Result<(), Box<dyn std::error::Error
             counts(&pairs)
         );
     }
-    assert!(index.edges().is_complete());
-    assert_eq!(index.edges().dropped_edges(), 0);
     Ok(())
 }
 

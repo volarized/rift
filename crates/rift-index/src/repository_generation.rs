@@ -5,15 +5,15 @@ mod read;
 mod schema;
 mod write;
 
+use std::collections::BTreeMap;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use rift_core::{FileDigest, ProjectPath};
 use rift_error::RiftError;
 use rift_protocol::identity::SymbolNamespace;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
-use sha2::{Digest as _, Sha256};
 
 use crate::repository_content::{RepositoryContent, storage_error};
 pub use crate::repository_lexical::{HistoryDeclaration, HistoryMatch};
@@ -71,7 +71,7 @@ pub struct GenerationFile<'a> {
     /// File classification and framework inputs for these lexical facts.
     pub lexical_context: Option<FileDigest>,
     /// Encoded semantic facts under this view's policy.
-    pub semantic: Option<&'a [u8]>,
+    pub semantic: Option<(&'a rift_analysis::StaticReplayContext, &'a [u8])>,
 }
 
 impl<'a> GenerationFile<'a> {
@@ -176,8 +176,15 @@ pub struct RepositoryView {
     /// Counts each path a publication writes rows for under one step, when set.
     files: Option<(Arc<crate::FileProgress>, crate::WriteStep)>,
     common: Arc<Path>,
-    scope: [u8; 32],
+    scope: Arc<[u8]>,
     registration: [u8; 16],
+    contexts: Arc<Mutex<BTreeMap<usize, ContextRow>>>,
+}
+
+#[derive(Debug)]
+struct ContextRow {
+    context: Weak<rift_analysis::StaticReplayContext>,
+    id: Option<i64>,
 }
 
 impl RepositoryView {
@@ -199,8 +206,7 @@ impl RepositoryView {
             .map_err(|error| storage_error(&store.path, "open generation", format!("{error:?}")))?;
         let owner = serde_json::to_vec(owner)
             .map_err(|error| storage_error(&store.path, "open generation", error))?;
-        let mut scope = Sha256::new();
-        field(&mut scope, b"rift-index-generation");
+        let mut scope = Vec::new();
         field(&mut scope, store.analyzer.as_str().as_bytes());
         field(&mut scope, location.relative.as_os_str().as_encoded_bytes());
         field(&mut scope, &owner);
@@ -211,8 +217,9 @@ impl RepositoryView {
             units_max: None,
             files: None,
             common: Arc::clone(&location.common),
-            scope: scope.finalize().into(),
+            scope: scope.into(),
             registration,
+            contexts: Arc::default(),
         })
     }
 
@@ -252,7 +259,7 @@ impl RepositoryView {
 
         const LOCK_WAIT_MAX: Duration = Duration::from_secs(60);
         const POLL: Duration = Duration::from_millis(20);
-        let scope = data_encoding::HEXLOWER.encode(&self.scope);
+        let scope = self.seed_scope()?;
         let path = self
             .store
             .path
@@ -285,6 +292,29 @@ impl RepositoryView {
                 }
             }
         }
+    }
+
+    fn seed_scope(&self) -> Result<i64, RiftError> {
+        let _turn = self.store.writer.blocking_lock();
+        let mut connection = crate::repository_content::open_connection(&self.store.path, false)
+            .map_err(|error| storage_error(&self.store.path, "open commit seed scope", error))?;
+        let mut allocate = || -> rusqlite::Result<i64> {
+            let tx =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO repo_seed_scopes(inputs) VALUES(?1) ON CONFLICT(inputs) DO NOTHING",
+                [self.scope.as_ref()],
+            )?;
+            let id = tx.query_row(
+                "SELECT id FROM repo_seed_scopes WHERE inputs=?1",
+                [self.scope.as_ref()],
+                |row| row.get(0),
+            )?;
+            tx.commit()?;
+            Ok(id)
+        };
+        allocate()
+            .map_err(|error| storage_error(&self.store.path, "record commit seed scope", error))
     }
 
     /// Returns the current generation of this checkout.
@@ -382,7 +412,7 @@ impl RepositoryView {
         self.read("read commit position", |db| {
             db.query_row(
                 "SELECT position FROM repo_commits WHERE scope=?1 AND oid=?2",
-                params![self.scope, oid],
+                params![self.scope.as_ref(), oid],
                 |row| row.get(0),
             )
             .optional()
@@ -393,7 +423,7 @@ impl RepositoryView {
         db.query_row(
             "SELECT g.id,g.revision,g.git_commit FROM repo_views v
             JOIN repo_generations g ON g.id=v.generation WHERE v.scope=?1 AND v.registration=?2",
-            params![self.scope, self.registration],
+            params![self.scope.as_ref(), self.registration],
             head,
         )
         .optional()
@@ -403,7 +433,7 @@ impl RepositoryView {
         db.query_row(
             "SELECT g.id,g.revision,g.git_commit FROM repo_commits c
             JOIN repo_generations g ON g.id=c.generation WHERE c.scope=?1 AND c.oid=?2",
-            params![self.scope, oid],
+            params![self.scope.as_ref(), oid],
             head,
         )
         .optional()
@@ -433,13 +463,13 @@ fn head(row: &Row<'_>) -> rusqlite::Result<GenerationHead> {
     })
 }
 
-fn field(hash: &mut Sha256, bytes: &[u8]) {
-    hash.update(
-        u64::try_from(bytes.len())
+fn field(key: &mut Vec<u8>, bytes: &[u8]) {
+    key.extend_from_slice(
+        &u64::try_from(bytes.len())
             .expect("byte length fits u64")
             .to_le_bytes(),
     );
-    hash.update(bytes);
+    key.extend_from_slice(bytes);
 }
 
 fn read_registration(path: &Path) -> io::Result<[u8; 16]> {

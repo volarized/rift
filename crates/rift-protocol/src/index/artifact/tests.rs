@@ -285,11 +285,6 @@ fn artifact_factories_refuse_unbounded_fields() {
         );
     }
     assert_eq!(
-        PackageArtifact::new(&"a".repeat(4097), digest.clone(), &[])
-            .map_err(|error| error_violation(&error)),
-        Err("Path".to_owned())
-    );
-    assert_eq!(
         PackageArtifact::new(
             "six.whl",
             digest.clone(),

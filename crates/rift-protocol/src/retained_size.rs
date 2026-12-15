@@ -533,7 +533,7 @@ impl GetSize for crate::read::EdgeKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::SymbolFqdn;
+    use crate::identity::SymbolAddress;
 
     #[test]
     fn local_owner_material_counts_name_capacity() {
@@ -599,11 +599,11 @@ mod tests {
         let edge = crate::read::Edge {
             target_source: None,
             target_revision: None,
-            from: SymbolFqdn::parse("rift://symbol/local/~/rust/app/caller")
+            from: SymbolAddress::parse("rift://symbol/rust/app/caller")
                 .expect("canonical symbol FQDN"),
             kind: ExactKind(kind),
             kinds,
-            to: SymbolFqdn::parse("rift://symbol/local/~/rust/app/callee")
+            to: SymbolAddress::parse("rift://symbol/rust/app/callee")
                 .expect("canonical symbol FQDN"),
             occurrence: Some(crate::read::SourceUnitSpan {
                 unit: crate::read::SourceAddress::parse(

@@ -1,10 +1,11 @@
 //! Rust import and placed alias tables resolved against a complete captured namespace.
 
+use rift_syntax::ShippedLanguage;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use get_size2::{GetSize, GetSizeTracker};
-use rift_core::{LoopBudget, ProjectPath};
+use rift_core::ProjectPath;
 use rift_protocol::read::SymbolKind;
 use rift_protocol::{retained_arc_material, retained_map_material};
 use rift_syntax::{ByteRange, RustKeyword, RustStdName, RustSymbolKind, StaticBindingKind};
@@ -50,12 +51,11 @@ impl Imports {
         work: &mut Work,
         previous: Option<&Arc<Self>>,
     ) -> Option<(Arc<Self>, bool)> {
-        let before = work.budget.remaining();
-        if let Some(previous) = previous
-            .filter(|previous| previous.complete && !work.exhausted && previous.used <= before)
+        let before = work.used;
+        if let Some(previous) = previous.filter(|previous| previous.complete)
             && let Some(aliases) = previous.bind_aliases(files)
         {
-            work.budget = LoopBudget::new(before.saturating_sub(previous.used));
+            work.used = work.used.saturating_add(previous.used);
             Self::apply_aliases(namespaces, aliases);
             return Some((Arc::clone(previous), true));
         }
@@ -63,8 +63,8 @@ impl Imports {
         imports.index_exports(namespaces, files, work)?;
         imports.aliases = Self::index_aliases(namespaces, files, work)?;
         Self::apply_aliases(namespaces, imports.bind_aliases(files)?);
-        imports.complete = !work.exhausted;
-        imports.used = before.saturating_sub(work.budget.remaining());
+        imports.complete = true;
+        imports.used = work.used.saturating_sub(before);
         Some((Arc::new(imports), false))
     }
 
@@ -146,13 +146,11 @@ impl Imports {
     ) -> Option<()> {
         for file in files
             .values()
-            .filter(|file| file.document.facts.language().name == "rust")
+            .filter(|file| file.language == Some(ShippedLanguage::Rust))
         {
             for imported in file.facts.rust_uses() {
-                if !work.charge() {
-                    return None;
-                }
-                if file.conditional(imported.range, work) {
+                work.charge();
+                if file.conditional(imported.range) {
                     continue;
                 }
                 if imported.glob {
@@ -184,13 +182,10 @@ impl Imports {
                 if imported.scope != scope {
                     continue;
                 }
-                let Some(binding) = file.facts.bindings().iter().find(|binding| work.charge() && matches!(binding.kind, StaticBindingKind::RustUse { path } if path == imported.range)) else { continue; };
+                let Some(binding) = file.facts.bindings().iter().find(|binding| matches!(binding.kind, StaticBindingKind::RustUse { path } if path == imported.range)) else { continue; };
                 let mut path = module.clone();
                 path.push(file.text(binding.name)?.to_owned());
                 let Some(parts) = file.use_parts(imported.range, work) else {
-                    if work.exhausted {
-                        return None;
-                    }
                     // A use path outside the resolver stays unresolved for this site.
                     continue;
                 };
@@ -255,12 +250,10 @@ impl Imports {
         let mut declarations = BTreeMap::new();
         for file in files
             .values()
-            .filter(|file| file.document.facts.language().name == "rust")
+            .filter(|file| file.language == Some(ShippedLanguage::Rust))
         {
             for (ordinal, symbol) in file.document.facts.symbols().iter().enumerate() {
-                if !work.charge() {
-                    return None;
-                }
+                work.charge();
                 let target = Target {
                     file: file.document,
                     symbol,
@@ -268,7 +261,7 @@ impl Imports {
                 // A declaration in a module only an inactive or unknown configuration
                 // admits is never an alias endpoint.
                 if RustSymbolKind::Impl.matches(symbol.kind)
-                    || file.conditional(symbol.item_range, work)
+                    || file.conditional(symbol.item_range)
                     || namespaces
                         .module_at(file.document.path.as_str(), symbol.item_range.start, work)
                         .is_none()
@@ -276,7 +269,7 @@ impl Imports {
                     continue;
                 }
                 let identity = rift_core::declaration_address(
-                    "rust",
+                    ShippedLanguage::Rust.name(),
                     file.document.placement.identity_path(),
                     &symbol.qualified_name,
                     0,
@@ -289,18 +282,16 @@ impl Imports {
         }
         for file in files
             .values()
-            .filter(|file| file.document.facts.language().name == "rust")
+            .filter(|file| file.language == Some(ShippedLanguage::Rust))
         {
             for alias in file.document.placement.aliases() {
-                if !work.charge() {
-                    return None;
-                }
+                work.charge();
                 let Some((target, ordinal)) =
                     declarations.get(&alias.target_identity).copied().flatten()
                 else {
                     continue;
                 };
-                let path = rift_protocol::identity::SymbolFqdn::parse(alias.identity.as_str())
+                let path = rift_protocol::identity::SymbolAddress::parse(alias.identity.as_str())
                     .ok()?
                     .qualified_path()
                     .clone();

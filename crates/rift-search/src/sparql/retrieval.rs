@@ -12,7 +12,6 @@ use spargebra::algebra::QueryExpression;
 use spargebra::term::{NamedNodePattern, TermPattern};
 
 use super::VOCABULARY_NAMESPACE;
-use crate::flow::FLOW_RANKED_ROWS_MAX;
 
 const SEARCH_SERVICE: &str = "urn:rift:vocabulary:search";
 const FLOWS_SERVICE: &str = "urn:rift:vocabulary:flows";
@@ -48,6 +47,8 @@ pub struct RetrievalSelection {
     pub request: SearchParams,
     /// Maximum complete flow records, when the service selects call paths.
     pub flow_limit: Option<usize>,
+    /// Displayed flow page; seed retrieval always starts at its first page.
+    pub flow_page: u64,
     scope_choice: ScopeChoice,
 }
 
@@ -92,6 +93,7 @@ pub(super) fn rewrite(
     }
     let flows = service == FLOWS_SERVICE;
     let (mut request, scope_choice) = request(inner, flows)?;
+    let flow_page = request.page;
     let flow_limit = flows
         .then(|| prepare_flow_request(&mut request))
         .transpose()?;
@@ -110,6 +112,7 @@ pub(super) fn rewrite(
         graph,
         request,
         flow_limit,
+        flow_page,
         scope_choice,
     })
 }
@@ -123,12 +126,15 @@ fn prepare_flow_request(request: &mut SearchParams) -> Result<usize, RiftError> 
         return Err(invalid("flow search requires a nonempty constant query"));
     }
     let limit = request.max_results.unwrap_or(FLOW_LIMIT_DEFAULT);
-    if !(1..=FLOW_LIMIT_MAX).contains(&limit) {
-        return Err(invalid("flow limit must be between 1 and 32"));
+    if !(1..=FLOW_LIMIT_MAX).contains(&limit) || request.page == 0 {
+        return Err(invalid(
+            "flow limit must be between 1 and 32 and page must be positive",
+        ));
     }
     request.scope = SearchScope::Local;
     request.target = SearchParamsTarget::Symbol;
-    request.max_results = Some(FLOW_RANKED_ROWS_MAX);
+    request.max_results = None;
+    request.page = 1;
     request.include = SearchInclude {
         score: true,
         ..SearchInclude::default()
@@ -166,16 +172,16 @@ fn request(
                     {
                         continue;
                     }
-                    if flows && !matches!(key, "query" | "max_results") {
+                    if flows && !matches!(key, "query" | "max_results" | "page") {
                         return Err(invalid(
-                            "flow search accepts constant query and limit inputs",
+                            "flow search accepts constant query, limit and page inputs",
                         ));
                     }
                     if flows
-                        && key == "max_results"
+                        && matches!(key, "max_results" | "page")
                         && !matches!(&triple.object, TermPattern::Literal(value) if *value.datatype() == xsd::INTEGER)
                     {
-                        return Err(invalid("flow limit must be an integer literal"));
+                        return Err(invalid("flow limit and page must be integer literals"));
                     }
                     if !required {
                         return Err(invalid(
@@ -340,13 +346,16 @@ mod tests {
     -> Result<(), rift_error::RiftError> {
         let limits = GraphLimits::default();
         let query = GraphQuery::parse(
-            "SELECT ?flow { SERVICE :flows { ?flow :query 'middleware'; :max_results 2 } }",
+            "SELECT ?flow { SERVICE :flows { ?flow :query 'middleware'; :max_results 2; :page 3 } }",
             &limits,
         )?;
         let [selection] = query.retrieval_requests() else {
             panic!("expected one flow producer");
         };
         assert_eq!(selection.flow_limit, Some(2));
+        assert_eq!(selection.flow_page, 3);
+        assert_eq!(selection.request.page, 1);
+        assert_eq!(selection.request.max_results, None);
         assert_eq!(selection.request.scope, SearchScope::Local);
         assert_eq!(selection.request.target, SearchParamsTarget::Symbol);
         assert_eq!(selection.request.query.as_deref(), Some("middleware"));
@@ -371,6 +380,8 @@ mod tests {
             "?flow :query 'a'; :max_results 33",
             "?flow :query 'a'; :max_results '5'",
             "?flow :query 'a'; :max_results ?limit",
+            "?flow :query 'a'; :page 0",
+            "?flow :query 'a'; :page '2'",
             "?flow :query ''",
             "?flow :max_results 5",
             "?flow :query 'a' OPTIONAL { ?flow :max_results 3 }",

@@ -15,10 +15,8 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         for site in file.facts.rust_field_sites() {
-            if !work.charge() {
-                return;
-            }
-            if file.conditional(site.field, work) || file.blocked(site.field.start, work) {
+            work.charge();
+            if file.conditional(site.field) || file.blocked(site.field.start) {
                 continue;
             }
             let (role, kind) = if site.literal.is_some() {
@@ -76,9 +74,8 @@ impl<'source> Namespaces<'source> {
         // A same-name declaration from a sibling block must not supply its fields.
         if owner.file.facts.static_facts().is_some_and(|facts| {
             facts.rust_local_types().iter().any(|(item, scope)| {
-                !work.charge()
-                    || (item.encloses(name)
-                        && (owner.file.path != file.document.path || !scope.contains(position)))
+                item.encloses(name)
+                    && (owner.file.path != file.document.path || !scope.contains(position))
             })
         }) {
             return None;

@@ -1,54 +1,28 @@
 use super::*;
 use rift_protocol::read::{SourceAddress, SourceUnitSpan, TextRange};
+use rift_search::sparql::GraphLimits;
+
+/// Records an inventory read already holds before the tested admission.
+const RECORDS_HELD: usize = 100;
 
 #[test]
-fn only_readiness_refusals_skip_live_inventory_validation() -> Result<(), RiftError> {
-    let analyzing = || {
-        Err(rift_error::errors::lsp::engine_analyzing()
-            .attempts(1_u64)
-            .error())
-    };
-    let successful_empty = || {
-        Ok(Some(rift_server::EngineInventory {
-            calls: Vec::new(),
-            references: Vec::new(),
-            types: Vec::new(),
-            heritage: Vec::new(),
-            warnings: Vec::new(),
-            packages: Vec::new(),
-        }))
-    };
-    let observe = |answers: Vec<_>| -> Result<_, RiftError> {
-        let mut read = InventoryRead::default();
-        let mut coverage = EngineCoverage::default();
-        for answer in answers {
-            coverage.admit(&mut read, answer)?;
-        }
-        let captured_only = coverage.finish(&mut read);
-        Ok((read, captured_only))
-    };
-    let (captured, captured_only) = observe(vec![Ok(None), analyzing(), analyzing(), Ok(None)])?;
-    assert!(captured_only);
-    assert!(captured.partial);
-    assert!(matches!(
-        captured.warnings.as_slice(),
-        [ReadWarning::EngineAnalysisUnavailable { .. }]
-    ));
-    for other in [
-        vec![],
-        vec![Ok(None), Ok(None)],
-        vec![successful_empty()],
-        vec![analyzing(), successful_empty()],
-        vec![successful_empty(), Ok(None), analyzing()],
-        vec![analyzing(), Err(coverage_failure())],
-    ] {
-        assert!(!observe(other)?.1);
-    }
-    Ok(())
+fn engine_inventory_propagates_readiness_failures() {
+    let error = EngineCoverage::default()
+        .admit(
+            &mut InventoryRead::default(),
+            Err(rift_error::errors::lsp::engine_analyzing()
+                .attempts(1_u64)
+                .error()),
+        )
+        .expect_err("engine readiness refusal");
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::lsp::engine_analyzing::SLUG
+    );
 }
 
 #[tokio::test]
-async fn a_seeded_readiness_only_walk_keeps_its_accepted_capture()
+async fn a_seeded_inventory_refuses_when_its_engine_cannot_answer()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -81,8 +55,6 @@ async fn a_seeded_readiness_only_walk_keeps_its_accepted_capture()
         .find(|hit| hit.symbol.name == "caller")
         .and_then(|hit| hit.symbol.fqdn)
         .ok_or("captured caller")?;
-    // The graph reserve consumes the whole engine admission window, independently of the
-    // test host's scheduling. Request-time publication acceptance has already run.
     let budget = Duration::from_secs(1);
     let deadline = RequestDeadline::starting(budget);
     let resolved = ResolvedWorkspace::current(published, budget);
@@ -99,43 +71,24 @@ async fn a_seeded_readiness_only_walk_keeps_its_accepted_capture()
         &limits,
     )?;
     let selected = query.adjacency_selection().ok_or("seeded calls")?;
-    let acquired = server
-        .acquire_adjacency(&resolved, &selected, limits, deadline)
-        .await?
-        .map_err(|failure| format!("{failure:?}"))?;
-    assert!(
-        acquired
-            .local_edges
-            .iter()
-            .any(|(from, kind, _)| { from == &seed && *kind == SymbolRelation::Calls })
-    );
-    assert!(acquired.warnings.iter().any(|warning| matches!(
-        warning, ReadWarning::EngineAnalysisUnavailable { detail, .. }
-            if detail.contains("readiness_timeout")
-    )));
-    assert_eq!(captures.load(Ordering::Relaxed), 0);
-
-    let query = GraphQuery::parse(
-        &format!("SELECT ?t {{ <{}> :calls/:reads ?t }}", seed.as_str()),
-        &limits,
-    )?;
-    let selected = query.adjacency_selection().ok_or("mixed local walk")?;
     let result = server
-        .acquire_adjacency(&resolved, &selected, limits, deadline)
+        .acquire_adjacency(
+            &resolved,
+            &selected,
+            deadline,
+            &rift_protocol::identity::SymbolNamespace::Local,
+        )
         .await;
-    assert_eq!(
-        result.err().as_ref().map(RiftError::slug),
-        Some(coverage_failure().slug())
-    );
-    assert_eq!(captures.load(Ordering::Relaxed), 1);
+    assert!(result.is_err(), "an engine failure refuses the inventory");
+    assert_eq!(captures.load(Ordering::Relaxed), 0);
     Ok(())
 }
 
-fn references() -> (SymbolFqdn, Vec<QueryOccurrence>) {
+fn references() -> (SymbolAddress, Vec<QueryOccurrence>) {
     let target =
-        SymbolFqdn::parse("rift://symbol/local/~/rust/test/target").expect("canonical symbol FQDN");
+        SymbolAddress::parse("rift://symbol/rust/test/target").expect("canonical symbol FQDN");
     let caller =
-        SymbolFqdn::parse("rift://symbol/local/~/rust/test/caller").expect("canonical symbol FQDN");
+        SymbolAddress::parse("rift://symbol/rust/test/caller").expect("canonical symbol FQDN");
     let occurrences = [10, 30]
         .into_iter()
         .map(|start| QueryOccurrence {
@@ -161,35 +114,45 @@ fn references() -> (SymbolFqdn, Vec<QueryOccurrence>) {
 fn reference_pairs_charge_each_caller_once() {
     let (target, occurrences) = references();
     let mut read = InventoryRead {
-        records: GraphLimits::default().triples_max() - 1,
+        records: RECORDS_HELD - 1,
         ..InventoryRead::default()
     };
-    read.admit_references(&target, occurrences)
-        .expect("two occurrences of one pair fit one remaining record");
-    assert_eq!(read.local_edges.len(), 1);
+    read.admit_references(&target, occurrences);
+    assert_eq!(
+        read.outgoing_references
+            .values()
+            .map(Vec::len)
+            .sum::<usize>(),
+        read.local.len()
+    );
     assert_eq!(read.local.len(), 1);
-    assert_eq!(read.records, GraphLimits::default().triples_max());
+    assert_eq!(read.records, RECORDS_HELD);
 }
 
 #[test]
 fn occurrence_reads_keep_each_reference_range() {
     let (target, occurrences) = references();
     let mut read = InventoryRead::default();
-    read.admit_occurrences(&target, occurrences)
-        .expect("physical references");
+    read.admit_occurrences(&target, occurrences);
     let starts: Vec<_> = read
         .local
         .iter()
         .map(|occurrence| occurrence.source.range.start)
         .collect();
     assert_eq!(starts, vec![10, 30]);
-    assert_eq!(read.local_edges.len(), 1);
+    assert_eq!(
+        read.outgoing_references
+            .values()
+            .map(Vec::len)
+            .sum::<usize>(),
+        read.local.len()
+    );
     assert_eq!(read.records, 2);
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn package_calls_spend_inventory_records_before_naming()
+async fn package_calls_keep_all_records_before_naming()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use crate::server::candidates::graph_query::tests::dependency_inventory::recorded_rust_workspace;
     let directory = tempfile::tempdir()?;
@@ -205,7 +168,7 @@ async fn package_calls_spend_inventory_records_before_naming()
     let engines = server.engine_pool_for(&resolved.published).await;
     let reads = &resolved.published.reads;
     let roots = rift_server::CalleeRoots::read(reads, &engines);
-    let seed = SymbolFqdn::parse("rift://symbol/local/~/rust/fixture#encode")?;
+    let seed = SymbolAddress::parse("rift://symbol/rust/fixture#encode")?;
     let mut calls = Box::pin(rift_server::graph_calls(
         reads,
         &engines,
@@ -219,19 +182,18 @@ async fn package_calls_spend_inventory_records_before_naming()
     assert_eq!(calls.packages[0].1.len(), 1);
     calls.local.clear();
     calls.edges.clear();
-    let maximum = GraphLimits::default().triples_max();
     let mut read = InventoryRead {
-        records: maximum - 2,
+        records: RECORDS_HELD - 2,
         ..Default::default()
     };
-    read.admit_calls(&seed, calls.clone(), true)?;
-    assert_eq!(read.records, maximum);
-    assert!(read.admit_calls(&seed, calls.clone(), false).is_err());
-    assert_eq!(read.records, maximum);
+    read.admit_calls(&seed, calls.clone(), true);
+    assert_eq!(read.records, RECORDS_HELD);
+    read.admit_calls(&seed, calls.clone(), false);
+    assert_eq!(read.records, RECORDS_HELD + 2);
     let (callee, occurrences) = calls.packages.pop().ok_or("package target")?;
     calls.name_package_call(
         &callee,
-        SymbolFqdn::parse("rift://symbol/cargo/serde_json/~/rust/serde_json/ser#to_string")?,
+        SymbolAddress::parse("rift://symbol/rust/serde_json/ser#to_string")?,
         occurrences,
         (None, None),
     );
@@ -245,7 +207,7 @@ async fn package_calls_spend_inventory_records_before_naming()
 }
 
 #[test]
-fn repeated_reference_provider_records_cannot_exceed_the_inventory_bound() {
+fn repeated_reference_provider_records_survive_inventory_collection() {
     use rift_protocol::index::StoredEdge;
     use rift_protocol::read::{EdgeDerivation, EdgeProvider, ExactKind, Extensions};
     let (target, occurrences) = references();
@@ -267,7 +229,7 @@ fn repeated_reference_provider_records_cannot_exceed_the_inventory_bound() {
         })
         .collect();
     let mut read = InventoryRead {
-        records: GraphLimits::default().triples_max() - 1,
+        records: RECORDS_HELD - 1,
         ..InventoryRead::default()
     };
     let answer = rift_server::EngineInventory {
@@ -286,13 +248,54 @@ fn repeated_reference_provider_records_cannot_exceed_the_inventory_bound() {
         warnings: Vec::new(),
         packages: Vec::new(),
     };
-    let result = EngineCoverage::default().admit(&mut read, Ok(Some(answer)));
+    EngineCoverage::default()
+        .admit(&mut read, Ok(Some(answer)))
+        .expect("every provider record");
+    assert_eq!(read.edge_facts.len(), 2);
+    assert_eq!(read.local.len(), 1);
+    assert_eq!(read.records, RECORDS_HELD + 2);
+}
+
+#[test]
+fn incomplete_engine_answers_keep_their_facts_and_report_missing_kinds() {
+    let (target, occurrences) = references();
+    let mut read = InventoryRead::default();
+    let mut coverage = EngineCoverage::default();
+    coverage
+        .admit(
+            &mut read,
+            Ok(Some(rift_server::EngineInventory {
+                calls: vec![(
+                    target.clone(),
+                    rift_server::GraphCalls {
+                        local: vec![(target.clone(), vec![occurrences[0].source.clone()])],
+                        complete: false,
+                        ..Default::default()
+                    },
+                )],
+                references: vec![(
+                    target.clone(),
+                    rift_server::GraphReferences {
+                        occurrences,
+                        edges: Vec::new(),
+                        complete: false,
+                        edge_warnings: Vec::new(),
+                    },
+                )],
+                types: Vec::new(),
+                heritage: Vec::new(),
+                warnings: Vec::new(),
+                packages: Vec::new(),
+            })),
+        )
+        .expect("engine facts");
+    coverage.finish(&mut read);
+    read.report_missing();
+    assert_eq!(read.calls[&target].local.len(), 1);
+    assert_eq!(read.local.len(), 1);
+    assert!(read.partial);
     assert!(
-        result.is_err(),
-        "two retained provider records cannot fit one remaining record"
-    );
-    assert!(
-        read.edge_facts.is_empty(),
-        "reject before retaining the over-budget records"
+        matches!(read.warnings.as_slice(), [ReadWarning::EdgeCoverageMissing { kinds, .. }]
+        if kinds == &[EdgeKind::Calls, EdgeKind::References])
     );
 }

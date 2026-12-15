@@ -3,6 +3,12 @@
 mod adapter;
 mod assembly;
 mod fact;
+mod occurrence;
+pub mod traversal;
+pub use occurrence::{
+    CandidateOccurrences, OccurrencePublication, OccurrenceRead, OccurrenceSelection,
+    PortableOccurrence, release_candidate,
+};
 
 pub use adapter::{
     AdapterError, AdapterPublication, AdapterViolation, ProviderInputMode, PublicationCoverage,
@@ -24,7 +30,7 @@ pub use composition::{
 };
 pub use normalization::{
     AssociationCandidate, AssociationState, NormalizedEdge, NormalizedGraph, NormalizedReference,
-    NormalizedSyntaxUnit, NormalizedTarget, Normalizer, Scope, SyntaxUnitReceipt,
+    NormalizedSyntaxUnit, NormalizedTarget, Normalizer, Scope, SyntaxUnitKey, SyntaxUnitReceipt,
     VerifiedSyntaxUnit,
 };
 pub use publication::{

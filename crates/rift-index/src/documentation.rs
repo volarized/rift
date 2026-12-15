@@ -21,7 +21,7 @@ use rift_protocol::documentation::{
     DocumentationSourceIdentity, DocumentationWarningKind,
 };
 use rift_protocol::read::{
-    Language, ProjectPath, SourceKind, SourceLocationKind, SymbolFqdn, SymbolOrigin, TextRange,
+    Language, ProjectPath, SourceKind, SourceLocationKind, SymbolAddress, SymbolOrigin, TextRange,
 };
 use rift_ranking::{
     DocumentFields, DocumentKind, IDENTIFIER_TERMS_BYTES_MAX, IndexDocument,
@@ -103,7 +103,7 @@ struct FileDeclarations {
     source: Arc<DocumentationContentIdentity>,
     rows: Vec<Option<Arc<ReadableIdentity>>>,
     count: usize,
-    examples: Vec<rift_protocol::identity::SymbolFqdn>,
+    examples: Vec<rift_protocol::identity::SymbolAddress>,
     attaches: bool,
     attachment_candidate_rows: usize,
 }
@@ -196,7 +196,7 @@ pub(crate) fn declarations<'source>(
     previous: Option<&DeclarationFiles>,
 ) -> (
     AcceptedDeclarations<'source>,
-    Vec<rift_protocol::identity::SymbolFqdn>,
+    Vec<rift_protocol::identity::SymbolAddress>,
 ) {
     let mut count = 0usize;
     let mut examples = Vec::new();
@@ -363,7 +363,7 @@ fn physical_symbol(symbol: &rift_syntax::SyntaxSymbol) -> PhysicalDeclaration<'_
 /// One record's established identity, parsed once for every declaration the record holds.
 #[derive(Debug)]
 struct ReadableIdentity {
-    canonical: rift_protocol::identity::SymbolFqdn,
+    canonical: rift_protocol::identity::SymbolAddress,
     symbol: Arc<DocumentationSymbol>,
     language: Arc<Language>,
     /// Whether the identity's owner is the workspace owner.
@@ -377,8 +377,23 @@ impl ReadableIdentity {
         owner: &rift_protocol::identity::SymbolNamespace,
     ) -> Option<Self> {
         let canonical = semantics.readable_identity_at(position)?;
+        let mut owners =
+            semantics
+                .graph()
+                .record_member_facts(position)
+                .filter_map(|(binding, _)| {
+                    binding.map(|binding| match binding.unit().source_owner() {
+                        Some(owner) => owner.clone(),
+                        None => owner.address_namespace(),
+                    })
+                });
+        let identity_owner = owners.next()?;
+        if owners.any(|other| other != identity_owner) {
+            return None;
+        }
         let symbol = DocumentationSymbol::new(
-            SymbolFqdn::parse(canonical.as_str()).expect("canonical symbol FQDN"),
+            SymbolAddress::parse(canonical.as_str()).expect("canonical symbol address"),
+            identity_owner,
         );
         let (identity_owner, language) = symbol.scope();
         Some(Self {
@@ -1101,12 +1116,15 @@ impl<'source> DeclarationFacts<'source> {
     fn new(
         file: &'source IndexedFile,
         symbol: &'source rift_syntax::SyntaxSymbol,
-        identity: SymbolFqdn,
+        identity: SymbolAddress,
     ) -> Self {
         Self::from_source(
             file.path(),
             symbol,
-            Arc::new(DocumentationSymbol::new(identity)),
+            Arc::new(DocumentationSymbol::new(
+                identity,
+                rift_protocol::identity::SymbolNamespace::Local,
+            )),
             Arc::new(project_namespace(file.path(), None)),
             Arc::new(file.syntax().language().clone()),
         )
@@ -1740,9 +1758,8 @@ mod tests {
     fn documentation_symbol(
         language: &rift_protocol::read::Language,
         name: &str,
-    ) -> rift_protocol::read::SymbolFqdn {
-        rift_protocol::identity::SymbolFqdn::new(
-            rift_protocol::identity::SymbolNamespace::Local,
+    ) -> rift_protocol::read::SymbolAddress {
+        rift_protocol::identity::SymbolAddress::new(
             language,
             &rift_protocol::identity::SymbolPath::from_module(vec![name.to_owned()]),
         )
@@ -1834,7 +1851,7 @@ mod tests {
         ));
 
         assert!(
-            serde_json::from_value::<rift_protocol::read::SymbolFqdn>(serde_json::json!(
+            serde_json::from_value::<rift_protocol::read::SymbolAddress>(serde_json::json!(
                 "other-symbol"
             ))
             .is_err(),

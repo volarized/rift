@@ -78,7 +78,7 @@ mod tests {
 
     fn runtime_hit() -> Value {
         json!({"hit": {"target": "symbol", "symbol": {
-            "fqdn": "rift://symbol/stdlib/node/~/javascript/fs/readFile",
+            "fqdn": "rift://symbol/javascript/fs/readFile",
             "language": "javascript", "name": "readFile", "kind": "function",
             "origin": {"location": "stdlib", "source_kind": "authored",
                 "runtime": {"runtime": "node", "version": "26.11.1"}}
@@ -105,7 +105,7 @@ mod tests {
         assert!(symbol.origin.package.is_none());
         assert_eq!(
             symbol.fqdn.expect("canonical identity").as_str().to_owned(),
-            "rift://symbol/stdlib/node/~/javascript/fs/readFile"
+            "rift://symbol/javascript/fs/readFile"
         );
     }
 
@@ -116,8 +116,8 @@ mod tests {
         value["traversal_path"] = json!([{
             "direction": "out",
             "edge": {
-                "from": "rift://symbol/stdlib/node/~/javascript/fs/open",
-                "to": "rift://symbol/stdlib/node/~/javascript/fs/readFile",
+                "from": "rift://symbol/javascript/fs/open",
+                "to": "rift://symbol/javascript/fs/readFile",
                 "kind": "call", "kinds": ["calls"], "providers": ["static"], "derivation": "resolution"
             }
         }]);
@@ -160,7 +160,7 @@ mod tests {
     fn lexical_branches_preserve_ranking_fields() {
         let value = json!({
             "package": {"manager": "cargo", "registry": "crates.io", "name": "demo", "version": "1.0.0"},
-            "symbol": {"fqdn": "rift://symbol/local/~/rust/demo/parse", "language": "rust",
+            "symbol": {"fqdn": "rift://symbol/rust/demo/parse", "language": "rust",
                 "name": "parse", "kind": "function"},
             "unit": "rift://source?namespace=cargo&package=demo&path=src/lib.rs",
             "range": {"start": 0, "end": 4}, "line": 1,

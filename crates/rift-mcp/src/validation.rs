@@ -393,8 +393,18 @@ impl PublishedWorkspace {
 
     /// This publication over the same index with `context` as its known dependency
     /// context: the same epoch, files, configuration and map, and no row built again.
+    ///
+    /// Engine occurrence answers stay while no resolver input changed identity, including a
+    /// lookup that found no file; any other change resolves them again on their next read.
     fn with_dependency_context(&self, context: Arc<DependencyContext>) -> Self {
         let mut twin = self.under(self.configuration.clone(), self.epoch);
+        if self
+            .reads
+            .dependency_context()
+            .invalidates_occurrence(&context, None)
+        {
+            twin.engine_inventory = Arc::default();
+        }
         twin.reads = Arc::new(self.reads.with_dependency_context(context));
         // The map lists the context's packages, so a map built before the context was
         // known is not shared. The startup capture still waits for its first request.
@@ -1042,14 +1052,12 @@ impl ConfigurationState {
         let workspace_bytes_max =
             usize::try_from(source.workspace_size.bytes()).unwrap_or(usize::MAX);
         let declarations_max = usize::try_from(source.declarations).unwrap_or(usize::MAX);
-        let edges_max = usize::try_from(source.edges).unwrap_or(usize::MAX);
         let directory_depth_max = usize::try_from(source.directory_depth).unwrap_or(usize::MAX);
         let results_max =
             usize::try_from(self.search_configuration().results).unwrap_or(usize::MAX);
         let syntax = self.syntax_configuration();
         let large_files = self.text_inclusion().large_files();
         base.with_workspace_bounds(files_max, workspace_bytes_max, declarations_max)
-            .and_then(|limits| limits.with_edges(edges_max))
             .and_then(|limits| limits.with_read_bounds(directory_depth_max, results_max))
             .and_then(|limits| {
                 limits.with_symbol_alternatives_configuration(&self.search_configuration())
@@ -12202,6 +12210,54 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A context read again under unchanged resolver input identities keeps the engine
+    /// answers; a lockfile an earlier lookup found absent drops them.
+    #[tokio::test]
+    async fn the_context_twin_keeps_engine_answers_until_a_resolver_input_changes() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\n\n[dependencies]\nserde = \"1\"\n",
+        )?;
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "pub fn beacon() {}\n")?;
+        let (context, _invalidations) = initial_preparation_context(root)?;
+        pending_complete_publication(&context).await?;
+        let known = known_context_publication(&context).await?;
+        let read = || -> TestResult<Arc<rift_dependency::DependencyContext>> {
+            let policy = known.source_policy.as_deref().ok_or("a source policy")?;
+            let dependencies = known.configuration.dependencies_configuration();
+            Ok(Arc::new((context.context_reader)(
+                &context.root,
+                policy,
+                &dependencies,
+                &|| false,
+            )?))
+        };
+        let unchanged = read()?;
+        assert!(unchanged.resolver_inputs().is_some());
+        let twin = known.with_dependency_context(unchanged);
+        assert!(Arc::ptr_eq(&twin.engine_inventory, &known.engine_inventory));
+
+        fs::write(
+            root.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"beacon\"\nversion = \"1.0.0\"\n",
+        )?;
+        let twin = known.with_dependency_context(read()?);
+        assert!(!Arc::ptr_eq(
+            &twin.engine_inventory,
+            &known.engine_inventory
+        ));
+        // Occurrence reads capture the new resolver observations, so a publication accepted
+        // under the previous context no longer matches.
+        let before = known.reads.local_context()?;
+        let after = twin.reads.local_context()?;
+        assert!(before.inputs().inputs().next().is_some());
+        assert_ne!(before.inputs(), after.inputs());
+        Ok(())
+    }
+
     fn complete_initial_batch(
         context: &super::IndexSupervisorContext,
         initial: super::InitialWorkspacePreparation,
@@ -15063,14 +15119,7 @@ pub(crate) mod tests {
             symbol_reads.insert(name.clone(), pages);
         }
 
-        let store = reads.edges();
-        if !store.is_complete() || store.dropped_edges() != 0 {
-            return Err(format!(
-                "edge store is incomplete: dropped_edges={}",
-                store.dropped_edges()
-            )
-            .into());
-        }
+        let store = reads.edges()?;
         let mut edges = BTreeSet::new();
         for edge in store.edges() {
             if !ids.contains(edge.from()) || !ids.contains(edge.to()) {

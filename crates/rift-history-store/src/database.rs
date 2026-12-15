@@ -1012,7 +1012,7 @@ impl StoreReads {
     pub fn contribution_changes_for(
         &self,
         commit: &StoredCommit,
-        owner: &rift_protocol::identity::SymbolFqdn,
+        owner: &rift_protocol::identity::SymbolAddress,
         path: &str,
     ) -> Result<Vec<crate::ContributionRecord>, RiftError> {
         self.read_contribution_records(
@@ -1028,7 +1028,7 @@ impl StoreReads {
     pub fn changed_owners(
         &self,
         commit: &StoredCommit,
-    ) -> Result<Vec<rift_protocol::identity::SymbolFqdn>, RiftError> {
+    ) -> Result<Vec<rift_protocol::identity::SymbolAddress>, RiftError> {
         let owners: Vec<String> = timed(QUERY_OPERATION, || {
             self.scope.prepare(&self.connection,
                 "SELECT DISTINCT owner FROM @contribution_changes WHERE commit_row=?1 AND owner IS NOT NULL ORDER BY owner")
@@ -1039,7 +1039,7 @@ impl StoreReads {
         })?;
         owners
             .into_iter()
-            .map(|owner| rift_protocol::identity::SymbolFqdn::parse(&owner))
+            .map(|owner| rift_protocol::identity::SymbolAddress::parse(&owner))
             .collect()
     }
 

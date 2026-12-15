@@ -2,8 +2,9 @@
 
 use super::*;
 use rift_provider::NormalizedTarget;
+use rift_syntax::ShippedLanguage;
 
-const ROOT: &str = "rift://symbol/cargo/beacon/~/rust/beacon";
+const ROOT: &str = "rift://symbol/rust/beacon";
 const LIB: &str = "use std::fmt;\npub struct Version { pub major: u64 }\npub trait Parse { fn parse(text: &str) -> Self; }\npub fn leaf() {}\nmod display;\nmod parse;\nmod jobs;\n";
 const DISPLAY: &str = "use crate::Version;\nuse core::fmt;\nimpl fmt::Display for Version { fn fmt(&self, _f: &mut fmt::Formatter) -> fmt::Result { self.helper(); Ok(()) } }\n";
 const PARSE: &str = "use crate::{Parse, Version as Parsed};\nimpl Parse for Parsed { fn parse(_text: &str) -> Self { Parsed { major: 1 } } }\n";
@@ -65,7 +66,7 @@ fn assert_structural_implementation(parameters: &str, self_type: &str) {
         assert!(
             publication.declarations.iter().any(|declaration| {
                 declaration.syntax_element_kind.as_deref() == Some(kind)
-                    && SymbolFqdn::parse(declaration.symbol.as_str())
+                    && SymbolAddress::parse(declaration.symbol.as_str())
                         .expect("published identity")
                         .path()
                         .declarations()
@@ -80,7 +81,7 @@ fn assert_structural_implementation(parameters: &str, self_type: &str) {
             .declarations
             .iter()
             .find(|declaration| {
-                SymbolFqdn::parse(declaration.symbol.as_str())
+                SymbolAddress::parse(declaration.symbol.as_str())
                     .expect("published identity")
                     .path()
                     .declarations()
@@ -101,7 +102,7 @@ fn assert_structural_implementation(parameters: &str, self_type: &str) {
     let coverage = publication
         .coverage
         .iter()
-        .find(|coverage| coverage.language.name == "rust")
+        .find(|coverage| ShippedLanguage::of(&coverage.language) == Some(ShippedLanguage::Rust))
         .expect("Rust coverage");
     assert!(
         coverage.identity_complete,
@@ -128,7 +129,7 @@ fn implementations_are_contributions_of_the_imported_type() {
         .objects
         .iter()
         .filter_map(|object| object.fqdn.as_ref())
-        .map(rift_protocol::read::SymbolFqdn::as_str)
+        .map(rift_protocol::read::SymbolAddress::as_str)
         .chain(
             publication
                 .edges
@@ -433,7 +434,7 @@ fn assert_defined(modules: &[(&str, &str)], defined: &Defined<'_>) {
             object.kind.0.as_str(),
             object.name.as_str(),
             object.visibility.as_deref(),
-            object.container.as_ref().map(SymbolFqdn::as_str),
+            object.container.as_ref().map(SymbolAddress::as_str),
         ),
         (
             defined.kind,
@@ -592,7 +593,7 @@ pub fn read(left: Slot<u8>, right: Slot<u16>) { left.written(); right.written();
         .objects
         .iter()
         .filter_map(|object| object.fqdn.as_ref())
-        .map(SymbolFqdn::as_str)
+        .map(SymbolAddress::as_str)
         .chain(
             publication
                 .declarations

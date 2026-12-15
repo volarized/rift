@@ -423,7 +423,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.core.source_unit_id_invalid_key",
                 "rift.core.source_unit_id_invalid_resolver",
                 "rift.core.source_unit_id_non_canonical",
-                "rift.core.source_unit_id_too_long",
                 "rift.lsp.engine_refused_terminal",
                 "rift.mcp.arguments_not_object",
                 "rift.mcp.parameter_invalid",
@@ -494,7 +493,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Code::LimitExceeded,
             Retry::OperatorAction,
             &[
-                "rift.search.graph_dataset_limit",
                 "rift.server.read_symbol_alternatives_unavailable",
                 "rift.tracing.log_subscription_limit",
             ],

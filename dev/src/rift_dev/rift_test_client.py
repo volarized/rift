@@ -20,7 +20,6 @@ import threading
 import time
 import tomllib
 import traceback
-import unicodedata
 import xml.etree.ElementTree as ET
 from collections.abc import (
     AsyncGenerator,
@@ -36,7 +35,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import BinaryIO, NamedTuple, Self, TextIO, cast
-from urllib.parse import parse_qsl, quote, unquote, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import psutil
 from jsonschema import Draft202012Validator
@@ -117,57 +116,13 @@ def only_symbol(answer: JsonObject) -> JsonObject:
 
 
 def symbol_address(identity: str) -> str:
-    """Project a discovered local owner using the analyzer's language address rules.
-
-    >>> symbol_address("rift://symbol/local/~/rust/demo#load")
-    'rift://symbol/rust/demo#load'
-    >>> symbol_address("rift://symbol/local/~/typescript/@file/src/Button.d.ts#Button")
-    'rift://symbol/typescript/src/Button#Button'
-    """
+    """Retain the public address returned by discovery."""
     address = urlsplit(identity)
     require(
-        address.scheme == "rift" and address.netloc == "symbol", "symbol owner required"
+        address.scheme == "rift" and address.netloc == "symbol",
+        "symbol address required",
     )
-    owner, logical = address.path.lstrip("/").split("/~/", 1)
-    require(owner.startswith("local"), "local symbol owner required")
-    language, _, module = logical.partition("/")
-    language = language.split(":", 1)[0]
-    if module.startswith("@file/"):
-        require(language in ("javascript", "typescript"), "file symbol language")
-        module = module.removeprefix("@file/")
-        extensions = (
-            ".d.mts",
-            ".d.cts",
-            ".d.ts",
-            ".mts",
-            ".cts",
-            ".tsx",
-            ".ts",
-            ".jsx",
-            ".mjs",
-            ".cjs",
-            ".js",
-        )
-        extension = next(
-            (suffix for suffix in extensions if module.endswith(suffix)), None
-        )
-        if extension is None:
-            raise AssertionError("file symbol extension")
-        module = module[: -len(extension)]
-    fragment = address.fragment
-    if language == "python":
-        fragment = "/".join(
-            quote(
-                unicodedata.normalize("NFKC", unquote(part)), safe="!$&'()*+,;=:@-._~"
-            )
-            for part in fragment.split("/")
-        )
-    return (
-        "rift://symbol/"
-        + language
-        + ("/" + module if module else "")
-        + ("#" + fragment if "#" in identity else "")
-    )
+    return identity
 
 
 def candidate_sources(answer: JsonObject, address: str) -> list[JsonObject]:
@@ -246,6 +201,7 @@ def git_directories(root: Path) -> tuple[Path, Path] | None:
         git = (root / line.removeprefix("gitdir: ")).resolve(strict=True)
     elif not git.is_dir():
         return None
+    git = git.resolve(strict=True)
     pointer = git / "commondir"
     common = (
         (git / pointer.read_text(encoding="utf-8").strip()).resolve(strict=True)

@@ -7,9 +7,9 @@ use rift_protocol::read::CommitAuthor;
 #[serde(deny_unknown_fields)]
 pub struct ContributionRecord {
     /// Canonical owner before the comparison.
-    pub before: Option<rift_protocol::identity::SymbolFqdn>,
+    pub before: Option<rift_protocol::identity::SymbolAddress>,
     /// Canonical owner after the comparison.
-    pub after: Option<rift_protocol::identity::SymbolFqdn>,
+    pub after: Option<rift_protocol::identity::SymbolAddress>,
     /// The shared comparison, including exact Source identities and bindings.
     pub change: rift_protocol::change::ContributionChange,
 }

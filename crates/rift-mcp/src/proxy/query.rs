@@ -1,14 +1,13 @@
 //! Routes graph queries and combines the existing project retrieval producers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use rift_error::{RiftError, errors};
 use rift_protocol::context::PublicationAgreement;
-use rift_protocol::identity::SymbolFqdn;
-use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
+use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult};
 use rift_protocol::read::{
     ReadWarning, SearchParams, SearchParamsTarget, SearchResult, SearchScope,
 };
@@ -22,9 +21,7 @@ use rmcp::model::{CallToolRequestParams, CallToolResponse};
 
 use super::{RiftProxy, identity};
 use crate::output::{QueryDisplay, QueryOutput};
-use crate::server::candidates::{
-    QueryPageOptions, bound_combined_rows, collect_retrieval, query_page,
-};
+use crate::server::candidates::{QueryPageOptions, collect_retrieval, query_page};
 use crate::validation::ConfigurationState;
 
 const QUERY_WORKERS: usize = 2;
@@ -157,6 +154,7 @@ impl RiftProxy {
             parameters.max_results,
             rift_protocol::query::QUERY_MAX_RESULTS,
         )?;
+        let context = parameters.context.clone();
         let limits = GraphLimits::default();
         let deadline = tokio::time::Instant::now() + self.forward_budget;
         let root = Arc::clone(&self.root);
@@ -170,7 +168,9 @@ impl RiftProxy {
         let Ok(query) = parsed else {
             return self.forward_read(request.clone()).await;
         };
-        let mut response = self.query_plan(request, query, limits, deadline).await?;
+        let mut response = self
+            .query_plan(request, query, limits, deadline, &context)
+            .await?;
         if let Ok(CallToolResponse::Complete(result)) = &mut response {
             QueryOutput::take_display(&mut result.meta);
         }
@@ -183,13 +183,15 @@ impl RiftProxy {
         query: GraphQuery,
         limits: GraphLimits,
         deadline: tokio::time::Instant,
+        context: &rift_protocol::identity::SymbolNamespace,
     ) -> Result<Response, RiftError> {
-        if let Some((backend, statement)) = dispatched_project_query(&query)? {
+        if let Some(backend) = identity::backend_key(context) {
             let mut dispatched = request.clone();
-            dispatched
-                .arguments
-                .get_or_insert_default()
-                .insert("query".to_owned(), statement.into());
+            dispatched.arguments.get_or_insert_default().insert(
+                "context".into(),
+                serde_json::to_value(rift_protocol::identity::SymbolNamespace::<String>::Local)
+                    .map_err(|_| query_failure("invalid source context"))?,
+            );
             return self.forward_query_to(&backend, dispatched).await;
         }
         let mut combined = false;
@@ -229,16 +231,7 @@ impl RiftProxy {
         if result.is_error == Some(true) {
             return Ok(response);
         }
-        let mut answer: QueryReadResult = decode(result)?;
-        match &mut answer {
-            QueryReadResult::Results(result) => {
-                qualify_answer(&mut result.answer, backend)?;
-                identity::qualify_warnings(&mut result.warnings, backend)?;
-            }
-            QueryReadResult::Unavailable(SearchUnavailable::Unavailable { warnings, .. }) => {
-                identity::qualify_warnings(warnings, backend)?;
-            }
-        }
+        let answer: QueryReadResult = decode(result)?;
         let mut meta = result.meta.clone();
         let display = QueryOutput::take_display(&mut meta);
         let mut qualified = render(QueryOutput::new(answer, display));
@@ -271,7 +264,7 @@ impl RiftProxy {
                     .await;
             }
         }
-        let selected = match self.collect_producers(&query, limits).await? {
+        let selected = match self.collect_producers(&query).await? {
             Ok(selected) => selected,
             Err(response) => return Ok(*response),
         };
@@ -290,6 +283,7 @@ impl RiftProxy {
                 let configuration = ConfigurationState::accept(&root)
                     .search_configuration()
                     .query;
+                let limits = limits.with_resolutions_max(configuration.resolutions);
                 let mut dataset = GraphDataset::builder(limits);
                 let mut warnings = Vec::new();
                 for (service, result) in query.retrieval_requests().iter().zip(&selected) {
@@ -301,7 +295,13 @@ impl RiftProxy {
                     }
                 }
                 let dataset = dataset.build();
-                let mut answer: QueryAnswer = dataset.evaluate(&query, &cancellation)?.into();
+                let mut answer: QueryAnswer = match dataset.evaluate(&query, &cancellation)? {
+                    Ok(answer) => answer.into(),
+                    Err(reason) => {
+                        let limits = RetainedViewLimits::from(&configuration);
+                        return Ok((unavailable(reason).into(), None, limits));
+                    }
+                };
                 dataset.annotate_providers(&mut answer)?;
                 let view = proxy_view(selected.iter().filter_map(|result| result.view.as_ref()))?;
                 if cancellation.is_cancelled() {
@@ -350,22 +350,20 @@ impl RiftProxy {
     async fn collect_producers(
         &self,
         query: &GraphQuery,
-        limits: GraphLimits,
     ) -> Result<Result<Vec<Box<SearchResult>>, Box<Response>>, RiftError> {
         let mut selected = Vec::new();
         let mut publication = PublicationAgreement::default();
-        let mut bytes_left = limits.literal_bytes_max();
         for service in query.retrieval_requests() {
             let request = &service.request;
             let producer = if request.pattern.is_some() && request.scope == SearchScope::All {
-                self.combined_pattern(request, limits).await
+                self.combined_pattern(request).await
             } else {
-                collect_retrieval(request.clone(), limits, ProducerFailure::from, |request| {
+                collect_retrieval(request.clone(), ProducerFailure::from, |request| {
                     self.query_producer(request)
                 })
                 .await
             };
-            let (mut result, observed) = match producer {
+            let (result, observed) = match producer {
                 Ok(Ok(result)) => result,
                 Ok(Err(reason)) => {
                     return Ok(Err(Box::new(render(QueryReadResult::Unavailable(reason)))));
@@ -376,12 +374,6 @@ impl RiftProxy {
             if let Err(reason) = publication.join(&observed) {
                 return Ok(Err(Box::new(render(unavailable(reason.reason())))));
             }
-            // Each service's rows are already within the solution bound; the services
-            // together share the byte bound, and a cut keeps the rows that fit.
-            bound_combined_rows(&mut result, 0, bytes_left, limits, request)?;
-            let bytes = super::encode_bounded(&result, bytes_left)
-                .map_err(|_| query_failure("combined retrieval exceeds its byte bound"))?;
-            bytes_left -= bytes.len();
             selected.push(result);
         }
         Ok(Ok(selected))
@@ -427,7 +419,6 @@ impl RiftProxy {
     async fn combined_pattern(
         &self,
         request: &SearchParams,
-        limits: GraphLimits,
     ) -> Result<Result<(Box<SearchResult>, PublicationAgreement), SearchUnavailable>, ProducerFailure>
     {
         if request.view.is_some() {
@@ -438,7 +429,6 @@ impl RiftProxy {
         let mut warnings = Vec::new();
         let mut views = Vec::new();
         let mut revisions = Vec::new();
-        let mut bytes_left = limits.literal_bytes_max();
         for (name, backend) in self.candidate_backends(request)? {
             let mut dispatched = request.clone();
             dispatched.max_results = None;
@@ -447,8 +437,8 @@ impl RiftProxy {
                 dispatched.scope = SearchScope::Local;
                 dispatched.packages.clear();
             }
-            let collected = collect_retrieval(dispatched, limits, ProducerFailure::from, |page| {
-                backend.direct_producer(page, name)
+            let collected = collect_retrieval(dispatched, ProducerFailure::from, |page| {
+                backend.direct_producer(page)
             })
             .await?;
             let (mut result, observed) = match collected {
@@ -458,11 +448,6 @@ impl RiftProxy {
             if let Err(reason) = publication.join(&observed) {
                 return Ok(Err(unavailable_read(reason.reason())));
             }
-            let stopped =
-                bound_combined_rows(&mut result, results.len(), bytes_left, limits, request)?;
-            let bytes = super::encode_bounded(&result, bytes_left)
-                .map_err(|_| query_failure("combined patterns exceed their byte bound"))?;
-            bytes_left -= bytes.len();
             results.append(&mut result.results);
             for warning in result.warnings {
                 if !warnings.contains(&warning) {
@@ -471,9 +456,6 @@ impl RiftProxy {
             }
             views.extend(result.view);
             revisions.push(result.revision);
-            if stopped {
-                break;
-            }
         }
         crate::global::order_search_hits(&mut results, request.order);
         let limit = if request.max_results.is_some() || request.page != 1 {
@@ -510,52 +492,25 @@ impl RiftProxy {
         } else {
             let selected = self.candidate_backends(&request)?;
             let [(name, backend)] = selected.as_slice() else {
-                return self.direct_producer(request, "local").await;
+                return self.direct_producer(request).await;
             };
             let mut dispatched = request;
             if *name != "local" {
                 dispatched.scope = SearchScope::Local;
             }
-            return backend.direct_producer(dispatched, name).await;
+            return backend.direct_producer(dispatched).await;
         };
         producer_result(response)
     }
     async fn direct_producer(
         &self,
         request: SearchParams,
-        name: &str,
     ) -> Result<(SearchReadResult, PublicationAgreement), ProducerFailure> {
         let response = self
             .forward_read(producer_request("search_retrieval", &request)?)
             .await?;
-        let (mut result, publication) = producer_result(response)?;
-        identity::qualify_search(&mut result, name)?;
-        Ok((result, publication))
+        producer_result(response)
     }
-}
-
-fn dispatched_project_query(query: &GraphQuery) -> Result<Option<(String, String)>, RiftError> {
-    use rift_search::sparql::SymbolSelection;
-
-    let syntax = query
-        .syntax_element_selection()
-        .map(|selection| selection.symbols);
-    let seed = match syntax {
-        Some(SymbolSelection::Identified(id)) => SymbolFqdn::parse(id)?,
-        _ => match query.adjacency_selection() {
-            Some(selected) => selected.seed,
-            None => return Ok(None),
-        },
-    };
-    let Some(backend) = identity::backend_key(&seed.namespace()) else {
-        return Ok(None);
-    };
-    let local = identity::dispatch_id(&seed, &backend)?;
-    let statement = match syntax {
-        Some(SymbolSelection::Identified(_)) => query.dispatched_syntax(&local)?,
-        _ => query.dispatched_adjacency(&local)?,
-    };
-    Ok(Some((backend, statement)))
 }
 
 /// Parses one statement and selects the workspace's `[search] default_scope` for every
@@ -700,48 +655,6 @@ fn proxy_view<'a>(
         id,
         expires_at: expires.to_string(),
     })
-}
-
-fn qualify_answer(answer: &mut QueryAnswer, backend: &str) -> Result<(), RiftError> {
-    match answer {
-        QueryAnswer::Bindings { bindings, .. } => {
-            for term in bindings.iter_mut().flat_map(BTreeMap::values_mut) {
-                qualify_term(term, backend)?;
-            }
-        }
-        QueryAnswer::Graph { triples } => {
-            for triple in triples {
-                for term in [
-                    &mut triple.subject,
-                    &mut triple.predicate,
-                    &mut triple.object,
-                ] {
-                    qualify_term(term, backend)?;
-                }
-            }
-        }
-        QueryAnswer::Boolean { .. } => {}
-    }
-    Ok(())
-}
-
-fn qualify_term(term: &mut RdfTerm, backend: &str) -> Result<(), RiftError> {
-    match term {
-        RdfTerm::Iri { value } if value.starts_with("rift://symbol/local/~/") => {
-            if let Ok(mut id) = SymbolFqdn::parse(value) {
-                identity::qualify_id(&mut id, backend)?;
-                value.clear();
-                value.push_str(id.as_str());
-            }
-        }
-        RdfTerm::Triple { value } => {
-            for term in [&mut value.subject, &mut value.predicate, &mut value.object] {
-                qualify_term(term, backend)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 fn unavailable(reason: SymbolUnavailableReason) -> QueryReadResult {

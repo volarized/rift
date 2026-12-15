@@ -28,7 +28,7 @@ use rift_protocol::identity::{Registry, ReleaseOrigin};
 use rift_protocol::read::{
     DEPENDENCY_WARNINGS_MAX, ExactKind, GlobalFailureClass, GlobalPageWarningCode, PackageIdentity,
     Pagination, ReadWarning, ResultOrder, SearchHit, SearchHitTarget, SearchParams,
-    SearchParamsTarget, SearchResult, SearchScope, SourceUnitSpan, SymbolFqdn,
+    SearchParamsTarget, SearchResult, SearchScope, SourceUnitSpan, SymbolAddress,
 };
 use rift_ranking::{
     DocumentIdentity, FieldSet, ParsedQuery, QueryPhase, RankedIdentity, RankingInput,
@@ -480,8 +480,7 @@ impl GlobalState {
 /// names, since a position belongs to one version of a file. A runtime callee is asked
 /// only when its source root establishes an exact runtime version. Unversioned standard
 /// library positions remain unasked. Each position is answered at the release it names.
-/// Past [`DECLARATION_POSITIONS_MAX`] distinct positions in one encoding the rest are left
-/// unasked too.
+/// Positions are batched within each request's advertised bound.
 ///
 /// # Errors
 ///
@@ -490,31 +489,12 @@ impl GlobalState {
 pub(crate) async fn callee_declarations(
     client: &GlobalClient,
     callees: &[PackageCallee],
-    _served: &[WirePackageIdentity],
-) -> Result<CalleeDeclarations, RiftError> {
-    let mut requests = u64::try_from(
-        declaration_requests(callees)
-            .len()
-            .saturating_add(callees.len()),
-    )
-    .unwrap_or(u64::MAX);
-    callee_declarations_bounded(client, callees, &mut requests).await
-}
-
-/// Names every position the accepted HTTP request budget can verify; other positions stay unnamed.
-pub(crate) async fn callee_declarations_bounded(
-    client: &GlobalClient,
-    callees: &[PackageCallee],
-    requests: &mut u64,
 ) -> Result<CalleeDeclarations, RiftError> {
     use rift_protocol::source_read::DeclarationPositionResult;
     let mut named = HashMap::new();
     let mut verified = HashMap::new();
     let mut publication = rift_protocol::context::PublicationAgreement::default();
     for request in declaration_requests(callees) {
-        if !claim_declaration_request(requests) {
-            break;
-        }
         let answer = client.find_declarations_with_evidence(&request).await?;
         publication
             .observe(&answer.evidence)
@@ -543,24 +523,21 @@ pub(crate) async fn callee_declarations_bounded(
             ) else {
                 continue;
             };
-            let id = SymbolFqdn::new(target.owner.clone(), &id.language(), &id.path())?;
-            if !captured_callee_source(
-                client,
-                callees,
-                &position,
-                &id,
-                &mut verified,
-                requests,
-                &mut publication,
-            )
-            .await?
+            if !runtime_callee_selected(callees, &selected, &target)
+                || !captured_callee_source(
+                    client,
+                    callees,
+                    &selected,
+                    &target_source,
+                    &mut verified,
+                    &mut publication,
+                )
+                .await?
             {
                 continue;
             }
             let key = CalleePosition {
-                unit: selected.span.unit.as_str().to_owned(),
-                revision: selected.revision.to_string(),
-                origin: selected.origin,
+                unit: position.unit.clone(),
                 line: position.line,
                 character: position.character,
             };
@@ -591,7 +568,7 @@ fn released_source_lookup(
     uri: &rift_protocol::identity::SourceAddress,
 ) -> Option<ReleasedSourceLookup> {
     use rift_protocol::identity::{SourceNamespace, SourceTarget, SymbolNamespace};
-    let SourceTarget::Path(path) = uri.target() else {
+    let SourceTarget::Path(_) = uri.target() else {
         return None;
     };
     let owner = match uri.namespace() {
@@ -615,7 +592,7 @@ fn released_source_lookup(
         .selector("registry")
         .and_then(|registry| Registry::parse(registry).ok())
         .map(ReleaseOrigin::from);
-    let unit = rift_protocol::identity::SourceAddress::released_file(&owner, path).ok()?;
+    let unit = uri.without_range();
     Some(ReleasedSourceLookup {
         owner,
         revision,
@@ -630,84 +607,70 @@ fn released_source_lookup(
     })
 }
 
-/// Whether the declaration the global API named for a runtime callee carries the same bytes
-/// as the embedded stub the callee was found in. Callees without embedded stub bytes pass.
-async fn captured_callee_source(
-    client: &GlobalClient,
+/// Whether the declaration the global API named for a runtime callee lies in the runtime
+/// release and file the callee was found in. A runtime release and path identify immutable
+/// stub bytes, so the selected address decides membership; callees outside a runtime pass.
+fn runtime_callee_selected(
     callees: &[PackageCallee],
-    position: &rift_protocol::source_read::SourcePosition,
-    id: &SymbolFqdn,
-    verified: &mut HashMap<String, bool>,
-    requests: &mut u64,
-    publication: &mut rift_protocol::context::PublicationAgreement,
-) -> Result<bool, RiftError> {
-    let Some(selected) = released_source_lookup(&position.unit) else {
-        return Ok(false);
-    };
+    selected: &ReleasedSourceLookup,
+    target: &ReleasedSourceLookup,
+) -> bool {
     for callee in callees {
-        let Some(held) = callee.captured_source() else {
-            continue;
-        };
         let Some((origin, release)) = callee_release(callee) else {
             continue;
         };
         let Ok(unit) = rift_core::SourceUnitId::for_origin(&origin, callee.path()) else {
             continue;
         };
-        let unit = unit.address();
-        if unit != selected.span.unit {
+        let address = unit.address();
+        if address.target() != selected.span.unit.target()
+            || address.namespace() != selected.span.unit.namespace()
+            || address.selector("package") != selected.span.unit.selector("package")
+            || address.selector("runtime") != selected.span.unit.selector("runtime")
+        {
             continue;
         }
-        let parsed = rift_protocol::identity::SymbolFqdn::parse(id.as_str());
         let CalleePackage::Runtime(runtime) = callee.package() else {
-            return Ok(false);
+            return true;
         };
-        if selected.revision != release
-            || parsed.ok().is_none_or(|identity| {
-                runtime
-                    .namespace()
-                    .map_or(true, |owner| !identity.matches_namespace(&owner))
-            })
-        {
-            return Ok(false);
-        }
-        let verified_key = format!("{} {release}", id.as_str());
-        if let Some(matched) = verified.get(&verified_key) {
-            return Ok(*matched);
-        }
-        let uri = position.unit.with_range(rift_protocol::read::TextRange {
-            start: 0,
-            end: held.len() as u64,
-        })?;
-        let mut request = rift_protocol::source_bytes::ReadSourceParams::bytes(uri);
-        request
-            .include
-            .insert(rift_protocol::source_bytes::SourceInclude::Syntax);
-        if !claim_declaration_request(requests) {
-            return Ok(false);
-        }
-        let answer = client.read_source_with_evidence(&request).await?;
-        publication
-            .observe(&answer.evidence)
-            .map_err(publication_failure)?;
-        let matched = match answer.value {
-            rift_protocol::source_bytes::ReadSourceResult::Read(read) => {
-                captured_source_matches(&read, &request.uri, held)
-            }
-            rift_protocol::source_bytes::ReadSourceResult::Unavailable(_) => false,
-        };
-        verified.insert(verified_key, matched);
-        return Ok(matched);
+        return selected.revision == release
+            && runtime.namespace().is_ok_and(|owner| owner == target.owner);
     }
-    Ok(true)
+    true
 }
 
-fn claim_declaration_request(requests: &mut u64) -> bool {
-    let Some(remaining) = requests.checked_sub(1) else {
-        return false;
+async fn captured_callee_source(
+    client: &GlobalClient,
+    callees: &[PackageCallee],
+    selected: &ReleasedSourceLookup,
+    target: &rift_protocol::identity::SourceAddress,
+    verified: &mut HashMap<rift_protocol::identity::SourceAddress, bool>,
+    publication: &mut rift_protocol::context::PublicationAgreement,
+) -> Result<bool, RiftError> {
+    use rift_protocol::source_bytes::{ReadSourceParams, ReadSourceResult, SourceInclude};
+    let Some(held) = callees.iter().find_map(|callee| {
+        let position = callee_position(callee, &callee_origin(callee)?)?;
+        (position.unit == selected.span.unit)
+            .then(|| callee.captured_source())
+            .flatten()
+    }) else {
+        return Ok(true);
     };
-    *requests = remaining;
-    true
+    if let Some(matched) = verified.get(target) {
+        return Ok(*matched);
+    }
+    let mut request = ReadSourceParams::bytes(target.clone());
+    request.include.insert(SourceInclude::Syntax);
+    let answer = client.read_source_with_evidence(&request).await?;
+    publication
+        .observe(&answer.evidence)
+        .map_err(publication_failure)?;
+    let matched = match answer.value {
+        ReadSourceResult::Read(read) => captured_source_matches(&read, target, held),
+        ReadSourceResult::Unavailable(_) => false,
+    };
+    verified.insert(target.clone(), matched);
+    Ok(matched)
 }
 
 /// Verifies exact runtime bytes and declaration metadata at the selected source address.
@@ -726,7 +689,10 @@ fn captured_source_matches(
     else {
         return false;
     };
-    if returned != uri || text != held {
+    let captured = uri.range().and_then(|range| {
+        held.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
+    });
+    if returned != uri || captured != Some(text.as_str()) {
         return false;
     }
     let Some(syntax) = &read.syntax else {
@@ -767,9 +733,7 @@ const fn wire_encoding(callee: &PackageCallee) -> PackageDeclarationRequestPosit
 // it never names more packages than the client's own packages bound.
 const _: () = assert!(DECLARATION_POSITIONS_MAX <= PACKAGES_MAX);
 
-/// `positions` batched into one request per encoding, each position once, in the order
-/// met. A request stops taking positions at [`DECLARATION_POSITIONS_MAX`]; the positions
-/// past it stay unasked.
+/// Batches every distinct position by encoding within each request's position bound.
 fn batched_positions(
     positions: impl IntoIterator<Item = (PackageDeclarationRequestPositionEncoding, CalleePosition)>,
 ) -> Vec<rift_protocol::source_read::FindDeclarationsParams> {
@@ -779,19 +743,17 @@ fn batched_positions(
     let mut requests: Vec<FindDeclarationsParams> = Vec::new();
     let mut asked = HashSet::new();
     for (position_encoding, key) in positions {
-        let (Ok(unit), Ok(revision)) = (
-            rift_protocol::read::SourceAddress::parse(&key.unit),
-            rift_protocol::revision::Revision::parse(&key.revision),
-        ) else {
-            continue;
-        };
         let encoding = match position_encoding {
             PackageDeclarationRequestPositionEncoding::Utf8 => Encoding::Utf8,
             PackageDeclarationRequestPositionEncoding::Utf16 => Encoding::Utf16,
         };
-        let held = requests
-            .iter()
-            .position(|request| request.position_encoding == encoding);
+        if !asked.insert((position_encoding, key.clone())) {
+            continue;
+        }
+        let held = requests.iter().position(|request| {
+            request.position_encoding == encoding
+                && request.positions.len() < DECLARATION_POSITIONS_MAX
+        });
         let index = held.unwrap_or_else(|| {
             requests.push(FindDeclarationsParams {
                 position_encoding: encoding,
@@ -800,24 +762,8 @@ fn batched_positions(
             requests.len() - 1
         });
         let request = &mut requests[index];
-        if request.positions.len() >= DECLARATION_POSITIONS_MAX
-            || !asked.insert((position_encoding, key.clone()))
-        {
-            continue;
-        }
-        let span = rift_protocol::read::SourceUnitSpan {
-            unit,
-            range: rift_protocol::read::TextRange { start: 0, end: 0 },
-        };
-        let Ok(uri) = rift_protocol::source_bytes::selected_source_address(
-            &span,
-            &revision,
-            key.origin.as_ref(),
-        ) else {
-            continue;
-        };
         request.positions.push(SourcePosition {
-            unit: uri.without_range(),
+            unit: key.unit,
             line: key.line,
             character: key.character,
         });
@@ -879,9 +825,16 @@ fn callee_position(
         _ => None,
     };
     Some(CalleePosition {
-        unit: unit.to_string(),
-        revision: revision.to_string(),
-        origin: release_origin,
+        unit: rift_protocol::source_bytes::selected_source_address(
+            &SourceUnitSpan {
+                unit: unit.address(),
+                range: rift_protocol::read::TextRange { start: 0, end: 0 },
+            },
+            &revision,
+            release_origin.as_ref(),
+        )
+        .ok()?
+        .without_range(),
         line,
         character,
     })
@@ -1140,7 +1093,7 @@ pub(crate) struct CalleeDeclarations {
 
 #[derive(Debug)]
 struct NamedCallee {
-    id: SymbolFqdn,
+    id: SymbolAddress,
     kind: ExactKind,
     revision: rift_protocol::revision::Revision,
     origin: Option<ReleaseOrigin>,
@@ -1150,9 +1103,7 @@ struct NamedCallee {
 /// One package position as a request carries it and its answer names it.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct CalleePosition {
-    unit: String,
-    revision: String,
-    origin: Option<ReleaseOrigin>,
+    unit: rift_protocol::identity::SourceAddress,
     line: u64,
     character: u64,
 }
@@ -1183,7 +1134,7 @@ impl CalleeDeclarations {
 }
 
 /// Returns the decoded declaration path used for identifier ranking.
-fn symbol_qualified_name(identity: &SymbolFqdn) -> String {
+fn symbol_qualified_name(identity: &SymbolAddress) -> String {
     identity.qualified_path().join("/")
 }
 
@@ -1467,7 +1418,7 @@ fn ranking_identity(hit: &SearchHit) -> Result<DocumentIdentity, RiftError> {
 /// symbol address encodes.
 fn unit_identity(
     unit: &rift_protocol::read::SourceAddress,
-    symbol_fqdn: &SymbolFqdn,
+    symbol_fqdn: &SymbolAddress,
 ) -> Result<DocumentIdentity, RiftError> {
     let unit = rift_core::SourceUnitId::from_address(unit).map_err(|_| {
         errors::mcp::project_hit_unit_invalid()
@@ -1534,11 +1485,7 @@ impl GlobalRoute {
     pub(crate) fn discard_remote(&mut self, error: &RiftError) {
         self.client = None;
         self.remote_packages.clear();
-        if error.slug().as_str() == "rift.client.configuration_invalid"
-            && client_field(error, "field") == Some("feature")
-            && let Some(feature) = client_field(error, "violation")
-                .and_then(|value| value.strip_prefix("global API does not advertise feature: "))
-        {
+        if let Some(feature) = unadvertised_feature(error) {
             self.unadvertised_feature = Some(feature.to_owned());
             return;
         }
@@ -1849,6 +1796,17 @@ fn protocol_package_identity(package: WirePackageIdentity) -> PackageIdentity {
     }
 }
 
+/// The feature a global read was refused for because the global API does not advertise it.
+pub(crate) fn unadvertised_feature(error: &RiftError) -> Option<&str> {
+    if error.slug().as_str() != "rift.client.configuration_invalid"
+        || client_field(error, "field") != Some("feature")
+    {
+        return None;
+    }
+    client_field(error, "violation")
+        .and_then(|value| value.strip_prefix("global API does not advertise feature: "))
+}
+
 fn client_field<'a>(error: &'a RiftError, key: &str) -> Option<&'a str> {
     error.fields().iter().find_map(|field| {
         if field.key() != key {
@@ -1927,6 +1885,62 @@ pub(crate) mod tests {
     use rift_tracing::{ScopedRecorder, SeriesValue};
 
     /// A `/v1/context` answer: `resolution` with the capabilities every read respects.
+    #[test]
+    fn selected_maven_position_source_round_trips_artifact_and_range() {
+        use rift_protocol::identity::{SourceAddress, SymbolNamespace};
+        use rift_protocol::source_bytes::selected_source_address;
+        let owner = SymbolNamespace::registry_package(
+            "maven",
+            "repo.maven.apache.org/maven2",
+            "com.acme:demo",
+        )
+        .expect("Maven owner");
+        let unit =
+            SourceAddress::released_file(&owner, "com/acme/Main.java").expect("Maven producer");
+        assert_eq!(
+            unit.released_path().expect("released path").0,
+            owner.address_namespace()
+        );
+        for artifact in ["demo-1.0-sources.jar", "demo-1.0-tests.jar"] {
+            let uri = SourceAddress::parse(&format!(
+                "rift://source?namespace=maven&registry=repo.maven.apache.org/maven2&package=com.acme:demo&revision=1.0&artifact={artifact}&path=com/acme/Main.java#2-9"
+            )).expect("selected position source");
+            let position = rift_protocol::source_read::SourcePosition {
+                unit: uri.without_range(),
+                line: 0,
+                character: 2,
+            };
+            let request = rift_protocol::source_read::FindDeclarationsParams {
+                position_encoding: rift_protocol::source_read::PositionEncoding::Utf8,
+                positions: vec![position.clone()],
+            };
+            let answer: rift_protocol::source_read::FindDeclarationsResult =
+                serde_json::from_value(serde_json::json!({"results": [{
+                    "outcome": "found", "position": position,
+                    "fqdn": "rift://symbol/java#Main/main", "kind": "method_declaration",
+                    "target_source": uri,
+                }]}))
+                .expect("Maven position answer");
+            assert!(answer.is_valid_for(&request));
+            let rift_protocol::source_read::DeclarationPositionResult::Found {
+                target_source, ..
+            } = &answer.results[0]
+            else {
+                panic!("a Maven declaration must be found");
+            };
+            let selected =
+                super::released_source_lookup(target_source).expect("selected Maven source");
+            assert_eq!(selected.owner, owner);
+            let replayed = selected_source_address(
+                &selected.span,
+                &selected.revision,
+                selected.origin.as_ref(),
+            )
+            .expect("replay selected position source");
+            assert_eq!(replayed, uri);
+        }
+    }
+
     pub(crate) fn context_answer(mut resolution: serde_json::Value) -> serde_json::Value {
         resolution["bounds"] = serde_json::json!({
             "supported_package_managers": ["cargo", "npm"],
@@ -2184,7 +2198,7 @@ pub(crate) mod tests {
         let mut hit = hit.clone();
         if let SearchHitTarget::Symbol { symbol } = &mut hit.hit {
             symbol.fqdn = identity.map(|identity| {
-                rift_protocol::read::SymbolFqdn::parse(identity).expect("canonical symbol FQDN")
+                rift_protocol::read::SymbolAddress::parse(identity).expect("canonical symbol FQDN")
             });
         }
         hit
@@ -2229,7 +2243,7 @@ pub(crate) mod tests {
             commit_hit,
         ];
         let expected = [
-            "rift://symbol/local/~/rust/app/config#load_config",
+            "rift://symbol/rust/app/config#load_config",
             unit_identity.as_str(),
             "src/lib.rs",
             block_identity.as_str(),
@@ -2298,20 +2312,14 @@ pub(crate) mod tests {
 
         let example: SearchResult = authored_example();
         let symbol = &example.results[0];
-        let undecodable = "rift://symbol/local/~/rust/app#%FF";
-        let oversized = format!(
-            "rift://symbol/local/~/rust/app#{}",
-            "a".repeat(rift_ranking::IDENTITY_BYTES_MAX)
+        let invalid = "rift://symbol/rust/app#%FF";
+        let mut wire = serde_json::to_value(symbol).expect("symbol hit");
+        wire["hit"]["symbol"]["fqdn"] = serde_json::json!(invalid);
+        assert!(
+            serde_json::from_value::<SearchHit>(wire).is_err(),
+            "invalid symbol address is refused before merging: {invalid}"
         );
-        for invalid in [undecodable, oversized.as_str()] {
-            let mut wire = serde_json::to_value(symbol).expect("symbol hit");
-            wire["hit"]["symbol"]["fqdn"] = serde_json::json!(invalid);
-            assert!(
-                serde_json::from_value::<SearchHit>(wire).is_err(),
-                "invalid symbol FQDN is refused before merging: {invalid}"
-            );
-        }
-        let placed = "rift://symbol/local/~/rust/app/config#load_config";
+        let placed = "rift://symbol/rust/app/config#load_config";
         let with_unit = |hit: SearchHit, unit: &str| SearchHit {
             unit: Some(SourceAddress::parse(unit).expect("source address")),
             ..hit
@@ -3015,9 +3023,7 @@ pub(crate) mod tests {
 
     fn position(name: &str, line: u64) -> super::CalleePosition {
         super::CalleePosition {
-            unit: format!("rift://source?namespace=pypi&package={name}&path={name}/core.py"),
-            revision: format!("rift://revision/pypi/{name}@1.0.0"),
-            origin: Some(super::Registry::parse("pypi.org").expect("origin").into()),
+            unit: rift_protocol::identity::SourceAddress::parse(&format!("rift://source?namespace=pypi&registry=pypi.org&package={name}&revision=1.0.0&path={name}/core.py")).expect("selected source"),
             line,
             character: 4,
         }
@@ -3067,9 +3073,9 @@ pub(crate) mod tests {
         assert!(super::batched_positions([]).is_empty());
     }
 
-    /// A request stops taking positions at the positions bound.
+    /// Positions beyond one request's bound start another request.
     #[test]
-    fn positions_past_the_bound_stay_unasked() {
+    fn positions_past_the_bound_start_another_request() {
         use rift_cloud_client::PackageDeclarationRequestPositionEncoding as Encoding;
 
         let lines = 0..=u64::try_from(rift_cloud_client::DECLARATION_POSITIONS_MAX)
@@ -3077,14 +3083,14 @@ pub(crate) mod tests {
         let requests = super::batched_positions(
             lines.map(|line| (Encoding::Utf8, position("greeting", line))),
         );
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests.len(), 2);
         assert_eq!(
             requests[0].positions.len(),
             rift_cloud_client::DECLARATION_POSITIONS_MAX
         );
         assert_eq!(
-            requests[0].positions.last().map(|position| position.line),
-            u64::try_from(rift_cloud_client::DECLARATION_POSITIONS_MAX - 1).ok()
+            requests[1].positions.last().map(|position| position.line),
+            u64::try_from(rift_cloud_client::DECLARATION_POSITIONS_MAX).ok()
         );
     }
 
@@ -3287,7 +3293,7 @@ pub(crate) mod tests {
         };
         let declaration = hit(json!({
             "hit": {"target": "symbol", "symbol": {
-                "fqdn": "rift://symbol/cargo/demo/~/rust/demo#helper_beacon",
+                "fqdn": "rift://symbol/rust/demo#helper_beacon",
                 "language": "rust", "name": "helper_beacon", "kind": "function",
                 "origin": {"location": "dependency", "package": package, "source_kind": "authored"}
             }},
@@ -3364,7 +3370,7 @@ pub(crate) mod tests {
         let declaration = |name: &str, unit: &str, start: u64, end: u64| {
             hit(json!({
                 "hit": {"target": "symbol", "symbol": {
-                    "fqdn": format!("rift://symbol/cargo/demo/~/rust/demo#{name}"),
+                    "fqdn": format!("rift://symbol/rust/demo#{name}"),
                     "language": "rust", "name": name, "kind": "struct",
                     "origin": {"location": "dependency", "package": package, "source_kind": "authored"}
                 }},
@@ -3444,7 +3450,7 @@ pub(crate) mod tests {
         let declaration = |package: &PackageIdentity| {
             hit(json!({
                 "hit": {"target": "symbol", "symbol": {
-                    "fqdn": "rift://symbol/cargo/demo/~/rust/demo#Task",
+                    "fqdn": "rift://symbol/rust/demo#Task",
                     "language": "rust", "name": "Task", "kind": "struct",
                     "origin": {"location": "dependency", "package": package, "source_kind": "authored"}
                 }},
@@ -3534,9 +3540,9 @@ mod captured_runtime_tests {
 
     fn answer(unit: &str) -> SourceRead {
         serde_json::from_value(json!({
-            "contents":[{"uri":format!("{UNIT}#0-23"),"mimeType":"text/plain","text":STUB}],
+            "contents":[{"uri":format!("{UNIT}#0-24"),"mimeType":"text/plain","text":STUB}],
             "syntax":[
-                {"index":0,"unit":unit,"language":"python","kind":"function_definition","kinds":["declaration"],"range":{"start":6,"end":22}},
+                {"index":0,"unit":unit,"language":"python","kind":"function_definition","kinds":["declaration"],"range":{"start":6,"end":23}},
                 {"index":1,"parent":0,"unit":unit,"language":"python","kind":"identifier","range":{"start":10,"end":13}}
             ]
         })).expect("source answer")
@@ -3544,7 +3550,7 @@ mod captured_runtime_tests {
 
     #[test]
     fn runtime_stub_sources_require_exact_bytes_and_unit() {
-        let uri = SourceAddress::parse(&format!("{UNIT}#0-23")).expect("runtime source");
+        let uri = SourceAddress::parse(&format!("{UNIT}#0-24")).expect("runtime source");
         let matching = answer(UNIT);
         assert!(captured_source_matches(&matching, &uri, STUB));
         assert!(!captured_source_matches(
@@ -3556,7 +3562,7 @@ mod captured_runtime_tests {
         let other_unit =
             answer("rift://source?namespace=stdlib&runtime=cpython&revision=3.12.3&path=other.pyi");
         assert!(!captured_source_matches(&other_unit, &uri, STUB));
-        let shifted = SourceAddress::parse(&format!("{UNIT}#5-23")).expect("shifted range");
+        let shifted = SourceAddress::parse(&format!("{UNIT}#5-24")).expect("shifted range");
         assert!(!captured_source_matches(&matching, &shifted, STUB));
         let unnamed = SourceAddress::parse(
             "rift://source?namespace=stdlib&runtime=cpython&revision=3.12.3&key=other",
@@ -3566,16 +3572,18 @@ mod captured_runtime_tests {
     }
 }
 
-/// One source read covering the selected contributions of one file and state.
-#[derive(Debug)]
+/// One source read of contributions sharing one file, state and byte range.
+#[derive(Debug, serde::Serialize)]
 pub(crate) struct SelectedSource {
     /// Contributions the read covers, at the answer's revision.
     pub(crate) spans: Vec<rift_protocol::read::SourceUnitSpan>,
-    /// Bytes and syntax of the covering range.
+    /// Bytes and syntax of the contributions' range.
     pub(crate) read: rift_protocol::source_bytes::SourceRead,
 }
 
-/// Reads the bytes and syntax of the selected bindings, one source read per file and state.
+/// Reads the bytes and syntax of the selected bindings, one source read per distinct range.
+/// Separate contributions of one file are read separately, so no read spans the bytes
+/// between them.
 pub(crate) async fn selected_sources(
     client: &GlobalClient,
     selected: &rift_protocol::symbol_read::ExactSymbolResult,
@@ -3601,7 +3609,7 @@ pub(crate) async fn selected_sources(
         .registry
         .clone()
         .map(rift_protocol::identity::ReleaseOrigin::from);
-    let mut files: std::collections::BTreeMap<
+    let mut ranges: std::collections::BTreeMap<
         String,
         (
             rift_protocol::identity::SourceAddress,
@@ -3611,24 +3619,15 @@ pub(crate) async fn selected_sources(
     for binding in declarations {
         let Some(span) = binding.span() else { continue };
         let uri = selected_source_address(&span, revision, origin.as_ref())?;
-        let (_, spans) = files
-            .entry(uri.without_range().to_string())
-            .or_insert_with(|| (uri.without_range(), Vec::new()));
-        spans.push(span);
+        ranges
+            .entry(uri.to_string())
+            .or_insert_with(|| (uri, Vec::new()))
+            .1
+            .push(span);
     }
-    let mut sources = Vec::with_capacity(files.len());
-    for (file, spans) in files.into_values() {
-        let Some(range) = spans
-            .iter()
-            .map(|span| span.range.clone())
-            .reduce(|covering, range| rift_protocol::read::TextRange {
-                start: covering.start.min(range.start),
-                end: covering.end.max(range.end),
-            })
-        else {
-            continue;
-        };
-        let mut request = ReadSourceParams::bytes(file.with_range(range)?);
+    let mut sources = Vec::with_capacity(ranges.len());
+    for (uri, spans) in ranges.into_values() {
+        let mut request = ReadSourceParams::bytes(uri);
         request.include.insert(SourceInclude::Syntax);
         let answer = client.read_source_with_evidence(&request).await?;
         publication

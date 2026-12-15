@@ -97,12 +97,8 @@ async fn identity(
     assert_eq!(row["hit"]["symbol"]["kind"], "function");
     let id = row["hit"]["symbol"]["fqdn"]
         .as_str()
-        .ok_or("the declaration has an established identity")?;
-    let identity = rift_protocol::identity::SymbolFqdn::parse(id)?;
-    assert!(matches!(
-        identity.namespace(),
-        rift_protocol::identity::SymbolNamespace::Local
-    ));
+        .ok_or("travelled has an established identity")?;
+    rift_protocol::identity::SymbolAddress::parse(id)?;
     Ok(id.to_owned())
 }
 

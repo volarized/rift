@@ -1,11 +1,9 @@
-//! Canonical namespaces and logical paths for symbol FQDNs.
+//! Canonical source contexts and logical symbol paths.
 
 use rift_error::{RiftError, errors};
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-use crate::read::Language;
+use serde::{Deserialize, Deserializer, Serialize};
 
 mod origin;
 mod path;
@@ -17,15 +15,11 @@ pub use symbol_address::{SYMBOL_ADDRESS_PATTERN, SymbolAddress};
 
 pub use source_address::{
     SOURCE_ADDRESS_PREFIX, SourceAddress, SourceAddressBuilder, SourceNamespace, SourceTarget,
-    encoded_value_len,
 };
 
 pub use origin::ReleaseOrigin;
 pub use path::SymbolPath;
 pub use registry::{KnownRegistry, Registry, RegistryFilter, SEARCH_REGISTRIES_MAX};
-
-/// Maximum encoded size of a symbol FQDN in bytes.
-pub const SYMBOL_FQDN_BYTES_MAX: usize = 8_192;
 
 /// Structural local scope pattern. The codec also refuses reserved registration names.
 pub const LOCAL_SCOPE_PATTERN: &str = r"^local(?:@[a-z][a-z0-9_-]*)?(?::[a-z][a-z0-9_-]*)?$";
@@ -55,21 +49,22 @@ macro_rules! package_namespace_elements_pattern {
 }
 pub(crate) use package_namespace_elements_pattern;
 
-/// Structural wire pattern. The codec also validates namespace coordinates and canonical spelling.
-pub const SYMBOL_FQDN_PATTERN: &str = concat!(
-    r"^rift://symbol/(?:local(?:@[a-z][a-z0-9_-]*)?(?::[a-z][a-z0-9_-]*)?",
-    r"|stdlib/[a-z][a-z0-9_-]*",
-    r"|[a-z][a-z0-9_-]*",
-    package_namespace_elements_pattern!(),
-    r")/~/",
-    r"[a-z][a-z0-9._-]*(?::[a-z][a-z0-9._-]*)?/",
-    r"(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+",
-    r"(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*",
-    r"(?:#(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+",
-    r"(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*)?$"
-);
-
-const NAMESPACE_BOUNDARY: &str = "/~/";
+/// Percent-escapes of one complete multibyte UTF-8 character, in uppercase hex. Overlong
+/// forms, surrogates and code points above U+10FFFF stay outside the pattern.
+macro_rules! utf8_multibyte_escape_pattern {
+    () => {
+        concat!(
+            r"%(?:C[2-9A-F]|D[0-9A-F])%[89AB][0-9A-F]",
+            r"|%E0%[AB][0-9A-F]%[89AB][0-9A-F]",
+            r"|%E[1-9A-CEF](?:%[89AB][0-9A-F]){2}",
+            r"|%ED%[89][0-9A-F]%[89AB][0-9A-F]",
+            r"|%F0%[9AB][0-9A-F](?:%[89AB][0-9A-F]){2}",
+            r"|%F[1-3](?:%[89AB][0-9A-F]){3}",
+            r"|%F4%8[0-9A-F](?:%[89AB][0-9A-F]){2}"
+        )
+    };
+}
+pub(crate) use utf8_multibyte_escape_pattern;
 
 /// Encoded width of a complete SHA-256 revision.
 const REVISION_HEX_BYTES: usize = 64;
@@ -98,11 +93,22 @@ const SYMBOL_COMPONENT_ESCAPE_SET: &AsciiSet = &COMPONENT_ESCAPE_SET.remove(b'~'
 
 /// Defining namespace of a logical symbol.
 #[derive(
-    Clone, Debug, Deserialize, Eq, PartialEq, Ord, PartialOrd, Hash, schemars::JsonSchema, Serialize,
+    Clone,
+    Debug,
+    Default,
+    Deserialize,
+    Eq,
+    PartialEq,
+    Ord,
+    PartialOrd,
+    Hash,
+    schemars::JsonSchema,
+    Serialize,
 )]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SymbolNamespace<RegistryField = String> {
     /// The project served by the current workspace.
+    #[default]
     Local,
     /// An explicitly registered project in the current connection.
     NamedLocal {
@@ -137,6 +143,15 @@ pub enum SymbolNamespace<RegistryField = String> {
         /// Canonical runtime or compiler name.
         runtime: String,
     },
+}
+
+/// Decodes an MCP context with the shipped registry enum before retaining its selected namespace.
+pub(crate) fn deserialize_mcp_context<'de, D>(deserializer: D) -> Result<SymbolNamespace, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    SymbolNamespace::<KnownRegistry>::deserialize(deserializer)
+        .map(|namespace| namespace.map_registry(|registry| registry.as_str().to_owned()))
 }
 
 /// Namespace selected by a symbol address. Package registry selection travels separately.
@@ -199,66 +214,10 @@ fn source_digest_is_valid(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// A namespace-scoped lookup identity for captures and routing.
-/// [`SymbolAddress`] names the logical public symbol independently of its owner.
-/// This identity retains the owner until a read has selected its sources and context.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct SymbolFqdn(std::sync::Arc<str>);
-
-impl std::fmt::Display for SymbolFqdn {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl get_size2::GetSize for SymbolFqdn {
-    fn get_size(&self) -> usize {
-        std::mem::size_of::<Self>().saturating_add(get_size2::GetSize::get_heap_size(self))
-    }
-
-    fn get_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        let (heap, tracker) = get_size2::GetSize::get_heap_size_with_tracker(self, tracker);
-        (std::mem::size_of::<Self>().saturating_add(heap), tracker)
-    }
-
-    fn get_heap_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        let (bytes, tracker) = get_size2::GetSize::get_heap_size_with_tracker(&self.0, tracker);
-        (
-            bytes.saturating_add(2 * std::mem::size_of::<usize>()),
-            tracker,
-        )
-    }
-}
-
-impl schemars::JsonSchema for SymbolFqdn {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        "SymbolFqdn".into()
-    }
-
-    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        schemars::json_schema!({
-            "type": "string",
-            "minLength": 1,
-            "maxLength": SYMBOL_FQDN_BYTES_MAX,
-            "pattern": SYMBOL_FQDN_PATTERN,
-            "not": {"pattern": "[/#]\\.{1,2}(?:[/#]|$)"},
-            "description": "Canonical fully qualified name (FQDN) of a symbol. The `/~/` boundary separates the namespace from the language and module. A declaration in the module follows `#`. Registry and release selectors travel beside the FQDN.",
-            "examples": [
-                "rift://symbol/local/~/rust/app/parser#parse",
-                "rift://symbol/local@sdk/~/rust/app#load",
-                "rift://symbol/local:docs/~/typescript/@file/src/page.ts#beacon",
-                "rift://symbol/local@sdk:docs/~/typescript/@file/src/page.ts#beacon",
-                "rift://symbol/npm/@types/node/~/typescript/node:buffer#Buffer",
-                "rift://symbol/stdlib/cpython/~/python/builtins#len"
-            ]
-        })
-    }
-}
-
 /// A symbol FQDN outside its canonical wire form.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum SymbolFqdnViolation {
+pub(crate) enum SymbolAddressViolation {
     /// The encoded identity exceeds its byte limit.
     Length,
     /// The address has missing or misplaced components.
@@ -275,156 +234,20 @@ pub(crate) enum SymbolFqdnViolation {
     Noncanonical,
 }
 
-impl From<SymbolFqdnViolation> for RiftError {
-    fn from(violation: SymbolFqdnViolation) -> Self {
+impl From<SymbolAddressViolation> for RiftError {
+    fn from(violation: SymbolAddressViolation) -> Self {
         let detail = match violation {
-            SymbolFqdnViolation::Length => "Length",
-            SymbolFqdnViolation::Structure => "Structure",
-            SymbolFqdnViolation::Namespace => "Namespace",
-            SymbolFqdnViolation::Language => "Language",
-            SymbolFqdnViolation::QualifiedPath => "QualifiedPath",
-            SymbolFqdnViolation::Encoding => "Encoding",
-            SymbolFqdnViolation::Noncanonical => "Noncanonical",
+            SymbolAddressViolation::Length => "Length",
+            SymbolAddressViolation::Structure => "Structure",
+            SymbolAddressViolation::Namespace => "Namespace",
+            SymbolAddressViolation::Language => "Language",
+            SymbolAddressViolation::QualifiedPath => "QualifiedPath",
+            SymbolAddressViolation::Encoding => "Encoding",
+            SymbolAddressViolation::Noncanonical => "Noncanonical",
         };
         errors::core::symbol_fqdn_invalid()
             .violation(detail)
             .error()
-    }
-}
-
-impl SymbolFqdn {
-    /// Constructs a canonical address from a defining namespace and a logical path.
-    ///
-    /// # Errors
-    /// Returns a violation for invalid components or an encoded address above the byte limit.
-    pub fn new(
-        namespace: SymbolNamespace,
-        language: &Language,
-        path: &SymbolPath,
-    ) -> Result<Self, RiftError> {
-        namespace.validate()?;
-        Self::from_address(&namespace.into_address_namespace(), language, path)
-    }
-
-    fn from_address(
-        namespace: &SymbolAddressNamespace,
-        language: &Language,
-        path: &SymbolPath,
-    ) -> Result<Self, RiftError> {
-        namespace.validate_coordinates()?;
-        let language = language.identity_segment();
-        Language::from_identity_segment(&language)
-            .map_err(|_| RiftError::from(SymbolFqdnViolation::Language))?;
-        let prefix = namespace.symbol_prefix();
-        let path = path.wire()?;
-        let spelling = format!("{prefix}{language}/{path}");
-        if spelling.len() > SYMBOL_FQDN_BYTES_MAX {
-            return Err(SymbolFqdnViolation::Length.into());
-        }
-        Ok(Self(std::sync::Arc::from(spelling)))
-    }
-
-    /// Parses a canonical symbol address without selecting a registry or performing lookup.
-    ///
-    /// # Errors
-    /// Returns a violation for an invalid namespace, hierarchy, fragment, or encoding.
-    pub fn parse(value: &str) -> Result<Self, RiftError> {
-        if value.len() > SYMBOL_FQDN_BYTES_MAX {
-            return Err(SymbolFqdnViolation::Length.into());
-        }
-        let (namespace, language, path) = Self::decode(value)?;
-        let fqdn = Self::from_address(&namespace, &language, &path)?;
-        if fqdn.as_str() != value {
-            return Err(SymbolFqdnViolation::Noncanonical.into());
-        }
-        Ok(fqdn)
-    }
-
-    fn decode(value: &str) -> Result<(SymbolAddressNamespace, Language, SymbolPath), RiftError> {
-        let remainder = value
-            .strip_prefix(SYMBOL_URI_PREFIX)
-            .ok_or(SymbolFqdnViolation::Structure)?;
-        let (namespace, body) = remainder
-            .split_once(NAMESPACE_BOUNDARY)
-            .ok_or(SymbolFqdnViolation::Structure)?;
-        let (language, path) = body.split_once('/').ok_or(SymbolFqdnViolation::Structure)?;
-        let namespace = parse_symbol_namespace(namespace)?;
-        let language = Language::from_identity_segment(language)
-            .map_err(|_| RiftError::from(SymbolFqdnViolation::Language))?;
-        Ok((namespace, language, SymbolPath::parse(path)?))
-    }
-
-    /// Decodes the namespace, language and logical path together.
-    ///
-    /// # Panics
-    /// Panics if the spelling violates the constructor invariant.
-    #[must_use]
-    #[track_caller]
-    pub fn parts(&self) -> (SymbolAddressNamespace, Language, SymbolPath) {
-        Self::decode(self.as_str()).expect("validated symbol FQDN")
-    }
-
-    /// Returns the namespace coordinates the address names.
-    ///
-    /// # Panics
-    /// Panics if the spelling violates the constructor invariant.
-    #[must_use]
-    #[track_caller]
-    pub fn namespace(&self) -> SymbolAddressNamespace {
-        self.parts().0
-    }
-
-    /// Tests whether a defining namespace has the coordinates named by this address.
-    #[must_use]
-    pub fn matches_namespace(&self, namespace: &SymbolNamespace) -> bool {
-        self.namespace() == namespace.address_namespace()
-    }
-
-    /// Returns the semantic language and optional dialect.
-    ///
-    /// # Panics
-    /// Panics if the spelling violates the constructor invariant.
-    #[must_use]
-    #[track_caller]
-    pub fn language(&self) -> Language {
-        self.parts().1
-    }
-
-    /// Returns the module and declaration hierarchy.
-    ///
-    /// # Panics
-    /// Panics if the spelling violates the constructor invariant.
-    #[must_use]
-    #[track_caller]
-    pub fn path(&self) -> SymbolPath {
-        self.parts().2
-    }
-
-    /// Returns decoded components in module and declaration order.
-    #[must_use]
-    pub fn qualified_path(&self) -> Vec<String> {
-        self.path().as_components().to_vec()
-    }
-
-    /// Replaces the logical path within the same namespace and language.
-    ///
-    /// # Errors
-    /// Returns a violation for an invalid path or encoded address above the byte limit.
-    pub fn with_path(&self, path: &SymbolPath) -> Result<Self, RiftError> {
-        let (namespace, language, _) = Self::decode(self.as_str())?;
-        Self::from_address(&namespace, &language, path)
-    }
-
-    /// Returns the canonical spelling of this FQDN.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Takes the canonical spelling of this FQDN.
-    #[must_use]
-    pub fn into_string(self) -> String {
-        self.0.to_string()
     }
 }
 
@@ -439,7 +262,7 @@ impl SymbolAddressNamespace {
                 Ok(self.map_registry(|()| registry.as_str().to_owned()))
             }
             (Self::Package { .. }, None) | (_, Some(_)) => {
-                Err(SymbolFqdnViolation::Namespace.into())
+                Err(SymbolAddressViolation::Namespace.into())
             }
             (_, None) => Ok(self.map_registry(|()| unreachable!("non-package namespace"))),
         }
@@ -456,7 +279,7 @@ impl SymbolNamespace {
     /// Builds the defining namespace of one package in a registry.
     ///
     /// # Errors
-    /// Returns the violated namespace or length bound.
+    /// Returns the violated namespace grammar.
     pub fn registry_package(manager: &str, registry: &str, name: &str) -> Result<Self, RiftError> {
         let namespace = Self::Package {
             manager: manager.to_owned(),
@@ -465,22 +288,6 @@ impl SymbolNamespace {
         };
         namespace.validate()?;
         Ok(namespace)
-    }
-
-    fn input_bytes(&self) -> usize {
-        match self {
-            Self::Local => 0,
-            Self::NamedLocal { name } | Self::ProfileLocal { name } => name.len(),
-            Self::NamedProfileLocal { project, name } => project.len().saturating_add(name.len()),
-            Self::Package {
-                manager,
-                registry,
-                name,
-            } => [manager, registry, name]
-                .iter()
-                .fold(0usize, |total, value| total.saturating_add(value.len())),
-            Self::Runtime { runtime } => runtime.len(),
-        }
     }
 
     /// Returns the defining package registry.
@@ -495,11 +302,8 @@ impl SymbolNamespace {
     /// Validates a defining namespace before it enters a source or symbol FQDN.
     ///
     /// # Errors
-    /// Returns the violated namespace or length bound.
+    /// Returns the violated namespace grammar.
     pub fn validate(&self) -> Result<(), RiftError> {
-        if self.input_bytes() > SYMBOL_FQDN_BYTES_MAX {
-            return Err(SymbolFqdnViolation::Length.into());
-        }
         self.validate_coordinates()?;
         if let Self::Package { registry, .. } = self {
             Registry::validate(registry)?;
@@ -512,16 +316,13 @@ impl SymbolNamespace {
     /// Physical source paths remain relative to the selected project.
     ///
     /// # Errors
-    /// Returns the existing namespace or length refusal for an invalid local scope.
+    /// Returns the existing namespace refusal for an invalid local scope.
     pub fn local_scope(&self) -> Result<String, RiftError> {
         if !self.is_local() {
-            return Err(SymbolFqdnViolation::Namespace.into());
+            return Err(SymbolAddressViolation::Namespace.into());
         }
         self.validate()?;
         let scope = self.wire_namespace();
-        if scope.len() > SYMBOL_FQDN_BYTES_MAX {
-            return Err(SymbolFqdnViolation::Length.into());
-        }
         Ok(scope)
     }
 
@@ -551,26 +352,13 @@ impl<R> SymbolNamespace<R> {
         matches!(self, Self::Package { .. })
     }
 
-    /// The prefix of every FQDN for this namespace, including the `/~/` boundary.
-    /// Registry selection travels separately.
-    #[must_use]
-    pub fn symbol_prefix(&self) -> String {
-        format!(
-            "{SYMBOL_URI_PREFIX}{}{NAMESPACE_BOUNDARY}",
-            self.wire_namespace()
-        )
-    }
-
     /// The canonical namespace IRI, such as `rift://namespace/npm/@types/node`.
     ///
     /// # Errors
-    /// Returns a violation for invalid coordinates or an IRI above the encoded byte limit.
+    /// Returns a violation for invalid coordinates.
     pub fn namespace_iri(&self) -> Result<String, RiftError> {
         self.validate_coordinates()?;
         let iri = format!("{NAMESPACE_URI_PREFIX}{}", self.wire_namespace());
-        if iri.len() > SYMBOL_FQDN_BYTES_MAX {
-            return Err(SymbolFqdnViolation::Length.into());
-        }
         Ok(iri)
     }
 
@@ -627,12 +415,10 @@ impl<R> SymbolNamespace<R> {
         let accepted = match self {
             Self::Local => true,
             Self::NamedLocal { name } | Self::ProfileLocal { name } => {
-                valid_registration_name(name) && name.len() <= SYMBOL_FQDN_BYTES_MAX
+                valid_registration_name(name)
             }
             Self::NamedProfileLocal { project, name } => {
-                valid_registration_name(project)
-                    && valid_registration_name(name)
-                    && project.len().saturating_add(name.len()) <= SYMBOL_FQDN_BYTES_MAX
+                valid_registration_name(project) && valid_registration_name(name)
             }
             Self::Package { manager, name, .. } => {
                 manager.len() <= 128
@@ -645,7 +431,7 @@ impl<R> SymbolNamespace<R> {
         if accepted {
             Ok(())
         } else {
-            Err(SymbolFqdnViolation::Namespace.into())
+            Err(SymbolAddressViolation::Namespace.into())
         }
     }
 
@@ -687,26 +473,13 @@ impl<R> SymbolNamespace<R> {
     }
 }
 
-impl Serialize for SymbolFqdn {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for SymbolFqdn {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        Self::parse(&value).map_err(serde::de::Error::custom)
-    }
-}
-
 fn parse_symbol_namespace(namespace: &str) -> Result<SymbolAddressNamespace, RiftError> {
     if let Some(namespace) = local_namespace(namespace) {
         return Ok(namespace);
     }
     let (authority, spelling) = namespace
         .split_once('/')
-        .ok_or(SymbolFqdnViolation::Namespace)?;
+        .ok_or(SymbolAddressViolation::Namespace)?;
     if authority == "stdlib" {
         return Ok(SymbolNamespace::Runtime {
             runtime: spelling.to_owned(),
@@ -780,14 +553,14 @@ pub(crate) fn parse_release_namespace(
 ) -> Result<(SymbolAddressNamespace, String), RiftError> {
     let (namespace, version) = value
         .rsplit_once('@')
-        .ok_or(SymbolFqdnViolation::Structure)?;
+        .ok_or(SymbolAddressViolation::Structure)?;
     let namespace = parse_symbol_namespace(namespace)?;
     let version = decode_component(version)?;
     if !namespace.accepts_version(&version) {
-        return Err(SymbolFqdnViolation::Namespace.into());
+        return Err(SymbolAddressViolation::Namespace.into());
     }
     if namespace.release_spelling(&version) != value {
-        return Err(SymbolFqdnViolation::Noncanonical.into());
+        return Err(SymbolAddressViolation::Noncanonical.into());
     }
     Ok((namespace, version))
 }
@@ -796,7 +569,7 @@ fn decode_component(value: &str) -> Result<String, RiftError> {
     percent_decode_str(value)
         .decode_utf8()
         .map(std::borrow::Cow::into_owned)
-        .map_err(|_| RiftError::from(SymbolFqdnViolation::Encoding))
+        .map_err(|_| RiftError::from(SymbolAddressViolation::Encoding))
 }
 
 fn encode_component(value: &str) -> std::borrow::Cow<'_, str> {
@@ -831,15 +604,12 @@ pub fn valid_registration_name(value: &str) -> bool {
 /// selects its accepted registration; it does not change the source identity.
 ///
 /// # Errors
-/// Returns the existing namespace or length refusal for an invalid local scope.
+/// Returns the existing namespace refusal for an invalid local scope.
 pub fn parse_local_scope(value: &str) -> Result<SymbolNamespace, RiftError> {
-    if value.len() > SYMBOL_FQDN_BYTES_MAX {
-        return Err(SymbolFqdnViolation::Length.into());
-    }
-    let namespace = local_namespace(value).ok_or(SymbolFqdnViolation::Namespace)?;
+    let namespace = local_namespace(value).ok_or(SymbolAddressViolation::Namespace)?;
     namespace.validate()?;
     if namespace.local_scope()? != value {
-        return Err(SymbolFqdnViolation::Noncanonical.into());
+        return Err(SymbolAddressViolation::Noncanonical.into());
     }
     Ok(namespace)
 }
@@ -882,10 +652,10 @@ fn valid_registry(value: &str) -> bool {
 /// Returns a namespace violation for an invalid endpoint, or a length violation at the bound.
 pub fn canonical_registry_endpoint(value: &str) -> Result<String, RiftError> {
     if value.is_empty() || value.len() > 4096 {
-        return Err(SymbolFqdnViolation::Length.into());
+        return Err(SymbolAddressViolation::Length.into());
     }
     let url =
-        url::Url::parse(value).map_err(|_| RiftError::from(SymbolFqdnViolation::Namespace))?;
+        url::Url::parse(value).map_err(|_| RiftError::from(SymbolAddressViolation::Namespace))?;
     if url.scheme() != "https"
         || !url.username().is_empty()
         || url.password().is_some()
@@ -894,19 +664,19 @@ pub fn canonical_registry_endpoint(value: &str) -> Result<String, RiftError> {
         || url.host_str().is_none()
         || value.chars().any(char::is_control)
     {
-        return Err(SymbolFqdnViolation::Namespace.into());
+        return Err(SymbolAddressViolation::Namespace.into());
     }
     let endpoint = url
         .as_str()
         .strip_prefix("https://")
-        .ok_or(SymbolFqdnViolation::Namespace)?;
+        .ok_or(SymbolAddressViolation::Namespace)?;
     let endpoint = if url.path() == "/" {
         endpoint.strip_suffix('/').unwrap_or(endpoint)
     } else {
         endpoint
     };
     if endpoint.len() > 4096 || !valid_registry(endpoint) {
-        return Err(SymbolFqdnViolation::Namespace.into());
+        return Err(SymbolAddressViolation::Namespace.into());
     }
     Ok(endpoint.to_owned())
 }
@@ -974,11 +744,8 @@ pub fn source_unit_key_byte_is_safe(byte: u8) -> bool {
 /// Decodes one percent-encoded source address value.
 ///
 /// # Errors
-/// Returns a violation for oversized input, malformed escapes or invalid UTF-8.
+/// Returns a violation for malformed escapes or invalid UTF-8.
 pub fn decode_source_unit_key(value: &str) -> Result<String, RiftError> {
-    if value.len() > SYMBOL_FQDN_BYTES_MAX {
-        return Err(source_unit_too_long());
-    }
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -1019,7 +786,6 @@ fn source_hex_value(byte: u8) -> Option<u8> {
 pub fn source_unit_path_is_valid(value: &str) -> bool {
     let bytes = value.as_bytes();
     !bytes.is_empty()
-        && bytes.len() <= 4096
         && !value.starts_with('/')
         && !matches!(bytes, [drive, b':', ..] if drive.is_ascii_alphabetic())
         && !value.contains('\\')
@@ -1033,7 +799,7 @@ pub fn source_unit_path_is_valid(value: &str) -> bool {
 const IDENTITY_PATH_ESCAPE_SET: &AsciiSet = &COMPONENT_ESCAPE_SET.remove(b'/').remove(b'~');
 
 /// The path a file's declarations embed in their symbol addresses after the language: the
-/// released owner's namespace and `/~/`, or else the resolver and `/`, then the encoded
+/// released owner's namespace and `/`, or else the resolver and `/`, then the encoded
 /// root-relative path.
 #[must_use]
 pub fn file_identity_path<R>(
@@ -1043,7 +809,7 @@ pub fn file_identity_path<R>(
 ) -> String {
     let path = utf8_percent_encode(path, IDENTITY_PATH_ESCAPE_SET);
     match owner {
-        Some(owner) => format!("{}{NAMESPACE_BOUNDARY}{path}", owner.wire_namespace()),
+        Some(owner) => format!("{}/{path}", owner.wire_namespace()),
         None => format!("{resolver}/{path}"),
     }
 }
@@ -1062,12 +828,6 @@ fn source_unit_encoding_error() -> RiftError {
 
 fn source_unit_spelling_error() -> RiftError {
     errors::core::source_unit_id_non_canonical()
-        .identity("source_unit")
-        .error()
-}
-
-fn source_unit_too_long() -> RiftError {
-    errors::core::source_unit_id_too_long()
         .identity("source_unit")
         .error()
 }

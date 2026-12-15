@@ -1,11 +1,23 @@
 //! Publication of edges from checked file modules.
 
+const ANONYMOUS_SIGNATURE_TYPE_SOURCE: &str = concat!(
+    "export interface Reader {\n",
+    "  <Value>(value: Value): Value;\n",
+    "  <Value, Option>(value: Value, option: Option): Option;\n",
+    "  named<Value>(value: Value): Value;\n",
+    "}\n",
+    "export type Select = <Picked>(chosen: Picked) => Picked;\n",
+    "export interface Factory {\n",
+    "  new <Created>(created: Created): { value: Created };\n",
+    "}\n",
+);
+
 use super::*;
 use rift_protocol::configuration::PackageConfiguration;
 use rift_protocol::read::{EdgeDerivation, EdgeProvider, SourceLocation};
 
 fn declaration_ends_with(id: &str, expected: &str) -> bool {
-    let identity = SymbolFqdn::parse(id).expect("published symbol");
+    let identity = SymbolAddress::parse(id).expect("published symbol");
     let declarations = identity.path();
     let mut declarations = declarations.declarations().iter().rev();
     expected
@@ -14,7 +26,7 @@ fn declaration_ends_with(id: &str, expected: &str) -> bool {
 }
 
 fn declaration_contains(id: &str, expected: &str) -> bool {
-    let identity = SymbolFqdn::parse(id).expect("published symbol");
+    let identity = SymbolAddress::parse(id).expect("published symbol");
     let expected = expected.split('/').collect::<Vec<_>>();
     let (name, parent) = expected.split_last().expect("expected declaration");
     identity
@@ -28,7 +40,7 @@ fn declaration_contains(id: &str, expected: &str) -> bool {
 }
 
 fn declaration_name(id: &str) -> String {
-    SymbolFqdn::parse(id)
+    SymbolAddress::parse(id)
         .expect("published symbol")
         .path()
         .declarations()
@@ -321,7 +333,7 @@ fn typescript_quoted_member_signatures_keep_the_written_name() {
             .iter()
             .find(|row| row.source == written)
             .expect("written member signature");
-        let identity = rift_protocol::identity::SymbolFqdn::parse(declaration.symbol.as_str())
+        let identity = rift_protocol::identity::SymbolAddress::parse(declaration.symbol.as_str())
             .expect("checked member identity");
         assert_eq!(
             identity.path().declarations().last().map(String::as_str),
@@ -790,9 +802,9 @@ fn package_retains_private_properties_of_distinct_returned_literals() {
     assert!(property("opaque: 6").is_none());
 }
 
-const MODULE: &str = "rift://symbol/npm/app/~/typescript/app";
-const SIBLING: &str = "rift://symbol/npm/app/~/typescript/app/near";
-const DEPENDENCY: &str = "rift://symbol/npm/zod/~/typescript/zod#ZodType";
+const MODULE: &str = "rift://symbol/typescript/app";
+const SIBLING: &str = "rift://symbol/typescript/app/near";
+const DEPENDENCY: &str = "rift://symbol/typescript/zod#ZodType";
 const ENTRY: &str = "src/index.ts";
 const NEAR: &str = "src/near.ts";
 const MANIFEST: &str = r#"{"name":"app","version":"1.0.0","type":"module","exports":{".":{"types":"./src/index.ts"},"./near":{"types":"./src/near.ts"}},"dependencies":{"shape":"npm:zod@^4"}}"#;
@@ -854,9 +866,12 @@ fn module_imports_keep_exact_owners_ranges_and_existing_aliases() {
     assert_eq!(modules.len(), 2);
     let module = modules
         .iter()
-        .find(|object| object.fqdn.as_ref().map(SymbolFqdn::as_str) == Some(MODULE))
+        .find(|object| object.fqdn.as_ref().map(SymbolAddress::as_str) == Some(MODULE))
         .expect("checked importing module");
-    assert_eq!(module.fqdn.as_ref().map(SymbolFqdn::as_str), Some(MODULE));
+    assert_eq!(
+        module.fqdn.as_ref().map(SymbolAddress::as_str),
+        Some(MODULE)
+    );
     assert_eq!(module.name, "app");
     assert_eq!(module.origin.source_kind, SourceKind::Authored);
     assert!(module.origin.location.is_some());
@@ -876,7 +891,7 @@ fn module_imports_keep_exact_owners_ranges_and_existing_aliases() {
         .iter()
         .find(|unit| unit.path.0 == ENTRY)
         .expect("import source");
-    let owner = SymbolFqdn::parse(MODULE).expect("canonical module");
+    let owner = SymbolAddress::parse(MODULE).expect("canonical module");
     let imports = publication
         .edges
         .iter()
@@ -919,19 +934,15 @@ fn module_imports_keep_exact_owners_ranges_and_existing_aliases() {
         assert_eq!(occurrence.unit, unit.unit);
         assert_eq!(occurrence.range, TextRange { start, end });
         assert!(
-            semantics
-                .edges()
-                .outgoing(&owner)
-                .iter()
-                .any(|stored| &stored.to_protocol() == *edge)
+            super::static_edges(&semantics, &publication.revision)
+                .filter(|row| row.from == owner)
+                .any(|stored| &stored == *edge)
         );
     }
     assert!(
-        semantics
-            .edges()
-            .outgoing(&owner)
-            .iter()
-            .any(|edge| { edge.kind() == EdgeKind::Imports && edge.to().as_str() == SIBLING })
+        super::static_edges(&semantics, &publication.revision)
+            .filter(|row| row.from == owner)
+            .any(|edge| { edge.kinds == [EdgeKind::Imports] && edge.to.as_str() == SIBLING })
     );
     assert!(publication.edges.iter().any(|edge| {
         edge.kinds == [EdgeKind::Aliases]
@@ -985,7 +996,7 @@ fn typescript_local_export_references_follow_existing_package_edges() {
         .collect::<Vec<_>>();
     assert!(prior.iter().any(|edge| edge.kinds == [EdgeKind::Aliases]));
     assert_eq!(publication.edges.len(), prior.len() + 3);
-    for extra in 0..=2 {
+    {
         let mut records = Records {
             objects: publication
                 .objects
@@ -1003,9 +1014,7 @@ fn typescript_local_export_references_follow_existing_package_edges() {
             edges: prior.clone(),
             ..Records::default()
         };
-        let limits = ExactPackageLimits::new(3, 16_384)
-            .with_edges(prior.len() + extra)
-            .expect("bounded edge count");
+        let limits = ExactPackageLimits::new(3, 16_384);
         records
             .retain_ecmascript_modules(
                 &publication.namespace,
@@ -1015,12 +1024,15 @@ fn typescript_local_export_references_follow_existing_package_edges() {
                 &super::super::module::typescript::JavaScriptModulePaths::default(),
             )
             .expect("bounded module references");
-        assert_eq!(records.edges.len(), prior.len() + extra);
+        assert_eq!(records.edges.len(), prior.len() + 2);
         assert_eq!(&records.edges[..prior.len()], &prior);
-        assert_eq!(records.edges.get(prior.len()), (extra >= 1).then_some(call));
+        assert_eq!(
+            records.edges.get(prior.len()),
+            Some(&before_release_binding(call))
+        );
         assert_eq!(
             records.edges.get(prior.len() + 1),
-            (extra >= 2).then_some(reference)
+            Some(&before_release_binding(reference))
         );
     }
 }
@@ -1098,22 +1110,11 @@ fn module_imports_refuse_uncertain_sources_and_publication_bounds() {
 }
 
 #[test]
-fn module_imports_refuse_competing_units_and_do_not_spend_an_edge_past_its_bound() {
+fn module_imports_refuse_competing_units() {
     let analysis = analyze_module(SOURCE, MANIFEST, PackageConfiguration::default());
     let (publication, mut files, semantics, _) = analysis.into_parts();
     let mut objects = publication.objects;
     objects.retain(|object| object.fqdn.as_ref().is_none_or(|id| id.as_str() != MODULE));
-    let mut capped = Records {
-        objects: objects.clone(),
-        units: publication.units.clone(),
-        ..Records::default()
-    };
-    capped
-        .edges(&publication.namespace, &semantics, &files, 0)
-        .expect("capped publication");
-    assert_eq!(capped.objects, objects);
-    assert!(capped.edges.is_empty());
-
     let mut omitted = Records {
         objects: objects.clone(),
         units: publication
@@ -1125,7 +1126,7 @@ fn module_imports_refuse_competing_units_and_do_not_spend_an_edge_past_its_bound
         ..Records::default()
     };
     omitted
-        .edges(&publication.namespace, &semantics, &files, usize::MAX)
+        .edges(&publication.namespace, &semantics, &files)
         .expect("omitted source publication");
     assert_eq!(omitted.objects, objects);
     assert!(
@@ -1135,7 +1136,7 @@ fn module_imports_refuse_competing_units_and_do_not_spend_an_edge_past_its_bound
             .all(|edge| edge.from.as_str() != MODULE)
     );
 
-    let module = SymbolFqdn::parse(MODULE).expect("canonical module");
+    let module = SymbolAddress::parse(MODULE).expect("canonical module");
     let sibling = files
         .iter_mut()
         .find(|held| held.file.path().as_str() == NEAR)
@@ -1150,7 +1151,7 @@ fn module_imports_refuse_competing_units_and_do_not_spend_an_edge_past_its_bound
         ..Records::default()
     };
     records
-        .edges(&publication.namespace, &semantics, &files, usize::MAX)
+        .edges(&publication.namespace, &semantics, &files)
         .expect("competing source publication");
     assert!(
         records
@@ -1183,7 +1184,7 @@ fn analyze_javascript_module(
 
 #[test]
 fn javascript_file_module_calls_keep_the_physical_entry_and_target() {
-    const MODULE: &str = "rift://symbol/npm/beacon/~/javascript/beacon";
+    const MODULE: &str = "rift://symbol/javascript/beacon";
     for (mode, suffix, source, target_text, import) in [
         (
             "module",
@@ -1247,14 +1248,22 @@ fn javascript_file_module_calls_keep_the_physical_entry_and_target() {
                 end: start + 7
             }
         );
-        let owner = SymbolFqdn::parse(MODULE).expect("canonical owner");
+        let owner = SymbolAddress::parse(MODULE).expect("canonical owner");
         assert_eq!(
-            semantics
-                .edges()
-                .outgoing(&owner)
-                .iter()
-                .find(|row| &row.to_protocol() == calls[0])
-                .and_then(crate::edge::Edge::static_callee),
+            super::super::file_modules::owned_uses(&semantics)
+                .filter(|(from, _)| *from == &owner)
+                .find(|(from, used)| {
+                    let mut row = super::super::file_modules::protocol_use((from, used.clone()));
+                    if row.target_revision.is_none()
+                        && used
+                            .target_owner
+                            .is_none_or(|owner| found.revision.answers_for(owner))
+                    {
+                        row.target_revision = Some(found.revision.clone());
+                    }
+                    &row == calls[0]
+                })
+                .and_then(|(_, used)| used.callee),
             Some(rift_syntax::ByteRange {
                 start,
                 end: start + 5,
@@ -1367,7 +1376,7 @@ fn assert_javascript_module_imports(
 
 #[test]
 fn javascript_file_module_calls_do_not_create_a_legacy_script_owner() {
-    const MODULE: &str = "rift://symbol/npm/beacon/~/javascript/beacon";
+    const MODULE: &str = "rift://symbol/javascript/beacon";
     let analysis = analyze_javascript_module(
         "commonjs",
         "index.js",
@@ -1387,8 +1396,8 @@ fn javascript_file_module_calls_do_not_create_a_legacy_script_owner() {
 
 #[test]
 fn javascript_file_module_calls_do_not_displace_typescript_module_imports() {
-    const JS: &str = "rift://symbol/npm/beacon/~/javascript/beacon";
-    const TS: &str = "rift://symbol/npm/beacon/~/typescript/beacon";
+    const JS: &str = "rift://symbol/javascript/beacon";
+    const TS: &str = "rift://symbol/typescript/beacon";
     let analysis = fixture::package_result_with_metadata(
         ShippedLanguage::TypeScript,
         vec![
@@ -1427,7 +1436,7 @@ fn javascript_file_module_calls_do_not_displace_typescript_module_imports() {
         ..Records::default()
     };
     uncapped
-        .edges(&publication.namespace, &semantics, &files, usize::MAX)
+        .edges(&publication.namespace, &semantics, &files)
         .expect("all graph edges");
     assert!(
         uncapped
@@ -1441,26 +1450,6 @@ fn javascript_file_module_calls_do_not_displace_typescript_module_imports() {
             .iter()
             .any(|row| { row.from.as_str() == TS && row.kinds == [EdgeKind::Imports] })
     );
-    let earlier = uncapped
-        .edges
-        .iter()
-        .filter(|row| !matches!(row.from.as_str(), JS | TS))
-        .count();
-    let mut capped = Records {
-        objects,
-        units: publication.units,
-        ..Records::default()
-    };
-    capped
-        .edges(&publication.namespace, &semantics, &files, earlier + 1)
-        .expect("one place for a synthetic module edge");
-    assert!(
-        capped
-            .edges
-            .iter()
-            .any(|row| { row.from.as_str() == TS && row.kinds == [EdgeKind::Imports] })
-    );
-    assert!(capped.edges.iter().all(|row| row.from.as_str() != JS));
 }
 
 #[test]
@@ -1496,14 +1485,14 @@ export {{ owned, held }};
             Some(("package.json", &metadata)),
         )
         .expect("captured npm package");
-        let (publication, files, semantics, _) = analysis.into_parts();
+        let publication = analysis.into_parts().0;
         publication.validate_facts().expect("valid retained facts");
         let unit = publication
             .units
             .iter()
             .find(|unit| unit.path.0 == entry)
             .expect("physical entry");
-        let module = format!("rift://symbol/npm/beacon/~/{language}/beacon");
+        let module = format!("rift://symbol/{language}/beacon");
         let target_base = format!("{module}/{leaf}");
         let direct_end = source.find("const owned").expect("first declaration");
         assert_direct_module_runtime_roles(
@@ -1540,13 +1529,6 @@ export {{ owned, held }};
                     })
             }));
         }
-        assert_new_runtime_roles_follow_prior_package_edges(
-            publication,
-            &files,
-            &semantics,
-            &module,
-            language,
-        );
     }
 }
 
@@ -1598,60 +1580,7 @@ fn assert_direct_module_runtime_roles(
     }
 }
 
-fn assert_new_runtime_roles_follow_prior_package_edges(
-    publication: PackagePublication,
-    files: &[AnalyzedFile],
-    semantics: &WorkspaceSemantics,
-    module: &str,
-    language: &str,
-) {
-    let module_references = semantics
-        .edges()
-        .edges()
-        .filter(|edge| edge.is_file_module_reference())
-        .map(crate::Edge::to_protocol)
-        .collect::<Vec<_>>();
-    let callbacks = anonymous_callback_ids(&publication);
-    let available_before = publication
-        .edges
-        .iter()
-        .filter(|edge| !module_references.contains(edge))
-        .filter(|edge| !callbacks.contains(&edge.from))
-        .filter(|edge| {
-            edge.from.as_str() != module
-                || match edge.kinds.as_slice() {
-                    [EdgeKind::Calls] => language == "javascript",
-                    [EdgeKind::Reads | EdgeKind::Writes] => false,
-                    _ => true,
-                }
-        })
-        .collect::<Vec<_>>();
-    let mut capped = Records {
-        objects: publication
-            .objects
-            .into_iter()
-            .filter(|object| object.fqdn.as_ref().is_none_or(|id| id.as_str() != module))
-            .collect(),
-        units: publication.units,
-        ..Records::default()
-    };
-    capped
-        .edges(
-            &publication.namespace,
-            semantics,
-            files,
-            available_before.len(),
-        )
-        .expect("existing module edges fit the previous complete capacity");
-    assert_eq!(capped.edges.len(), available_before.len());
-    assert!(
-        available_before
-            .iter()
-            .all(|edge| capped.edges.contains(edge))
-    );
-}
-
-fn anonymous_callback_ids(publication: &PackagePublication) -> BTreeSet<&SymbolFqdn> {
+fn anonymous_callback_ids(publication: &PackagePublication) -> BTreeSet<&SymbolAddress> {
     publication
         .objects
         .iter()
@@ -1729,7 +1658,7 @@ fn npm_complete_file_modules_can_publish_without_outgoing_edges() {
                 unit.path.0 == entry && unit.source == source && unit.source_complete
             })
         );
-        let id = format!("rift://symbol/npm/beacon/~/{language}/beacon");
+        let id = format!("rift://symbol/{language}/beacon");
         let symbols = publication
             .objects
             .iter()
@@ -1834,7 +1763,7 @@ fn assert_empty_module_respects_the_symbol_bound(
         ..Records::default()
     };
     bounded
-        .edges(&publication.namespace, semantics, files, usize::MAX)
+        .edges(&publication.namespace, semantics, files)
         .expect("bounded file module publication");
     assert!(bounded.objects.is_empty());
     assert!(bounded.symbols_truncated);
@@ -1867,7 +1796,7 @@ fn empty_file_modules_refuse_a_competing_selected_source() {
         ..Records::default()
     };
     records
-        .edges(&publication.namespace, &semantics, &files, usize::MAX)
+        .edges(&publication.namespace, &semantics, &files)
         .expect("competing source publication");
     assert!(records.objects.iter().all(|object| {
         object
@@ -1880,8 +1809,8 @@ fn empty_file_modules_refuse_a_competing_selected_source() {
 
 #[test]
 fn empty_file_module_objects_follow_existing_module_edge_owners_at_the_cap() {
-    const ENTRY: &str = "rift://symbol/npm/beacon/~/javascript/beacon";
-    const WORKER: &str = "rift://symbol/npm/beacon/~/javascript/beacon/worker.mjs";
+    const ENTRY: &str = "rift://symbol/javascript/beacon";
+    const WORKER: &str = "rift://symbol/javascript/beacon/worker.mjs";
 
     let analysis = fixture::package_result_with_metadata(
         ShippedLanguage::JavaScript,
@@ -1922,7 +1851,7 @@ fn empty_file_module_objects_follow_existing_module_edge_owners_at_the_cap() {
         ..Records::default()
     };
     capped
-        .edges(&publication.namespace, &semantics, &files, usize::MAX)
+        .edges(&publication.namespace, &semantics, &files)
         .expect("prior worker module retained within the bound");
     let worker = capped
         .objects
@@ -1970,7 +1899,7 @@ fn npm_commonjs_module_reads_follow_the_written_binding() {
         .iter()
         .find(|unit| unit.path.0 == "index.js")
         .expect("checked CommonJS unit");
-    let module = "rift://symbol/npm/beacon/~/javascript/beacon";
+    let module = "rift://symbol/javascript/beacon";
     let neighbor = format!("{module}/neighbor.js");
     for target in [module, neighbor.as_str()] {
         assert!(found.declarations.iter().any(|row| {
@@ -2033,7 +1962,7 @@ fn npm_constructor_calls_an_imported_stable_class_value() {
         .iter()
         .find(|unit| unit.path.0 == "index.mjs")
         .expect("checked constructor unit");
-    let module = "rift://symbol/npm/beacon/~/javascript/beacon";
+    let module = "rift://symbol/javascript/beacon";
     let from = format!("{module}#Holder/constructor");
     for (written, suffix, expected) in [
         ("new Target()", "Target", true),
@@ -2481,130 +2410,6 @@ fn package_retains_named_call_argument_properties_without_moving_assigned_keys()
     );
 }
 
-#[test]
-fn non_entry_literal_contains_uses_only_the_capacity_left_by_existing_edges() {
-    const INPUT: &str = r#"
-import { inspect } from "../index.mjs";
-export function choose() {
-  inspect({ code: "first" });
-  inspect({ code: "second" });
-  const options = { code: "named" };
-  return inspect(options);
-}
-"#;
-    let mut package = fixture::identity();
-    package.manager = "npm".to_owned();
-    package.registry = "registry.npmjs.org".to_owned();
-    let owner = package.namespace().expect("owner");
-    let origin = fixture::origin(&package);
-    let language = ShippedLanguage::JavaScript.language();
-    let root = ProjectPath::new("index.mjs").expect("entry");
-    let non_entry = ProjectPath::new("lib/choose.mjs").expect("non-entry");
-    let manifest = ProjectPath::new("package.json").expect("manifest");
-    let files = [
-        PackageSource::new(
-            &root,
-            "export function inspect(value) { return value.code; }",
-        ),
-        PackageSource::new(&non_entry, INPUT),
-    ];
-    let metadata = [PackageSource::new(
-        &manifest,
-        r#"{"name":"beacon","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
-    )];
-    let publication = |edge_cap| {
-        let limits = ExactPackageLimits::new(3, 4096)
-            .with_edges(edge_cap)
-            .expect("bounded edges");
-        let input = ExactPackageInput::new(&owner, &language, &origin, &files, limits)
-            .expect("bounded archive facts")
-            .with_framework_context(&metadata, &[])
-            .expect("npm manifest");
-        let analysis = PackageAnalyzer::analyze(input, 1).expect("publication");
-        analysis.into_parts().0
-    };
-    let bounded = publication(8);
-    assert_prior_literal_edges(&bounded, INPUT);
-    let roomy = publication(64);
-    for prior in &bounded.edges {
-        assert!(roomy.edges.contains(prior));
-    }
-    let optional = roomy
-        .edges
-        .iter()
-        .filter(|edge| {
-            edge.kinds == [EdgeKind::Contains]
-                && declaration_contains(edge.to.as_str(), "choose/code#")
-        })
-        .map(|edge| {
-            offset_in(
-                edge.occurrence
-                    .as_ref()
-                    .expect("literal property")
-                    .range
-                    .start,
-            )
-        })
-        .collect::<BTreeSet<_>>();
-    assert_eq!(optional, BTreeSet::from([80, 110]));
-}
-
-fn assert_prior_literal_edges(bounded: &PackagePublication, input: &str) {
-    let expected = [
-        (
-            EdgeKind::Contains,
-            "choose",
-            "choose/options",
-            "options",
-            137,
-        ),
-        (EdgeKind::Reads, "choose", "choose/options", "options", 183),
-        (
-            EdgeKind::Calls,
-            "choose",
-            "inspect",
-            r#"inspect({ code: "first" })"#,
-            70,
-        ),
-        (
-            EdgeKind::Calls,
-            "choose",
-            "inspect",
-            r#"inspect({ code: "second" })"#,
-            100,
-        ),
-        (
-            EdgeKind::Calls,
-            "choose",
-            "inspect",
-            "inspect(options)",
-            175,
-        ),
-        (EdgeKind::Imports, "/choose.mjs", "inspect", "inspect", 10),
-    ];
-    assert_eq!(bounded.edges.len(), expected.len());
-    for (kind, from, to, text, start) in expected {
-        assert!(
-            bounded.edges.iter().any(|edge| {
-                let source = if kind == EdgeKind::Imports {
-                    edge.from.as_str().ends_with(from)
-                } else {
-                    declaration_ends_with(edge.from.as_str(), from)
-                };
-                edge.kinds == [kind]
-                    && source
-                    && declaration_ends_with(edge.to.as_str(), to)
-                    && edge.occurrence.as_ref().is_some_and(|occurrence| {
-                        occurrence.unit.as_str().ends_with("lib/choose.mjs")
-                            && offset_in(occurrence.range.start) == start
-                            && input.get(start..offset_in(occurrence.range.end)) == Some(text)
-                    })
-            }),
-            "{kind:?} {from} {to} {text}"
-        );
-    }
-}
-
 const SCOPED_INITIALIZER_PROPERTIES: &str = r#"
 import { inspect } from "../index.mjs";
 export function initialize(first) {
@@ -2688,7 +2493,7 @@ fn non_entry_literal_properties_keep_uniquely_named_descendants() {
         "const ordinary = { details: { existing: 5 } };\n",
         "export const marker = ordinary;\n",
     );
-    let analyzed = non_entry_lexical_binding_analysis(SOURCE, 96);
+    let analyzed = non_entry_lexical_binding_analysis(SOURCE);
     let graph = analyzed.publication();
     graph.validate_facts().expect("checked owner paths");
     let declaration = |written: &str| {
@@ -2728,7 +2533,7 @@ fn non_entry_literal_properties_keep_uniquely_named_descendants() {
         declaration("existing: 5").symbol.as_str(),
         "ordinary/details/existing"
     ));
-    let limited = non_entry_lexical_binding_analysis(SOURCE, 2);
+    let limited = non_entry_lexical_binding_analysis(SOURCE);
     assert_eq!(limited.publication().declarations, graph.declarations);
     assert!(
         limited
@@ -2750,7 +2555,7 @@ fn object_elements_of_a_written_call_array_keep_distinct_property_declarations()
         "  keep('computed', [{ [key]: 'other' }]);\n",
         "}\n",
     );
-    let analyzed = non_entry_lexical_binding_analysis(SOURCE, 128);
+    let analyzed = non_entry_lexical_binding_analysis(SOURCE);
     let graph = analyzed.publication();
     graph.validate_facts().expect("written call array");
     let mut seen = BTreeSet::new();
@@ -2791,15 +2596,6 @@ fn object_elements_of_a_written_call_array_keep_distinct_property_declarations()
                     && site.unit.as_str().ends_with("reader.mjs")
             })
     }));
-    let capped = non_entry_lexical_binding_analysis(SOURCE, 2);
-    assert_eq!(capped.publication().declarations, graph.declarations);
-    assert!(
-        capped
-            .publication()
-            .edges
-            .iter()
-            .all(|edge| graph.edges.contains(edge))
-    );
 }
 
 #[test]
@@ -2941,7 +2737,7 @@ fn npm_callback_parameter_keeps_a_same_named_module_export() {
             object.name == "item" && object.kinds.contains(&SymbolKind::Parameter)
         })
     );
-    let module = "rift://symbol/npm/beacon/~/javascript/beacon";
+    let module = "rift://symbol/javascript/beacon";
     let unit = found
         .units
         .iter()
@@ -3381,7 +3177,7 @@ fn non_entry_javascript_lexical_bindings_keep_their_physical_scope() {
         "  { const result = 2; return result; }\n",
         "}\n",
     );
-    let analysis = non_entry_lexical_binding_analysis(SOURCE, 64);
+    let analysis = non_entry_lexical_binding_analysis(SOURCE);
     let found = analysis.publication();
     found
         .validate_facts()
@@ -3442,7 +3238,7 @@ fn non_entry_javascript_lexical_bindings_keep_their_physical_scope() {
         "const external = 8;\n",
         "run(() => { const external = 1; return external; });\n",
     );
-    let without_override = non_entry_lexical_binding_analysis(module_scope, 64);
+    let without_override = non_entry_lexical_binding_analysis(module_scope);
     let rows = &without_override.publication().declarations;
     let actual = rows
         .iter()
@@ -3455,7 +3251,7 @@ fn non_entry_javascript_lexical_bindings_keep_their_physical_scope() {
     ]
     .map(|(text, name)| {
         (
-            format!("rift://symbol/npm/beacon/~/javascript/beacon/reader.mjs#{name}"),
+            format!("rift://symbol/javascript/beacon/reader.mjs#{name}"),
             module_runtime_range(module_scope.find(text).expect("written binding"), text),
             text,
         )
@@ -3467,14 +3263,9 @@ fn non_entry_javascript_lexical_bindings_keep_their_physical_scope() {
             .map(|(id, range, text)| (id.as_str(), range.clone(), *text))
             .collect()
     );
-
-    let bounded = non_entry_lexical_binding_analysis(SOURCE, 2);
-    let bounded = bounded.publication();
-    assert!(bounded.edges.iter().all(|edge| primary.contains(edge)));
-    assert_eq!(bounded.declarations, found.declarations);
 }
 
-fn non_entry_lexical_binding_analysis(source: &str, edge_cap: usize) -> PackageAnalysis {
+fn non_entry_lexical_binding_analysis(source: &str) -> PackageAnalysis {
     let mut package = fixture::identity();
     package.manager = "npm".to_owned();
     package.registry = "registry.npmjs.org".to_owned();
@@ -3492,9 +3283,7 @@ fn non_entry_lexical_binding_analysis(source: &str, edge_cap: usize) -> PackageA
         &manifest,
         r#"{"name":"beacon","version":"1.0.0","type":"module","main":"./index.mjs"}"#,
     )];
-    let limits = ExactPackageLimits::new(3, 4096)
-        .with_edges(edge_cap)
-        .expect("edge cap");
+    let limits = ExactPackageLimits::new(3, 4096);
     let input = ExactPackageInput::new(&owner, &language, &origin, &files, limits)
         .expect("checked source files")
         .with_framework_context(&context, &[])
@@ -4195,7 +3984,7 @@ fn non_entry_javascript_patterns_keep_their_written_lexical_bindings() {
         "  { const [value] = source; return value; }\n",
         "}\n",
     );
-    let analysis = non_entry_lexical_binding_analysis(SOURCE, 64);
+    let analysis = non_entry_lexical_binding_analysis(SOURCE);
     let found = analysis.publication();
     found
         .validate_facts()
@@ -4249,7 +4038,7 @@ fn non_entry_javascript_member_calls_keep_separate_argument_properties() {
         "  return receiver.read(named);\n",
         "}\n",
     );
-    let analysis = non_entry_lexical_binding_analysis(SOURCE, 64);
+    let analysis = non_entry_lexical_binding_analysis(SOURCE);
     let found = analysis.publication();
     found
         .validate_facts()
@@ -4364,7 +4153,7 @@ fn class_method_arguments_keep_written_properties_beside_local_names() {
         "  wrap(input, options) { return options; }\n",
         "}\n",
     );
-    let collected = non_entry_lexical_binding_analysis(SOURCE, 64);
+    let collected = non_entry_lexical_binding_analysis(SOURCE);
     let publication = collected.publication();
     publication.validate_facts().expect("valid package facts");
     assert!(
@@ -4414,7 +4203,7 @@ fn non_entry_class_methods_keep_properties_of_returned_call_arguments() {
         "  }\n",
         "}\n",
     );
-    let analysis = non_entry_lexical_binding_analysis(SOURCE, 64);
+    let analysis = non_entry_lexical_binding_analysis(SOURCE);
     let found = analysis.publication();
     found
         .validate_facts()
@@ -4461,16 +4250,6 @@ fn non_entry_class_methods_keep_properties_of_returned_call_arguments() {
         (range.start, range.end)
     });
     assert_eq!(calls, written.into_iter().collect());
-
-    let bounded = non_entry_lexical_binding_analysis(SOURCE, 2);
-    assert_eq!(bounded.publication().declarations, found.declarations);
-    assert!(
-        bounded
-            .publication()
-            .edges
-            .iter()
-            .all(|edge| found.edges.contains(edge))
-    );
 }
 
 #[test]
@@ -4492,7 +4271,7 @@ fn non_entry_named_class_methods_keep_properties_in_separate_return_literals() {
         "  }\n",
         "}\n",
     );
-    let analysis = non_entry_lexical_binding_analysis(SOURCE, 48);
+    let analysis = non_entry_lexical_binding_analysis(SOURCE);
     let found = analysis.publication();
     found
         .validate_facts()
@@ -4539,15 +4318,6 @@ fn non_entry_named_class_methods_keep_properties_in_separate_return_literals() {
             .iter()
             .all(|row| { !matches!(row.source.as_str(), "unknown: 3" | "unknown: 4") })
     );
-    let bounded = non_entry_lexical_binding_analysis(SOURCE, 2);
-    assert_eq!(bounded.publication().declarations, found.declarations);
-    assert!(
-        bounded
-            .publication()
-            .edges
-            .iter()
-            .all(|edge| found.edges.contains(edge))
-    );
 }
 
 #[test]
@@ -4562,7 +4332,7 @@ fn non_entry_conditional_returns_keep_distinct_literal_branch_properties() {
         "}\n",
         "export function caller(first) { const result = build(first); return result.state; }\n",
     );
-    let analysis = non_entry_lexical_binding_analysis(SOURCE, 64);
+    let analysis = non_entry_lexical_binding_analysis(SOURCE);
     let found = analysis.publication();
     found
         .validate_facts()
@@ -4601,15 +4371,6 @@ fn non_entry_conditional_returns_keep_distinct_literal_branch_properties() {
             .iter()
             .all(|edge| { edge.kinds != [EdgeKind::Reads] || !identities.contains(&edge.to) })
     );
-    let bounded = non_entry_lexical_binding_analysis(SOURCE, 2);
-    assert_eq!(bounded.publication().declarations, found.declarations);
-    assert!(
-        bounded
-            .publication()
-            .edges
-            .iter()
-            .all(|edge| found.edges.contains(edge))
-    );
 }
 
 #[test]
@@ -4621,7 +4382,7 @@ fn package_javascript_callback_patterns_keep_separate_reads() {
         "  return [left, fromTuple([4]), records.map(({value}) => value + 1)];\n",
         "}\n",
     );
-    let analysis = non_entry_lexical_binding_analysis(SOURCE, 24);
+    let analysis = non_entry_lexical_binding_analysis(SOURCE);
     let publication = analysis.publication();
     publication
         .validate_facts()
@@ -4665,15 +4426,6 @@ fn package_javascript_callback_patterns_keep_separate_reads() {
             && declaration_ends_with(edge.to.as_str(), "project/fromTuple")
             && edge.kinds == [EdgeKind::Calls]
     }));
-    let bounded = non_entry_lexical_binding_analysis(SOURCE, 2);
-    assert_eq!(bounded.publication().declarations, publication.declarations);
-    assert!(
-        bounded
-            .publication()
-            .edges
-            .iter()
-            .all(|edge| { publication.edges.contains(edge) && !symbols.contains(&edge.to) })
-    );
 }
 
 #[test]
@@ -4688,7 +4440,7 @@ fn non_entry_returns_keep_nested_keys_under_their_physical_parent() {
         "  return { opaque: { key: 5, key: 6 } };\n",
         "}\n",
     );
-    let analysis = non_entry_lexical_binding_analysis(SOURCE, 48);
+    let analysis = non_entry_lexical_binding_analysis(SOURCE);
     let found = analysis.publication();
     found.validate_facts().expect("authored nested properties");
 
@@ -4722,15 +4474,6 @@ fn non_entry_returns_keep_nested_keys_under_their_physical_parent() {
             .iter()
             .all(|row| !row.source.starts_with("key: "))
     );
-    let bounded = non_entry_lexical_binding_analysis(SOURCE, 2);
-    assert_eq!(bounded.publication().declarations, found.declarations);
-    assert!(
-        bounded
-            .publication()
-            .edges
-            .iter()
-            .all(|edge| found.edges.contains(edge))
-    );
 }
 
 #[test]
@@ -4744,7 +4487,7 @@ fn non_entry_callbacks_keep_properties_in_distinct_call_arguments() {
         "  });\n",
         "}\n",
     );
-    let analysis = non_entry_lexical_binding_analysis(SOURCE, 48);
+    let analysis = non_entry_lexical_binding_analysis(SOURCE);
     let found = analysis.publication();
     found
         .validate_facts()
@@ -4773,31 +4516,6 @@ fn non_entry_callbacks_keep_properties_in_distinct_call_arguments() {
         .map(|(start, _)| u64::try_from(start + "return ".len()).expect("call position"))
         .collect::<BTreeSet<_>>();
     assert_eq!(calls, written);
-    let bounded = non_entry_lexical_binding_analysis(SOURCE, 2);
-    let bounded = bounded.publication();
-    let full_callbacks = anonymous_callback_ids(found);
-    let bounded_callbacks = anonymous_callback_ids(bounded);
-    assert_eq!(full_callbacks.len(), 1);
-    assert!(bounded_callbacks.is_subset(&full_callbacks));
-    assert_eq!(
-        bounded
-            .declarations
-            .iter()
-            .filter(|row| !bounded_callbacks.contains(&row.symbol))
-            .collect::<Vec<_>>(),
-        found
-            .declarations
-            .iter()
-            .filter(|row| !full_callbacks.contains(&row.symbol))
-            .collect::<Vec<_>>()
-    );
-    assert!(bounded_callbacks.iter().all(|callback| {
-        bounded
-            .edges
-            .iter()
-            .any(|edge| &edge.from == *callback && edge.kinds == [EdgeKind::Calls])
-    }));
-    assert!(bounded.edges.iter().all(|edge| found.edges.contains(edge)));
 }
 
 #[test]
@@ -4817,7 +4535,7 @@ fn admitted_anonymous_callbacks_keep_written_argument_properties() {
         "  });\n",
         "});\n",
     );
-    let analysis = non_entry_lexical_binding_analysis(SOURCE, 128);
+    let analysis = non_entry_lexical_binding_analysis(SOURCE);
     let graph = analysis.publication();
     graph.validate_facts().expect("argument properties");
     let callers = anonymous_callback_ids(graph);
@@ -4894,10 +4612,6 @@ fn admitted_anonymous_callbacks_keep_written_argument_properties() {
             .iter()
             .any(|row| row.source == "state: 'unknown'")
     );
-    let capped = non_entry_lexical_binding_analysis(SOURCE, 2);
-    let capped = capped.publication();
-    assert!(capped.edges.len() <= 2);
-    assert!(capped.edges.iter().all(|edge| graph.edges.contains(edge)));
 }
 
 #[test]
@@ -4914,7 +4628,7 @@ fn scoped_call_initializers_keep_argument_properties_without_result_reads() {
         "  return record.code;\n",
         "}\n",
     );
-    let analysis = non_entry_lexical_binding_analysis(SOURCE, 48);
+    let analysis = non_entry_lexical_binding_analysis(SOURCE);
     let found = analysis.publication();
     found.validate_facts().expect("physical call arguments");
     let declaration = |written: &str| {
@@ -4964,15 +4678,6 @@ fn scoped_call_initializers_keep_argument_properties_without_result_reads() {
         declaration("record").symbol.as_str(),
         "record#0"
     ));
-    let bounded = non_entry_lexical_binding_analysis(SOURCE, 2);
-    assert_eq!(bounded.publication().declarations, found.declarations);
-    assert!(
-        bounded
-            .publication()
-            .edges
-            .iter()
-            .all(|edge| found.edges.contains(edge))
-    );
 }
 
 #[test]
@@ -4988,7 +4693,7 @@ fn non_entry_callable_initializers_keep_literal_argument_properties() {
         "  return choose(first);\n",
         "}\n",
     );
-    let analysis = non_entry_lexical_binding_analysis(SOURCE, 48);
+    let analysis = non_entry_lexical_binding_analysis(SOURCE);
     let found = analysis.publication();
     found
         .validate_facts()
@@ -5034,15 +4739,6 @@ fn non_entry_callable_initializers_keep_literal_argument_properties() {
                 })
         }));
     }
-    let bounded = non_entry_lexical_binding_analysis(SOURCE, 2);
-    assert_eq!(bounded.publication().declarations, found.declarations);
-    assert!(
-        bounded
-            .publication()
-            .edges
-            .iter()
-            .all(|edge| found.edges.contains(edge))
-    );
 }
 
 #[test]
@@ -5052,7 +4748,7 @@ fn javascript_file_modules_keep_local_names_without_an_established_method() {
         "  ? { decode(text) { const result = text; return result; } }\n",
         "  : { decode(text) { const result = String(text); return result; } };\n",
     );
-    let analysis = non_entry_lexical_binding_analysis(SOURCE, 64);
+    let analysis = non_entry_lexical_binding_analysis(SOURCE);
     let found = analysis.publication();
     found.validate_facts().expect("physical private bindings");
     assert!(
@@ -5076,7 +4772,7 @@ fn javascript_file_modules_keep_local_names_without_an_established_method() {
             .find(|row| row.source == written && row.range == module_runtime_range(start, written))
             .expect("physical local under a checked file module");
         assert!(!row.public);
-        let identity = rift_protocol::identity::SymbolFqdn::parse(row.symbol.as_str())
+        let identity = rift_protocol::identity::SymbolAddress::parse(row.symbol.as_str())
             .expect("checked identity");
         assert_eq!(identity.path().specifier(), "beacon/reader.mjs");
         assert!(
@@ -5105,7 +4801,7 @@ fn javascript_file_modules_keep_local_names_without_an_established_method() {
         assert_eq!(site.range, module_runtime_range(position, "result"));
     }
     assert_eq!(names.len(), 2);
-    let repeated = non_entry_lexical_binding_analysis(SOURCE, 64);
+    let repeated = non_entry_lexical_binding_analysis(SOURCE);
     let repeated_names = repeated
         .publication()
         .declarations
@@ -5182,7 +4878,7 @@ fn returned_literals_keep_proved_properties_when_a_same_named_owner_is_opaque() 
         "  return { status: 'last' };\n",
         "}\n",
     );
-    let analysis = non_entry_lexical_binding_analysis(SOURCE, 48);
+    let analysis = non_entry_lexical_binding_analysis(SOURCE);
     let found = analysis.publication();
     found.validate_facts().expect("proved returned properties");
     let properties = ["status: 'initial'", "status: 'last'"].map(|written| {
@@ -5208,15 +4904,6 @@ fn returned_literals_keep_proved_properties_when_a_same_named_owner_is_opaque() 
             && declaration_ends_with(row.from.as_str(), "build")
             && declaration_ends_with(row.to.as_str(), "inspect")
     }));
-    let bounded = non_entry_lexical_binding_analysis(SOURCE, 2);
-    assert_eq!(bounded.publication().declarations, found.declarations);
-    assert!(
-        bounded
-            .publication()
-            .edges
-            .iter()
-            .all(|edge| found.edges.contains(edge))
-    );
 }
 
 const JAVASCRIPT_LEXICAL_ALIASES: &str = concat!(
@@ -5251,7 +4938,7 @@ const JAVASCRIPT_LEXICAL_ALIASES: &str = concat!(
 
 #[test]
 fn javascript_calls_follow_unchanged_local_function_aliases() {
-    let analysis = non_entry_lexical_binding_analysis(JAVASCRIPT_LEXICAL_ALIASES, 96);
+    let analysis = non_entry_lexical_binding_analysis(JAVASCRIPT_LEXICAL_ALIASES);
     let found = analysis.publication();
     found.validate_facts().expect("checked function aliases");
     let unit = found
@@ -5309,26 +4996,6 @@ fn javascript_calls_follow_unchanged_local_function_aliases() {
                 })
         }));
     }
-    let incumbent = found
-        .edges
-        .iter()
-        .filter(|edge| {
-            edge.kinds != [EdgeKind::Calls] || !declaration_ends_with(edge.to.as_str(), "leaf")
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let bounded = non_entry_lexical_binding_analysis(JAVASCRIPT_LEXICAL_ALIASES, incumbent.len());
-    assert_eq!(bounded.publication().declarations, found.declarations);
-    assert!(
-        bounded
-            .publication()
-            .edges
-            .iter()
-            .all(|edge| incumbent.contains(edge))
-    );
-    assert!(bounded.publication().edges.iter().any(|edge| {
-        declaration_ends_with(edge.to.as_str(), "branch") && edge.kinds == [EdgeKind::Calls]
-    }));
 }
 
 #[test]
@@ -5401,7 +5068,7 @@ const JAVASCRIPT_ASSIGNED_RESULTS: &str = concat!(
 #[test]
 fn javascript_members_follow_a_single_checked_call_result_assignment() {
     let source = JAVASCRIPT_ASSIGNED_RESULTS;
-    let analysis = non_entry_lexical_binding_analysis(source, 120);
+    let analysis = non_entry_lexical_binding_analysis(source);
     let found = analysis.publication();
     found.validate_facts().expect("checked assignment results");
     let unit = found
@@ -5461,15 +5128,6 @@ fn javascript_members_follow_a_single_checked_call_result_assignment() {
             .count(),
         4
     );
-    let bounded = non_entry_lexical_binding_analysis(source, found.edges.len() - new_edges.len());
-    assert_eq!(bounded.publication().declarations, found.declarations);
-    assert!(
-        bounded
-            .publication()
-            .edges
-            .iter()
-            .all(|edge| { found.edges.contains(edge) && !new_edges.contains(edge) })
-    );
 }
 
 #[test]
@@ -5527,7 +5185,7 @@ fn javascript_nested_property_arrays_keep_separate_written_slots() {
             .iter()
             .find(|row| &row.unit == unit && row.range == range && row.source == written)
             .unwrap_or_else(|| panic!("missing written nested array property {written}"));
-        let identity = SymbolFqdn::parse(row.symbol.as_str()).expect("property identity");
+        let identity = SymbolAddress::parse(row.symbol.as_str()).expect("property identity");
         let path = identity.path();
         let path = path.declarations();
         let parent = &path[path.len() - 2];
@@ -5571,7 +5229,7 @@ fn javascript_array_records_keep_separate_written_properties() {
         "];\n",
         "export function read(index) { return records[index].flag; }\n",
     );
-    let analysis = non_entry_lexical_binding_analysis(SOURCE, 64);
+    let analysis = non_entry_lexical_binding_analysis(SOURCE);
     let found = analysis.publication();
     found.validate_facts().expect("valid array property facts");
     let property = |written: &str| {
@@ -5589,7 +5247,7 @@ fn javascript_array_records_keep_separate_written_properties() {
     assert_eq!(first.symbol, repeated.symbol);
     assert_ne!(first.symbol, second.symbol);
     for row in [first, second] {
-        let identity = rift_protocol::identity::SymbolFqdn::parse(row.symbol.as_str())
+        let identity = rift_protocol::identity::SymbolAddress::parse(row.symbol.as_str())
             .expect("checked array property identity");
         assert_eq!(
             identity.path().declarations().first().map(String::as_str),
@@ -5621,15 +5279,6 @@ fn javascript_array_records_keep_separate_written_properties() {
         !edge.kinds.contains(&EdgeKind::Reads)
             || (edge.to != first.symbol && edge.to != second.symbol)
     }));
-    let bounded = non_entry_lexical_binding_analysis(SOURCE, 2);
-    assert_eq!(bounded.publication().declarations, found.declarations);
-    assert!(
-        bounded
-            .publication()
-            .edges
-            .iter()
-            .all(|edge| found.edges.contains(edge))
-    );
 }
 
 #[test]
@@ -5644,7 +5293,7 @@ fn checked_local_assignments_keep_exact_literal_properties_under_the_written_fun
         "  return token;\n",
         "}\n",
     );
-    let analysis = non_entry_lexical_binding_analysis(SOURCE, 64);
+    let analysis = non_entry_lexical_binding_analysis(SOURCE);
     let found = analysis.publication();
     found
         .validate_facts()
@@ -5708,7 +5357,7 @@ fn checked_local_assignments_keep_exact_literal_properties_under_the_written_fun
             "  { let token; token.entries = [{ kind: 'nested', line: 3 }]; }",
         ),
     ] {
-        let control = non_entry_lexical_binding_analysis(&source, 64);
+        let control = non_entry_lexical_binding_analysis(&source);
         assert!(
             !control
                 .publication()
@@ -6121,7 +5770,7 @@ fn ecmascript_anonymous_arguments_own_their_exact_inner_calls() {
             Some(("package.json", &manifest)),
         )
         .expect("checked ECMAScript source");
-        let (found, files, semantics, _) = analysis.into_parts();
+        let found = analysis.into_parts().0;
         found.validate_facts().expect("valid callback call facts");
         let unit = &found.units[0].unit;
         let ranges = CALLBACK_CALL_SOURCE
@@ -6198,95 +5847,8 @@ fn ecmascript_anonymous_arguments_own_their_exact_inner_calls() {
                 .iter()
                 .all(|edge| !declaration_ends_with(edge.to.as_str(), "missing"))
         );
-        assert_callback_edge_capacity(&found, &files, &semantics, &callers, ranges[2].start);
     }
 }
-
-fn assert_callback_edge_capacity(
-    found: &PackagePublication,
-    files: &[AnalyzedFile],
-    semantics: &WorkspaceSemantics,
-    callers: &BTreeSet<SymbolFqdn>,
-    first_enclosed: u64,
-) {
-    let enclosing = found
-        .objects
-        .iter()
-        .find_map(|row| {
-            row.fqdn
-                .as_ref()
-                .filter(|id| declaration_ends_with(id.as_str(), "enclosing"))
-        })
-        .expect("named enclosing callable");
-    let admitted = found
-        .edges
-        .iter()
-        .filter(|edge| {
-            !callers.contains(&edge.from)
-                || edge
-                    .occurrence
-                    .as_ref()
-                    .is_some_and(|site| site.range.start >= first_enclosed)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let mut earlier = admitted.clone();
-    for edge in &mut earlier {
-        if callers.contains(&edge.from) {
-            edge.from.clone_from(enclosing);
-        }
-    }
-    let mut records = Records {
-        units: found.units.clone(),
-        objects: found
-            .objects
-            .iter()
-            .filter(|row| row.fqdn.as_ref().is_none_or(|id| !callers.contains(id)))
-            .cloned()
-            .collect(),
-        declarations: found
-            .declarations
-            .iter()
-            .filter(|row| !callers.contains(&row.symbol))
-            .cloned()
-            .collect(),
-        edges: earlier,
-        ..Records::default()
-    };
-    let limits = ExactPackageLimits::new(4096, 4096)
-        .with_edges(admitted.len())
-        .expect("edge bound");
-    records
-        .retain_ecmascript_callback_edges(
-            &found.namespace,
-            files,
-            semantics,
-            limits,
-            EdgeKind::Calls,
-        )
-        .expect("bounded calls");
-    assert_eq!(records.edges, admitted);
-    assert_eq!(
-        records
-            .declarations
-            .iter()
-            .filter(|row| callers.contains(&row.symbol))
-            .count(),
-        2
-    );
-}
-
-const ANONYMOUS_SIGNATURE_TYPE_SOURCE: &str = concat!(
-    "export interface Reader {\n",
-    "  <Value>(value: Value): Value;\n",
-    "  <Value, Option>(value: Value, option: Option): Option;\n",
-    "  named<Value>(value: Value): Value;\n",
-    "}\n",
-    "export type Select = <Picked>(chosen: Picked) => Picked;\n",
-    "export interface Factory {\n",
-    "  new <Created>(created: Created): { value: Created };\n",
-    "}\n",
-);
 
 #[test]
 fn typescript_anonymous_signatures_keep_each_written_type_parameter_and_use() {
@@ -6432,7 +5994,7 @@ fn javascript_nested_array_elements_keep_checked_property_owners() {
             .iter()
             .find(|row| &row.unit == unit && row.range == range && row.source == written)
             .unwrap_or_else(|| panic!("missing written array element property {written}"));
-        let identity = SymbolFqdn::parse(row.symbol.as_str()).expect("property identity");
+        let identity = SymbolAddress::parse(row.symbol.as_str()).expect("property identity");
         let path = identity.path();
         let path = path.declarations();
         assert_eq!(path[path.len() - 2], owner);
@@ -7043,7 +6605,7 @@ fn checked_private_import_keeps_the_runtime_same_manifest_closure() {
             assert_eq!(held.is_some(), admitted, "{path}");
             if let Some(held) = held {
                 assert!(held.source_complete && !held.public);
-                let identity = rift_protocol::identity::SymbolFqdn::parse(held.symbol.as_str())
+                let identity = rift_protocol::identity::SymbolAddress::parse(held.symbol.as_str())
                     .expect("checked private module identity");
                 assert_eq!(identity.path().specifier(), format!("beacon/{path}"));
                 assert_eq!(identity.path().declarations(), [name]);
@@ -7615,7 +7177,7 @@ fn javascript_callback_arguments_keep_checked_runtime_member_reads() {
         )),
     )
     .expect("checked callback package");
-    let (found, files, semantics, _) = result.into_parts();
+    let found = result.into_parts().0;
     found.validate_facts().expect("physical callback owners");
     let unit = &found
         .units
@@ -7686,59 +7248,6 @@ fn javascript_callback_arguments_keep_checked_runtime_member_reads() {
                 .as_ref()
                 .is_some_and(|site| site.unit == *unit && site.range == call)
     }));
-    assert_callback_reads_preserve_prior_records_at_the_cap(
-        &found, &files, &semantics, &callbacks, caller,
-    );
-}
-
-fn assert_callback_reads_preserve_prior_records_at_the_cap(
-    found: &PackagePublication,
-    files: &[AnalyzedFile],
-    semantics: &WorkspaceSemantics,
-    callbacks: &BTreeSet<&SymbolFqdn>,
-    existing: &SymbolFqdn,
-) {
-    let prior_owner = |id: &SymbolFqdn| id == existing || !callbacks.contains(id);
-    let prior_objects = found
-        .objects
-        .iter()
-        .filter(|row| row.fqdn.as_ref().is_none_or(prior_owner))
-        .cloned()
-        .collect::<Vec<_>>();
-    let prior_declarations = found
-        .declarations
-        .iter()
-        .filter(|row| prior_owner(&row.symbol))
-        .cloned()
-        .collect::<Vec<_>>();
-    let prior_edges = found
-        .edges
-        .iter()
-        .filter(|edge| edge.kinds != [EdgeKind::Reads] || !callbacks.contains(&edge.from))
-        .cloned()
-        .collect::<Vec<_>>();
-    let mut records = Records {
-        units: found.units.clone(),
-        objects: prior_objects.clone(),
-        declarations: prior_declarations.clone(),
-        edges: prior_edges.clone(),
-        ..Records::default()
-    };
-    let limits = ExactPackageLimits::new(4096, 4096)
-        .with_edges(prior_edges.len())
-        .expect("edge bound");
-    records
-        .retain_ecmascript_callback_edges(
-            &found.namespace,
-            files,
-            semantics,
-            limits,
-            EdgeKind::Reads,
-        )
-        .expect("bounded callback reads");
-    assert_eq!(records.edges, prior_edges);
-    assert_eq!(records.objects, prior_objects);
-    assert_eq!(records.declarations, prior_declarations);
 }
 
 #[test]
@@ -7834,7 +7343,7 @@ fn checked_commonjs_literals_as_direct_call_arguments_keep_module_imports() {
         Some(("package.json", MANIFEST)),
     )
     .expect("checked CommonJS source");
-    let (found, _, semantics, _) = analysis.into_parts();
+    let found = analysis.into_parts().0;
     found.validate_facts().expect("valid written imports");
     let modules = |text| {
         found
@@ -7873,26 +7382,6 @@ fn checked_commonjs_literals_as_direct_call_arguments_keep_module_imports() {
         .collect::<Vec<_>>();
     written.sort_by_key(|site| (site.start, site.end));
     assert_eq!(written, quoted[..4]);
-    let mut records = Records {
-        units: found.units.clone(),
-        objects: found.objects.clone(),
-        declarations: found.declarations.clone(),
-        edges: found
-            .edges
-            .into_iter()
-            .filter(|edge| {
-                !imports(edge)
-                    || edge
-                        .occurrence
-                        .as_ref()
-                        .is_some_and(|site| site.range == quoted[0])
-            })
-            .collect(),
-        ..Records::default()
-    };
-    let earlier = records.edges.clone();
-    records.retain_commonjs_argument_imports(&semantics, earlier.len());
-    assert_eq!(records.edges, earlier, "incumbent capacity");
 }
 
 #[test]
@@ -9119,11 +8608,8 @@ fn secondary_commonjs_callbacks_keep_separate_private_return_functions() {
     )
     .expect("entry CommonJS callbacks");
     for (analysis, module) in [
-        (
-            &contrast,
-            "rift://symbol/npm/beacon/~/javascript/beacon/worker.js",
-        ),
-        (&entry, "rift://symbol/npm/beacon/~/javascript/beacon"),
+        (&contrast, "rift://symbol/javascript/beacon/worker.js"),
+        (&entry, "rift://symbol/javascript/beacon"),
     ] {
         let written = "function configure(root) { return root; }";
         let expected = unproved
@@ -10132,7 +9618,7 @@ fn checked_callback_arguments_keep_distinct_written_quote_and_nested_pairs() {
             })
             .expect("exact written property retained")
     };
-    let parent = |id: &rift_protocol::read::SymbolFqdn| {
+    let parent = |id: &rift_protocol::read::SymbolAddress| {
         graph
             .objects
             .iter()

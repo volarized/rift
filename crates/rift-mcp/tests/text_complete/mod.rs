@@ -107,8 +107,12 @@ fn change_text_states(text: &str, structured: &serde_json::Value) -> Result<(), 
 }
 
 /// Checks a `flows` answer: each flow opens its numbered block counting its hops, lists its first
-/// step, then each further step led by the kind of the edge that reaches it.
+/// step, then each further step led by the exact kind of the edge that reaches it, each step
+/// followed by its source when the answer names one.
 fn flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
+    if structured["outcome"] == "unavailable" {
+        return unavailable_flows_text_states(text, structured);
+    }
     let mut lines = text.lines();
     for (index, flow) in structured["flows"]
         .as_array()
@@ -125,8 +129,12 @@ fn flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), S
         }
         for step in steps {
             let symbol = step["symbol"].as_str().ok_or("$.flows[].steps[].symbol")?;
-            let line_text = match step.get("kind") {
+            let symbol = match step.get("source").and_then(serde_json::Value::as_str) {
+                Some(source) => format!("{symbol} {source}"),
                 None => symbol.to_owned(),
+            };
+            let line_text = match step.get("kind") {
+                None => symbol.clone(),
                 Some(kind) => {
                     let kind = kind.as_str().ok_or("$.flows[].steps[].kind")?;
                     format!("↳ [{kind}] {symbol}")
@@ -140,40 +148,87 @@ fn flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), S
     Ok(())
 }
 
-/// Checks an `edges` answer: each entry opens with its identity, a missing one names it as not
-/// found, and each edge of a found one sits under the `in:` or `out:` group of its direction
-/// as `kind: symbol`.
+/// Checks the requested pair and reason of an unavailable flow answer.
+fn unavailable_flows_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
+    let title = text.lines().next().ok_or("$.from: missing title")?;
+    for key in ["from", "to"] {
+        let endpoint = &structured[key];
+        let address = endpoint
+            .as_str()
+            .or_else(|| endpoint["fqdn"].as_str())
+            .ok_or_else(|| format!("$.{key}: missing endpoint"))?;
+        if !title.contains(address) {
+            return Err(format!("$.{key}: missing endpoint in title"));
+        }
+        if let Some(source) = endpoint["source"].as_str()
+            && !title.contains(source)
+        {
+            return Err(format!("$.{key}.source: missing source in title"));
+        }
+    }
+    let reason = structured["reason"].as_str().ok_or("$.reason")?;
+    if reason == "no_results_found" {
+        if !title.starts_with("no flow from ") {
+            return Err("$.reason: missing no-flow answer".to_owned());
+        }
+    } else if !text.lines().any(|line| line.contains(reason)) {
+        return Err("$.reason: missing unavailable reason".to_owned());
+    }
+    Ok(())
+}
+
+/// Checks an `edges` answer: each entry opens with its address, an unavailable one names its
+/// reason, and each candidate lists its sources, then each edge as `kind | from | to` with
+/// every occurrence of that edge below it.
 fn edges_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
     let entries = structured["symbols"].as_array().ok_or("$.symbols")?;
-    let mut lines = text.lines();
+    let mut lines = text.lines().map(str::trim);
     for entry in entries {
         let id = entry["fqdn"].as_str().ok_or("$.symbols[].fqdn")?;
-        let missing = format!("symbol not found: {id}");
-        if !lines.any(|line| line == id || line == missing) {
+        if !lines.any(|line| line == id) {
             return Err(format!("missing the block of {id}"));
         }
-        let edges = match entry["outcome"].as_str() {
-            Some("found") => entry["edges"].as_array().ok_or("$.symbols[].edges")?,
-            Some("missing" | "unavailable") => continue,
-            _ => return Err("$.symbols[].outcome".to_owned()),
-        };
-        let mut group = None;
-        for edge in edges {
-            let direction = edge["direction"].as_str().ok_or("$.edges[].direction")?;
-            let line = format!(
-                "{}: {}",
-                edge["kind"].as_str().ok_or("$.edges[].kind")?,
-                edge["symbol"].as_str().ok_or("$.edges[].symbol")?
-            );
-            if group != Some(direction) {
-                let title = format!("{direction}:");
-                if !lines.any(|text| text.trim() == title) {
-                    return Err(format!("missing the `{title}` group of {id}"));
+        if entry["outcome"] == "unavailable" {
+            continue;
+        }
+        let candidates = entry["candidates"]
+            .as_array()
+            .ok_or("$.symbols[].candidates")?;
+        for candidate in candidates {
+            for source in candidate["sources"]
+                .as_array()
+                .ok_or("$.candidates[].sources")?
+            {
+                let source = source.as_str().ok_or("$.candidates[].sources[]")?;
+                if !lines.any(|line| line == source) {
+                    return Err(format!("missing the source `{source}` of {id}"));
                 }
-                group = Some(direction);
             }
-            if !lines.any(|text| text.trim() == line) {
-                return Err(format!("missing the edge `{line}` of {id}"));
+            for edge in candidate["edges"].as_array().into_iter().flatten() {
+                let from = edge["from_symbol"]
+                    .as_str()
+                    .or_else(|| edge["from"].as_str())
+                    .ok_or("$.edges[].from")?;
+                let line = format!(
+                    "{} | {from} | {}",
+                    edge["kind"].as_str().ok_or("$.edges[].kind")?,
+                    edge["to"].as_str().ok_or("$.edges[].to")?
+                );
+                if !lines.any(|text| text.starts_with(&line)) {
+                    return Err(format!("missing the edge `{line}` of {id}"));
+                }
+                for occurrence in edge["entries"].as_array().ok_or("$.edges[].entries")? {
+                    let place = match occurrence["range"].as_object() {
+                        Some(range) => format!("{}-{}", range["start"], range["end"]),
+                        None => occurrence["source"]
+                            .as_str()
+                            .ok_or("$.entries[].source")?
+                            .to_owned(),
+                    };
+                    if !lines.any(|text| text.starts_with(&place)) {
+                        return Err(format!("missing the occurrence `{place}` of {id}"));
+                    }
+                }
             }
         }
     }
@@ -663,7 +718,7 @@ mod tests {
     fn query_answers_refuse_diagnostics_in_either_representation() {
         let structured = json!({
             "answer": { "result": "boolean", "value": true },
-            "warnings": [{ "code": "traversal_truncated", "detail": "flow discovery reached the provider request bound" }]
+            "warnings": [{ "code": "engine_analysis_unavailable", "detail": "language engine unavailable" }]
         });
         assert!(text_states(SEARCH_TOOL, &result_of(ASK_TRUE, structured.clone())).is_err());
         let mut without_warnings = structured;
@@ -671,8 +726,7 @@ mod tests {
             .as_object_mut()
             .expect("query result")
             .remove("warnings");
-        let warned =
-            format!("{ASK_TRUE}warning | flow discovery reached the provider request bound\n");
+        let warned = format!("{ASK_TRUE}warning | language engine unavailable\n");
         assert!(text_states(SEARCH_TOOL, &result_of(&warned, without_warnings)).is_err());
     }
 }

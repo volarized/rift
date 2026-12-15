@@ -5,7 +5,7 @@ use rift_core::{FileDigest, ProjectPath};
 use rift_error::RiftError;
 use rusqlite::{OptionalExtension as _, Row, params};
 
-use super::{GenerationEntry, RepositoryView, StoredFile};
+use super::{ContextRow, GenerationEntry, RepositoryView, StoredFile};
 
 pub(super) const ANCESTORS: &str = "WITH RECURSIVE ancestors(id,depth) AS (
     VALUES(?1,0) UNION ALL SELECT g.parent, a.depth+1 FROM ancestors a
@@ -22,22 +22,59 @@ impl RepositoryView {
         &self,
         path: &ProjectPath,
         source: FileDigest,
+        context: &Arc<rift_analysis::StaticReplayContext>,
     ) -> Result<Option<Arc<[u8]>>, RiftError> {
         self.read("read semantic candidate", |db| {
+            let Some(context) = self.context_row(db, context)? else { return Ok(None); };
             let mut lookup = db.prepare_cached(
                 "SELECT b.bytes FROM repo_paths p
                  JOIN repo_generations g ON g.id=p.generation
                  JOIN repo_semantic b ON b.id=p.semantic
-                 WHERE p.path=?1 AND p.source=?2 AND p.semantic IS NOT NULL AND g.scope=?3
+                 WHERE p.path=?1 AND p.source=?2 AND p.semantic IS NOT NULL AND g.scope=?3 AND b.context=?4
                  ORDER BY p.generation DESC LIMIT 1",
             )?;
             lookup
                 .query_row(
-                    params![path.as_str(), source.as_bytes(), self.scope],
+                    params![path.as_str(), source.as_bytes(), self.scope, context],
                     |row| Ok(Arc::from(row.get_ref(0)?.as_blob()?)),
                 )
                 .optional()
         })
+    }
+
+    fn context_row(
+        &self,
+        db: &rusqlite::Connection,
+        context: &Arc<rift_analysis::StaticReplayContext>,
+    ) -> rusqlite::Result<Option<i64>> {
+        let mut contexts = self
+            .contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = Arc::as_ptr(context).addr();
+        if let Some(row) = contexts.get(&key) {
+            return Ok(row.id);
+        }
+        contexts.retain(|_, row| row.context.strong_count() != 0);
+        let id = db
+            .query_row(
+                "SELECT id FROM repo_semantic_contexts WHERE scope=?1 AND language=?2 AND bytes=?3",
+                params![
+                    self.scope.as_ref(),
+                    context.language.spelling().0,
+                    context.bytes.as_ref()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        contexts.insert(
+            key,
+            ContextRow {
+                context: Arc::downgrade(context),
+                id,
+            },
+        );
+        Ok(id)
     }
 
     /// Reads the nearest surviving file at `path` in this project and policy.

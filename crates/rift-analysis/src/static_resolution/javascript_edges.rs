@@ -7,7 +7,7 @@ use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{ReferenceRole, SourceLocation, SourceRange};
-use rift_protocol::identity::SymbolFqdn;
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_provider::NormalizedTarget;
 use rift_syntax::EcmaScriptLanguage;
@@ -31,7 +31,7 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         let start = result.occurrences.len();
-        'files: for file in self.files.values() {
+        for file in self.files.values() {
             let facts = file.document.facts;
             if facts.language().name != EcmaScriptLanguage::TypeScript.as_str()
                 || !facts.declaration_syntax_complete()
@@ -45,9 +45,7 @@ impl<'source> Index<'source> {
                 .iter()
                 .filter(|export| export.container.is_some())
             {
-                if !work.charge() {
-                    break 'files;
-                }
+                work.charge();
                 result.record(self.typescript_namespace_local_export(file, export, work));
             }
         }
@@ -65,7 +63,7 @@ impl<'source> Index<'source> {
         if export.kind != SyntaxExportKind::Named
             || export.source.is_some()
             || file.declaration_at(range)
-            || file.blocked(range.start, work)
+            || file.blocked(range.start)
             || !matches_export_form(file.text(export.range)?, ModuleMode::Esm)
         {
             return None;
@@ -108,7 +106,7 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         let start = result.occurrences.len();
-        'files: for file in self.files.values() {
+        for file in self.files.values() {
             if file.document.facts.language().name != EcmaScriptLanguage::TypeScript.as_str() {
                 continue;
             }
@@ -127,9 +125,7 @@ impl<'source> Index<'source> {
                 if member.contains('.') {
                     continue;
                 }
-                if !work.charge() {
-                    break 'files;
-                }
+                work.charge();
                 let Ok(width) = u64::try_from(qualifier.trim_end().len()) else {
                     continue;
                 };
@@ -183,7 +179,7 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         let start = result.occurrences.len();
-        'files: for file in self.files.values() {
+        for file in self.files.values() {
             let facts = file.document.facts;
             if facts.language().name != EcmaScriptLanguage::TypeScript.as_str()
                 || !facts.declaration_syntax_complete()
@@ -191,9 +187,7 @@ impl<'source> Index<'source> {
                 continue;
             }
             for export in facts.export_bindings().unwrap_or_default() {
-                if !work.charge() {
-                    break 'files;
-                }
+                work.charge();
                 if let Some((reference, _)) =
                     self.typescript_local_export_reference(file, export, work)
                 {
@@ -226,9 +220,7 @@ impl<'source> Index<'source> {
             let mut candidates = Vec::new();
             let mut references = Vec::new();
             for export in facts.export_bindings().unwrap_or_default() {
-                if !work.charge() {
-                    break;
-                }
+                work.charge();
                 if let Some((reference, target)) =
                     self.typescript_local_export_reference(file, export, work)
                 {
@@ -248,9 +240,6 @@ impl<'source> Index<'source> {
                         .into_iter()
                         .filter(|reference| checked.contains(&reference.callee_range)),
                 );
-            }
-            if work.exhausted {
-                break;
             }
         }
         result.typescript_incomplete_local_export_start =
@@ -289,7 +278,7 @@ impl<'source> Index<'source> {
             .is_some_and(|binding| binding.name == written);
         let signature = role == ReferenceRole::Read
             && file.declared_signature(name) == Some(written)
-            && !file.blocked(range.start, work);
+            && !file.blocked(range.start);
         if !(local || signature) {
             return None;
         }
@@ -306,15 +295,13 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         let start = result.occurrences.len();
-        'files: for file in self.files.values().filter(|file| {
+        for file in self.files.values().filter(|file| {
             file.document.facts.language().name == EcmaScriptLanguage::TypeScript.as_str()
                 && file.document.facts.declaration_syntax_complete()
                 && self.javascript_has_file_module(file)
         }) {
             for export in file.document.facts.export_bindings().unwrap_or_default() {
-                if !work.charge() {
-                    break 'files;
-                }
+                work.charge();
                 if let Some(reference) =
                     self.typescript_imported_export_selector(file, export, work)
                 {
@@ -399,7 +386,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         range: ByteRange,
         work: &mut Work,
-    ) -> Option<SymbolFqdn> {
+    ) -> Option<SymbolAddress> {
         let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
         let callable = scopes.callable(file, range.start, range.end);
         let value = scopes.function_values.resolve(range.start, range.end);
@@ -465,9 +452,7 @@ impl<'source> Index<'source> {
     ) {
         self.javascript_references(file, work, result, parameter_reads);
         for &module in file.facts.javascript_dynamic_imports() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             result.record(self.javascript_module_specifier(
                 file,
                 module,
@@ -475,13 +460,9 @@ impl<'source> Index<'source> {
                 work,
             ));
         }
-        if work.exhausted {
-            return;
-        }
+
         for binding in file.facts.bindings() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if let StaticBindingKind::JavaScriptEdgeNamespace { module } = binding.kind {
                 let imported = self.javascript_namespace_import(file, binding.name, module, work);
                 let site = (binding.name, module);
@@ -506,9 +487,7 @@ impl<'source> Index<'source> {
             }
         }
         for export in file.document.facts.export_bindings().unwrap_or_default() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if let Some(module) = export.source {
                 let text = file.text(module).unwrap_or_default();
                 if text.len() < 2 {
@@ -523,9 +502,7 @@ impl<'source> Index<'source> {
             }
         }
         for alias in file.facts.member_aliases() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             let occurrence = || {
                 let source = file.target_at(alias.name)?.callable()?;
                 let target = file.target_at(alias.target)?.callable()?;
@@ -549,9 +526,7 @@ impl<'source> Index<'source> {
         parameter_reads: &mut ParameterReads,
     ) {
         for reference in file.facts.references() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             let local = self.javascript_target(file, reference.target, reference.role, work);
             let target = local
                 .filter(|target| {
@@ -635,14 +610,12 @@ impl<'source> Index<'source> {
     ) {
         let start = result.occurrences.len();
         let pending = std::mem::take(&mut result.typescript_namespace_type_sites);
-        'files: for file in self.files.values() {
+        for file in self.files.values() {
             let Some(sites) = pending.get(file.document.placement.unit()) else {
                 continue;
             };
             for &range in sites {
-                if !work.charge() {
-                    break 'files;
-                }
+                work.charge();
                 if let Some(occurrence) = self.typescript_namespace_type_use(file, range, work) {
                     result.unresolved_sites = result.unresolved_sites.saturating_sub(1);
                     Self::settle_type_site(file, range, result);
@@ -679,7 +652,7 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<StaticOccurrence> {
-        if file.blocked(range.start, work) {
+        if file.blocked(range.start) {
             return None;
         }
         let name = file.text(range)?;
@@ -706,7 +679,7 @@ impl<'source> Index<'source> {
                 return None;
             }
             self.javascript_specifier_file(file, module, ImportKind::Static, work)?
-                .typescript_direct_namespace_export_pair(file.text(export)?, work)?
+                .typescript_direct_namespace_export_pair(file.text(export)?)?
         } else {
             file.typescript_local_namespace_pair(name, range.start, work, |kind| {
                 matches!(
@@ -772,7 +745,7 @@ impl<'source> Index<'source> {
         }
         let name = file.text(reference.target)?;
         let position = reference.target.start;
-        if file.by_name.get(name)?.len() < 2 || file.blocked(position, work) {
+        if file.by_name.get(name)?.len() < 2 || file.blocked(position) {
             return None;
         }
 
@@ -811,7 +784,7 @@ impl<'source> Index<'source> {
         range: ByteRange,
         role: ReferenceRole,
         work: &mut Work,
-    ) -> Option<SymbolFqdn> {
+    ) -> Option<SymbolAddress> {
         if !matches!(role, ReferenceRole::Read | ReferenceRole::Write) {
             return None;
         }
@@ -881,7 +854,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         range: ByteRange,
         work: &mut Work,
-    ) -> Option<SymbolFqdn> {
+    ) -> Option<SymbolAddress> {
         let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
         if scopes.definition(file, range.start, range.end).is_some() {
             return None;
@@ -901,9 +874,7 @@ impl<'source> Index<'source> {
             if symbol.is_ecmascript_package_binding() {
                 continue;
             }
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             let target = Target {
                 file: file.document,
                 symbol,
@@ -955,7 +926,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         child: Target<'source>,
         work: &mut Work,
-    ) -> Option<SymbolFqdn> {
+    ) -> Option<SymbolAddress> {
         if child.symbol.syntax_element_kind != Some(EcmaScriptNodeKind::PropertySignature.as_str())
         {
             return None;
@@ -965,9 +936,7 @@ impl<'source> Index<'source> {
         else {
             return None;
         };
-        if !work.charge() || !work.charge() {
-            return None;
-        }
+        work.charge();
         let (alias, namespace) = match (left.syntax_element_kind, right.syntax_element_kind) {
             (Some(left_kind), Some(right_kind))
                 if EcmaScriptNodeKind::TypeAliasDeclaration.matches(left_kind)
@@ -1074,7 +1043,7 @@ impl<'source> Index<'source> {
     fn javascript_alias_edges(
         &self,
         file: &File<'source>,
-        module: Option<&SymbolFqdn>,
+        module: Option<&SymbolAddress>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
@@ -1082,9 +1051,7 @@ impl<'source> Index<'source> {
             return;
         };
         for alias in file.document.placement.aliases() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             let Ok(range) = SourceRange::new(alias.range.start, alias.range.end) else {
                 continue;
             };
@@ -1109,9 +1076,10 @@ impl<'source> Index<'source> {
             let Some(target_path) = alias.module_target.as_deref() else {
                 continue;
             };
-            let imported = self.files.values().find(|candidate| {
-                work.charge() && candidate.document.placement.identity_path() == target_path
-            });
+            let imported = self
+                .files
+                .values()
+                .find(|candidate| candidate.document.placement.identity_path() == target_path);
             let Some(imported) = imported else {
                 continue;
             };
@@ -1134,7 +1102,7 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         target: Target<'source>,
-        from: SymbolFqdn,
+        from: SymbolAddress,
         kind: EdgeKind,
     ) -> Option<StaticOccurrence> {
         let range = target.symbol.name_range.unwrap_or(target.symbol.item_range);
@@ -1224,7 +1192,7 @@ impl<'source> Index<'source> {
         module: ByteRange,
         work: &mut Work,
     ) -> Option<StaticOccurrence> {
-        if file.inactive(binding.name, work) {
+        if file.inactive(binding.name) {
             return None;
         }
         let terminal = self.javascript_import(file, binding, work)?;
@@ -1274,7 +1242,7 @@ impl<'source> Index<'source> {
         })
     }
 
-    pub(super) fn javascript_identity(&self, target: Target<'source>) -> Option<SymbolFqdn> {
+    pub(super) fn javascript_identity(&self, target: Target<'source>) -> Option<SymbolAddress> {
         let file = self.files.get(target.file.path.as_str())?;
         let range = target.symbol.name_range.unwrap_or(target.symbol.item_range);
         match self
@@ -1290,7 +1258,7 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         work: &mut Work,
-    ) -> Option<SymbolFqdn> {
+    ) -> Option<SymbolAddress> {
         if let Some(identity) = file.document.placement.logical_identity(".") {
             return Some(identity.clone());
         }
@@ -1298,9 +1266,7 @@ impl<'source> Index<'source> {
             if symbol.is_ecmascript_package_binding() {
                 continue;
             }
-            if !work.charge() {
-                return None;
-            }
+            work.charge();
             if symbol.container.is_some() {
                 continue;
             }
@@ -1322,8 +1288,8 @@ impl<'source> Index<'source> {
             // A package names a module by its entry or package path, never by `./`.
             return None;
         }
-        SymbolFqdn::new(
-            self.javascript.owner.clone(),
+        crate::PackageAnalyzer::symbol_address(
+            &(self.javascript.owner.clone()),
             file.document.facts.language(),
             &rift_protocol::identity::SymbolPath::file(file.document.path.as_str(), Vec::new()),
         )
@@ -1369,9 +1335,7 @@ impl<'source> Index<'source> {
             MemberMode::Instance
         };
         for edge in file.facts.heritage_edges() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             // An implemented interface is fulfilled, not inherited: only `extends` passes
             // a member down for the declaration to replace.
             if Some(edge.from) != class.symbol.name_range || edge.kind != EdgeKind::Extends {
@@ -1411,7 +1375,7 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         let start = result.occurrences.len();
-        'files: for file in self.files.values().filter(|file| {
+        for file in self.files.values().filter(|file| {
             EcmaScriptLanguage::JavaScript.matches(&file.document.facts.language().name)
                 && self.javascript_has_file_module(file)
                 && file.document.facts.declaration_syntax_complete()
@@ -1421,18 +1385,14 @@ impl<'source> Index<'source> {
                 reference.role == ReferenceRole::Import
                     && commonjs_argument_call(file, reference.target)
             }) {
-                if !work.charge() {
-                    break 'files;
-                }
+                work.charge();
                 sites.insert(reference.target);
             }
             if sites.is_empty() {
                 continue;
             }
             for call in file.facts.calls() {
-                if !work.charge() {
-                    break 'files;
-                }
+                work.charge();
                 if sites.remove(&call.range)
                     && let Some(module) = commonjs_literal_require(file.document.source, call)
                     && self.builtin_require(file, call.callee_range.start, work)
@@ -1469,9 +1429,7 @@ impl<'source> Index<'source> {
             };
             let mut pairs = BTreeSet::new();
             for member in file.facts.body_members() {
-                if !work.charge() {
-                    return;
-                }
+                work.charge();
                 if member.body == literal && member.holder == export.assignment {
                     pairs.insert(member.member);
                 }
@@ -1481,9 +1439,7 @@ impl<'source> Index<'source> {
             }
             let mut calls = BTreeMap::new();
             for call in file.facts.calls() {
-                if !work.charge() {
-                    return;
-                }
+                work.charge();
                 if literal.encloses(call.range) {
                     calls
                         .entry(call.range)
@@ -1492,9 +1448,7 @@ impl<'source> Index<'source> {
                 }
             }
             for symbol in file.document.facts.symbols() {
-                if !work.charge() {
-                    return;
-                }
+                work.charge();
                 if symbol.syntax_element_kind == Some(EcmaScriptNodeKind::Pair.as_str())
                     && pairs.contains(&symbol.item_range)
                     && let Some(Some(call)) = symbol.body_range.and_then(|body| calls.get(&body))
@@ -1518,9 +1472,7 @@ impl<'source> Index<'source> {
     ) {
         let mut selected = std::collections::BTreeSet::new();
         for binding in file.facts.bindings() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             let (module, kind) = match binding.kind {
                 StaticBindingKind::JavaScriptImport { module, .. }
                 | StaticBindingKind::JavaScriptEdgeNamespace { module } => {
@@ -1533,7 +1485,7 @@ impl<'source> Index<'source> {
                 }
                 _ => continue,
             };
-            if file.inactive(binding.name, work) || !selected.insert(module) {
+            if file.inactive(binding.name) || !selected.insert(module) {
                 continue;
             }
             let occurrence = self.javascript_module_specifier(file, module, kind, work);
@@ -1542,9 +1494,7 @@ impl<'source> Index<'source> {
             }
         }
         for binding in file.document.facts.export_bindings().unwrap_or_default() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             let Some(source) = binding.source else {
                 continue;
             };
@@ -1705,7 +1655,7 @@ impl<'source> File<'source> {
                     additional = true;
                 }
             },
-        )?;
+        );
         let [Some(left), Some(right)] = pair else {
             return None;
         };

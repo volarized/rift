@@ -129,9 +129,7 @@ impl<'source> Index<'source> {
             }
         };
         for reference in file.facts.references() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if reference.role == ReferenceRole::Read
                 && !file.members.contains_key(&reference.target)
                 && let Some(occurrence) =
@@ -199,9 +197,7 @@ impl<'source> Index<'source> {
             _ => return,
         };
         for reference in file.facts.references() {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if reference.role != role || file.members.contains_key(&reference.target) {
                 continue;
             }
@@ -274,22 +270,18 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         let start = result.occurrences.len();
-        'files: for file in self
+        for file in self
             .files
             .values()
             .filter(|file| !file.javascript_arrow_wrapped_parameters.is_empty())
         {
             let mut bodies = BTreeMap::new();
             for &(scope, body) in file.facts.javascript_wrapped_arrow_bodies() {
-                if !work.charge() {
-                    break 'files;
-                }
+                work.charge();
                 bodies.insert(scope, body);
             }
             for reference in file.facts.references() {
-                if !work.charge() {
-                    break 'files;
-                }
+                work.charge();
                 if reference.role == ReferenceRole::Read
                     && !file.members.contains_key(&reference.target)
                     && let Some(occurrence) =
@@ -389,9 +381,7 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         for range in sites {
-            if !work.charge() {
-                return;
-            }
+            work.charge();
             if let Some(occurrence) = self.ecmascript_parameter_read(file, range, parameters, work)
             {
                 result.unresolved_sites = result.unresolved_sites.saturating_sub(1);

@@ -6,8 +6,8 @@ use rift_error::{RiftError, errors};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::identity::{
-    SYMBOL_FQDN_BYTES_MAX, SymbolAddressNamespace, SymbolFqdn, SymbolNamespace,
-    package_namespace_elements_pattern, parse_release_namespace,
+    SymbolAddressNamespace, SymbolNamespace, package_namespace_elements_pattern,
+    parse_release_namespace,
 };
 use crate::read::RevisionId;
 
@@ -15,7 +15,7 @@ use crate::read::RevisionId;
 pub const REVISION_URI_PREFIX: &str = "rift://revision/";
 
 /// Longest revision IRI the wire accepts, in bytes.
-pub const REVISION_BYTES_MAX: usize = SYMBOL_FQDN_BYTES_MAX;
+pub const REVISION_BYTES_MAX: usize = 8_192;
 
 /// Structural wire pattern. The codec also validates release coordinates and canonical
 /// spelling.
@@ -225,10 +225,15 @@ impl Revision {
         }
     }
 
-    /// Tests whether this revision names the symbol's namespace.
+    /// Structured source owner selected by this revision. Project revisions select the served
+    /// project; unresolved references have no selected owner.
     #[must_use]
-    pub fn answers_for_symbol(&self, symbol: &SymbolFqdn) -> bool {
-        self.answers_for(&symbol.namespace())
+    pub fn owner(&self) -> Option<SymbolAddressNamespace> {
+        match &self.0 {
+            Point::Release(owner, _) => Some(owner.clone()),
+            Point::Commit(_) | Point::Tree(_) => Some(SymbolNamespace::Local),
+            Point::Reference(_) => None,
+        }
     }
 
     /// The spelling git resolves for a commit or reference revision; absent for a release

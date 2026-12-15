@@ -17,17 +17,24 @@ Parameters:
 
 ## edges
 
-Reads the known edges of one symbol by its canonical `fqdn`, or of each symbol of a list
-of FQDNs, and reports the `revision` each was read at. The answer holds one entry per
-FQDN in request order. Each edge names its `direction` (`in` or `out`), its `kind`, and the
-symbol at its other end. Use `symbols` to select candidates and sources and `search` for
-walks over several edges.
+Reads each candidate's edges at each public `fqdn`, in request order. `source` and
+`binding` select candidates, and `page` selects their page. `max_results` bounds
+candidates and edge entries; claims at one physical occurrence stay together.
+Continue with `edge_cursor` from `next_cursor`, keeping the selection, direction and
+`max_results`. `direction` reads `in` or `out` alone. Use `search` for walks over edges.
 
 Parameters:
 
-- `fqdn` (required) - Canonical symbol address, or a list of distinct addresses.
-- `registry` - Selects the defining registry of a package symbol.
-- `revision` - Selects a commit, release, or served tree.
+- `context` - Source owner selected for this read.
+- `fqdn` (required) - Public symbol address, or a bounded list of distinct addresses.
+- `revision` - State of the selected workspace.
+- `source` - Selects contributions before candidate grouping.
+- `binding` - Complete resolver binding of one candidate.
+- `direction` - `in` or `out` reads one direction.
+- `include` - Projections attached to each edge.
+- `page` - One-based candidate page after selection.
+- `edge_cursor` - Opaque continuation of one requested symbol's entries on the selected candidate page.
+- `max_results` - Candidates and edge entries per page, at most 10,000.
 
 ## feedback
 
@@ -44,18 +51,22 @@ Parameters:
 
 ## flows
 
-Reads the flows from the symbol `from` to the symbol `to`: the paths of call edges that
-lead from one to the other, shortest first, each listing its steps in call order. The
-walk is the one `SERVICE :flows` runs, seeded with the pair. Both symbols belong to one
-owner. Use `edges` for the direct edges of one symbol.
+Reads the flows from `from` to `to`: paths of established edges, shortest first, each
+step naming the exact `kind` of the edge that reaches it. An endpoint is a symbol
+address, a source address, or an object with `fqdn` and the `symbols` `source` and
+`binding` selectors. A source selects a contribution or a callable scope inside it.
+Competing bindings stop their branch and return in `unresolved`. Use `edges` for the
+direct edges of one symbol.
 
 Parameters:
 
-- `from` (required) - The symbol each flow starts at: the first caller.
-- `to` (required) - The symbol each flow ends at: the last callee.
+- `context` - Source owner selected for this read.
 - `registry` - Selects the defining registry of a package pair.
-- `revision` - Selects a commit, release, or served tree.
+- `from` (required) - Where each flow starts: a symbol address, a source address, or an endpoint object.
+- `to` (required) - Where each flow ends.
+- `revision` - State of the selected workspace.
 - `max_results` - Flows to return, at most 32.
+- `cursor` - Opaque continuation from the preceding page with the same endpoints and revision.
 
 ## search
 
@@ -70,6 +81,7 @@ The server records missing source evidence and bounds in its operator logs.
 
 Parameters:
 
+- `context` - Source owner selected independently of the query's symbol addresses.
 - `include` - Optional sections to attach to the query result.
 - `query` (required) - Query text in `language`.
 - `language` - The language of `query`.
@@ -87,6 +99,7 @@ Use source addresses with `resources/read` to read bytes.
 
 Parameters:
 
+- `context` - Source owner selected for this read.
 - `fqdn` (required) - Public symbol address, or a bounded list of distinct addresses.
 - `revision` - State of the selected workspace.
 - `source` - Selects contributions before candidate grouping and result bounds.

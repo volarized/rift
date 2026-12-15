@@ -121,18 +121,16 @@ fn every_served_identity_pattern_spells_its_path_with_the_shared_class() -> Test
             "{source}"
         );
     }
-    let symbol_schema = &package_schema["$defs"]["SymbolFqdn"];
+    let symbol_schema = &package_schema["$defs"]["SymbolAddress"];
     assert!(
         symbol_schema.is_object(),
         "the publication defines symbol FQDNs"
     );
     let symbol_validator = jsonschema::validator_for(symbol_schema)?;
     assert!(symbol_validator.is_valid(&serde_json::json!(
-        "rift://symbol/local/~/python/scope%40name/member"
+        "rift://symbol/python/scope%40name/member"
     )));
-    assert!(!symbol_validator.is_valid(&serde_json::json!(
-        "rift://symbol/local/~/python/scope//member"
-    )));
+    assert!(!symbol_validator.is_valid(&serde_json::json!("rift://symbol/python/scope//member")));
     Ok(())
 }
 
@@ -905,39 +903,33 @@ fn every_include_and_exclude_list_is_a_typed_enum() {
     );
 }
 
-/// `edges` package selectors advertise exactly the supported registry endpoints and admit
-/// null.
+/// Edge package contexts advertise the supported registry endpoints.
 #[test]
 fn edges_registry_is_a_known_enum() {
-    for tool in rift_mcp::schema::tool_listing()
+    let tool = rift_mcp::schema::tool_listing()
         .into_iter()
-        .filter(|tool| tool.name == "edges")
-    {
-        let schema = Value::Object(tool.input_schema.as_ref().clone());
-        let registry = dereference(&schema["properties"]["registry"], &schema);
-        let variants = registry["anyOf"]
-            .as_array()
-            .expect("optional registry variants");
-        assert!(variants.iter().any(|variant| variant["type"] == "null"));
-        let endpoint = variants
-            .iter()
-            .map(|variant| dereference(variant, &schema))
-            .find(|variant| variant["type"] == "string")
-            .expect("registry string");
-        assert_eq!(
-            endpoint["enum"],
-            serde_json::json!(["crates.io", "npmjs.org", "pypi.org"]),
-            "{} registry",
-            tool.name
-        );
-    }
+        .find(|tool| tool.name == "edges")
+        .expect("edges tool");
+    let schema = Value::Object(tool.input_schema.as_ref().clone());
+    let context = dereference(&schema["properties"]["context"], &schema);
+    let package = context["oneOf"]
+        .as_array()
+        .expect("context variants")
+        .iter()
+        .find(|variant| variant["properties"]["kind"]["const"] == "package")
+        .expect("package context");
+    let registry = dereference(&package["properties"]["registry"], &schema);
+    assert_eq!(
+        registry["enum"],
+        serde_json::json!(["crates.io", "npmjs.org", "pypi.org"])
+    );
 }
 
 #[test]
 fn symbols_and_edges_refuse_unknown_registry_on_deserialization() {
     let request = serde_json::json!({
-        "fqdn": "rift://symbol/npm/example/~/typescript/example#parse",
-        "registry": "registry.example/team"
+        "fqdn": "rift://symbol/typescript/example#parse",
+        "context": {"kind":"package", "manager":"npm", "name":"example", "registry":"registry.example/team"}
     });
     assert!(
         serde_json::from_value::<rift_protocol::mcp_symbol::SymbolsParams>(request.clone())

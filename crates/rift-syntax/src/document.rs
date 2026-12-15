@@ -561,6 +561,8 @@ pub struct SyntaxFacts {
     origin: SyntaxOrigin,
     language: Language,
     #[serde(skip)]
+    shipped_language: Option<crate::ShippedLanguage>,
+    #[serde(skip)]
     syntax_elements: Option<Arc<[SyntaxElement]>>,
     symbols: Vec<SyntaxSymbol>,
     left_out_symbols: Vec<SyntaxSymbol>,
@@ -643,6 +645,7 @@ impl PartialEq for SyntaxFacts {
         let Self {
             origin,
             language,
+            shipped_language: _,
             syntax_elements: _,
             symbols,
             left_out_symbols,
@@ -818,31 +821,33 @@ impl SyntaxDocument {
         language: &Language,
         syntax_elements: &[SyntaxElement],
     ) -> Option<Vec<MacroInvocation>> {
-        (language.name == "rust" && language.dialect.is_none()).then(|| {
-            syntax_elements
-                .iter()
-                .filter(|syntax_element| {
-                    RustGrammarSyntaxKind::MacroInvocation.matches(syntax_element.kind)
-                        && syntax_element
-                            .parent
-                            .and_then(|parent| syntax_elements.get(parent))
-                            .is_some_and(|parent| {
-                                (RustGrammarSyntaxKind::SourceFile.matches(parent.kind)
-                                    && parent.parent.is_none())
-                                    || (RustGrammarSyntaxKind::ExpressionStatement
-                                        .matches(parent.kind)
-                                        && parent
-                                            .parent
-                                            .and_then(|root| syntax_elements.get(root))
-                                            .is_some_and(|root| {
-                                                RustGrammarSyntaxKind::SourceFile.matches(root.kind)
-                                                    && root.parent.is_none()
-                                            }))
-                            })
-                })
-                .map(|syntax_element| (syntax_element.range, Vec::new(), None))
-                .collect()
-        })
+        (crate::ShippedLanguage::from_language(language) == Some(crate::ShippedLanguage::Rust))
+            .then(|| {
+                syntax_elements
+                    .iter()
+                    .filter(|syntax_element| {
+                        RustGrammarSyntaxKind::MacroInvocation.matches(syntax_element.kind)
+                            && syntax_element
+                                .parent
+                                .and_then(|parent| syntax_elements.get(parent))
+                                .is_some_and(|parent| {
+                                    (RustGrammarSyntaxKind::SourceFile.matches(parent.kind)
+                                        && parent.parent.is_none())
+                                        || (RustGrammarSyntaxKind::ExpressionStatement
+                                            .matches(parent.kind)
+                                            && parent
+                                                .parent
+                                                .and_then(|root| syntax_elements.get(root))
+                                                .is_some_and(|root| {
+                                                    RustGrammarSyntaxKind::SourceFile
+                                                        .matches(root.kind)
+                                                        && root.parent.is_none()
+                                                }))
+                                })
+                    })
+                    .map(|syntax_element| (syntax_element.range, Vec::new(), None))
+                    .collect()
+            })
     }
 
     fn assemble(
@@ -868,6 +873,7 @@ impl SyntaxDocument {
             path,
             facts: Arc::new(SyntaxFacts {
                 origin: SyntaxOrigin::Provider,
+                shipped_language: crate::ShippedLanguage::from_language(&language),
                 language,
                 syntax_elements: Some(Arc::from(syntax_elements)),
                 symbols,
@@ -985,7 +991,7 @@ impl SyntaxDocument {
         facts.source_identity = source.identity;
         let source = source.text;
         let syntax_elements = facts.syntax_elements.clone().unwrap_or_default();
-        if facts.language.name == "rust" && facts.language.dialect.is_none() {
+        if facts.shipped_language() == Some(crate::ShippedLanguage::Rust) {
             facts.scope = rust_macros::capture_scope(source, &syntax_elements, facts.has_errors);
         }
         if let Some(invocations) = &mut facts.macro_invocations {
@@ -1123,7 +1129,7 @@ impl SyntaxFacts {
         source: crate::SyntaxSource<'_>,
         qualified: crate::RustSourceModule,
     ) -> Option<SyntaxSymbol> {
-        if self.language.name != "rust"
+        if self.shipped_language() != Some(crate::ShippedLanguage::Rust)
             || self.has_errors
             || self.left_out_declaration_count() != 0
             || !self.parsed_from(source)
@@ -1168,7 +1174,7 @@ impl SyntaxFacts {
     /// Returns the names with a captured Python method receiver binding.
     #[must_use]
     pub fn python_receiver_names(&self) -> BTreeSet<ByteRange> {
-        if self.language().name != "python" {
+        if self.shipped_language() != Some(crate::ShippedLanguage::Python) {
             return BTreeSet::new();
         }
         self.static_facts()
@@ -1239,6 +1245,12 @@ impl SyntaxFacts {
         &self.language
     }
 
+    /// Returns the closed language and dialect this build serves for these facts.
+    #[must_use]
+    pub const fn shipped_language(&self) -> Option<crate::ShippedLanguage> {
+        self.shipped_language
+    }
+
     /// Returns the identity key of the source these facts were parsed from.
     #[must_use]
     pub const fn source_identity(&self) -> Option<&FileDigest> {
@@ -1273,11 +1285,13 @@ impl SyntaxFacts {
     /// Qualified names of TypeScript methods that can own a value parameter.
     #[must_use]
     pub fn typescript_method_names(&self) -> BTreeSet<&str> {
-        if self.language.name != "typescript"
-            || !self
-                .symbols
-                .iter()
-                .any(SyntaxSymbol::is_ecmascript_parameter)
+        if !matches!(
+            self.shipped_language(),
+            Some(crate::ShippedLanguage::TypeScript | crate::ShippedLanguage::TypeScriptTsx)
+        ) || !self
+            .symbols
+            .iter()
+            .any(SyntaxSymbol::is_ecmascript_parameter)
         {
             return BTreeSet::new();
         }
@@ -1292,8 +1306,14 @@ impl SyntaxFacts {
     #[must_use]
     pub fn primary_symbols_len(&self) -> usize {
         if matches!(
-            self.language.name.as_str(),
-            "rust" | "python" | "javascript" | "typescript"
+            self.shipped_language(),
+            Some(
+                crate::ShippedLanguage::Rust
+                    | crate::ShippedLanguage::Python
+                    | crate::ShippedLanguage::JavaScript
+                    | crate::ShippedLanguage::TypeScript
+                    | crate::ShippedLanguage::TypeScriptTsx
+            )
         ) {
             self.symbols
                 .iter()
@@ -1457,6 +1477,7 @@ impl SyntaxFacts {
     pub(crate) fn restored(parts: crate::SyntaxFactsParts, limits: crate::SyntaxLimits) -> Self {
         Self {
             origin: parts.origin,
+            shipped_language: crate::ShippedLanguage::from_language(&parts.language),
             language: parts.language,
             syntax_elements: None,
             symbols: parts.symbols,

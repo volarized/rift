@@ -2,7 +2,7 @@ use rift_core::SourceUnitId;
 use rift_error::RiftError;
 
 use rift_protocol::{
-    identity::{Registry, SymbolFqdn, SymbolNamespace},
+    identity::{Registry, SymbolAddress, SymbolNamespace},
     read::{Language, SourceKind, SourceLocationKind, SymbolOrigin},
     revision::{Revision, RevisionPoint},
     symbol_read::{ExactSymbolParams, ExactSymbolResult, ExactSymbolsParams, ExactSymbolsResult},
@@ -134,14 +134,11 @@ impl GlobalClient {
 }
 
 fn validate_request(request: &ExactSymbolsParams) -> Result<(), RiftError> {
-    for id in &request.fqdn {
-        validate_release_selector(
-            id,
-            "fqdn",
-            request.registry.as_ref(),
-            request.revision.as_ref(),
-        )?;
-    }
+    validate_release_selector(
+        request.registry.as_ref(),
+        request.revision.as_ref(),
+        &request.context,
+    )?;
     if !(1..=rift_protocol::symbol_read::SYMBOL_MAX_RESULTS).contains(&request.max_results) {
         return Err(failure::request_invalid(
             "validate_request",
@@ -159,26 +156,28 @@ fn validate_request(request: &ExactSymbolsParams) -> Result<(), RiftError> {
     Ok(())
 }
 
-/// Admits a package or runtime address with its optional registry and release selectors.
+/// Admits a package or runtime context with its registry and release selectors.
 pub(crate) fn validate_release_selector(
-    id: &SymbolFqdn,
-    id_field: &'static str,
     registry: Option<&Registry>,
     revision: Option<&Revision>,
-) -> Result<SymbolFqdn, RiftError> {
+    context: &SymbolNamespace,
+) -> Result<(), RiftError> {
     let invalid =
         |field| failure::request_invalid("validate_request", field, "field failed validation");
-    let identity = SymbolFqdn::parse(id.as_str())?;
-    match identity.namespace() {
+    context.validate()?;
+    if registry.is_some_and(|registry| context.registry().as_ref() != Some(registry)) {
+        return Err(invalid("registry"));
+    }
+    match context {
         SymbolNamespace::Package { .. } => {}
         SymbolNamespace::Runtime { .. } if registry.is_none() => {}
         SymbolNamespace::Runtime { .. } => return Err(invalid("registry")),
-        _ => return Err(invalid(id_field)),
+        _ => return Err(invalid("context")),
     }
-    if revision.is_some_and(|revision| !revision.answers_for_symbol(&identity)) {
+    if revision.is_some_and(|revision| !revision.answers_for(context)) {
         return Err(invalid("revision"));
     }
-    Ok(identity)
+    Ok(())
 }
 
 fn valid_result(
@@ -189,7 +188,7 @@ fn valid_result(
     if !result.is_valid_for_request(request) {
         return false;
     }
-    let Ok(identity) = SymbolFqdn::parse(request.fqdn.as_str()) else {
+    let Ok(identity) = SymbolAddress::parse(request.fqdn.as_str()) else {
         return false;
     };
     let answered = result.revision();
@@ -215,7 +214,7 @@ fn valid_result(
             let Ok(selected_owner) = owner.with_registry(symbol.registry.as_ref()) else {
                 return false;
             };
-            if !revision.answers_for_symbol(&identity) {
+            if !revision.answers_for(&request.context) || selected_owner != request.context {
                 return false;
             }
             let version = Some(version);
@@ -309,7 +308,7 @@ pub(crate) fn valid_origin(
 /// the answered symbol's `origin`.
 fn valid_documentation(
     context: &rift_protocol::documentation::DocumentationContext,
-    target: &rift_protocol::read::SymbolFqdn,
+    target: &rift_protocol::read::SymbolAddress,
     (owner, origin): (&SymbolNamespace, &SymbolOrigin),
     source_bytes_max: usize,
 ) -> bool {
