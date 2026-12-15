@@ -21,13 +21,6 @@
 
 use serde::{Deserialize, Serialize};
 use validator::Validate;
-static REGEX_CHANGE_IDENTITY_FQDN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-{
-    regex::Regex::new(
-            "^rift://symbol/[a-z][a-z0-9._-]*(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+(?:/(?:[A-Za-z0-9._!$&'()*+,;=:@~-]|%[0-9A-F]{2})+)*)?(?:#(?:[A-Za-z0-9._!$&'()*+,;=:@~/-]|%[0-9A-F]{2})*)?$",
-        )
-        .expect("invalid regex")
-});
 static REGEX_COMMIT_HIT_REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
 regex::Regex::new("^[A-Za-z0-9._/-]+(?:[~^][0-9]*)*$").expect("invalid regex"));
 static REGEX_DOCUMENTATION_BLOCK_IDENTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
@@ -282,6 +275,8 @@ pub struct Symbol {
     #[default(Some(false))]
     pub document_local: Option<bool>,
 }
+/// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
+pub type SymbolAddress = String;
 /// Canonical registry authority and optional endpoint path. The server accepts an endpoint such as npmjs.org or registry.example/npm.
 pub type Registry = String;
 /// A language name and its optional dialect, joined by `:`. `sql` and `sql:postgresql` are two languages with two symbol spaces.
@@ -2527,15 +2522,13 @@ impl<'de> serde::Deserialize<'de> for ChangeKind {
 #[serde(deny_unknown_fields)]
 pub struct ChangeIdentity {
     /// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-    #[validate(length(max = 8_192u64), regex(path = "REGEX_CHANGE_IDENTITY_FQDN"))]
+    #[validate(regex(path = "REGEX_SYMBOL_FQDN"))]
     pub fqdn: Option<String>,
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
-    #[validate(length(max = 8_192u64))]
+    #[validate(length(min = 1u64))]
     pub source: String,
     pub binding: Option<std::collections::HashMap<String, String>>,
 }
-/// Logical symbol address qualified by language, module and optional member path. Sources carry the selected owner, state and dialect.
-pub type SymbolAddress = String;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
 pub struct SymbolBinding {
     /// Additional properties not defined in the schema.
