@@ -4533,6 +4533,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "toml_edit",
  "tower-service",
  "ty_vendored",
  "unicode-width",

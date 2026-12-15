@@ -84,6 +84,7 @@ async fn served_under(
     root: &Path,
     check: TokenCheck,
 ) -> TestResult<(CancellationToken, HttpServer)> {
+    crate::global_api::configure_empty(root)?;
     let shutdown = CancellationToken::new();
     let server = serve_http(root, shutdown.clone(), check).await?;
     Ok((shutdown, server))

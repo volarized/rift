@@ -38,6 +38,7 @@ from rift_dev.commands import (
     CommandFailed,
     Process,
 )
+from rift_dev.global_fixture import endpoint as global_endpoint
 from rift_dev.nextest_run import retained_collector
 from rift_dev.trace import Collector
 
@@ -133,7 +134,10 @@ def started_server(
     command = (
         Command(binary, "server", "start", "--foreground", "--auth", "skip")
         .with_cwd(root)
-        .with_env(**telemetry.environment("conformance"))
+        .with_env(
+            RIFT_GLOBAL_ENDPOINT=global_endpoint(),
+            **telemetry.environment("conformance"),
+        )
     )
     with log_path.open("wb") as log, command.spawn(log) as server:
         try:

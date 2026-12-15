@@ -161,6 +161,8 @@ pub(crate) enum Hold {
 /// How the fixture answers, beyond the collection it holds.
 #[derive(Clone, Copy)]
 pub(crate) struct FixtureOptions {
+    /// Whether reads answer from the empty collection.
+    pub(crate) empty: bool,
     /// A pattern whose response reports a changed analyzer revision.
     pub(crate) changed_pattern: Option<&'static str>,
     /// What the symbol and search endpoints answer.
@@ -190,6 +192,7 @@ pub(crate) struct FixtureOptions {
 impl Default for FixtureOptions {
     fn default() -> Self {
         Self {
+            empty: false,
             changed_pattern: None,
             symbol: SymbolFixture::Valid,
             refused_symbol: None,
@@ -378,6 +381,9 @@ async fn global_handler(
     });
     let body = body.unwrap_or(Value::Null);
     let options = state.options;
+    if options.empty {
+        return empty_response(&state, &path, &body, page_number, max_results);
+    }
     if path.ends_with("/stats") {
         state.hold_capabilities().await;
         if let Some(status) = options.capabilities_problem {
@@ -1312,4 +1318,109 @@ fn numbered_result(mut value: Value, key: &str, page: u64, max_results: u64) -> 
         value["revision"] = value["corpus_revision"].clone();
     }
     value
+}
+
+/// One empty global collection for every default read in this test process.
+pub(crate) fn empty_endpoint() -> &'static str {
+    static ENDPOINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ENDPOINT.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("global fixture runtime")
+                .block_on(async move {
+                    let server = GlobalFixture::start_with(FixtureOptions {
+                        empty: true,
+                        ..FixtureOptions::default()
+                    })
+                    .await
+                    .expect("empty global fixture");
+                    send.send(server.endpoint.clone())
+                        .expect("fixture endpoint receiver");
+                    std::future::pending::<()>().await;
+                    drop(server);
+                });
+        });
+        receive
+            .recv_timeout(Duration::from_secs(10))
+            .expect("empty global fixture endpoint")
+    })
+}
+
+/// Sets the ordinary workspace endpoint unless the fixture already selects one.
+pub(crate) fn configure_empty(root: &std::path::Path) -> std::io::Result<()> {
+    let path = root.join("rift.toml");
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    let Ok(mut document) = contents.parse::<toml_edit::DocumentMut>() else {
+        return Ok(());
+    };
+    if document.get("global").is_some_and(|table| {
+        table.get("endpoint").is_some()
+            || table.get("enabled").and_then(toml_edit::Item::as_bool) == Some(false)
+    }) {
+        return Ok(());
+    }
+    document["global"]["endpoint"] = toml_edit::value(empty_endpoint());
+    std::fs::write(path, document.to_string())
+}
+
+fn empty_response(
+    state: &FixtureState,
+    path: &str,
+    body: &Value,
+    number: u64,
+    limit: u64,
+) -> Response {
+    if path.ends_with("/stats") {
+        return json_response(
+            &serde_json::from_str::<Value>(include_str!(
+                "../../../test-support/global-empty-stats.json"
+            ))
+            .expect("empty stats"),
+        );
+    }
+    let number = body["page"].as_u64().unwrap_or(number);
+    let limit = body["max_results"].as_u64().unwrap_or(limit);
+    let pagination = json!({"page":number,"pages":0,"max_results":limit,"total":0});
+    if path.ends_with("/symbols") || path.ends_with("/edges") {
+        let symbols: Vec<_> = requested_ids(&body["fqdn"])
+            .into_iter()
+            .map(|fqdn| json!({"fqdn":fqdn,"candidates":[],"pagination":pagination}))
+            .collect();
+        let revision = body
+            .get("revision")
+            .filter(|revision| !revision.is_null())
+            .cloned()
+            .unwrap_or_else(|| json!("rift://revision/cargo/demo@1.0.0"));
+        return state.response(json!({"revision":revision,"symbols":symbols}));
+    }
+    if path.ends_with("/search") {
+        let mut page: Value =
+            serde_json::from_str(include_str!("../../../test-support/global-empty-page.json"))
+                .expect("empty page");
+        page["pagination"] = pagination;
+        if let Some(pattern) = body.get("pattern") {
+            page["pattern"] = pattern.clone();
+        }
+        return state.response(page);
+    }
+    if path.ends_with("/sources") {
+        if body.get("positions").is_none() {
+            return state.response(json!({"outcome":"unavailable","reason":"no_results_found"}));
+        }
+        let results: Vec<_> = body["positions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|position| json!({"position":position,"outcome":"missing"}))
+            .collect();
+        return state.response(json!({"results":results}));
+    }
+    StatusCode::NOT_FOUND.into_response()
 }

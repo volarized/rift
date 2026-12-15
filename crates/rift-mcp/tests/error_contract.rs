@@ -27,6 +27,7 @@ async fn served_tool_failures_are_completed_error_results() -> TestResult {
         directory.path().join("rift.toml"),
         hermetic_search::HERMETIC_TABLES,
     )?;
+    crate::global_api::configure_empty(directory.path())?;
     let server = RiftMcp::build(directory.path(), WorkspaceIndexLimits::default()).await?;
     let (server_transport, client_transport) = tokio::io::duplex(16 * 1024);
     let server_task = tokio::spawn(async move {
@@ -99,6 +100,7 @@ async fn failing_tool_error(
     tool: &'static str,
     request: serde_json::Value,
 ) -> TestResult<ToolFailure> {
+    crate::global_api::configure_empty(root)?;
     let server = RiftMcp::build(root, WorkspaceIndexLimits::default()).await?;
     let (server_transport, client_transport) = tokio::io::duplex(16 * 1024);
     let server_task = tokio::spawn(async move {

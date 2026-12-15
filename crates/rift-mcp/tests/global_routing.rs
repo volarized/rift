@@ -2838,3 +2838,50 @@ async fn source_selected_runtime_edges_name_an_unanswered_read() -> TestResult {
     server_task.await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn shared_empty_collection_passes_native_stats_validation() -> TestResult {
+    let root = tempfile::tempdir()?;
+    crate::global_api::configure_empty(root.path())?;
+    let configuration = rift_server::load_configuration(root.path())?;
+    let client = rift_cloud_client::GlobalClient::new(rift_cloud_client::Config::try_from(
+        &configuration.global,
+    )?)?;
+    assert!(client.stats().await?.namespaces.is_empty());
+    let page = client
+        .search_packages(&case_search_request("beacon")?, 10, 1)
+        .await?;
+    assert!(page.items.is_empty());
+    assert_eq!(page.pagination.total, 0);
+    let symbols = serde_json::from_value(serde_json::json!({
+        "fqdn":"rift://symbol/rust/demo#beacon", "revision":"rift://revision/cargo/demo@1.0.0"
+    }))?;
+    assert!(
+        client.symbols_with_evidence(&symbols).await?.value.symbols[0]
+            .candidates
+            .is_empty()
+    );
+    let source = rift_protocol::identity::SourceAddress::parse(
+        "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs",
+    )?;
+    let declarations = serde_json::from_value(serde_json::json!({
+        "position_encoding":"utf-16", "positions":[{"unit":source,"line":0,"character":0}]
+    }))?;
+    let answer = client
+        .find_declarations_with_evidence(&declarations)
+        .await?;
+    assert!(matches!(
+        answer.value.results[0],
+        rift_protocol::source_read::DeclarationPositionResult::Missing { .. }
+    ));
+    let answer = client
+        .read_source_with_evidence(&rift_protocol::source_bytes::ReadSourceParams::bytes(
+            source,
+        ))
+        .await?;
+    assert!(matches!(
+        answer.value,
+        rift_protocol::source_bytes::ReadSourceResult::Unavailable(_)
+    ));
+    Ok(())
+}

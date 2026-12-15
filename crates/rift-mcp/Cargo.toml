@@ -65,6 +65,7 @@ windows-spawn.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+toml_edit.workspace = true
 sha2.workspace = true
 oxrdf.workspace = true
 ty_vendored.workspace = true

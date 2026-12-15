@@ -51,6 +51,7 @@ from rift_dev.commands import (
     owned_environment,
     termination_handler,
 )
+from rift_dev.global_fixture import endpoint as global_endpoint
 from rift_dev.log_records import Line, lines, newest_in_flight
 from rift_dev.machine import machine, machine_line
 from rift_dev.trace import Collector, nanoseconds
@@ -1004,6 +1005,7 @@ class Server:
         self.startup_seconds = startup_seconds
         self.env = dict(os.environ)
         self.env["RUST_LOG"] = LOG_FILTER
+        self.env["RIFT_GLOBAL_ENDPOINT"] = global_endpoint()
         self.collector = collector
         if collector is not None:
             self.env.update(collector.environment())

@@ -26,6 +26,7 @@ use workspace_client::{
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 async fn client_for(root: &Path) -> TestResult<RunningService<RoleClient, ()>> {
+    crate::global_api::configure_empty(root)?;
     let server = RiftMcp::build(root, WorkspaceIndexLimits::default()).await?;
     let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {

@@ -1,0 +1,45 @@
+{
+  "namespaces": [],
+  "capabilities": {
+    "supported_package_managers": [
+      "cargo",
+      "npm",
+      "pypi"
+    ],
+    "edge_features": [],
+    "supported_features": [
+      "search",
+      "symbols",
+      "documentation_search",
+      "symbol_documentation",
+      "patterns",
+      "declarations",
+      "sources"
+    ],
+    "analyzer_revision": "analyzer-v1",
+    "corpus_revision": "corpus-v1",
+    "required_search_fields": [
+      "name",
+      "qualified_name",
+      "documentation",
+      "signature"
+    ],
+    "bounds": {
+      "request_body_bytes_max": 4194304,
+      "response_body_bytes_max": 33554432,
+      "dependency_entries_max": 20000,
+      "query_bytes_max": 4096,
+      "query_terms_max": 32,
+      "query_term_bytes_max": 256,
+      "identifiers_max": 16,
+      "identifier_bytes_max": 4096,
+      "packages_max": 20000,
+      "page_limit_min": 1,
+      "page_limit_max": 200,
+      "page_limit_default": 10,
+      "warnings_max": 32,
+      "source_bytes_max": 1048576
+    },
+    "documentation_revision": "0000000000000001.1"
+  }
+}

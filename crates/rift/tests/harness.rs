@@ -1451,6 +1451,24 @@ fn cut_notice(cut: u64) -> String {
     format!("[the first {cut} bytes are cut by the {WINDOW_SOURCE_BYTES_MAX}-byte bound]\n")
 }
 
+/// Keeps an explicitly configured loopback fixture ahead of the default empty collection.
+fn global_endpoint(root: &Path) -> String {
+    rift_server::load_configuration(root)
+        .ok()
+        .map(|configuration| configuration.global.endpoint)
+        .filter(|endpoint| {
+            reqwest::Url::parse(endpoint).is_ok_and(|url| {
+                url.host_str().is_some_and(|host| {
+                    host == "localhost"
+                        || host
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|address| address.is_loopback())
+                })
+            })
+        })
+        .unwrap_or_else(|| crate::global_api::empty_endpoint().to_owned())
+}
+
 /// Runs the real binary with `arguments` inside the fixture workspace,
 /// off the async runtime.
 pub(crate) async fn run_rift(root: &Path, arguments: &[&str]) -> TestResult<std::process::Output> {
@@ -1458,6 +1476,7 @@ pub(crate) async fn run_rift(root: &Path, arguments: &[&str]) -> TestResult<std:
     // test case name the child carries.
     let mut command = std::process::Command::new(rift_binary());
     with_child_log_variables(&mut command)
+        .env("RIFT_GLOBAL_ENDPOINT", global_endpoint(root))
         .args(arguments)
         .current_dir(root)
         .stdin(Stdio::null());
@@ -1496,6 +1515,7 @@ pub(crate) async fn within<Value>(
 fn base_command(root: &Path, arguments: &[&str]) -> tokio::process::Command {
     let mut command = std::process::Command::new(rift_binary());
     with_child_log_variables(&mut command)
+        .env("RIFT_GLOBAL_ENDPOINT", global_endpoint(root))
         .arg("mcp")
         .args(arguments)
         .current_dir(root);
