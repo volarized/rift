@@ -1,5 +1,6 @@
 //! Launch commands for Java and Kotlin language servers.
 
+use rift_core::ShippedLanguage;
 use std::path::Path;
 
 /// Language served by a JVM collection session.
@@ -15,9 +16,9 @@ impl JvmLanguageServer {
     /// Selects a server by exact language identity.
     #[must_use]
     pub fn for_language(language: &str) -> Option<Self> {
-        match language {
-            "java" => Some(Self::Java),
-            "kotlin" => Some(Self::Kotlin),
+        match ShippedLanguage::from_identity_segment(language) {
+            Some(ShippedLanguage::Java) => Some(Self::Java),
+            Some(ShippedLanguage::Kotlin) => Some(Self::Kotlin),
             _ => None,
         }
     }
@@ -26,8 +27,8 @@ impl JvmLanguageServer {
     #[must_use]
     pub const fn language_id(self) -> &'static str {
         match self {
-            Self::Java => "java",
-            Self::Kotlin => "kotlin",
+            Self::Java => ShippedLanguage::Java.name(),
+            Self::Kotlin => ShippedLanguage::Kotlin.name(),
         }
     }
 

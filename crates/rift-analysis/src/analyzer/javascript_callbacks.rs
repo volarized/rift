@@ -714,7 +714,7 @@ fn has_checked_value_import(file: &AnalyzedFile, names: &BTreeSet<u64>) -> bool 
     let Some(limits) = facts.syntax_limits() else {
         return false;
     };
-    let dialect = if facts.language().dialect.as_deref() == Some("tsx") {
+    let dialect = if ShippedLanguage::of(facts.language()) == Some(ShippedLanguage::TypeScriptTsx) {
         TypeScriptDialect::Tsx
     } else {
         TypeScriptDialect::TypeScript

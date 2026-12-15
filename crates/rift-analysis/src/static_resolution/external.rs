@@ -652,7 +652,9 @@ fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Wor
             });
         if foreign {
             owners.pypi_foreign.insert(normalized_distribution(name));
-        } else if name != "python" {
+        } else if rift_protocol::language::ShippedLanguage::from_identity_segment(name)
+            != Some(rift_protocol::language::ShippedLanguage::Python)
+        {
             owners.pypi.insert(normalized_distribution(name));
         }
     }

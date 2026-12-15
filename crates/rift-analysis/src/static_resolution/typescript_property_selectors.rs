@@ -1,6 +1,6 @@
 //! References from written TypeScript declaration property selectors.
 
-use rift_syntax::EcmaScriptLanguage;
+use rift_protocol::language::ShippedLanguage;
 use std::collections::BTreeMap;
 
 use rift_core::ReferenceRole;
@@ -35,7 +35,7 @@ impl<'source> Index<'source> {
         'files: for file in self.files.values() {
             let document = file.document;
             let facts = document.facts;
-            if facts.language().name != EcmaScriptLanguage::TypeScript.as_str()
+            if !ShippedLanguage::of(facts.language()).is_some_and(ShippedLanguage::is_typescript)
                 || !is_declaration_file(document.path.as_str())
                 || !facts.declaration_syntax_complete()
                 || !document.source.contains(['[', '{'])

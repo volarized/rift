@@ -1,3 +1,4 @@
+use rift_protocol::language::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
@@ -257,7 +258,9 @@ impl LocalSymbolViewInput {
             // A Python file module has no source name token for an engine request.
             // Its declaration remains in the captured symbol inventory.
             let facts = object.facts();
-            if facts.language().name == "python" && facts.kind().0 == "module" {
+            if ShippedLanguage::of(facts.language()) == Some(ShippedLanguage::Python)
+                && facts.kind().0 == "module"
+            {
                 continue;
             }
             seeds.push(id.clone());

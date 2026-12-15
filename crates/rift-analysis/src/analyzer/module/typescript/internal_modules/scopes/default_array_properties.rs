@@ -1,6 +1,7 @@
 //! Physical property scopes in a written default-exported array.
 
-use rift_syntax::{EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind};
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::SymbolFqdn;
@@ -25,7 +26,7 @@ impl<'source> FileScopes<'source> {
         scoped: &mut ScopedIdentityAnchors,
     ) {
         if withheld.is_empty()
-            || file.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str()
+            || ShippedLanguage::of(file.syntax.language()) != Some(ShippedLanguage::JavaScript)
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {

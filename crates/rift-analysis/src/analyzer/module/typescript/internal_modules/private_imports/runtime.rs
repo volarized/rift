@@ -1,6 +1,7 @@
 //! Runtime modules reached from an exact private import in the same archive.
 
-use rift_syntax::{EcmaScriptExtension, EcmaScriptLanguage, EcmaScriptWellKnownName};
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::{EcmaScriptExtension, EcmaScriptWellKnownName};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -78,7 +79,7 @@ pub(super) fn modules(
 }
 
 fn checked(files: &PackageFiles<'_>, file: &SelectedFile<'_>) -> bool {
-    file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str()
+    ShippedLanguage::of(file.syntax.language()) == Some(ShippedLanguage::JavaScript)
         && file.syntax.declaration_syntax_complete()
         && selected_source_is_valid(files, file)
 }

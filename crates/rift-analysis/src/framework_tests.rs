@@ -13,8 +13,7 @@ fn each_publication_logs_one_framework_refusal_per_affected_source() {
     let digest = FileDigest::of(text.as_bytes());
     let limits = SyntaxLimits::default();
     let parse = |source: SyntaxSource<'_>| {
-        rift_syntax::ShippedLanguage::TypeScript
-            .definition()
+        rift_syntax::language::definition(rift_syntax::ShippedLanguage::TypeScript)
             .syntax_provider()
             .analyze(source, limits)
             .expect("ordinary syntax")

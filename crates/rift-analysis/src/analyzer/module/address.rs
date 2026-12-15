@@ -25,8 +25,13 @@ pub(in crate::analyzer) fn has_public_address(owner: &SymbolFqdn) -> bool {
     !path.is_file()
         || file_is_module(&language)
         || matches!(
-            language.name.as_str(),
-            "markdown" | "json" | "yaml" | "toml"
+            ShippedLanguage::of(&language),
+            Some(
+                ShippedLanguage::Markdown
+                    | ShippedLanguage::Json
+                    | ShippedLanguage::Yaml
+                    | ShippedLanguage::Toml
+            )
         )
 }
 
@@ -48,11 +53,16 @@ fn project<Registry>(
 ) -> Result<SymbolAddress, RiftError> {
     let mut module = path.module().to_vec();
     let document = matches!(
-        language.name.as_str(),
-        "markdown" | "json" | "yaml" | "toml"
+        ShippedLanguage::of(language),
+        Some(
+            ShippedLanguage::Markdown
+                | ShippedLanguage::Json
+                | ShippedLanguage::Yaml
+                | ShippedLanguage::Toml
+        )
     );
     if path.is_file() && !document {
-        if !matches!(language.name.as_str(), "javascript" | "typescript") {
+        if !ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript) {
             return errors::analysis::package_input_identity_invalid().fail();
         }
         let file = module

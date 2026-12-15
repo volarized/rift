@@ -10,6 +10,7 @@
 //! stub, `vendored://stdlib/<path>`, which the global index holds as `stdlib/python` at
 //! `<path>`.
 
+use rift_protocol::language::ShippedLanguage;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -366,10 +367,9 @@ fn crates_io_source(root: &Path) -> bool {
 /// Rust engines may select a different Cargo cache in their accepted environment.
 fn engine_registry_sources(engines: &EnginePool) -> Vec<PathBuf> {
     let mut sources = registry_sources(cargo_home().as_deref());
-    for (_, slot) in engines
-        .served_slots()
-        .filter(|(language, _)| *language == "rust")
-    {
+    for (_, slot) in engines.served_slots().filter(|(language, _)| {
+        ShippedLanguage::from_identity_segment(language) == Some(ShippedLanguage::Rust)
+    }) {
         if let Some(home) = slot.configuration().environment.get("CARGO_HOME") {
             let home = Path::new(home);
             let home = if home.is_absolute() {

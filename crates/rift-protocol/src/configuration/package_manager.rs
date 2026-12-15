@@ -1,5 +1,6 @@
 //! Installed language server selection by package manager.
 
+use crate::language::ShippedLanguage;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -44,12 +45,11 @@ impl LspPackageManager {
     /// Whether this installation layout supplies the exact language's default server.
     #[must_use]
     pub fn supports(self, language: &str) -> bool {
+        let language = ShippedLanguage::from_identity_segment(language);
         match self {
-            Self::Cargo => language == "rust",
-            Self::Bun | Self::Npm => {
-                matches!(language, "javascript" | "typescript" | "typescript:tsx")
-            }
-            Self::Uv => language == "python",
+            Self::Cargo => language == Some(ShippedLanguage::Rust),
+            Self::Bun | Self::Npm => language.is_some_and(ShippedLanguage::is_ecmascript),
+            Self::Uv => language == Some(ShippedLanguage::Python),
         }
     }
 }

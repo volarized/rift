@@ -1,5 +1,6 @@
 //! Admits ECMAScript re-export declarations before graph normalization.
 
+use rift_protocol::language::ShippedLanguage;
 use rift_syntax::EcmaScriptWellKnownName;
 pub(super) mod directory;
 
@@ -8,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{ProjectPath, ReferenceRole};
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
-use rift_syntax::EcmaScriptLanguage;
 use rift_syntax::{DocumentPlacement, StaticBindingKind, SyntaxExportBinding, SyntaxExportKind};
 
 use super::javascript::{
@@ -34,7 +34,7 @@ pub(super) fn prepare(
 ) {
     if !selected
         .iter()
-        .any(|file| javascript_or_typescript(&file.syntax.language().name))
+        .any(|file| javascript_or_typescript(file.syntax.language()))
     {
         return;
     }
@@ -43,7 +43,7 @@ pub(super) fn prepare(
         return;
     };
     if captured.is_some() {
-        documents.retain(|document| javascript_or_typescript(&document.facts.language().name));
+        documents.retain(|document| javascript_or_typescript(document.facts.language()));
     }
     let unresolved = prepared.unresolved_exports;
     if !prepare_directory(input, prepared, &documents, captured) {
@@ -369,7 +369,7 @@ fn commonjs_source(
     facts: &rift_syntax::StaticFacts,
     work: &mut Work,
 ) -> bool {
-    EcmaScriptLanguage::JavaScript.matches(&document.facts.language().name)
+    ShippedLanguage::of(document.facts.language()) == Some(ShippedLanguage::JavaScript)
         && !facts.has_javascript_module_syntax()
         && resolver.modes.mode(document.path.as_str(), work) == ModuleMode::CommonJs
 }
@@ -500,7 +500,7 @@ fn files<'source>(
     let mut files = BTreeMap::new();
     for document in documents
         .iter()
-        .filter(|document| javascript_or_typescript(&document.facts.language().name))
+        .filter(|document| javascript_or_typescript(document.facts.language()))
     {
         if !work.charge() {
             return None;

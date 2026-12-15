@@ -1,5 +1,6 @@
 use rift_error::RiftError;
 
+use rift_protocol::language::ShippedLanguage;
 use std::collections::HashSet;
 
 use rift_protocol::source_read::{FindDeclarationsParams, FindDeclarationsResult};
@@ -256,7 +257,7 @@ fn valid_source_result(
                 if request.uri.namespace() == rift_protocol::identity::SourceNamespace::Stdlib
                     && request.uri.selector("runtime") == Some("cpython") && path.starts_with("typeshed-")
                     && !(rift_protocol::source_bytes::is_typeshed_stub_path(path)
-                        && element.language.name == "python" && element.language.dialect.is_none()))
+                        && ShippedLanguage::of(&element.language) == Some(ShippedLanguage::Python)))
             && element.range.start >= start && element.range.end <= end
             && element.range.start <= element.range.end
             && element.kind.is_valid()

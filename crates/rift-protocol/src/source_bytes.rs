@@ -1,5 +1,6 @@
 //! Reads bytes and syntax from one selected source address.
 
+use crate::language::ShippedLanguage;
 use std::collections::BTreeSet;
 
 use schemars::JsonSchema;
@@ -251,8 +252,7 @@ pub fn is_runtime_stub_source(
     language: &Language,
 ) -> bool {
     matches!(owner, crate::identity::SymbolNamespace::Runtime { runtime } if runtime == "cpython")
-        && language.name == "python"
-        && language.dialect.is_none()
+        && ShippedLanguage::of(language) == Some(ShippedLanguage::Python)
         && unit
             .released_path()
             .is_some_and(|(held, path)| &held == owner && is_typeshed_stub_path(path))

@@ -4,8 +4,9 @@ use super::{
     binding_name, commonjs, map_files, prepare_file, selected_source_is_valid,
 };
 use crate::ModuleObservation;
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::EcmaScriptSymbolKind;
 use rift_syntax::{EcmaScriptKeyword, EcmaScriptWellKnownName};
-use rift_syntax::{EcmaScriptLanguage, EcmaScriptSymbolKind};
 
 pub(super) fn prepare(
     input: &ModulePlacementInput<'_>,
@@ -31,7 +32,9 @@ pub(super) fn prepare(
             prepared.unresolved_exports = true;
             continue;
         };
-        if implementation.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str() {
+        if ShippedLanguage::of(implementation.syntax.language())
+            != Some(ShippedLanguage::JavaScript)
+        {
             prepared.unresolved_exports = true;
             continue;
         }
@@ -52,7 +55,9 @@ pub(super) fn prepare(
                 prepared.unresolved_exports = true;
                 continue;
             };
-            if declarations.syntax.language().name != EcmaScriptLanguage::TypeScript.as_str() {
+            if !ShippedLanguage::of(declarations.syntax.language())
+                .is_some_and(ShippedLanguage::is_typescript)
+            {
                 prepared.unresolved_exports = true;
                 continue;
             }
@@ -107,7 +112,7 @@ pub(super) fn observed_files<'input>(
     metadata: &PackageMetadata,
     selected: &[SelectedFile<'_>],
     imported: &BTreeSet<&str>,
-) -> BTreeMap<(EcmaScriptLanguage, &'input str), BTreeSet<&'input ProjectPath>> {
+) -> BTreeMap<(ShippedLanguage, &'input str), BTreeSet<&'input ProjectPath>> {
     let mut observed = BTreeMap::<_, BTreeSet<_>>::new();
     for observation in input.modules() {
         let Some(implementation) = javascript_file(files, selected, observation) else {
@@ -129,11 +134,11 @@ pub(super) fn observed_files<'input>(
         };
         if admitted {
             observed
-                .entry((EcmaScriptLanguage::JavaScript, module))
+                .entry((ShippedLanguage::JavaScript, module))
                 .or_default()
                 .insert(observation.implementation().path());
             observed
-                .entry((EcmaScriptLanguage::TypeScript, module))
+                .entry((ShippedLanguage::TypeScript, module))
                 .or_default()
                 .extend(joined);
         }
@@ -187,8 +192,9 @@ fn javascript_file<'selected, 'source>(
     selected: &'selected [SelectedFile<'source>],
     observation: &ModuleObservation<'_>,
 ) -> Option<&'selected SelectedFile<'source>> {
-    selected_file(files, selected, observation.implementation())
-        .filter(|file| file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str())
+    selected_file(files, selected, observation.implementation()).filter(|file| {
+        ShippedLanguage::of(file.syntax.language()) == Some(ShippedLanguage::JavaScript)
+    })
 }
 
 /// The selected declaration files the observation joins to its module.
@@ -203,7 +209,8 @@ fn joined_files<'input>(
         .iter()
         .filter(|source| {
             selected_file(files, selected, **source).is_some_and(|file| {
-                file.syntax.language().name == EcmaScriptLanguage::TypeScript.as_str()
+                ShippedLanguage::of(file.syntax.language())
+                    .is_some_and(ShippedLanguage::is_typescript)
                     && package_observation(files, metadata, observation, file)
             })
         })

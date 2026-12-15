@@ -1,6 +1,7 @@
 //! The file a package entry names, decided over captured evidence.
 
-use rift_syntax::{EcmaScriptExtension, EcmaScriptLanguage};
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::EcmaScriptExtension;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ProjectPath;
@@ -629,17 +630,15 @@ impl<'input> PackageFiles<'input> {
 pub(super) fn resolve(
     files: &PackageFiles<'_>,
     metadata: &PackageMetadata,
-    language: EcmaScriptLanguage,
+    language: ShippedLanguage,
 ) -> Entry {
     if metadata.exports.is_some() {
         return entry_path(metadata, language).map_or(Entry::Absent, Entry::File);
     }
     match language {
-        EcmaScriptLanguage::TypeScript => files.types(metadata),
-        EcmaScriptLanguage::JavaScript => {
-            files.runtime(metadata.main(), metadata.module.as_deref())
-        }
-        EcmaScriptLanguage::Tsx => Entry::Absent,
+        ShippedLanguage::TypeScript => files.types(metadata),
+        ShippedLanguage::JavaScript => files.runtime(metadata.main(), metadata.module.as_deref()),
+        _ => Entry::Absent,
     }
 }
 

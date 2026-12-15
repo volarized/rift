@@ -1,8 +1,7 @@
 //! Module declarations and object keys that share a spelling.
 
-use rift_syntax::{
-    EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptSymbolKind, EcmaScriptWellKnownName,
-};
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind, EcmaScriptWellKnownName};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_protocol::identity::SymbolFqdn;
@@ -26,7 +25,7 @@ impl<'source> FileScopes<'source> {
         placed: &mut ScopedIdentityAnchors,
     ) {
         if repeated.is_empty()
-            || file.syntax.language().name != EcmaScriptLanguage::JavaScript.as_str()
+            || ShippedLanguage::of(file.syntax.language()) != Some(ShippedLanguage::JavaScript)
             || file.syntax.has_errors()
             || file.syntax.left_out_declaration_count() != 0
         {
@@ -99,7 +98,8 @@ impl<'source> FileScopes<'source> {
     ) {
         let Some(facts) = file.syntax.static_facts().filter(|_| {
             !repeated.is_empty()
-                && file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str()
+                && (ShippedLanguage::of(file.syntax.language())
+                    == Some(ShippedLanguage::JavaScript))
                 && !file.syntax.has_errors()
                 && file.syntax.left_out_declaration_count() == 0
         }) else {

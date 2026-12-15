@@ -2824,19 +2824,11 @@ pub enum PackageLanguage {
 /// class reaches.
 const PRIVATE_ELEMENT_PREFIX: char = '#';
 
-/// The shipped language a definition serves `language` under.
-fn shipped_language(language: &Language) -> Option<ShippedLanguage> {
-    rift_syntax::definitions()
-        .iter()
-        .map(|definition| definition.shipped())
-        .find(|shipped| &shipped.language() == language)
-}
-
 impl PackageLanguage {
     /// Rules for one language, when a shipped definition serves it.
     #[must_use]
     pub fn for_language(language: &Language) -> Option<Self> {
-        match shipped_language(language)? {
+        match ShippedLanguage::of(language)? {
             ShippedLanguage::Rust => Some(Self::Rust),
             ShippedLanguage::Python => Some(Self::Python),
             ShippedLanguage::Java => Some(Self::Java),
@@ -2935,7 +2927,7 @@ impl ExportRule {
     /// every declaration is public.
     fn for_language(language: &Language) -> Option<Self> {
         if matches!(
-            shipped_language(language)?,
+            ShippedLanguage::of(language)?,
             ShippedLanguage::JavaScript | ShippedLanguage::Vue | ShippedLanguage::Svelte
         ) {
             return Some(Self::JavaScriptModule);
@@ -4292,8 +4284,7 @@ class Service {
             ),
         ] {
             let path = rift_core::ProjectPath::new(path).expect("component path");
-            let document = shipped
-                .definition()
+            let document = rift_syntax::language::definition(shipped)
                 .syntax_provider()
                 .analyze(
                     rift_syntax::SyntaxSource {

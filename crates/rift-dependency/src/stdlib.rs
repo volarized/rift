@@ -10,6 +10,7 @@
 //! standard library's install folder below `rustc --print sysroot`, and one folder for
 //! each registry package the standard library source vendors.
 
+use rift_protocol::language::ShippedLanguage;
 use std::path::{Path, PathBuf};
 
 use rift_core::line::{lines_inclusive, without_ending};
@@ -93,10 +94,10 @@ impl StandardLibrary {
     /// identity segment; `None` for a language that has none, such as `markdown`.
     #[must_use]
     pub fn for_language(identity: &str) -> Option<Self> {
-        match identity {
-            "rust" => Some(Self::Rust),
-            "javascript" | "typescript" | "typescript:tsx" => Some(Self::Node),
-            "python" => Some(Self::Python),
+        match ShippedLanguage::from_identity_segment(identity) {
+            Some(ShippedLanguage::Rust) => Some(Self::Rust),
+            Some(language) if language.is_ecmascript() => Some(Self::Node),
+            Some(ShippedLanguage::Python) => Some(Self::Python),
             _ => None,
         }
     }
@@ -105,19 +106,19 @@ impl StandardLibrary {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Rust => "rust",
+            Self::Rust => ShippedLanguage::Rust.name(),
             Self::Node => "node",
-            Self::Python => "python",
+            Self::Python => ShippedLanguage::Python.name(),
         }
     }
 
     /// Recognizes a standard library entry name from the workspace dependency context.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "rust" => Some(Self::Rust),
-            "node" => Some(Self::Node),
-            "python" => Some(Self::Python),
+        match (ShippedLanguage::from_identity_segment(name), name) {
+            (Some(ShippedLanguage::Rust), _) => Some(Self::Rust),
+            (_, "node") => Some(Self::Node),
+            (Some(ShippedLanguage::Python), _) => Some(Self::Python),
             _ => None,
         }
     }
@@ -155,7 +156,7 @@ impl StandardLibrary {
     #[must_use]
     pub const fn symbol_runtime(self) -> &'static str {
         match self {
-            Self::Rust => "rust",
+            Self::Rust => ShippedLanguage::Rust.name(),
             Self::Node | Self::Python => self.runtime(),
         }
     }
@@ -172,9 +173,9 @@ impl StandardLibrary {
     #[must_use]
     pub const fn symbol_language(self) -> &'static str {
         match self {
-            Self::Rust => "rust",
-            Self::Node => "javascript",
-            Self::Python => "python",
+            Self::Rust => ShippedLanguage::Rust.name(),
+            Self::Node => ShippedLanguage::JavaScript.name(),
+            Self::Python => ShippedLanguage::Python.name(),
         }
     }
 

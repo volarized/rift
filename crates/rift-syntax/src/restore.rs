@@ -852,7 +852,10 @@ impl SyntaxFacts {
         limits: SyntaxLimits,
         parts: SyntaxFactsParts,
     ) -> Result<Self, RiftError> {
-        if parts.variance_errors_only && (!parts.has_errors || parts.language.name != "typescript")
+        if parts.variance_errors_only
+            && (!parts.has_errors
+                || !ShippedLanguage::of(&parts.language)
+                    .is_some_and(ShippedLanguage::is_typescript))
         {
             return errors::syntax::facts_structure_invalid().fail();
         }
@@ -873,7 +876,7 @@ impl SyntaxFacts {
             {
                 return errors::syntax::facts_structure_invalid().fail();
             }
-            if parts.language.name != "javascript"
+            if ShippedLanguage::of(&parts.language) != Some(ShippedLanguage::JavaScript)
                 && facts
                     .references()
                     .iter()
@@ -903,7 +906,8 @@ impl SyntaxFacts {
                     }),
                 };
                 if parts.has_errors
-                    || !matches!(parts.language.name.as_str(), "javascript" | "typescript")
+                    || !ShippedLanguage::of(&parts.language)
+                        .is_some_and(ShippedLanguage::is_ecmascript)
                     || !witnessed
                 {
                     return errors::syntax::facts_structure_invalid().fail();
@@ -929,7 +933,7 @@ fn validate_member_aliases(
     if aliases.is_empty() {
         return Ok(());
     }
-    if !matches!(parts.language.name.as_str(), "javascript" | "typescript") {
+    if !ShippedLanguage::of(&parts.language).is_some_and(ShippedLanguage::is_ecmascript) {
         return errors::syntax::facts_structure_invalid().fail();
     }
     let mut names = BTreeMap::new();
@@ -1024,15 +1028,16 @@ fn validate_export_bindings(
                 .is_some_and(|ranges| ranges.iter().any(|range| contains(*range, binding.range)))
             {
                 if container != crate::ecmascript::GLOBAL_AUGMENTATION_NAME
-                    || parts.language.name != "typescript"
+                    || !ShippedLanguage::of(&parts.language)
+                        .is_some_and(ShippedLanguage::is_typescript)
                 {
                     return errors::syntax::facts_reference_invalid().fail();
                 }
                 let ranges = match &mut global_exports {
                     Some(ranges) => ranges,
                     empty @ None => {
-                        let dialect = match parts.language.dialect.as_deref() {
-                            Some("tsx") => crate::TypeScriptDialect::Tsx,
+                        let dialect = match ShippedLanguage::of(&parts.language) {
+                            Some(ShippedLanguage::TypeScriptTsx) => crate::TypeScriptDialect::Tsx,
                             _ => crate::TypeScriptDialect::TypeScript,
                         };
                         empty.insert(crate::ecmascript::global_export_ranges(

@@ -1,5 +1,6 @@
 //! External targets at authored reference, type, and inheritance sites.
 
+use rift_protocol::language::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -134,7 +135,9 @@ pub(super) fn sites(
         let caller = headers
             .get(&(header.kind, header.target.start, header.target.end))
             .cloned();
-        let caller = if caller.is_some() || file.syntax().language().name == "rust" {
+        let caller = if caller.is_some()
+            || ShippedLanguage::of(file.syntax().language()) == Some(ShippedLanguage::Rust)
+        {
             caller
         } else {
             super::super::edge_enclosing_symbol(reads, file, header.from.start, header.from.end)?

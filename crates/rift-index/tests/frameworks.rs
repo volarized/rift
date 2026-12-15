@@ -17,8 +17,7 @@ fn inline_template_aggregate_bound_refuses_partial_workspace_publication() {
     write(root, "package.json", "{}");
     write(root, "component.ts", text);
     let path = ProjectPath::new("component.ts").expect("source path");
-    let raw = ShippedLanguage::TypeScript
-        .definition()
+    let raw = rift_syntax::language::definition(ShippedLanguage::TypeScript)
         .syntax_provider()
         .analyze(
             SyntaxSource {

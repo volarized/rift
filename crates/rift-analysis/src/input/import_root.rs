@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use rift_core::ProjectPath;
 use rift_error::{RiftError, errors};
+use rift_protocol::language::ShippedLanguage;
 use rift_protocol::{identity::SymbolNamespace, index::python_identifier_is_valid, read::Language};
 
 use super::PackageSource;
@@ -212,8 +213,7 @@ pub(crate) fn validate_runtime_roots(
             continue;
         }
         if root.runtime.as_ref() != Some(owner)
-            || language.name != "python"
-            || language.dialect.is_some()
+            || ShippedLanguage::of(language) != Some(ShippedLanguage::Python)
             || !files.iter().any(|source| {
                 let path = source.path().as_str();
                 let relative = match root.prefix.as_ref() {

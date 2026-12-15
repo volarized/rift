@@ -41,8 +41,7 @@ fn supplied_angular_template_facts_are_refused_when_current_context_is_unresolve
         text,
         identity: Some(rift_core::FileDigest::of(text.as_bytes())),
     };
-    let raw = ShippedLanguage::TypeScript
-        .definition()
+    let raw = rift_syntax::language::definition(ShippedLanguage::TypeScript)
         .syntax_provider()
         .analyze(source, limits)
         .expect("raw TypeScript");
@@ -141,8 +140,7 @@ fn raw_embedded_provider_facts_remain_reusable_after_checked_restoration() {
         let path = ProjectPath::new(name).expect("source path");
         let limits = SyntaxLimits::default();
         let digest = super::test_capture::static_digest(text);
-        let raw = shipped
-            .definition()
+        let raw = rift_syntax::language::definition(shipped)
             .syntax_provider()
             .analyze(
                 SyntaxSource {

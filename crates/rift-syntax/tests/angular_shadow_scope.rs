@@ -18,8 +18,7 @@ fn local_component_bindings_do_not_own_templates() {
             text: &text,
             identity: Some(rift_core::FileDigest::of(text.as_bytes())),
         };
-        let document = ShippedLanguage::TypeScript
-            .definition()
+        let document = rift_syntax::language::definition(ShippedLanguage::TypeScript)
             .syntax_provider()
             .analyze(source, SyntaxLimits::default())
             .expect("TypeScript source");
@@ -40,8 +39,7 @@ fn single_arrow_parameter_does_not_inherit_component_import_ownership() {
         text,
         identity: Some(rift_core::FileDigest::of(text.as_bytes())),
     };
-    let document = ShippedLanguage::TypeScript
-        .definition()
+    let document = rift_syntax::language::definition(ShippedLanguage::TypeScript)
         .syntax_provider()
         .analyze(source, SyntaxLimits::default())
         .expect("TypeScript source");

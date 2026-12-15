@@ -5,9 +5,8 @@ use super::{
     export_subpath_is_valid, observations, selected_source_is_valid,
 };
 use crate::ModuleObservation;
-use rift_syntax::{
-    EcmaScriptExtension, EcmaScriptLanguage, EcmaScriptNodeKind, EcmaScriptWellKnownName,
-};
+use rift_protocol::language::ShippedLanguage;
+use rift_syntax::{EcmaScriptExtension, EcmaScriptNodeKind, EcmaScriptWellKnownName};
 use std::collections::VecDeque;
 use std::path::Path;
 
@@ -35,7 +34,7 @@ pub(super) fn prepare(
     let mut queued = BTreeSet::from([implementation.path.clone()]);
     while let Some((path, module)) = pending.pop_front() {
         let Some(file) = inventory.get(&path).copied().filter(|file| {
-            file.syntax.language().name == EcmaScriptLanguage::JavaScript.as_str()
+            ShippedLanguage::of(file.syntax.language()) == Some(ShippedLanguage::JavaScript)
                 && !is_mjs(file.path)
                 && selected_source_is_valid(files, file)
         }) else {

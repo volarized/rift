@@ -13,6 +13,7 @@
 //! whose exchange was dropped midway can tell whether the session still
 //! serves ([`EngineSession::is_intact`]).
 
+use rift_core::ShippedLanguage;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::time::Duration;
@@ -866,7 +867,9 @@ impl EngineSession {
         text: String,
     ) -> Result<(), RiftError> {
         self.document_version += 1;
-        let digest = (language_id == "rust").then(|| FileDigest::of(text.as_bytes()));
+        let digest = (ShippedLanguage::from_identity_segment(language_id)
+            == Some(ShippedLanguage::Rust))
+        .then(|| FileDigest::of(text.as_bytes()));
         let params = DidOpenTextDocumentParams {
             text_document: TextDocumentItem {
                 uri: uri.clone(),

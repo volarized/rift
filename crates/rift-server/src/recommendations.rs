@@ -1,5 +1,6 @@
 //! Installed language server recommendations shared by the CLI and workspace maps.
 
+use rift_protocol::language::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -543,21 +544,21 @@ const fn embedded_name(engine: EmbeddedEngine) -> &'static str {
 
 impl Candidate {
     fn for_language(language: &str) -> Option<Self> {
-        match language {
-            "rust" => Some(Self {
-                language: "rust",
+        match ShippedLanguage::from_identity_segment(language) {
+            Some(ShippedLanguage::Rust) => Some(Self {
+                language: ShippedLanguage::Rust.name(),
                 program: "rust-analyzer",
                 manifest: ProjectManifest::Named("Cargo.toml"),
                 embedded: None,
             }),
-            "python" => Some(Self {
-                language: "python",
+            Some(ShippedLanguage::Python) => Some(Self {
+                language: ShippedLanguage::Python.name(),
                 program: "ty",
                 manifest: ProjectManifest::Named("pyproject.toml"),
                 embedded: Some(EmbeddedEngine::Ty),
             }),
-            "typescript" | "typescript:tsx" | "javascript" => Some(Self {
-                language: "typescript",
+            Some(shipped) if shipped.is_ecmascript() => Some(Self {
+                language: ShippedLanguage::TypeScript.name(),
                 program: "typescript-language-server",
                 manifest: ProjectManifest::Named("package.json"),
                 embedded: None,

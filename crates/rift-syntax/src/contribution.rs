@@ -1,3 +1,4 @@
+use rift_protocol::language::ShippedLanguage;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -906,7 +907,8 @@ impl crate::SyntaxSymbol {
         anchor: Option<&SymbolFqdn>,
     ) -> PortableSymbolFacts {
         let module = anchor.filter(|_| {
-            language.name == "python" && self.qualified_name == crate::python::MODULE_QUALIFIED_NAME
+            ShippedLanguage::of(language) == Some(ShippedLanguage::Python)
+                && self.qualified_name == crate::python::MODULE_QUALIFIED_NAME
         });
         let Some(module) = module else {
             return self.facts(language);

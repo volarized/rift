@@ -106,9 +106,9 @@ impl PackageFileSelection {
             .extension()
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| {
-                self.source_languages
-                    .iter()
-                    .any(|language| language.definition().matches_extension(extension))
+                self.source_languages.iter().any(|language| {
+                    rift_syntax::language::definition(*language).matches_extension(extension)
+                })
             })
     }
 }

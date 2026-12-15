@@ -322,15 +322,6 @@ text_enum! {
 }
 
 text_enum! {
-    /// Language names of the ECMAScript family as syntax facts carry them.
-    EcmaScriptLanguage, ecmascript_languages_round_trip {
-        JavaScript => "javascript",
-        TypeScript => "typescript",
-        Tsx => "tsx",
-    }
-}
-
-text_enum! {
     /// `JSDoc` tags interpreted by static resolution.
     EcmaScriptDocTag, ecmascript_doc_tags_round_trip {
         Typedef => "typedef",
