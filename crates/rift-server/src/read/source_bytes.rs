@@ -40,7 +40,9 @@ impl ReadService {
             });
         let syntax = if request.include.contains(&SourceInclude::Syntax)
             && self.index.root() == source.root()
-            && self.index.holds_source(&path, source.identity())
+            && self
+                .index
+                .holds_source(&path, source.identity(), source.whole_bytes())
         {
             self.file_syntax(&path)?
                 .map(|syntax| syntax.within(&file, &range))

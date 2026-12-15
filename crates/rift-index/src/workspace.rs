@@ -3686,10 +3686,10 @@ impl WorkspaceIndex {
     /// the same path, when there is one.
     fn parsed_as(&self, text_file: &TextSourceFile) -> Option<Arc<IndexedFile>> {
         let held = self.files.get(text_file.path())?;
-        if text_file.capture_identity.is_none()
-            || held.capture_identity() != text_file.capture_identity
-            || held.executable() != text_file.executable()
-        {
+        let same_capture = text_file.capture_identity.is_some()
+            && held.capture_identity() == text_file.capture_identity;
+        let same_content = Arc::ptr_eq(held.source_content(), &text_file.content);
+        if !(same_capture || same_content) || held.executable() != text_file.executable() {
             return None;
         }
         (held.file_key() == text_file.file_key()).then(|| Arc::clone(held))
@@ -4015,16 +4015,18 @@ impl WorkspaceIndex {
         catalog_file_beside(&self.root, absolute, self.limits, read, Some(self))
     }
 
-    /// `file`, just read, as the file this index holds at its path when the read keyed it
-    /// under the same identity: every fact keyed by it is shared, and the stat and
-    /// executable bit the read observed are recorded. A file read under another key stays
-    /// as it was read, so one tree state keys each file one way whichever build read it.
+    /// Shares the retained file under the same proven identity, or when a fresh read at
+    /// the same stat matches its retained bytes. Records the new read and executable bit.
     fn reread(&self, file: TextSourceFile) -> TextSourceFile {
         match self.held_text(file.path()) {
             Some(held)
-                if held.capture_identity.is_some()
+                if (held.capture_identity.is_some()
                     && held.capture_identity == file.capture_identity
-                    && held.file_key() == file.file_key() =>
+                    && held.file_key() == file.file_key())
+                    || (file.capture_identity.is_none()
+                        && held.read_record().map(|read| read.stat)
+                            == file.read_record().map(|read| read.stat)
+                        && held.content == file.content) =>
             {
                 held.reread(file.read_record(), file.executable())
             }
@@ -5100,10 +5102,10 @@ impl WorkspaceIndex {
         self.text_files.get(path).and_then(|file| file.identity)
     }
 
-    /// Whether this publication read `path` from the bytes `identity` names, without reading
-    /// them: the same Git blob, or a working-tree read that observed the same stat record.
+    /// Whether this publication holds the selected Git blob or the freshly read saved bytes.
+    /// Unproven stat records require comparison with the bytes already retained here.
     #[must_use]
-    pub fn holds_source(&self, path: &ProjectPath, identity: &FileIdentity) -> bool {
+    pub fn holds_source(&self, path: &ProjectPath, identity: &FileIdentity, bytes: &[u8]) -> bool {
         let Some(file) = self.text_files.get(path) else {
             return false;
         };
@@ -5113,7 +5115,9 @@ impl WorkspaceIndex {
                 || file.identity == Some(*identity),
                 |read| read.identity == *identity,
             ),
-            FileIdentity::Stat(stat) => read.is_some_and(|read| read.proven && read.stat == *stat),
+            FileIdentity::Stat(stat) => read.is_some_and(|read| {
+                read.stat == *stat && (read.proven || file.content.as_bytes() == bytes)
+            }),
         }
     }
 
@@ -10908,6 +10912,8 @@ mod tests {
                 }),
             )),
         );
+        assert!(previous.holds_source(&path, &FileIdentity::Stat(stat), b"pub fn alpha() {}\n"));
+        assert!(!previous.holds_source(&path, &FileIdentity::Stat(stat), b"pub fn bravo() {}\n"));
         let (captured, next) = captured_against(root, &previous, &unverified_status_change_time());
         assert_eq!(next.read_paths(), 1);
         assert_eq!(captured.get(&path), Some(PathChange::Modified));
@@ -11062,7 +11068,18 @@ mod tests {
         let directory = fixture();
         let root = directory.path();
         fs::write(root.join("src/other.rs"), "pub fn other() {}\n").expect("second source");
+        fs::File::options()
+            .write(true)
+            .open(root.join("src/other.rs"))
+            .expect("source handle")
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .expect("unproven modification time");
         let index = indexed(root, &TextFileInclusion::default());
+        assert!(
+            index.text_files[&project("src/other.rs")]
+                .capture_identity
+                .is_none()
+        );
         fs::write(root.join("src/lib.rs"), "pub struct Rift;\n").expect("edited source");
         fs::create_dir_all(root.join("src/fresh")).expect("new directory");
         fs::write(root.join("src/fresh/mod.rs"), "pub fn fresh() {}\n").expect("new source");
@@ -11072,6 +11089,11 @@ mod tests {
             .expect("the rescan must land");
 
         let path = |value: &str| ProjectPath::new(value).expect("fixture path");
+        assert_eq!(
+            relative_path(&Path::new("src").join("other.rs")).expect("canonical path"),
+            path("src/other.rs")
+        );
+        assert!(ProjectPath::new(r"src\other.rs").is_err());
         let before = index.file(&path("src/other.rs")).expect("indexed before");
         let after = next.file(&path("src/other.rs")).expect("indexed after");
         assert!(

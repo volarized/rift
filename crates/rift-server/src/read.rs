@@ -4571,6 +4571,27 @@ pub(crate) mod tests {
         );
     }
 
+    fn assert_saved_source_identity(
+        root: &Path,
+        global_config: &Path,
+        source: &Path,
+        previous: &WorkspaceIndex,
+    ) -> TestResult {
+        let identity = previous
+            .captured_file_identity(&rift_core::ProjectPath::new("source.rs")?)
+            .ok_or("captured source identity")?;
+        match identity {
+            rift_core::FileIdentity::Stat(stat) => {
+                assert_eq!(stat, rift_core::FileStat::of(&fs::metadata(source)?));
+            }
+            rift_core::FileIdentity::Blob { id, .. } => {
+                let blob = bounded_git(root, global_config, &[], &["rev-parse", "HEAD:source.rs"])?;
+                assert_eq!(id.to_string(), blob.trim());
+            }
+        }
+        Ok(())
+    }
+
     fn check_old_mtime_baseline(
         root: &Path,
         global_config: &Path,
@@ -4601,10 +4622,7 @@ pub(crate) mod tests {
             !baseline_capture.is_current(),
             "the racy baseline captures the staged file under its current stat"
         );
-        assert!(matches!(
-            previous.captured_file_identity(&rift_core::ProjectPath::new("source.rs")?),
-            Some(rift_core::FileIdentity::Stat(..))
-        ));
+        assert_saved_source_identity(root, global_config, source, previous)?;
         assert_rekeys_source(&baseline_capture);
         *last = next;
         Ok(())
@@ -4704,10 +4722,7 @@ pub(crate) mod tests {
             !baseline_capture.is_current(),
             "the racy baseline captures the staged file under its current stat"
         );
-        assert!(matches!(
-            previous.captured_file_identity(&rift_core::ProjectPath::new("source.rs")?),
-            Some(rift_core::FileIdentity::Stat(..))
-        ));
+        assert_saved_source_identity(root, global_config, source, previous)?;
         *last = next;
         let temporary_name = root.join("temporary.rs");
         let case_name = root.join("Source.rs");
