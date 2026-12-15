@@ -805,8 +805,21 @@ mod tests {
         let directory = tempfile::tempdir()?;
         crate::server::hermetic_workspace(directory.path(), "")?;
         std::fs::write(directory.path().join("index.ts"), body)?;
-        let server =
-            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
+        // Replayed setup events must not rebuild a preparation installed by the fixture.
+        let server = RiftMcp::assemble_settled(
+            crate::server::absolute_root(directory.path())?,
+            WorkspaceIndexLimits::default(),
+            None,
+            crate::identity::BuildCheckout::Unversioned,
+            crate::validation::unwatched,
+            crate::validation::LexicalLane::spawn,
+            None,
+        )
+        .await?
+        .supervised()
+        .await
+        .with_settled_dependency_context()
+        .await;
         Ok((directory, server))
     }
 
