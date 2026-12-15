@@ -96,16 +96,9 @@ pub(crate) fn exact_response<T: serde::de::DeserializeOwned>(
         400 | 401 | 403 | 406 | 413 | 415 | 429 | 500 | 502 | 503 | 504
     ) && crate::is_media(&meta, "application/problem+json")
     {
-        let problem = serde_json::from_slice(&body).map_err(|error| {
-            failure::response_source(
-                operation,
-                "body",
-                "global response decode failed",
-                Some(status.as_u16()),
-                error,
-            )
-        })?;
-        return Err(failure::remote(operation, &meta, Some(&problem)));
+        // HTTP status determines the failure even when problem details are malformed.
+        let problem = serde_json::from_slice(&body).ok();
+        return Err(failure::remote(operation, &meta, problem.as_ref()));
     }
     Err(failure::remote(operation, &meta, None))
 }
@@ -196,6 +189,30 @@ mod tests {
     use super::*;
     use rift_protocol::context::{PublicationAgreement, SelectionUnavailable};
     use serde_json::json;
+
+    #[test]
+    fn http_refusals_keep_their_typed_status_without_problem_fields() {
+        for (status, slug) in [
+            (400, rift_error::errors::client::request_invalid::SLUG),
+            (
+                403,
+                rift_error::errors::client::remote_permission_denied::SLUG,
+            ),
+            (429, rift_error::errors::client::remote_unavailable::SLUG),
+            (500, rift_error::errors::client::remote_failed::SLUG),
+            (503, rift_error::errors::client::remote_unavailable::SLUG),
+        ] {
+            for media in ["application/json", "application/problem+json", "text/plain"] {
+                let mut response =
+                    published(json!({"status":status,"title":"Service Unavailable"}));
+                response.status = reqwest::StatusCode::from_u16(status).expect("HTTP status");
+                response.meta.status = status;
+                response.meta.content_type = Some(media.into());
+                let error = stats(response).err().expect("typed HTTP refusal");
+                assert_eq!(error.slug(), slug);
+            }
+        }
+    }
 
     #[test]
     fn publication_evidence_keeps_empty_results_and_refuses_inventory_changes() {

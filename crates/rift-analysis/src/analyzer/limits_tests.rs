@@ -16,7 +16,6 @@ use rift_error::RiftError;
 #[test]
 fn test_package_environment_overrides_reach_publication_and_retention() {
     let environment = ConfigurationEnvironment::from_variables([
-        ("RIFT_PACKAGE_WARNINGS", "8"),
         ("RIFT_PACKAGE_RETAINED_SOURCE", "64b"),
         ("RIFT_PACKAGE_RETAINED_TOTAL", "512b"),
     ]);

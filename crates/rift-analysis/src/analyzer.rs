@@ -391,8 +391,7 @@ impl PackageAnalyzer {
     /// A stub and the module it declares (`mod.pyi` and `mod.py`, `index.d.ts` and
     /// `index.js`) join: each name both declare answers once, at the module, with the
     /// stub's signatures and types. Records are emitted in unit, symbol, and document
-    /// identity order, and a collection that reaches its bound stops there and reports the
-    /// stop as a warning.
+    /// identity order.
     ///
     /// The work is proportional to the selected bytes: raw parsing and framework
     /// context passes, one scan per file for its line starts, one assembly pass over the
@@ -858,7 +857,6 @@ fn publish(
     let origin = symbol_origin(package, input.origin())?;
     let mut records = Records {
         retained_source: limits.retained_source(),
-        publication: limits.publication(),
         ..Records::default()
     };
     for held in analyzed {
@@ -1526,10 +1524,6 @@ fn documentation_warning_kind(error: &RiftError) -> DocumentationWarningKind {
 }
 
 /// The records one publication is assembled from, and what the assembly could not do.
-///
-/// A collection that reaches its bound reports the cut once. Every record past the bound
-/// meets the same full collection, so warning per record would fill the warning list with
-/// one repeated entry and drop everything else the analysis met.
 #[derive(Default)]
 struct Records {
     units: Vec<PackageSourceUnit>,
@@ -1543,7 +1537,6 @@ struct Records {
     symbol_documents: BTreeSet<String>,
     retained_source: Option<RetainedSourceLimits>,
     retained_source_bytes: u64,
-    publication: rift_protocol::configuration::PackageConfiguration,
 }
 
 fn javascript_module_source(owner: &SymbolNamespace, held: &AnalyzedFile) -> bool {
@@ -1675,12 +1668,8 @@ impl Records {
             .collect();
     }
 
-    /// Records one warning, dropping it once the publication's warning bound is reached:
-    /// the bound is what a reader can act on, and the log carries the rest.
     fn warn(&mut self, warning: PackageAnalysisWarning) {
-        if self.warnings.len() < bound(self.publication.warnings) {
-            self.warnings.push(warning);
-        }
+        self.warnings.push(warning);
     }
 
     /// Emits one file's unit record, its declarations, and the documents they rank under.

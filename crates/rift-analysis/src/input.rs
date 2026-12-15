@@ -56,7 +56,6 @@ pub struct ExactPackageLimits {
     files_max: u32,
     bytes_max: u64,
     retained_source: Option<RetainedSourceLimits>,
-    publication: Option<rift_protocol::configuration::PackageConfiguration>,
     #[cfg(feature = "collector")]
     syntax: Option<SyntaxLimits>,
 }
@@ -69,7 +68,6 @@ impl ExactPackageLimits {
             files_max,
             bytes_max,
             retained_source: None,
-            publication: None,
             #[cfg(feature = "collector")]
             syntax: None,
         }
@@ -154,7 +152,7 @@ impl ExactPackageLimits {
             .with_publication(configuration.package)
     }
 
-    /// Applies validated `[package]` publication counts and retained-source bounds.
+    /// Applies validated `[package]` retained-source bounds.
     /// Archive admission uses `archive::ArchiveLimits::from_configuration` separately.
     ///
     /// # Errors
@@ -170,20 +168,12 @@ impl ExactPackageLimits {
         configuration
             .validate()
             .map_err(|violation| rift_core::configuration_violation_error(&violation))?;
-        let limits = self.with_retained_source_bytes(
+        self.with_retained_source_bytes(
             configuration.retained_source.bytes() as u32,
             configuration
                 .retained_total
                 .map_or(u64::MAX, rift_protocol::configuration::ByteSize::bytes),
-        )?;
-        Ok(Self {
-            publication: Some(configuration),
-            ..limits
-        })
-    }
-
-    pub(crate) fn publication(self) -> rift_protocol::configuration::PackageConfiguration {
-        self.publication.unwrap_or_default()
+        )
     }
 
     /// Syntax bounds every source parses under: the caller's, or the default bounds.
