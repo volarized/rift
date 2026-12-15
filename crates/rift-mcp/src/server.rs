@@ -1482,7 +1482,8 @@ pub(crate) const HERMETIC_TABLES: &str = "[dependencies]\nresolution = \"static\
 #[cfg(test)]
 pub(crate) fn hermetic_workspace(root: &Path, configuration: &str) -> std::io::Result<()> {
     let contents = format!("{HERMETIC_TABLES}{configuration}");
-    std::fs::write(root.join("rift.toml"), contents)
+    std::fs::write(root.join("rift.toml"), contents)?;
+    global_api::configure_empty(root)
 }
 
 /// The established FQDN of the best declaration matching `name` in `reads`.

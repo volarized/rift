@@ -6,6 +6,11 @@
 )]
 mod workspace_client;
 
+#[allow(
+    dead_code,
+    reason = "the empty collection uses the shared global fixture"
+)]
+mod global_api;
 mod hermetic_search;
 
 use std::collections::BTreeSet;

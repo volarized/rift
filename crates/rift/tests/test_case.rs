@@ -27,10 +27,12 @@ pub(crate) fn test_case_name() -> String {
 /// spawns inherits the variable: a detached server's command inherits its caller's
 /// environment. Entries the test process inherited stay, ahead of this one.
 ///
+/// Every child selects the shared empty global collection through `RIFT_GLOBAL_ENDPOINT`.
 /// Call it on the test's own thread: outside nextest the name is the thread's.
 pub(crate) fn with_test_case_name(
     command: &mut std::process::Command,
 ) -> &mut std::process::Command {
+    command.env("RIFT_GLOBAL_ENDPOINT", crate::global_api::empty_endpoint());
     let inherited = std::env::var(RESOURCE_ATTRIBUTES_VARIABLE).ok();
     command.env(
         RESOURCE_ATTRIBUTES_VARIABLE,
@@ -62,4 +64,39 @@ pub(crate) fn resource_attributes(inherited: Option<&str>, test_case_name: &str)
         Some(inherited) => format!("{inherited},{TEST_CASE_NAME_ATTRIBUTE}={value}"),
         None => format!("{TEST_CASE_NAME_ATTRIBUTE}={value}"),
     }
+}
+
+#[test]
+fn every_child_selects_the_shared_empty_global_endpoint() {
+    let mut command = std::process::Command::new("rift");
+    command.env("RIFT_GLOBAL_ENDPOINT", "http://127.0.0.1:9/inherited");
+    with_test_case_name(&mut command);
+    let endpoint = command
+        .get_envs()
+        .find(|(name, _)| *name == "RIFT_GLOBAL_ENDPOINT");
+    assert_eq!(
+        endpoint
+            .and_then(|(_, value)| value)
+            .and_then(|value| value.to_str()),
+        Some(crate::global_api::empty_endpoint())
+    );
+}
+
+#[tokio::test]
+async fn shared_empty_global_endpoint_answers_valid_stats() -> Result<(), Box<dyn std::error::Error>>
+{
+    let root = tempfile::tempdir()?;
+    crate::global_api::configure_empty(root.path())?;
+    let configuration = rift_server::load_configuration(root.path())?;
+    assert_eq!(
+        configuration.global.endpoint,
+        crate::global_api::empty_endpoint()
+    );
+    let response: serde_json::Value =
+        reqwest::get(format!("{}/v1/stats", configuration.global.endpoint))
+            .await?
+            .json()
+            .await?;
+    assert_eq!(response["namespaces"], serde_json::json!([]));
+    Ok(())
 }

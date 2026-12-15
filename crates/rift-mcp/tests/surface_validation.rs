@@ -406,6 +406,7 @@ async fn served_fixture_with_setup(
         )?;
         rift_history::fixture::commit_all(fixture.root(), "admit canonical change witness");
     }
+    crate::global_api::configure_empty(fixture.root())?;
     let server = RiftMcp::build(fixture.root(), WorkspaceIndexLimits::default()).await?;
     let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
     let server_task = tokio::spawn(async move {
@@ -468,6 +469,7 @@ async fn tools_list_examples_follow_the_default_scope() -> TestResult {
                 format!("{written}\n[search]\ndefault_scope = \"global\"\n"),
             )?;
         }
+        crate::global_api::configure_empty(fixture.root())?;
         let server = RiftMcp::build(fixture.root(), WorkspaceIndexLimits::default()).await?;
         let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
         let server_task = tokio::spawn(async move {

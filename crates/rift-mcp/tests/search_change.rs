@@ -78,6 +78,7 @@ fn write_all(root: &std::path::Path, files: &[(&str, &str)]) -> TestResult {
 }
 
 fn commit_baseline(root: &std::path::Path) -> TestResult {
+    crate::global_api::configure_empty(root)?;
     fs::File::options()
         .write(true)
         .open(root.join("rift.toml"))?
@@ -361,6 +362,7 @@ async fn search_change_refuses_a_workspace_with_no_repository() -> TestResult {
         hermetic_search::HERMETIC_TABLES,
     )?;
     write_all(directory.path(), BASELINE)?;
+    crate::global_api::configure_empty(directory.path())?;
     let server = RiftMcp::build(directory.path(), WorkspaceIndexLimits::default()).await?;
     let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
     let server_task = tokio::spawn(async move {
