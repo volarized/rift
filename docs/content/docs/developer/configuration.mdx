@@ -357,15 +357,13 @@ Exact-package collection separates input and parsing bounds from publication cap
 [`[source]`](#source) bounds selected files and source bytes.
 [`[providers.syntax]`](#providers) bounds each syntax parse. [`[documentation]`](#documentation)
 bounds collected documentation. Analysis publishes every source unit, declaration, and search
-document it collects. `[package]` bounds the retained warnings and source bytes:
+document it collects. `[package]` bounds retained source bytes:
 
 ```toml
 [package]
-warnings = 256
 retained_source = "1mb"
 ```
 
-- `warnings` caps retained publication warnings, 1 to 65536
 - `retained_source` caps source bytes retained per record, 1b to 64mb. Analysis cuts larger source
   at a UTF-8 boundary and reports the dropped bytes
 - `retained_total`, absent by default, caps retained source bytes across units, symbols, and
@@ -391,7 +389,7 @@ bytes, parser input bytes, and retained publication bytes are independent limits
 `retained_source` alone does not raise the parser's `max_file`.
 
 Every package key uses the [environment variable rules](#environment-variables), including
-`RIFT_PACKAGE_WARNINGS`, `RIFT_PACKAGE_RETAINED_SOURCE`, and `RIFT_PACKAGE_RETAINED_TOTAL`.
+`RIFT_PACKAGE_RETAINED_SOURCE` and `RIFT_PACKAGE_RETAINED_TOTAL`.
 
 ### Archives
 

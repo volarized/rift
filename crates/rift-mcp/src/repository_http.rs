@@ -1674,7 +1674,14 @@ mod tests {
         ),
         Box<dyn std::error::Error>,
     > {
-        const FILES: [&str; 5] = ["Cargo.toml", "lib.rs", "steady.rs", "wide.rs", "notes.txt"];
+        const FILES: [&str; 6] = [
+            "Cargo.toml",
+            "lib.rs",
+            "steady.rs",
+            "wide.rs",
+            "notes.txt",
+            "rift.toml",
+        ];
 
         let directory = tempfile::tempdir()?;
         let main = committed_workspace(directory.path())?;

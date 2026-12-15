@@ -1553,7 +1553,11 @@ impl IndexContents {
                 .and_then(|index| index.raw_syntax.get(&path))
                 .map(|held| &held.syntax)
                 .filter(|facts| {
-                    facts.source_identity().is_some()
+                    file.capture_identity().is_some()
+                        && previous
+                            .and_then(|index| index.files.get(&path))
+                            .is_some_and(|held| held.capture_identity() == file.capture_identity())
+                        && facts.source_identity().is_some()
                         && facts.source_identity() == file.syntax().source_identity()
                         && facts.syntax_limits() == Some(limits)
                         && facts.language() == provider.language()
@@ -2677,7 +2681,17 @@ impl IndexContents {
                     .cloned()
                     .collect::<Vec<_>>()
             };
-            state == previous.file_state(path)
+            self.text_files.get(path).is_none_or(|file| {
+                file.capture_identity.is_some()
+                    && previous
+                        .text_files
+                        .get(path)
+                        .is_some_and(|old| old.capture_identity == file.capture_identity)
+            }) && self
+                .left_out
+                .get(path)
+                .is_none_or(|file| file.read.is_none_or(|read| read.proven))
+                && state == previous.file_state(path)
                 && warnings(&self.warnings) == warnings(&previous.warnings)
         })
     }
@@ -3672,7 +3686,10 @@ impl WorkspaceIndex {
     /// the same path, when there is one.
     fn parsed_as(&self, text_file: &TextSourceFile) -> Option<Arc<IndexedFile>> {
         let held = self.files.get(text_file.path())?;
-        if held.executable() != text_file.executable() {
+        if text_file.capture_identity.is_none()
+            || held.capture_identity() != text_file.capture_identity
+            || held.executable() != text_file.executable()
+        {
             return None;
         }
         (held.file_key() == text_file.file_key()).then(|| Arc::clone(held))
@@ -4004,7 +4021,11 @@ impl WorkspaceIndex {
     /// as it was read, so one tree state keys each file one way whichever build read it.
     fn reread(&self, file: TextSourceFile) -> TextSourceFile {
         match self.held_text(file.path()) {
-            Some(held) if held.file_key() == file.file_key() => {
+            Some(held)
+                if held.capture_identity.is_some()
+                    && held.capture_identity == file.capture_identity
+                    && held.file_key() == file.file_key() =>
+            {
                 held.reread(file.read_record(), file.executable())
             }
             _ => file,
@@ -4466,11 +4487,11 @@ impl WorkspaceIndex {
         )
     }
 
-    /// Every file's content file identity this build holds, the files it left out included, in
-    /// project-path order.
+    /// Every file's identity this build holds, the files it left out included, in project-path
+    /// order.
     ///
-    /// [`Self::digests`] includes the captured executable bit. The lexical store records
-    /// the content file identity beside a file's rows and uses it to recognize unchanged bytes.
+    /// The identity includes the captured executable bit. The lexical store records it beside a
+    /// file's rows and uses it to recognize unchanged files.
     #[must_use]
     pub fn file_keys(&self) -> WorkspaceFileKeys {
         WorkspaceFileKeys::new(
@@ -5092,7 +5113,7 @@ impl WorkspaceIndex {
                 || file.identity == Some(*identity),
                 |read| read.identity == *identity,
             ),
-            FileIdentity::Stat(stat) => read.is_some_and(|read| read.stat == *stat),
+            FileIdentity::Stat(stat) => read.is_some_and(|read| read.proven && read.stat == *stat),
         }
     }
 
@@ -9529,7 +9550,7 @@ mod tests {
 
     /// Commits every one of `files` below `root` with modification times a minute back, so
     /// the Git index written after them is never racy and each clean file names its blob.
-    fn commit_settled(root: &Path, files: &[PathBuf]) {
+    pub(super) fn commit_settled(root: &Path, files: &[PathBuf]) {
         rift_history::fixture::init(root);
         for file in files {
             fs::File::options()
@@ -9542,8 +9563,7 @@ mod tests {
         rift_history::fixture::commit_all(root, "settled");
     }
 
-    /// Four workspaces: two clean worktrees holding `source` as a committed blob, one
-    /// holding the same bytes untracked, and one holding another source.
+    /// Clean workspaces sharing `source` as a committed blob, and one holding another source.
     fn shared_cache_roots(source: &str) -> [tempfile::TempDir; 4] {
         let roots = [(); 4].map(|()| tempfile::tempdir().expect("workspace"));
         for (root, file, text) in [
@@ -9558,6 +9578,8 @@ mod tests {
         }
         commit_settled(roots[0].path(), &[roots[0].path().join("src/first.rs")]);
         commit_settled(roots[1].path(), &[roots[1].path().join("lib/second.rs")]);
+        commit_settled(roots[2].path(), &[roots[2].path().join("other/changed.rs")]);
+        commit_settled(roots[3].path(), &[roots[3].path().join("next/final.rs")]);
         roots
     }
 
@@ -10857,6 +10879,50 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(facts(&incremental), facts(&cold));
+    }
+
+    #[test]
+    fn an_equal_unproven_stat_rebuild_keeps_fresh_facts() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        let path = project("lib.rs");
+        let absolute = root.join(path.as_str());
+        fs::write(&absolute, "pub fn alpha() {}\n").expect("source");
+        let mut previous = indexed(root, &TextFileInclusion::default());
+        fs::write(&absolute, "pub fn bravo() {}\n").expect("rewrite");
+        let absolute = absolute.canonicalize().expect("physical file");
+        let stat = FileStat::of(&fs::metadata(&absolute).expect("rewritten stat"));
+        // Repeat every available stat field while the publication retains older bytes.
+        previous.text_files.insert(
+            path.clone(),
+            Arc::new(TextSourceFile::from_identity(
+                &absolute,
+                path.clone(),
+                "pub fn alpha() {}\n".to_owned(),
+                FileIdentity::Stat(stat),
+                false,
+                Some(ReadRecord {
+                    identity: FileIdentity::Stat(stat),
+                    stat,
+                    proven: false,
+                }),
+            )),
+        );
+        let (captured, next) = captured_against(root, &previous, &unverified_status_change_time());
+        assert_eq!(next.read_paths(), 1);
+        assert_eq!(captured.get(&path), Some(PathChange::Modified));
+        let rebuilt = previous
+            .rebuilt(captured.changes())
+            .expect("fresh publication");
+        assert_eq!(
+            rebuilt.text_file(&path).expect("source").content(),
+            "pub fn bravo() {}\n"
+        );
+        assert_eq!(
+            rebuilt.file(&path).expect("facts").syntax().symbols()[0].name,
+            "bravo"
+        );
+        assert_ne!(rebuilt.revision, previous.revision);
     }
 
     #[test]
@@ -17634,6 +17700,7 @@ mod tests {
             "unchanged raw content uses the original stat proof, otherwise a full read"
         );
         let binary = root.join("binary.rs");
+        let before_binary = FileStat::of(&fs::metadata(&binary).expect("binary stat"));
         let modified = fs::metadata(&binary)
             .expect("binary stat")
             .modified()
@@ -17644,7 +17711,8 @@ mod tests {
             reused.read_paths() >= 1,
             "restored modification time does not hide raw edits"
         );
-        assert_ne!(changed, visible);
+        let after_binary = FileStat::of(&fs::metadata(&binary).expect("binary stat"));
+        assert_eq!(changed != visible, before_binary != after_binary);
         let (_, cold, _) = capture(&start());
         assert_eq!(changed, cold, "stat reuse equals a fresh raw read");
         if start().status_change_time_at(root) == StatusChangeTime::Unverified {
@@ -17661,6 +17729,7 @@ mod tests {
                 WorkspaceSourcePolicy::build(root, limits, &SourceVisibility::default(), &text)
                     .expect("source policy");
             let opaque = root.join("opaque.bin");
+            let before_opaque = policy.visible_stat(&opaque).expect("stat").expect("file");
             let modified = fs::metadata(&opaque)
                 .expect("opaque stat")
                 .modified()
@@ -17669,7 +17738,10 @@ mod tests {
             let (_, edited, _) = capture(&reused);
             let path = ProjectPath::new("opaque.bin").expect("path");
             let opaque_record = policy.visible_stat(&opaque).expect("stat").expect("file");
-            assert_ne!(edited.get(&path), changed.get(&path));
+            assert_eq!(
+                edited.get(&path) != changed.get(&path),
+                opaque_record != before_opaque
+            );
             assert_eq!(
                 edited.get(&path),
                 policy.unheld_key(&opaque, opaque_record).expect("key")
@@ -18566,7 +18638,16 @@ mod tests {
             let (captured, next) = captured_against(root, &current, last);
             assert_eq!(
                 captured,
-                captured_against(root, &current, &LastCapture::default()).0,
+                captured_against(
+                    root,
+                    &current,
+                    &if start.boundary_at(root).is_some() {
+                        LastCapture::default()
+                    } else {
+                        unverified_status_change_time()
+                    }
+                )
+                .0,
                 "incremental capture must match a fresh capture after {case}"
             );
             let next_publication = current
@@ -18584,7 +18665,11 @@ mod tests {
             (captured, next)
         };
         let (initial, mut last) = paired(start, "initial capture");
-        assert!(initial.is_current(), "{initial:?}");
+        assert_eq!(
+            initial.is_current(),
+            start.boundary_at(root).is_some(),
+            "{initial:?}"
+        );
         fs::write(&source, b"fn bravo() {}\n").expect("ordinary edit");
         let (captured, next) = paired(&last, "ordinary edit");
         assert!(!captured.is_current(), "ordinary edit changes the capture");
@@ -18601,24 +18686,13 @@ mod tests {
                 b"fn gamma() {}\n",
             ),
         ] {
-            let stat_keyed = published
-                .borrow()
-                .text_file(&project("source.rs"))
-                .expect("source")
-                .read_record()
-                .expect("read")
-                .proven;
             fs::OpenOptions::new()
                 .write(true)
                 .open(&source)
                 .and_then(|file| file.set_modified(restored))
                 .expect("set baseline modification time");
             let (baseline, next) = paired(&last, "baseline");
-            assert_eq!(
-                baseline.is_current(),
-                !stat_keyed,
-                "a time change moves a stat key"
-            );
+            assert!(!baseline.is_current(), "a time change moves the capture");
             rewrite(&source, bytes, restored);
             let (captured, next) = paired(&next, case);
             assert!(!captured.is_current(), "{case} changes the capture");
@@ -18993,11 +19067,15 @@ mod tests {
             "lexical rows: {case}"
         );
         assert_eq!(published.warnings(), cold.warnings(), "warnings: {case}");
+        let (captured, _) = captured_against(root, published, &LastCapture::default());
         assert!(
-            captured_against(root, published, &LastCapture::default())
-                .0
-                .is_current(),
-            "the publication answers for the tree: {case}"
+            captured.is_current()
+                || captured.changes().indexed().all(|path| {
+                    published
+                        .held_record(path)
+                        .is_some_and(|held| held.read.is_some_and(|read| !read.proven))
+                }),
+            "a proven publication answers for the tree; an unproven one requires a fresh read: {case}"
         );
     }
 
@@ -19736,6 +19814,10 @@ mod framework_cache_tests {
         std::fs::write(root.join("component.ts"), "import {Component} from '@angular/core'; @Component({templateUrl:'./view.html'}) export class Beacon {}")
             .expect("component");
         std::fs::write(root.join("view.html"), "<div>{{title}}</div>").expect("source");
+        super::tests::commit_settled(
+            root,
+            &["package.json", "component.ts", "view.html"].map(|path| root.join(path)),
+        );
         let limits = WorkspaceIndexLimits::default();
         let cache = WorkspaceContentCache::default();
         let first = WorkspaceIndex::build_with_languages_cancellable_and_cache(

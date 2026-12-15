@@ -34,8 +34,6 @@ use crate::read::{
 };
 use crate::revision::Revision;
 
-/// Analysis warnings one publication may carry.
-pub const PACKAGE_WARNINGS_MAX: u32 = 256;
 /// Default bytes one record's retained source may hold.
 pub const PACKAGE_SOURCE_BYTES_MAX: u32 = 1 << 20;
 /// Largest supported retained source, matching the package archive member ceiling.
@@ -47,8 +45,6 @@ pub const PACKAGE_UNITS_CEILING: u32 = 5_000_000;
 pub const PACKAGE_SYMBOLS_CEILING: u32 = 50_000_000;
 /// Most search documents one publication record may declare.
 pub const PACKAGE_DOCUMENTS_CEILING: u32 = PACKAGE_UNITS_CEILING + PACKAGE_SYMBOLS_CEILING;
-/// Supported warning capacity; the default remains [`PACKAGE_WARNINGS_MAX`].
-pub const PACKAGE_WARNINGS_CEILING: u32 = 65_536;
 /// Most identifier terms one search document may declare.
 pub const PACKAGE_IDENTIFIER_TERMS_CEILING: u32 = 65_536;
 
@@ -100,7 +96,6 @@ pub struct PackagePublication {
     /// What the analyzer could not do, in the order it met each. Absent when the run
     /// analyzed every selected file whole.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = 65_536))]
     pub warnings: Vec<PackageAnalysisWarning>,
 }
 
@@ -317,8 +312,8 @@ mod facts;
 mod tests {
     use super::{
         PACKAGE_DOCUMENTS_CEILING, PACKAGE_IDENTIFIER_TERMS_CEILING, PACKAGE_SOURCE_BYTES_CEILING,
-        PACKAGE_SYMBOLS_CEILING, PACKAGE_UNITS_CEILING, PACKAGE_WARNINGS_CEILING,
-        PackageAnalysisWarning, PackageDocumentKind, PackagePublication,
+        PACKAGE_SYMBOLS_CEILING, PACKAGE_UNITS_CEILING, PackageAnalysisWarning,
+        PackageDocumentKind, PackagePublication,
     };
     use crate::read::ProjectPath;
     use serde_json::json;
@@ -350,11 +345,6 @@ mod tests {
                 "documents",
                 &properties["documents"]["maxItems"],
                 PACKAGE_DOCUMENTS_CEILING,
-            ),
-            (
-                "warnings",
-                &properties["warnings"]["maxItems"],
-                PACKAGE_WARNINGS_CEILING,
             ),
         ];
         for (field, found, expected) in cases {

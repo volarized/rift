@@ -2,7 +2,7 @@ use std::error::Error;
 use std::fs;
 
 use rift_error::errors;
-use rift_history::fixture::{commit_all, git, init};
+use rift_history::fixture::{commit_all, git, init, merge_conflict};
 use rift_protocol::configuration::HistoryConfiguration;
 use rift_protocol::read::ProjectPath as WireProjectPath;
 use serde_json::{Value, json};
@@ -1913,11 +1913,7 @@ fn a_conflicted_cached_path_leaves_other_path_additions_complete() -> TestResult
     git(root.path(), &["checkout", "main"]);
     fs::write(root.path().join("lib.rs"), "pub fn beacon() -> u8 { 3 }\n")?;
     commit_all(root.path(), "edit main");
-    let merged = std::process::Command::new("git")
-        .current_dir(root.path())
-        .args(["merge", "other"])
-        .output()?;
-    assert!(!merged.status.success());
+    merge_conflict(root.path(), "other");
     fs::write(root.path().join("new.rs"), "pub fn introduced() {}\n")?;
     git(root.path(), &["add", "new.rs"]);
     let current = published(root.path())?;

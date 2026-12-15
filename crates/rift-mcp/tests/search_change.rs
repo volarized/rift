@@ -58,8 +58,7 @@ async fn served_change_workspace() -> TestResult<(
     )?;
     write_all(directory.path(), BASELINE)?;
     init(directory.path());
-    commit_all(directory.path(), "baseline");
-    git(directory.path(), &["tag", "baseline"]);
+    commit_baseline(directory.path())?;
     fs::remove_file(directory.path().join("src/gone.rs"))?;
     write_all(directory.path(), HEAD)?;
     commit_all(directory.path(), "head");
@@ -75,6 +74,16 @@ fn write_all(root: &std::path::Path, files: &[(&str, &str)]) -> TestResult {
         }
         fs::write(path, source)?;
     }
+    Ok(())
+}
+
+fn commit_baseline(root: &std::path::Path) -> TestResult {
+    fs::File::options()
+        .write(true)
+        .open(root.join("rift.toml"))?
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))?;
+    commit_all(root, "baseline");
+    git(root, &["tag", "baseline"]);
     Ok(())
 }
 
@@ -170,8 +179,7 @@ async fn search_change_against_the_working_tree_answers_uncommitted_edits() -> T
     )?;
     write_all(directory.path(), BASELINE)?;
     init(directory.path());
-    commit_all(directory.path(), "baseline");
-    git(directory.path(), &["tag", "baseline"]);
+    commit_baseline(directory.path())?;
     fs::remove_file(directory.path().join("src/gone.rs"))?;
     write_all(directory.path(), HEAD)?;
     let (client, _server_task) = served_root(directory.path()).await?;
@@ -322,8 +330,7 @@ async fn search_change_refuses_a_workspace_with_history_disabled() -> TestResult
     )?;
     write_all(directory.path(), BASELINE)?;
     init(directory.path());
-    commit_all(directory.path(), "baseline");
-    git(directory.path(), &["tag", "baseline"]);
+    commit_baseline(directory.path())?;
     let (client, _server_task) = served_root(directory.path()).await?;
 
     let failure = failed_call(
@@ -405,8 +412,7 @@ async fn search_change_pairs_a_declaration_moved_between_paths() -> TestResult {
         ],
     )?;
     init(directory.path());
-    commit_all(directory.path(), "baseline");
-    git(directory.path(), &["tag", "baseline"]);
+    commit_baseline(directory.path())?;
     fs::remove_file(directory.path().join("src/from.rs"))?;
     write_all(
         directory.path(),

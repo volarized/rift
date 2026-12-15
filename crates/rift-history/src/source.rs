@@ -412,7 +412,7 @@ fn storage(operation: &str, error: impl std::fmt::Display) -> RiftError {
 #[cfg(test)]
 mod tests {
     use super::{GitSourceState, Repository};
-    use crate::fixture::{self, commit_all, git, init};
+    use crate::fixture::{self, commit_all, git, init, merge_conflict};
     use std::fs;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -526,11 +526,7 @@ mod tests {
         git(root.path(), &["checkout", "main"]);
         git(root.path(), &["rm", "file"]);
         commit_all(root.path(), "remove");
-        let merged = std::process::Command::new("git")
-            .current_dir(root.path())
-            .args(["merge", "other"])
-            .output()?;
-        assert!(!merged.status.success());
+        merge_conflict(root.path(), "other");
         let selection =
             Repository::open(root.path())?.select_source(GitSourceState::Index, None)?;
         assert_eq!(

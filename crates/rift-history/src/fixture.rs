@@ -53,6 +53,22 @@ pub fn git(root: &Path, arguments: &[&str]) {
     assert!(status.success(), "git {arguments:?} must succeed");
 }
 
+/// Merges `branch` and requires an unresolved content conflict.
+///
+/// # Panics
+/// Panics when git cannot run or fails without producing a conflict.
+pub fn merge_conflict(root: &Path, branch: &str) {
+    let output = command(root)
+        .args(["merge", branch])
+        .output()
+        .expect("git must run");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("CONFLICT"),
+        "merge must produce a conflict: {output:?}"
+    );
+}
+
 /// Runs one git plumbing command in `root` with `stdin` bytes, returning its
 /// trimmed stdout.
 ///

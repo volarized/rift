@@ -2839,14 +2839,16 @@ fn declaration_name_offset(file: &IndexedFile, symbol: &SyntaxSymbol) -> Result<
     Ok(start)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "../tests/process_lifecycle.rs"]
 #[expect(dead_code, reason = "Each suite selects only its process fixtures.")]
 mod process_lifecycle;
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
+    #[cfg(unix)]
+    use std::collections::BTreeSet;
     use std::fs;
 
     use lsp_types::{Location, Position, Range};
@@ -4378,7 +4380,7 @@ done
         fixture.configuration.command = Some(
             rift_protocol::configuration::CommandInput::ProgramAndArguments(vec![
                 "sh".to_owned(),
-                script.to_string_lossy().into_owned(),
+                "edge_responses.sh".to_owned(),
             ]),
         );
         let engines = pool(directory.path(), "rust", fixture.configuration);

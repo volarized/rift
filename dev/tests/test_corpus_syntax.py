@@ -43,17 +43,16 @@ class CorpusSyntaxTests(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         for language, unit in [("typescript", "probe.ts"), ("python", "probe.py")]:
-            address = f"rift://symbol/{language}/probe#lamp"
             logical = f"@file/{unit}" if language == "typescript" else "probe"
             identity = f"rift://symbol/local/~/{language}/{logical}#lamp"
             for entry in [
-                {"fqdn": address, "candidates": []},
+                {"fqdn": identity, "candidates": []},
                 {
-                    "fqdn": address,
+                    "fqdn": identity,
                     "outcome": "unavailable",
                     "reason": "no_results_found",
                 },
-                {"fqdn": address + "_other", "candidates": []},
+                {"fqdn": identity + "_other", "candidates": []},
             ]:
                 with self.subTest(language=language, entry=entry):
                     call = AsyncMock(return_value={"symbols": [entry]})
@@ -64,7 +63,7 @@ class CorpusSyntaxTests(unittest.IsolatedAsyncioTestCase):
                         )
                     self.assertEqual(call.await_count, 1)
                     self.assertEqual(call.await_args.args[0], "symbols")
-                    self.assertEqual(call.await_args.args[1]["fqdn"], address)
+                    self.assertEqual(call.await_args.args[1]["fqdn"], identity)
                     client.source.assert_not_awaited()
 
     async def read_pages(self, pages: list[dict]) -> AsyncMock:

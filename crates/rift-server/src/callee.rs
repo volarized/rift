@@ -800,7 +800,9 @@ mod tests {
         RootSpellings, callee_file, folder_roots, node_package_root, package_version,
         registry_sources,
     };
-    use crate::{EnginePool, LspProcessKey};
+    use crate::EnginePool;
+    #[cfg(unix)]
+    use crate::LspProcessKey;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1232,7 +1234,10 @@ mod tests {
         fs::remove_file(&manifest)?;
         let outside = tree.join("other.json");
         fs::write(&outside, metadata)?;
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, &manifest)?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&outside, &manifest)?;
         assert!(roots.capture_package_call(&target, &[&tree], 1024).is_err());
         Ok(())
     }

@@ -188,6 +188,32 @@ fn same_module_keeps_implementation_and_stub_bindings_on_one_object() {
 }
 
 #[test]
+fn unproved_namespace_retains_every_declaration_warning() {
+    use std::fmt::Write as _;
+    let mut source = String::new();
+    for index in 0..300 {
+        writeln!(source, "def f{index}(): pass").expect("source");
+    }
+    let result = publication(&[("src/click/core.py", &source)], None, &[]);
+    let expected: std::collections::BTreeSet<_> = (0..300)
+        .map(|index| format!("f{index}"))
+        .chain(std::iter::once(".".to_owned()))
+        .collect();
+    let warnings: std::collections::BTreeSet<_> = result
+        .warnings
+        .iter()
+        .filter_map(|warning| {
+            if let PackageAnalysisWarning::IdentityUnresolved { qualified_name, .. } = warning {
+                Some(qualified_name.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(warnings, expected);
+}
+
+#[test]
 fn unproved_namespace_keeps_object_facts_and_refuses_directory_binding() {
     let result = publication(
         &[(
