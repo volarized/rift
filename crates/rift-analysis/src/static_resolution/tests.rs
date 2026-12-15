@@ -1753,6 +1753,10 @@ fn test_edge_python_imports_keep_relative_bindings_and_reject_dotted_module_shad
 }
 
 fn syntax(path: &str, text: &str) -> SyntaxDocument {
+    syntax_with_key(path, text, &crate::test_capture::digest(text))
+}
+
+fn syntax_with_key(path: &str, text: &str, key: &rift_core::FileKey) -> SyntaxDocument {
     let path = ProjectPath::new(path).expect("fixture path");
     let extension = path.as_str().rsplit_once('.').expect("fixture extension").1;
     let provider = registry::provider_for_extension(extension).expect("fixture provider");
@@ -1761,7 +1765,7 @@ fn syntax(path: &str, text: &str) -> SyntaxDocument {
             SyntaxSource {
                 path: &path,
                 text,
-                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                identity: Some(key),
             },
             SyntaxLimits::default(),
         )
@@ -1809,10 +1813,23 @@ fn resolution_by(
 type ParsedSource = (ProjectPath, std::sync::Arc<rift_syntax::SyntaxFacts>);
 
 fn parse_sources(sources: &[(&str, &str)]) -> Vec<ParsedSource> {
+    let keys = sources
+        .iter()
+        .map(|(_, text)| crate::test_capture::digest(text))
+        .collect::<Vec<_>>();
+    parse_sources_with_keys(sources, &keys)
+}
+
+fn parse_sources_with_keys(
+    sources: &[(&str, &str)],
+    keys: &[rift_core::FileKey],
+) -> Vec<ParsedSource> {
+    assert_eq!(sources.len(), keys.len(), "every capture has a key");
     sources
         .iter()
-        .map(|(path, text)| {
-            let document = syntax(path, text);
+        .zip(keys)
+        .map(|((path, text), key)| {
+            let document = syntax_with_key(path, text, key);
             (document.path().clone(), document.into_facts())
         })
         .collect()
@@ -1846,12 +1863,15 @@ fn resolution_with_contents(
         .iter()
         .map(|(path, _)| ProjectPath::new(*path).expect("fixture metadata path"))
         .collect::<Vec<_>>();
+    let metadata_keys = metadata
+        .iter()
+        .map(|(_, text)| crate::test_capture::static_digest(text))
+        .collect::<Vec<_>>();
     let context = metadata_paths
         .iter()
         .zip(metadata)
-        .map(|(path, (_, text))| {
-            PackageSource::new(path, text).with_identity(crate::test_capture::static_digest(text))
-        })
+        .zip(&metadata_keys)
+        .map(|((path, (_, text)), key)| PackageSource::new(path, text).with_identity(key))
         .collect::<Vec<_>>();
     let selected = parsed
         .iter()
@@ -1860,14 +1880,13 @@ fn resolution_with_contents(
             path,
             source,
             syntax: facts,
-            identity: rift_core::FileDigest::of(source.as_bytes()),
+            identity: facts.source_identity().expect("captured fixture").clone(),
         })
         .collect::<Vec<_>>();
     let package_sources = selected
         .iter()
         .map(|source| {
-            PackageSource::new(source.path, source.source)
-                .with_identity(rift_core::FileDigest::of(source.source.as_bytes()))
+            PackageSource::new(source.path, source.source).with_identity(&source.identity)
         })
         .collect::<Vec<_>>();
     let input = ModulePlacementInput::project(
@@ -1935,7 +1954,7 @@ fn resolution_with_contents(
             replay_content: contents.get(index).copied().flatten(),
             replay_placement: None,
             placement: &placed.placement,
-            identity: rift_core::FileDigest::of(source.source.as_bytes()),
+            identity: source.identity.clone(),
         })
         .collect::<Vec<_>>();
     pass(semantics.graph(), &documents, &input, work_max)
@@ -2033,19 +2052,24 @@ fn source_of<'source>(occurrence: &StaticOccurrence, source: &'source str) -> &'
 fn javascript_calls_follow_local_import_aliases_and_keep_each_occurrence() {
     let source = "import { launch as run } from './barrel.mjs';\n\
                   function caller() { run(); run(); { const run = 0; run(); } }";
-    let result = resolution(
+    let sources = [
+        ("app/main.mjs", source),
+        (
+            "app/barrel.mjs",
+            "export { start as launch } from '../lib/jobs.mjs';",
+        ),
+        ("app/decoy.mjs", "export function launch() {}"),
+        ("lib/jobs.mjs", "export function start() {}"),
+    ];
+    let parsed = parse_sources(&sources);
+    let fixture_file_key_1 = parsed[0].1.source_identity().expect("captured file");
+    let result = resolution_from_parsed(
         "javascript",
-        &[
-            ("app/main.mjs", source),
-            (
-                "app/barrel.mjs",
-                "export { start as launch } from '../lib/jobs.mjs';",
-            ),
-            ("app/decoy.mjs", "export function launch() {}"),
-            ("lib/jobs.mjs", "export function start() {}"),
-        ],
+        &sources,
         &[],
         WORK_MAX,
+        &parsed,
+        &resolve_unshared,
     );
     assert_eq!(result.analyzed_sources, 4);
     assert_eq!(result.unavailable_sources, 0);
@@ -2060,10 +2084,7 @@ fn javascript_calls_follow_local_import_aliases_and_keep_each_occurrence() {
             target(call),
             "rift://symbol/local/~/javascript/@file/lib/jobs.mjs#start"
         );
-        assert_eq!(
-            call.source_identity,
-            rift_core::FileDigest::of(source.as_bytes())
-        );
+        assert_eq!(call.source_identity, fixture_file_key_1.clone());
     }
     assert!(result.occurrences.iter().any(|occurrence| {
         occurrence.role == ReferenceRole::Import && source_of(occurrence, source) == "run"
@@ -2570,11 +2591,15 @@ fn javascript_dynamic_imports_require_logical_module_identity() {
                 let unplaced = DocumentPlacement::project_path(documents[2].path)
                     .expect("physical placement without a logical identity");
                 let documents = [
-                    StaticSource { ..documents[0] },
-                    StaticSource { ..documents[1] },
+                    StaticSource {
+                        ..documents[0].clone()
+                    },
+                    StaticSource {
+                        ..documents[1].clone()
+                    },
                     StaticSource {
                         placement: &unplaced,
-                        ..documents[2]
+                        ..documents[2].clone()
                     },
                 ];
                 resolve_unshared(graph, &documents, namespace, work_max)
@@ -3058,9 +3083,11 @@ const APART_SOURCES: [(&str, &str); 4] = [
 
 #[test]
 fn files_resolved_apart_equal_one_pass_under_every_budget() {
+    let parsed = parse_sources(&APART_SOURCES);
     let captured = super::FileWork::CAPTURED;
     let printed = |work_max, pass: Pass<'_>| {
-        let result = resolution_by("typescript", &APART_SOURCES, &[], work_max, pass);
+        let result =
+            resolution_from_parsed("typescript", &APART_SOURCES, &[], work_max, &parsed, pass);
         (result.exhausted, format!("{result:?}"))
     };
     let one_pass: Pass<'_> = &|graph, documents, input, work_max| {
@@ -3759,14 +3786,13 @@ fn captured_rust_replay_keeps_the_namespace_and_configuration_current() {
     }
 
     let main = &rust[0].0;
-    let cached: std::sync::Arc<[u8]> = previous
+    let cached = previous
         .as_ref()
         .and_then(|view| view.replay.as_deref())
         .expect("retained Rust context")
         .encode_path(main, None)
-        .expect("portable Rust row")
-        .into();
-    check_rust_replay_artifacts(&[BASE[0], BASE[1], AFTER], ON, OFF, main, &cached);
+        .expect("portable Rust row");
+    check_rust_replay_artifacts(&[BASE[0], BASE[1], AFTER], ON, OFF, main, &cached, &rust);
 }
 
 fn check_rust_replay_artifacts(
@@ -3774,9 +3800,15 @@ fn check_rust_replay_artifacts(
     enabled: (&str, &'static str),
     disabled: (&str, &'static str),
     main: &ProjectPath,
-    cached: &std::sync::Arc<[u8]>,
+    cached: &(std::sync::Arc<str>, Vec<u8>),
+    held: &[ParsedSource],
 ) {
-    let parsed = parse_sources(sources);
+    let keys = held
+        .iter()
+        .map(|(_, facts)| facts.source_identity().expect("captured file").clone())
+        .collect::<Vec<_>>();
+    let mut parsed = parse_sources_with_keys(&sources[..held.len()], &keys);
+    parsed.extend(parse_sources(&sources[held.len()..]));
     for (manifest, expected) in [(enabled, 1), (disabled, 0)] {
         let mut restored = resolution_from_parsed(
             "rust",
@@ -3792,7 +3824,10 @@ fn check_rust_replay_artifacts(
                     namespace,
                     budget,
                     None,
-                    &|path| (path == main).then(|| std::sync::Arc::clone(cached)),
+                    &|path, context| {
+                        (path == main && cached.0.as_ref() == context.as_ref())
+                            .then(|| std::sync::Arc::from(cached.1.as_slice()))
+                    },
                 )
             },
         );
@@ -4007,10 +4042,10 @@ fn rust_module_emissions_recheck_placement_with_the_same_physical_syntax() {
                 .expect("new module"),
             ));
             let sources = [
-                StaticSource { ..docs[0] },
+                StaticSource { ..docs[0].clone() },
                 StaticSource {
                     placement: &child,
-                    ..docs[1]
+                    ..docs[1].clone()
                 },
             ];
             let mut current = super::resolve_reusing(
@@ -4164,7 +4199,7 @@ fn captured_rust_returns_rebind_current_factory_owner_and_preserve_work() {
 }
 
 #[test]
-fn captured_static_replay_compares_source_contents_as_well_as_syntax() {
+fn captured_static_replay_follows_changed_file_identity_and_syntax() {
     const BEFORE: [(&str, &str); 1] = [(
         "main.ts",
         "function leaf() {} export function run() { leaf(); }",
@@ -4176,7 +4211,8 @@ fn captured_static_replay_compares_source_contents_as_well_as_syntax() {
     let parsed = parse_sources(&BEFORE);
     let initial = resolve_replayed(&BEFORE, &parsed, WORK_MAX, None);
     assert_eq!(calls(&initial, "main.ts").count(), 1);
-    let (updated, replay) = compare_replayed(&AFTER, &parsed, WORK_MAX, initial.replay.as_deref());
+    let changed = parse_sources(&AFTER);
+    let (updated, replay) = compare_replayed(&AFTER, &changed, WORK_MAX, initial.replay.as_deref());
     assert_eq!(calls(&updated, "main.ts").count(), 0);
     assert_eq!(replay.expect("updated source witness").reused, 0);
 }
@@ -4243,54 +4279,19 @@ fn captured_static_replay_restores_checked_rows_after_restart() {
     let initial = resolve_replayed(&BASE, &parsed, WORK_MAX, None);
     let replay = initial.replay.expect("initial replay");
     assert!(replay.references_probe_target("other.ts"));
-    let mut artifacts = BTreeMap::<_, Arc<[u8]>>::new();
+    let mut artifacts = BTreeMap::new();
     for (path, _) in &parsed {
         artifacts.insert(
             path.clone(),
-            replay.encode_path(path, None).expect("checked row").into(),
+            replay.encode_path(path, None).expect("checked row"),
         );
     }
     let lookups = AtomicUsize::new(0);
     let resolve = |sources: &[(&str, &str)],
                    parsed: &[ParsedSource],
                    previous: Option<&super::StaticReplay>,
-                   artifacts: &BTreeMap<_, Arc<[u8]>>| {
-        let mut restored = resolution_from_parsed(
-            "typescript",
-            sources,
-            &[],
-            WORK_MAX,
-            parsed,
-            &|graph, documents, namespace, budget| {
-                let answer = super::resolve_reusing_with_artifacts(
-                    graph,
-                    documents,
-                    &[],
-                    namespace,
-                    budget,
-                    previous,
-                    &|path| {
-                        lookups.fetch_add(1, Ordering::Relaxed);
-                        artifacts.get(path).cloned()
-                    },
-                );
-                if previous.is_none() {
-                    assert_call_shares_current_identity(&answer, graph, "other.ts");
-                }
-                answer
-            },
-        );
-        let cold = resolution_from_parsed(
-            "typescript",
-            sources,
-            &[],
-            WORK_MAX,
-            parsed,
-            &resolve_unshared,
-        );
-        let replay = restored.replay.take().expect("new replay");
-        assert_eq!(format!("{restored:?}"), format!("{cold:?}"));
-        (restored, replay)
+                   artifacts: &BTreeMap<_, (Arc<str>, Vec<u8>)>| {
+        resolve_artifact_fixture(sources, parsed, previous, artifacts, &lookups)
     };
 
     let (_, warmed) = resolve(&BASE, &parsed, Some(replay.as_ref()), &artifacts);
@@ -4299,8 +4300,12 @@ fn captured_static_replay_restores_checked_rows_after_restart() {
     assert_eq!(lookups.load(Ordering::Relaxed), 0);
 
     drop(replay);
+    let keys = parsed
+        .iter()
+        .map(|(_, facts)| facts.source_identity().expect("captured file").clone())
+        .collect::<Vec<_>>();
     drop(parsed);
-    let parsed = parse_sources(&BASE);
+    let parsed = parse_sources_with_keys(&BASE, &keys);
     let (restored_view, cold_start) = resolve(&BASE, &parsed, None, &artifacts);
     assert_eq!(cold_start.restored, BASE.len());
     assert!(cold_start.references_probe_target("other.ts"));
@@ -4308,25 +4313,79 @@ fn captured_static_replay_restores_checked_rows_after_restart() {
     assert!(cold_start.encode_path(&parsed[1].0, None).is_none());
 
     let with_leaf = [BASE[0], BASE[1], LEAF];
-    let (current, replay) = resolve(&with_leaf, &parse_sources(&with_leaf), None, &artifacts);
+    let mut added_keys = keys.clone();
+    added_keys.push(crate::test_capture::digest(LEAF.1));
+    let (current, replay) = resolve(
+        &with_leaf,
+        &parse_sources_with_keys(&with_leaf, &added_keys),
+        None,
+        &artifacts,
+    );
     assert_eq!(replay.restored, 1, "the negative module lookup changed");
     assert_eq!(calls(&current, BASE[0].0).count(), 1);
 
     let main = &parsed[0].0;
-    let mut corrupted = artifacts[main].to_vec();
+    let mut corrupted = artifacts[main].1.clone();
     let last = corrupted.last_mut().expect("corrupt one byte");
     *last ^= 1;
-    artifacts.insert(main.clone(), corrupted.into());
+    artifacts.insert(main.clone(), (Arc::clone(&artifacts[main].0), corrupted));
     let (_, replay) = resolve(&BASE, &parsed, None, &artifacts);
-    assert_eq!(replay.restored, 1, "checksum refuses the changed row");
+    assert_eq!(replay.restored, 1, "invalid JSON refuses the changed row");
 
-    let wrong_file = Arc::clone(&artifacts[&parsed[1].0]);
+    let wrong_file = artifacts[&parsed[1].0].clone();
     artifacts.insert(main.clone(), wrong_file);
     let (_, replay) = resolve(&BASE, &parsed, None, &artifacts);
     assert_eq!(
         replay.restored, 1,
         "a valid row cannot move to a different file"
     );
+}
+
+fn resolve_artifact_fixture(
+    sources: &[(&str, &str)],
+    parsed: &[ParsedSource],
+    previous: Option<&super::StaticReplay>,
+    artifacts: &std::collections::BTreeMap<ProjectPath, (std::sync::Arc<str>, Vec<u8>)>,
+    lookups: &std::sync::atomic::AtomicUsize,
+) -> (StaticResolution, std::sync::Arc<super::StaticReplay>) {
+    use std::sync::{Arc, atomic::Ordering};
+    let mut restored = resolution_from_parsed(
+        "typescript",
+        sources,
+        &[],
+        WORK_MAX,
+        parsed,
+        &|graph, documents, namespace, budget| {
+            let answer = super::resolve_reusing_with_artifacts(
+                graph,
+                documents,
+                &[],
+                namespace,
+                budget,
+                previous,
+                &|path, context| {
+                    lookups.fetch_add(1, Ordering::Relaxed);
+                    let (held, bytes) = artifacts.get(path)?;
+                    (held.as_ref() == context.as_ref()).then(|| Arc::from(bytes.as_slice()))
+                },
+            );
+            if previous.is_none() {
+                assert_call_shares_current_identity(&answer, graph, "other.ts");
+            }
+            answer
+        },
+    );
+    let cold = resolution_from_parsed(
+        "typescript",
+        sources,
+        &[],
+        WORK_MAX,
+        parsed,
+        &resolve_unshared,
+    );
+    let replay = restored.replay.take().expect("new replay");
+    assert_eq!(format!("{restored:?}"), format!("{cold:?}"));
+    (restored, replay)
 }
 
 fn assert_call_shares_current_identity(
@@ -4476,7 +4535,15 @@ fn work_done_once_the_budget_ends_stays_inside_the_budget() {
 
 #[test]
 fn a_file_past_its_share_reports_its_unit_and_later_files_keep_their_facts() {
-    let complete = resolution("typescript", &APART_SOURCES, &[], WORK_MAX);
+    let parsed = parse_sources(&APART_SOURCES);
+    let complete = resolution_from_parsed(
+        "typescript",
+        &APART_SOURCES,
+        &[],
+        WORK_MAX,
+        &parsed,
+        &resolve_unshared,
+    );
     assert!(!complete.exhausted);
     let unavailable = |result: &StaticResolution| {
         result
@@ -4495,20 +4562,22 @@ fn a_file_past_its_share_reports_its_unit_and_later_files_keep_their_facts() {
             floor,
             per_element: 0,
         };
-        let apart = resolution_by(
+        let apart = resolution_from_parsed(
             "typescript",
             &APART_SOURCES,
             &[],
             WORK_MAX,
+            &parsed,
             &|graph, documents, input, work_max| {
                 resolved_apart(file_work, graph, documents, input, work_max)
             },
         );
-        let one_pass = resolution_by(
+        let one_pass = resolution_from_parsed(
             "typescript",
             &APART_SOURCES,
             &[],
             WORK_MAX,
+            &parsed,
             &|graph, documents, input, work_max| {
                 resolved_in_one_pass(file_work, graph, documents, input, work_max)
             },
@@ -5641,14 +5710,13 @@ fn python_reexport_aliases(sources: &[(&str, &str)]) -> Vec<(String, String)> {
             path,
             source,
             syntax: facts,
-            identity: rift_core::FileDigest::of(source.as_bytes()),
+            identity: facts.source_identity().expect("captured file").clone(),
         })
         .collect::<Vec<_>>();
     let package_sources = selected
         .iter()
         .map(|source| {
-            PackageSource::new(source.path, source.source)
-                .with_identity(rift_core::FileDigest::of(source.source.as_bytes()))
+            PackageSource::new(source.path, source.source).with_identity(&source.identity)
         })
         .collect::<Vec<_>>();
     let input = ModulePlacementInput::project(
@@ -7042,7 +7110,6 @@ fn captured_ordinals_preserve_overloads_appended_aliases_and_negative_probes() {
     use super::{CapturedRows, ProjectSymbolOrdinals};
     use rift_protocol::identity::SymbolFqdn;
     use std::collections::BTreeMap;
-
     let mut text = concat!(
         "export declare function run(arg: string): string;\n",
         "export declare function run(arg: number): number;\n",
@@ -7132,7 +7199,7 @@ fn captured_ordinals_preserve_overloads_appended_aliases_and_negative_probes() {
         replay_facts: Some(&facts),
         replay_content: None,
         replay_placement: None,
-        identity: rift_core::FileDigest::of(text.as_bytes()),
+        identity: facts.source_identity().expect("captured file").clone(),
     };
     assert_captured_ordinals(&source, &accepted, &fork, count);
     assert_captured_probes(&source, &accepted, &fork);
@@ -7231,8 +7298,13 @@ fn assert_captured_probes(
     accepted: &WorkspaceSemantics,
     fork: &WorkspaceSemantics,
 ) {
-    let files = [PackageSource::new(source.path, source.source)
-        .with_identity(rift_core::FileDigest::of(source.source.as_bytes()))];
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::assert_captured_probes").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
+    let files = [PackageSource::new(source.path, source.source).with_identity(&fixture_file_key_1)];
     let language = source.facts.language().clone();
     let namespace = ModulePlacementInput::project(
         &SymbolNamespace::Local,

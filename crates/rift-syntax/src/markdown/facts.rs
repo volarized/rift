@@ -1376,12 +1376,22 @@ mod tests {
 
     #[test]
     fn inline_parser_handles_empty_invalid_and_exhausted_ranges() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::inline_parser_handles_empty_invalid_and_exhausted_ranges"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let text = "word ".repeat(20_000);
         let path = ProjectPath::new("docs/facts.md").expect("valid path");
         let source = SyntaxSource {
             path: &path,
             text: &text,
-            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            identity: Some(&fixture_file_key_1),
         };
         let mut parser = Parser::new();
         parser
@@ -1435,6 +1445,16 @@ mod tests {
 
     #[test]
     fn later_setext_heading_paths_keep_levels_strictly_increasing() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::later_setext_heading_paths_keep_levels_strictly_increasing"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let text = "About\n=====\n\nOne.\n\nPolicy\n======\n\nTwo.\n\nDetails\n-------\n\nThree.\n";
         let path = ProjectPath::new("AUTHORS.md").expect("valid fixture path");
         let document = crate::markdown::MarkdownSyntaxProvider::default()
@@ -1442,7 +1462,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text,
-                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -1463,6 +1483,16 @@ mod tests {
 
     #[test]
     fn block_error_without_named_range_omits_the_full_source() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::block_error_without_named_range_omits_the_full_source"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let text = "# [";
         let path = ProjectPath::new("docs/malformed.md").expect("valid fixture path");
         let document = crate::markdown::MarkdownSyntaxProvider::default()
@@ -1470,7 +1500,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text,
-                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -1583,6 +1613,16 @@ mod tests {
 
     #[test]
     fn inline_trees_past_the_combined_syntax_element_bound_name_the_configured_bound() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::inline_trees_past_the_combined_syntax_element_bound_name_the_configured_bound"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let text = "# Title\n\nSome *emphasis* and `code` with a [link](target).\n";
         let path = ProjectPath::new("docs/facts.md").expect("valid path");
         let mut parser = Parser::new();
@@ -1603,7 +1643,7 @@ mod tests {
         let source = SyntaxSource {
             path: &path,
             text,
-            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            identity: Some(&fixture_file_key_1),
         };
         let error = parse_markdown_trees(
             source,
@@ -1628,12 +1668,22 @@ mod tests {
 
     #[test]
     fn inline_range_limit_is_checked_before_inline_parse() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::inline_range_limit_is_checked_before_inline_parse"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let text = "[one](target) and `Name`\n";
         let path = ProjectPath::new("docs/facts.md").expect("valid path");
         let source = SyntaxSource {
             path: &path,
             text,
-            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            identity: Some(&fixture_file_key_1),
         };
         let error = parse_markdown_trees(
             source,
@@ -1657,12 +1707,22 @@ mod tests {
 
     #[test]
     fn progress_callback_limit_is_shared_by_block_parse() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::progress_callback_limit_is_shared_by_block_parse"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let text = "word ".repeat(20_000);
         let path = ProjectPath::new("docs/facts.md").expect("valid path");
         let source = SyntaxSource {
             path: &path,
             text: &text,
-            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            identity: Some(&fixture_file_key_1),
         };
         let error = parse_markdown_trees(
             source,

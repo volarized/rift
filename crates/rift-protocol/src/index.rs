@@ -4,8 +4,8 @@
 //! bytes and nothing else. Global ingestion derives the global index's searchable rows
 //! from it, so physical storage may change while this model does not.
 //!
-//! Every collection is in stable identity order and every stored record carries a digest
-//! over its own canonical content, so two publications are comparable record by record.
+//! Every collection is in stable identity order. The package release and source path
+//! identify files; symbol addresses and source ranges identify declarations.
 //! A package index stores a publication as a [`PackageRecordFile`]: an RFC 8785 canonical
 //! artifact that groups records by source unit and addresses each unit by its
 //! package-relative path. `rift_core::package_records` writes and reads it.
@@ -29,7 +29,8 @@ use crate::documentation::DocumentationIndex;
 use crate::identity::SymbolNamespace;
 use crate::producer::FactProducer;
 use crate::read::{
-    Digest, Language, ProjectPath, SourceAddress, Symbol, SymbolFqdn, SymbolOrigin, TextRange,
+    DerivationRevision, Language, ProjectPath, SourceAddress, Symbol, SymbolFqdn, SymbolOrigin,
+    TextRange,
 };
 use crate::revision::Revision;
 
@@ -57,19 +58,14 @@ pub const PACKAGE_IDENTIFIER_TERMS_CEILING: u32 = 65_536;
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackagePublication {
-    /// The analyzer that produced it: the digest of the grammar versions and extraction
-    /// source the run depended on. Two publications with equal package bytes and equal
-    /// `analyzer_revision` are equal.
-    pub analyzer_revision: Digest,
+    /// The origin and serial of the analyzer build that produced the publication.
+    pub analyzer_revision: DerivationRevision,
     /// Defining package, runtime, or compiler namespace. It names no version: every symbol FQDN
     /// and source unit of the publication carries this namespace across releases.
     pub namespace: SymbolNamespace,
     /// The one release this publication analyzed, a release revision of `namespace`, as
     /// `rift://revision/cargo/demo@1.0.0`.
     pub revision: Revision,
-    /// The digest of the package source this publication was produced from, over every
-    /// unit's path and content in unit order.
-    pub source_digest: Digest,
     /// Every analyzed source unit, in unit identity order.
     #[schemars(length(max = 5_000_000))]
     pub units: Vec<PackageSourceUnit>,
@@ -141,19 +137,12 @@ pub struct PackageSourceUnit {
     pub path: ProjectPath,
     /// The language whose provider parsed it.
     pub language: Language,
-    /// The short display of the captured file key.
-    pub content_digest: Digest,
-    /// The complete Git or stat key retained by source capture.
-    pub file_digest: [u8; 32],
     /// The file's source, cut at the analyzer's retained-source bound.
     #[schemars(length(max = 67_108_864))]
     pub source: String,
     /// Whether `source` holds the whole file. `false` means the bytes were cut at the
-    /// bound; `file_digest` still identifies the whole captured file.
+    /// bound.
     pub source_complete: bool,
-    /// The digest of this record's canonical content, so two publications compare record
-    /// by record.
-    pub digest: Digest,
 }
 
 /// One declaration a package's source carries.
@@ -192,8 +181,6 @@ pub struct PackageSymbol {
     /// Whether the declaration is public under its language's own rules. A consumer
     /// answering a package read serves public declarations alone.
     pub public: bool,
-    /// The digest of this record's canonical content.
-    pub digest: Digest,
 }
 
 /// What one search document ranks.
@@ -226,8 +213,6 @@ pub struct PackageDocument {
     pub language: Language,
     /// Logical namespace of the document, across releases.
     pub namespace: SymbolNamespace,
-    /// The digest of the content this document was built from.
-    pub content_digest: Digest,
     /// The declaration name, or the file name including its extension.
     pub name: String,
     /// The container-qualified name. Absent on a file document.
@@ -254,8 +239,6 @@ pub struct PackageDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 67_108_864))]
     pub file_content: Option<String>,
-    /// The digest of this record's canonical content.
-    pub digest: Digest,
 }
 
 /// What an analyzer run could not do.

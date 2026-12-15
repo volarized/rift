@@ -646,6 +646,12 @@ mod tests {
         shipped: ShippedLanguage,
         text: &str,
     ) -> usize {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::compared_syntax_elements").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let mut parser = Parser::new();
         parser
             .set_language(grammar)
@@ -655,7 +661,7 @@ mod tests {
         let source = SyntaxSource {
             path: &path,
             text,
-            identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+            identity: Some(&fixture_file_key_1),
         };
         let language = shipped.language();
         let oracle = LinkOracle {

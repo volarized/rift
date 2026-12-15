@@ -7,17 +7,17 @@ fn capabilities() -> Capabilities {
         "documentation_search".to_owned(),
         "symbol_documentation".to_owned(),
     ]);
-    value.documentation_revision = Some("0123abcd".to_owned());
+    value.documentation_revision = Some("0000000000000001.1".to_owned());
     value
 }
 
 fn hit() -> Value {
     let owner = json!({"source":{"kind":"package","unit":"rift://source?namespace=cargo&package=demo&path=README.md"}});
     json!({
-        "documentation_revision":"0123abcd",
-        "block":{"identity":"1".repeat(64),"source":owner,"content_digest":"2".repeat(64),
+        "documentation_revision":"0000000000000001.1",
+        "block":{"identity":r#"["block","README.md",0,40]"#,"source":owner,
             "range":{"start":0,"end":40},"line":1,"kind":"prose"},
-        "source":{"identity":owner,"revision":"3".repeat(64),"content_digest":"4".repeat(64),
+        "source":{"identity":owner,
             "origin":{"location":"dependency","package":package_json("demo"),"source_kind":"authored"},
             "format":"markdown","media_type":"text/markdown","selection":"package_archive","byte_length":40}
     })
@@ -25,7 +25,7 @@ fn hit() -> Value {
 
 pub(super) fn page() -> Value {
     let mut value = search_page_json("demo", None, "analyzer-v1", "first");
-    value["documentation_revision"] = json!("0123abcd");
+    value["documentation_revision"] = json!("0000000000000001.1");
     value["items"] = json!([{"hit":{"target":"documentation","documentation":hit()},
         "unit":"rift://source?namespace=cargo&package=demo&path=README.md","range":{"start":0,"end":40},"line":1,
         "source":"guide","matched_by":["content","documentation","ranked"]}]);
@@ -34,11 +34,13 @@ pub(super) fn page() -> Value {
 
 fn stored_pages() -> (Value, Value) {
     let mut search = page();
-    search["items"][0]["hit"]["documentation"]["documentation_revision"] = json!("abcdef01");
+    search["items"][0]["hit"]["documentation"]["documentation_revision"] =
+        json!("0000000000000002.1");
     let mut current = search["items"][0].clone();
     current["unit"] = json!("rift://source?namespace=cargo&package=other&path=README.md");
-    current["hit"]["documentation"]["documentation_revision"] = json!("0123abcd");
-    current["hit"]["documentation"]["block"]["identity"] = json!("6".repeat(64));
+    current["hit"]["documentation"]["documentation_revision"] = json!("0000000000000001.1");
+    current["hit"]["documentation"]["block"]["identity"] =
+        json!(r#"["block","other/README.md",0,40]"#);
     current["hit"]["documentation"]["source"]["origin"]["package"] = package_json("other");
     current["hit"]["documentation"]["source"]["identity"]["source"]["unit"] =
         json!("rift://source?namespace=cargo&package=other&path=README.md");
@@ -140,7 +142,7 @@ async fn native_http_stored_documentation_refuses_foreign_origins_and_invalid_re
         ),
         (
             "/documentation_revision",
-            json!("abcdef01"),
+            json!("0000000000000002.1"),
             "documentation_revision",
         ),
         (
@@ -273,7 +275,7 @@ fn documentation_pages_refuse_foreign_packages_and_invalid_metadata() {
         ("/items/0/matched_by", json!([]), "documentation"),
         (
             "/documentation_revision",
-            json!("abcdef01"),
+            json!("0000000000000002.1"),
             "documentation_revision",
         ),
         ("/analyzer_revision", json!(""), "revision"),
@@ -292,7 +294,7 @@ fn documentation_pages_refuse_foreign_packages_and_invalid_metadata() {
     duplicate["items"].as_array_mut().expect("items").push(item);
     refuses_search(duplicate, "duplicate_item");
     let mut symbol = search_page_json("demo", None, "analyzer-v1", "first");
-    symbol["documentation_revision"] = json!("0123abcd");
+    symbol["documentation_revision"] = json!("0000000000000001.1");
     refuses_search(symbol, "target");
 }
 

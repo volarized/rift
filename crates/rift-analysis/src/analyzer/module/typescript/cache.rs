@@ -17,7 +17,6 @@ use crate::{IndexedFile, ModulePlacementInput};
 
 #[derive(Debug)]
 struct File {
-    source: Weak<String>,
     facts: Weak<SyntaxFacts>,
     module: Arc<FileModuleFacts>,
 }
@@ -35,30 +34,14 @@ struct FileModuleFacts {
 impl File {
     fn matches(&self, document: &IndexedFile) -> bool {
         std::ptr::eq(self.facts.as_ptr(), document.syntax())
-            && (std::ptr::eq(self.source.as_ptr(), document.source_content().as_ref())
-                || self
-                    .source
-                    .upgrade()
-                    .is_some_and(|old| old.as_str() == document.source()))
     }
 
     fn retained<T: GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
         let mut bytes = 0usize;
-        for (released, address, size) in [
-            (
-                self.source.strong_count() == 0,
-                self.source.as_ptr().cast::<()>(),
-                std::mem::size_of::<String>(),
-            ),
-            (
-                self.facts.strong_count() == 0,
-                self.facts.as_ptr().cast::<()>(),
-                std::mem::size_of::<SyntaxFacts>(),
-            ),
-        ] {
-            if released && tracker.track(address) {
-                bytes = bytes.saturating_add(size + 2 * std::mem::size_of::<usize>());
-            }
+        if self.facts.strong_count() == 0 && tracker.track(self.facts.as_ptr().cast::<()>()) {
+            bytes = bytes.saturating_add(
+                std::mem::size_of::<SyntaxFacts>() + 2 * std::mem::size_of::<usize>(),
+            );
         }
         let (namespace, tracker) =
             rift_protocol::retained_arc_material(&self.module, tracker, FileModuleFacts::retained);
@@ -181,16 +164,14 @@ pub(crate) struct TypeScriptModuleCache {
 }
 
 impl TypeScriptModuleCache {
-    /// A successful lookup-table charge for this local relative path, source and syntax.
+    /// A successful lookup-table charge for this path and its captured provider facts.
     pub(crate) fn reexport_work(
         &self,
         path: &ProjectPath,
-        source: &Arc<String>,
         facts: &Arc<SyntaxFacts>,
     ) -> Option<&OnceLock<usize>> {
         let file = self.files.get(path)?;
-        (file.source.as_ptr() == Arc::as_ptr(source) && file.facts.as_ptr() == Arc::as_ptr(facts))
-            .then_some(&file.module.reexport_work)
+        (file.facts.as_ptr() == Arc::as_ptr(facts)).then_some(&file.module.reexport_work)
     }
 
     pub(crate) fn retained_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
@@ -230,11 +211,9 @@ pub(in crate::analyzer::module) fn prepare_captured(
             Arc::new(FileModuleFacts::capture(input, selected))
         };
         file.append(selected.path, prepared);
-        // Advance the weak source witness when an equal source was allocated again.
         files.insert(
             selected.path.clone(),
             File {
-                source: Arc::downgrade(document.source_content()),
                 facts: Arc::downgrade(document.syntax_facts()),
                 module: file,
             },

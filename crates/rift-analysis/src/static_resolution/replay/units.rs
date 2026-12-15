@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use get_size2::{GetSize, GetSizeTracker, NoTracker};
-use rift_core::{FileDigest, SourceUnitId};
+use rift_core::SourceUnitId;
 use rift_protocol::retained_arc_material;
 use rift_provider::{NormalizedGraph, NormalizedSyntaxUnit, NormalizedTarget, SyntaxUnitReceipt};
 
@@ -14,7 +14,7 @@ use super::{GraphRead, Index, StaticReplay};
 #[derive(Debug)]
 struct Key {
     unit: SourceUnitId,
-    expected: FileDigest,
+    expected: Arc<[u8]>,
 }
 
 #[derive(Clone, Debug)]
@@ -37,7 +37,11 @@ impl UnitStamp {
 
     pub(super) fn retained_heap<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         retained_arc_material(&self.key, tracker, |key, tracker| {
-            key.unit.get_heap_size_with_tracker(tracker)
+            let (unit, tracker) = key.unit.get_heap_size_with_tracker(tracker);
+            let (rows, tracker) = retained_arc_material(&key.expected, tracker, |rows, tracker| {
+                (rows.len(), tracker)
+            });
+            (unit.saturating_add(rows), tracker)
         })
     }
 }
@@ -127,16 +131,16 @@ impl<'index, 'source> Units<'index, 'source> {
             let range = file.document.captured?.range(self.graph)?;
             let view = self.graph.syntax_unit(range.clone(), unit)?;
             let previous = self.previous.and_then(|prior| prior.unit_stamp(unit));
-            let fingerprint = previous
+            let row_key = previous
                 .and_then(|prior| view.carry(&prior.receipt))
-                .or_else(|| view.fingerprint())?;
+                .or_else(|| view.key())?;
             let key = previous
-                .filter(|prior| prior.key.expected == fingerprint)
+                .filter(|prior| prior.key.expected == row_key)
                 .map_or_else(
                     || {
                         Arc::new(Key {
                             unit: unit.clone(),
-                            expected: fingerprint,
+                            expected: row_key,
                         })
                     },
                     |prior| Arc::clone(&prior.key),
@@ -173,7 +177,7 @@ impl<'index, 'source> Units<'index, 'source> {
             return None;
         };
         let view = self.view(binding.unit())?;
-        let verified = view.view.verify(view.stamp.key.expected)?;
+        let verified = view.view.verify(&view.stamp.key.expected)?;
         let local = verified.local(&read.reference)?;
         let (reference, observed, physical) = verified.positive(local)?;
         (reference == &read.reference && &observed == target && physical == binding)
@@ -228,7 +232,7 @@ impl UnitClaim {
         let view = graph.syntax_unit(stamp.range.clone(), self.unit())?;
         let checked = view
             .verify_receipt(&stamp.receipt)
-            .or_else(|| view.verify(self.key.expected))?;
+            .or_else(|| view.verify(&self.key.expected))?;
         for &local in &self.locals {
             let (reference, target, binding) = checked.positive(local as usize)?;
             reads.push(Arc::new(GraphRead {
@@ -253,7 +257,11 @@ impl UnitClaim {
 
     pub(super) fn shared_bytes(&self) -> usize {
         retained_arc_material(&self.key, NoTracker::new(true), |key, tracker| {
-            key.unit.get_heap_size_with_tracker(tracker)
+            let (unit, tracker) = key.unit.get_heap_size_with_tracker(tracker);
+            let (rows, tracker) = retained_arc_material(&key.expected, tracker, |rows, tracker| {
+                (rows.len(), tracker)
+            });
+            (unit.saturating_add(rows), tracker)
         })
         .0
         .saturating_add(std::mem::size_of::<UnitStamp>())
@@ -264,7 +272,7 @@ impl UnitClaim {
 mod tests {
     use std::sync::Arc;
 
-    use rift_core::{FileDigest, ProjectPath, SourceUnitId};
+    use rift_core::{ProjectPath, SourceUnitId};
 
     use super::{Key, UnitClaim, UnitLedger};
 
@@ -273,7 +281,7 @@ mod tests {
         let path = ProjectPath::new("leaf.ts").expect("project path");
         let key = Arc::new(Key {
             unit: SourceUnitId::for_project(&path).expect("project unit"),
-            expected: FileDigest::of(b"graph"),
+            expected: Arc::from(b"[\"leaf.ts\",[]]".as_slice()),
         });
         let first = UnitClaim {
             key: Arc::clone(&key),

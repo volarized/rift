@@ -7,14 +7,38 @@
 
 use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
+
 /// The file metadata a capture compares before it reads a path again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
 pub struct FileStat {
     /// The file's length in bytes.
     pub length: u64,
     /// The modification time, when the platform records one.
+    #[serde(
+        serialize_with = "serialize_time",
+        deserialize_with = "deserialize_time"
+    )]
+    #[schemars(with = "Option<(bool, u64, u32)>")]
     pub modified: Option<SystemTime>,
     /// The creation time, when the platform records one.
+    #[serde(
+        serialize_with = "serialize_time",
+        deserialize_with = "deserialize_time"
+    )]
+    #[schemars(with = "Option<(bool, u64, u32)>")]
     pub created: Option<SystemTime>,
     /// Whether the permissions forbid writes.
     pub readonly: bool,
@@ -24,10 +48,61 @@ pub struct FileStat {
     pub status: UnixStatus,
 }
 
+#[expect(
+    clippy::ref_option,
+    reason = "serde passes optional fields by reference"
+)]
+fn serialize_time<S: serde::Serializer>(
+    time: &Option<SystemTime>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    time.map(|time| match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => (false, duration.as_secs(), duration.subsec_nanos()),
+        Err(before) => (
+            true,
+            before.duration().as_secs(),
+            before.duration().subsec_nanos(),
+        ),
+    })
+    .serialize(serializer)
+}
+
+fn deserialize_time<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<SystemTime>, D::Error> {
+    let value = Option::<(bool, u64, u32)>::deserialize(deserializer)?;
+    value
+        .map(|(before, seconds, nanos)| {
+            if nanos >= 1_000_000_000 {
+                return Err(serde::de::Error::custom("invalid time nanoseconds"));
+            }
+            let duration = std::time::Duration::new(seconds, nanos);
+            let time = if before {
+                std::time::UNIX_EPOCH.checked_sub(duration)
+            } else {
+                std::time::UNIX_EPOCH.checked_add(duration)
+            };
+            time.ok_or_else(|| serde::de::Error::custom("file time outside platform range"))
+        })
+        .transpose()
+}
+
 /// The unix stat fields a rewrite moves while it keeps the length and restores the
 /// modification time.
 #[cfg(unix)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
 pub struct UnixStatus {
     /// The device holding the file.
     pub device: u64,
@@ -90,7 +165,19 @@ impl UnixStatus {
 }
 
 /// One Git object id, as the Git index records it for a blob.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
 pub struct GitBlobId([u8; 20]);
 
 impl GitBlobId {
@@ -117,7 +204,19 @@ impl std::fmt::Display for GitBlobId {
 }
 
 /// What names one file's content without reading its bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
 pub enum FileIdentity {
     /// A tracked file whose working-tree stat equals its Git index entry, and whose entry
     /// is not racy: its modification time precedes the index file's. The blob id names
@@ -146,6 +245,16 @@ impl FileIdentity {
 #[cfg(test)]
 mod tests {
     use super::{FileIdentity, FileStat, GitBlobId};
+
+    #[test]
+    fn stat_serialization_keeps_times_on_both_sides_of_the_epoch() {
+        let mut stat = FileStat::of(&std::fs::metadata(".").expect("metadata"));
+        stat.modified = Some(std::time::UNIX_EPOCH - std::time::Duration::from_nanos(1));
+        stat.created = Some(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(1));
+        let captured = serde_json::to_value(stat).expect("stat identity");
+        assert_eq!(captured["modified"], serde_json::json!([true, 0, 1]));
+        assert_eq!(captured["created"], serde_json::json!([false, 0, 1]));
+    }
 
     #[test]
     fn an_identity_reports_its_working_length() {

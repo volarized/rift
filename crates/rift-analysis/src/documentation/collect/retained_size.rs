@@ -48,8 +48,6 @@ impl GetSize for CollectedBlock {
         let mut bytes = 0_usize;
         let (field, tracker) = self.identity.get_heap_size_with_tracker(tracker);
         bytes = bytes.saturating_add(field);
-        let (field, tracker) = self.content_digest.get_heap_size_with_tracker(tracker);
-        bytes = bytes.saturating_add(field);
         let (field, tracker) = self.heading_path.get_heap_size_with_tracker(tracker);
         bytes = bytes.saturating_add(field);
         let (field, tracker) = self.language.get_heap_size_with_tracker(tracker);
@@ -71,7 +69,8 @@ impl GetSize for CachedSource {
 
     fn get_heap_size_with_tracker<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         let mut bytes = 0_usize;
-        let (field, tracker) = self.key.get_heap_size_with_tracker(tracker);
+        let (field, tracker) =
+            (&self.key.0, &self.key.2, &self.key.3).get_heap_size_with_tracker(tracker);
         bytes = bytes.saturating_add(field);
         let (field, tracker) = self.facts.get_heap_size_with_tracker(tracker);
         bytes = bytes.saturating_add(field);

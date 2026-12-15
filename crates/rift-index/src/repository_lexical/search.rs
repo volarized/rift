@@ -415,7 +415,7 @@ impl RepositoryRead {
         let bytes = self.read("read history declaration text", |db| {
             db.prepare_cached(
                 "SELECT substr(CAST(s.bytes AS BLOB),?3+1,?4-?3) FROM repo_paths p
-                 JOIN repo_payloads s ON s.digest=p.source
+                 JOIN repo_payloads s ON s.source_key=p.source
                  WHERE p.generation=?1 AND p.path=?2",
             )?
             .query_row(
@@ -660,7 +660,6 @@ fn metadata(row: &rusqlite::Row<'_>) -> rusqlite::Result<LexicalDocumentRecord> 
         kind: row.get(3)?,
         byte_offset: row.get(4)?,
         byte_length: row.get(5)?,
-        digest: String::new(),
         name: None,
         qualified_name: None,
         identifier_terms: None,

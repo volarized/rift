@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 
-use rift_core::FileDigest;
+use rift_core::FileKey;
 use rift_error::{RiftError, errors};
+#[cfg(test)]
+use rift_protocol::file_identity::FileIdentity;
 use rift_syntax::{SyntaxFacts, SyntaxLimits, SyntaxProvider, registry};
 
 use crate::repository_content::RepositoryContent;
@@ -22,7 +24,7 @@ pub(crate) static ENTRY_COUNT: rift_tracing::ObservableUpDownCounter<1> =
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ContentKey {
-    digest: FileDigest,
+    identity: FileKey,
     language_identity: usize,
     path_mode: u8,
     source_bytes_max: usize,
@@ -197,14 +199,35 @@ impl WorkspaceContentCache {
         Ok(self)
     }
 
+    pub(crate) fn semantic_contexts(&self) -> impl Fn(&Arc<str>) -> Option<i64> + Sync + '_ {
+        let lookups = std::sync::Mutex::new(std::collections::BTreeMap::new());
+        move |metadata| {
+            let mut ids = lookups.lock().ok()?;
+            // Retaining the allocation keeps pointer lookup valid throughout the build.
+            let (_, id) = ids
+                .entry((metadata.as_ptr() as usize, metadata.len()))
+                .or_insert_with(|| (Arc::clone(metadata), self.semantic_context(metadata)));
+            *id
+        }
+    }
+
+    pub(crate) fn semantic_context(&self, context: &str) -> Option<i64> {
+        self.replay
+            .as_ref()?
+            .semantic_context(context)
+            .ok()
+            .flatten()
+    }
+
     pub(crate) fn semantic_candidate(
         &self,
         path: &rift_core::ProjectPath,
-        source: FileDigest,
+        source: &FileKey,
+        context: i64,
     ) -> Option<Arc<[u8]>> {
         self.replay
             .as_ref()?
-            .semantic_candidate(path, source)
+            .semantic_candidate(path, source, context)
             .ok()
             .flatten()
     }
@@ -269,19 +292,19 @@ impl WorkspaceContentCache {
 
     pub(crate) fn restore(
         &self,
-        digest: FileDigest,
-        source: &str,
+        identity: &FileKey,
+        source: (&str, FileKey),
         context: (SyntaxLimits, u8),
         provider: &dyn SyntaxProvider,
     ) -> Option<Arc<SyntaxFacts>> {
         self.content()
             .filter(|_| is_registered_provider(provider))?
-            .restore(digest, source, context, provider)
+            .restore(identity, source, context, provider)
     }
 
     pub(crate) fn remember(
         &self,
-        digest: FileDigest,
+        identity: &FileKey,
         context: (SyntaxLimits, u8),
         provider: &dyn SyntaxProvider,
         facts: &Arc<SyntaxFacts>,
@@ -291,20 +314,20 @@ impl WorkspaceContentCache {
         if let Some(repository) = self.content()
             && is_registered_provider(provider)
         {
-            repository.remember(digest, context, provider, facts, entries_max, reused);
+            repository.remember(identity, context, provider, facts, entries_max, reused);
         }
     }
 
     pub(crate) fn get(
         &self,
-        digest: FileDigest,
+        identity: &FileKey,
         context: (SyntaxLimits, u8),
         provider: &dyn SyntaxProvider,
     ) -> (Option<Arc<String>>, Option<Arc<SyntaxFacts>>) {
         if !is_registered_provider(provider) {
             return (None, None);
         }
-        let key = content_key(digest, context, provider);
+        let key = content_key(identity, context, provider);
         let state = self
             .state
             .read()
@@ -316,7 +339,7 @@ impl WorkspaceContentCache {
 
     pub(crate) fn insert(
         &self,
-        digest: FileDigest,
+        identity: &FileKey,
         context: (SyntaxLimits, u8),
         provider: &dyn SyntaxProvider,
         source: &Arc<String>,
@@ -326,7 +349,7 @@ impl WorkspaceContentCache {
         if entries_max == 0 || !is_registered_provider(provider) {
             return (Arc::clone(source), Arc::clone(syntax));
         }
-        let key = content_key(digest, context, provider);
+        let key = content_key(identity, context, provider);
         let mut state = self
             .state
             .write()
@@ -398,12 +421,12 @@ impl WorkspaceContentCache {
 }
 
 fn content_key(
-    digest: FileDigest,
+    identity: &FileKey,
     (limits, path_mode): (SyntaxLimits, u8),
     provider: &dyn SyntaxProvider,
 ) -> ContentKey {
     ContentKey {
-        digest,
+        identity: identity.clone(),
         language_identity: std::ptr::from_ref(provider.language()).cast::<()>() as usize,
         path_mode,
         source_bytes_max: limits.source_bytes_max(),
@@ -422,7 +445,73 @@ fn is_registered_provider(provider: &dyn SyntaxProvider) -> bool {
 mod tests {
     use super::*;
     use rift_core::ProjectPath;
+    use rift_protocol::file_identity::GitBlobId;
+
+    fn identity(id: u8, length: usize) -> FileKey {
+        FileKey::captured(
+            Path::new("lib.rs"),
+            FileIdentity::Blob {
+                id: GitBlobId::from_bytes([id; 20]),
+                length: u64::try_from(length).expect("source length"),
+            },
+        )
+    }
     use rift_syntax::{RustSyntaxProvider, SyntaxSource};
+
+    #[test]
+    fn stat_cache_keys_distinguish_paths_and_replacement_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let first = directory.path().join("first.rs");
+        let alias = directory.path().join("alias.rs");
+        let replacement = directory.path().join("replacement.rs");
+        let text = "pub fn beacon() {}\n";
+        std::fs::write(&first, text)?;
+        std::fs::hard_link(&first, &alias)?;
+        let capture = |path: &Path| -> Result<_, std::io::Error> {
+            Ok(FileKey::captured(
+                path,
+                FileIdentity::Stat(rift_protocol::file_identity::FileStat::of(
+                    &std::fs::metadata(path)?,
+                )),
+            ))
+        };
+        let first_key = capture(&first)?;
+        let alias_key = capture(&alias)?;
+        std::fs::write(&replacement, text)?;
+        std::fs::rename(&replacement, &first)?;
+        let replacement_key = capture(&first)?;
+        let provider = registry::provider_for_extension("rs").ok_or("Rust provider")?;
+        let path = ProjectPath::new("first.rs")?;
+        let limits = SyntaxLimits::default();
+        let syntax = provider
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: Some(&FileKey::released(
+                        "fixture-record".into(),
+                        "7".into(),
+                        "source".into(),
+                    )),
+                },
+                limits,
+            )?
+            .into_facts();
+        let cache = WorkspaceContentCache::default();
+        let sources = [first_key, alias_key, replacement_key].map(|key| {
+            let source = Arc::new(text.to_owned());
+            let (retained, _) = cache.insert(&key, (limits, 0), provider, &source, &syntax, 8);
+            assert!(Arc::ptr_eq(&retained, &source));
+            (key, source)
+        });
+        assert_eq!(cache.entry_count(), 3);
+        for (key, source) in sources {
+            let (retained, _) = cache.get(&key, (limits, 0), provider);
+            assert!(Arc::ptr_eq(&retained.expect("captured source"), &source));
+        }
+        Ok(())
+    }
 
     #[test]
     fn linked_worktree_restores_facts_after_the_first_cache_is_dropped()
@@ -447,37 +536,65 @@ mod tests {
         let provider = registry::provider_for_extension("rs").ok_or("Rust provider")?;
         let path = ProjectPath::new("lib.rs")?;
         let limits = SyntaxLimits::default();
-        let digest = FileDigest::of(source.as_bytes());
+        let digest = identity(7, source.len());
         let facts = provider
             .analyze(
                 SyntaxSource {
                     path: &path,
                     text: source,
-                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                    identity: Some(&FileKey::released(
+                        "fixture-record".into(),
+                        "7".into(),
+                        "source".into(),
+                    )),
                 },
                 limits,
             )?
             .into_facts();
         let cache = WorkspaceContentCache::default().for_workspace(&main)?;
-        cache.remember(digest, (limits, 0), provider, &facts, 2, false);
+        cache.remember(&digest, (limits, 0), provider, &facts, 2, false);
         cache.flush_repository()?;
         drop(cache);
 
         let cache = WorkspaceContentCache::default().for_workspace(&linked)?;
         let restored = cache
-            .restore(digest, source, (limits, 0), provider)
+            .restore(
+                &digest,
+                (
+                    source,
+                    FileKey::released("fixture-record".into(), "7".into(), "source".into()),
+                ),
+                (limits, 0),
+                provider,
+            )
             .ok_or("saved syntax")?;
         assert_eq!(restored.as_ref(), facts.as_ref());
         assert!(!Arc::ptr_eq(&restored, &facts));
         assert!(
             cache
-                .restore(digest, source, (limits, 1), provider)
+                .restore(
+                    &digest,
+                    (
+                        source,
+                        FileKey::released("fixture-record".into(), "7".into(), "source".into())
+                    ),
+                    (limits, 1),
+                    provider
+                )
                 .is_none()
         );
-        let moved = FileDigest::from_bytes([9; 32]);
+        let moved = identity(9, source.len());
         assert!(
             cache
-                .restore(moved, source, (limits, 0), provider)
+                .restore(
+                    &moved,
+                    (
+                        source,
+                        FileKey::released("fixture-record".into(), "7".into(), "source".into())
+                    ),
+                    (limits, 0),
+                    provider
+                )
                 .is_none(),
             "the same bytes under another identity key are parsed again"
         );
@@ -502,16 +619,20 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: &source,
-                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                    identity: Some(&FileKey::released(
+                        "fixture-record".into(),
+                        "7".into(),
+                        "source".into(),
+                    )),
                 },
                 SyntaxLimits::default(),
             )
             .expect("source parses")
             .into_facts();
-        let digest = FileDigest::of(source.as_bytes());
+        let digest = identity(7, source.len());
         let cache = WorkspaceContentCache::default();
         cache.insert(
-            digest,
+            &digest,
             (SyntaxLimits::default(), 0),
             registered,
             &source,
@@ -520,11 +641,11 @@ mod tests {
         );
 
         let (custom_source, custom_syntax) =
-            cache.get(digest, (SyntaxLimits::default(), 0), &custom);
+            cache.get(&digest, (SyntaxLimits::default(), 0), &custom);
         assert!(custom_source.is_none());
         assert!(custom_syntax.is_none());
         let (registered_source, registered_syntax) =
-            cache.get(digest, (SyntaxLimits::default(), 0), registered);
+            cache.get(&digest, (SyntaxLimits::default(), 0), registered);
         assert!(registered_source.is_some());
         assert!(registered_syntax.is_some());
         assert_eq!(cache.entry_count(), 1);
@@ -545,28 +666,32 @@ mod tests {
                     SyntaxSource {
                         path: &path,
                         text: &source,
-                        identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                        identity: Some(&FileKey::released(
+                            "fixture-record".into(),
+                            "7".into(),
+                            "source".into(),
+                        )),
                     },
                     limits,
                 )
                 .expect("source parses")
                 .into_facts();
-            let digest = FileDigest::of(source.as_bytes());
-            cache.insert(digest, (limits, 0), provider, &source, &syntax, 128);
+            let digest = identity(u8::try_from(index).expect("fixture id"), source.len());
+            cache.insert(&digest, (limits, 0), provider, &source, &syntax, 128);
             live.push((digest, source, syntax));
         }
         assert_eq!(cache.entry_count(), 128);
 
         let (digest, source, syntax) = live.last().expect("last live source");
         let (shared_source, shared_syntax) =
-            cache.insert(*digest, (limits, 0), provider, source, syntax, 8);
+            cache.insert(digest, (limits, 0), provider, source, syntax, 8);
 
         assert_eq!(cache.entry_count(), 8);
         assert!(Arc::ptr_eq(source, &shared_source));
         assert!(Arc::ptr_eq(syntax, &shared_syntax));
         assert_eq!(shared_source.as_str(), "pub fn beacon_127() {}\n");
         assert_eq!(shared_syntax.symbols()[0].name, "beacon_127");
-        let (reused_source, reused_syntax) = cache.get(*digest, (limits, 0), provider);
+        let (reused_source, reused_syntax) = cache.get(digest, (limits, 0), provider);
         assert!(Arc::ptr_eq(
             &reused_source.expect("cached source remains live"),
             source
@@ -595,14 +720,18 @@ mod tests {
                     SyntaxSource {
                         path: &path,
                         text: &source,
-                        identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                        identity: Some(&FileKey::released(
+                            "fixture-record".into(),
+                            "7".into(),
+                            "source".into(),
+                        )),
                     },
                     limits,
                 )
                 .expect("source parses")
                 .into_facts();
             cache.insert(
-                FileDigest::of(source.as_bytes()),
+                &identity(u8::try_from(index).expect("fixture id"), source.len()),
                 (limits, 0),
                 provider,
                 &source,

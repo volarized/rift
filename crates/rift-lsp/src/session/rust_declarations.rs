@@ -5,7 +5,7 @@ use lsp_types::{
     PartialResultParams, SemanticTokensParams, SemanticTokensResult, TextDocumentIdentifier,
     WorkDoneProgressParams,
 };
-use rift_core::{FileDigest, ProjectPath};
+use rift_core::ProjectPath;
 use rift_error::RiftError;
 
 use super::EngineSession;
@@ -15,7 +15,7 @@ impl EngineSession {
     /// Requests local declaration observations for the exact open Rust source.
     ///
     /// Returns no evidence when full tokens or the required legend are unavailable,
-    /// the opened text is different, or the answer does not describe one valid
+    /// the requested document version is no longer open, or the answer does not describe one valid
     /// non-overlapping token stream. The caller establishes readiness before
     /// consuming observations, as with other engine requests.
     ///
@@ -27,13 +27,14 @@ impl EngineSession {
     pub async fn rust_declarations(
         &mut self,
         path: &ProjectPath,
+        version: i32,
         source: &str,
     ) -> Result<Option<RustDeclarationTokens>, RiftError> {
         let uri = self.document_uri(path)?;
-        let Some(&Some(digest)) = self.open_documents.get(&uri) else {
+        let Some(&opened_version) = self.open_documents.get(&uri) else {
             return Ok(None);
         };
-        if digest != FileDigest::of(source.as_bytes()) {
+        if opened_version != version {
             return Ok(None);
         }
         let Some(legend) = self.capabilities.semantic_tokens.clone() else {
@@ -55,7 +56,7 @@ impl EngineSession {
         };
         let converted = legend.convert(
             path.clone(),
-            digest,
+            version,
             source,
             self.capabilities.position_encoding,
             &tokens.data,

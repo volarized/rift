@@ -108,9 +108,9 @@ impl WorkspaceSymbolView {
         }
         for (path, file) in &sources.text_files {
             let conflict = self.text_files.get(path).is_some_and(|held| {
-                held.digest() != file.digest() || held.executable() != file.executable()
+                held.file_key() != file.file_key() || held.executable() != file.executable()
             }) || self.files.get(path).is_some_and(|held| {
-                held.digest() != file.digest() || held.executable() != file.executable()
+                held.file_key() != file.file_key() || held.executable() != file.executable()
             });
             if conflict {
                 return errors::analysis::package_input_identity_invalid().fail();
@@ -212,7 +212,7 @@ impl WorkspaceSymbolView {
         let source = rift_syntax::SyntaxSource {
             path,
             text: file.source(),
-            identity: Some(file.digest()),
+            identity: Some(file.file_key()),
         };
         let mut syntax = super::analyze_source(source, &absolute, provider, self.limits.syntax())?;
         if let Some(context) = self.frameworks.get(path) {

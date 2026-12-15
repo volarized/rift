@@ -1412,15 +1412,13 @@ fn names_one_server(asked: &ServerLock, lock: &ServerLock) -> bool {
     asked.pid == lock.pid && asked.token == lock.token
 }
 
-/// The refusal for a serving process whose build or served tools differ
+/// The refusal for a serving process whose build differs
 /// and that this process does not replace.
 fn identity_refusal(expected: &ProductIdentity, lock: &ServerLock) -> RiftError {
     errors::mcp::server_identity_mismatch()
         .pid(lock.pid)
         .server_version(&lock.identity.version)
-        .server_schema_digest(&lock.identity.schema_digest)
         .version(&expected.version)
-        .schema_digest(&expected.schema_digest)
         .error()
 }
 
@@ -1844,20 +1842,15 @@ mod tests {
     /// One build of 0.0.11, and another build of the same version.
     const BUILD_A: &str = "0.0.11+b006b8433ba06679f06a3c7f0743d65634d32c34";
     const BUILD_B: &str = "0.0.11+71ea9ed284538bd4b5429df592afd7424e2bad13";
-    const SCHEMA_DIGEST_A: &str =
-        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-    const SCHEMA_DIGEST_B: &str =
-        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
-    fn identity(version: &str, schema_digest: &str) -> ProductIdentity {
+    fn identity(version: &str) -> ProductIdentity {
         ProductIdentity {
             version: version.to_owned(),
-            schema_digest: schema_digest.to_owned(),
         }
     }
 
     fn test_identity() -> ProductIdentity {
-        identity(BUILD_A, SCHEMA_DIGEST_A)
+        identity(BUILD_A)
     }
 
     /// Connects to the server that serves the `local` scope of `root`.
@@ -1886,7 +1879,7 @@ mod tests {
             port,
             token: "a".repeat(SERVER_TOKEN_LENGTH),
             pid: 4_242,
-            identity: identity(BUILD_A, SCHEMA_DIGEST_A),
+            identity: identity(BUILD_A),
             server: rift_protocol::configuration::ServerConfiguration::default(),
             root: None,
             namespace: None,
@@ -2019,26 +2012,19 @@ mod tests {
     #[test]
     fn an_equal_identity_is_adopted() {
         assert_eq!(
-            ServerStanding::of(
-                &identity(BUILD_A, SCHEMA_DIGEST_A),
-                &identity(BUILD_A, SCHEMA_DIGEST_A)
-            ),
+            ServerStanding::of(&identity(BUILD_A), &identity(BUILD_A)),
             ServerStanding::Adopt
         );
     }
 
     #[test]
     fn an_older_version_is_replaced() {
-        let ours = identity(BUILD_A, SCHEMA_DIGEST_A);
+        let ours = identity(BUILD_A);
         for theirs in [
-            identity("0.0.10", SCHEMA_DIGEST_A),
-            identity(
-                "0.0.10+b006b8433ba06679f06a3c7f0743d65634d32c34",
-                SCHEMA_DIGEST_A,
-            ),
+            identity("0.0.10"),
+            identity("0.0.10+b006b8433ba06679f06a3c7f0743d65634d32c34"),
             identity(
                 "0.0.10+71ea9ed284538bd4b5429df592afd7424e2bad13.dirty.78008464.1790239195123456789",
-                SCHEMA_DIGEST_B,
             ),
         ] {
             assert_eq!(
@@ -2050,18 +2036,16 @@ mod tests {
     }
 
     /// Two builds of one version stand level whatever their commits, dirty
-    /// stamps, or tool schemas, so neither replaces the other.
+    /// stamps, so neither replaces the other.
     #[test]
     fn another_build_of_this_version_is_refused() {
-        let ours = identity(BUILD_A, SCHEMA_DIGEST_A);
+        let ours = identity(BUILD_A);
         for theirs in [
-            identity(BUILD_B, SCHEMA_DIGEST_A),
-            identity("0.0.11", SCHEMA_DIGEST_A),
+            identity(BUILD_B),
+            identity("0.0.11"),
             identity(
                 "0.0.11+b006b8433ba06679f06a3c7f0743d65634d32c34.dirty.78008464.1790239195123456789",
-                SCHEMA_DIGEST_A,
             ),
-            identity(BUILD_A, SCHEMA_DIGEST_B),
         ] {
             assert_eq!(
                 ServerStanding::of(&ours, &theirs),
@@ -2073,15 +2057,12 @@ mod tests {
 
     #[test]
     fn a_newer_version_and_an_unordered_one_are_refused() {
-        let ours = identity(BUILD_A, SCHEMA_DIGEST_A);
+        let ours = identity(BUILD_A);
         for theirs in [
-            identity("0.0.12", SCHEMA_DIGEST_A),
-            identity(
-                "0.1.0+71ea9ed284538bd4b5429df592afd7424e2bad13",
-                SCHEMA_DIGEST_A,
-            ),
-            identity("1.0.0", SCHEMA_DIGEST_A),
-            identity("v0.0.12", SCHEMA_DIGEST_A),
+            identity("0.0.12"),
+            identity("0.1.0+71ea9ed284538bd4b5429df592afd7424e2bad13"),
+            identity("1.0.0"),
+            identity("v0.0.12"),
         ] {
             assert_eq!(
                 ServerStanding::of(&ours, &theirs),
@@ -2093,19 +2074,12 @@ mod tests {
 
     #[test]
     fn the_identity_refusal_names_both_identities_and_the_operator_step() {
-        let expected = identity(BUILD_B, SCHEMA_DIGEST_B);
+        let expected = identity(BUILD_B);
         let refusal = identity_refusal(&expected, &recorded_lock(12_345))
             .mcp()
             .tool_error(wire::ErrorPhase::Read);
         assert_operator_refusal(&refusal);
-        for named in [
-            BUILD_A,
-            BUILD_B,
-            SCHEMA_DIGEST_A,
-            SCHEMA_DIGEST_B,
-            "pid 4242",
-            "rift server stop",
-        ] {
+        for named in [BUILD_A, BUILD_B, "pid 4242", "rift server stop"] {
             assert!(refusal.message.contains(named), "{}", refusal.message);
         }
     }
@@ -2151,7 +2125,7 @@ mod tests {
     async fn a_replacement_asks_one_server_once_and_refuses_the_next() -> TestResult {
         let (port, accepted, served) =
             stop_counting_server(&"a".repeat(SERVER_TOKEN_LENGTH)).await?;
-        let newer = identity("0.0.12", SCHEMA_DIGEST_A);
+        let newer = identity("0.0.12");
         let mut lock = recorded_lock(port);
         let mut replacement = Replacement::default();
         replacement.replace(&lock, &newer).await?;
@@ -2189,7 +2163,7 @@ mod tests {
             stop_counting_server(&"b".repeat(SERVER_TOKEN_LENGTH)).await?;
         let mut replacement = Replacement::default();
         let refusal = replacement
-            .replace(&recorded_lock(port), &identity("0.0.12", SCHEMA_DIGEST_A))
+            .replace(&recorded_lock(port), &identity("0.0.12"))
             .await
             .expect_err("a server that refused the stop keeps serving")
             .mcp()
@@ -2239,7 +2213,7 @@ mod tests {
         let (port, reset, served) = stop_resetting_server().await?;
         let mut replacement = Replacement::default();
         replacement
-            .replace(&recorded_lock(port), &identity("0.0.12", SCHEMA_DIGEST_A))
+            .replace(&recorded_lock(port), &identity("0.0.12"))
             .await?;
         assert!(replacement.is_asked());
         assert_eq!(reset.load(AtomicOrdering::SeqCst), 1);
@@ -2260,11 +2234,8 @@ mod tests {
 
         let started = tokio::time::Instant::now();
         let root = directory.path().to_path_buf();
-        let connect = tokio::spawn(async move {
-            connect_upstream(&root, &identity("0.0.12", SCHEMA_DIGEST_A))
-                .await
-                .err()
-        });
+        let connect =
+            tokio::spawn(async move { connect_upstream(&root, &identity("0.0.12")).await.err() });
         // The stop request runs on the real clock, since a paused clock would end its
         // bound before the loopback answer arrives. The start window then runs paused.
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -2313,14 +2284,14 @@ mod tests {
         let guard = claim(directory.path())?;
         guard.publish(&recorded_lock(port))?;
 
-        let newer_proxy = identity("0.0.12", SCHEMA_DIGEST_A);
+        let newer_proxy = identity("0.0.12");
         let mut replacement = Replacement::default();
         let adopted = adopt_serving(directory.path(), &newer_proxy, &mut replacement).await?;
         assert!(adopted.is_none(), "a replaced server is never adopted");
         assert!(replacement.is_asked());
         assert_eq!(accepted.load(AtomicOrdering::SeqCst), 1);
 
-        let older_proxy = identity("0.0.10", SCHEMA_DIGEST_A);
+        let older_proxy = identity("0.0.10");
         let refusal = adopt_serving(directory.path(), &older_proxy, &mut Replacement::default())
             .await
             .expect_err("a newer server must be refused")
@@ -2848,7 +2819,7 @@ mod tests {
         let adopted = super::adopt_presence(
             directory.path(),
             ServerPresence::Starting,
-            &identity("999.0.0", SCHEMA_DIGEST_A),
+            &identity("999.0.0"),
             &mut replacement,
         )
         .await?;

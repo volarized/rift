@@ -116,7 +116,7 @@ struct SourceInput<'a> {
     key: &'a str,
     unit: String,
     filename: &'a str,
-    identity: &'a [u8; 32],
+    identity: &'a rift_core::FileKey,
     text: &'a str,
 }
 
@@ -126,7 +126,7 @@ impl<'a> From<&'a CollectionSource> for SourceInput<'a> {
             key: source.unit().key().as_str(),
             unit: source.unit().to_string(),
             filename: source.filename(),
-            identity: source.identity().as_bytes(),
+            identity: source.identity(),
             text: source.text(),
         }
     }
@@ -291,10 +291,13 @@ mod tests {
         let unit = SourceUnitId::parse(&format!("rift://source?namespace=local&path={filename}"))
             .expect("unit");
         CollectionSource::new(
-            rift_core::FileIdentity::Blob {
-                id: rift_core::GitBlobId::from_bytes([0; 20]),
-                length: 0,
-            },
+            rift_core::FileKey::captured(
+                std::path::Path::new("fixture"),
+                rift_core::FileIdentity::Blob {
+                    id: rift_core::GitBlobId::from_bytes([0; 20]),
+                    length: 0,
+                },
+            ),
             unit,
             None,
             None,

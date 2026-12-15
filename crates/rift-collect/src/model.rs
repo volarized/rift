@@ -5,8 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use rift_core::{
-    DeclarationBinding, FileDigest, FileIdentity, ProviderId, ReleaseOrigin, Revision, SourceRange,
-    SourceUnitId,
+    DeclarationBinding, FileKey, ProviderId, ReleaseOrigin, Revision, SourceRange, SourceUnitId,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -26,7 +25,7 @@ pub enum CollectionError {
 #[derive(Clone, Debug)]
 pub struct Producer {
     id: ProviderId,
-    revision: FileDigest,
+    revision: u64,
     context: Vec<u8>,
 }
 
@@ -36,7 +35,7 @@ impl Producer {
     /// The context covers configuration, engines, dependencies and other inputs outside the
     /// inventory. The revision covers collector code and any normalization outside this crate.
     #[must_use]
-    pub const fn new(id: ProviderId, revision: FileDigest, context: Vec<u8>) -> Self {
+    pub const fn new(id: ProviderId, revision: u64, context: Vec<u8>) -> Self {
         Self {
             id,
             revision,
@@ -52,7 +51,7 @@ impl Producer {
 
     /// Exact collector implementation revision.
     #[must_use]
-    pub const fn revision(&self) -> FileDigest {
+    pub const fn revision(&self) -> u64 {
         self.revision
     }
 
@@ -145,7 +144,7 @@ pub struct SourceAnchor {
     /// Canonical Rift source-unit address.
     pub unit: String,
     /// Captured Git or stat identity supplied by the collection host.
-    pub identity: [u8; 32],
+    pub identity: FileKey,
     /// Exact range in the source read through the collection input.
     pub range: ByteRange,
 }
@@ -187,7 +186,7 @@ pub struct CollectionSource {
     origin: Option<ReleaseOrigin>,
     filename: String,
     text: Arc<str>,
-    identity: FileDigest,
+    identity: FileKey,
     binding_revision: u64,
 }
 
@@ -197,7 +196,7 @@ impl CollectionSource {
     /// # Errors
     /// Returns an input error for an invalid release coordinate, origin or filename.
     pub fn new(
-        identity: FileIdentity,
+        identity: FileKey,
         unit: SourceUnitId,
         release: Option<Revision>,
         origin: Option<ReleaseOrigin>,
@@ -228,14 +227,14 @@ impl CollectionSource {
             origin,
             filename,
             text,
-            identity: FileDigest::of_identity(identity),
+            identity,
             binding_revision,
         })
     }
 
     pub(crate) fn state(&self) -> SourceState {
         SourceState {
-            identity: *self.identity.as_bytes(),
+            identity: self.identity.clone(),
             filename: self.filename.clone(),
             release: self.release.clone(),
             origin: self.origin.clone(),
@@ -293,7 +292,7 @@ impl CollectionSource {
 
     /// Captured Git or stat identity used for collection reuse.
     #[must_use]
-    pub const fn identity(&self) -> &FileDigest {
+    pub const fn identity(&self) -> &FileKey {
         &self.identity
     }
 }
@@ -339,7 +338,7 @@ pub type SourceDependencies = BTreeMap<String, Option<SourceState>>;
 /// File identity and selectors governing reuse of a supporting source.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SourceState {
-    identity: [u8; 32],
+    identity: FileKey,
     filename: String,
     release: Option<Revision>,
     origin: Option<ReleaseOrigin>,
@@ -437,7 +436,7 @@ impl<'a> CollectionInput<'a> {
                             "target source is outside the inventory".into(),
                         )
                     })?;
-                    if anchor.identity != *source.identity().as_bytes() {
+                    if anchor.identity != *source.identity() {
                         return Err(CollectionError::Observation(
                             "target file identity does not match admitted source".into(),
                         ));

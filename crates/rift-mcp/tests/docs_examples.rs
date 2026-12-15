@@ -798,7 +798,7 @@ fn check_generated_capture(artifact: &Path, generated: &str) -> TestResult {
 fn tree_revision_normalization_preserves_content() {
     let capture = |first: &str, second: &str| {
         let mut value = json!({
-            "map": {"revision": first, "configuration_revision": "0123abcd"},
+            "map": {"revision": first},
             "queries": [
                 {"revision": format!("rift://revision/tree/{first}"), "source": "pub fn example() {}"},
                 {"arguments": {"revision": format!("rift://revision/tree/{second}")},

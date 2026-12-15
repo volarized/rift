@@ -2759,19 +2759,21 @@ impl GraphFixture {
 }
 
 #[test]
-fn artifact_name_bytes_and_public_name_characters_keep_distinct_bounds() {
+fn full_artifact_names_keep_their_public_character_classification() {
     let fixture = GraphFixture::new();
     for (name, public) in [
         ("n".repeat(4096), true),
         ("n".repeat(4097), false),
         ("é".repeat(4096), true),
         ("n".repeat(8192), false),
+        ("n".repeat(8193), false),
+        ("é".repeat(4097), false),
     ] {
         assert!(rift_core::is_portable_name(&name));
         let mut semantics = GraphFixture::graph_with_contributions(vec![
             fixture
                 .named_contribution(&name, Vec::new(), true)
-                .expect("provider name within byte bound"),
+                .expect("complete provider name"),
             fixture.contribution("finish", Vec::new()),
         ]);
         let publication = fixture
@@ -2800,10 +2802,6 @@ fn artifact_name_bytes_and_public_name_characters_keep_distinct_bounds() {
             .expect("publication records");
         let value = serde_json::from_str(&artifact).expect("artifact");
         assert!(validator.is_valid(&value));
-    }
-    for name in ["n".repeat(8193), "é".repeat(4097)] {
-        assert!(!rift_core::is_portable_name(&name));
-        assert!(fixture.named_contribution(&name, Vec::new(), true).is_err());
     }
 }
 

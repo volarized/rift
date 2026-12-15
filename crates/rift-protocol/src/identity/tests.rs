@@ -73,34 +73,6 @@ fn source_unit_refusals_name_the_physical_address() {
 }
 
 #[test]
-fn test_source_digest_requires_full_lowercase_sha256() {
-    let digest = super::SourceDigest::parse(&"a".repeat(64)).expect("full digest");
-    assert_eq!(digest.as_str(), "a".repeat(64));
-    assert_eq!(
-        serde_json::from_str::<super::SourceDigest>(
-            &serde_json::to_string(&digest).expect("serialize")
-        )
-        .expect("deserialize"),
-        digest
-    );
-    for value in [
-        "",
-        "12345678",
-        &"a".repeat(63),
-        &"a".repeat(65),
-        &"A".repeat(64),
-        &"g".repeat(64),
-    ] {
-        let error = super::SourceDigest::parse(value).expect_err("invalid digest");
-        assert_eq!(error.slug(), rift_error::errors::core::digest_invalid::SLUG);
-        assert!(serde_json::from_value::<super::SourceDigest>(serde_json::json!(value)).is_err());
-    }
-    let schema = schemars::schema_for!(super::SourceDigest);
-    assert_eq!(schema.get("minLength"), Some(&serde_json::json!(64)));
-    assert_eq!(schema.get("maxLength"), Some(&serde_json::json!(64)));
-}
-
-#[test]
 fn test_typed_symbol_fqdn_conversion_preserves_wire_and_rejects_incomplete_owners() {
     let identity =
         SymbolFqdn::parse("rift://symbol/local/~/rust/app#parse").expect("logical identity");

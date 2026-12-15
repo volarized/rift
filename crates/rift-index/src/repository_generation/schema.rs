@@ -5,7 +5,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 const LAYOUT: &[&str] = &[
     "CREATE TABLE repo_generations(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        scope BLOB NOT NULL,
+        scope TEXT NOT NULL,
         parent INTEGER REFERENCES repo_generations,
         revision TEXT NOT NULL,
         git_commit TEXT,
@@ -13,26 +13,30 @@ const LAYOUT: &[&str] = &[
     )",
     "CREATE INDEX repo_generation_parent ON repo_generations(parent)",
     "CREATE TABLE repo_views(
-        scope BLOB NOT NULL, registration BLOB NOT NULL,
+        scope TEXT NOT NULL, registration BLOB NOT NULL,
         generation INTEGER NOT NULL REFERENCES repo_generations,
         PRIMARY KEY(scope,registration)
     ) WITHOUT ROWID",
     "CREATE TABLE repo_commits(
-        scope BLOB NOT NULL, oid TEXT NOT NULL, generation INTEGER NOT NULL REFERENCES repo_generations,
+        scope TEXT NOT NULL, oid TEXT NOT NULL, generation INTEGER NOT NULL REFERENCES repo_generations,
         position INTEGER NOT NULL,
         PRIMARY KEY(scope,oid)
     ) WITHOUT ROWID",
     "CREATE INDEX repo_commits_generation ON repo_commits(generation)",
     "CREATE TABLE repo_payloads(
-        digest BLOB PRIMARY KEY, bytes BLOB NOT NULL
+        source_key TEXT PRIMARY KEY, bytes BLOB NOT NULL
     ) WITHOUT ROWID",
+    "CREATE TABLE repo_semantic_contexts(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, material TEXT NOT NULL UNIQUE
+    )",
     "CREATE TABLE repo_semantic(
-        id INTEGER PRIMARY KEY, bytes BLOB NOT NULL
+        id INTEGER PRIMARY KEY, context INTEGER NOT NULL REFERENCES repo_semantic_contexts,
+        bytes BLOB NOT NULL
     )",
     "CREATE TABLE repo_paths(
         generation INTEGER NOT NULL REFERENCES repo_generations ON DELETE CASCADE,
         path TEXT NOT NULL,
-        source BLOB REFERENCES repo_payloads, executable INTEGER NOT NULL,
+        source TEXT REFERENCES repo_payloads, executable INTEGER NOT NULL,
         lexical INTEGER, semantic INTEGER REFERENCES repo_semantic,
         PRIMARY KEY(generation,path),
         CHECK (source IS NOT NULL OR (executable=0 AND lexical IS NULL AND semantic IS NULL))
@@ -40,7 +44,7 @@ const LAYOUT: &[&str] = &[
     "CREATE INDEX repo_paths_path ON repo_paths(path,generation)",
     "CREATE TABLE repo_lexical_contexts(
         generation INTEGER NOT NULL, path TEXT NOT NULL,
-        context BLOB NOT NULL CHECK(length(context)=32),
+        context TEXT NOT NULL,
         PRIMARY KEY(generation,path),
         FOREIGN KEY(generation,path) REFERENCES repo_paths(generation,path)
             ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
@@ -48,8 +52,8 @@ const LAYOUT: &[&str] = &[
     "CREATE INDEX repo_paths_semantic_source ON repo_paths(path,source,generation DESC)
         WHERE semantic IS NOT NULL",
     "CREATE TABLE repo_scopes(
-        scope BLOB PRIMARY KEY, analyzer TEXT NOT NULL
-    ) WITHOUT ROWID",
+        id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL UNIQUE, analyzer TEXT
+    )",
 ];
 
 /// Creates the repository index layout. A store whose layout objects differ from it has
@@ -85,8 +89,8 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
 }
 
 /// Deletes the checkout views, retained commits and generations of every scope `analyzer`
-/// did not register, with the other revisions' registrations. Generations whose scope no
-/// revision registered go with them.
+/// did not register. Scope coordinates retain their lock IDs after their active analyzer
+/// registration is cleared; generations without a current registration are removed.
 pub(crate) fn retire(tx: &Transaction<'_>, analyzer: &str) -> rusqlite::Result<()> {
     for table in ["repo_views", "repo_commits", "repo_generations"] {
         tx.execute(
@@ -97,7 +101,10 @@ pub(crate) fn retire(tx: &Transaction<'_>, analyzer: &str) -> rusqlite::Result<(
             [analyzer],
         )?;
     }
-    tx.execute("DELETE FROM repo_scopes WHERE analyzer!=?1", [analyzer])?;
+    tx.execute(
+        "UPDATE repo_scopes SET analyzer=NULL WHERE analyzer!=?1",
+        [analyzer],
+    )?;
     Ok(())
 }
 
@@ -105,12 +112,13 @@ pub(crate) fn retire(tx: &Transaction<'_>, analyzer: &str) -> rusqlite::Result<(
 /// references.
 pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
-        "DELETE FROM repo_payloads WHERE digest NOT IN (
+        "DELETE FROM repo_payloads WHERE source_key NOT IN (
             SELECT source FROM repo_paths WHERE source IS NOT NULL
         );
         DELETE FROM repo_semantic WHERE id NOT IN (
             SELECT semantic FROM repo_paths WHERE semantic IS NOT NULL
-        );",
+        );
+        DELETE FROM repo_semantic_contexts WHERE id NOT IN (SELECT context FROM repo_semantic);",
     )?;
     crate::repository_lexical::release_unreferenced(tx)
 }

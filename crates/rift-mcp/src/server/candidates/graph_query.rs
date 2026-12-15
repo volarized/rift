@@ -3,8 +3,6 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use sha2::{Digest as _, Sha256};
-
 use rift_error::{RiftError, errors};
 use rift_protocol::query::{
     QueryAnswer, QueryConfiguration, QueryParams, QueryReadResult, QueryResult,
@@ -107,7 +105,7 @@ impl RiftMcp {
         if params.revision.as_ref() == Some(&revision)
             && let Some(output) = self
                 .retained_query_page(
-                    key,
+                    key.clone(),
                     paging.clone(),
                     revision.clone(),
                     configuration,
@@ -149,7 +147,7 @@ impl RiftMcp {
 
     async fn retained_query_page(
         &self,
-        key: [u8; 32],
+        key: Vec<u8>,
         paging: (u64, u64, rift_protocol::query::QueryInclude),
         revision: rift_protocol::revision::Revision,
         configuration: QueryConfiguration,
@@ -666,7 +664,7 @@ impl AcquiredGraph {
         cancellation: &QueryCancellation,
         views: &std::sync::OnceLock<rift_server::LocalSymbolViews>,
         paging: (u64, u64, rift_protocol::query::QueryInclude),
-        key: [u8; 32],
+        key: Vec<u8>,
     ) -> Result<QueryOutput, RiftError> {
         let Self {
             limits,
@@ -773,7 +771,7 @@ fn local_graph(
 }
 
 struct QueryRetention<'answer> {
-    key: [u8; 32],
+    key: Vec<u8>,
     answer: &'answer QueryAnswer,
     configuration: &'answer QueryConfiguration,
     paging: (u64, u64, rift_protocol::query::QueryInclude),
@@ -798,7 +796,7 @@ impl QueryRetention<'_> {
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .min();
-        let input = input.with_query(self.key, bytes, expires);
+        let input = input.with_query(self.key.clone(), bytes, expires);
         let mut response = None;
         let limits = rift_server::RetainedViewLimits::from(self.configuration);
         views.capture_with(input, limits, |view| {
@@ -841,7 +839,7 @@ fn query_key(
     language: rift_protocol::query::QueryLanguage,
     revision: &rift_protocol::revision::Revision,
     epoch: u64,
-) -> Result<[u8; 32], RiftError> {
+) -> Result<Vec<u8>, RiftError> {
     let selected = query
         .retrieval_requests()
         .iter()
@@ -849,9 +847,8 @@ fn query_key(
         .collect::<Vec<_>>();
     // Publication movement invalidates dependency and configuration selections even
     // when a git commit remains the served revision.
-    let bytes = serde_json::to_vec(&(query.normalized_text(), language, revision, epoch, selected))
-        .map_err(encoding_failure)?;
-    Ok(Sha256::digest(bytes).into())
+    serde_json::to_vec(&(query.normalized_text(), language, revision, epoch, selected))
+        .map_err(encoding_failure)
 }
 
 fn evaluate_acquired_query(
@@ -1028,7 +1025,7 @@ mod tests {
         }));
         let answer = QueryAnswer::Graph { triples };
         let view = CapturedView {
-            id: rift_protocol::symbol_read::CapturedViewId::parse(&"a".repeat(64))?,
+            id: rift_protocol::symbol_read::CapturedViewId::parse("provider.first")?,
             expires_at: "2099-01-01T00:00:00Z".to_owned(),
         };
         for included in [false, true] {

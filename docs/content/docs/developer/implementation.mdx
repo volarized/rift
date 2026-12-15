@@ -395,19 +395,12 @@ mode. A clean tracked file therefore keys the same in every worktree. The build 
 timestamp from a temporary file on the workspace filesystem before it reads any file, and
 records whether each file's stat precedes it.
 
-A file with no blob identity whose stat does not precede that timestamp has no record that
-names its bytes, so the build keys it by a digest of the content it read. This keeps the key of
-an unchanged file the same across restarts where no stat is ever proven.
+A file without a proven clean Git index entry keeps its captured path and stat record as its
+identity. A capture compares that identity with the publication's record before reading a path
+again. Unproven or changed metadata requires a fresh capture; content is not hashed or compared
+to establish identity. The before and after stat records must agree for the captured bytes to
+be admitted. A file without an admitted identity cannot reuse stored syntax facts.
 
-A capture stats each file and compares the stat with the publication's record. An unchanged
-stat proves the bytes unchanged only when both recorded change times precede the boundary that
-validated them. Any other file is read and compared byte for byte with the bytes the
-publication holds; equal bytes keep the record, and the capture remembers the stat for the next
-one.
-
-For a visible file the publication holds no record for, a capture uses the stat on a filesystem
-with a verified status change time. Otherwise the capture keys the file by its bytes. Where
-the capture already read the file, it uses those bytes for the key.
 
 This follows [Git's racily-clean check](https://git-scm.com/docs/racy-git), with a status-change
 time check for rewrites that restore modification time. Reused entries retain their original
@@ -604,7 +597,7 @@ The [`rift://map`](/docs/mcp#resource-map) resource reads the published map.
 It carries the index revision and the effective language settings and counts from that publication.
 
 The process-owned content cache holds weak references to captured bytes and path-independent
-syntax facts. Its key includes the full content digest, language provider, and parse limits.
+syntax facts. Its key includes the file identity, language provider, and parse limits.
 Path-dependent declarations remain with their workspace placement. Dropping the last publication
 that owns content releases it, while live publications remain readable.
 
@@ -688,23 +681,23 @@ collector feature enables syntax parsers. Readers can validate stored metadata a
 identities without linking parsers or storage code.
 
 The index database stores the documentation metadata beside the lexical rows, one row per
-source: the source's facts, blocks, links, references, and unresolved spellings, under the digest
-of those bytes. A manifest row carries what describes the whole collection, and each exact
-reference also gets a reverse row filed under its source. Blocks retain byte ranges and digests.
+source: the source's facts, blocks, links, references, and unresolved spellings, under its captured
+file identity and extraction metadata. A manifest row carries what describes the whole collection, and each exact
+reference also gets a reverse row filed under its source. Blocks retain their owner, kind, and byte ranges as structural keys.
 Excerpts come from the captured source after pagination. The transaction that stamps a lexical
 write's tree revision writes its documentation metadata.
 
 The collector keeps parser facts for each selected source in memory. Incremental rebuilds reuse
-facts when source metadata, chunk mappings, extractor revision, and accepted attached symbols match.
-Link and declaration changes invalidate affected blocks. Unchanged notebook bytes reuse decoded
-cells. A restart rebuilds parser facts from source.
+facts when captured file identity, source metadata, extractor revision, and accepted attached symbols match.
+Link and declaration changes invalidate affected blocks. Unchanged source identities reuse decoded
+notebook cells. A restart rebuilds parser facts from source.
 
-A write compares each source's digest with the one its row carries and rewrites only the sources
+A write compares each source's input key with the one its row carries and rewrites only the sources
 that moved, removing a source's row and its reverse references together, so an edit to one
 documented file writes that file's row rather than the whole collection.
 
 The store records, beside each file's rows, the identity key of the bytes they were derived from, and
-its stamp names what else derived them: the analyzer manifest, the corpus shape, and the
+its stamp names what else derived them: the analyzer revision, the corpus shape, and the
 index-owned configuration. Every write compares before it writes. A rebuild that named the files it read
 deletes those paths' rows and inserts their new ones. A rebuild that read the whole workspace,
 startup included, compares every file it holds with the recorded keys and writes only the files
@@ -725,7 +718,7 @@ A write commits in transactions of at most
 `transaction_size` content bytes, one file's rows always in one transaction. Every transaction
 but the last stamps no tree, so a reader meets no publication rather than a mix of two, and only
 the last names the tree the write answers for. A server that stops during a write aborts one
-transaction: the ones already committed recorded their files' digests with their rows, so the next
+transaction: the ones already committed recorded their files' identity keys with their rows, so the next
 start's comparison writes only the files the stopped write did not reach.
 
 Between writes, the lane fills the trigram index behind regex search. Each batch indexes the
@@ -780,21 +773,21 @@ commit the close leaves in the log survives a process exit and can roll back aft
 as any commit since the last checkpoint can.
 
 A commit that refuses leaves the previous rows and stamp intact and records its cause in the
-server log. The next write compares its whole publication with the recorded digests.
+server log. The next write compares its whole publication with the recorded file identities.
 
 The index database's tables:
 
 - `lexical_documents` - one row per indexed document: a declaration, carrying its names,
   signature, and documentation, or an indexed file's text, the one copy of it the store keeps,
   split into chunks past the [`[search.text]`](/docs/developer/configuration#search) chunk
-  bound. The row carries an integer `id`, the document's identity, path, kind, and content digest
+  bound. The row carries an integer `id`, the document's structural identity, path, and kind
   beside the searchable fields, and a chunk row its `byte_offset` in the file, so a position in
   the chunk maps back to the file without chunking it again.
 - `lexical_files` - one row per file the published index holds, the files it left out
   included, carrying the identity key of the bytes that file's rows were derived from. A change
   writes a path's rows and its key in one transaction.
 - `lexical_index_state` - stamps the set with the tree revision that published it, the corpus
-  revision it was built under, and a digest of what besides the files' bytes derived the rows,
+  revision it was built under, and the analyzer revision and configuration that derived the rows,
   which a later write compares before it keeps any row. One read transaction reads that stamp and runs the query, so a commit landing
   between the two cannot slip another tree's rows into an answer. A store holding another tree
   returns no rows. The server logs the captured revision when its commit is pending. If a newer
@@ -1411,8 +1404,8 @@ owns literal inline templates and external templates inside that component's pac
 unrelated HTML file keeps ordinary HTML syntax. Dynamic or escaped templates, missing templates,
 and template sources outside the component package produce `framework_context_unresolved` warnings.
 
-Context applies after raw parsing. Raw cached facts keep their parser identity and source
-digest. Changed package or component evidence rebuilds framework
+Context applies after raw parsing. Raw cached facts keep their parser identity and captured source
+identity. Changed package or component evidence rebuilds framework
 facts over the current bytes. `SyntaxFacts` records `SyntaxOrigin::Provider` for raw facts and
 `SyntaxOrigin::Framework` for contextual facts. `SyntaxFactsParts` retains that origin through
 checked restoration. Package raw reuse accepts only provider origin, including raw embedded
@@ -1432,7 +1425,7 @@ Cython publishes Python and Cython declarations under the `cython` identity for
 The existing JSON provider retains its behavior.
 
 Stored facts validate each syntax element kind against the host grammar or its supported included
-grammars. Restoration retains the host identity, original source digest, embedded signature
+grammars. Restoration retains the host identity, original source identity, embedded signature
 identity, and configured parsing bounds.
 
 <VersionBadge version="v0.0.46" languages={["JavaScript", "TypeScript"]} />
@@ -1472,7 +1465,7 @@ folders never reach the global API.
 Global resolution retains one latest dependency context and its checked request bytes. The cache
 key compares the published dependency context, requested packages, and advertised entry bound.
 Repeated reads reuse the bounded context even when the global API accepts fewer entries.
-The client compares a full request digest and analyzer and corpus revisions before reusing its answer.
+The client compares the full request metadata and analyzer and corpus revisions before reusing its answer.
 
 The standard library pass runs `rustup --version`, `rustc --version`, `rustc --print sysroot`,
 and `node --version` through the server's bounded command runner, under
@@ -1535,16 +1528,14 @@ the maximum `members`. Extended headers are no members. Directories and links ar
 that changes the path, link target, or size of later members refuses the archive.
 
 The last regular file of one path is kept, in archive order for tar and in central directory order
-for ZIP. `ArchiveFiles::replaced` lists the path when an earlier file of it had different bytes.
+for ZIP. `ArchiveFiles::replaced` lists each path that an earlier regular member also named.
 Every repeated member counts toward the archive bounds. A repeated directory or link, and a path
 that changes its member type, refuse the archive.
 
-`read_archive_from` reads the same archive from a seekable reader and takes a selection by the path
-and size of each file. The reader is read for its digest and then once for tar, or member by member for
-ZIP, so neither the compressed archive nor its container is held whole. A file outside the
-selection is checked, decoded, and counted as a selected one and is an entry of `omissions`. Every block
-read after the digest pass is compared with it before use, so a reader that serves other bytes, or another
-number of them, is refused as `ArchiveError::ReaderChanged`. A failure of the reader is
+`read_archive_from` reads one immutable release capture from a seekable reader and takes a selection
+by the path and size of each file. It visits tar in order and ZIP payloads in local-header order,
+using a bounded block cache. A file outside the selection is decoded, checked against its declared
+size and the container format, and listed in `omissions`. A failure of the reader is
 `ArchiveError::Read`. `read_archive` reads a slice through the same implementation.
 
 NUL bytes that pad the end of a gzip stream count toward `compressed_size` and not toward
@@ -1624,18 +1615,16 @@ answers from the stub alone.
 Two publications are comparable by their own fields. A stored publication that does not decode
 into the current shape, or whose `analyzer_revision` differs from the current analyzer, is
 analyzed again.
-`analyzer_revision` is the digest of the analyzer manifest, which names each shipped grammar's
-version and checksum, or its commit for a forked grammar, and the content digest of every
-source file that decides what a publication holds: all Rust source in `rift-core`,
-`rift-analysis`, `rift-index`, `rift-provider`, `rift-protocol`, `rift-ranking`, and
-`rift-syntax`, plus the history repository, MCP server and validation, and server read
-implementations.
-Every record (a source unit, a declaration, or a search document) carries a digest over its own
-content, and the stored artifact renders as
-[RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) canonical JSON, so two runs over the same
-bytes under the same analyzer revision produce byte-identical output, and an adapter can compute
-added, replaced, and removed records by identity and digest alone. A publication addresses source
-by package-relative path and source unit, so no machine's directory layout reaches a consumer.
+`analyzer_revision` names an incremental build counter under a saved random build origin.
+The build script watches the Rust sources that decide what a publication holds and `Cargo.lock`.
+The local analyzer manifest records their relative paths and raw stat records beside the grammar
+versions and fork commits. A build advances its saved counter; another build origin keeps an
+independent counter. Stored rows from another analyzer revision are rebuilt.
+A publication identifies a file by its package release and package-relative path. Declarations
+carry their symbol address, source unit, and range; search documents carry their stable address.
+The stored artifact renders as [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) canonical JSON.
+Unchanged records render identically, and consumers compare the addressed fields directly.
+No machine's directory layout reaches a consumer.
 Edges keep one order: `from`, `to`, `kind`, occurrence, `provider` (static analysis first, then
 an embedded engine, then a language server), `derivation`, `kinds`, `confidence`, and `producer`.
 

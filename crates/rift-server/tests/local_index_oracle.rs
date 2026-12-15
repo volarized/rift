@@ -299,10 +299,10 @@ fn case_distinct_read_service_matches_cold_workspace_facts() -> TestResult {
 
 /// Ordered complete stored values; row ids are checked through FTS integrity instead.
 const STORED_FACT_QUERIES: &[&str] = &[
-    "SELECT identity, path, kind, digest, byte_length, byte_offset, name, qualified_name, \
+    "SELECT identity, path, kind, byte_length, byte_offset, name, qualified_name, \
      identifier_terms, signature, documentation, file_content FROM lexical_documents ORDER BY identity",
     "SELECT path FROM lexical_files ORDER BY path",
-    "SELECT identity, digest, payload FROM documentation_sources ORDER BY identity",
+    "SELECT identity, input_key, payload FROM documentation_sources ORDER BY identity",
     "SELECT identity, source, target, block FROM documentation_references ORDER BY identity",
     "SELECT id, payload FROM documentation_manifest ORDER BY id",
     "SELECT corpus_revision, derivation_revision FROM lexical_index_state ORDER BY id",
@@ -358,7 +358,7 @@ async fn persist_service(service: &ReadService, database_path: &Path) -> TestRes
         LexicalIndexLimits::default(),
     );
     let recorded = store.recorded_files(DERIVATION).await?.unwrap_or_default();
-    let content = service.content_digests();
+    let content = service.file_keys();
     let changes = PathChanges::between(&recorded, &content);
     let change = service.lexical_change(&changes);
     let stamp = LexicalStamp::published(service.tree_revision(), DERIVATION);

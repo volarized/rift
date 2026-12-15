@@ -142,10 +142,10 @@ impl Sources {
             let file = parsed.get(source.path())?;
             Some(PackageSyntax::new(
                 PackageSyntaxIdentity {
-                    source_identity: file.digest(),
+                    source_identity: file.file_key().clone(),
                     language: file.syntax().language().clone(),
                     limits: self.limits.syntax(),
-                    analyzer_digest: rift_analysis::analyzer_digest(),
+                    analyzer_revision: rift_analysis::analyzer_revision().0,
                 },
                 Arc::clone(file.syntax_facts()),
             ))
@@ -173,11 +173,14 @@ impl Sources {
                     SyntaxSource {
                         path,
                         text: source.as_str(),
-                        identity: Some(input.source_identity(*file)),
+                        identity: Some(&input.source_identity(*file)),
                     },
                     self.limits.syntax(),
                 )?;
-                let digest = *document.source_identity().ok_or_else(coverage_failure)?;
+                let digest = document
+                    .source_identity()
+                    .ok_or_else(coverage_failure)?
+                    .clone();
                 parsed.insert(
                     path.clone(),
                     IndexedFile::new(path.clone(), Arc::clone(source), digest, false, document),

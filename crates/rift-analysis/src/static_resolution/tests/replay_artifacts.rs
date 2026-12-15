@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use rift_core::ProjectPath;
 
-use super::{ParsedSource, WORK_MAX, parse_sources, resolution_from_parsed, resolve_unshared};
+use super::{
+    ParsedSource, WORK_MAX, parse_sources, parse_sources_with_keys, resolution_from_parsed,
+    resolve_unshared,
+};
 use crate::static_resolution::StaticResolution;
 
 const SOURCES: [(&str, &str); 2] = [
@@ -25,7 +28,7 @@ const PACKAGE: [(&str, &str); 1] = [(
     "{\"name\":\"app\",\"dependencies\":{\"zod\":\"^4\"}}",
 )];
 
-type Artifacts = BTreeMap<ProjectPath, Arc<[u8]>>;
+type Artifacts = BTreeMap<ProjectPath, (Arc<str>, Vec<u8>)>;
 
 fn pass(parsed: &[ParsedSource], artifacts: Option<&Artifacts>) -> StaticResolution {
     resolution_from_parsed(
@@ -42,7 +45,10 @@ fn pass(parsed: &[ParsedSource], artifacts: Option<&Artifacts>) -> StaticResolut
                 namespace,
                 budget,
                 None,
-                &|path| artifacts.get(path).cloned(),
+                &|path, context| {
+                    let (held, bytes) = artifacts.get(path)?;
+                    (held.as_ref() == context.as_ref()).then(|| Arc::from(bytes.as_slice()))
+                },
             ),
             None => crate::static_resolution::resolve_reusing(
                 graph,
@@ -57,8 +63,8 @@ fn pass(parsed: &[ParsedSource], artifacts: Option<&Artifacts>) -> StaticResolut
 }
 
 /// Restores every row from `artifacts` after a restart and compares it with a cold pass.
-fn restored_rows(artifacts: &Artifacts) -> usize {
-    let parsed = parse_sources(&SOURCES);
+fn restored_rows(artifacts: &Artifacts, keys: &[rift_core::FileKey]) -> usize {
+    let parsed = parse_sources_with_keys(&SOURCES, keys);
     let mut restored = pass(&parsed, Some(artifacts));
     let cold = resolution_from_parsed(
         "typescript",
@@ -74,7 +80,7 @@ fn restored_rows(artifacts: &Artifacts) -> usize {
 }
 
 /// Encodes every row of a first pass, with that pass.
-fn stored_rows() -> (StaticResolution, Artifacts) {
+fn stored_rows() -> (StaticResolution, Artifacts, Vec<rift_core::FileKey>) {
     let parsed = parse_sources(&SOURCES);
     let mut initial = pass(&parsed, None);
     let replay = initial.replay.take().expect("retained replay");
@@ -83,16 +89,20 @@ fn stored_rows() -> (StaticResolution, Artifacts) {
         .map(|(path, _)| {
             (
                 path.clone(),
-                Arc::from(replay.encode_path(path, None).expect("checked row")),
+                replay.encode_path(path, None).expect("checked row"),
             )
         })
         .collect::<Artifacts>();
-    (initial, artifacts)
+    let keys = parsed
+        .iter()
+        .map(|(_, facts)| facts.source_identity().expect("captured file").clone())
+        .collect();
+    (initial, artifacts, keys)
 }
 
 #[test]
 fn dependency_and_assigned_member_rows_restore_after_restart() {
-    let (initial, artifacts) = stored_rows();
+    let (initial, artifacts, keys) = stored_rows();
     assert!(
         initial
             .external
@@ -102,16 +112,17 @@ fn dependency_and_assigned_member_rows_restore_after_restart() {
         "{:?}",
         initial.external
     );
-    assert_eq!(restored_rows(&artifacts), SOURCES.len());
+    assert_eq!(restored_rows(&artifacts, &keys), SOURCES.len());
 
     // A stored dependency target that is no symbol FQDN refuses only its own row.
     let main = ProjectPath::new("main.ts").expect("fixture path");
-    let text = String::from_utf8(artifacts[&main].to_vec()).expect("textual row");
+    let text = String::from_utf8(artifacts[&main].1.clone()).expect("textual row");
     assert!(text.contains("rift://symbol/npm/zod/~/typescript/zod#z/string"));
     let mut damaged = artifacts.clone();
     damaged.insert(
-        main,
-        Arc::from(
+        main.clone(),
+        (
+            Arc::clone(&artifacts[&main].0),
             text.replace(
                 "rift://symbol/npm/zod/~/typescript/zod#z/string",
                 "rift://symbol/npm/zod/~/typescript/zod#",
@@ -119,5 +130,5 @@ fn dependency_and_assigned_member_rows_restore_after_restart() {
             .into_bytes(),
         ),
     );
-    assert_eq!(restored_rows(&damaged), SOURCES.len() - 1);
+    assert_eq!(restored_rows(&damaged, &keys), SOURCES.len() - 1);
 }

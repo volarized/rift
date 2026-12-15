@@ -8,7 +8,6 @@ pub(crate) use progress_rate::{PreparationSampler, SAMPLE_INTERVAL};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, OnceLock, RwLock as SyncRwLock, Weak};
@@ -26,7 +25,7 @@ use rift_dependency::DependencyContext;
 use rift_error::{RiftError, errors};
 use rift_index::{
     ChangeSet, FileRecord, LastCapture, LexicalChange, LexicalStamp, PathChanges, TreeCapture,
-    TrigramBatch, WorkspaceDigests, WorkspaceIndexLimits, WorkspaceIndexPreparation,
+    TrigramBatch, WorkspaceFileKeys, WorkspaceIndexLimits, WorkspaceIndexPreparation,
     WorkspaceRevision, WorkspaceSourcePolicy, capture_changes_with_languages_cancellable,
     capture_selected_paths_cancellable,
 };
@@ -38,15 +37,13 @@ use rift_protocol::configuration::{
 use rift_protocol::dependencies::DependenciesConfiguration;
 use rift_protocol::error as wire;
 use rift_protocol::map::{LspState, MapLanguage, MapLsp, WorkspaceMap};
-use rift_protocol::read::{Digest as WireDigest, Language, PathPattern, ReadWarning};
+use rift_protocol::read::{Language, PathPattern, ReadWarning};
 use rift_protocol::source::SourceConfiguration;
 use rift_ranking::IndexDocument;
 use rift_search::SearchIndex;
 use rift_server::{
-    CONFIGURATION_FILE_BYTES_MAX, DependencyContextState, LspProcessKey, ReadService,
-    ReadServiceBuild, load_configuration,
+    DependencyContextState, LspProcessKey, ReadService, ReadServiceBuild, load_configuration,
 };
-use sha2::{Digest as _, Sha256};
 use tokio::sync::futures::Notified;
 use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -294,8 +291,8 @@ fn observed_record(
 }
 
 #[derive(Clone, Debug)]
-struct VisibleWorkspaceFiles {
-    digests: Arc<WorkspaceDigests>,
+struct VisibleWorkspaceFileKeys {
+    digests: Arc<WorkspaceFileKeys<rift_core::FileState>>,
     refused: Arc<BTreeMap<ProjectPath, rift_index::WorkspaceIndexWarning>>,
 }
 
@@ -313,7 +310,7 @@ pub(crate) struct PublishedWorkspace {
     /// Identity keys of the visible files the index holds no record for, captured
     /// for file observation. Prepared publications carry none; the index answers for
     /// every file it holds.
-    pub(crate) visible_digests: Arc<WorkspaceDigests>,
+    pub(crate) visible_keys: Arc<WorkspaceFileKeys<rift_core::FileState>>,
     /// Visible files left out by the per-file bound, keyed for observation comparisons.
     visible_refused: Arc<BTreeMap<ProjectPath, rift_index::WorkspaceIndexWarning>>,
     /// Workspace orientation computed on the first `rift://map` read of this publication.
@@ -340,8 +337,8 @@ impl PublishedWorkspace {
     /// the read index does not classify.
     fn file_record(&self, path: &ProjectPath) -> Option<FileRecord> {
         self.reads
-            .file_state_digest(path)
-            .or_else(|| self.visible_digests.get(path))
+            .file_state(path)
+            .or_else(|| self.visible_keys.get(path))
             .map(FileRecord::Identity)
             .or_else(|| {
                 self.visible_refused
@@ -384,7 +381,7 @@ impl PublishedWorkspace {
             source_policy: self.source_policy.as_ref().map(Arc::clone),
             preparation: self.preparation.clone(),
             prepared_read_capture: std::sync::Mutex::default(),
-            visible_digests: Arc::clone(&self.visible_digests),
+            visible_keys: Arc::clone(&self.visible_keys),
             visible_refused: Arc::clone(&self.visible_refused),
             map,
             epoch,
@@ -418,14 +415,14 @@ impl PublishedWorkspace {
     /// A path the index `reads` holds leaves the set. The set is copied only when a
     /// named path moves it, so an edit to a file the
     /// index holds copies nothing.
-    fn update_visible_digests(
+    fn update_visible_keys(
         &self,
         root: &Path,
         reads: &ReadService,
         paths: &BTreeSet<ProjectPath>,
-    ) -> Result<VisibleWorkspaceFiles, RiftError> {
-        let unchanged = VisibleWorkspaceFiles {
-            digests: Arc::clone(&self.visible_digests),
+    ) -> Result<VisibleWorkspaceFileKeys, RiftError> {
+        let unchanged = VisibleWorkspaceFileKeys {
+            digests: Arc::clone(&self.visible_keys),
             refused: Arc::clone(&self.visible_refused),
         };
         if self.preparation.is_some() || paths.is_empty() {
@@ -436,13 +433,13 @@ impl PublishedWorkspace {
         });
         let mut updates = Vec::new();
         for path in paths {
-            let record = if reads.file_state_digest(path).is_some() {
+            let record = if reads.file_state(path).is_some() {
                 None
             } else {
                 observed_record(policy, root, reads, path)?
             };
             let held = self
-                .visible_digests
+                .visible_keys
                 .get(path)
                 .map(FileRecord::Identity)
                 .or_else(|| {
@@ -458,8 +455,8 @@ impl PublishedWorkspace {
         if updates.is_empty() {
             return Ok(unchanged);
         }
-        let mut digests: BTreeMap<ProjectPath, rift_index::FileDigest> = self
-            .visible_digests
+        let mut digests: BTreeMap<ProjectPath, rift_core::FileState> = self
+            .visible_keys
             .iter()
             .map(|(path, digest)| (path.clone(), digest))
             .collect();
@@ -477,8 +474,8 @@ impl PublishedWorkspace {
                 None => {}
             }
         }
-        Ok(VisibleWorkspaceFiles {
-            digests: Arc::new(WorkspaceDigests::new(digests)),
+        Ok(VisibleWorkspaceFileKeys {
+            digests: Arc::new(WorkspaceFileKeys::new(digests)),
             refused: Arc::new(refused),
         })
     }
@@ -621,8 +618,6 @@ fn update_map_configuration(
 ) {
     map.recommendations.clear();
     let accepted = configuration.accepted.as_ref().ok();
-    map.configuration_revision =
-        accepted.map(|_| WireDigest(configuration.fingerprint.wire_revision()));
     if let Some(policy) = reads.source_policy() {
         let mut totals: BTreeMap<_, _> = std::mem::take(&mut map.languages)
             .into_iter()
@@ -1095,16 +1090,16 @@ impl ConfigurationState {
             || self.syntax_configuration() != other.syntax_configuration()
     }
 
-    /// Digest of every configuration table the index derives its content under: the
+    /// Every configuration table the index derives its content under: the
     /// `[source]`, `[search.text]`, `[documentation]`, `[languages]`, `[dependencies]`, and
     /// `[providers.syntax]` tables [`Self::index_configuration_differs`] compares, and the
     /// `[search.lexical]` bounds the lexical lane writes under. An invalid `rift.toml`
-    /// digests the defaults, the configuration every accessor here answers while
+    /// uses the defaults, the configuration every accessor here answers while
     /// acceptance refuses the file.
-    pub(crate) fn index_configuration_digest(&self) -> String {
+    pub(crate) fn index_configuration(&self) -> serde_json::Value {
         let defaults = WorkspaceConfiguration::default();
         let configuration = self.accepted.as_ref().unwrap_or(&defaults);
-        let tables = serde_json::json!({
+        serde_json::json!({
             "source": configuration.source,
             "text": configuration.search.text,
             "documentation": configuration.documentation,
@@ -1112,8 +1107,7 @@ impl ConfigurationState {
             "languages": configuration.languages,
             "dependencies": configuration.dependencies,
             "syntax": configuration.providers.syntax,
-        });
-        data_encoding::HEXLOWER.encode(&Sha256::digest(tables.to_string().as_bytes()))
+        })
     }
 
     /// The `[providers.syntax]` bounds from the last acceptance, or the defaults while
@@ -1164,59 +1158,34 @@ impl ConfigurationState {
     }
 }
 
-/// Exact bounded identity of the configuration policy source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Captured stat identity of the configuration policy source.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConfigurationFingerprint {
     /// No readable configuration file exists.
     MissingOrUnreadable,
-    /// File bytes within the accepted bound.
-    Content([u8; 32]),
-    /// File is already invalid by size; its contents cannot change policy.
-    Oversized(u64),
+    /// The selected readable file and its captured stat.
+    Captured {
+        path: PathBuf,
+        stat: rift_protocol::file_identity::FileStat,
+    },
 }
 
-impl ConfigurationFingerprint {
-    /// Eight-hex-character resource revision for this file state.
-    pub(crate) fn wire_revision(self) -> String {
-        let bytes = match self {
-            Self::Content(bytes) => bytes,
-            Self::MissingOrUnreadable => Sha256::digest(b"missing").into(),
-            Self::Oversized(length) => Sha256::digest(length.to_be_bytes()).into(),
-        };
-        let mut revision = String::with_capacity(8);
-        for byte in &bytes[..4] {
-            use std::fmt::Write as _;
-            let _ = write!(revision, "{byte:02x}");
-        }
-        revision
-    }
-}
-
-/// The current `rift.toml` file state, or null when the file is absent or
-/// unreadable - either way the next acceptance decides what that means.
+/// The current `rift.toml` file state. Acceptance reads bytes only when this state changes.
 pub(crate) fn configuration_fingerprint(root: &Path) -> ConfigurationFingerprint {
     let path = rift_server::configuration_file(root);
-    let Ok(metadata) = std::fs::metadata(&path) else {
+    let Ok(file) = std::fs::File::open(&path) else {
         return ConfigurationFingerprint::MissingOrUnreadable;
     };
-    if metadata.len() > CONFIGURATION_FILE_BYTES_MAX {
-        return ConfigurationFingerprint::Oversized(metadata.len());
-    }
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(metadata) = file.metadata() else {
         return ConfigurationFingerprint::MissingOrUnreadable;
     };
-    let mut raw = Vec::new();
-    if file
-        .take(CONFIGURATION_FILE_BYTES_MAX + 1)
-        .read_to_end(&mut raw)
-        .is_err()
-    {
+    if !metadata.is_file() {
         return ConfigurationFingerprint::MissingOrUnreadable;
     }
-    if raw.len() as u64 > CONFIGURATION_FILE_BYTES_MAX {
-        return ConfigurationFingerprint::Oversized(raw.len() as u64);
+    ConfigurationFingerprint::Captured {
+        path,
+        stat: rift_protocol::file_identity::FileStat::of(&metadata),
     }
-    ConfigurationFingerprint::Content(Sha256::digest(raw).into())
 }
 
 impl IndexValidation {
@@ -1630,7 +1599,7 @@ impl IndexValidation {
     /// The project path one event path names, under the current inclusion policy.
     ///
     /// Before the first publication there is no policy to ask, so the path's spelling below
-    /// the canonical root names it. The startup candidate digests that path under its own
+    /// the canonical root names it. The startup candidate records that path and its stat under its own
     /// policy before it publishes, which reads a path the policy excludes as absent.
     fn source_project_path(&self, roots: &WatchRoots, path: &Path) -> Option<ProjectPath> {
         self.current_publication().as_ref().map_or_else(
@@ -2536,7 +2505,7 @@ pub(crate) fn empty_workspace_preparation_with_owner(
         source_policy: None,
         preparation: Some(preparation_state),
         prepared_read_capture: std::sync::Mutex::default(),
-        visible_digests: Arc::new(WorkspaceDigests::default()),
+        visible_keys: Arc::new(WorkspaceFileKeys::default()),
         visible_refused: Arc::new(BTreeMap::new()),
         map: Arc::default(),
         epoch,
@@ -2549,7 +2518,7 @@ fn scoped_repository_replay(
     owner: &rift_protocol::identity::SymbolNamespace,
     configuration: &ConfigurationState,
 ) -> rift_index::WorkspaceContentCache {
-    let policy = derivation_revision(&rift_analysis::analyzer_digest(), configuration);
+    let policy = derivation_revision(&rift_analysis::analyzer_revision().0, configuration);
     cache
         .clone()
         .with_repository_replay(owner, &policy)
@@ -2848,15 +2817,15 @@ pub(crate) fn lexical_write(
 }
 
 /// Keys every visible file the index holds no record for.
-fn complete_visible_digests(
+fn complete_visible_keys(
     root: &Path,
     reads: &ReadService,
     policy: &WorkspaceSourcePolicy,
-) -> Result<VisibleWorkspaceFiles, RiftError> {
+) -> Result<VisibleWorkspaceFileKeys, RiftError> {
     let mut digests = Vec::new();
     let mut refused = BTreeMap::new();
     for path in policy.visible_paths()? {
-        if reads.file_state_digest(&path).is_some() {
+        if reads.file_state(&path).is_some() {
             continue;
         }
         match observed_record(policy, root, reads, &path)? {
@@ -2867,8 +2836,8 @@ fn complete_visible_digests(
             None => {}
         }
     }
-    Ok(VisibleWorkspaceFiles {
-        digests: Arc::new(WorkspaceDigests::new(digests)),
+    Ok(VisibleWorkspaceFileKeys {
+        digests: Arc::new(WorkspaceFileKeys::new(digests)),
         refused: Arc::new(refused),
     })
 }
@@ -2930,8 +2899,8 @@ fn whole_workspace_candidate(
         unreachable!("a current-tree read service always compiles its source policy")
     }));
     let visible_files =
-        rift_tracing::traced!(component = "index", operation = "index.visible_digests", {
-            complete_visible_digests(
+        rift_tracing::traced!(component = "index", operation = "index.visible_keys", {
+            complete_visible_keys(
                 root,
                 &reads,
                 source_policy.as_deref().unwrap_or_else(|| {
@@ -2947,7 +2916,7 @@ fn whole_workspace_candidate(
         source_policy,
         preparation: None,
         prepared_read_capture: std::sync::Mutex::default(),
-        visible_digests: visible_files.digests,
+        visible_keys: visible_files.digests,
         visible_refused: visible_files.refused,
         map: Arc::default(),
         epoch,
@@ -3014,7 +2983,7 @@ fn whole_workspace_standing(
         .reads
         .workspace_index()
         .record_count()
-        .saturating_add(previous.visible_digests.len());
+        .saturating_add(previous.visible_keys.len());
     let unchanged = refused.is_empty()
         && observed.len() == held
         && observed
@@ -3069,8 +3038,8 @@ fn shared_workspace_candidate(
             let mut candidate = previous.under(configuration, epoch);
             if configuration_path_observed {
                 let visible_files =
-                    previous.update_visible_digests(root, &previous.reads, observed_paths)?;
-                candidate.visible_digests = visible_files.digests;
+                    previous.update_visible_keys(root, &previous.reads, observed_paths)?;
+                candidate.visible_keys = visible_files.digests;
                 candidate.visible_refused = visible_files.refused;
             }
             return Ok(candidate);
@@ -3079,9 +3048,9 @@ fn shared_workspace_candidate(
     let reads = previous.reads.rebuilt_cancellable(changes, cancelled)?;
     let visible_files = rift_tracing::traced!(
         component = "index",
-        operation = "index.visible_digests",
+        operation = "index.visible_keys",
         paths = observed_paths.len(),
-        { previous.update_visible_digests(root, &reads, observed_paths) }
+        { previous.update_visible_keys(root, &reads, observed_paths) }
     )?;
     Ok(PublishedWorkspace {
         engine_inventory: Arc::default(),
@@ -3091,7 +3060,7 @@ fn shared_workspace_candidate(
         source_policy: previous.source_policy.as_ref().map(Arc::clone),
         preparation: previous.preparation.clone(),
         prepared_read_capture: std::sync::Mutex::default(),
-        visible_digests: visible_files.digests,
+        visible_keys: visible_files.digests,
         visible_refused: visible_files.refused,
         map: Arc::default(),
         epoch,
@@ -3181,20 +3150,18 @@ pub(crate) fn commit_deadline(unit_count: usize) -> Duration {
 
 /// Derivation revision of lexical rows from the analyzer, corpus, and configuration.
 ///
-/// The full analyzer manifest digest covers the sources deriving stored rows. Unrelated
-/// binary changes preserve the revision, while changed analysis inputs invalidate reuse.
+/// The analyzer build revision identifies the sources deriving stored rows. Cargo advances
+/// it when a watched analysis input changes, invalidating reuse across builds.
 pub(crate) fn derivation_revision(
     analyzer_revision: &str,
     configuration: &ConfigurationState,
 ) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"lexical-projection-context\0");
-    hasher.update(analyzer_revision.as_bytes());
-    hasher.update([0]);
-    hasher.update(rift_ranking::CorpusRevision::current().as_str().as_bytes());
-    hasher.update([0]);
-    hasher.update(configuration.index_configuration_digest().as_bytes());
-    data_encoding::HEXLOWER.encode(&hasher.finalize())
+    serde_json::json!([
+        analyzer_revision,
+        rift_ranking::CorpusRevision::current().as_str(),
+        configuration.index_configuration(),
+    ])
+    .to_string()
 }
 
 /// What one lexical commit writes.
@@ -3202,8 +3169,8 @@ pub(crate) fn derivation_revision(
 pub(crate) enum LexicalWrite {
     /// The publication is partial and must not change stored rows.
     Hold,
-    /// Every file the publication holds, compared with the digests the store recorded:
-    /// only a file whose digest differs, or that one side lacks, is written.
+    /// Every file the publication holds, compared with the file identities the store recorded:
+    /// only a file whose identity differs, or that one side lacks, is written.
     Whole,
     /// Every recorded or captured path, including paths with unchanged content.
     Refresh,
@@ -3317,12 +3284,12 @@ pub(crate) trait LexicalStore: Send + Sync + 'static {
         false
     }
 
-    /// The content digest each stored file's rows were derived from under
+    /// The file identity each stored file's rows were derived from under
     /// `derivation_revision`, or `None` when no stored row can be kept.
     fn recorded(
         &self,
         derivation_revision: &str,
-    ) -> impl Future<Output = Result<Option<WorkspaceDigests>, RiftError>> + Send;
+    ) -> impl Future<Output = Result<Option<WorkspaceFileKeys>, RiftError>> + Send;
 
     /// Deletes every row and recorded digest, and stamps no publication under
     /// `derivation_revision`.
@@ -3353,7 +3320,7 @@ impl LexicalStore for SearchIndex {
     fn recorded(
         &self,
         derivation_revision: &str,
-    ) -> impl Future<Output = Result<Option<WorkspaceDigests>, RiftError>> + Send {
+    ) -> impl Future<Output = Result<Option<WorkspaceFileKeys>, RiftError>> + Send {
         self.recorded_lexical_files(derivation_revision)
     }
 
@@ -3706,7 +3673,7 @@ pub(crate) struct LexicalLane {
 
 impl LexicalLane {
     /// Spawns the lane's task over `index` and returns the handle a publication hands its
-    /// write to. `analyzer_revision` carries the full manifest digest deriving the rows.
+    /// write to. `analyzer_revision` names the build deriving the rows.
     ///
     /// The task ends when the server does, racing the same cancellation token the index
     /// supervisor runs under. A write handed over after that is dropped with a debug line:
@@ -4276,7 +4243,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                 let recorded = self.recorded_or_cleared(derivation_revision).await?;
                 self.blocking
                     .run("lexical unit derivation", move || {
-                        let current = published.reads.content_digests();
+                        let current = published.reads.file_keys();
                         if refresh {
                             let paths: BTreeSet<_> = recorded
                                 .iter()
@@ -4298,7 +4265,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
     async fn recorded_or_cleared(
         &self,
         derivation_revision: &str,
-    ) -> Result<WorkspaceDigests, RiftError> {
+    ) -> Result<WorkspaceFileKeys, RiftError> {
         let store = Arc::clone(&self.store);
         let derivation = derivation_revision.to_owned();
         let running = tokio::spawn(async move {
@@ -4306,7 +4273,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                 return Ok(recorded);
             }
             store.clear(&derivation).await?;
-            Ok(WorkspaceDigests::default())
+            Ok(WorkspaceFileKeys::default())
         });
         self.store_answer(running).await
     }
@@ -5095,7 +5062,7 @@ fn prepare_initial_batch(
         // The visible digests were read from the moved tree, so they name files this
         // batch never prepared. Dropped, they cannot make the next whole capture compare
         // this publication equal to that tree.
-        candidate.visible_digests = Arc::new(WorkspaceDigests::default());
+        candidate.visible_keys = Arc::new(WorkspaceFileKeys::default());
         candidate.visible_refused = Arc::new(BTreeMap::new());
     }
     let handoff = if batch.complete {
@@ -5245,15 +5212,15 @@ fn preparation_publication(
         reads.awaiting_dependency_context()
     };
     let visible_files = if preparation.is_some() {
-        VisibleWorkspaceFiles {
-            digests: Arc::new(WorkspaceDigests::default()),
+        VisibleWorkspaceFileKeys {
+            digests: Arc::new(WorkspaceFileKeys::default()),
             refused: Arc::new(BTreeMap::new()),
         }
     } else {
         if cancelled() {
             return errors::server::read_cancelled().fail();
         }
-        complete_visible_digests(root, &reads, &source_policy)?
+        complete_visible_keys(root, &reads, &source_policy)?
     };
     Ok(PublishedWorkspace {
         engine_inventory: Arc::default(),
@@ -5263,7 +5230,7 @@ fn preparation_publication(
         source_policy: Some(source_policy),
         preparation,
         prepared_read_capture: std::sync::Mutex::default(),
-        visible_digests: visible_files.digests,
+        visible_keys: visible_files.digests,
         visible_refused: visible_files.refused,
         map: Arc::default(),
         epoch,
@@ -6438,7 +6405,7 @@ pub(crate) mod lexical_double {
     use std::time::Duration;
 
     use rift_error::{RiftError, errors};
-    use rift_index::{LexicalChange, LexicalStamp, TrigramBatch, WorkspaceDigests};
+    use rift_index::{LexicalChange, LexicalStamp, TrigramBatch, WorkspaceFileKeys};
     use rift_search::SearchIndex;
     use tokio::sync::{Semaphore, watch};
 
@@ -6714,7 +6681,7 @@ pub(crate) mod lexical_double {
         async fn recorded(
             &self,
             derivation_revision: &str,
-        ) -> Result<Option<WorkspaceDigests>, RiftError> {
+        ) -> Result<Option<WorkspaceFileKeys>, RiftError> {
             if self.refuse_reads.load(Ordering::SeqCst) {
                 return errors::index::lexical_storage()
                     .source(std::io::Error::other("the double refuses reads"))
@@ -6855,6 +6822,29 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn replacing_configuration_with_identical_bytes_moves_its_stat_identity() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("rift.toml");
+        let replacement = directory.path().join("replacement.toml");
+        let text = "[source]\nrespect_gitignore = false\n";
+        fs::write(&path, text)?;
+        fs::write(&replacement, text)?;
+        let before = super::configuration_fingerprint(directory.path());
+        fs::rename(&replacement, &path)?;
+        let after = super::configuration_fingerprint(directory.path());
+        assert_ne!(before, after);
+        assert_eq!(
+            after,
+            ConfigurationFingerprint::Captured {
+                stat: rift_protocol::file_identity::FileStat::of(&fs::metadata(&path)?),
+                path: rift_server::configuration_file(directory.path()),
+            }
+        );
+        Ok(())
+    }
+
     #[test]
     fn configuration_capture_covers_content_invalid_policy_and_oversize() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -6864,7 +6854,7 @@ pub(crate) mod tests {
         )?;
         assert!(matches!(
             super::configuration_fingerprint(directory.path()),
-            ConfigurationFingerprint::Content(_)
+            ConfigurationFingerprint::Captured { .. }
         ));
 
         fs::write(directory.path().join("rift.toml"), "invalid = true\n")?;
@@ -6905,7 +6895,7 @@ pub(crate) mod tests {
         )?;
         assert!(matches!(
             super::configuration_fingerprint(directory.path()),
-            ConfigurationFingerprint::Oversized(_)
+            ConfigurationFingerprint::Captured { stat, .. } if stat.length > rift_server::CONFIGURATION_FILE_BYTES_MAX
         ));
         Ok(())
     }
@@ -7826,13 +7816,13 @@ pub(crate) mod tests {
         let epoch = validation.observe_paths([path.clone()])?;
         let _work = validation.take_pending();
         let candidate = candidate_with_limits(directory.path(), epoch, limits)?;
-        assert!(candidate.reads.file_digest(&path).is_none());
+        assert!(candidate.reads.file_key(&path).is_none());
         assert!(
             candidate
                 .source_policy
                 .as_ref()
                 .expect("candidate carries accepted source policy")
-                .visible_digest(&absolute)
+                .visible_key(&absolute)
                 .is_err()
         );
         let state = RwLock::new(IndexState {
@@ -7886,7 +7876,7 @@ pub(crate) mod tests {
                     .source_policy
                     .as_ref()
                     .expect("publication carries accepted source policy")
-                    .visible_digest(&absolute)
+                    .visible_key(&absolute)
                     .is_err()
             );
             let failed_epoch = validation.observe_paths([path.clone()])?;
@@ -8549,7 +8539,7 @@ pub(crate) mod tests {
             return Err("the fixture capture must be stable".into());
         };
 
-        let digests = published.reads.workspace_digests();
+        let digests = published.reads.workspace_states();
         let held: Vec<&str> = digests.iter().map(|(path, _)| path.as_str()).collect();
         assert!(
             held.iter()
@@ -9027,13 +9017,13 @@ pub(crate) mod tests {
             published_facts(&cold)?,
             "directory and file observations must publish complete cold facts"
         );
-        assert_eq!(published.visible_digests, cold.visible_digests);
+        assert_eq!(published.visible_keys, cold.visible_keys);
         assert_eq!(published.visible_refused, cold.visible_refused);
         let mut published_map = published.workspace_map().clone();
         published_map.revision = cold.workspace_map().revision.clone();
         assert_eq!(&published_map, cold.workspace_map());
         assert_eq!(
-            published.visible_digests.get(&ProjectPath::new("docs")?),
+            published.visible_keys.get(&ProjectPath::new("docs")?),
             None,
             "a directory has no visible file digest"
         );
@@ -9070,7 +9060,7 @@ pub(crate) mod tests {
         let previous = stable_candidate(root, 0)?;
         let path = rift_core::ProjectPath::new(name)?;
         assert!(
-            previous.reads.file_digest(&path).is_none()
+            previous.reads.file_key(&path).is_none()
                 && previous.reads.file_warning(&path).is_some(),
             "{name} is left out with a warning and no digest"
         );
@@ -9102,7 +9092,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn visible_digests_track_unclassified_add_change_and_delete() -> TestResult {
+    fn visible_keys_track_unclassified_add_change_and_delete() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("rift.toml"), SMALL_MAX_FILE)?;
         fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
@@ -9158,11 +9148,12 @@ pub(crate) mod tests {
             let (after, changes) = rebuilt_naming(root, &before, &path)?;
             assert_eq!(changed_paths(&changes), Some(vec!["lib.rs".to_owned()]));
             assert_ne!(before.revision, after.revision);
-            assert_eq!(
-                before.reads.file_digest(&path) == after.reads.file_digest(&path),
-                tracked,
-                "tracked bytes retain their blob key; an untracked stat move rekeys"
+            assert_ne!(before.reads.file_key(&path), after.reads.file_key(&path));
+            let captured = rift_core::FileKey::captured(
+                &absolute.canonicalize()?,
+                rift_core::FileIdentity::Stat(rift_core::FileStat::of(&fs::metadata(&absolute)?)),
             );
+            assert_eq!(after.reads.file_key(&path), Some(&captured));
             for published in [&before, &after] {
                 assert_eq!(
                     published
@@ -9175,8 +9166,8 @@ pub(crate) mod tests {
                 );
             }
             assert_ne!(
-                after.reads.file_state_digest(&path),
-                before.reads.file_state_digest(&path),
+                after.reads.file_state(&path),
+                before.reads.file_state(&path),
                 "the executable bit moves the file's state key"
             );
         }
@@ -9185,16 +9176,18 @@ pub(crate) mod tests {
 
     /// The keys of every visible file `published` holds no index record for, read
     /// fresh from the disk.
-    fn unheld_states(published: &PublishedWorkspace) -> TestResult<rift_index::WorkspaceDigests> {
+    fn unheld_states(
+        published: &PublishedWorkspace,
+    ) -> TestResult<rift_index::WorkspaceFileKeys<rift_core::FileState>> {
         let policy = published
             .source_policy
             .as_deref()
             .ok_or("complete source policy")?;
-        Ok(rift_index::WorkspaceDigests::new(
+        Ok(rift_index::WorkspaceFileKeys::new(
             policy
                 .visible_file_states_cancellable(&|| false)?
                 .iter()
-                .filter(|(path, _)| published.reads.file_state_digest(path).is_none())
+                .filter(|(path, _)| published.reads.file_state(path).is_none())
                 .map(|(path, digest)| (path.clone(), digest)),
         ))
     }
@@ -9217,22 +9210,15 @@ pub(crate) mod tests {
             fs::write(root.join(name), bytes)?;
         }
         let mut previous = stable_candidate(root, 0)?;
-        assert_eq!(
-            previous.visible_digests.as_ref(),
-            &unheld_states(&previous)?
-        );
+        assert_eq!(previous.visible_keys.as_ref(), &unheld_states(&previous)?);
         for (name, _) in entries {
             let path = ProjectPath::new(name)?;
-            assert_eq!(
-                previous.reads.file_digest(&path),
-                None,
-                "{name} is unindexed"
-            );
-            assert!(previous.visible_digests.get(&path).is_some());
+            assert_eq!(previous.reads.file_key(&path), None, "{name} is unindexed");
+            assert!(previous.visible_keys.get(&path).is_some());
             fs::write(root.join(name), b"changed raw bytes\0")?;
             let (next, _) = rebuilt_naming(root, &previous, &path)?;
-            assert_eq!(next.visible_digests.as_ref(), &unheld_states(&next)?);
-            assert!(previous.visible_digests.get(&path).is_some());
+            assert_eq!(next.visible_keys.as_ref(), &unheld_states(&next)?);
+            assert!(previous.visible_keys.get(&path).is_some());
             previous = next;
         }
         Ok(())
@@ -9259,14 +9245,14 @@ pub(crate) mod tests {
             .source_policy
             .as_deref()
             .ok_or("complete source policy")?;
-        let unheld = rift_index::WorkspaceDigests::new(
+        let unheld = rift_index::WorkspaceFileKeys::new(
             policy
                 .visible_file_states_cancellable(&|| false)?
                 .iter()
-                .filter(|(path, _)| excluded.reads.file_state_digest(path).is_none())
+                .filter(|(path, _)| excluded.reads.file_state(path).is_none())
                 .map(|(path, digest)| (path.clone(), digest)),
         );
-        assert_eq!(excluded.visible_digests.as_ref(), &unheld);
+        assert_eq!(excluded.visible_keys.as_ref(), &unheld);
         assert!(
             original.file_record(&notes).is_some(),
             "earlier publication retains its catalog"
@@ -9458,7 +9444,7 @@ pub(crate) mod tests {
             "index.semantics",
             "documentation.declarations",
             "documentation.reuse",
-            "index.visible_digests",
+            "index.visible_keys",
             "index.lexical_write",
         ] {
             let closed = records
@@ -9509,7 +9495,7 @@ pub(crate) mod tests {
             return Err("an unchanged full capture must retain the publication".into());
         };
         assert!(Arc::ptr_eq(&published.reads, &previous.reads));
-        assert_eq!(published.visible_digests, previous.visible_digests);
+        assert_eq!(published.visible_keys, previous.visible_keys);
         assert_eq!(published_facts(&published)?, published_facts(&previous)?);
         let records = drain.queued_records();
         for stage in [
@@ -9977,34 +9963,6 @@ pub(crate) mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
         assert_eq!(fingerprint, ConfigurationFingerprint::MissingOrUnreadable);
         Ok(())
-    }
-
-    /// Every fingerprint answers one eight-character revision, and the three
-    /// states answer different ones: an absent file, an oversized one, and one
-    /// whose bytes were read must never share a revision.
-    #[test]
-    fn every_configuration_fingerprint_answers_its_own_wire_revision() {
-        let content = ConfigurationFingerprint::Content([7_u8; 32]);
-        let revisions = [
-            content.wire_revision(),
-            ConfigurationFingerprint::MissingOrUnreadable.wire_revision(),
-            ConfigurationFingerprint::Oversized(1 << 20).wire_revision(),
-        ];
-        for revision in &revisions {
-            assert_eq!(revision.len(), 8, "{revision}");
-            assert!(
-                revision
-                    .chars()
-                    .all(|character| character.is_ascii_hexdigit())
-            );
-        }
-        let unique: std::collections::BTreeSet<&String> = revisions.iter().collect();
-        assert_eq!(unique.len(), revisions.len(), "{revisions:?}");
-        assert_ne!(
-            ConfigurationFingerprint::Oversized(1 << 20).wire_revision(),
-            ConfigurationFingerprint::Oversized(1 << 21).wire_revision(),
-            "two oversized files of different length answer different revisions"
-        );
     }
 
     #[cfg(unix)]
@@ -12348,9 +12306,9 @@ pub(crate) mod tests {
             published.configuration.fingerprint,
             super::configuration_fingerprint(root)
         );
-        assert!(published.reads.file_digest(&lib).is_some());
+        assert!(published.reads.file_key(&lib).is_some());
         assert!(
-            published.reads.file_digest(&other).is_none(),
+            published.reads.file_key(&other).is_none(),
             "the written policy excludes other.rs"
         );
         Ok(())
@@ -12955,7 +12913,6 @@ pub(crate) mod tests {
             DocumentIdentity::new(identity)?,
             DocumentLocation::Project(rift_core::ProjectPath::new(path)?),
             DocumentKind::TextFile,
-            fields.digest(),
             fields,
         );
         Ok(document.at_byte_offset(0))
@@ -13004,10 +12961,20 @@ pub(crate) mod tests {
 
     #[test]
     fn a_change_keeps_its_replaced_paths_and_digests_while_leaving_out_the_unit() -> TestResult {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::a_change_keeps_its_replaced_paths_and_digests_while_leaving_out_the_unit"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = rift_core::ProjectPath::new("grown.rs")?;
-        let digest = rift_index::FileDigest::of(b"grown");
+        let digest = fixture_file_key_1.clone();
         let change = LexicalChange::new(vec![path.clone()], vec![unit_of("grown.rs", "grown", 9)?])
-            .with_recorded(vec![(path.clone(), digest)]);
+            .with_recorded(vec![(path.clone(), digest.clone())]);
 
         let (change, left_out) = super::within_unit_bound(change, 8);
 
@@ -13946,7 +13913,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// Distinct full analyzer digests used to prove persisted derivation changes.
+    /// Distinct analyzer build revisions used to prove persisted derivation changes.
     pub(crate) const ANALYZER_A: &str =
         "006b8433ba06679f06a3c7f0743d65634d32c340000000000000000000000000000";
     pub(crate) const ANALYZER_B: &str =

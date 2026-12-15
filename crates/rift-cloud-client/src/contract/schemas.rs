@@ -212,9 +212,9 @@ fn publication() -> [(&'static str, Value); 3] {
                     "bounds": { "$ref": "#/components/schemas/ReadBounds" },
                     "documentation_revision": {
                         "type": "string",
-                        "minLength": 8,
-                        "maxLength": 8,
-                        "pattern": "^[0-9a-f]{8}$",
+                        "minLength": 18,
+                        "maxLength": 37,
+                        "pattern": "^[0-9a-f]{16}\\.(?:0|[1-9][0-9]{0,19})$",
                         "description": "Documentation revision used for documentation reads.",
                     },
                     "edge_features": {
@@ -437,9 +437,9 @@ fn search() -> [(&'static str, Value); 4] {
                     },
                     "documentation_revision": {
                         "type": "string",
-                        "minLength": 8,
-                        "maxLength": 8,
-                        "pattern": "^[0-9a-f]{8}$",
+                        "minLength": 18,
+                        "maxLength": 37,
+                        "pattern": "^[0-9a-f]{16}\\.(?:0|[1-9][0-9]{0,19})$",
                         "description": "Documentation revision used for this page.",
                     },
                     "view": { "$ref": "#/components/schemas/CapturedView" },

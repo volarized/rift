@@ -2,7 +2,6 @@ use rift_error::{RiftError, errors};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::identity::SourceDigest;
 use crate::read::ProjectPath;
 
 /// A selected artifact field the analyzer cannot accept.
@@ -155,8 +154,6 @@ fn tag_component_is_valid(value: &str) -> bool {
 pub struct PackageArtifact {
     /// Original archive filename, retained as one basename.
     filename: ProjectPath,
-    /// Complete digest of the selected archive bytes.
-    content_digest: SourceDigest,
     /// Expanded tags accepted from the selected wheel's filename and metadata.
     tags: Vec<WheelTag>,
 }
@@ -165,7 +162,6 @@ pub struct PackageArtifact {
 #[serde(deny_unknown_fields)]
 struct PackageArtifactInput {
     filename: ProjectPath,
-    content_digest: SourceDigest,
     tags: Vec<WheelTag>,
 }
 
@@ -173,7 +169,7 @@ impl TryFrom<PackageArtifactInput> for PackageArtifact {
     type Error = RiftError;
 
     fn try_from(value: PackageArtifactInput) -> Result<Self, Self::Error> {
-        Self::new(&value.filename.0, value.content_digest, &value.tags)
+        Self::new(&value.filename.0, &value.tags)
     }
 }
 
@@ -182,11 +178,7 @@ impl PackageArtifact {
     ///
     /// # Errors
     /// Returns a violation for an invalid basename or tags the filename does not name.
-    pub fn new(
-        filename: &str,
-        content_digest: SourceDigest,
-        tags: &[WheelTag],
-    ) -> Result<Self, RiftError> {
+    pub fn new(filename: &str, tags: &[WheelTag]) -> Result<Self, RiftError> {
         if !crate::identity::source_unit_path_is_valid(filename) || filename.contains('/') {
             return Err(PackageArtifactViolation::Path.into());
         }
@@ -202,7 +194,6 @@ impl PackageArtifact {
         }
         Ok(Self {
             filename: ProjectPath(filename.to_owned()),
-            content_digest,
             tags,
         })
     }
@@ -211,12 +202,6 @@ impl PackageArtifact {
     #[must_use]
     pub fn filename(&self) -> &ProjectPath {
         &self.filename
-    }
-
-    /// Complete digest of the selected archive bytes.
-    #[must_use]
-    pub fn content_digest(&self) -> &SourceDigest {
-        &self.content_digest
     }
 
     /// Whether the artifact's tags intersect the established environment or importer tags.

@@ -905,8 +905,8 @@ mod tests {
                 format: DocumentationFormat::Markdown,
                 text: "Original source-less documentation.".to_owned(),
             }]);
-            assert!(!rift_core::is_portable_name(&name));
-            let refused = Contribution::builder(
+            assert!(rift_core::is_portable_name(&name));
+            let contribution = Contribution::builder(
                 ContributionKey::new(
                     provider("syntax"),
                     ProviderRevision::new(1).expect("revision"),
@@ -917,10 +917,8 @@ mod tests {
                 origin.clone(),
             )
             .build();
-            assert!(
-                refused.is_err(),
-                "raw facts cannot bypass portable admission"
-            );
+            let contribution = contribution.expect("full portable facts");
+            assert_eq!(contribution.facts(), Some(&facts));
             let symbol = super::AssembledSymbol::wire_facts(&facts, &origin);
             assert_eq!(symbol.fqdn, None);
             assert_eq!(symbol.container, None);

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_error::{RiftError, errors};
 use rift_protocol::documentation::{
-    DocumentationDigest, DocumentationFieldsOmitted, DocumentationHeading, DocumentationLink,
+    DocumentationFieldsOmitted, DocumentationHeading, DocumentationLink, DocumentationRecordKey,
     DocumentationReferenceCandidate, DocumentationWarningKind,
 };
 use rift_protocol::read::TextRange;
@@ -68,8 +68,8 @@ fn addresses_source(
     })
 }
 
-type BlockRanges<'facts> = BTreeMap<&'facts DocumentationDigest, &'facts TextRange>;
-type LinkAddresses = BTreeSet<(DocumentationDigest, u64, u64)>;
+type BlockRanges<'facts> = BTreeMap<&'facts DocumentationRecordKey, &'facts TextRange>;
+type LinkAddresses = BTreeSet<(DocumentationRecordKey, u64, u64)>;
 
 /// Fields left out of one source, by reason.
 #[derive(Default)]
@@ -152,7 +152,7 @@ mod tests {
     use super::leave_out_refused_fields;
     use crate::documentation::collect_tests::input;
     use crate::documentation::failure::{context_value, violation};
-    use crate::documentation::{DocumentationViolation, content_digest};
+    use crate::documentation::{DocumentationViolation, fixture_key};
 
     #[test]
     fn fields_without_a_place_are_left_out_and_counted() {
@@ -175,7 +175,6 @@ mod tests {
                 language: Some(String::new()),
                 symbol: None,
             },
-            &mut std::collections::BTreeMap::new(),
         )
         .expect("block");
         let link = |start, end| DocumentationLink {
@@ -187,7 +186,7 @@ mod tests {
             },
         };
         let mut missing_block = link(0, 5);
-        missing_block.block = content_digest(b"missing");
+        missing_block.block = fixture_key(b"missing");
         facts.links = vec![link(0, 5), link(6, 10), missing_block];
         facts.unresolved_links = vec![link(0, 5), link(6, 9)];
         let candidate = |start, end| DocumentationReferenceCandidate {
@@ -221,7 +220,7 @@ mod tests {
     fn a_range_that_does_not_address_the_source_bytes_refuses() {
         let text = "pr\u{f3}se";
         let input = input("guide.md", text);
-        let block = content_digest(b"block");
+        let block = fixture_key(b"block");
         let length = text.len() as u64;
         for (start, end) in [(0, length + 1), (length + 1, length + 2), (3, 2), (0, 3)] {
             let range = TextRange { start, end };

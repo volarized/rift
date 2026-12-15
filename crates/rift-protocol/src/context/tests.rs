@@ -1,6 +1,6 @@
 use super::*;
 use crate::file_identity::{FileIdentity, GitBlobId};
-use crate::identity::{Registry, SourceAddress, SourceDigest};
+use crate::identity::{Registry, SourceAddress};
 use crate::index::{PackageArtifact, WheelTag};
 use crate::symbol_read::SymbolUnavailableReason;
 
@@ -10,10 +10,6 @@ fn owner(registry: &str) -> ContextOwner {
         registry: Registry::parse(registry).expect("registry"),
         name: "beacon-tools".into(),
     }
-}
-
-fn digest(character: char) -> SourceDigest {
-    SourceDigest::parse(&character.to_string().repeat(64)).expect("complete digest")
 }
 
 fn inputs(path: &str, blob: Option<u8>) -> ResolverInputs {
@@ -173,17 +169,15 @@ fn importer_bindings_can_select_two_versions_but_owner_pins_still_apply() {
 fn discovery_keeps_compatible_artifacts_and_exact_addresses_select_the_artifact() {
     let tags = WheelTag::parse("py3-none-any").expect("wheel tags");
     let native = WheelTag::parse("cp314-cp314-manylinux_x86_64").expect("native tags");
-    let artifact = |filename, tags: &[WheelTag], byte| {
-        PackageArtifact::new(filename, digest(byte), tags).expect("artifact")
-    };
-    let wheel = artifact("beacon_tools-1.0.0-py3-none-any.whl", &tags, 'a');
+    let artifact =
+        |filename, tags: &[WheelTag]| PackageArtifact::new(filename, tags).expect("artifact");
+    let wheel = artifact("beacon_tools-1.0.0-py3-none-any.whl", &tags);
     let native_wheel = artifact(
         "beacon_tools-1.0.0-cp314-cp314-manylinux_x86_64.whl",
         &native,
-        'b',
     );
     assert!(!wheel.applicable(&[]));
-    let source = artifact("beacon_tools-1.0.0.tar.gz", &[], 'c');
+    let source = artifact("beacon_tools-1.0.0.tar.gz", &[]);
     let package = owner("pypi.org");
     let catalog = [wheel.clone(), native_wheel, source].map(|artifact| {
         SelectedRelease::new(
@@ -459,29 +453,30 @@ fn selection_and_observation_bounds_refuse_before_retention() {
 }
 
 #[test]
-fn changing_bytes_under_one_artifact_filename_refuses_publication_agreement() {
-    let selected = |byte| {
+fn artifact_filenames_select_independent_publications() {
+    let selected = |filename| {
         SelectedRelease::new(
             owner("pypi.org"),
             "1.0.0".into(),
-            Some(
-                PackageArtifact::new("beacon_tools-1.0.0.tar.gz", digest(byte), &[])
-                    .expect("artifact"),
-            ),
+            Some(PackageArtifact::new(filename, &[]).expect("artifact")),
             ResolverInputs::default(),
         )
         .expect("release")
     };
+    let first = selected("beacon_tools-1.0.0.tar.gz");
+    let second = selected("beacon_tools-1.0.0.zip");
     let source = SourceAddress::parse("rift://source?namespace=pypi&registry=pypi.org&package=beacon-tools&revision=1.0.0&artifact=beacon_tools-1.0.0.tar.gz&path=beacon.py").expect("artifact source");
+    let catalog = [first.clone(), second.clone()];
     assert_eq!(
-        GlobalContext::default().select_exact(&source, &[selected('a'), selected('b')], &[]),
-        Err(SelectionUnavailable::Ambiguous)
+        GlobalContext::default().select_exact(&source, &catalog, &[]),
+        Ok(&catalog[0])
     );
     let mut read = ReadPublications::default();
-    read.admit(&selected('a'), &evidence("v1"))
-        .expect("first artifact");
+    read.admit(&first, &evidence("v1")).expect("first artifact");
+    read.admit(&second, &evidence("v1"))
+        .expect("second artifact");
     assert_eq!(
-        read.admit(&selected('b'), &evidence("v1")),
+        read.admit(&first, &evidence("v2")),
         Err(SelectionUnavailable::Stale)
     );
 }

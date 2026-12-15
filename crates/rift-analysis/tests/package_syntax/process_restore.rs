@@ -156,8 +156,8 @@ type Scope = (Option<[u64; 2]>, Option<Vec<[u64; 2]>>);
 #[derive(Serialize, Deserialize)]
 struct CapturedFacts {
     language: Language,
-    source_identity: [u8; 32],
-    analyzer_digest: String,
+    source_identity: rift_core::FileKey,
+    analyzer_revision: String,
     limits: [u64; 3],
     symbols: Vec<CapturedSymbol>,
     macro_invocations: Option<Vec<MacroInvocation>>,
@@ -171,8 +171,8 @@ impl CapturedFacts {
         let identity = syntax.identity();
         Self {
             language: identity.language.clone(),
-            source_identity: *identity.source_identity.as_bytes(),
-            analyzer_digest: identity.analyzer_digest.clone(),
+            source_identity: identity.source_identity.clone(),
+            analyzer_revision: identity.analyzer_revision.clone(),
             limits: [
                 identity.limits.source_bytes_max(),
                 identity.limits.syntax_elements_max(),
@@ -235,7 +235,7 @@ impl CapturedFacts {
             .map(|limit| usize::try_from(limit).expect("bounded limit"));
         let limits = SyntaxLimits::new(limits[0], limits[1], limits[2]).expect("recorded limits");
         let names = SyntaxNames::new(&self.language).expect("recorded provider");
-        let digest = rift_core::FileDigest::from_bytes(self.source_identity);
+        let digest = self.source_identity;
         let facts = SyntaxFacts::from_parts(
             SOURCE,
             limits,
@@ -291,7 +291,7 @@ impl CapturedFacts {
                         })
                         .collect()
                 }),
-                source_identity: digest,
+                source_identity: digest.clone(),
                 static_facts: None,
             },
         )
@@ -301,7 +301,7 @@ impl CapturedFacts {
                 source_identity: digest,
                 language: self.language,
                 limits,
-                analyzer_digest: self.analyzer_digest,
+                analyzer_revision: self.analyzer_revision,
             },
             Arc::new(facts),
         )
@@ -319,6 +319,7 @@ fn restored_facts_in_child() {
         serde_json::from_slice(&std::fs::read(path).expect("fixture bytes")).expect("fixture JSON");
     assert!(captured.symbols.len() <= 16, "fixture declaration bound");
     let syntax = captured.restore();
+    super::super::test_capture::retain_static(SOURCE, syntax.identity().source_identity.clone());
     let files = [("src/moved.rs", SOURCE)];
     let restored = analyze_with_library(
         "2.0.0",

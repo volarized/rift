@@ -350,9 +350,7 @@ impl DoubleEndedIterator for OccurrenceSlices<'_> {
 mod tests {
     use std::sync::Arc;
 
-    use rift_core::{
-        DeclarationBinding, FileDigest, ProjectPath, ReferenceRole, SourceRange, SourceUnitId,
-    };
+    use rift_core::{DeclarationBinding, ProjectPath, ReferenceRole, SourceRange, SourceUnitId};
     use rift_protocol::identity::SymbolFqdn;
     use rift_protocol::read::EdgeKind;
     use rift_provider::NormalizedTarget;
@@ -361,6 +359,12 @@ mod tests {
     use super::{OccurrenceRows, StaticOccurrence, hidden_usage_charge};
 
     pub(super) fn occurrence(start: u64) -> StaticOccurrence {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::occurrence").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = ProjectPath::new("file.ts").expect("test path");
         let unit = SourceUnitId::for_project(&path).expect("test unit");
         let end = start + 1;
@@ -374,7 +378,7 @@ mod tests {
                     .expect("target"),
             ),
             target_binding: None,
-            source_identity: FileDigest::of(b"contents"),
+            source_identity: fixture_file_key_1.clone(),
             callee_range: ByteRange { start, end },
             role: ReferenceRole::Read,
             edge_from: None,

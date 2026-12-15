@@ -13,18 +13,18 @@ async fn test_collection_documentation_source_uses_smaller_configured_and_advert
     capabilities
         .supported_features
         .push("documentation_search".to_owned());
-    capabilities.documentation_revision = Some("0123abcd".to_owned());
+    capabilities.documentation_revision = Some("0000000000000001.1".to_owned());
     let owner = json!({"source":{"kind":"package","unit":"rift://source?namespace=cargo&package=demo&path=README.md"}});
     let mut value = search_page_json("demo", None, "analyzer-v1", "first");
-    value["documentation_revision"] = json!("0123abcd");
+    value["documentation_revision"] = json!("0000000000000001.1");
     value["items"] = json!([{
         "source":"guide","unit":"rift://source?namespace=cargo&package=demo&path=README.md",
         "range":{"start":0,"end":40},"line":1,"matched_by":["content","documentation"],
         "hit":{"target":"documentation","documentation":{
-            "documentation_revision":"0123abcd",
-            "block":{"identity":"1".repeat(64),"source":owner,"content_digest":"2".repeat(64),
+            "documentation_revision":"0000000000000001.1",
+            "block":{"identity":r#"["block","README.md",0,40]"#,"source":owner,
                 "range":{"start":0,"end":40},"line":1,"kind":"prose"},
-            "source":{"identity":owner,"revision":"3".repeat(64),"content_digest":"4".repeat(64),
+            "source":{"identity":owner,
                 "origin":{"location":"dependency","package":package_json("demo"),"source_kind":"authored"},
                 "format":"markdown","media_type":"text/markdown","selection":"package_archive","byte_length":40}
         }

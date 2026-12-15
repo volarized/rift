@@ -7,7 +7,7 @@ use rift_collect::{
     CollectionStats, Collector, Coverage, Error, Evidence, Inventory, Observation, Producer,
     SourceAnchor,
 };
-use rift_core::{FileDigest, ProviderId, SourceUnitId};
+use rift_core::{FileKey, ProviderId, SourceUnitId};
 use tempfile::tempdir;
 
 fn unit(path: &str) -> SourceUnitId {
@@ -15,10 +15,10 @@ fn unit(path: &str) -> SourceUnitId {
         .expect("fixture unit")
 }
 
-fn producer(revision: &[u8], context: &[u8]) -> Producer {
+fn producer(revision: u64, context: &[u8]) -> Producer {
     Producer::new(
         ProviderId::new("fixture.collector").expect("fixture provider"),
-        FileDigest::of(revision),
+        revision,
         context.to_vec(),
     )
 }
@@ -29,10 +29,13 @@ fn inventory(dependency: Option<(&str, u8)>, filename: &str) -> Inventory {
         inventory
             .insert(
                 CollectionSource::new(
-                    rift_core::FileIdentity::Blob {
-                        id: rift_core::GitBlobId::from_bytes([revision; 20]),
-                        length: text.len() as u64,
-                    },
+                    rift_core::FileKey::captured(
+                        std::path::Path::new("fixture"),
+                        rift_core::FileIdentity::Blob {
+                            id: rift_core::GitBlobId::from_bytes([revision; 20]),
+                            length: text.len() as u64,
+                        },
+                    ),
                     unit(path),
                     None,
                     None,
@@ -112,9 +115,9 @@ impl Fixture {
             .map(|dependency| SourceAnchor {
                 unit: dependency.unit().to_string(),
                 identity: if self.stale_target {
-                    [0; 32]
+                    FileKey::released("stale".into(), "1".into(), "unknown.py".into())
                 } else {
-                    *dependency.identity().as_bytes()
+                    dependency.identity().clone()
                 },
                 range: ByteRange {
                     start: 0,
@@ -178,7 +181,7 @@ async fn restart_reuses_exact_batches_and_recollects_changed_or_missing_dependen
     let path = directory.path().join("facts.sqlite");
     let selected = [unit("entry.py"), unit("other.py")];
     let first_inventory = inventory(Some(("def f(): pass", 1)), "entry.py");
-    let id = producer(b"one", b"context");
+    let id = producer(1, b"context");
     let mut worker = Fixture::default();
     let cache = CollectionCache::open(&path).await.expect("open");
     let (cold, held) = collect(
@@ -285,7 +288,7 @@ async fn adding_a_previously_absent_unit_invalidates_its_dependent() {
         .await
         .expect("open");
     let selected = [unit("entry.py"), unit("other.py")];
-    let id = producer(b"one", b"context");
+    let id = producer(1, b"context");
     let mut worker = Fixture::default();
     let missing = inventory(None, "entry.py");
     collect(
@@ -314,7 +317,7 @@ async fn interruption_and_partial_coverage_do_not_mark_work_complete() {
     let path = directory.path().join("facts.sqlite");
     let selected = [unit("entry.py"), unit("other.py")];
     let inputs = inventory(None, "entry.py");
-    let id = producer(b"one", b"context");
+    let id = producer(1, b"context");
     let mut worker = Fixture {
         other: OtherSource::Interrupted,
         ..Fixture::default()
@@ -379,7 +382,7 @@ async fn category_context_and_parser_filename_are_independent_inputs() {
         .expect("open");
     let selected = [unit("entry.py")];
     let inputs = inventory(None, "entry.py");
-    let id = producer(b"one", b"context");
+    let id = producer(1, b"context");
     let mut worker = Fixture::default();
     collect(
         &cache,
@@ -403,10 +406,7 @@ async fn category_context_and_parser_filename_are_independent_inputs() {
     .expect("imports");
     assert_eq!(different.collected, 1);
     assert_eq!(batch[0].coverage, Coverage::Unsupported);
-    for changed in [
-        producer(b"two", b"context"),
-        producer(b"one", b"another context"),
-    ] {
+    for changed in [producer(2, b"context"), producer(1, b"another context")] {
         let (stats, _) = collect(
             &cache,
             &changed,
@@ -440,7 +440,7 @@ async fn refuses_a_split_utf8_boundary_before_checkpointing() {
         .expect("open");
     let selected = [unit("entry.py")];
     let inputs = inventory(None, "entry.py");
-    let id = producer(b"one", b"context");
+    let id = producer(1, b"context");
     let mut invalid = Fixture {
         invalid: true,
         ..Fixture::default()
@@ -477,7 +477,7 @@ async fn a_stale_target_identity_cannot_checkpoint_a_plausible_range() {
         .expect("open");
     let selected = [unit("entry.py")];
     let inputs = inventory(Some(("def f(): pass", 1)), "entry.py");
-    let id = producer(b"one", b"context");
+    let id = producer(1, b"context");
     let mut invalid = Fixture {
         stale_target: true,
         ..Fixture::default()
@@ -516,7 +516,7 @@ async fn earlier_dependency_selections_remain_reusable() {
         .await
         .expect("open");
     let selected = [unit("entry.py")];
-    let id = producer(b"one", b"context");
+    let id = producer(1, b"context");
     let mut worker = Fixture::default();
     for index in 0_u8..=16 {
         let dependency = format!("def f(): return {index}");
@@ -563,7 +563,7 @@ fn inventory_retains_large_sources_and_rejects_duplicates() {
     let id = unit("entry.py");
     let admit = |filename: &str, text: &str| {
         CollectionSource::new(
-            super::CAPTURE,
+            rift_core::FileKey::captured(std::path::Path::new("fixture"), super::CAPTURE),
             id.clone(),
             None,
             None,
@@ -574,7 +574,10 @@ fn inventory_retains_large_sources_and_rejects_duplicates() {
     };
     let mut sources = Inventory::default();
     let source = admit("entry.py", "f()").expect("admit");
-    assert_eq!(source.identity(), &FileDigest::of_identity(super::CAPTURE));
+    assert_eq!(
+        source.identity(),
+        &FileKey::captured(std::path::Path::new("fixture"), super::CAPTURE)
+    );
     assert_eq!(source.binding_revision(), 7);
     sources.insert(source).expect("insert");
     assert_eq!(sources.units().collect::<Vec<_>>(), [&id]);
@@ -623,7 +626,7 @@ fn evidence_and_coverage_must_match_admitted_occurrences() {
                 evidence: Evidence::Candidate,
                 target: Some(SourceAnchor {
                     unit: "rift://source?namespace=local&path=unknown.py".into(),
-                    identity: [0; 32],
+                    identity: FileKey::released("stale".into(), "1".into(), "unknown.py".into()),
                     range: occurrence,
                 }),
                 ..syntax
@@ -649,7 +652,7 @@ async fn invalid_selection_runs_no_collector() {
         .await
         .expect("open");
     let inputs = inventory(None, "entry.py");
-    let id = producer(b"one", b"context");
+    let id = producer(1, b"context");
     let mut worker = Fixture::default();
     let duplicate = [unit("entry.py"), unit("entry.py")];
     let missing = [unit("entry.py"), unit("missing.py")];
@@ -668,7 +671,7 @@ async fn invalid_selection_runs_no_collector() {
         );
     }
     assert!(worker.requests.is_empty());
-    let exact = producer(b"one", &vec![0; 1 << 20]);
+    let exact = producer(1, &vec![0; 1 << 20]);
     let (stats, _) = collect(
         &cache,
         &exact,
@@ -691,7 +694,7 @@ async fn a_host_deadline_leaves_the_batch_owed() {
         .expect("open");
     let selected = [unit("entry.py")];
     let inputs = inventory(None, "entry.py");
-    let id = producer(b"one", b"context");
+    let id = producer(1, b"context");
     let mut worker = rift_collect::StdioCollector::new(
         "sh".into(),
         vec!["-c".into(), "while IFS= read -r line; do :; done".into()],
@@ -739,7 +742,7 @@ async fn released_checkpoints_keep_one_unit_under_distinct_origins() {
         inventory
             .insert(
                 CollectionSource::new(
-                    super::CAPTURE,
+                    rift_core::FileKey::captured(std::path::Path::new("fixture"), super::CAPTURE),
                     selected.clone(),
                     Some(release.clone()),
                     Some(origin),
@@ -778,7 +781,7 @@ async fn released_checkpoints_keep_one_unit_under_distinct_origins() {
     let other = Revision::parse("rift://revision/pypi/other@1.2.3").expect("other release");
     assert!(
         CollectionSource::new(
-            super::CAPTURE,
+            rift_core::FileKey::captured(std::path::Path::new("fixture"), super::CAPTURE),
             selected.clone(),
             Some(other),
             Some(registry("pypi.org")),
@@ -788,7 +791,7 @@ async fn released_checkpoints_keep_one_unit_under_distinct_origins() {
         )
         .is_err()
     );
-    let id = producer(b"one", b"context");
+    let id = producer(1, b"context");
     let mut worker = Fixture::default();
     let cache = CollectionCache::open(&path).await.expect("cache");
     for inventory in &inventories {
@@ -854,7 +857,7 @@ async fn a_cache_of_another_layout_is_dropped_and_collected_again() {
     }
     let selected = [unit("entry.py")];
     let inventory = inventory(None, "entry.py");
-    let id = producer(b"one", b"context");
+    let id = producer(1, b"context");
     let mut worker = Fixture::default();
 
     let cache = CollectionCache::open(&path).await.expect("open");
@@ -898,7 +901,7 @@ async fn partial_sources_warn_once_per_collection_run() {
         .await
         .expect("cache");
     let inputs = inventory(None, "entry.py");
-    let producer = producer(b"partial", b"context");
+    let producer = producer(3, b"context");
     let stats = cache
         .collect(
             &producer,

@@ -61,14 +61,6 @@ impl WorkspaceRevision {
             serial: self.serial.saturating_add(1),
         }
     }
-
-    /// The revision's bytes, as derived identity material absorbs them.
-    pub(crate) fn to_bytes(self) -> [u8; 16] {
-        let mut bytes = [0_u8; 16];
-        bytes[..8].copy_from_slice(&self.origin.to_be_bytes());
-        bytes[8..].copy_from_slice(&self.serial.to_be_bytes());
-        bytes
-    }
 }
 
 impl std::fmt::Display for WorkspaceRevision {
@@ -413,14 +405,14 @@ impl BuildRead {
         let executable = metadata_is_executable(metadata);
         let content = peer.index.held_content(
             path,
-            rift_core::FileDigest::of_identity(identity),
+            &rift_core::FileKey::captured(std::path::Path::new(path.as_str()), identity),
             executable,
         )?;
         peer.taken.fetch_add(1, Ordering::Relaxed);
         Some(TextSourceFile::holding(
             path.clone(),
             content,
-            rift_core::FileDigest::of_identity(identity),
+            rift_core::FileKey::captured(std::path::Path::new(path.as_str()), identity),
             executable,
             ReadRecord {
                 identity,
@@ -435,18 +427,17 @@ impl BuildRead {
         self.proof.clone()
     }
 
-    /// What reading `bytes` at `path` through `file` observed: `before` is the stat the
+    /// What reading `path` through `file` observed: `before` is the stat the
     /// open handle reported before the read and `after` the one it reported after.
     ///
     /// A file whose stat moved during the read has no identity its bytes are known to
     /// match, so it keeps an unproven stat identity and the next capture reads it again.
-    /// A tracked file holds the blob its Git index entry stages when its stat proves it,
-    /// or else when its bytes are that blob's, so one tree state keys each tracked file
-    /// by its blob whichever build reads it. Every other file is keyed by its stat.
+    /// A tracked file holds the blob its Git index entry stages only when its stat proves
+    /// it. Every other file is keyed by the stat captured from its open handle.
     pub(crate) fn record(
         &self,
         path: &ProjectPath,
-        (file, bytes): (&fs::File, &[u8]),
+        file: &fs::File,
         before: FileStat,
         after: FileStat,
     ) -> ReadRecord {
@@ -476,9 +467,7 @@ impl BuildRead {
             };
         }
         ReadRecord {
-            identity: git
-                .blob_of_content(path.as_str(), bytes)
-                .unwrap_or(FileIdentity::Stat(before)),
+            identity: FileIdentity::Stat(before),
             stat: before,
             proven: stat_proven,
         }

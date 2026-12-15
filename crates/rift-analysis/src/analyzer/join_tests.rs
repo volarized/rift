@@ -35,18 +35,18 @@ fn named_commonjs_analysis(
     let language = ShippedLanguage::JavaScript.language();
     let paths = ["index.js", "lib/entry.js", "lib/request.js", "lib/other.js"]
         .map(|path| rift_core::ProjectPath::new(path).expect("fixture path"));
+    let texts = [
+        "module.exports = require('./lib/entry');",
+        entry,
+        target,
+        "exports.check = function () {};",
+    ];
+    let keys = texts.map(crate::test_capture::digest);
     let sources = paths
         .iter()
-        .zip([
-            "module.exports = require('./lib/entry');",
-            entry,
-            target,
-            "exports.check = function () {};",
-        ])
-        .map(|(path, source)| {
-            crate::PackageSource::new(path, source)
-                .with_identity(rift_core::FileDigest::of(source.as_bytes()))
-        })
+        .zip(texts)
+        .zip(&keys)
+        .map(|((path, source), key)| crate::PackageSource::new(path, source).with_identity(key))
         .collect::<Vec<_>>();
     let metadata_path = rift_core::ProjectPath::new("package.json").expect("metadata path");
     let metadata_source = if conflicting_subpath {
@@ -1245,9 +1245,8 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
     use rift_core::{ContributionOrigin, SourceKind, SourceLocation};
     use rift_protocol::documentation::DocumentationConfiguration;
     use rift_protocol::read::{PackageIdentity, PathPattern};
-    use sha2::Digest as _;
 
-    use crate::archive::{ArchiveDigest, ArchiveFormat, ArchiveLimits, read_archive};
+    use crate::archive::{ArchiveFormat, ArchiveLimits, read_archive};
     use crate::{
         DocumentationSelection, ExactPackageInput, ExactPackageLimits, PackageAnalyzer,
         PackageFileSelection, PackageImportRoot, PackageImportRootOrigin, PackageLanguage,
@@ -1297,15 +1296,13 @@ fn test_a_package_archive_is_selected_and_analyzed_as_global_ingestion_does() {
     let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gzip.write_all(&tar).expect("a gzip stream");
     let archive = gzip.finish().expect("a gzip archive");
-    let digest = ArchiveDigest::Sha256(sha2::Sha256::digest(&archive).into());
     let files = read_archive(
         &archive,
         ArchiveFormat::TarGzip,
-        &digest,
         Some("beacon-1.0.0"),
         ArchiveLimits::default(),
     )
-    .expect("a verified archive");
+    .expect("a decoded archive");
 
     let documentation = DocumentationSelection::new(&DocumentationConfiguration::default())
         .expect("the documentation selection compiles");

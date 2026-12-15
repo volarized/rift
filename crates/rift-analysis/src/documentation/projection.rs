@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rift_protocol::documentation::{
-    DocumentationBlock, DocumentationContentIdentity, DocumentationDigest, DocumentationSource,
+    DocumentationBlock, DocumentationContentIdentity, DocumentationRecordKey, DocumentationSource,
     DocumentationSourceFormat, DocumentationSourceIdentity,
 };
 use rift_protocol::identity::SymbolFqdn;
@@ -78,7 +78,7 @@ struct ResolvedMapping<'layer> {
 pub struct DocumentationLayer<'collection> {
     collections: Vec<HeldCollection<'collection>>,
     mappings: Vec<(DocumentIdentity, Mapping)>,
-    blocks: Vec<(DocumentationDigest, BlockAddress)>,
+    blocks: Vec<(DocumentationRecordKey, BlockAddress)>,
     sources: Vec<(DocumentationContentIdentity, u32)>,
 }
 
@@ -145,7 +145,7 @@ impl<'collection> DocumentationLayer<'collection> {
     pub fn associate_document(
         &mut self,
         identity: DocumentIdentity,
-        block_identity: &DocumentationDigest,
+        block_identity: &DocumentationRecordKey,
     ) -> Result<(), RiftError> {
         let address = self.owned_block_address(block_identity)?;
         let (owned, end) = self.owner_mapping(&identity, address);
@@ -180,7 +180,7 @@ impl<'collection> DocumentationLayer<'collection> {
     /// Refuses unknown blocks or blocks without an owning symbol.
     pub fn associate_documents<'pair>(
         &mut self,
-        pairs: impl IntoIterator<Item = (DocumentIdentity, &'pair DocumentationDigest)>,
+        pairs: impl IntoIterator<Item = (DocumentIdentity, &'pair DocumentationRecordKey)>,
     ) -> Result<(), RiftError> {
         let mut placed = BTreeSet::new();
         let mut pending = Vec::new();
@@ -231,7 +231,7 @@ impl<'collection> DocumentationLayer<'collection> {
     pub fn rank_document_owner(
         &mut self,
         identity: &DocumentIdentity,
-        block_identity: &DocumentationDigest,
+        block_identity: &DocumentationRecordKey,
         order: usize,
     ) -> Result<(), RiftError> {
         let address = self.owned_block_address(block_identity)?;
@@ -256,7 +256,7 @@ impl<'collection> DocumentationLayer<'collection> {
     /// The address of an attached-comment block a declaration may own.
     fn owned_block_address(
         &self,
-        block_identity: &DocumentationDigest,
+        block_identity: &DocumentationRecordKey,
     ) -> Result<BlockAddress, RiftError> {
         let address = self.block_address(block_identity).ok_or_else(|| {
             errors::analysis::documentation_target_missing()
@@ -313,7 +313,7 @@ impl<'collection> DocumentationLayer<'collection> {
             })
     }
 
-    fn block_address(&self, identity: &DocumentationDigest) -> Option<BlockAddress> {
+    fn block_address(&self, identity: &DocumentationRecordKey) -> Option<BlockAddress> {
         let position = self
             .blocks
             .binary_search_by(|(existing, _)| existing.cmp(identity))
@@ -323,7 +323,7 @@ impl<'collection> DocumentationLayer<'collection> {
 
     fn located_block(
         &self,
-        identity: &DocumentationDigest,
+        identity: &DocumentationRecordKey,
     ) -> Option<(&DocumentationCollection, &DocumentationBlock)> {
         let address = self.block_address(identity)?;
         Some((self.collection_at(address), self.block_at(address)))
@@ -368,7 +368,7 @@ impl<'layer> ProjectionLayer<'layer> {
 /// The layers one read projects its ranked candidates onto, in lookup order.
 ///
 /// Joining a layer costs nothing beyond the reference: the mappings were built with the
-/// layer. Two layers never hold the same block, because a block identity digests its
+/// layer. Two layers never hold the same block, because a block identity includes its
 /// source identity and a project path and a package unit never name the same source.
 #[derive(Debug, Default)]
 pub struct DocumentationProjection<'layer> {
@@ -519,7 +519,7 @@ impl<'layer> DocumentationProjection<'layer> {
         &self,
         identity: &DocumentIdentity,
     ) -> Option<(&DocumentationCollection, &DocumentationBlock)> {
-        let digest = DocumentationDigest(
+        let digest = DocumentationRecordKey(
             identity
                 .as_str()
                 .strip_prefix("\u{1f}documentation-block/")?
@@ -544,7 +544,7 @@ impl Projected {
     fn for_mapping(
         chosen: Option<ResolvedMapping<'_>>,
         target: DocumentationProjectionTarget,
-        owner_answers: &BTreeSet<&DocumentationDigest>,
+        owner_answers: &BTreeSet<&DocumentationRecordKey>,
     ) -> Result<Self, RiftError> {
         let Some(mapping) = chosen else {
             return Ok(Self::Original);
@@ -614,7 +614,7 @@ fn layer_sources(
 /// Block identities across a layer's collections, sorted, each held by one collection.
 fn layer_blocks(
     collections: &[HeldCollection<'_>],
-) -> Result<Vec<(DocumentationDigest, BlockAddress)>, RiftError> {
+) -> Result<Vec<(DocumentationRecordKey, BlockAddress)>, RiftError> {
     let mut blocks = Vec::new();
     for (collection, held) in (0_u32..).zip(collections) {
         u32::try_from(held.collection().index().blocks.len()).map_err(|_| {
@@ -977,8 +977,8 @@ fn push_or_union(
 mod tests {
     use rift_error::RiftError;
     use rift_protocol::documentation::{
-        DocumentationBlockKind, DocumentationContentIdentity, DocumentationDigest,
-        DocumentationIndex, DocumentationSelectionReason, DocumentationSource,
+        DocumentationBlockKind, DocumentationContentIdentity, DocumentationIndex,
+        DocumentationRecordKey, DocumentationSelectionReason, DocumentationSource,
         DocumentationSourceFormat, DocumentationSourceIdentity,
     };
     use rift_protocol::read::{
@@ -988,7 +988,7 @@ mod tests {
         DocumentIdentity, FieldSet, RankedIdentity, RankingInput, RankingInputKind,
     };
 
-    use crate::documentation::{DocumentationCollection, content_digest, documentation_revision};
+    use crate::documentation::{DocumentationCollection, documentation_revision, fixture_key};
 
     use super::{
         DocumentationLayer, DocumentationProjection, DocumentationProjectionTarget, HeldCollection,
@@ -1004,8 +1004,7 @@ mod tests {
         };
         DocumentationSource {
             identity,
-            revision: content_digest(b"tree"),
-            content_digest: content_digest(text.as_bytes()),
+
             origin: SymbolOrigin {
                 location: Some(SourceLocationKind::Project),
                 package: None,
@@ -1035,9 +1034,8 @@ mod tests {
         symbol: Option<SymbolFqdn>,
     ) -> rift_protocol::documentation::DocumentationBlock {
         rift_protocol::documentation::DocumentationBlock {
-            identity: content_digest(identity.as_bytes()),
+            identity: fixture_key(identity.as_bytes()),
             source: source.identity.clone(),
-            content_digest: content_digest(identity.as_bytes()),
             heading_path: headings
                 .iter()
                 .enumerate()
@@ -1078,11 +1076,8 @@ mod tests {
                 &right.identity,
             ))
         });
-        let selection_digest =
-            super::super::input::source_selection_digest(sources.iter()).expect("selection digest");
         DocumentationCollection::new(DocumentationIndex {
             documentation_revision: documentation_revision(),
-            selection_digest,
             sources,
             blocks,
             links: Vec::new(),
@@ -1265,7 +1260,7 @@ mod tests {
             let block = projection
                 .block(projected[0].order()[0].identity())
                 .expect("projected block");
-            assert_eq!(block.identity, content_digest(b"guide"));
+            assert_eq!(block.identity, fixture_key(b"guide"));
             assert!(projection.source(&source.identity).is_some());
         }
     }
@@ -1313,7 +1308,7 @@ mod tests {
                 .block(first[0].order()[0].identity())
                 .expect("first mapped block")
                 .identity,
-            content_digest(b"first")
+            fixture_key(b"first")
         );
     }
 
@@ -1403,7 +1398,7 @@ mod tests {
         let selected = projection
             .block(projected[0].order()[0].identity())
             .expect("selected block");
-        assert_eq!(selected.identity, content_digest(b"earlier"));
+        assert_eq!(selected.identity, fixture_key(b"earlier"));
     }
 
     #[test]
@@ -1733,7 +1728,7 @@ mod tests {
                 .block(projected[0].order()[0].identity())
                 .expect("located block")
                 .identity,
-            content_digest(b"second")
+            fixture_key(b"second")
         );
     }
 
@@ -1759,7 +1754,7 @@ mod tests {
         let unknown = layer
             .associate_document(
                 DocumentIdentity::new("package-owner").expect("identity"),
-                &content_digest(b"unknown"),
+                &fixture_key(b"unknown"),
             )
             .expect_err("unknown block");
         assert_eq!(
@@ -1783,8 +1778,8 @@ mod tests {
     /// the collection, the owned block identities, and the unowned one.
     fn owned_blocks() -> (
         DocumentationCollection,
-        Vec<DocumentationDigest>,
-        DocumentationDigest,
+        Vec<DocumentationRecordKey>,
+        DocumentationRecordKey,
     ) {
         let source = source(
             "src/lib.rs",
@@ -1828,7 +1823,7 @@ mod tests {
     #[test]
     fn pairs_associated_in_one_pass_equal_pairs_associated_one_at_a_time() {
         let (collection, digests, unowned) = owned_blocks();
-        let unknown = content_digest(b"absent");
+        let unknown = fixture_key(b"absent");
         let layer = || bounded(&[&collection]);
         let package = |name: &str| DocumentIdentity::new(name).expect("package identity");
         let guide = "rift://symbol/local/~/rust/@file/src/lib.rs#guide".to_string();

@@ -8,6 +8,12 @@ use rift_syntax::{
 };
 
 fn analyze(filename: &str, text: &str) -> SyntaxDocument {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::analyze").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new(filename).expect("fixture path");
     let extension = filename.rsplit_once('.').expect("fixture extension").1;
     let provider = registry::provider_for_extension(extension).expect("shipped grammar");
@@ -16,7 +22,7 @@ fn analyze(filename: &str, text: &str) -> SyntaxDocument {
             SyntaxSource {
                 path: &path,
                 text,
-                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
         )
@@ -164,13 +170,19 @@ fn occurrences(
     language: JvmLanguage,
     category: JvmOccurrenceKind,
 ) -> (bool, Vec<&str>) {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::occurrences").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let path = ProjectPath::new("source").expect("fixture path");
     let found = language
         .occurrences(
             SyntaxSource {
                 path: &path,
                 text,
-                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             },
             SyntaxLimits::default(),
             category,

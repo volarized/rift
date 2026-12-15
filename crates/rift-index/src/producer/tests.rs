@@ -52,15 +52,17 @@ fn click() -> PackagePublication {
     let notes = ProjectPath::new("click/notes.txt".to_owned()).expect("notes path");
     let captured = tempfile::NamedTempFile::new().expect("notes fixture");
     std::fs::write(captured.path(), NOTES).expect("notes bytes");
-    let digest =
-        rift_core::FileDigest::of_identity(rift_protocol::file_identity::FileIdentity::Stat(
+    let digest = rift_core::FileKey::captured(
+        captured.path(),
+        rift_protocol::file_identity::FileIdentity::Stat(
             rift_protocol::file_identity::FileStat::of(
                 &captured.as_file().metadata().expect("notes stat"),
             ),
-        ));
+        ),
+    );
     let sources = [
         PackageSource::new(&path, SOURCE),
-        PackageSource::new(&notes, NOTES).with_identity(digest),
+        PackageSource::new(&notes, NOTES).with_identity(&digest),
     ];
     let roots = [PackageImportRoot::new(
         None,

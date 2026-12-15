@@ -23,7 +23,6 @@ use rift_server::{
     AnalyzedCommit, FillPlan, FillProgress, HistoryAnalysis, PendingCommit, RiftError,
     StoredHistory,
 };
-use sha2::{Digest as _, Sha256};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -82,7 +81,7 @@ impl FillBounds {
 
 /// The derivation revision one store file is keyed on: what decides the
 /// lexical rows - the analyzer revision, corpus shape, and index-owned tables -
-/// beside collection bounds, the strategy and the releases it selects, since
+/// beside the strategy and the releases it selects, since
 /// a commit analyzed under one strategy is compared with another commit than
 /// under the other.
 pub(crate) fn store_revision(
@@ -90,15 +89,12 @@ pub(crate) fn store_revision(
     configuration: &ConfigurationState,
 ) -> String {
     let history = configuration.history_configuration();
-    let mut hasher = Sha256::new();
-    hasher.update(derivation_revision(analyzer_revision, configuration).as_bytes());
-    hasher.update([0]);
-    hasher.update(format!("{:?}", history.strategy).as_bytes());
-    for release in &history.releases {
-        hasher.update([0]);
-        hasher.update(release.as_bytes());
-    }
-    data_encoding::HEXLOWER.encode(&hasher.finalize())
+    serde_json::json!([
+        derivation_revision(analyzer_revision, configuration),
+        history.strategy,
+        history.releases,
+    ])
+    .to_string()
 }
 
 pub(crate) fn owner_store_revision(
@@ -109,10 +105,7 @@ pub(crate) fn owner_store_revision(
 ) -> Result<String, RiftError> {
     let identity = crate::storage::owner::workspace_identity(root, owner)?;
     let revision = store_revision(analyzer_revision, configuration);
-    let mut hasher = Sha256::new();
-    hasher.update(revision.as_bytes());
-    hasher.update([0]);
-    match rift_history::Repository::open(root) {
+    let selected = match rift_history::Repository::open(root) {
         Ok(repository) => {
             let prefix = repository
                 .root()
@@ -123,25 +116,17 @@ pub(crate) fn owner_store_revision(
             {
                 return Ok(revision);
             }
-            hasher.update(prefix.as_os_str().as_encoded_bytes());
-            hasher.update([0]);
-            let owner = rift_protocol::canonical::canonical_json(owner).map_err(|error| {
-                errors::history_store::database()
-                    .operation("encode history owner")
-                    .detail(error)
-                    .error()
-            })?;
-            hasher.update(owner.as_bytes());
+            serde_json::json!([revision, prefix.as_os_str().as_encoded_bytes(), owner]).to_string()
         }
         Err(error) if error.slug() == errors::history::unversioned::SLUG => {
             if matches!(owner, rift_protocol::identity::SymbolNamespace::Local) {
                 return Ok(revision);
             }
-            hasher.update(identity.as_bytes());
+            serde_json::json!([revision, identity]).to_string()
         }
         Err(error) => return Err(error),
-    }
-    Ok(data_encoding::HEXLOWER.encode(&hasher.finalize()))
+    };
+    Ok(selected)
 }
 
 /// One served workspace's history lane: the store handle every snapshot attaches.

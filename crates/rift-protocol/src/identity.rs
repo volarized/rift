@@ -71,9 +71,6 @@ pub const SYMBOL_FQDN_PATTERN: &str = concat!(
 
 const NAMESPACE_BOUNDARY: &str = "/~/";
 
-/// Encoded width of a complete SHA-256 revision.
-const REVISION_HEX_BYTES: usize = 64;
-
 /// RFC 3986 path characters, excluding the hierarchy delimiter and `~`.
 const COMPONENT_ESCAPE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
@@ -141,63 +138,6 @@ pub enum SymbolNamespace<RegistryField = String> {
 
 /// Namespace selected by a symbol address. Package registry selection travels separately.
 pub type SymbolAddressNamespace = SymbolNamespace<()>;
-
-/// Complete lowercase SHA-256 digest of immutable source bytes.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
-#[serde(transparent)]
-pub struct SourceDigest(String);
-
-impl SourceDigest {
-    /// Accepts the complete immutable source digest.
-    ///
-    /// # Errors
-    /// Returns `digest_invalid` for an incomplete or noncanonical digest.
-    pub fn parse(value: &str) -> Result<Self, RiftError> {
-        if !source_digest_is_valid(value) {
-            return errors::core::digest_invalid().fail();
-        }
-        Ok(Self(value.to_owned()))
-    }
-
-    /// Returns the complete lowercase digest.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl<'de> Deserialize<'de> for SourceDigest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        if !source_digest_is_valid(&value) {
-            return Err(serde::de::Error::custom("invalid complete source digest"));
-        }
-        Ok(Self(value))
-    }
-}
-
-impl schemars::JsonSchema for SourceDigest {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        "SourceDigest".into()
-    }
-
-    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        schemars::json_schema!({
-            "type": "string",
-            "minLength": REVISION_HEX_BYTES,
-            "maxLength": REVISION_HEX_BYTES,
-            "pattern": "^[0-9a-f]{64}$",
-            "description": "Complete lowercase SHA-256 digest of immutable source bytes."
-        })
-    }
-}
-
-fn source_digest_is_valid(value: &str) -> bool {
-    value.len() == REVISION_HEX_BYTES
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
 
 /// A namespace-scoped lookup identity for captures and routing.
 /// [`SymbolAddress`] names the logical public symbol independently of its owner.

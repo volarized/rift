@@ -129,28 +129,6 @@ impl GitIndexSnapshot {
         blob_identity(entry, metadata.len())
     }
 
-    /// The blob identity of `bytes`, just read from the workspace file at `path`, when
-    /// they are the bytes its entry stages: Git's racy-clean comparison, for a file whose
-    /// stat cannot prove it.
-    ///
-    /// A racy entry, a checkout that rewrote the file with the same bytes, and a changed
-    /// executable bit all leave the stat unable to prove the blob while the bytes still
-    /// hold it. Git hashes such a file to tell, and so does this: only when the length
-    /// equals the one the entry records, so a file of another length is never hashed. The
-    /// key names the bytes alone; the executable bit is recorded beside it.
-    #[must_use]
-    pub fn blob_of_content(&self, path: &str, bytes: &[u8]) -> Option<FileIdentity> {
-        let (entry, _) = self.checked_entry(path)?;
-        let length = u64::try_from(bytes.len()).ok()?;
-        if u64::from(entry.stat.size) != length & u64::from(u32::MAX) {
-            return None;
-        }
-        let hashed = gix::objs::compute_hash(entry.id.kind(), gix::objs::Kind::Blob, bytes).ok()?;
-        (hashed == entry.id)
-            .then(|| blob_identity(entry, length))
-            .flatten()
-    }
-
     /// The unconflicted entry Git checks at the workspace path `path`, and whether its
     /// mode is executable: a regular file neither assumed valid, skipped in the worktree,
     /// nor only intended to add.
@@ -253,50 +231,6 @@ mod tests {
         for path in ["edited.rs", "racy.rs", "untracked.rs"] {
             let file = fs::File::open(root.join(path)).expect("open");
             assert_eq!(snapshot.blob(path, &file), None, "{path} names no blob");
-        }
-    }
-
-    #[test]
-    fn the_bytes_of_a_racy_or_touched_file_name_the_blob_they_hold() {
-        let directory = tempfile::tempdir().expect("workspace");
-        let root = directory.path();
-        fixture::init(root);
-        for path in ["racy.rs", "edited.rs", "grown.rs"] {
-            write_settled(root, path, b"pub fn kept() {}\n");
-        }
-        fixture::commit_all(root, "initial");
-        fs::File::options()
-            .write(true)
-            .open(root.join("racy.rs"))
-            .expect("racy handle")
-            .set_modified(SystemTime::now() + Duration::from_secs(60))
-            .expect("a modification time after the index file's");
-        fs::write(root.join("edited.rs"), b"pub fn kept() {}\r").expect("same length");
-        fs::write(root.join("grown.rs"), b"pub fn kept() {}\n\n").expect("grown");
-        write_settled(root, "untracked.rs", b"pub fn kept() {}\n");
-        let snapshot = GitIndexSource::open(root)
-            .expect("a versioned workspace")
-            .snapshot()
-            .expect("index snapshot");
-        let racy = fs::File::open(root.join("racy.rs")).expect("open");
-        assert_eq!(snapshot.blob("racy.rs", &racy), None, "no stat proves it");
-        let Some(FileIdentity::Blob { id, length }) =
-            snapshot.blob_of_content("racy.rs", b"pub fn kept() {}\n")
-        else {
-            panic!("the staged bytes name their blob");
-        };
-        assert_eq!(id.to_string(), fixture::hash_object(root, "racy.rs"));
-        assert_eq!(length, 17);
-        for (path, bytes) in [
-            ("edited.rs", &b"pub fn kept() {}\r"[..]),
-            ("grown.rs", &b"pub fn kept() {}\n\n"[..]),
-            ("untracked.rs", &b"pub fn kept() {}\n"[..]),
-        ] {
-            assert_eq!(
-                snapshot.blob_of_content(path, bytes),
-                None,
-                "{path} holds no staged blob"
-            );
         }
     }
 

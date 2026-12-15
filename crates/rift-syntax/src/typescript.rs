@@ -192,7 +192,7 @@ impl SyntaxProvider for TypeScriptSyntaxProvider {
 
 #[cfg(test)]
 mod tests {
-    use rift_core::{PROVIDER_SYMBOL_ID_BYTES_MAX, ProjectPath};
+    use rift_core::ProjectPath;
     use rift_protocol::read::SymbolKind;
 
     use super::*;
@@ -202,13 +202,23 @@ mod tests {
     }
 
     fn analyze(text: &str) -> SyntaxDocument {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::analyze").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
+        analyze_with_key(text, &fixture_file_key_1)
+    }
+
+    fn analyze_with_key(text: &str, key: &rift_core::FileKey) -> SyntaxDocument {
         TypeScriptDialect::TypeScript
             .provider()
             .analyze(
                 SyntaxSource {
                     path: &path(),
                     text,
-                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                    identity: Some(key),
                 },
                 SyntaxLimits::default(),
             )
@@ -217,6 +227,16 @@ mod tests {
 
     #[test]
     fn declaration_file_path_modes_match_provider_facts() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::declaration_file_path_modes_match_provider_facts"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let provider = TypeScriptDialect::TypeScript.provider();
         let alias = "type Public = import('./contract.js').Shape & { readonly width: number };";
         let text = format!(
@@ -245,7 +265,7 @@ mod tests {
                     SyntaxSource {
                         path: &path,
                         text: &text,
-                        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                        identity: Some(&fixture_file_key_1),
                     },
                     SyntaxLimits::DEFAULT,
                 )
@@ -608,6 +628,16 @@ mod tests {
     /// typescript, JSX values included.
     #[test]
     fn test_tsx_documents_extract_the_typescript_declaration_kinds() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_tsx_documents_extract_the_typescript_declaration_kinds"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let text = "export interface BannerProps { label: string }\nconst render = <T,>(value: T) => <div>{value}</div>;\nexport class Banner {\n  private draw(): void {}\n}\n";
         let tsx_path = ProjectPath::new("src/Banner.tsx").expect("valid fixture path");
         let document = TypeScriptDialect::Tsx
@@ -616,7 +646,7 @@ mod tests {
                 SyntaxSource {
                     path: &tsx_path,
                     text,
-                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -657,6 +687,12 @@ mod tests {
     /// opens a type construct.
     #[test]
     fn test_tsx_bytes_split_the_dialects() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::test_tsx_bytes_split_the_dialects").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let text = "const render = <T,>(value: T) => <div>{value}</div>;\nexport function App(): unknown {\n  return <main>{render(\"beacon\")}</main>;\n}\n";
         let tsx_path = ProjectPath::new("src/App.tsx").expect("valid fixture path");
         let through_tsx = TypeScriptDialect::Tsx
@@ -665,7 +701,7 @@ mod tests {
                 SyntaxSource {
                     path: &tsx_path,
                     text,
-                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -686,7 +722,7 @@ mod tests {
                 SyntaxSource {
                     path: &tsx_path,
                     text,
-                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -706,12 +742,22 @@ mod tests {
 
     #[test]
     fn test_provider_enforces_source_syntax_element_and_depth_limits() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_provider_enforces_source_syntax_element_and_depth_limits"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let bounded = |limits: SyntaxLimits, text: &str| {
             TypeScriptSyntaxProvider::new(TypeScriptDialect::TypeScript).analyze(
                 SyntaxSource {
                     path: &path(),
                     text,
-                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 limits,
             )
@@ -754,12 +800,10 @@ mod tests {
         assert!(!document.has_errors());
     }
 
-    /// An interface named past `PROVIDER_SYMBOL_ID_BYTES_MAX` bytes declares
-    /// nothing; the type alias beside it stays, and the document counts the
-    /// one it left out.
+    /// A long interface name retains its declaration alongside the following type alias.
     #[test]
-    fn test_a_declaration_past_the_name_bound_emits_no_symbol() {
-        let name = "i".repeat(PROVIDER_SYMBOL_ID_BYTES_MAX + 1);
+    fn test_a_long_declaration_retains_its_symbol() {
+        let name = "i".repeat(8_192 + 1);
         let text = format!("interface {name} {{}}\ntype Kept = string;\n");
         let document = analyze(&text);
         let names = document
@@ -767,8 +811,8 @@ mod tests {
             .iter()
             .map(|symbol| symbol.qualified_name.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(names, ["Kept"]);
-        assert_eq!(document.left_out_declaration_count(), 1);
+        assert_eq!(names, [name.as_str(), "Kept"]);
+        assert_eq!(document.left_out_declaration_count(), 0);
     }
 
     /// A member signature carries the `JSDoc` written above it inside the
@@ -837,13 +881,20 @@ mod tests {
     }
     #[test]
     fn test_original_ambient_global_keeps_source_ranges_and_global_scope() {
-        let text = include_str!("../../rift-analysis/tests/fixtures/types-node-buffer.d.ts");
-        let document = analyze(text);
-        assert!(!document.has_errors());
-        assert_eq!(
-            document.source_identity(),
-            Some(&rift_core::FileDigest::of(text.as_bytes()))
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_original_ambient_global_keeps_source_ranges_and_global_scope"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
         );
+
+        let text = include_str!("../../rift-analysis/tests/fixtures/types-node-buffer.d.ts");
+        let document = analyze_with_key(text, &fixture_file_key_1);
+        assert!(!document.has_errors());
+        assert_eq!(document.source_identity(), Some(&fixture_file_key_1));
         let declaration = document
             .symbols()
             .iter()
@@ -899,21 +950,28 @@ mod tests {
 
     #[test]
     fn test_ambient_global_keeps_malformed_declarations_and_blocks_unknown() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_ambient_global_keeps_malformed_declarations_and_blocks_unknown"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         for text in [
             "declare module \"node:buffer\" { global { interface Broken { field: } } }",
             "declare module \"node:buffer\" { global { function broken(: void; } }",
             "declare module \"node:buffer\" { global { interface Broken {}",
             "declare module \"node:buffer\" { function broken(: void; global { interface Valid {} } }",
         ] {
-            let document = analyze(text);
+            let document = analyze_with_key(text, &fixture_file_key_1);
             assert!(
                 document.has_errors(),
                 "malformed source remains unknown: {text}"
             );
-            assert_eq!(
-                document.source_identity(),
-                Some(&rift_core::FileDigest::of(text.as_bytes()))
-            );
+            assert_eq!(document.source_identity(), Some(&fixture_file_key_1));
         }
     }
 

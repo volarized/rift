@@ -1,6 +1,6 @@
 //! Publication logging for suppressed framework interpretation.
 
-use rift_core::{FileDigest, ProjectPath};
+use rift_core::ProjectPath;
 use rift_error::errors;
 use rift_syntax::{ByteRange, SyntaxLimits, SyntaxSource};
 
@@ -8,9 +8,19 @@ use super::{FrameworkContext, ResolvedFramework};
 
 #[test]
 fn each_publication_logs_one_framework_refusal_per_affected_source() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::each_publication_logs_one_framework_refusal_per_affected_source"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let paths = ["first.ts", "second.ts"].map(|name| ProjectPath::new(name).expect("source path"));
     let text = "export const ordinary = 1;";
-    let digest = FileDigest::of(text.as_bytes());
+    let digest = fixture_file_key_1.clone();
     let limits = SyntaxLimits::default();
     let parse = |source: SyntaxSource<'_>| {
         rift_syntax::ShippedLanguage::TypeScript
@@ -39,14 +49,18 @@ fn each_publication_logs_one_framework_refusal_per_affected_source() {
                 .cloned()
                 .map(|path| (path, framework.clone()))
                 .collect(),
-            digests: paths.iter().cloned().map(|path| (path, digest)).collect(),
+            digests: paths
+                .iter()
+                .cloned()
+                .map(|path| (path, digest.clone()))
+                .collect(),
             ..FrameworkContext::default()
         };
         for path in &paths {
             let source = SyntaxSource {
                 path,
                 text,
-                identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                identity: Some(&fixture_file_key_1),
             };
             let ordinary = parse(source);
             let (published, warnings, calls) = context

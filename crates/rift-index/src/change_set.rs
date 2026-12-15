@@ -3,13 +3,13 @@
 //! A filesystem event names paths, and a change tool knows the paths it wrote. Both
 //! arrive here as observations, and this module turns them into the value the workspace
 //! index and the lexical index both consume: one [`ChangeSet`] naming exactly the files
-//! whose bytes differ from the published ones.
+//! whose captured identities differ from the published ones.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
-pub use rift_analysis::FileDigest;
-use rift_core::ProjectPath;
+pub use rift_analysis::FileKey;
+use rift_core::{FileState, ProjectPath};
 
 use crate::WorkspaceIndexWarning;
 
@@ -18,14 +18,13 @@ use crate::WorkspaceIndexWarning;
 /// keyed.
 ///
 /// An identity key names the content without hashing it: a committed blob, a stat the
-/// build proved, or a key unique to one observation whose bytes differ from the
-/// publication's. A file past the per-file byte bound has no key, and neither has a path
+/// build proved, or a captured working-tree stat record. A file past the per-file byte bound has no key, and neither has a path
 /// that holds no file. The warning is what tells the two apart, so a left-out file that is
 /// deleted is a removal and one still on disk is not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileRecord {
     /// The file at the path, as its identity key with its executable bit.
-    Identity(FileDigest),
+    Identity(FileState),
     /// A file at the path left out of the index before it was keyed, and the warning
     /// naming why.
     LeftOut(WorkspaceIndexWarning),
@@ -36,7 +35,7 @@ pub enum FileRecord {
 pub enum PathChange {
     /// The publication holds no file at this path and the filesystem now does.
     Added,
-    /// Both hold a file at this path, and their bytes differ.
+    /// Both hold a file at this path, and their captured identities differ.
     Modified,
     /// The publication holds a file at this path and the filesystem no longer does,
     /// or the workspace's policy no longer includes it.
@@ -106,9 +105,9 @@ impl PathChanges {
     /// Each observation carries the path's current record, or nothing when the path holds
     /// no file the workspace includes - a deleted file and one the policy stopped
     /// including are the same removal to the index. An observation whose record equals the
-    /// published one is dropped: an editor writing through a temporary file and renaming
-    /// it, and a `touch`, both report paths whose bytes did not change, and neither is
-    /// worth a reparse. A file left out under the same warning on both sides is dropped
+    /// published one is dropped. A changed stat or executable bit requires a reparse,
+    /// including a touch or replacement whose bytes happen to be equal. A file left out
+    /// under the same warning on both sides is dropped
     /// too, and a left-out file that is gone is removed, which is what drops its warning.
     ///
     /// Work is one lookup per observation, so the caller's own bound on how many paths it
@@ -134,19 +133,26 @@ impl PathChanges {
     /// capture holds is added. A request that captured the tree itself uses this, because
     /// its capture already read every visible file.
     #[must_use]
-    pub fn between(published: &WorkspaceDigests, captured: &WorkspaceDigests) -> Self {
-        let observed = captured
-            .iter()
-            .map(|(path, digest)| (path.clone(), Some(FileRecord::Identity(digest))))
-            .chain(
-                published
-                    .iter()
-                    .filter(|(path, _)| captured.get(path).is_none())
-                    .map(|(path, _)| (path.clone(), None)),
-            );
-        Self::resolve(observed, |path| {
-            published.get(path).map(FileRecord::Identity)
-        })
+    pub fn between<K: Clone + PartialEq>(
+        published: &WorkspaceFileKeys<K>,
+        captured: &WorkspaceFileKeys<K>,
+    ) -> Self {
+        let mut changes = Self::default();
+        for (path, current) in captured.iter() {
+            match published.get(path) {
+                None => changes.classify(path.clone(), PathChange::Added),
+                Some(previous) if previous != current => {
+                    changes.classify(path.clone(), PathChange::Modified);
+                }
+                Some(_) => {}
+            }
+        }
+        for (path, _) in published.iter() {
+            if captured.get(path).is_none() {
+                changes.classify(path.clone(), PathChange::Removed);
+            }
+        }
+        changes
     }
 
     /// Keeps only the classifications `keep` accepts.
@@ -171,23 +177,31 @@ impl PathChanges {
 ///
 /// A publication records the keys an observation compares against, and a capture of the
 /// visible files that an index does not hold keys each one by its stat.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WorkspaceDigests {
-    files: BTreeMap<ProjectPath, FileDigest>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceFileKeys<K = FileKey> {
+    files: BTreeMap<ProjectPath, K>,
 }
 
-impl WorkspaceDigests {
-    /// Collects one key set from path and key pairs.
-    pub fn new(digests: impl IntoIterator<Item = (ProjectPath, FileDigest)>) -> Self {
+impl<K> Default for WorkspaceFileKeys<K> {
+    fn default() -> Self {
         Self {
-            files: digests.into_iter().collect(),
+            files: BTreeMap::new(),
+        }
+    }
+}
+
+impl<K: Clone> WorkspaceFileKeys<K> {
+    /// Collects one key set from path and key pairs.
+    pub fn new(files: impl IntoIterator<Item = (ProjectPath, K)>) -> Self {
+        Self {
+            files: files.into_iter().collect(),
         }
     }
 
     /// The key recorded at `path`, or nothing when no file was recorded there.
     #[must_use]
-    pub fn get(&self, path: &ProjectPath) -> Option<FileDigest> {
-        self.files.get(path).copied()
+    pub fn get(&self, path: &ProjectPath) -> Option<K> {
+        self.files.get(path).cloned()
     }
 
     /// How many files this set records.
@@ -203,8 +217,10 @@ impl WorkspaceDigests {
     }
 
     /// Every recorded path with its key, in project-path order.
-    pub fn iter(&self) -> impl Iterator<Item = (&ProjectPath, FileDigest)> {
-        self.files.iter().map(|(path, digest)| (path, *digest))
+    pub fn iter(&self) -> impl Iterator<Item = (&ProjectPath, K)> {
+        self.files
+            .iter()
+            .map(|(path, digest)| (path, digest.clone()))
     }
 }
 
@@ -249,7 +265,7 @@ mod tests {
 
     use rift_core::ProjectPath;
 
-    use super::{ChangeSet, FileDigest, FileRecord, PathChange, PathChanges};
+    use super::{ChangeSet, FileRecord, PathChange, PathChanges};
     use crate::WorkspaceIndexWarning;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -258,16 +274,23 @@ mod tests {
         Ok(ProjectPath::new(value)?)
     }
 
-    fn published(entries: &[(&str, &str)]) -> TestResult<BTreeMap<ProjectPath, FileRecord>> {
+    fn published(entries: &[(&str, u64)]) -> TestResult<BTreeMap<ProjectPath, FileRecord>> {
         entries
             .iter()
-            .map(|(name, bytes)| Ok((path(name)?, record(bytes.as_bytes()))))
+            .map(|(name, generation)| Ok((path(name)?, record(*generation))))
             .collect()
     }
 
-    /// The record of a file whose identity key stands for `bytes`.
-    fn record(bytes: &[u8]) -> FileRecord {
-        FileRecord::Identity(FileDigest::of(bytes))
+    /// One explicitly selected fixture generation.
+    fn record(generation: u64) -> FileRecord {
+        FileRecord::Identity(
+            rift_core::FileKey::released(
+                "change-fixture".into(),
+                generation.to_string(),
+                "source".into(),
+            )
+            .file_state(false),
+        )
     }
 
     fn classified(changes: &PathChanges) -> Vec<(String, PathChange)> {
@@ -279,10 +302,10 @@ mod tests {
 
     #[test]
     fn test_resolve_classifies_added_modified_and_removed_paths() -> TestResult {
-        let published = published(&[("src/kept.rs", "kept"), ("src/gone.rs", "gone")])?;
+        let published = published(&[("src/kept.rs", 8), ("src/gone.rs", 9)])?;
         let observed = vec![
-            (path("src/new.rs")?, Some(record(b"new"))),
-            (path("src/kept.rs")?, Some(record(b"edited"))),
+            (path("src/new.rs")?, Some(record(1))),
+            (path("src/kept.rs")?, Some(record(2))),
             (path("src/gone.rs")?, None),
         ];
         let resolved = PathChanges::resolve(observed, |path| published.get(path).cloned());
@@ -299,8 +322,8 @@ mod tests {
 
     #[test]
     fn test_resolve_drops_a_path_whose_bytes_did_not_change() -> TestResult {
-        let published = published(&[("src/lib.rs", "same")])?;
-        let observed = vec![(path("src/lib.rs")?, Some(record(b"same")))];
+        let published = published(&[("src/lib.rs", 3)])?;
+        let observed = vec![(path("src/lib.rs")?, Some(record(3)))];
         let resolved = PathChanges::resolve(observed, |path| published.get(path).cloned());
         assert!(
             resolved.is_empty(),
@@ -317,7 +340,7 @@ mod tests {
         Ok(())
     }
 
-    /// A left-out file has no digest, and neither has a path with no file. The warning
+    /// A left-out file has no captured identity, and neither has a path with no file. The warning
     /// tells them apart: the same warning on both sides is no change, a left-out file gone
     /// from the disk is removed, and one left out for another reason, or readable now, is
     /// modified.
@@ -353,7 +376,7 @@ mod tests {
             (path("kept.rs")?, Some(too_large("kept.rs")?)),
             (path("gone.rs")?, None),
             (path("grown.rs")?, Some(too_large("grown.rs")?)),
-            (path("fixed.rs")?, Some(record(b"pub fn fixed() {}"))),
+            (path("fixed.rs")?, Some(record(4))),
         ];
         let resolved = PathChanges::resolve(observed, |path| published.get(path).cloned());
         assert_eq!(
@@ -369,9 +392,9 @@ mod tests {
 
     #[test]
     fn test_resolve_keeps_one_classification_per_repeated_path() -> TestResult {
-        let published = published(&[("src/lib.rs", "before")])?;
+        let published = published(&[("src/lib.rs", 10)])?;
         let observed = vec![
-            (path("src/lib.rs")?, Some(record(b"after"))),
+            (path("src/lib.rs")?, Some(record(5))),
             (path("src/lib.rs")?, None),
         ];
         let resolved = PathChanges::resolve(observed, |path| published.get(path).cloned());
@@ -384,11 +407,11 @@ mod tests {
 
     #[test]
     fn test_indexed_paths_are_the_read_half_of_every_replaced_path() -> TestResult {
-        let published = published(&[("a.md", "a"), ("b.md", "b")])?;
+        let published = published(&[("a.md", 11), ("b.md", 12)])?;
         let observed = vec![
-            (path("a.md")?, Some(record(b"a2"))),
+            (path("a.md")?, Some(record(6))),
             (path("b.md")?, None),
-            (path("c.md")?, Some(record(b"c"))),
+            (path("c.md")?, Some(record(7))),
         ];
         let resolved = PathChanges::resolve(observed, |path| published.get(path).cloned());
         let changes = &resolved;

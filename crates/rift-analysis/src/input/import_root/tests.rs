@@ -1,5 +1,4 @@
 use rift_core::{ContributionOrigin, ProjectPath, SourceKind, SourceLocation};
-use rift_protocol::identity::SourceDigest;
 use rift_protocol::index::PackageArtifact;
 use rift_protocol::read::{Language, PackageIdentity};
 
@@ -35,12 +34,7 @@ fn roots_preserve_original_paths_and_selected_artifact() {
     let path = ProjectPath::new("src/click/core.py").expect("source path");
     let files = [PackageSource::new(&path, "def command(): pass")];
     let roots = [root(Some("src"), &["click"])];
-    let artifact = PackageArtifact::new(
-        "click-8.3.3.tar.gz",
-        SourceDigest::parse(&"a".repeat(64)).expect("full digest"),
-        &[],
-    )
-    .expect("source artifact");
+    let artifact = PackageArtifact::new("click-8.3.3.tar.gz", &[]).expect("source artifact");
     let input = ExactPackageInput::new(
         &owner,
         &language,

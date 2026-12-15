@@ -1705,12 +1705,18 @@ mod tests {
     }
 
     fn analyze(text: &str) -> SyntaxDocument {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::analyze").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         RustSyntaxProvider::default()
             .analyze(
                 SyntaxSource {
                     path: &path(),
                     text,
-                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -1719,6 +1725,25 @@ mod tests {
 
     #[test]
     fn empty_supertrait_bound_preserves_original_rust_source() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::empty_supertrait_bound_preserves_original_rust_source"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+        let fixture_file_key_2 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::empty_supertrait_bound_preserves_original_rust_source"
+            )
+            .to_owned(),
+            "2".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = rift_core::ProjectPath::new("src/payload.rs").expect("Rust source path");
         let source = "pub trait Café: where for<'a> &'a Self: IntoIterator { fn open(&self); }";
         let provider = RustSyntaxProvider::default();
@@ -1727,16 +1752,13 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
-                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::DEFAULT,
             )
             .expect("complete authored trait");
         assert!(!parsed.has_errors());
-        assert_eq!(
-            parsed.facts().source_identity(),
-            Some(&rift_core::FileDigest::of(source.as_bytes()))
-        );
+        assert_eq!(parsed.facts().source_identity(), Some(&fixture_file_key_1));
         let trait_symbol = parsed
             .symbols()
             .iter()
@@ -1774,7 +1796,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: malformed,
-                    identity: Some(rift_core::FileDigest::of(malformed.as_bytes())),
+                    identity: Some(&fixture_file_key_2),
                 },
                 SyntaxLimits::DEFAULT,
             )
@@ -2084,6 +2106,16 @@ mod tests {
 
     #[test]
     fn implemented_type_syntax_marks_structural_owners_and_survives_restore() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::implemented_type_syntax_marks_structural_owners_and_survives_restore"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         for (parameters, self_type, structural) in [
             ("", "Task", false),
             ("<T>", "Task<T>", false),
@@ -2108,7 +2140,7 @@ mod tests {
             let encoded = facts.encode().expect("encoded impl facts");
             let restored = crate::SyntaxFacts::decode(
                 &source,
-                rift_core::FileDigest::of(source.as_bytes()),
+                fixture_file_key_1.clone(),
                 SyntaxLimits::default(),
                 &encoded,
             )
@@ -2498,6 +2530,25 @@ mod tests {
 
     #[test]
     fn test_provider_enforces_source_syntax_element_depth_and_positive_limits() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_provider_enforces_source_syntax_element_depth_and_positive_limits"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+        let fixture_file_key_2 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_provider_enforces_source_syntax_element_depth_and_positive_limits"
+            )
+            .to_owned(),
+            "2".to_owned(),
+            "source".to_owned(),
+        );
+
         assert_eq!(
             SyntaxLimits::new(0, 1, 1).expect_err("zero limit").slug(),
             rift_error::errors::syntax::zero_limit::SLUG,
@@ -2507,7 +2558,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text: "fn x() {}",
-                    identity: Some(rift_core::FileDigest::of("fn x() {}".as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::new(3, 10, 10).expect("positive limits"),
             )
@@ -2522,7 +2573,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text: "fn x() {}",
-                    identity: Some(rift_core::FileDigest::of("fn x() {}".as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::new(100, 1, 10).expect("positive limits"),
             )
@@ -2537,7 +2588,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text: "fn x() { { 1 } }",
-                    identity: Some(rift_core::FileDigest::of("fn x() { { 1 } }".as_bytes())),
+                    identity: Some(&fixture_file_key_2),
                 },
                 SyntaxLimits::new(100, 20, 1).expect("positive limits"),
             )
@@ -2631,12 +2682,22 @@ mod tests {
 
     #[test]
     fn test_source_too_large_error_reports_sizes_path_and_limit_origin() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_source_too_large_error_reports_sizes_path_and_limit_origin"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let error = RustSyntaxProvider::default()
             .analyze(
                 SyntaxSource {
                     path: &path(),
                     text: "fn x() {}",
-                    identity: Some(rift_core::FileDigest::of("fn x() {}".as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::new(3, 10, 10).expect("positive limits"),
             )
@@ -2665,12 +2726,31 @@ mod tests {
 
     #[test]
     fn test_tree_bound_errors_report_path_and_configured_limit() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_tree_bound_errors_report_path_and_configured_limit"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+        let fixture_file_key_2 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_tree_bound_errors_report_path_and_configured_limit"
+            )
+            .to_owned(),
+            "2".to_owned(),
+            "source".to_owned(),
+        );
+
         let syntax_element_error = RustSyntaxProvider::default()
             .analyze(
                 SyntaxSource {
                     path: &path(),
                     text: "fn x() {}",
-                    identity: Some(rift_core::FileDigest::of("fn x() {}".as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::new(100, 1, 10).expect("positive limits"),
             )
@@ -2696,7 +2776,7 @@ mod tests {
                 SyntaxSource {
                     path: &path(),
                     text: "fn x() { { 1 } }",
-                    identity: Some(rift_core::FileDigest::of("fn x() { { 1 } }".as_bytes())),
+                    identity: Some(&fixture_file_key_2),
                 },
                 SyntaxLimits::new(100, 20, 1).expect("positive limits"),
             )

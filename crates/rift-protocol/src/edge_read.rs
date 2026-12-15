@@ -1,8 +1,6 @@
 //! Internal graph records and advertised occurrence read bounds.
 
-use crate::read::{
-    Edge, EdgeKind, SourceAddress, SourceUnitSpan, Symbol, SymbolFqdn, TraversalDirection,
-};
+use crate::read::{Edge, EdgeKind, SourceUnitSpan, Symbol, SymbolFqdn, TraversalDirection};
 use crate::symbol_read::SymbolContribution;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -49,23 +47,10 @@ pub struct EdgeFeature {
     pub bounds: Option<EdgeBounds>,
 }
 
-/// Length of an edge record identity, in lowercase hex characters.
-pub const EDGE_RECORD_ID_HEX_LEN: usize = 8;
-
-/// Short stable identity of one merged edge or physical usage.
+/// Structural identity of one merged edge or physical usage in a publication.
 ///
-/// The identity is the first four bytes, as eight lowercase hex characters, of the SHA-256
-/// digest of the record's [`EdgeRecordIdentity`] and its publication revisions. The same
-/// record therefore carries the same identity in every answer and page.
-///
-/// A page producer derives an edge record's identity with
-/// `EdgeRecordId::derive(EdgeRecordIdentity::edge(&record.edge), &page.analyzer_revision,
-/// &page.corpus_revision)` and a usage's with `EdgeRecordIdentity::usage(&record.occurrence)`
-/// in place of the edge identity. A usage's `edge` is the derived identity of the edge it
-/// links.
-///
-/// Eight hex characters can collide between distinct records, so readers never decide
-/// correctness or budgets by this identity; they key records by their content.
+/// The key contains the publication revisions and the record's source, kind, target, physical
+/// range and target release. Projections of the same record share its key across answers and pages.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct EdgeRecordId(String);
@@ -88,10 +73,9 @@ impl JsonSchema for EdgeRecordId {
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "minLength": EDGE_RECORD_ID_HEX_LEN,
-            "maxLength": EDGE_RECORD_ID_HEX_LEN,
-            "pattern": "^[0-9a-f]{8}$",
-            "description": "Stable identity of one merged edge or physical usage: 8 lowercase hex characters of a SHA-256 digest of the record's source, kind, target, physical location, target release and publication revisions. The same record has the same identity in every answer and page."
+            "minLength": 1,
+            "pattern": "^\\[",
+            "description": "Structural key of one merged edge or physical usage: publication revisions, source, kind, target, physical range and target release encoded as a JSON array."
         })
     }
 }
@@ -159,86 +143,50 @@ impl EdgeRecordId {
     /// Derives the stable identity of one record in the publication named by
     /// `analyzer_revision` and `corpus_revision`, the revisions of its page.
     ///
-    /// Every field is written to SHA-256 with its length or a presence tag first, so distinct
-    /// identities never share an encoding; the first four digest bytes become the 8 hex
-    /// characters. A usage that links an edge carries that edge's derived identity in `edge`.
+    /// The JSON array preserves each structural field without truncating the identity.
+    ///
+    /// # Panics
+    /// Panics if a structural field cannot be serialized as JSON.
     #[must_use]
     pub fn derive(
         record: EdgeRecordIdentity<'_>,
         analyzer_revision: &str,
         corpus_revision: &str,
     ) -> Self {
-        use sha2::Digest as _;
-        fn field(hasher: &mut sha2::Sha256, value: &str) {
-            hasher.update((value.len() as u64).to_be_bytes());
-            hasher.update(value.as_bytes());
-        }
-        fn optional(hasher: &mut sha2::Sha256, value: Option<&str>) {
-            hasher.update([u8::from(value.is_some())]);
-            if let Some(value) = value {
-                field(hasher, value);
-            }
-        }
-        fn release(hasher: &mut sha2::Sha256, value: Option<&crate::revision::Revision>) {
-            optional(hasher, value.map(ToString::to_string).as_deref());
-        }
-        fn span(hasher: &mut sha2::Sha256, span: &SourceUnitSpan) {
-            field(hasher, &span.unit.to_string());
-            hasher.update(span.range.start.to_be_bytes());
-            hasher.update(span.range.end.to_be_bytes());
-        }
-        let mut hasher = sha2::Sha256::new();
-        field(&mut hasher, analyzer_revision);
-        field(&mut hasher, corpus_revision);
-        match record {
+        let value = match record {
             EdgeRecordIdentity::Edge {
                 from,
                 kind,
                 to,
                 occurrence,
                 target_revision,
-            } => {
-                field(&mut hasher, "edge");
-                field(&mut hasher, from.as_str());
-                field(&mut hasher, &kind.0);
-                field(&mut hasher, to.as_str());
-                hasher.update([u8::from(occurrence.is_some())]);
-                if let Some(occurrence) = occurrence {
-                    span(&mut hasher, occurrence);
-                }
-                release(&mut hasher, target_revision);
-            }
+            } => serde_json::to_string(&(
+                analyzer_revision,
+                corpus_revision,
+                ("edge", from, kind, to, occurrence, target_revision),
+            )),
             EdgeRecordIdentity::Usage {
                 enclosing,
                 kind,
                 target,
                 source,
                 target_revision,
-            } => {
-                field(&mut hasher, "usage");
-                optional(&mut hasher, enclosing.map(SymbolFqdn::as_str));
-                field(&mut hasher, kind.as_ref());
-                field(&mut hasher, target.as_str());
-                span(&mut hasher, source);
-                release(&mut hasher, target_revision);
-            }
-        }
-        let digest = hasher.finalize();
-        let mut id = String::with_capacity(EDGE_RECORD_ID_HEX_LEN);
-        for byte in &digest[..EDGE_RECORD_ID_HEX_LEN / 2] {
-            id.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
-            id.push(char::from(b"0123456789abcdef"[usize::from(byte & 0x0f)]));
-        }
-        Self(id)
+            } => serde_json::to_string(&(
+                analyzer_revision,
+                corpus_revision,
+                ("usage", enclosing, kind, target, source, target_revision),
+            )),
+        };
+        Self(value.expect("structural edge fields serialize"))
     }
 
     /// Accepts a shown identity.
     ///
     /// # Errors
-    /// Returns `digest_invalid` for a value that is not exactly 8 lowercase hex characters.
+    /// Returns `edge_record_identity_invalid` when the value is not a structural record key.
     pub fn parse(value: &str) -> Result<Self, rift_error::RiftError> {
         if !edge_record_id_is_valid(value) {
-            return rift_error::errors::core::digest_invalid().fail();
+            return rift_error::errors::core::edge_record_identity_invalid().fail();
         }
         Ok(Self(value.to_owned()))
     }
@@ -251,10 +199,31 @@ impl EdgeRecordId {
 }
 
 fn edge_record_id_is_valid(value: &str) -> bool {
-    value.len() == EDGE_RECORD_ID_HEX_LEN
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    let Ok((_, _, record)) = serde_json::from_str::<(String, String, serde_json::Value)>(value)
+    else {
+        return false;
+    };
+    match record.get(0).and_then(serde_json::Value::as_str) {
+        Some("edge") => serde_json::from_value::<(
+            String,
+            SymbolFqdn,
+            crate::read::ExactKind,
+            SymbolFqdn,
+            Option<SourceUnitSpan>,
+            Option<crate::revision::Revision>,
+        )>(record)
+        .is_ok(),
+        Some("usage") => serde_json::from_value::<(
+            String,
+            Option<SymbolFqdn>,
+            EdgeKind,
+            SymbolFqdn,
+            SourceUnitSpan,
+            Option<crate::revision::Revision>,
+        )>(record)
+        .is_ok(),
+        _ => false,
+    }
 }
 
 /// One edge merged by source, exact kind, target and physical occurrence.
@@ -363,22 +332,9 @@ pub struct QuerySymbol {
     pub declarations: Vec<SymbolContribution>,
 }
 
-/// Selected source bytes, when their projection was requested.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct QuerySource {
-    /// The physical source owner and path.
-    pub unit: SourceAddress,
-    /// Full digest of the selected physical bytes, including when text is unrequested.
-    pub digest: crate::identity::SourceDigest,
-    /// Exact UTF-8 text of the selected source unit, absent when unavailable or unrequested.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{EDGE_RECORD_ID_HEX_LEN, EdgeRecordId, EdgeRecordIdentity};
+    use super::{EdgeRecordId, EdgeRecordIdentity};
     use crate::identity::SymbolFqdn;
     use crate::read::{EdgeKind, ExactKind, SourceAddress, SourceUnitSpan, TextRange};
     use crate::revision::Revision;
@@ -466,14 +422,24 @@ mod tests {
     }
 
     #[test]
-    fn derived_id_is_stable_eight_lowercase_hex_characters() {
+    fn derived_id_preserves_structural_fields_and_round_trips() {
         let first = edge_id(EDGE);
         assert_eq!(first, edge_id(EDGE));
-        assert_eq!(first, "158b56c8");
-        assert_eq!(usage_id(EDGE, EdgeKind::Calls), "cb81e3d9");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&first).expect("key"),
+            serde_json::json!([
+                EDGE.analyzer,
+                EDGE.corpus,
+                ["edge", FROM, "contains", TO, null, null]
+            ])
+        );
+        let usage = usage_id(EDGE, EdgeKind::Calls);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&usage).expect("key")[2][0],
+            "usage"
+        );
         let anonymous = Case { from: "", ..EDGE };
         for id in [first, usage_id(anonymous, EdgeKind::Calls)] {
-            assert_eq!(id.len(), EDGE_RECORD_ID_HEX_LEN);
             let parsed = EdgeRecordId::parse(&id).expect("parse");
             let wire = serde_json::to_string(&parsed).expect("serialize");
             assert_eq!(
@@ -571,11 +537,11 @@ mod tests {
     #[test]
     fn malformed_ids_are_refused() {
         for value in [
-            "63d8dd9",
-            "63d8dd9d4",
-            "63D8DD9D",
-            "63d8dd9g",
-            &"a".repeat(64),
+            "",
+            "[]",
+            "[1,2,3]",
+            r#"["analyzer","corpus",["edge"]]"#,
+            r#"["analyzer","corpus",["usage",null,"calls","invalid",null,null]]"#,
         ] {
             assert!(EdgeRecordId::parse(value).is_err(), "{value}");
             let wire = serde_json::to_string(value).expect("serialize");

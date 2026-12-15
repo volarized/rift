@@ -549,8 +549,7 @@ fn nested_main_archive(
     entries: impl IntoIterator<Item = (&'static str, &'static str)>,
     omitted: Option<&str>,
 ) -> crate::archive::ArchiveFiles {
-    use crate::archive::{ArchiveDigest, ArchiveFormat, ArchiveLimits, read_archive_from};
-    use sha2::{Digest, Sha512};
+    use crate::archive::{ArchiveFormat, ArchiveLimits, read_archive_from};
 
     let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     let mut builder = tar::Builder::new(gzip);
@@ -570,12 +569,11 @@ fn nested_main_archive(
     read_archive_from(
         std::io::Cursor::new(&bytes),
         ArchiveFormat::TarGzip,
-        &ArchiveDigest::Sha512(Sha512::digest(&bytes).into()),
         Some("package"),
         ArchiveLimits::default(),
         &|path, _| omitted != Some(path.as_str()),
     )
-    .expect("verified package archive")
+    .expect("package archive")
 }
 
 #[cfg(feature = "archive")]

@@ -1186,3 +1186,57 @@ fn a_current_store_reopens_while_another_connection_holds_the_write_lock() -> Te
     writer.execute_batch("ROLLBACK")?;
     Ok(())
 }
+
+#[test]
+fn repository_raw_revisions_keep_bounded_lock_names_and_restart_identity() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let revision = serde_json::json!(["owner/path", "λ".repeat(16_384), [0, 255]]).to_string();
+    let location = StoreLocation::repository(root.path(), &revision);
+    let first = HistoryStore::open(&location)?;
+    let lock = first.fill_lock_path();
+    assert!(lock.file_name().ok_or("lock name")?.len() < 64);
+    assert_eq!(lock, HistoryStore::open(&location)?.fill_lock_path());
+    let other = HistoryStore::open(&StoreLocation::repository(root.path(), "other"))?;
+    assert!(other.sweep()?.deleted().is_empty());
+    drop(first);
+    assert_eq!(other.sweep()?.deleted(), [revision.as_str()]);
+    let reopened = HistoryStore::open(&location)?;
+    assert_ne!(lock, reopened.fill_lock_path());
+    assert!(location.has_scope()?);
+    Ok(())
+}
+
+#[test]
+fn repository_open_retries_a_scope_swept_before_its_live_lock() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let active = HistoryStore::open(&StoreLocation::repository(root.path(), "active"))?;
+    let target = StoreLocation::repository(root.path(), "target");
+    let mut attempts = 0;
+    let opened = HistoryStore::open_checked(&target, &mut || {
+        attempts += 1;
+        if attempts == 1 {
+            assert_eq!(
+                active.sweep().expect("sweep selected scope").deleted(),
+                ["target"]
+            );
+        }
+    })?;
+    assert_eq!(attempts, 2);
+    assert!(opened.location().has_scope()?);
+    assert!(active.sweep()?.deleted().is_empty());
+    drop(opened);
+    assert_eq!(active.sweep()?.deleted(), ["target"]);
+    let error = HistoryStore::open_checked(&target, &mut || {
+        assert_eq!(
+            active.sweep().expect("retire selected scope").deleted(),
+            ["target"]
+        );
+    })
+    .expect_err("repeatedly retired scope is refused");
+    assert_eq!(
+        error.slug(),
+        rift_error::errors::history_store::lock_unstable::SLUG
+    );
+    assert!(!target.has_scope()?);
+    Ok(())
+}

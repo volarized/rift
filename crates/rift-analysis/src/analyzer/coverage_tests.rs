@@ -95,7 +95,7 @@ fn unretained_refused_heading_count_keeps_inventory_incomplete() {
         variance_errors_only: original.variance_errors_only(),
         left_out_declarations: original.left_out_declaration_count() + 1,
         markdown_facts: original.markdown_facts().cloned(),
-        source_identity: *original.source_identity().expect("captured digest"),
+        source_identity: original.source_identity().expect("captured digest").clone(),
     };
     let facts = rift_syntax::SyntaxFacts::from_parts(
         held.file.source(),
@@ -106,7 +106,7 @@ fn unretained_refused_heading_count_keeps_inventory_incomplete() {
     held.file = crate::IndexedFile::new_with_shared_syntax(
         held.file.path().clone(),
         std::sync::Arc::new(held.file.source().to_owned()),
-        held.file.digest(),
+        held.file.file_key().clone(),
         held.file.executable(),
         std::sync::Arc::new(facts),
     );
@@ -164,7 +164,7 @@ fn retained_refused_heading_requires_original_utf8_ranges() {
     held.file = crate::IndexedFile::new_with_shared_syntax(
         held.file.path().clone(),
         std::sync::Arc::new("é".to_owned()),
-        held.file.digest(),
+        held.file.file_key().clone(),
         held.file.executable(),
         std::sync::Arc::new(held.file.syntax().clone()),
     );

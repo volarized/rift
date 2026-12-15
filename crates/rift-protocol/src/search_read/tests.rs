@@ -59,7 +59,7 @@ fn search_unavailability_does_not_accept_service_errors_or_exact_selectors() {
 fn search_failure_schema_and_runtime_reuse_captured_view_bounds() {
     let schema = serde_json::to_value(schemars::schema_for!(SearchUnavailable)).expect("schema");
     let validator = jsonschema::validator_for(&schema).expect("schema compiles");
-    for key in ["a".repeat(64), "claims.signature".to_owned()] {
+    for key in ["local.1".to_owned(), "claims.signature".to_owned()] {
         let value = json!({
             "outcome":"unavailable", "reason":"view_expired",
             "view":{"id":key,"expires_at":"2026-10-10T10:05:00Z"}

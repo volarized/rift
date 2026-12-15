@@ -4,7 +4,7 @@ use super::{CapturedViewId, SymbolCandidatesParams, SymbolCandidatesResult, Symb
 use crate::read::{Symbol, SymbolFqdn, SymbolHistory};
 
 const ID: &str = "rift://symbol/local/~/rust/app/parser/parse";
-const VIEW: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const VIEW: &str = "local0123456789abcdef.1";
 const COMMIT_REVISION: &str = "rift://revision/git/1f2080e49da12fee4431e6872630509355cd62d1";
 
 fn symbol() -> Value {
@@ -66,7 +66,7 @@ fn captured_view_requires_complete_key_and_unknown_fields_are_refused() {
     for refused in [
         String::new(),
         VIEW[..8].to_owned(),
-        VIEW.to_uppercase(),
+        "claims.view.extra".to_owned(),
         "g".repeat(64),
         "0".repeat(65),
     ] {

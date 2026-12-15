@@ -2103,7 +2103,7 @@ pub fn captured_graph_references(
         let Some(file) = reads
             .index()
             .file(&path)
-            .filter(|file| file.syntax().source_identity() == Some(&usage.digest))
+            .filter(|file| file.syntax().source_identity() == Some(&usage.file_key))
         else {
             complete = false;
             continue;

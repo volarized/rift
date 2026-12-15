@@ -2,9 +2,8 @@
 //!
 //! The artifact is RFC 8785 canonical JSON, so `header` precedes `records`: a reader checks
 //! the record counts before it decodes a record, then decodes one
-//! unit block or object at a time. Each unit record carries one digest over its stored
-//! content, its rows included, so unit records stay byte-identical across releases that do
-//! not change them. The reader checks it, then computes each restored record's digest once.
+//! unit block or object at a time. The header carries the package release; each unit
+//! carries its package-relative path and the structural addresses of its rows.
 //!
 //! [`PackageRecordFile`]: rift_protocol::index::PackageRecordFile
 
@@ -23,34 +22,17 @@ use rift_protocol::index::{
     UnitRecordSymbol, UnitSourceContent, UnitSymbolSuffix,
 };
 use rift_protocol::read::{
-    Digest, PackageIdentity, RuntimeIdentity, SourceKind, SourceLocationKind, SourceUnitSpan,
-    Symbol, SymbolFqdn, SymbolKind, SymbolOrigin, TextRange,
+    PackageIdentity, RuntimeIdentity, SourceKind, SourceLocationKind, SourceUnitSpan, Symbol,
+    SymbolFqdn, SymbolKind, SymbolOrigin, TextRange,
 };
 use rift_protocol::revision::Revision;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::value::RawValue;
-
-use crate::FileDigest;
 
 #[cfg(test)]
 mod tests;
 
-/// The digest of one publication record: its canonical JSON without the `digest` member,
-/// in the wire form every publication digest takes.
-///
-/// # Errors
-/// Returns the serializer's error if the record has no canonical JSON form.
-pub fn record_digest<T: Serialize>(record: &T) -> Result<Digest, serde_json::Error> {
-    let mut value = serde_json::to_value(record)?;
-    if let Some(record) = value.as_object_mut() {
-        record.remove("digest");
-    }
-    Ok(FileDigest::of(canonical_json(&value)?.as_bytes()).wire())
-}
-
 /// Writes `publication` as one canonical [`PackageRecordFile`] artifact.
-///
-/// The writer computes one digest per unit record.
 ///
 /// [`PackageRecordFile`]: rift_protocol::index::PackageRecordFile
 ///
@@ -103,7 +85,7 @@ pub fn encode_package_publication(publication: &PackagePublication) -> Result<St
             analyzer_revision: publication.analyzer_revision.clone(),
             namespace: publication.namespace.clone(),
             revision: publication.revision.clone(),
-            source_digest: publication.source_digest.clone(),
+
             artifact: publication.artifact.clone(),
             documentation: publication.documentation.clone(),
             warnings: publication.warnings.clone(),
@@ -111,7 +93,7 @@ pub fn encode_package_publication(publication: &PackagePublication) -> Result<St
             source_bytes: blocks.source_bytes,
         },
         records: PackageRecordLists {
-            units: blocks.sealed()?,
+            units: blocks.records,
             objects: publication
                 .objects
                 .iter()
@@ -133,7 +115,7 @@ pub fn encode_package_publication(publication: &PackagePublication) -> Result<St
 ///
 /// # Errors
 /// Refuses a file without a leading header, counts beyond their bounds or other than the records,
-/// a unit record whose content has another digest, and a record whose symbol, unit, range,
+/// and a record whose symbol, unit, range,
 /// or source the publication cannot restore.
 pub fn decode_package_publication(bytes: &[u8]) -> Result<PackagePublication, RiftError> {
     if !bytes.starts_with(b"{\"header\":") {
@@ -234,19 +216,6 @@ fn validate_counts(counts: &PackageRecordCounts) -> Result<(), RiftError> {
         return Err(invalid("publication record counts exceed their bounds"));
     }
     Ok(())
-}
-
-fn digest_of<T: Serialize>(record: &T) -> Result<Digest, RiftError> {
-    record_digest(record).map_err(|error| json_error(&error))
-}
-
-/// Recomputes a stored record's digest and compares it with the one the record carries.
-fn verify<T: Serialize>(record: &T, carried: &Digest) -> Result<(), RiftError> {
-    if digest_of(record)? == *carried {
-        Ok(())
-    } else {
-        Err(invalid("publication record digest differs"))
-    }
 }
 
 /// The publication facts a compact record inherits from its header.
@@ -431,11 +400,9 @@ impl UnitBlocks {
                 unit: id,
                 path,
                 language,
-                content_digest,
-                file_digest,
+
                 source,
                 source_complete,
-                digest: _,
             } = unit;
             let derived = SourceAddress::released_file(&publication.namespace, &path.0)
                 .is_ok_and(|derived| derived == *id);
@@ -456,8 +423,7 @@ impl UnitBlocks {
                 unit: (!derived).then(|| id.clone()),
                 path: path.clone(),
                 language: language.clone(),
-                content_digest: content_digest.clone(),
-                file_digest: *file_digest,
+
                 source: source.clone(),
                 source_complete: *source_complete,
                 base: base.as_ref().and_then(|base| context.namespace_path(base)),
@@ -466,7 +432,6 @@ impl UnitBlocks {
                 edges: Vec::new(),
                 occurrences: Vec::new(),
                 documents: Vec::new(),
-                digest: Digest(String::new()),
             });
             blocks.bases.push(base);
             blocks
@@ -474,14 +439,6 @@ impl UnitBlocks {
                 .push(origin.unwrap_or_else(|| context.origin.clone()));
         }
         Ok(blocks)
-    }
-
-    /// The unit records, each with its digest.
-    fn sealed(mut self) -> Result<Vec<PackageUnitRecord>, RiftError> {
-        for record in &mut self.records {
-            record.digest = record_digest(record).map_err(|error| json_error(&error))?;
-        }
-        Ok(self.records)
     }
 
     fn slot(&self, unit: &SourceAddress) -> Result<usize, RiftError> {
@@ -509,7 +466,6 @@ impl UnitBlocks {
             source,
             source_complete,
             public,
-            digest: _,
         } = declaration;
         let index = self.slot(unit)?;
         let block = &self.records[index];
@@ -567,7 +523,7 @@ impl UnitBlocks {
             unit,
             language,
             namespace: owner,
-            content_digest,
+
             name,
             qualified_name,
             identifier_terms,
@@ -575,7 +531,6 @@ impl UnitBlocks {
             documentation,
             declaration_source,
             file_content,
-            digest: _,
         } = document;
         let index = self.slot(unit)?;
         let (identity, from_unit) = match kind {
@@ -595,7 +550,7 @@ impl UnitBlocks {
             kind: *kind,
             language: language.clone(),
             namespace: owner.clone(),
-            content_digest: content_digest.clone(),
+
             name: name.clone(),
             qualified_name: qualified_name.clone(),
             identifier_terms: identifier_terms.clone(),
@@ -860,13 +815,11 @@ impl Restored {
         context: &Context,
         units: &mut BTreeSet<SourceAddress>,
     ) -> Result<(), RiftError> {
-        verify(&record, &record.digest)?;
         let PackageUnitRecord {
             unit,
             path,
             language,
-            content_digest,
-            file_digest,
+
             source,
             source_complete,
             base,
@@ -875,7 +828,6 @@ impl Restored {
             edges,
             occurrences,
             documents,
-            digest: _,
         } = record;
         let derived = SourceAddress::released_file(owner, &path.0).ok();
         let id = match unit {
@@ -892,17 +844,15 @@ impl Restored {
             return Err(invalid("publication repeats a source unit"));
         }
         self.source_bytes = add_source_bytes(self.source_bytes, &source)?;
-        let mut unit = PackageSourceUnit {
+        let unit = PackageSourceUnit {
             unit: id,
             path,
             language,
-            content_digest,
-            file_digest,
+
             source,
             source_complete,
-            digest: Digest(String::new()),
         };
-        unit.digest = digest_of(&unit)?;
+
         let base = base.map(|base| context.owned(&base)).transpose()?;
         let origin = origin.unwrap_or_else(|| context.origin.clone());
         let block = Block {
@@ -960,7 +910,7 @@ impl Restored {
             analyzer_revision,
             namespace: owner,
             revision,
-            source_digest,
+
             artifact,
             documentation,
             warnings,
@@ -983,7 +933,7 @@ impl Restored {
             analyzer_revision,
             namespace: owner,
             revision,
-            source_digest,
+
             units: self.units,
             objects: self.objects,
             declarations: self.declarations,
@@ -1025,7 +975,7 @@ fn declaration(
         }
         None => return Err(invalid("declaration source is missing from a cut unit")),
     };
-    let mut declaration = PackageSymbol {
+    let declaration = PackageSymbol {
         symbol: context.unit_symbol_id(&symbol, block.base)?,
         origin: origin.unwrap_or_else(|| block.origin.clone()),
         unit: block.unit.unit.clone(),
@@ -1038,9 +988,8 @@ fn declaration(
         source,
         source_complete,
         public,
-        digest: Digest(String::new()),
     };
-    declaration.digest = digest_of(&declaration)?;
+
     Ok(declaration)
 }
 
@@ -1054,7 +1003,7 @@ fn document(
         kind,
         language,
         namespace: owner,
-        content_digest,
+
         name,
         qualified_name,
         identifier_terms,
@@ -1094,13 +1043,13 @@ fn document(
             (identity, file_content)
         }
     };
-    let mut document = PackageDocument {
+    let document = PackageDocument {
         identity,
         kind,
         unit: unit.clone(),
         language,
         namespace: owner,
-        content_digest,
+
         name,
         qualified_name,
         identifier_terms,
@@ -1108,8 +1057,7 @@ fn document(
         documentation,
         declaration_source,
         file_content,
-        digest: Digest(String::new()),
     };
-    document.digest = digest_of(&document)?;
+
     Ok(document)
 }

@@ -328,10 +328,7 @@ async fn map_answers_both_formats_with_totals_and_effective_settings() -> TestRe
     assert_eq!(answer.contents.len(), 2);
     let compact = resource_text(&answer, uri)?;
     let body = resource_json(&answer, uri)?;
-    assert_eq!(
-        body["configuration_revision"].as_str().map(str::len),
-        Some(8)
-    );
+
     assert!(
         body["revision"]
             .as_str()

@@ -6,9 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::configuration::CONFIGURATION_PATTERNS_MAX;
 use crate::dependencies::PackageContextEntry;
-use crate::read::{
-    Digest, ExactKind, Language, ProjectPath, ReadWarning, SymbolFqdn, TreeRevision,
-};
+use crate::read::{ExactKind, Language, ProjectPath, ReadWarning, SymbolFqdn, TreeRevision};
 use crate::schema;
 use crate::search::PathPattern;
 
@@ -29,9 +27,6 @@ pub const MAP_RECOMMENDATION_COMMANDS_MAX: usize = 2;
 pub struct WorkspaceMap {
     /// Tree revision of the publication this map was computed from.
     pub revision: TreeRevision,
-    /// Digest of the accepted configuration the language settings describe.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub configuration_revision: Option<Digest>,
     /// Per-language totals and effective settings. Indexed languages come first; each
     /// group is sorted by language identity. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -239,7 +234,6 @@ mod tests {
     fn map() -> WorkspaceMap {
         WorkspaceMap {
             revision: TreeRevision("4e1b6c1ab5d6ddbd.1764460800000123".to_owned()),
-            configuration_revision: None,
             languages: vec![MapLanguage::indexed(
                 Language::from_identity_segment("rust").expect("rust language"),
                 214,

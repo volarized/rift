@@ -39,7 +39,6 @@ pub use read::{
     CandidateEdgeProjection, DependencyContextState, InventoryCoverage, LocalSymbolViewInput,
     LocalSymbolViews, ReadService, ReadServiceBuild, RetainedViewLimits, SourceStateSelection,
     SymbolPresence, accept_page, accepted_limit, accepted_max_results, page_candidate_edges,
-    wire_digest,
 };
 pub use recommendations::{LspRecommendation, LspRecommendationInputs, LspRecommendationStatus};
 pub use rift_core::CapturedStream;

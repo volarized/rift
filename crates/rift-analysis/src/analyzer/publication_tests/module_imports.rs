@@ -10406,14 +10406,14 @@ fn retained_literal_name_omission_keeps_other_javascript_module_calls() {
             )));
         }
     }
-    let missing_name = format!(
-        "{SOURCE}const {} = 1;\n",
-        "a".repeat(rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX + 1)
-    );
+    let missing_name = format!("{SOURCE}const {} = 1;\n", "a".repeat(8_192 + 1));
     let malformed = format!("{SOURCE}const unfinished =");
-    for source in [&missing_name, &malformed] {
+    for (source, expected) in [(&missing_name, true), (&malformed, false)] {
         let collected = collect(source);
-        assert!(checked_module_declaration(collected.publication(), "index.js", source).is_none());
+        assert_eq!(
+            checked_module_declaration(collected.publication(), "index.js", source).is_some(),
+            expected
+        );
     }
 }
 

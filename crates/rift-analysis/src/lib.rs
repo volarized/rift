@@ -46,8 +46,7 @@ pub use input::{
 #[cfg(feature = "collector")]
 pub use input::{ModuleObservation, ModulePlacementInput, PackageDependency, RustTarget};
 pub use revision::{
-    ManifestError, analyzer_digest, analyzer_manifest_path, analyzer_revision,
-    render_analyzer_manifest,
+    ManifestError, analyzer_manifest_path, analyzer_revision, render_analyzer_manifest,
 };
 #[cfg(feature = "collector")]
 pub use selection::{
@@ -60,7 +59,7 @@ pub use semantic::{
     StaticUse, WorkspaceSemantics,
 };
 #[cfg(feature = "collector")]
-pub use source::{FileDigest, IndexedFile};
+pub use source::{FileKey, IndexedFile};
 
 #[cfg(feature = "collector")]
 mod package_syntax;

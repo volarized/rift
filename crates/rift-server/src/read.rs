@@ -3,7 +3,6 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use rift_core::ProjectPath as CoreProjectPath;
-use rift_core::constants::DIGEST_WIRE_CHARS;
 use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
 use rift_dependency::{DependencyContext, StandardLibrary};
 pub(crate) use rift_error::RiftError;
@@ -11,8 +10,8 @@ use rift_error::errors;
 use rift_history::Repository;
 use rift_index::repository_generation::RepositoryRead;
 use rift_index::{
-    EdgeStore, FileDigest, FileRecord, IndexedFile, PathChange, PathChanges, ReadableSymbol,
-    SymbolMatch, WorkspaceContentCache, WorkspaceDigests, WorkspaceIndex, WorkspaceIndexLimits,
+    EdgeStore, FileKey, FileRecord, IndexedFile, PathChange, PathChanges, ReadableSymbol,
+    SymbolMatch, WorkspaceContentCache, WorkspaceFileKeys, WorkspaceIndex, WorkspaceIndexLimits,
     WorkspaceIndexPreparation, WorkspaceIndexWarning, WorkspaceRevision, WorkspaceSourcePolicy,
 };
 use rift_protocol::configuration::HistoryConfiguration;
@@ -21,7 +20,7 @@ use rift_protocol::dependencies::{
 };
 use rift_protocol::map::WorkspaceMap;
 use rift_protocol::read::{
-    Digest, ExactKind, Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
+    ExactKind, Language, PAGE_LIMIT_MAX, Pagination, ProjectPath, ReadWarning, RevisionId,
     SOURCE_WARNINGS_MAX, SearchScope, SourceAddress, Symbol, SymbolFqdn, TextRange, TreeRevision,
 };
 use rift_protocol::revision::{Revision, RevisionPoint};
@@ -399,13 +398,13 @@ impl ReadService {
         resolved_context(root, source_policy, dependencies, cancelled)
     }
 
-    /// Every file's digest this snapshot indexed, in project-path order.
+    /// Every file's identity key and executable state, in project-path order.
     ///
     /// A request that captured the tree itself compares its capture with this to name the
     /// files that moved, instead of asking for the whole workspace.
     #[must_use]
-    pub fn workspace_digests(&self) -> WorkspaceDigests {
-        self.index.digests()
+    pub fn workspace_states(&self) -> WorkspaceFileKeys<rift_core::FileState> {
+        self.index.file_states()
     }
 
     /// Effective bounds this index was built under.
@@ -414,11 +413,11 @@ impl ReadService {
         self.index.limits()
     }
 
-    /// Every file's content digest this snapshot indexed, the files it left out included,
+    /// Every file's captured identity this snapshot indexed, the files it left out included,
     /// in project-path order, without hashing any file again.
     #[must_use]
-    pub fn content_digests(&self) -> WorkspaceDigests {
-        self.index.content_digests()
+    pub fn file_keys(&self) -> WorkspaceFileKeys {
+        self.index.file_keys()
     }
 
     /// Number of normalized symbol records captured across the workspace.
@@ -456,7 +455,7 @@ impl ReadService {
         };
         let root = self.index.root();
         let paths = self
-            .content_digests()
+            .file_keys()
             .iter()
             .map(|(path, _)| path.clone())
             .collect::<Vec<_>>();
@@ -549,29 +548,29 @@ impl ReadService {
         })
     }
 
-    /// Returns every visible regular file's content digest.
+    /// Returns every visible regular file's captured identity.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when this is a revision snapshot or capture fails.
-    pub fn visible_workspace_digests(&self) -> Result<WorkspaceDigests, RiftError> {
-        self.filesystem_policy("capture visible workspace digests")?
-            .visible_digests()
+    pub fn visible_workspace_keys(&self) -> Result<WorkspaceFileKeys, RiftError> {
+        self.filesystem_policy("capture visible workspace identities")?
+            .visible_keys()
     }
 
-    /// The digest of the bytes this snapshot indexed at `path`, or nothing when it indexes
+    /// The captured identity of the file this snapshot indexed at `path`, or nothing when it indexes
     /// no file there.
     ///
     /// Lexical projections use this identity to recognize unchanged contents.
     #[must_use]
-    pub fn file_digest(&self, path: &CoreProjectPath) -> Option<FileDigest> {
-        self.index.digest(path)
+    pub fn file_key(&self, path: &CoreProjectPath) -> Option<&FileKey> {
+        self.index.file_key(path)
     }
 
-    /// Returns the observation digest for the source bytes and executable state.
+    /// Returns the identity key and executable state of the indexed file.
     #[must_use]
-    pub fn file_state_digest(&self, path: &CoreProjectPath) -> Option<FileDigest> {
-        self.index.file_state_digest(path)
+    pub fn file_state(&self, path: &CoreProjectPath) -> Option<rift_core::FileState> {
+        self.index.file_state(path)
     }
 
     /// The index this snapshot reads, which request-time captures compare the tree with.
@@ -1445,7 +1444,7 @@ impl ReadService {
     ///
     /// # Errors
     ///
-    /// Returns [`RiftError`] when the captured commit id or tree digest is not complete.
+    /// Returns [`RiftError`] when the captured commit id or tree revision is not valid.
     pub fn served_revision(&self) -> Result<Revision, RiftError> {
         match &self.revision {
             Some(commit) => Revision::commit(&commit.0),
@@ -1942,7 +1941,7 @@ pub(crate) struct CapturedRevisions {
 impl CapturedRevisions {
     /// Warnings for an answer served from these revisions: one `stale_index`
     /// when the published index lags the tree the read captured, none when
-    /// the two digests match.
+    /// the two revisions match.
     pub(crate) fn warnings(&self) -> Vec<ReadWarning> {
         if self.index_tree_revision == self.tree_revision {
             return Vec::new();
@@ -2066,19 +2065,6 @@ fn captured_revisions(index: &WorkspaceIndex) -> CapturedRevisions {
         tree_revision: digest.clone(),
         index_tree_revision: digest,
     }
-}
-
-/// Truncates an already-hashed full-length hex digest to its wire form. `full` keeps
-/// collision resistance for internal identity computation; only the truncated form crosses
-/// the wire boundary.
-///
-/// # Panics
-///
-/// Panics when `full` is shorter than the wire form: every caller hands it a full SHA-256
-/// hex rendering.
-#[must_use]
-pub fn wire_digest(full: &str) -> Digest {
-    Digest(full[..DIGEST_WIRE_CHARS].to_owned())
 }
 
 #[cfg(test)]
@@ -2246,6 +2232,15 @@ pub(crate) mod tests {
                 Vec::new()
             }
         }
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::incomplete_resolver_observations_cannot_outlive_a_runtime_rebuild"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
         let directory = TempDir::new()?;
         let service = ReadService::build_awaiting_context(super::ReadServiceBuild {
             root: directory.path(),
@@ -2283,10 +2278,10 @@ pub(crate) mod tests {
             "negative probe was omitted"
         );
         let changes = rift_index::PathChanges::between(
-            &rift_index::WorkspaceDigests::new([]),
-            &rift_index::WorkspaceDigests::new([(
+            &rift_index::WorkspaceFileKeys::new([]),
+            &rift_index::WorkspaceFileKeys::new([(
                 rift_core::ProjectPath::new(&omitted.0)?,
-                rift_index::FileDigest::of(b"created"),
+                fixture_file_key_1.clone(),
             )]),
         );
         let complete = service.with_dependency_context(Arc::new(complete));
@@ -2296,8 +2291,8 @@ pub(crate) mod tests {
         assert!(
             !incomplete.dependency_context_outlives(
                 &rift_index::PathChanges::between(
-                    &rift_index::WorkspaceDigests::new([]),
-                    &rift_index::WorkspaceDigests::new([])
+                    &rift_index::WorkspaceFileKeys::new([]),
+                    &rift_index::WorkspaceFileKeys::<rift_core::FileState>::new([])
                 ),
                 incomplete.workspace_index()
             ),
@@ -2308,6 +2303,16 @@ pub(crate) mod tests {
 
     #[test]
     fn the_context_is_reread_only_when_one_of_its_inputs_changes() -> TestResult {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::the_context_is_reread_only_when_one_of_its_inputs_changes"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let directory = TempDir::new()?;
         fs::write(
             directory.path().join("Cargo.toml"),
@@ -2325,10 +2330,10 @@ pub(crate) mod tests {
 
         let changed = |path: &str| {
             rift_index::PathChanges::between(
-                &rift_index::WorkspaceDigests::new([]),
-                &rift_index::WorkspaceDigests::new([(
+                &rift_index::WorkspaceFileKeys::new([]),
+                &rift_index::WorkspaceFileKeys::new([(
                     rift_core::ProjectPath::new(path).expect("fixture path"),
-                    rift_index::FileDigest::of(b"changed"),
+                    fixture_file_key_1.clone(),
                 )]),
             )
         };
@@ -2361,11 +2366,15 @@ pub(crate) mod tests {
         let text = rift_core::TextFileInclusion::default();
         let history = HistoryConfiguration::default();
         let service = ReadService::build(directory.path(), limits, &visibility, &text, history)?;
-        let digests = |paths: &[(&str, &[u8])]| {
-            rift_index::WorkspaceDigests::new(paths.iter().map(|(path, bytes)| {
+        let digests = |paths: &[(&str, u64)]| {
+            rift_index::WorkspaceFileKeys::new(paths.iter().map(|(path, generation)| {
                 (
                     rift_core::ProjectPath::new(*path).expect("fixture path"),
-                    rift_index::FileDigest::of(bytes),
+                    rift_core::FileKey::released(
+                        "server-fixture".into(),
+                        generation.to_string(),
+                        (*path).into(),
+                    ),
                 )
             }))
         };
@@ -2384,7 +2393,7 @@ pub(crate) mod tests {
         fs::write(directory.path().join("tool.py"), tool)?;
         let gained = service.rebuilt(&rift_index::PathChanges::between(
             &digests(&[]),
-            &digests(&[("tool.py", tool)]),
+            &digests(&[("tool.py", 1)]),
         ))?;
         assert_eq!(
             gained.dependency_context_state(),
@@ -2399,7 +2408,7 @@ pub(crate) mod tests {
 
         fs::remove_file(directory.path().join("src/extra.rs"))?;
         let kept = gained.rebuilt(&rift_index::PathChanges::between(
-            &digests(&[("src/extra.rs", b"pub fn extra() {}\n".as_slice())]),
+            &digests(&[("src/extra.rs", 1)]),
             &digests(&[]),
         ))?;
         assert!(
@@ -2409,7 +2418,7 @@ pub(crate) mod tests {
 
         fs::remove_file(directory.path().join("tool.py"))?;
         let lost = kept.rebuilt(&rift_index::PathChanges::between(
-            &digests(&[("tool.py", tool)]),
+            &digests(&[("tool.py", 1)]),
             &digests(&[]),
         ))?;
         assert_eq!(
@@ -2598,14 +2607,14 @@ pub(crate) mod tests {
     /// The content keys are the identity keys the build recorded for each file, so a
     /// comparison against the lexical store's recorded keys reads no file again.
     #[test]
-    fn content_digests_answer_the_identity_key_of_each_indexed_file() -> TestResult {
+    fn file_keys_answer_the_identity_key_of_each_indexed_file() -> TestResult {
         let (_directory, service) = fixture()?;
         let path = rift_core::ProjectPath::new("src/lib.rs")?;
         assert_eq!(
-            service.content_digests().get(&path),
-            service.file_digest(&path)
+            service.file_keys().get(&path),
+            service.file_key(&path).cloned()
         );
-        assert!(service.content_digests().get(&path).is_some());
+        assert!(service.file_keys().get(&path).is_some());
         Ok(())
     }
 
@@ -2699,7 +2708,7 @@ pub(crate) mod tests {
         assert_eq!(revisions.warnings(), Vec::new());
     }
 
-    /// A lagging index emits one `stale_index` warning carrying both wire digests, so the
+    /// A lagging index emits one `stale_index` warning carrying both revisions, so the
     /// caller sees which two trees disagree.
     #[test]
     fn captured_revisions_lagging_index_emits_stale_index_with_both_digests() -> TestResult {
@@ -2993,16 +3002,18 @@ pub(crate) mod tests {
     fn a_rebuild_from_a_pending_context_reads_no_context() -> TestResult {
         let (directory, service) = beacon_fixture()?;
         let pending = service.awaiting_dependency_context();
-        let digests = |paths: &[(&str, &[u8])]| {
-            rift_index::WorkspaceDigests::new(paths.iter().map(|(path, bytes)| {
+        let digests = |paths: &[(&str, u64)]| {
+            rift_index::WorkspaceFileKeys::new(paths.iter().map(|(path, generation)| {
                 (
                     rift_core::ProjectPath::new(*path).expect("fixture path"),
-                    rift_index::FileDigest::of(bytes),
+                    rift_core::FileKey::released(
+                        "server-fixture".into(),
+                        generation.to_string(),
+                        (*path).into(),
+                    ),
                 )
             }))
         };
-        let before: &[u8] =
-            b"[package]\nname = \"beacon\"\nversion = \"1.0.0\"\n[lib]\npath = \"src/lib.rs\"\n";
         let after: &[u8] =
             b"[package]\nname = \"beacon\"\nversion = \"1.0.1\"\n[lib]\npath = \"src/lib.rs\"\n";
         let tool: &[u8] = b"print('probe')\n";
@@ -3010,8 +3021,8 @@ pub(crate) mod tests {
         fs::write(directory.path().join("tool.py"), tool)?;
 
         let rebuilt = pending.rebuilt(&rift_index::PathChanges::between(
-            &digests(&[("Cargo.toml", before)]),
-            &digests(&[("Cargo.toml", after), ("tool.py", tool)]),
+            &digests(&[("Cargo.toml", 1)]),
+            &digests(&[("Cargo.toml", 2), ("tool.py", 1)]),
         ))?;
         assert!(
             Arc::ptr_eq(&rebuilt.context, &pending.context),
@@ -3050,15 +3061,18 @@ pub(crate) mod tests {
         assert!(!service.awaits_same_context_read(&service));
         let pending = service.awaiting_dependency_context();
         assert!(pending.awaits_same_context_read(&pending));
-        let digests = |paths: &[(&str, &[u8])]| {
-            rift_index::WorkspaceDigests::new(paths.iter().map(|(path, bytes)| {
+        let digests = |paths: &[(&str, u64)]| {
+            rift_index::WorkspaceFileKeys::new(paths.iter().map(|(path, generation)| {
                 (
                     rift_core::ProjectPath::new(*path).expect("fixture path"),
-                    rift_index::FileDigest::of(bytes),
+                    rift_core::FileKey::released(
+                        "server-fixture".into(),
+                        generation.to_string(),
+                        (*path).into(),
+                    ),
                 )
             }))
         };
-        let source: &[u8] = b"pub fn beacon() {}\n";
         let edited: &[u8] = b"pub fn beacon() {}\npub fn signal() {}\n";
         let other: &[u8] = b"pub fn other() {}\n";
         let tool: &[u8] = b"print('probe')\n";
@@ -3072,50 +3086,30 @@ pub(crate) mod tests {
         fs::write(directory.path().join("Cargo.toml"), manifest)?;
         fs::write(directory.path().join("Cargo.lock"), lockfile)?;
         fs::write(directory.path().join(".npmrc"), registry)?;
-        let rebuilt = |before: &[(&str, &[u8])], after: &[(&str, &[u8])]| {
+        let rebuilt = |before: &[&str], after: &[&str]| {
             pending.rebuilt(&rift_index::PathChanges::between(
-                &digests(before),
-                &digests(after),
+                &digests(&before.iter().map(|path| (*path, 1)).collect::<Vec<_>>()),
+                &digests(&after.iter().map(|path| (*path, 2)).collect::<Vec<_>>()),
             ))
         };
 
         for (case, before, after, keeps) in [
             (
                 "a source edit",
-                &[("src/lib.rs", source)][..],
-                &[("src/lib.rs", edited)][..],
+                &["src/lib.rs"][..],
+                &["src/lib.rs"][..],
                 true,
             ),
-            (
-                "a further Rust file",
-                &[][..],
-                &[("src/other.rs", other)][..],
-                true,
-            ),
+            ("a further Rust file", &[][..], &["src/other.rs"][..], true),
             (
                 "a manifest edit",
-                &[("Cargo.toml", source)][..],
-                &[("Cargo.toml", manifest)][..],
+                &["Cargo.toml"][..],
+                &["Cargo.toml"][..],
                 false,
             ),
-            (
-                "a lockfile",
-                &[][..],
-                &[("Cargo.lock", lockfile)][..],
-                false,
-            ),
-            (
-                "a registry setting",
-                &[][..],
-                &[(".npmrc", registry)][..],
-                false,
-            ),
-            (
-                "a first Python path",
-                &[][..],
-                &[("tool.py", tool)][..],
-                false,
-            ),
+            ("a lockfile", &[][..], &["Cargo.lock"][..], false),
+            ("a registry setting", &[][..], &[".npmrc"][..], false),
+            ("a first Python path", &[][..], &["tool.py"][..], false),
         ] {
             let rebuilt = rebuilt(before, after)?;
             assert_eq!(
@@ -3127,7 +3121,7 @@ pub(crate) mod tests {
         }
 
         fs::remove_file(directory.path().join("src/lib.rs"))?;
-        let removed = rebuilt(&[("src/lib.rs", source)], &[])?;
+        let removed = rebuilt(&["src/lib.rs"], &[])?;
         assert!(
             !removed.awaits_same_context_read(&pending),
             "the removal of the last Rust path"
@@ -3159,27 +3153,30 @@ pub(crate) mod tests {
         let unavailable = service.with_dependency_context(Arc::new(
             rift_dependency::DependencyContext::unavailable("the read failed".to_owned()),
         ));
-        let digests = |paths: &[(&str, &[u8])]| {
-            rift_index::WorkspaceDigests::new(paths.iter().map(|(path, bytes)| {
+        let digests = |paths: &[(&str, u64)]| {
+            rift_index::WorkspaceFileKeys::new(paths.iter().map(|(path, generation)| {
                 (
                     rift_core::ProjectPath::new(*path).expect("fixture path"),
-                    rift_index::FileDigest::of(bytes),
+                    rift_core::FileKey::released(
+                        "server-fixture".into(),
+                        generation.to_string(),
+                        (*path).into(),
+                    ),
                 )
             }))
         };
-        let source_before: &[u8] = b"pub fn beacon() {}\n";
         let source_after: &[u8] = b"pub fn beacon() {}\npub fn signal() {}\n";
         fs::write(directory.path().join("src/lib.rs"), source_after)?;
         let source_edit = unavailable.rebuilt(&rift_index::PathChanges::between(
-            &digests(&[("src/lib.rs", source_before)]),
-            &digests(&[("src/lib.rs", source_after)]),
+            &digests(&[("src/lib.rs", 1)]),
+            &digests(&[("src/lib.rs", 2)]),
         ))?;
         assert!(
             Arc::ptr_eq(&source_edit.context, &unavailable.context),
             "a source edit keeps the unavailable context"
         );
 
-        for (input, before, after) in [
+        for (input, _, after) in [
             ("Cargo.lock", &b"version = 3\n"[..], &b"version = 4\n"[..]),
             ("uv.lock", &b"version = 1\n"[..], &b"version = 2\n"[..]),
             (
@@ -3190,8 +3187,8 @@ pub(crate) mod tests {
         ] {
             fs::write(directory.path().join(input), after)?;
             let rebuilt = unavailable.rebuilt(&rift_index::PathChanges::between(
-                &digests(&[(input, before)]),
-                &digests(&[(input, after)]),
+                &digests(&[(input, 1)]),
+                &digests(&[(input, 2)]),
             ))?;
             assert_eq!(
                 rebuilt.dependency_context_state(),
@@ -3247,7 +3244,7 @@ pub(crate) mod tests {
             shared.dependency_context_state(),
             DependencyContextState::Known
         );
-        assert_eq!(shared.workspace_digests(), pending.workspace_digests());
+        assert_eq!(shared.workspace_states(), pending.workspace_states());
         assert_eq!(shared.symbol_count(), pending.symbol_count());
         Ok(())
     }
@@ -3284,7 +3281,7 @@ pub(crate) mod tests {
     #[test]
     fn documentation_error_keeps_its_identity_and_evidence() {
         let candidate = rift_index::DocumentationCollection::from_candidate_blocks(
-            rift_protocol::read::Digest("00000000".to_owned()),
+            rift_protocol::read::DerivationRevision("0000000000000000.1".to_owned()),
             Vec::new(),
             Vec::new(),
         )
@@ -3632,12 +3629,12 @@ pub(crate) mod tests {
         let service = revision_service(directory.path(), "main")?;
 
         let digests = service
-            .visible_workspace_digests()
-            .expect_err("a revision snapshot has no filesystem tree to digest");
+            .visible_workspace_keys()
+            .expect_err("a revision snapshot has no filesystem tree to capture");
 
         assert_eq!(digests.slug(), rift_error::errors::server::read_task::SLUG);
         assert!(digests.context().any(|(key, value)| {
-            key == "operation" && value == "capture visible workspace digests"
+            key == "operation" && value == "capture visible workspace identities"
         }));
         Ok(())
     }
@@ -3646,12 +3643,22 @@ pub(crate) mod tests {
     /// incremental rebuild refuses before it reads one, naming the operation.
     #[test]
     fn a_revision_snapshot_refuses_an_incremental_rebuild() -> TestResult {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::a_revision_snapshot_refuses_an_incremental_rebuild"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let directory = committed_fixture()?;
         let service = revision_service(directory.path(), "main")?;
         let path = rift_core::ProjectPath::new("src/lib.rs")?;
-        let edited = rift_index::FileDigest::of(b"pub fn beacon() -> u8 {\n    7\n}\n");
-        let before = rift_index::WorkspaceDigests::new([]);
-        let after = rift_index::WorkspaceDigests::new([(path, edited)]);
+        let edited = fixture_file_key_1.clone();
+        let before = rift_index::WorkspaceFileKeys::new([]);
+        let after = rift_index::WorkspaceFileKeys::new([(path, edited)]);
 
         let error = service
             .rebuilt(&rift_index::PathChanges::between(&before, &after))
@@ -4388,12 +4395,14 @@ pub(crate) mod tests {
         )?;
         assert!(
             !baseline_capture.is_current(),
-            "staging replaces the modified stat identity with its blob identity"
+            "the racy baseline captures the staged file under its current stat"
         );
-        assert!(matches!(
+        assert_eq!(
             previous.captured_file_identity(&rift_core::ProjectPath::new("source.rs")?),
-            Some(rift_core::FileIdentity::Blob { .. })
-        ));
+            Some(rift_core::FileIdentity::Stat(rift_core::FileStat::of(
+                &fs::metadata(source)?,
+            )))
+        );
         *last = next;
         Ok(racy_time)
     }
@@ -4472,7 +4481,7 @@ pub(crate) mod tests {
             paired_capture(root, (last, previous), &old_baseline, "old-mtime baseline")?;
         assert!(
             !baseline_capture.is_current(),
-            "staging replaces the modified stat identity with its blob identity"
+            "the racy baseline captures the staged file under its current stat"
         );
         assert!(matches!(
             previous.captured_file_identity(&rift_core::ProjectPath::new("source.rs")?),
@@ -4574,7 +4583,7 @@ pub(crate) mod tests {
             paired_capture(root, (last, previous), "", "case-rename baseline")?;
         assert!(
             !baseline_capture.is_current(),
-            "staging replaces the modified stat identity with its blob identity"
+            "the racy baseline captures the staged file under its current stat"
         );
         assert!(matches!(
             previous.captured_file_identity(&rift_core::ProjectPath::new("source.rs")?),

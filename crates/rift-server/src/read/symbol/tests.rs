@@ -93,7 +93,7 @@ fn file_declarations_match_the_full_declaration_directory() -> TestResult {
     std::fs::write(&path, source.replace("return 1", "return 2"))?;
     let cold = build(directory.path())?;
     let changes =
-        rift_index::PathChanges::between(&reads.workspace_digests(), &cold.workspace_digests());
+        rift_index::PathChanges::between(&reads.workspace_states(), &cold.workspace_states());
     let current = reads.rebuilt(&changes)?;
     let fresh = crate::read::syntax_test::read(&current, &id, 1, 1, None)?;
     assert_ne!(fresh, direct);
@@ -112,7 +112,7 @@ fn candidate_pages_after_edit_match_cold_pages_without_building_lexical_units() 
     )?;
     let cold = build(directory.path())?;
     let changes =
-        rift_index::PathChanges::between(&previous.workspace_digests(), &cold.workspace_digests());
+        rift_index::PathChanges::between(&previous.workspace_states(), &cold.workspace_states());
     assert_eq!(changes.len(), 1);
     let edited = previous.rebuilt(&changes)?;
     let mut params = open_candidates(Some(edited.served_revision()?))?;
@@ -932,8 +932,8 @@ fn normal_static_publication_follows_local_edits_without_graph_reconstruction() 
     )?;
     let cold_service = prepare()?;
     let changes = rift_index::PathChanges::between(
-        &service.workspace_digests(),
-        &cold_service.workspace_digests(),
+        &service.workspace_states(),
+        &cold_service.workspace_states(),
     );
     let rebuilt = service.rebuilt(&changes)?;
     let after = read(&rebuilt)?.map_err(|error| format!("{error:?}"))?;

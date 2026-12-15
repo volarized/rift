@@ -14,6 +14,16 @@ use rift_syntax::{
 
 #[test]
 fn supplied_angular_template_facts_are_refused_when_current_context_is_unresolved() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::supplied_angular_template_facts_are_refused_when_current_context_is_unresolved"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let package = PackageIdentity {
         manager: "npm".to_owned(),
         name: "beacon".to_owned(),
@@ -30,16 +40,14 @@ fn supplied_angular_template_facts_are_refused_when_current_context_is_unresolve
     .expect("package origin");
     let path = ProjectPath::new("view.ts").expect("fixture path");
     let text = "import {Component} from '@angular/core'; @Component({template:'<script>const lamp = 1;</script>'}) class Beacon {}";
-    let sources = [
-        PackageSource::new(&path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
-    ];
+    let sources = [PackageSource::new(&path, text).with_identity(&fixture_file_key_1)];
     let limits = SyntaxLimits::default();
     let context = FrameworkContext::resolve(&sources, &[], limits, &|| false)
         .expect("owned component context");
     let source = SyntaxSource {
         path: &path,
         text,
-        identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+        identity: Some(&fixture_file_key_1),
     };
     let raw = ShippedLanguage::TypeScript
         .definition()
@@ -110,7 +118,7 @@ fn checked_facts(text: &str, limits: SyntaxLimits, facts: &SyntaxFacts) -> Synta
             macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
             scope: facts.scope().map(<[_]>::to_vec),
             static_facts: facts.static_facts().cloned(),
-            source_identity: *facts.source_identity().expect("source witness"),
+            source_identity: facts.source_identity().expect("source witness").clone(),
         },
     )
     .expect("checked facts retain origin")
@@ -148,7 +156,7 @@ fn raw_embedded_provider_facts_remain_reusable_after_checked_restoration() {
                 SyntaxSource {
                     path: &path,
                     text,
-                    identity: Some(digest),
+                    identity: Some(&digest),
                 },
                 limits,
             )
@@ -161,7 +169,7 @@ fn raw_embedded_provider_facts_remain_reusable_after_checked_restoration() {
                 .iter()
                 .any(|symbol| symbol.name == "lamp")
         );
-        let sources = [PackageSource::new(&path, text).with_identity(digest)];
+        let sources = [PackageSource::new(&path, text).with_identity(&digest)];
         let language = ShippedLanguage::TypeScript.language();
         let input = ExactPackageInput::new(
             &owner,

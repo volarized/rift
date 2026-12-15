@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use rift_core::FileDigest;
+use rift_core::FileKey;
 use rift_error::{RiftError, errors};
 use rift_protocol::read::{Documentation, Language, Signature, SymbolKind};
 use serde::Deserialize;
@@ -115,32 +115,32 @@ impl Write for FactBytes {
 }
 
 impl SyntaxFacts {
-    /// Encodes normalized syntax facts, their source identity and the bounds used to parse them.
+    /// Encodes normalized syntax facts and the bounds used to parse them.
     ///
     /// # Errors
     ///
-    /// Returns an error when no parse recorded the source identity and bounds, or the encoded
+    /// Returns an error when no parse recorded the syntax bounds, or the encoded
     /// facts exceed [`SYNTAX_FACTS_BYTES_MAX`].
     pub fn encode(&self) -> Result<Vec<u8>, RiftError> {
         let invalid = || errors::syntax::facts_structure_invalid().error();
-        let identity = self.source_identity().ok_or_else(invalid)?;
         let limits = self.syntax_limits().ok_or_else(invalid)?;
         let mut output = FactBytes(Vec::new());
-        serde_json::to_writer(&mut output, &(identity.as_bytes(), bounds(limits), self))
+        serde_json::to_writer(&mut output, &(bounds(limits), self))
             .map_err(|_| errors::syntax::facts_count_exceeded().error())?;
         Ok(output.0)
     }
 
     /// Restores facts for the given source and syntax bounds. A later syntax-element read
-    /// reconstructs the complete syntax tree from the original source.
+    /// reconstructs the complete syntax tree from the original source. The caller selects
+    /// the stored row by its captured file identity.
     ///
     /// # Errors
     ///
-    /// Returns an error for facts captured from another source identity, incompatible bounds,
-    /// malformed facts, an oversized entry, or any fact refused by [`Self::from_parts`].
+    /// Returns an error for incompatible bounds, malformed facts, an oversized entry,
+    /// or any fact refused by [`Self::from_parts`].
     pub fn decode(
         source: &str,
-        identity: FileDigest,
+        identity: FileKey,
         limits: SyntaxLimits,
         bytes: &[u8],
     ) -> Result<Self, RiftError> {
@@ -150,12 +150,9 @@ impl SyntaxFacts {
         if source.len() > limits.source_bytes_max() {
             return errors::syntax::facts_source_too_large().fail();
         }
-        let (captured_identity, captured_bounds, facts): ([u8; 32], [usize; 3], CapturedFacts) =
+        let (captured_bounds, facts): ([usize; 3], CapturedFacts) =
             serde_json::from_slice(bytes)
                 .map_err(|_| errors::syntax::facts_structure_invalid().error())?;
-        if FileDigest::from_bytes(captured_identity) != identity {
-            return errors::syntax::facts_source_mismatch().fail();
-        }
         if captured_bounds != bounds(limits) {
             return errors::syntax::facts_structure_invalid().fail();
         }
@@ -226,65 +223,63 @@ mod tests {
     use crate::{RustSyntaxProvider, SyntaxProvider, SyntaxSource};
 
     #[test]
-    fn stored_facts_refuse_another_source_bound_or_declaration() {
+    fn stored_facts_refuse_another_bound_or_declaration() {
         let path = rift_core::ProjectPath::new("src/lib.rs").expect("path");
         let empty =
             crate::SyntaxDocument::empty(crate::ShippedLanguage::Rust.language(), path.clone());
         assert!(empty.facts().encode().is_err());
         let text = "pub fn caller() { callee() }\nfn callee() {}\n";
+        let identity = FileKey::released("fixture".into(), "1".into(), path.as_str().into());
         let limits = SyntaxLimits::default();
         let document = RustSyntaxProvider::default()
             .analyze(
                 SyntaxSource {
                     path: &path,
                     text,
-                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                    identity: Some(&identity),
                 },
                 limits,
             )
             .expect("document");
         let bytes = document.facts().encode().expect("encoded");
-        let identity = FileDigest::of(text.as_bytes());
-        let decode = |bytes: &[u8]| SyntaxFacts::decode(text, identity, limits, bytes);
-        let changed = text.replace("caller", "viewer");
-        assert!(
-            SyntaxFacts::decode(&changed, FileDigest::of(changed.as_bytes()), limits, &bytes)
-                .is_err()
-        );
+        let decode = |bytes: &[u8]| SyntaxFacts::decode(text, identity.clone(), limits, bytes);
         let changed = SyntaxLimits::new(limits.source_bytes_max(), limits.syntax_elements_max(), 1)
             .expect("bounded");
-        assert!(SyntaxFacts::decode(text, identity, changed, &bytes).is_err());
+        assert!(SyntaxFacts::decode(text, identity.clone(), changed, &bytes).is_err());
         assert!(decode(&bytes[..bytes.len() - 1]).is_err());
         let mut value: serde_json::Value = serde_json::from_slice(&bytes).expect("record");
-        value[2]["symbols"][0]["kind"] = serde_json::json!("unknown");
+        value[1]["symbols"][0]["kind"] = serde_json::json!("unknown");
         assert!(decode(&serde_json::to_vec(&value).expect("record")).is_err());
-        value[2]["symbols"][0]["kind"] = serde_json::json!("function");
-        value[2]["symbols"][0]["range"]["end"] = serde_json::json!(100_000);
+        value[1]["symbols"][0]["kind"] = serde_json::json!("function");
+        value[1]["symbols"][0]["range"]["end"] = serde_json::json!(100_000);
         assert!(decode(&serde_json::to_vec(&value).expect("record")).is_err());
     }
 
     #[test]
-    fn stored_facts_carry_the_source_bounds_and_declarations() {
+    fn stored_facts_carry_the_bounds_and_declarations() {
         let path = rift_core::ProjectPath::new("src/lib.rs").expect("path");
         let text = "pub fn beacon() {}\n";
+        let identity = FileKey::released("fixture".into(), "1".into(), path.as_str().into());
         let limits = SyntaxLimits::default();
         let document = RustSyntaxProvider::default()
             .analyze(
                 SyntaxSource {
                     path: &path,
                     text,
-                    identity: Some(rift_core::FileDigest::of(text.as_bytes())),
+                    identity: Some(&identity),
                 },
                 limits,
             )
             .expect("document");
         let bytes = document.facts().encode().expect("encoded");
-        let (identity, captured_bounds, facts): ([u8; 32], [usize; 3], serde_json::Value) =
-            serde_json::from_slice(&bytes).expect("source, bounds and facts");
-        assert_eq!(identity, *FileDigest::of(text.as_bytes()).as_bytes());
+        let (captured_bounds, facts): ([usize; 3], serde_json::Value) =
+            serde_json::from_slice(&bytes).expect("bounds and facts");
         assert_eq!(captured_bounds, bounds(limits));
         assert_eq!(facts["symbols"][0]["name"], "beacon");
-        assert!(SyntaxFacts::decode(text, FileDigest::of(text.as_bytes()), limits, &bytes).is_ok());
+        let identity = FileKey::released("fixture".into(), "2".into(), path.as_str().into());
+        let restored =
+            SyntaxFacts::decode(text, identity.clone(), limits, &bytes).expect("restored");
+        assert_eq!(restored.source_identity(), Some(&identity));
     }
 
     #[test]
@@ -293,8 +288,13 @@ mod tests {
         assert!(bytes.write_all(b"x").is_err());
         bytes.0.push(0);
         assert!(
-            SyntaxFacts::decode("", FileDigest::of(b""), SyntaxLimits::default(), &bytes.0)
-                .is_err()
+            SyntaxFacts::decode(
+                "",
+                FileKey::released("fixture".into(), "1".into(), "empty.rs".into()),
+                SyntaxLimits::default(),
+                &bytes.0
+            )
+            .is_err()
         );
     }
 }

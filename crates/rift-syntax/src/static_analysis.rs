@@ -2672,6 +2672,25 @@ mod commonjs_argument_require_tests {
     fn direct_argument_require_evidence_restores_only_its_original_checked_shape() {
         const SOURCE: &str = "const first = require('./leaf');\nwrap(require('./leaf'));\n";
         const LEGACY: &str = "import './leaf';";
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::direct_argument_require_evidence_restores_only_its_original_checked_shape"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+        let fixture_file_key_2 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::direct_argument_require_evidence_restores_only_its_original_checked_shape"
+            )
+            .to_owned(),
+            "2".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = rift_core::ProjectPath::new("index.js").expect("path");
         let limits = SyntaxLimits::default();
         let capture = |source| {
@@ -2680,7 +2699,7 @@ mod commonjs_argument_require_tests {
                     SyntaxSource {
                         path: &path,
                         text: source,
-                        identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                        identity: Some(&fixture_file_key_1),
                     },
                     limits,
                 )
@@ -2705,7 +2724,7 @@ mod commonjs_argument_require_tests {
             variance_errors_only: false,
             left_out_declarations: captured.left_out_declaration_count(),
             markdown_facts: None,
-            source_identity: rift_core::FileDigest::of(SOURCE.as_bytes()),
+            source_identity: fixture_file_key_2.clone(),
         };
         let whole =
             SyntaxFacts::from_parts(SOURCE, limits, parts).expect("checked JavaScript facts");
@@ -2754,6 +2773,16 @@ mod rust_local_read_tests {
 
     #[test]
     fn test_rust_local_reads_restore_after_existing_field_references() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_rust_local_reads_restore_after_existing_field_references"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let source = "struct Item { value: u8 }\nfn choose(item: Item) -> u8 { let local = item.value; local + item.value }\n";
         let path = rift_core::ProjectPath::new("src/lib.rs").expect("path");
         let limits = SyntaxLimits::default();
@@ -2762,7 +2791,7 @@ mod rust_local_read_tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
-                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 limits,
             )
@@ -2812,6 +2841,16 @@ mod typescript_union_branch_tests {
             "declare function read(): { result: number } | { result: string };\n",
             "declare function accept(input: { other: number } | { other: string }): void;\n",
         );
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_typescript_union_branch_facts_restore_written_owner_union_and_branch"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = rift_core::ProjectPath::new("reader.d.ts").expect("source path");
         let limits = SyntaxLimits::default();
         let doc = TypeScriptDialect::TypeScript
@@ -2820,7 +2859,7 @@ mod typescript_union_branch_tests {
                 SyntaxSource {
                     path: &path,
                     text: SOURCE,
-                    identity: Some(rift_core::FileDigest::of(SOURCE.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 limits,
             )
@@ -2880,6 +2919,16 @@ mod python_local_read_tests {
 
     #[test]
     fn test_python_parameter_capture_restores_body_reads_only() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_python_parameter_capture_restores_body_reads_only"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let source = "name = 1\ndef pick(name: int = name):\n    return name\n";
         let occurrences = source.match_indices("name").collect::<Vec<_>>();
         assert_eq!(occurrences.len(), 4);
@@ -2895,7 +2944,7 @@ mod python_local_read_tests {
                 SyntaxSource {
                     path: &rift_core::ProjectPath::new("pick.py").expect("path"),
                     text: source,
-                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -2917,6 +2966,16 @@ mod python_local_read_tests {
 
     #[test]
     fn test_python_captured_local_read_restores_separately_from_direct_reads() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_python_captured_local_read_restores_separately_from_direct_reads"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let source = "def outer(parameter):\n    local = 1\n    def nested():\n        return local + parameter\n    return local\n";
         let local: Vec<_> = source
             .match_indices("local")
@@ -2933,7 +2992,7 @@ mod python_local_read_tests {
                 SyntaxSource {
                     path: &rift_core::ProjectPath::new("pick.py").expect("path"),
                     text: source,
-                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -2954,6 +3013,16 @@ mod python_local_read_tests {
 
     #[test]
     fn test_python_comprehension_reads_restore_in_source_order() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_python_comprehension_reads_restore_in_source_order"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let source = "def collect(rows):\n    return [value for value in rows if value]\n";
         let values = source
             .match_indices("value")
@@ -2967,7 +3036,7 @@ mod python_local_read_tests {
                 SyntaxSource {
                     path: &rift_core::ProjectPath::new("collect.py").expect("path"),
                     text: source,
-                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -2984,6 +3053,16 @@ mod python_local_read_tests {
 
     #[test]
     fn test_python_local_read_restore_checks_anchor_and_order() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_python_local_read_restore_checks_anchor_and_order"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let source = "def run():\n    pièce = 1\n    return pièce + pièce\n";
         let ranges = source
             .match_indices("pièce")
@@ -3011,7 +3090,7 @@ mod python_local_read_tests {
                 SyntaxSource {
                     path: &rift_core::ProjectPath::new("run.py").expect("path"),
                     text: source,
-                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -3133,6 +3212,16 @@ mod javascript_dynamic_import_tests {
 
     #[test]
     fn javascript_dynamic_imports_capture_literals_across_ecmascript_grammars() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::javascript_dynamic_imports_capture_literals_across_ecmascript_grammars"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let source = concat!(
             "import('./quoted.js'); import(\"./double.js\"); import(`./template.js`);\n",
             "function load() { return import(/* specifier */ './nested.js', {}); }\n",
@@ -3152,7 +3241,7 @@ mod javascript_dynamic_import_tests {
                     SyntaxSource {
                         path: &path,
                         text: &source,
-                        identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                        identity: Some(&fixture_file_key_1),
                     },
                     SyntaxLimits::default(),
                 )

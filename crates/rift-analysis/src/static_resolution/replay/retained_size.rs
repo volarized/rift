@@ -101,13 +101,22 @@ impl StaticReplay {
                 .saturating_add(rust_references)
                 .saturating_add(declarations)
                 .saturating_add(scopes)
-                .saturating_add(publication),
+                .saturating_add(publication)
+                .saturating_add(self.portable_size()),
             tracker,
         )
     }
 }
 
 impl StaticReplay {
+    fn portable_size(&self) -> usize {
+        [&self.portable_javascript, &self.portable_rust]
+            .into_iter()
+            .filter_map(|key| key.get()?.as_ref())
+            .map(|key| key.len().saturating_add(2 * std::mem::size_of::<usize>()))
+            .sum()
+    }
+
     fn rust_late_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         match &self.rust_late {
             Some(late) => {
@@ -157,7 +166,13 @@ impl Source {
             tracker,
             rift_syntax::DocumentPlacement::retained_heap,
         );
+        let portable = self
+            .portable
+            .get()
+            .and_then(Option::as_ref)
+            .map_or(0, String::capacity);
         let bytes = placement
+            .saturating_add(portable)
             .saturating_add(self.package_binding_admission.capacity())
             .saturating_add(released)
             .saturating_add(content);

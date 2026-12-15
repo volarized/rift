@@ -10,15 +10,15 @@ use rift_error::RiftError;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::index::{PackageAnalysisWarning, PackageSymbol, StoredEdge};
 use rift_protocol::read::{
-    Digest, EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceUnitSpan,
-    SymbolKind, TextRange,
+    EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SourceUnitSpan, SymbolKind,
+    TextRange,
 };
 use rift_provider::AssembledSymbol;
 use rift_syntax::{ByteRange, StaticCallee, SyntaxSymbol};
 
 use super::{Callback, CallbackFile, source_text, stored_callback_edge_key};
 use crate::ExactPackageLimits;
-use crate::analyzer::{AnalyzedFile, Records, digest_of, line_of, truncation, wire_path};
+use crate::analyzer::{AnalyzedFile, Records, line_of, truncation, wire_path};
 
 struct ArgumentProperty<'file, 'source> {
     file: &'file CallbackFile<'source>,
@@ -253,7 +253,7 @@ impl Records {
             object.container = Some(callback.clone());
             object.document_local = true;
             let retained = self.retained(source, &path, 1)?;
-            let mut declaration = PackageSymbol {
+            let declaration = PackageSymbol {
                 symbol: id.clone(),
                 origin: object.origin.clone(),
                 unit: file.unit.clone(),
@@ -266,9 +266,8 @@ impl Records {
                 source: retained.text,
                 source_complete: retained.complete,
                 public: false,
-                digest: Digest(String::new()),
             };
-            declaration.digest = digest_of(&declaration, owner)?;
+
             self.objects.push(object);
             self.declarations.push(declaration);
             if self.edges.len() < limits.edges_max() {

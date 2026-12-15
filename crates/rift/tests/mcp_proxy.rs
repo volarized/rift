@@ -1395,7 +1395,7 @@ impl RecordedServer {
             "pid": std::process::id(),
             "identity": {
                 "version": version,
-                "schema_digest": "b".repeat(64),
+
             },
             "server": rift_protocol::configuration::ServerConfiguration::default(),
         });

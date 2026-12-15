@@ -4,10 +4,9 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock, Weak};
 
 use rift_core::{
-    ContributionReference, DeclarationBinding, FileDigest, SourceRevision, SourceUnitId,
-    SymbolResolution, TreeRevision,
+    ContributionReference, DeclarationBinding, SourceRevision, SourceUnitId, SymbolResolution,
+    TreeRevision,
 };
-use sha2::{Digest as _, Sha256};
 
 use super::{NormalizedGraph, NormalizedTarget, admitted};
 use crate::{PublicationSet, SourceBindings};
@@ -19,26 +18,26 @@ pub struct NormalizedSyntaxUnit<'graph> {
     bindings: SourceBindings<'graph>,
     unit: &'graph SourceUnitId,
     range: Range<usize>,
-    fingerprint: OnceLock<Option<Fingerprint>>,
+    rows: OnceLock<Option<UnitRows>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Fingerprint {
-    digest: FileDigest,
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct UnitRows {
+    key: Arc<[u8]>,
     all_positive: bool,
 }
 
-/// An in-process receipt for a unit fingerprint in its exact source publication.
+/// An in-process receipt for a unit's rows in its exact source publication.
 #[derive(Clone, Debug)]
 pub struct SyntaxUnitReceipt {
     publication: Weak<PublicationSet>,
     source: SourceRevision,
     tree: TreeRevision,
     range: Range<usize>,
-    fingerprint: Fingerprint,
+    rows: UnitRows,
 }
 
-/// A source block whose current normalized rows match a portable fingerprint.
+/// A source block whose current normalized rows match their structural key.
 #[derive(Debug)]
 pub struct VerifiedSyntaxUnit<'view, 'graph>(&'view NormalizedSyntaxUnit<'graph>);
 
@@ -60,55 +59,64 @@ impl NormalizedGraph {
             bindings,
             range,
             unit,
-            fingerprint: OnceLock::new(),
+            rows: OnceLock::new(),
         })
     }
 }
 
 impl<'graph> NormalizedSyntaxUnit<'graph> {
-    fn compute(&self) -> Option<Fingerprint> {
-        let mut sum = Sha256::new();
-        sum.update(b"rift/normalized-syntax-unit/v1\0");
-        field(&mut sum, b"syntax")?;
-        field(&mut sum, self.unit.to_string().as_bytes())?;
-        sum.update(u64::try_from(self.range.len()).ok()?.to_le_bytes());
+    fn compute(&self) -> Option<UnitRows> {
+        let mut key = Vec::new();
+        key.push(b'[');
+        serde_json::to_writer(&mut key, &self.unit.to_string()).ok()?;
+        key.extend_from_slice(b",[");
         let mut all_positive = true;
         for local in 0..self.range.len() {
             let (ordinal, reference, binding) = self.bindings.at(local)?;
-            field(&mut sum, reference.symbol().as_str().as_bytes())?;
-            sum.update(binding.range().start().to_le_bytes());
-            sum.update(binding.range().end().to_le_bytes());
             let (state, id) = self
                 .graph
                 .record_state(self.graph.syntax_record_position(ordinal)?)?;
-            match state {
-                SymbolResolution::Established => {
-                    sum.update([1]);
-                    field(&mut sum, id?.as_str().as_bytes())?;
-                }
-                SymbolResolution::Unresolved => sum.update([2]),
+            let (state, target) = match state {
+                SymbolResolution::Established => ("established", Some(id?.as_str())),
+                SymbolResolution::Unresolved => ("unresolved", None),
                 SymbolResolution::Conflicting => {
-                    sum.update([3]);
                     all_positive = false;
+                    ("conflicting", None)
                 }
+            };
+            if local != 0 {
+                key.push(b',');
             }
+            serde_json::to_writer(
+                &mut key,
+                &(
+                    reference.symbol().as_str(),
+                    binding.range().start(),
+                    binding.range().end(),
+                    state,
+                    target,
+                ),
+            )
+            .ok()?;
         }
-        Some(Fingerprint {
-            digest: FileDigest::from_bytes(sum.finalize().into()),
+        key.extend_from_slice(b"]]");
+        Some(UnitRows {
+            key: key.into(),
             all_positive,
         })
     }
 
-    /// Hashes the ordered provider keys, physical ranges, and normalized outcomes of this unit.
+    /// The ordered provider addresses, physical ranges, and normalized targets of this unit.
     /// Publication revisions and the unit's absolute provider positions are excluded.
     #[must_use]
-    pub fn fingerprint(&self) -> Option<FileDigest> {
-        self.fingerprint
+    pub fn key(&self) -> Option<Arc<[u8]>> {
+        self.rows
             .get_or_init(|| self.compute())
-            .map(|fingerprint| fingerprint.digest)
+            .as_ref()
+            .map(|rows| Arc::clone(&rows.key))
     }
 
-    /// Records the accepted publication and the fingerprint for live incremental reuse.
+    /// Records the accepted publication and structural rows for live incremental reuse.
     #[must_use]
     pub fn receipt(&self) -> Option<SyntaxUnitReceipt> {
         Some(SyntaxUnitReceipt {
@@ -116,15 +124,15 @@ impl<'graph> NormalizedSyntaxUnit<'graph> {
             source: self.graph.source_revision(),
             tree: self.graph.tree_revision(),
             range: self.range.clone(),
-            fingerprint: (*self.fingerprint.get_or_init(|| self.compute()))?,
+            rows: self.rows.get_or_init(|| self.compute()).clone()?,
         })
     }
 
-    /// Carries a checked fingerprint across a proven membership update. The original
+    /// Carries checked rows across a proven membership update. The original
     /// material must be the same, and every old row must have had a positive bound result.
     #[must_use]
-    pub fn carry(&self, previous: &SyntaxUnitReceipt) -> Option<FileDigest> {
-        if !previous.fingerprint.all_positive
+    pub fn carry(&self, previous: &SyntaxUnitReceipt) -> Option<Arc<[u8]>> {
+        if !previous.rows.all_positive
             || self
                 .graph
                 .carried_units_from(&previous.publication)?
@@ -138,11 +146,14 @@ impl<'graph> NormalizedSyntaxUnit<'graph> {
         if !self.bindings.same_material(before) {
             return None;
         }
-        let now = (*self.fingerprint.get_or_init(|| Some(previous.fingerprint)))?;
-        (now == previous.fingerprint).then_some(now.digest)
+        let now = self
+            .rows
+            .get_or_init(|| Some(previous.rows.clone()))
+            .as_ref()?;
+        (now == &previous.rows).then(|| Arc::clone(&now.key))
     }
 
-    /// Reopens a previously hashed unit in the same immutable publication and applicability
+    /// Reopens a previously checked unit in the same immutable publication and applicability
     /// scope. External normalization targets affect edges only. Local record answers and
     /// physical bindings are fixed by these inputs.
     #[must_use]
@@ -162,8 +173,9 @@ impl<'graph> NormalizedSyntaxUnit<'graph> {
 
     /// Opens positive row lookups after this unit matches the portable receipt.
     #[must_use]
-    pub fn verify(&self, expected: FileDigest) -> Option<VerifiedSyntaxUnit<'_, 'graph>> {
-        (self.fingerprint()? == expected).then_some(VerifiedSyntaxUnit(self))
+    pub fn verify(&self, expected: &Arc<[u8]>) -> Option<VerifiedSyntaxUnit<'_, 'graph>> {
+        let key = self.key()?;
+        (Arc::ptr_eq(&key, expected) || key == *expected).then_some(VerifiedSyntaxUnit(self))
     }
 }
 
@@ -202,10 +214,4 @@ impl<'graph> VerifiedSyntaxUnit<'_, 'graph> {
         };
         Some((reference, target, binding))
     }
-}
-
-fn field(sum: &mut Sha256, bytes: &[u8]) -> Option<()> {
-    sum.update(u64::try_from(bytes.len()).ok()?.to_le_bytes());
-    sum.update(bytes);
-    Some(())
 }

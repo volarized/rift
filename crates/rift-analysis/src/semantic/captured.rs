@@ -170,7 +170,7 @@ impl SourceAdmission {
             replay_facts: Some(document.syntax_facts()),
             replay_placement: Some(placement),
             replay_content: Some(document.source_content()),
-            identity: document.digest(),
+            identity: document.file_key().clone(),
         }
     }
 }
@@ -214,16 +214,20 @@ impl PreparedProjectSemantics<'_> {
     }
 
     /// Builds with reusable per-file facts from a durable repository generation.
-    /// Each artifact must pass the same dependency and work checks as an in-memory result.
+    /// The loader returns rows only under the supplied raw resolver context. Each returned
+    /// artifact passes the same dependency and work checks as an in-memory result.
     ///
     /// # Errors
     /// Returns the same graph validation errors as [`Self::build`].
-    pub fn build_with_replay(
+    pub fn build_with_replay<F>(
         self,
         edges_max: usize,
         previous: Option<&NormalizedGraph>,
-        artifacts: &(dyn Fn(&rift_core::ProjectPath) -> Option<Arc<[u8]>> + Sync),
-    ) -> Result<BuiltSemantics, RiftError> {
+        artifacts: &F,
+    ) -> Result<BuiltSemantics, RiftError>
+    where
+        F: Fn(&rift_core::ProjectPath, &Arc<str>) -> Option<Arc<[u8]>> + Sync,
+    {
         self.build_with(edges_max, previous, true, Some(artifacts))
     }
 
@@ -607,7 +611,7 @@ fn selected_sources<'source>(
         path: document.path(),
         source: document.source(),
         syntax: document.syntax(),
-        identity: document.digest(),
+        identity: document.file_key().clone(),
     };
     if input.files().len() == documents.len()
         && documents

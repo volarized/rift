@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use rift_core::{FileDigest, ProjectPath, is_portable_name};
+use rift_core::{FileKey, ProjectPath, is_portable_name};
 use rift_protocol::read::{
     Documentation, Language, Signature, SymbolKind, symbol_name_is_retained,
 };
@@ -573,7 +573,7 @@ pub struct SyntaxFacts {
     left_out_declarations: usize,
     markdown_facts: Option<MarkdownFacts>,
     #[serde(skip)]
-    source_identity: Option<FileDigest>,
+    source_identity: Option<FileKey>,
     #[serde(skip)]
     syntax_limits: Option<crate::SyntaxLimits>,
     #[serde(skip)]
@@ -750,9 +750,8 @@ impl SyntaxDocument {
     }
 
     /// Assembles one document from a provider's extracted facts, numbering the
-    /// declarations of every qualified name in source order. Declarations outside the
-    /// Contribution name bounds retain their complete syntax facts in the omitted
-    /// collection.
+    /// declarations of every qualified name in source order. Declarations with
+    /// nonportable names retain their complete syntax facts in the omitted collection.
     pub(crate) fn new(
         language: Language,
         path: ProjectPath,
@@ -804,7 +803,7 @@ impl SyntaxDocument {
             invocations,
         );
         let facts = Arc::make_mut(&mut document.facts);
-        facts.source_identity = source.identity;
+        facts.source_identity = source.identity.cloned();
         facts.scope = rust_macros::capture_scope(
             source.text,
             facts.syntax_elements.as_deref().unwrap_or_default(),
@@ -976,13 +975,13 @@ impl SyntaxDocument {
 
     /// Returns the identity key of the source these facts were parsed from.
     #[must_use]
-    pub fn source_identity(&self) -> Option<&FileDigest> {
+    pub fn source_identity(&self) -> Option<&FileKey> {
         self.facts.source_identity()
     }
 
     pub(crate) fn with_source_witness(mut self, source: crate::SyntaxSource<'_>) -> Self {
         let facts = Arc::make_mut(&mut self.facts);
-        facts.source_identity = source.identity;
+        facts.source_identity = source.identity.cloned();
         let source = source.text;
         let syntax_elements = facts.syntax_elements.clone().unwrap_or_default();
         if facts.language.name == "rust" && facts.language.dialect.is_none() {
@@ -1008,8 +1007,7 @@ impl SyntaxDocument {
 
     /// How many extracted declarations this document leaves out: each with
     /// a `name` or `qualified_name` the Contribution contract refuses -
-    /// empty, past `PROVIDER_SYMBOL_ID_BYTES_MAX` bytes, or holding a
-    /// control character.
+    /// empty or holding a control character.
     #[must_use]
     pub fn left_out_declaration_count(&self) -> usize {
         self.facts.left_out_declaration_count()
@@ -1202,27 +1200,14 @@ impl SyntaxFacts {
 
     /// Returns the identity key of the source these facts were parsed from.
     #[must_use]
-    pub const fn source_identity(&self) -> Option<&FileDigest> {
+    pub const fn source_identity(&self) -> Option<&FileKey> {
         self.source_identity.as_ref()
-    }
-
-    /// Retains parsed facts under another identity for byte-identical source.
-    ///
-    /// The caller must establish byte equality before reusing these facts.
-    #[must_use]
-    pub fn rekeyed(&self, identity: FileDigest) -> Self {
-        Self {
-            source_identity: Some(identity),
-            invalid_declarations: InvalidDeclarations(self.invalid_declarations.0.clone()),
-            macro_invocation_ranges: MacroInvocationRanges(self.macro_invocation_ranges.0.clone()),
-            ..self.clone()
-        }
     }
 
     /// Whether these facts were parsed from `source`: both carry the same identity key.
     #[must_use]
     pub fn parsed_from(&self, source: crate::SyntaxSource<'_>) -> bool {
-        self.source_identity.is_some() && self.source_identity == source.identity
+        self.source_identity.is_some() && self.source_identity.as_ref() == source.identity
     }
 
     /// Returns extracted declarations in source order.
@@ -1440,7 +1425,7 @@ impl SyntaxFacts {
 
 #[cfg(test)]
 mod tests {
-    use rift_core::{PROVIDER_SYMBOL_ID_BYTES_MAX, declaration_address};
+    use rift_core::declaration_address;
 
     use super::*;
     use crate::contribution::DocumentPlacement;
@@ -1458,13 +1443,19 @@ mod tests {
     }
 
     fn rust_document(path: &ProjectPath, source: &str) -> SyntaxDocument {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::rust_document").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         crate::registry::provider_for_extension("rs")
             .expect("the Rust provider claims rs")
             .analyze(
                 SyntaxSource {
                     path,
                     text: source,
-                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -1570,6 +1561,15 @@ mod tests {
     #[test]
     fn placing_facts_keeps_the_language_and_dialect_that_produced_them() {
         use crate::typescript::TypeScriptDialect;
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::placing_facts_keeps_the_language_and_dialect_that_produced_them"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
 
         let path = ProjectPath::new("src/view.tsx").expect("valid TypeScript path");
         let source = "const App = () => <section />;\n";
@@ -1579,7 +1579,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
-                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -1590,7 +1590,7 @@ mod tests {
                 SyntaxSource {
                     path: &path,
                     text: source,
-                    identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                    identity: Some(&fixture_file_key_1),
                 },
                 SyntaxLimits::default(),
             )
@@ -1945,13 +1945,11 @@ mod tests {
         assert_eq!(addresses, [first.clone(), format!("{first}#1")]);
     }
 
-    /// A declaration whose name is empty, holds a control character, or
-    /// passes `PROVIDER_SYMBOL_ID_BYTES_MAX` bytes is left out; a name at
-    /// the bound stays. The count names how many left.
+    /// Long declaration names remain portable; malformed names are counted separately.
     #[test]
     fn test_names_the_contract_refuses_are_left_out_and_counted() {
-        let at_bound = "n".repeat(PROVIDER_SYMBOL_ID_BYTES_MAX);
-        let past_bound = "n".repeat(PROVIDER_SYMBOL_ID_BYTES_MAX + 1);
+        let at_bound = "n".repeat(8_192);
+        let past_bound = "n".repeat(8_192 + 1);
         let document = document(&[
             "",
             "first\nline",
@@ -1959,8 +1957,11 @@ mod tests {
             past_bound.as_str(),
             "kept",
         ]);
-        assert_eq!(qualified_names(&document), [at_bound.as_str(), "kept"]);
-        assert_eq!(document.left_out_declaration_count(), 2 + 1);
+        assert_eq!(
+            qualified_names(&document),
+            [at_bound.as_str(), past_bound.as_str(), "kept"]
+        );
+        assert_eq!(document.left_out_declaration_count(), 2);
     }
 
     #[test]
@@ -1978,16 +1979,20 @@ mod tests {
         assert_eq!(document.left_out_declaration_count(), 2);
     }
 
-    /// Declarations of one name at the bound stay, numbered apart, beside a name past it.
+    /// Repeated long names stay numbered alongside a distinct longer declaration.
     #[test]
-    fn test_repeated_names_at_the_bound_stay_numbered() {
-        let at_bound = "n".repeat(PROVIDER_SYMBOL_ID_BYTES_MAX);
-        let past_bound = "n".repeat(PROVIDER_SYMBOL_ID_BYTES_MAX + 1);
+    fn test_repeated_long_names_stay_numbered() {
+        let at_bound = "n".repeat(8_192);
+        let past_bound = "n".repeat(8_192 + 1);
         let document = document(&[at_bound.as_str(), at_bound.as_str(), past_bound.as_str()]);
         assert_eq!(
             keys(&document),
-            [(at_bound.as_str(), 0), (at_bound.as_str(), 1)]
+            [
+                (at_bound.as_str(), 0),
+                (at_bound.as_str(), 1),
+                (past_bound.as_str(), 0)
+            ]
         );
-        assert_eq!(document.left_out_declaration_count(), 1);
+        assert_eq!(document.left_out_declaration_count(), 0);
     }
 }

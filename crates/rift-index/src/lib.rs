@@ -28,9 +28,7 @@ pub use workspace::WorkspaceSymbolView;
 pub use capture::LastCapture;
 #[cfg(any(test, feature = "fixtures"))]
 pub use capture::{ReadHook, on_capture_read, on_catalog_read};
-pub use change_set::{
-    ChangeSet, FileDigest, FileRecord, PathChange, PathChanges, WorkspaceDigests,
-};
+pub use change_set::{ChangeSet, FileKey, FileRecord, PathChange, PathChanges, WorkspaceFileKeys};
 pub use content_cache::WorkspaceContentCache;
 pub use database::{
     DatabaseName, DatabasePool, DatabaseReadings, HeldConnection, WorkspaceDatabase,
@@ -64,12 +62,24 @@ pub use workspace::{
     ReadableSymbol, SymbolMatch, TextSourceFile, TreeCapture, WorkspaceIndex, WorkspaceIndexLimits,
     WorkspaceIndexPreparation, WorkspaceIndexWarning, WorkspaceRevision, WorkspaceSourcePolicy,
     capture_changes, capture_changes_with_languages, capture_changes_with_languages_cancellable,
-    capture_selected_paths_cancellable, capture_visible_digests_with_languages_cancellable,
-    capture_visible_file_states_retaining_with_languages_cancellable, checkpoint_after,
-    declaration_identity, relative_path, source_line_matches, symbol_matches, text_line_matches,
-    validate_project_owner,
+    capture_selected_paths_cancellable,
+    capture_visible_file_states_retaining_with_languages_cancellable,
+    capture_visible_keys_with_languages_cancellable, checkpoint_after, declaration_identity,
+    relative_path, source_line_matches, symbol_matches, text_line_matches, validate_project_owner,
 };
 
 /// Compile-time marker for index-layer ownership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexLayer;
+
+#[cfg(test)]
+fn test_capture(text: &str) -> rift_core::FileKey {
+    let file = tempfile::NamedTempFile::new().expect("fixture file");
+    std::fs::write(file.path(), text).expect("fixture bytes");
+    rift_core::FileKey::captured(
+        file.path(),
+        rift_protocol::file_identity::FileIdentity::Stat(rift_core::FileStat::of(
+            &file.as_file().metadata().expect("fixture stat"),
+        )),
+    )
+}

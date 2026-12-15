@@ -20,23 +20,29 @@ fn prepared_with_paths(
         .iter()
         .map(|(path, _)| ProjectPath::new(*path).expect("source path"))
         .collect::<Vec<_>>();
+    let source_keys = files
+        .iter()
+        .map(|(_, text)| crate::test_capture::digest(text))
+        .collect::<Vec<_>>();
     let sources = paths
         .iter()
         .zip(files)
-        .map(|(path, (_, text))| {
-            PackageSource::new(path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
-        })
+        .zip(&source_keys)
+        .map(|((path, (_, text)), key)| PackageSource::new(path, text).with_identity(key))
         .collect::<Vec<_>>();
     let metadata_paths = metadata
         .iter()
         .map(|(path, _)| ProjectPath::new(*path).expect("metadata path"))
         .collect::<Vec<_>>();
+    let metadata_keys = metadata
+        .iter()
+        .map(|(_, text)| crate::test_capture::digest(text))
+        .collect::<Vec<_>>();
     let context = metadata_paths
         .iter()
         .zip(metadata)
-        .map(|(path, (_, text))| {
-            PackageSource::new(path, text).with_identity(rift_core::FileDigest::of(text.as_bytes()))
-        })
+        .zip(&metadata_keys)
+        .map(|((path, (_, text)), key)| PackageSource::new(path, text).with_identity(key))
         .collect::<Vec<_>>();
     let facts = sources
         .iter()
@@ -53,7 +59,7 @@ fn prepared_with_paths(
                     SyntaxSource {
                         path: source.path(),
                         text: source.text(),
-                        identity: Some(rift_core::FileDigest::of(source.text().as_bytes())),
+                        identity: source.identity(),
                     },
                     SyntaxLimits::DEFAULT,
                 )
@@ -68,7 +74,7 @@ fn prepared_with_paths(
             path: source.path(),
             source: source.text(),
             syntax,
-            identity: rift_core::FileDigest::of(source.text().as_bytes()),
+            identity: source.identity().expect("captured source").clone(),
         })
         .collect::<Vec<_>>();
     let owner = SymbolNamespace::Local;

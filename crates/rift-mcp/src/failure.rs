@@ -380,7 +380,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Retry::Never,
             &[
                 "rift.client.request_invalid",
-                "rift.analysis.documentation_digest_mismatch",
                 "rift.analysis.documentation_duplicate_source",
                 "rift.analysis.documentation_encoding_failed",
                 "rift.analysis.documentation_format_invalid",
@@ -411,7 +410,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.core.contribution_too_many_namespaced_facts",
                 "rift.core.contribution_too_much_evidence",
                 "rift.core.contribution_unbound_identity",
-                "rift.core.digest_invalid",
+                "rift.core.edge_record_identity_invalid",
                 "rift.core.identity_invalid",
                 "rift.core.symbol_fqdn_invalid",
                 "rift.core.resolver_id_empty",
@@ -736,11 +735,6 @@ mod tests {
     fn identity_artifact_and_search_failures_keep_distinct_wire_guidance() {
         use wire::{ErrorCode as Code, RetryDirective as Retry};
         for (slug, code, retry) in [
-            (
-                "rift.core.digest_invalid",
-                Code::InvalidRequest,
-                Retry::Never,
-            ),
             (
                 "rift.core.symbol_fqdn_invalid",
                 Code::InvalidRequest,

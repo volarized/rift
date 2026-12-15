@@ -312,6 +312,16 @@ mod tests {
 
     #[test]
     fn parallel_preparation_keeps_order_when_a_reservation_ends() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::parallel_preparation_keeps_order_when_a_reservation_ends"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let source = "export function call() { const local = 1; return local; }";
         let paths = ["z.ts", "a.ts", "m.ts"].map(|path| ProjectPath::new(path).expect("path"));
         let provider = registry::provider_for_extension("ts").expect("TypeScript provider");
@@ -321,7 +331,7 @@ mod tests {
                     SyntaxSource {
                         path,
                         text: source,
-                        identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                        identity: Some(&fixture_file_key_1),
                     },
                     SyntaxLimits::default(),
                 )
@@ -340,7 +350,7 @@ mod tests {
             replay_facts: Some(&parsed[index]),
             replay_content: None,
             replay_placement: None,
-            identity: rift_core::FileDigest::of(source.as_bytes()),
+            identity: fixture_file_key_1.clone(),
         });
         let sources = paths
             .each_ref()

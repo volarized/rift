@@ -88,12 +88,15 @@ fn python_publication_with_limits(
         .iter()
         .map(|(path, _)| ProjectPath::new((*path).to_owned()).expect("physical path"))
         .collect::<Vec<_>>();
+    let keys = files
+        .iter()
+        .map(|(_, text)| crate::test_capture::digest(text))
+        .collect::<Vec<_>>();
     let sources = paths
         .iter()
         .zip(files)
-        .map(|(path, (_, text))| {
-            PackageSource::new(path, text).with_identity(crate::test_capture::digest(text))
-        })
+        .zip(&keys)
+        .map(|((path, (_, text)), key)| PackageSource::new(path, text).with_identity(key))
         .collect::<Vec<_>>();
     let roots = if modules.is_empty() {
         Vec::new()
@@ -228,7 +231,7 @@ fn unproved_namespace_keeps_object_facts_and_refuses_directory_binding() {
 
 #[test]
 fn malformed_and_omitted_declarations_cannot_prove_complete_coverage() {
-    let name = "x".repeat(rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX + 1);
+    let name = "x".repeat(8_192 + 1);
     let refused = format!("def {name}(): pass\n");
     for source in ["def echo(".to_owned(), refused] {
         let result = publication(&[("click/core.py", &source)], None, &["click"]);
@@ -381,7 +384,7 @@ fn logical_runtime_object_keeps_released_physical_binding() {
     assert_eq!(declaration.origin.package.as_ref(), Some(&package));
     assert!(declaration.origin.runtime.is_none());
     assert_eq!(declaration.source, source.trim_end());
-    assert!(!declaration.digest.0.is_empty());
+    assert!(!declaration.symbol.as_str().is_empty());
     assert_eq!(publication.units[0].path.0, "src/lib.rs");
     assert_eq!(publication.units[0].source, source);
 }

@@ -9,8 +9,14 @@ use rift_syntax::{
 };
 
 /// The identity key a fixture source stands under.
-fn identity(text: &str) -> rift_core::FileDigest {
-    rift_core::FileDigest::of(text.as_bytes())
+fn identity() -> rift_core::FileKey {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(module_path!(), "::identity").to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
+    fixture_file_key_1.clone()
 }
 
 fn parsed(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
@@ -22,7 +28,7 @@ fn parsed(shipped: ShippedLanguage, text: &str) -> SyntaxDocument {
             SyntaxSource {
                 path: &ProjectPath::new("source").expect("fixture path"),
                 text,
-                identity: Some(identity(text)),
+                identity: Some(&identity()),
             },
             SyntaxLimits::default(),
         )
@@ -43,7 +49,7 @@ fn parts(facts: &SyntaxFacts) -> SyntaxFactsParts {
         macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
         scope: facts.scope().map(<[_]>::to_vec),
         static_facts: facts.static_facts().cloned(),
-        source_identity: *facts.source_identity().expect("source witness"),
+        source_identity: facts.source_identity().expect("source witness").clone(),
     }
 }
 
@@ -544,7 +550,7 @@ fn rust_module_path_facts_restore_exact_source_and_keep_old_facts_unknown() {
     assert_eq!(&restored, document.facts());
 
     let encoded = document.facts().encode().expect("encoded module path");
-    let decoded = SyntaxFacts::decode(source, identity(source), SyntaxLimits::default(), &encoded)
+    let decoded = SyntaxFacts::decode(source, identity(), SyntaxLimits::default(), &encoded)
         .expect("recorded module path");
     assert_eq!(decoded, restored);
 
@@ -749,7 +755,7 @@ fn complete_facts_restore_for_every_shipped_language() {
                 .expect("complete restored facts");
         assert_eq!(&restored, document.facts(), "{shipped:?}");
         let bytes = document.facts().encode().expect("captured bytes");
-        let decoded = SyntaxFacts::decode(text, identity(text), SyntaxLimits::default(), &bytes)
+        let decoded = SyntaxFacts::decode(text, identity(), SyntaxLimits::default(), &bytes)
             .expect("stored facts");
         assert_eq!(&decoded, document.facts(), "{shipped:?}");
         let names = SyntaxNames::new(document.language()).expect("shipped names");
@@ -833,12 +839,10 @@ fn declaration_ordinals_parser_errors_and_omissions_are_preserved() {
                 .expect("normalized facts");
         assert_eq!(&restored, document.facts());
     }
-    let text = format!(
-        "pub fn {}() {{}}\n",
-        "x".repeat(rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX + 1)
-    );
+    let text = format!("pub fn {}() {{}}\n", "x".repeat(8_192 + 1));
     let document = parsed(ShippedLanguage::Rust, &text);
-    assert!(document.left_out_declaration_count() > 0);
+    assert_eq!(document.symbols().len(), 1);
+    assert_eq!(document.left_out_declaration_count(), 0);
     let restored = SyntaxFacts::from_parts(&text, SyntaxLimits::default(), parts(document.facts()))
         .expect("omissions");
     assert_eq!(&restored, document.facts());
@@ -904,21 +908,16 @@ fn a_repeated_container_resolves_to_the_declaration_enclosing_each_child() {
 }
 
 #[test]
-fn invalid_ranges_names_order_and_source_witness_are_refused() {
+fn restoration_keeps_caller_identity_and_refuses_invalid_facts() {
     let text = "pub fn café() {}\npub fn close() {}\n";
     let document = parsed(ShippedLanguage::Rust, text);
     let original = parts(document.facts());
     let stored = document.facts().encode().expect("stored facts");
-    assert_eq!(
-        SyntaxFacts::decode(
-            text,
-            identity("another source"),
-            SyntaxLimits::default(),
-            &stored
-        )
-        .map_err(|error| error.slug()),
-        Err(errors::syntax::facts_source_mismatch::SLUG)
-    );
+    let captured =
+        rift_core::FileKey::released("fixture-record".into(), "9".into(), "source".into());
+    let restored = SyntaxFacts::decode(text, captured.clone(), SyntaxLimits::default(), &stored)
+        .expect("captured source");
+    assert_eq!(restored.source_identity(), Some(&captured));
     let mut invalid = original.clone();
     invalid.symbols[0].range.end = u64::MAX;
     assert_eq!(
@@ -943,11 +942,7 @@ fn invalid_ranges_names_order_and_source_witness_are_refused() {
             .map_err(|error| error.slug()),
         Err(errors::syntax::facts_range_invalid::SLUG)
     );
-    for name in [
-        String::new(),
-        "bad\nname".to_owned(),
-        "x".repeat(rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX + 1),
-    ] {
+    for name in [String::new(), "bad\nname".to_owned()] {
         let mut invalid = original.clone();
         invalid.symbols[0].name = name;
         assert_eq!(
@@ -1559,7 +1554,7 @@ fn restored_markdown_code_language_uses_source_bound() {
 }
 
 #[test]
-fn full_omitted_names_restore_with_source_ranges_and_parent_validation() {
+fn long_names_restore_with_source_ranges_and_parent_validation() {
     for characters in [3000, 4097] {
         let name = "𐐀".repeat(characters);
         let source = format!(
@@ -1567,39 +1562,30 @@ fn full_omitted_names_restore_with_source_ranges_and_parent_validation() {
         );
         let document = parsed(ShippedLanguage::Rust, &source);
         assert!(!document.has_errors());
-        assert!(name.len() > rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX);
         let original = document.facts();
-        assert_eq!(original.symbols().len(), 1);
-        assert_eq!(original.symbols()[0].name, "finish");
-        assert_eq!(original.left_out_symbols().len(), 1);
-        assert_eq!(original.left_out_declaration_count(), 1);
-        let omitted = &original.left_out_symbols()[0];
-        assert_eq!(omitted.name, name);
-        let start = usize::try_from(omitted.item_range.start).expect("item start");
-        let end = usize::try_from(omitted.item_range.end).expect("item end");
+        assert_eq!(original.symbols().len(), 3);
+        assert_eq!(original.symbols()[1].name, "value");
+        assert_eq!(original.symbols()[2].name, "finish");
+        assert_eq!(original.left_out_symbols().len(), 0);
+        assert_eq!(original.left_out_declaration_count(), 0);
+        let retained = &original.symbols()[0];
+        assert_eq!(retained.name, name);
+        let start = usize::try_from(retained.item_range.start).expect("item start");
+        let end = usize::try_from(retained.item_range.end).expect("item end");
         assert!(source[start..end].contains(&name));
-        assert_eq!(omitted.signatures.len(), 1);
+        assert_eq!(retained.signatures.len(), 1);
         assert_eq!(
-            omitted.documentation[0].text,
+            retained.documentation[0].text,
             "Retained original declaration."
         );
         let restored = SyntaxFacts::from_parts(&source, SyntaxLimits::default(), parts(original))
-            .expect("full omitted facts restore");
+            .expect("long declaration facts restore");
         assert_eq!(&restored, original);
         let mut invalid = parts(original);
-        invalid.left_out_declarations = 0;
+        invalid.symbols[0].container = Some("finish".to_owned());
         assert_eq!(
             SyntaxFacts::from_parts(&source, SyntaxLimits::default(), invalid)
-                .expect_err("omitted inventory count")
-                .slug()
-                .as_str(),
-            "rift.syntax.facts_count_exceeded"
-        );
-        let mut invalid = parts(original);
-        invalid.left_out_symbols[0].container = Some("finish".to_owned());
-        assert_eq!(
-            SyntaxFacts::from_parts(&source, SyntaxLimits::default(), invalid)
-                .expect_err("parent occurs after omitted declaration")
+                .expect_err("parent occurs after declaration")
                 .slug()
                 .as_str(),
             "rift.syntax.facts_reference_invalid"
@@ -1623,10 +1609,10 @@ fn retained_namespace_export_bindings_resolve_original_container_facts() {
         .iter()
         .find_map(|binding| binding.container.as_ref())
         .expect("original ambient namespace container");
-    assert!(!rift_core::is_portable_name(container));
+    assert!(rift_core::is_portable_name(container));
     assert!(
         original
-            .left_out_symbols()
+            .symbols()
             .iter()
             .any(|symbol| &symbol.qualified_name == container)
     );
@@ -2373,7 +2359,7 @@ fn restore_refuses_a_root_scope_that_is_a_range() {
     assert!(
         SyntaxFacts::decode(
             source,
-            identity(source),
+            identity(),
             SyntaxLimits::default(),
             stored.as_bytes(),
         )
@@ -2382,7 +2368,7 @@ fn restore_refuses_a_root_scope_that_is_a_range() {
     assert!(
         SyntaxFacts::decode(
             source,
-            identity(source),
+            identity(),
             SyntaxLimits::default(),
             encoded.as_bytes(),
         )
@@ -2853,21 +2839,21 @@ fn literal_macro_functions_exclude_nested_body_functions_and_keep_duplicate_name
 }
 
 #[test]
-fn literal_macro_functions_keep_name_bounds_and_reject_corrupt_body_ranges() {
+fn literal_macro_functions_keep_long_names_and_reject_corrupt_body_ranges() {
     let retained_name = "x".repeat(5000);
-    let at_bound = "x".repeat(rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX);
-    let name = "x".repeat(rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX + 1);
+    let at_bound = "x".repeat(8_192);
+    let name = "x".repeat(8_192 + 1);
     let source = format!(
         "opaque! {{ fn {retained_name}() {{}} fn {at_bound}() {{}} fn {name}() {{}} fn kept() {{}} }}"
     );
     let document = parsed(ShippedLanguage::Rust, &source);
-    for retained in [&retained_name, &at_bound] {
+    for retained in [&retained_name, &at_bound, &name] {
         let symbol = document
             .facts()
             .symbols()
             .iter()
             .find(|symbol| &symbol.name == retained)
-            .expect("provider-bound name remains an original syntax fact");
+            .expect("long name remains an original syntax fact");
         let item_start = usize::try_from(symbol.item_range.start).expect("item start");
         let item_end = usize::try_from(symbol.item_range.end).expect("item end");
         let body = symbol.body_range.expect("original body range");
@@ -2882,7 +2868,7 @@ fn literal_macro_functions_keep_name_bounds_and_reject_corrupt_body_ranges() {
     }
     let restored =
         SyntaxFacts::from_parts(&source, SyntaxLimits::default(), parts(document.facts()))
-            .expect("provider-bound original facts restore");
+            .expect("long original facts restore");
     assert_eq!(&restored, document.facts());
     assert!(
         document
@@ -2894,7 +2880,7 @@ fn literal_macro_functions_keep_name_bounds_and_reject_corrupt_body_ranges() {
     assert!(
         document
             .facts()
-            .left_out_symbols()
+            .symbols()
             .iter()
             .any(|symbol| symbol.name == name)
     );
@@ -2910,6 +2896,16 @@ fn literal_macro_functions_keep_name_bounds_and_reject_corrupt_body_ranges() {
 
 #[test]
 fn literal_macro_functions_obey_original_source_and_syntax_element_bounds() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::literal_macro_functions_obey_original_source_and_syntax_element_bounds"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+
     let source = "opaque! { fn kept<F>(future: F) -> F { future } }";
     let language = ShippedLanguage::Rust.language();
     let provider = rift_syntax::registry::provider_for_language(&language).expect("Rust provider");
@@ -2924,7 +2920,7 @@ fn literal_macro_functions_obey_original_source_and_syntax_element_bounds() {
                     SyntaxSource {
                         path: &path,
                         text: source,
-                        identity: Some(rift_core::FileDigest::of(source.as_bytes())),
+                        identity: Some(&fixture_file_key_1),
                     },
                     limits
                 )

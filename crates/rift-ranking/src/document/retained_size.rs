@@ -1,4 +1,4 @@
-use super::*;
+use super::{DocumentFields, DocumentIdentity, DocumentLocation, IndexDocument};
 use get_size2::{GetSize, GetSizeTracker};
 
 impl GetSize for DocumentIdentity {
@@ -77,14 +77,12 @@ impl GetSize for IndexDocument {
         let (location, tracker) = self.location.get_heap_size_with_tracker(tracker);
         let (language, tracker) = self.language.get_heap_size_with_tracker(tracker);
         let (package, tracker) = self.package.get_heap_size_with_tracker(tracker);
-        let (digest, tracker) = self.digest.get_heap_size_with_tracker(tracker);
         let (fields, tracker) = self.fields.get_heap_size_with_tracker(tracker);
         (
             identity
                 .saturating_add(location)
                 .saturating_add(language)
                 .saturating_add(package)
-                .saturating_add(digest)
                 .saturating_add(fields),
             tracker,
         )

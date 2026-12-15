@@ -85,7 +85,6 @@ mod tests {
     fn empty_map() -> WorkspaceMap {
         WorkspaceMap {
             revision: rift_protocol::read::TreeRevision("3f9a1c2e00000000.1".to_owned()),
-            configuration_revision: None,
             languages: Vec::new(),
             modules: Vec::new(),
             hubs: Vec::new(),

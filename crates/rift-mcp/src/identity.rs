@@ -10,13 +10,11 @@
 
 use std::io;
 use std::path::Path;
-use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
 use rift_protocol::lock::ProductIdentity;
 use rmcp::model::MetaObject;
 use serde_json::json;
-use sha2::{Digest as _, Sha256};
 
 pub(crate) const RIFT_IDENTITY_META_KEY: &str = "sh.volar/rift";
 
@@ -140,16 +138,6 @@ pub fn product_identity_of(
 ) -> io::Result<ProductIdentity> {
     Ok(ProductIdentity {
         version: checkout.product_version(executable)?,
-        schema_digest: schema_digest().to_owned(),
-    })
-}
-
-/// The SHA-256 of the canonical served tool document, which the compiled tool router alone
-/// decides, so one process computes it once.
-fn schema_digest() -> &'static str {
-    static DIGEST: OnceLock<String> = OnceLock::new();
-    DIGEST.get_or_init(|| {
-        data_encoding::HEXLOWER.encode(&Sha256::digest(crate::schema::schema_document().as_bytes()))
     })
 }
 
@@ -254,7 +242,6 @@ mod tests {
                 pid: 4_242,
                 identity: rift_protocol::lock::ProductIdentity {
                     version: checkout.version(|| Ok(stamp))?,
-                    schema_digest: "b".repeat(64),
                 },
                 server: rift_protocol::configuration::ServerConfiguration::default(),
                 root: None,
@@ -335,7 +322,6 @@ mod tests {
             let identity = super::product_identity(checkout).await?;
             assert_eq!(identity, super::product_identity_of(checkout, &executable)?);
         }
-        assert_eq!(super::schema_digest(), super::schema_digest());
         Ok(())
     }
 }

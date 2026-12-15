@@ -2401,7 +2401,7 @@ fn assignment_name_is_literal(symbol: &SyntaxSymbol, source: &str) -> bool {
 }
 
 fn conflicting_assignment_name(mut name: &str, conflicts: &BTreeSet<&str>) -> bool {
-    // Each step removes a segment from the provider-bounded qualified name.
+    // Each step removes a segment from the qualified name.
     loop {
         if conflicts.contains(name) {
             return true;

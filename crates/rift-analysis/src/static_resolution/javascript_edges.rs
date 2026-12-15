@@ -1078,7 +1078,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let Some(source_identity) = file.document.facts.source_identity().copied() else {
+        let Some(source_identity) = file.document.facts.source_identity().cloned() else {
             return;
         };
         for alias in file.document.placement.aliases() {
@@ -1099,7 +1099,7 @@ impl<'source> Index<'source> {
                         file.document.placement.unit().clone(),
                         range,
                     )),
-                    source_identity,
+                    source_identity: source_identity.clone(),
                     callee_range: alias.range,
                     role: ReferenceRole::Unknown,
                     edge_from: Some(module.clone()),
@@ -1266,7 +1266,7 @@ impl<'source> Index<'source> {
             ),
             target: NormalizedTarget::Symbol(identity),
             target_binding: None,
-            source_identity: *file.document.facts.source_identity()?,
+            source_identity: file.document.facts.source_identity()?.clone(),
             callee_range: range,
             role,
             edge_kind: None,

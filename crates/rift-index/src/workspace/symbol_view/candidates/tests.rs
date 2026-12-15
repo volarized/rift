@@ -505,7 +505,10 @@ fn successive_edits_project_only_the_records_each_edit_added() {
         let stat = rift_protocol::file_identity::FileStat::of(
             &std::fs::metadata(root.path().join(path.as_str())).expect("edited stat"),
         );
-        let current = crate::FileRecord::Identity(crate::workspace::stat_key(stat, true));
+        let current = crate::FileRecord::Identity(crate::workspace::stat_key(
+            &root.path().join(path.as_str()),
+            stat,
+        ));
         let changes =
             crate::PathChanges::resolve([(path, Some(current))], |path| index.record(path));
         let edited = index.rebuilt(&changes).expect("rebuild");
@@ -557,9 +560,9 @@ fn successive_edits_project_only_the_records_each_edit_added() {
 }
 
 #[test]
-fn incomplete_tsx_identity_coverage_refuses_semantic_typescript_absence() {
+fn long_tsx_declarations_keep_their_original_syntax_facts() {
     let root = tempfile::tempdir().expect("workspace");
-    let name = "n".repeat(rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX + 1);
+    let name = "n".repeat(8_192 + 1);
     std::fs::write(
         root.path().join("index.tsx"),
         format!("export function {name}() {{ return <div/>; }}\n"),
@@ -573,7 +576,7 @@ fn incomplete_tsx_identity_coverage_refuses_semantic_typescript_absence() {
     )
     .expect("index");
     assert!(
-        !index
+        index
             .files
             .values()
             .next()

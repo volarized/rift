@@ -94,11 +94,21 @@ mod tests {
     #[test]
     fn conditional_members_check_source_ranges_and_bounds() {
         const TEXT: &str = "type Choice<T> = T extends { item: string } ? number : never;";
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::conditional_members_check_source_ranges_and_bounds"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let path = rift_core::ProjectPath::new("index.d.ts".to_owned()).expect("source path");
         let source = SyntaxSource {
             path: &path,
             text: TEXT,
-            identity: Some(rift_core::FileDigest::of(TEXT.as_bytes())),
+            identity: Some(&fixture_file_key_1),
         };
         let range = |written: &str| {
             let start = TEXT.find(written).expect("written source");

@@ -30,7 +30,7 @@ pub struct ResolvedFramework {
 #[derive(Debug, Default)]
 pub struct FrameworkContext {
     files: BTreeMap<ProjectPath, ResolvedFramework>,
-    digests: BTreeMap<ProjectPath, rift_core::FileDigest>,
+    digests: BTreeMap<ProjectPath, rift_core::FileKey>,
     warnings: Vec<ReadWarning>,
     provider_calls: u64,
 }
@@ -178,7 +178,7 @@ impl FrameworkContext {
         }
         let identities = sources
             .iter()
-            .filter_map(|source| Some((source.path(), source.identity()?)))
+            .filter_map(|source| Some((source.path(), source.identity()?.clone())))
             .collect();
         let sources: BTreeMap<_, _> = sources
             .iter()
@@ -253,7 +253,7 @@ impl FrameworkContext {
         answer.digests = answer
             .files
             .keys()
-            .filter_map(|path| Some((path.clone(), *inputs.identities.get(path)?)))
+            .filter_map(|path| Some((path.clone(), inputs.identities.get(path)?.clone())))
             .collect();
         Ok(answer)
     }
@@ -275,7 +275,7 @@ impl FrameworkContext {
         let source = SyntaxSource {
             path,
             text,
-            identity: inputs.identities.get(path).copied(),
+            identity: inputs.identities.get(path),
         };
         self.provider_calls += 1;
         let document = match provider.analyze(source, limits) {
@@ -337,7 +337,7 @@ impl FrameworkContext {
     pub fn for_source(
         &self,
         path: &ProjectPath,
-        digest: &rift_core::FileDigest,
+        digest: &rift_core::FileKey,
     ) -> Option<&ResolvedFramework> {
         (self.digests.get(path) == Some(digest))
             .then(|| self.for_path(path))
@@ -404,7 +404,7 @@ impl FrameworkContext {
         let Some(context) = self.for_path(source.path) else {
             return Ok((document, Vec::new(), 0));
         };
-        if source.identity.is_none() || self.digests.get(source.path) != source.identity.as_ref() {
+        if source.identity.is_none() || self.digests.get(source.path) != source.identity {
             return Ok((
                 document,
                 vec![warning(
@@ -427,7 +427,7 @@ impl FrameworkContext {
 
 struct FrameworkInputs<'source> {
     sources: BTreeMap<&'source ProjectPath, &'source str>,
-    identities: BTreeMap<&'source ProjectPath, rift_core::FileDigest>,
+    identities: BTreeMap<&'source ProjectPath, rift_core::FileKey>,
     manifests: BTreeSet<&'source str>,
 }
 

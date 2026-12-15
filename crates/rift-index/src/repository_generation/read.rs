@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rift_core::{FileDigest, ProjectPath};
+use rift_core::{FileKey, ProjectPath};
 use rift_error::RiftError;
 use rusqlite::{OptionalExtension as _, Row, params};
 
@@ -12,8 +12,24 @@ pub(super) const ANCESTORS: &str = "WITH RECURSIVE ancestors(id,depth) AS (
     JOIN repo_generations g ON g.id=a.id WHERE g.parent IS NOT NULL)";
 
 impl RepositoryView {
+    /// Finds the stored resolver context whose raw metadata equals `context`.
+    ///
+    /// # Errors
+    /// Returns a storage error when the context cannot be read.
+    pub fn semantic_context(&self, context: &str) -> Result<Option<i64>, RiftError> {
+        self.read("read semantic context", |db| {
+            db.query_row(
+                "SELECT id FROM repo_semantic_contexts WHERE material=?1",
+                [context],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+    }
+
     /// Loads the newest semantic artifact for this path and exact source in this project
-    /// and policy across all its worktrees. The resolver validates the artifact's
+    /// and policy across all its worktrees, under the selected resolver context.
+    /// The resolver validates the artifact's
     /// dependency witnesses against the current workspace before reusing any result.
     ///
     /// # Errors
@@ -21,19 +37,20 @@ impl RepositoryView {
     pub fn semantic_candidate(
         &self,
         path: &ProjectPath,
-        source: FileDigest,
+        source: &FileKey,
+        context: i64,
     ) -> Result<Option<Arc<[u8]>>, RiftError> {
         self.read("read semantic candidate", |db| {
             let mut lookup = db.prepare_cached(
                 "SELECT b.bytes FROM repo_paths p
                  JOIN repo_generations g ON g.id=p.generation
                  JOIN repo_semantic b ON b.id=p.semantic
-                 WHERE p.path=?1 AND p.source=?2 AND p.semantic IS NOT NULL AND g.scope=?3
+                 WHERE p.path=?1 AND p.source=?2 AND p.semantic IS NOT NULL AND g.scope=?3 AND b.context=?4
                  ORDER BY p.generation DESC LIMIT 1",
             )?;
             lookup
                 .query_row(
-                    params![path.as_str(), source.as_bytes(), self.scope],
+                    params![path.as_str(), super::stored_key(source)?, self.scope, context],
                     |row| Ok(Arc::from(row.get_ref(0)?.as_blob()?)),
                 )
                 .optional()
@@ -74,7 +91,7 @@ impl RepositoryView {
                 SELECT p.*,row_number() OVER (PARTITION BY path ORDER BY depth) AS rank FROM ancestors a
                 JOIN repo_paths p ON p.generation=a.id)
                 SELECT ranked.path,source,executable,lexical IS NOT NULL,semantic IS NOT NULL,length(b.bytes),lex.context
-                FROM ranked JOIN repo_payloads b ON b.digest=source
+                FROM ranked JOIN repo_payloads b ON b.source_key=source
                 LEFT JOIN repo_lexical_contexts lex ON lex.generation=ranked.generation AND lex.path=ranked.path
                 WHERE rank=1 LIMIT ?2");
             let mut inventory=BTreeMap::new();
@@ -105,7 +122,7 @@ fn stored_file(
         SELECT p.* FROM ancestors a JOIN repo_paths p ON p.generation=a.id
         WHERE p.path=?2 ORDER BY depth LIMIT 1)
         SELECT CAST(s.bytes AS TEXT),p.executable,p.lexical IS NOT NULL,m.bytes FROM picked p
-        JOIN repo_payloads s ON s.digest=p.source LEFT JOIN repo_semantic m ON m.id=p.semantic"
+        JOIN repo_payloads s ON s.source_key=p.source LEFT JOIN repo_semantic m ON m.id=p.semantic"
     );
     db.query_row(&sql, params![generation, path.as_str()], |row| {
         Ok(StoredFile {
@@ -120,13 +137,11 @@ fn stored_file(
 
 fn entry(row: &Row<'_>) -> rusqlite::Result<GenerationEntry> {
     Ok(GenerationEntry {
-        digest: FileDigest::from_bytes(row.get(1)?),
+        file_key: super::read_key(row, 1)?,
         executable: row.get(2)?,
         bytes: usize::try_from(row.get::<_, i64>(5)?).map_err(|_| rusqlite::Error::InvalidQuery)?,
         lexical: row.get(3)?,
-        lexical_context: row
-            .get::<_, Option<[u8; 32]>>(6)?
-            .map(FileDigest::from_bytes),
+        lexical_context: row.get(6)?,
         semantic: row.get(4)?,
     })
 }

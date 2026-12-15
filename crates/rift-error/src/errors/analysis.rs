@@ -1,15 +1,6 @@
 error_namespace! {
     analysis;
 
-    documentation_digest_mismatch {
-        message = "documentation field {field} has a digest mismatch",
-        action = "supply bytes matching the recorded digest and retry",
-        fields = {
-            field: required(string),
-            source: optional(source),
-        },
-    }
-
     documentation_duplicate_source {
         message = "documentation field {field} names a duplicate source",
         action = "send each documentation source once and retry",

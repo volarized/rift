@@ -9,16 +9,31 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 
-use rift_core::{FileDigest, ProjectPath};
+use rift_core::{FileKey, ProjectPath};
 use rift_error::RiftError;
 use rift_protocol::identity::SymbolNamespace;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
-use sha2::{Digest as _, Sha256};
 
-use crate::repository_content::{RepositoryContent, storage_error};
+use crate::repository_content::{RepositoryContent, open_connection, storage_error};
 pub use crate::repository_lexical::{HistoryDeclaration, HistoryMatch};
 pub use pinned::RepositoryRead;
 pub(crate) use schema::{compact, initialize, release_unreferenced, retire};
+
+fn stored_key(key: &FileKey) -> rusqlite::Result<String> {
+    serde_json::to_string(key)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+fn read_key(row: &Row<'_>, column: usize) -> rusqlite::Result<FileKey> {
+    let raw: String = row.get(column)?;
+    serde_json::from_str(&raw).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
 
 /// An immutable inventory with its public revision and captured Git commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,7 +50,7 @@ pub struct GenerationHead {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerationEntry {
     /// The key that names the source: the file identity its read or its commit recorded.
-    pub digest: FileDigest,
+    pub file_key: FileKey,
     /// Length of the original source, in bytes.
     pub bytes: usize,
     /// Executable state of the admitted path.
@@ -43,7 +58,7 @@ pub struct GenerationEntry {
     /// Whether the path carries a lexical projection.
     pub lexical: bool,
     /// File classification and framework inputs used to derive the lexical payload.
-    pub lexical_context: Option<FileDigest>,
+    pub lexical_context: Option<String>,
     /// Whether the path carries semantic replay facts.
     pub semantic: bool,
 }
@@ -56,29 +71,29 @@ pub struct RepositoryLexicalBounds {
 }
 
 /// Captured source and derived projections for one added or replaced path.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct GenerationFile<'a> {
     /// Original UTF-8 text.
     pub source: &'a str,
     /// The key that names `source`: the file identity its read or its commit recorded.
-    pub source_digest: FileDigest,
+    pub source_key: FileKey,
     /// Executable state at capture.
     pub executable: bool,
     /// Encoded lexical facts under this view's policy.
     pub lexical: Option<&'a [u8]>,
     /// File classification and framework inputs for these lexical facts.
-    pub lexical_context: Option<FileDigest>,
-    /// Encoded semantic facts under this view's policy.
-    pub semantic: Option<&'a [u8]>,
+    pub lexical_context: Option<String>,
+    /// Shared resolver context and encoded semantic facts under this view's policy.
+    pub semantic: Option<(&'a str, &'a [u8])>,
 }
 
 impl<'a> GenerationFile<'a> {
     /// Source text under its key and executable state, with no derived facts.
     #[must_use]
-    pub const fn source(source: &'a str, source_digest: FileDigest, executable: bool) -> Self {
+    pub const fn source(source: &'a str, source_key: FileKey, executable: bool) -> Self {
         Self {
             source,
-            source_digest,
+            source_key,
             executable,
             lexical: None,
             lexical_context: None,
@@ -95,7 +110,7 @@ pub struct HistoryGap {
     /// Committed text.
     pub source: String,
     /// The key the commit recorded for `source`.
-    pub source_digest: FileDigest,
+    pub source_key: FileKey,
     /// Executable state in the commit.
     pub executable: bool,
 }
@@ -108,7 +123,7 @@ pub struct UnfilledVersion {
     /// Path of the version.
     pub path: String,
     /// The key the commit recorded for the version's text.
-    pub source: FileDigest,
+    pub source: FileKey,
     /// Byte length of the version's text.
     pub bytes: usize,
 }
@@ -127,7 +142,7 @@ pub struct StoredFile {
 }
 
 /// One path's full replacement or removal relative to a parent generation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct GenerationChange<'a> {
     /// Path within the served project.
     pub path: &'a ProjectPath,
@@ -173,7 +188,7 @@ pub struct RepositoryView {
     /// Counts each path a publication writes rows for under one step, when set.
     files: Option<(Arc<crate::FileProgress>, crate::WriteStep)>,
     common: Arc<Path>,
-    scope: [u8; 32],
+    scope: String,
     registration: [u8; 16],
 }
 
@@ -194,20 +209,19 @@ impl RepositoryView {
         owner
             .validate()
             .map_err(|error| storage_error(&store.path, "open generation", format!("{error:?}")))?;
-        let owner = serde_json::to_vec(owner)
-            .map_err(|error| storage_error(&store.path, "open generation", error))?;
-        let mut scope = Sha256::new();
-        field(&mut scope, b"rift-index-generation");
-        field(&mut scope, store.analyzer.as_str().as_bytes());
-        field(&mut scope, location.relative.as_os_str().as_encoded_bytes());
-        field(&mut scope, &owner);
-        field(&mut scope, policy.as_bytes());
+        let material = serde_json::to_string(&(
+            store.analyzer.as_str(),
+            location.relative.as_os_str().as_encoded_bytes(),
+            owner,
+            policy,
+        ))
+        .map_err(|error| storage_error(&store.path, "open generation", error))?;
         let registration = registration(&location.directory, &store)?;
         Ok(Self {
             store,
             files: None,
             common: Arc::clone(&location.common),
-            scope: scope.finalize().into(),
+            scope: material,
             registration,
         })
     }
@@ -227,6 +241,32 @@ impl RepositoryView {
         self.files.as_ref().map(|(files, step)| (&**files, *step))
     }
 
+    fn scope_lock_id(&self) -> Result<i64, RiftError> {
+        let db = open_connection(&self.store.path, false)
+            .map_err(|error| storage_error(&self.store.path, "register commit seed", error))?;
+        let lookup = || {
+            db.query_row(
+                "SELECT id FROM repo_scopes WHERE scope=?1",
+                [&self.scope],
+                |row| row.get(0),
+            )
+            .optional()
+        };
+        if let Some(id) = lookup()
+            .map_err(|error| storage_error(&self.store.path, "register commit seed", error))?
+        {
+            return Ok(id);
+        }
+        db.execute(
+            "INSERT OR IGNORE INTO repo_scopes(scope) VALUES(?1)",
+            [&self.scope],
+        )
+        .map_err(|error| storage_error(&self.store.path, "register commit seed", error))?;
+        lookup()
+            .map_err(|error| storage_error(&self.store.path, "register commit seed", error))?
+            .ok_or_else(|| storage_error(&self.store.path, "register commit seed", "missing scope"))
+    }
+
     /// Serializes default-branch window selection and retention across this scope's worktrees.
     /// The file is retained after unlocking so every process contends for the same inode.
     pub(crate) fn claim_commit_seed(
@@ -238,7 +278,7 @@ impl RepositoryView {
 
         const LOCK_WAIT_MAX: Duration = Duration::from_secs(60);
         const POLL: Duration = Duration::from_millis(20);
-        let scope = data_encoding::HEXLOWER.encode(&self.scope);
+        let scope = self.scope_lock_id()?;
         let path = self
             .store
             .path
@@ -417,15 +457,6 @@ fn head(row: &Row<'_>) -> rusqlite::Result<GenerationHead> {
         revision: row.get(1)?,
         commit: row.get(2)?,
     })
-}
-
-fn field(hash: &mut Sha256, bytes: &[u8]) {
-    hash.update(
-        u64::try_from(bytes.len())
-            .expect("byte length fits u64")
-            .to_le_bytes(),
-    );
-    hash.update(bytes);
 }
 
 fn read_registration(path: &Path) -> io::Result<[u8; 16]> {

@@ -6,7 +6,7 @@ use rift_protocol::identity::SourceAddress;
 use rift_protocol::occurrence::StoredOccurrence;
 use rift_provider::traversal::{RankedFlow, RankedFlows};
 
-use super::{GraphDatasetBuilder, TripleWriter, content_blank_node};
+use super::{GraphDatasetBuilder, TripleWriter, structural_blank_node};
 use crate::sparql::{
     RetrievalSelection, VOCABULARY_NAMESPACE, VocabularyClass, VocabularyProperty,
     retrieval::FLOW_CLASS,
@@ -48,13 +48,13 @@ fn write_path(writer: &mut TripleWriter, path: &RankedFlow) -> Result<(), RiftEr
             .detail(error.to_string())
             .error()
     })?;
-    let flow = content_blank_node(&["flow", &identity]);
+    let flow = structural_blank_node(&["flow", &identity]);
     writer.0.extend([
         Triple::new(flow.clone(), rdf::TYPE, term(FLOW_CLASS)),
         Triple::new(flow.clone(), term("score"), Literal::from(path.score)),
     ]);
     for (index, selected) in (0_u64..).zip(&path.steps) {
-        let step = content_blank_node(&[flow.as_str(), &index.to_string()]);
+        let step = structural_blank_node(&[flow.as_str(), &index.to_string()]);
         let value = writer.symbol(&selected.visit.candidate.owner)?;
         writer.0.extend([
             Triple::new(flow.clone(), term("steps"), step.clone()),
@@ -92,7 +92,7 @@ fn write_site(
         claim.target.candidate.owner, claim.source, claim.key
     );
     let site = writer.typed(
-        content_blank_node(&["occurrence", &key]),
+        structural_blank_node(&["occurrence", &key]),
         VocabularyClass::Occurrence,
     );
     let target = writer.symbol(&claim.target.candidate.owner)?;
@@ -115,7 +115,7 @@ fn write_origin(writer: &mut TripleWriter, site: &BlankNode, source: &SourceAddr
         VocabularyClass::SourceUnit,
     );
     let location = if let Some(range) = source.range() {
-        let location = content_blank_node(&[site.as_str(), &source.to_string()]);
+        let location = structural_blank_node(&[site.as_str(), &source.to_string()]);
         writer.link(site, VocabularyProperty::Range, location.clone());
         writer.link(
             &location,
@@ -157,7 +157,7 @@ mod tests {
                 VocabularyClass::SourceUnit.iri()
             )));
             let location = if let Some(range) = source.range() {
-                let location = content_blank_node(&[site.as_str(), address]);
+                let location = structural_blank_node(&[site.as_str(), address]);
                 assert!(writer.0.contains(&Triple::new(
                     site.clone(),
                     VocabularyProperty::Range.iri(),

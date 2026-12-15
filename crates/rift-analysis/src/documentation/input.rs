@@ -8,13 +8,11 @@ use std::sync::Weak;
 use rift_core::{ProjectPath, SourceUnitId};
 use rift_protocol::documentation::NOTEBOOK_CELL_ID_BYTES_MAX;
 use rift_protocol::documentation::{
-    DocumentationContentIdentity, DocumentationDigest, DocumentationSelectionReason,
-    DocumentationSource, DocumentationSourceFormat, DocumentationSourceIdentity,
-    NotebookCellIdentity,
+    DocumentationContentIdentity, DocumentationSelectionReason, DocumentationSource,
+    DocumentationSourceFormat, DocumentationSourceIdentity, NotebookCellIdentity,
 };
 use rift_protocol::read::{Language, SourceKind, SourceLocationKind};
 
-use super::identity::{canonical_digest, is_digest};
 use rift_error::{RiftError, errors};
 
 pub(super) fn slice<'a>(
@@ -43,6 +41,7 @@ pub(super) fn slice<'a>(
 pub struct DocumentationInput<'source> {
     source: DocumentationSource,
     text: &'source str,
+    captured_identity: rift_core::FileKey,
     #[cfg(feature = "collector")]
     syntax: Option<Arc<rift_syntax::SyntaxFacts>>,
     chunks: Arc<[rift_protocol::documentation::DocumentationChunk]>,
@@ -51,19 +50,24 @@ pub struct DocumentationInput<'source> {
 }
 
 impl<'source> DocumentationInput<'source> {
-    /// Validates source facts against the caller's exact bytes.
+    /// Validates source facts against the caller's exact bytes and captured file key.
     ///
     /// This function performs no I/O. Notebook cell ranges address decoded cell bytes;
     /// their physical ranges address original JSON tokens and are checked for ordering.
     ///
     /// # Errors
     ///
-    /// Returns a typed refusal for invalid identities, origins, formats, digests, or bounds.
-    pub fn new(source: DocumentationSource, text: &'source str) -> Result<Self, RiftError> {
+    /// Returns a typed refusal for invalid identities, origins, formats, or bounds.
+    pub fn new(
+        source: DocumentationSource,
+        text: &'source str,
+        captured_identity: rift_core::FileKey,
+    ) -> Result<Self, RiftError> {
         validate_source(&source, text)?;
         Ok(Self {
             source,
             text,
+            captured_identity,
             #[cfg(feature = "collector")]
             syntax: None,
             chunks: Arc::from([]),
@@ -76,6 +80,12 @@ impl<'source> DocumentationInput<'source> {
     #[must_use]
     pub const fn source(&self) -> &DocumentationSource {
         &self.source
+    }
+
+    /// Returns the captured file key supplied by the source adapter.
+    #[must_use]
+    pub fn captured_identity(&self) -> rift_core::FileKey {
+        self.captured_identity.clone()
     }
 
     /// Returns unmodified bytes as UTF-8 text.
@@ -114,7 +124,13 @@ impl<'source> DocumentationInput<'source> {
         path: &ProjectPath,
         syntax: Arc<rift_syntax::SyntaxFacts>,
     ) -> Result<Self, RiftError> {
-        if !syntax_matches_source(&self.source, self.text, path, &syntax) {
+        if !syntax_matches_source(
+            &self.source,
+            self.text,
+            &self.captured_identity,
+            path,
+            &syntax,
+        ) {
             return errors::analysis::documentation_format_invalid()
                 .field("syntax_source")
                 .fail();
@@ -205,6 +221,7 @@ impl<'source> DocumentationInput<'source> {
         }
         Some((
             PreparedInput {
+                captured_identity: self.captured_identity.clone(),
                 chunks: Arc::clone(&self.chunks),
                 syntax: self.syntax.as_ref().map(Arc::downgrade),
                 receipt,
@@ -224,6 +241,7 @@ struct SourceReceipt {
 #[cfg(feature = "collector")]
 #[derive(Debug)]
 pub(super) struct PreparedInput {
+    captured_identity: rift_core::FileKey,
     chunks: Arc<[rift_protocol::documentation::DocumentationChunk]>,
     syntax: Option<Weak<rift_syntax::SyntaxFacts>>,
     receipt: SourceReceipt,
@@ -252,6 +270,7 @@ impl PreparedInput {
         }
         Some(DocumentationInput {
             source: source.clone(),
+            captured_identity: self.captured_identity.clone(),
             chunks: Arc::clone(&self.chunks),
             text: text.as_str(),
             syntax: syntax.cloned(),
@@ -276,6 +295,7 @@ impl PreparedInput {
 fn syntax_matches_source(
     source: &DocumentationSource,
     text: &str,
+    identity: &rift_core::FileKey,
     path: &ProjectPath,
     syntax: &rift_syntax::SyntaxFacts,
 ) -> bool {
@@ -290,35 +310,25 @@ fn syntax_matches_source(
         && syntax.parsed_from(rift_syntax::SyntaxSource {
             path,
             text,
-            identity: source_identity(source),
+            identity: Some(identity),
         })
-}
-
-/// The identity key a source's recorded content digest names.
-#[cfg(feature = "collector")]
-pub(super) fn source_identity(source: &DocumentationSource) -> Option<rift_core::FileDigest> {
-    let bytes = data_encoding::HEXLOWER
-        .decode(source.content_digest.0.as_bytes())
-        .ok()?;
-    Some(rift_core::FileDigest::from_bytes(bytes.try_into().ok()?))
 }
 
 /// A validated source set sorted by canonical content identity.
 #[derive(Debug)]
 pub struct DocumentationSourceSet<'source> {
     sources: Vec<DocumentationInput<'source>>,
-    selection_digest: DocumentationDigest,
 }
 
 impl<'source> DocumentationSourceSet<'source> {
-    /// Validates aggregate bounds and rejects duplicate source identities.
+    /// Sorts sources by identity and refuses duplicate source identities.
     ///
     /// Work is O(n log n) in the number of selected sources.
     /// Empty source sets are accepted.
     ///
     /// # Errors
     ///
-    /// Returns a typed refusal for duplicate identities or aggregate bounds.
+    /// Returns a typed refusal for duplicate source identities.
     pub fn new(mut sources: Vec<DocumentationInput<'source>>) -> Result<Self, RiftError> {
         sources.sort_by(|left, right| left.source.identity.cmp(&right.source.identity));
         let mut previous = None;
@@ -330,24 +340,13 @@ impl<'source> DocumentationSourceSet<'source> {
             }
             previous = Some(&source.source.identity);
         }
-        let selection_digest =
-            source_selection_digest(sources.iter().map(DocumentationInput::source))?;
-        Ok(Self {
-            sources,
-            selection_digest,
-        })
+        Ok(Self { sources })
     }
 
     /// Returns selected sources in canonical identity order.
     #[must_use]
     pub fn sources(&self) -> &[DocumentationInput<'source>] {
         &self.sources
-    }
-
-    /// Returns the digest of canonical selected source facts.
-    #[must_use]
-    pub const fn selection_digest(&self) -> &DocumentationDigest {
-        &self.selection_digest
     }
 }
 
@@ -368,11 +367,6 @@ pub(super) fn validate_source_metadata(source: &DocumentationSource) -> Result<(
     validate_format(source)?;
     validate_selection(source)?;
     validate_license(source)?;
-    if !is_digest(&source.revision) || !is_digest(&source.content_digest) {
-        return errors::analysis::documentation_digest_mismatch()
-            .field("source.digest")
-            .fail();
-    }
     let language_valid = source.language.as_ref().is_none_or(|language| {
         Language::from_identity_segment(&language.identity_segment()).is_ok()
     });
@@ -382,23 +376,6 @@ pub(super) fn validate_source_metadata(source: &DocumentationSource) -> Result<(
             .fail();
     }
     validate_physical_ranges(source)
-}
-
-pub(super) fn source_selection_digest<'source>(
-    sources: impl IntoIterator<Item = &'source DocumentationSource>,
-) -> Result<DocumentationDigest, RiftError> {
-    let selected: Vec<_> = sources
-        .into_iter()
-        .map(|source| {
-            (
-                &source.identity,
-                &source.content_digest,
-                source.format,
-                &source.origin,
-            )
-        })
-        .collect();
-    canonical_digest(&selected)
 }
 
 pub(super) fn validate_identity(identity: &DocumentationContentIdentity) -> Result<(), RiftError> {
@@ -636,8 +613,7 @@ fn validate_license(source: &DocumentationSource) -> Result<(), RiftError> {
     let mut paths = BTreeSet::new();
     for file in &license.files {
         let valid_path = !file.path.0.is_empty() && ProjectPath::new(&file.path.0).is_ok();
-        let valid_digest = is_digest(&file.digest);
-        if !valid_path || !valid_digest || !paths.insert(&file.path) {
+        if !valid_path || !paths.insert(&file.path) {
             return errors::analysis::documentation_identity_invalid()
                 .field("license.files")
                 .fail();
@@ -648,7 +624,6 @@ fn validate_license(source: &DocumentationSource) -> Result<(), RiftError> {
 
 #[cfg(test)]
 mod tests {
-    use rift_protocol::documentation::DocumentationDigest;
     use rift_protocol::documentation::{
         DocumentationContentIdentity, DocumentationLicense, DocumentationLicenseFile,
         DocumentationSelectionReason, DocumentationSource, DocumentationSourceFormat,
@@ -660,7 +635,7 @@ mod tests {
     };
 
     use super::{DocumentationInput, DocumentationSourceSet};
-    use crate::documentation::{DocumentationViolation, content_digest};
+    use crate::documentation::DocumentationViolation;
 
     fn source(path: &str, text: &str) -> DocumentationSource {
         DocumentationSource {
@@ -670,8 +645,6 @@ mod tests {
                 },
                 cell: None,
             },
-            revision: content_digest(b"tree"),
-            content_digest: content_digest(text.as_bytes()),
             origin: SymbolOrigin {
                 location: Some(SourceLocationKind::Project),
                 package: None,
@@ -689,7 +662,12 @@ mod tests {
     }
 
     fn violation(source: DocumentationSource, text: &str) -> DocumentationViolation {
-        let error = DocumentationInput::new(source, text).expect_err("input refused");
+        let error = DocumentationInput::new(
+            source,
+            text,
+            rift_core::FileKey::released("fixture-record".into(), "7".into(), "source".into()),
+        )
+        .expect_err("input refused");
         crate::documentation::failure::violation(&error)
     }
 
@@ -701,24 +679,33 @@ mod tests {
             "# Source\n\nText.",
             "",
         ] {
-            let input =
-                DocumentationInput::new(source("README.md", text), text).expect("valid source");
+            let input = DocumentationInput::new(
+                source("README.md", text),
+                text,
+                rift_core::FileKey::released("fixture-record".into(), "7".into(), "source".into()),
+            )
+            .expect("valid source");
             assert_eq!(input.text().as_bytes(), text.as_bytes());
-            assert_eq!(
-                input.source().content_digest,
-                content_digest(text.as_bytes())
-            );
         }
     }
 
     #[test]
     fn test_selection_is_independent_of_input_order() {
-        let first = DocumentationInput::new(source("a.md", "a"), "a").expect("first");
-        let second = DocumentationInput::new(source("b.md", "b"), "b").expect("second");
+        let first = DocumentationInput::new(
+            source("a.md", "a"),
+            "a",
+            rift_core::FileKey::released("fixture-record".into(), "7".into(), "source".into()),
+        )
+        .expect("first");
+        let second = DocumentationInput::new(
+            source("b.md", "b"),
+            "b",
+            rift_core::FileKey::released("fixture-record".into(), "7".into(), "source".into()),
+        )
+        .expect("second");
         let forward =
             DocumentationSourceSet::new(vec![first.clone(), second.clone()]).expect("forward");
         let reverse = DocumentationSourceSet::new(vec![second, first]).expect("reverse");
-        assert_eq!(forward.selection_digest(), reverse.selection_digest());
         assert_eq!(forward.sources()[0].source(), reverse.sources()[0].source());
         assert_eq!(forward.sources()[1].source(), reverse.sources()[1].source());
     }
@@ -727,7 +714,12 @@ mod tests {
     fn test_empty_set_is_valid_and_duplicate_source_is_refused() {
         let empty = DocumentationSourceSet::new(Vec::new()).expect("empty");
         assert!(empty.sources().is_empty());
-        let input = DocumentationInput::new(source("a.md", "a"), "a").expect("input");
+        let input = DocumentationInput::new(
+            source("a.md", "a"),
+            "a",
+            rift_core::FileKey::released("fixture-record".into(), "7".into(), "source".into()),
+        )
+        .expect("input");
         let error = DocumentationSourceSet::new(vec![input.clone(), input]).expect_err("duplicate");
         assert_eq!(
             crate::documentation::failure::violation(&error),
@@ -755,13 +747,13 @@ mod tests {
     }
 
     #[test]
-    fn test_source_refuses_length_and_revision_mismatch() {
+    fn test_source_refuses_length_and_format_mismatch() {
         let mut record = source("README.md", "a");
         record.byte_length = 2;
         assert_eq!(violation(record, "a"), DocumentationViolation::Range);
         let mut record = source("README.md", "a");
-        record.revision = DocumentationDigest("invalid".to_owned());
-        assert_eq!(violation(record, "a"), DocumentationViolation::Digest);
+        record.media_type.clear();
+        assert_eq!(violation(record, "a"), DocumentationViolation::Format);
     }
 
     #[test]
@@ -826,7 +818,16 @@ mod tests {
                 record.selection = DocumentationSelectionReason::AttachedComment;
             }
             assert!(
-                DocumentationInput::new(record.clone(), "a").is_ok(),
+                DocumentationInput::new(
+                    record.clone(),
+                    "a",
+                    rift_core::FileKey::released(
+                        "fixture-record".into(),
+                        "7".into(),
+                        "source".into()
+                    )
+                )
+                .is_ok(),
                 "{path}"
             );
             record.media_type = "text/html".to_owned();
@@ -864,14 +865,26 @@ mod tests {
     #[test]
     fn test_package_address_and_origin_must_describe_same_exact_package() {
         let record = package_source("a");
-        assert!(DocumentationInput::new(record.clone(), "a").is_ok());
+        assert!(
+            DocumentationInput::new(
+                record.clone(),
+                "a",
+                rift_core::FileKey::released("fixture-record".into(), "7".into(), "source".into())
+            )
+            .is_ok()
+        );
         let mut changed = record.clone();
         changed.origin.package.as_mut().expect("package").name = "other".to_owned();
         assert_eq!(violation(changed, "a"), DocumentationViolation::Origin);
         let mut release = record.clone();
         release.origin.package.as_mut().expect("package").version = "2.0.0".to_owned();
         assert!(
-            DocumentationInput::new(release, "a").is_ok(),
+            DocumentationInput::new(
+                release,
+                "a",
+                rift_core::FileKey::released("fixture-record".into(), "7".into(), "source".into())
+            )
+            .is_ok(),
             "a package source unit names no release, so any version of the package reads it"
         );
         let mut changed = record.clone();
@@ -902,7 +915,14 @@ mod tests {
             kind: NotebookCellKind::Markdown,
         });
         record.physical_ranges = vec![TextRange { start: 20, end: 26 }];
-        assert!(DocumentationInput::new(record.clone(), "cell").is_ok());
+        assert!(
+            DocumentationInput::new(
+                record.clone(),
+                "cell",
+                rift_core::FileKey::released("fixture-record".into(), "7".into(), "source".into())
+            )
+            .is_ok()
+        );
         let mut other_registry = record.clone();
         other_registry
             .origin
@@ -910,8 +930,12 @@ mod tests {
             .as_mut()
             .expect("package")
             .registry = "crates.io".to_owned();
-        let selected = DocumentationInput::new(other_registry.clone(), "cell")
-            .expect("another registry has the same source address");
+        let selected = DocumentationInput::new(
+            other_registry.clone(),
+            "cell",
+            rift_core::FileKey::released("fixture-record".into(), "7".into(), "source".into()),
+        )
+        .expect("another registry has the same source address");
         assert_eq!(selected.source().identity, record.identity);
         assert_eq!(selected.source().origin, other_registry.origin);
         other_registry
@@ -937,7 +961,14 @@ mod tests {
             runtime: "cpython".to_owned(),
             version: "3.12.9".to_owned(),
         });
-        assert!(DocumentationInput::new(runtime.clone(), "cell").is_ok());
+        assert!(
+            DocumentationInput::new(
+                runtime.clone(),
+                "cell",
+                rift_core::FileKey::released("fixture-record".into(), "7".into(), "source".into())
+            )
+            .is_ok()
+        );
         let mut package_as_runtime = runtime.clone();
         package_as_runtime.origin.package = record.origin.package.clone();
         assert_eq!(
@@ -972,7 +1003,14 @@ mod tests {
             TextRange { start: 20, end: 26 },
             TextRange { start: 28, end: 36 },
         ];
-        assert!(DocumentationInput::new(record.clone(), "cell").is_ok());
+        assert!(
+            DocumentationInput::new(
+                record.clone(),
+                "cell",
+                rift_core::FileKey::released("fixture-record".into(), "7".into(), "source".into())
+            )
+            .is_ok()
+        );
         let mut changed = record.clone();
         changed.physical_ranges.reverse();
         assert_eq!(violation(changed, "cell"), DocumentationViolation::Range);
@@ -987,17 +1025,23 @@ mod tests {
     }
 
     #[test]
-    fn test_license_paths_and_digests_are_validated() {
+    fn test_license_paths_are_validated() {
         let mut record = source("README.md", "a");
         let file = DocumentationLicenseFile {
             path: ProjectPath("LICENSE".to_owned()),
-            digest: content_digest(b"license"),
         };
         record.license = Some(DocumentationLicense {
             expression: Some("MIT".to_owned()),
             files: vec![file.clone()],
         });
-        assert!(DocumentationInput::new(record.clone(), "a").is_ok());
+        assert!(
+            DocumentationInput::new(
+                record.clone(),
+                "a",
+                rift_core::FileKey::released("fixture-record".into(), "7".into(), "source".into())
+            )
+            .is_ok()
+        );
         record.license.as_mut().expect("license").files.push(file);
         assert_eq!(violation(record, "a"), DocumentationViolation::Identity);
     }
@@ -1010,7 +1054,12 @@ mod tests {
                 expression: Some(expression.to_owned()),
                 files: Vec::new(),
             });
-            let error = DocumentationInput::new(record.clone(), "a").expect_err("blank expression");
+            let error = DocumentationInput::new(
+                record.clone(),
+                "a",
+                rift_core::FileKey::released("fixture-record".into(), "7".into(), "source".into()),
+            )
+            .expect_err("blank expression");
             assert!(
                 error
                     .context()
@@ -1028,7 +1077,14 @@ mod tests {
             expression: None,
             files: Vec::new(),
         });
-        assert!(DocumentationInput::new(record, "a").is_ok());
+        assert!(
+            DocumentationInput::new(
+                record,
+                "a",
+                rift_core::FileKey::released("fixture-record".into(), "7".into(), "source".into())
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -1050,7 +1106,12 @@ mod tests {
     #[test]
     fn large_source_keeps_exact_bytes() {
         let text = "a".repeat((4 << 20) + 1);
-        let input = DocumentationInput::new(source("guide.md", &text), &text).expect("source");
+        let input = DocumentationInput::new(
+            source("guide.md", &text),
+            &text,
+            rift_core::FileKey::released("fixture-record".into(), "7".into(), "source".into()),
+        )
+        .expect("source");
         let set = DocumentationSourceSet::new(vec![input]).expect("source set");
         assert_eq!(set.sources()[0].text(), text);
     }

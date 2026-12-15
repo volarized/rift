@@ -21,7 +21,6 @@ fn proxy(root: &Path, other: &Path) -> RiftProxy {
         root,
         rift_protocol::lock::ProductIdentity {
             version: "0.0.125".into(),
-            schema_digest: "a".repeat(64),
         },
         OutputPolicy::All,
         &rift_protocol::configuration::ServerConfiguration::default(),

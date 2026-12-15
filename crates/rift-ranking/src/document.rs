@@ -15,10 +15,8 @@
 //! terms, signature, documentation - and never the declaration's own source,
 //! which is a range of that file text.
 
-use data_encoding::HEXLOWER;
-use rift_core::constants::{DIGEST_WIRE_CHARS, SOURCE_ADDRESS_PREFIX, SOURCE_UNIT_ID_BYTES_MAX};
+use rift_core::constants::{SOURCE_ADDRESS_PREFIX, SOURCE_UNIT_ID_BYTES_MAX};
 use rift_core::{Language, PackageIdentity, ProjectPath, SourceUnitId};
-use sha2::{Digest as _, Sha256};
 
 use rift_error::{RiftError, errors};
 
@@ -44,11 +42,6 @@ pub const CORPUS_TOKENIZER: &str = "unicode61 remove_diacritics 0";
 
 /// Separates a package declaration's source unit from the qualified name inside it.
 const UNIT_QUALIFIER_SEPARATOR: char = '#';
-
-/// Separates one field's column name from its value in digest material.
-const FIELD_NAME_SEPARATOR: u8 = 0;
-/// Separates adjacent fields in digest material.
-const FIELD_SEPARATOR: u8 = 0xff;
 
 /// How the derived identifier terms are split.
 ///
@@ -317,15 +310,14 @@ impl DocumentIdentity {
     /// Places a ranking identity in a defining scope.
     #[must_use]
     pub fn scoped(&self, scope: &[&str]) -> Self {
-        let mut digest = Sha256::new();
+        use std::fmt::Write as _;
+
+        let mut identity = String::from("rift://ranking/");
         for value in scope.iter().copied().chain(std::iter::once(self.as_str())) {
-            digest.update((value.len() as u64).to_be_bytes());
-            digest.update(value.as_bytes());
+            write!(&mut identity, "{}:{value}", value.len())
+                .expect("String accepts formatted fields");
         }
-        Self(format!(
-            "rift://ranking/{}",
-            HEXLOWER.encode(&digest.finalize())
-        ))
+        Self(identity)
     }
 
     /// The identity one package declaration is addressed by: its source unit and the
@@ -342,13 +334,13 @@ impl DocumentIdentity {
         Self::new(format!("{unit}{UNIT_QUALIFIER_SEPARATOR}{qualified_name}"))
     }
 
-    /// Names one projected documentation block by its stable digest.
+    /// Names one projected documentation block by its identity.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when the identity runs past [`IDENTITY_BYTES_MAX`].
-    pub fn for_documentation_block(digest: &str) -> Result<Self, RiftError> {
-        Self::new(format!("\u{1f}documentation-block/{digest}"))
+    pub fn for_documentation_block(identity: &str) -> Result<Self, RiftError> {
+        Self::new(format!("\u{1f}documentation-block/{identity}"))
     }
 
     /// The source unit and the qualified name inside it, or `None` for an identity that
@@ -463,26 +455,6 @@ impl DocumentFields {
         };
         slot.as_deref()
     }
-
-    /// The digest of the fields this document filled, in declared column
-    /// order.
-    ///
-    /// Two publications of the same declaration produce one digest, whichever
-    /// adapter built them, so a comparison across adapters tells an unchanged
-    /// document from a rewritten one without reading every field back. The
-    /// column name is folded in beside its value, so moving a value from one
-    /// field to another changes the digest.
-    #[must_use]
-    pub fn digest(&self) -> String {
-        let mut hasher = Sha256::new();
-        for field in SearchableField::ALL {
-            hasher.update(field.column().as_bytes());
-            hasher.update([FIELD_NAME_SEPARATOR]);
-            hasher.update(self.get(field).unwrap_or_default().as_bytes());
-            hasher.update([FIELD_SEPARATOR]);
-        }
-        HEXLOWER.encode(&hasher.finalize())[..DIGEST_WIRE_CHARS].to_owned()
-    }
 }
 
 /// One document every Rift index publishes and ranks.
@@ -493,22 +465,17 @@ pub struct IndexDocument {
     kind: DocumentKind,
     language: Option<Language>,
     package: Option<PackageIdentity>,
-    digest: String,
     fields: DocumentFields,
     byte_offset: Option<u64>,
 }
 
 impl IndexDocument {
     /// Constructs one index document.
-    ///
-    /// `digest` addresses the content the document was derived from, so a
-    /// refresh can tell an unchanged declaration from a rewritten one without
-    /// comparing every field.
+    #[must_use]
     pub fn new(
         identity: DocumentIdentity,
         location: DocumentLocation,
         kind: DocumentKind,
-        digest: impl Into<String>,
         fields: DocumentFields,
     ) -> Self {
         Self {
@@ -517,7 +484,6 @@ impl IndexDocument {
             kind,
             language: None,
             package: None,
-            digest: digest.into(),
             fields,
             byte_offset: None,
         }
@@ -582,12 +548,6 @@ impl IndexDocument {
         self.package.as_ref()
     }
 
-    /// The digest of the content this document was derived from.
-    #[must_use]
-    pub fn digest(&self) -> &str {
-        &self.digest
-    }
-
     /// The searchable fields.
     #[must_use]
     pub const fn fields(&self) -> &DocumentFields {
@@ -627,22 +587,20 @@ impl CorpusRevision {
     /// The revision this build derives.
     #[must_use]
     pub fn current() -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(CORPUS_TOKENIZER.as_bytes());
-        hasher.update(b"\n");
-        hasher.update(IDENTIFIER_DERIVATION.as_bytes());
-        // Required documentation sources, derived notebook cells, and block projection
-        // change the corpus while preserving existing symbol and regular file identities.
-        hasher.update(b"\ndocumentation-blocks\n");
-        hasher.update(b"\n");
+        use std::fmt::Write as _;
+
+        let mut definition =
+            format!("{CORPUS_TOKENIZER};{IDENTIFIER_DERIVATION};documentation-blocks");
         for field in SearchableField::ALL {
-            hasher.update(field.column().as_bytes());
-            hasher.update(b"=");
-            hasher.update(field.rank_weight().to_le_bytes());
-            hasher.update(b"\n");
+            write!(
+                &mut definition,
+                ";{}={}",
+                field.column(),
+                field.rank_weight()
+            )
+            .expect("String accepts formatted fields");
         }
-        let digest = HEXLOWER.encode(&hasher.finalize());
-        Self(digest[..DIGEST_WIRE_CHARS].to_owned())
+        Self(definition)
     }
 
     /// Reads a revision a store already holds.
@@ -667,10 +625,9 @@ impl std::fmt::Display for CorpusRevision {
 #[cfg(test)]
 mod tests {
     use super::{
-        CorpusRevision, DocumentFields, DocumentIdentity, DocumentKind, DocumentLocation, FieldSet,
-        IDENTITY_BYTES_MAX, IndexDocument, SearchableField,
+        CORPUS_TOKENIZER, CorpusRevision, DocumentFields, DocumentIdentity, DocumentKind,
+        DocumentLocation, FieldSet, IDENTITY_BYTES_MAX, IndexDocument, SearchableField,
     };
-    use rift_core::constants::DIGEST_WIRE_CHARS;
     use rift_core::{Language, PackageIdentity, ProjectPath};
     use rift_error::ErrorSlug;
 
@@ -687,9 +644,29 @@ mod tests {
             identity("rift://declaration/rust/src%2Flib.rs/beacon"),
             location(),
             DocumentKind::Symbol,
-            "0f1e2d3c",
             fields,
         )
+    }
+
+    #[test]
+    fn scoped_identities_keep_scope_boundaries_and_document_addresses() {
+        let document = identity("target");
+        assert_eq!(
+            document.scoped(&["one", "two"]),
+            document.scoped(&["one", "two"])
+        );
+        assert_ne!(
+            document.scoped(&["one", "two"]),
+            document.scoped(&["onetwo"])
+        );
+        assert_ne!(
+            document.scoped(&["one:", "two"]),
+            document.scoped(&["one", ":two"])
+        );
+        assert_ne!(
+            document.scoped(&["one"]),
+            identity("other").scoped(&["one"])
+        );
     }
 
     #[test]
@@ -872,10 +849,9 @@ mod tests {
     }
 
     #[test]
-    fn test_a_document_carries_its_location_kind_digest_and_fields() {
+    fn test_a_document_carries_its_location_kind_and_fields() {
         let built = document(DocumentFields::empty().with(SearchableField::Name, "beacon"));
         assert_eq!(built.kind(), DocumentKind::Symbol);
-        assert_eq!(built.digest(), "0f1e2d3c");
         assert_eq!(built.location(), &location());
         assert_eq!(built.fields().get(SearchableField::Name), Some("beacon"));
         assert_eq!(built.language(), None);
@@ -906,9 +882,9 @@ mod tests {
     }
 
     #[test]
-    fn test_the_corpus_revision_is_stable_and_wire_sized() {
+    fn test_the_corpus_definition_is_stable() {
         let revision = CorpusRevision::current();
-        assert_eq!(revision.as_str().len(), DIGEST_WIRE_CHARS);
+        assert!(revision.as_str().contains(CORPUS_TOKENIZER));
         assert_eq!(revision, CorpusRevision::current());
         assert_eq!(revision.to_string(), revision.as_str());
     }

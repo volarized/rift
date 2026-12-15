@@ -3,8 +3,6 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::identity::SourceDigest;
-
 use super::{CONTEXT_SELECTIONS_MAX, ContextOwner, SelectedRelease, SelectionUnavailable};
 
 pub(super) const CONTEXT_BYTES_MAX: usize = 16 * 1024 * 1024;
@@ -106,7 +104,6 @@ struct SelectionKey {
 
 #[derive(Debug)]
 struct SelectedPublication {
-    artifact_digest: Option<SourceDigest>,
     inputs: super::ResolverInputs,
     evidence: PublicationEvidence,
 }
@@ -134,16 +131,13 @@ impl ReadPublications {
         let artifact = selected
             .artifact()
             .map(|artifact| artifact.filename().0.clone());
-        let digest = selected
-            .artifact()
-            .map(|artifact| artifact.content_digest().clone());
         let key = SelectionKey {
             owner: selected.owner().clone(),
             revision: selected.revision().to_owned(),
             artifact,
         };
         if let Some(held) = self.selections.get(&key) {
-            if held.artifact_digest != digest || &held.inputs != selected.inputs() {
+            if &held.inputs != selected.inputs() {
                 return Err(SelectionUnavailable::Stale);
             }
             return held.evidence.accept(evidence);
@@ -164,7 +158,6 @@ impl ReadPublications {
         self.selections.insert(
             key,
             SelectedPublication {
-                artifact_digest: digest,
                 inputs: selected.inputs().clone(),
                 evidence: evidence.clone(),
             },

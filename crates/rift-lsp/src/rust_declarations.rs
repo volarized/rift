@@ -5,7 +5,7 @@ use lsp_types::{
     SemanticTokensClientCapabilitiesRequests, SemanticTokensFullOptions, SemanticTokensLegend,
     TokenFormat,
 };
-use rift_core::{FileDigest, ProjectPath, SourceRange};
+use rift_core::{ProjectPath, SourceRange};
 
 use crate::capabilities::PositionEncoding;
 use crate::position::LineIndex;
@@ -17,7 +17,6 @@ const ASSOCIATED: SemanticTokenModifier = SemanticTokenModifier::new("associated
 const TRAIT: SemanticTokenModifier = SemanticTokenModifier::new("trait");
 const RUST_CONST: SemanticTokenType = SemanticTokenType::new("const");
 const RUST_STATIC: SemanticTokenType = SemanticTokenType::new("static");
-const TOKENS_MAX: usize = 262_144;
 
 /// Which source-local declaration kind Rust reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +69,7 @@ pub struct RustMacroConstantToken {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustDeclarationTokens {
     path: ProjectPath,
-    digest: FileDigest,
+    version: i32,
     tokens: Vec<RustDeclarationToken>,
     macro_tokens: Vec<RustMacroDeclarationToken>,
     macro_constants: Vec<RustMacroConstantToken>,
@@ -84,10 +83,10 @@ impl RustDeclarationTokens {
         &self.path
     }
 
-    /// Digest of the opened bytes used for range conversion.
+    /// Document version whose opened source was used for range conversion.
     #[must_use]
-    pub const fn digest(&self) -> FileDigest {
-        self.digest
+    pub const fn version(&self) -> i32 {
+        self.version
     }
 
     /// Observations in source order.
@@ -225,14 +224,11 @@ impl<'legend> RustTokenLegend<'legend> {
     pub(crate) fn convert(
         &self,
         path: ProjectPath,
-        digest: FileDigest,
+        version: i32,
         source: &str,
         encoding: PositionEncoding,
         data: &[SemanticToken],
     ) -> Option<RustDeclarationTokens> {
-        if data.len() > TOKENS_MAX {
-            return None;
-        }
         let index = LineIndex::new(source);
         let mut lines = TokenLines::default();
         let mut tokens = Vec::new();
@@ -293,7 +289,7 @@ impl<'legend> RustTokenLegend<'legend> {
         }
         Some(RustDeclarationTokens {
             path,
-            digest,
+            version,
             tokens,
             macro_tokens,
             macro_constants,
@@ -369,5 +365,47 @@ impl TokenLines {
         )
         .ok()
         .map(TokenSpan::Range)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_authored_declaration_token_is_retained() {
+        let count = 262_145;
+        let source = "v".repeat(count);
+        let legend = SemanticTokensLegend {
+            token_types: vec![SemanticTokenType::VARIABLE],
+            token_modifiers: vec![SemanticTokenModifier::DECLARATION, MACRO],
+        };
+        let mut data = vec![
+            SemanticToken {
+                delta_line: 0,
+                delta_start: 1,
+                length: 1,
+                token_type: 0,
+                token_modifiers_bitset: 1,
+            };
+            count
+        ];
+        data[0].delta_start = 0;
+        let answer = RustTokenLegend::new(&legend)
+            .expect("legend")
+            .convert(
+                ProjectPath::new("lib.rs").expect("path"),
+                7,
+                &source,
+                PositionEncoding::Utf16,
+                &data,
+            )
+            .expect("all tokens address the opened source");
+        assert_eq!(answer.version(), 7);
+        assert_eq!(answer.tokens().len(), count);
+        assert_eq!(
+            answer.tokens().last().expect("last token").range.end(),
+            count as u64
+        );
     }
 }

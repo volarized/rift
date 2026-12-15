@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use rift_core::{FileDigest, FileIdentity, ProjectPath, SourceVisibility};
+use rift_core::{FileIdentity, FileKey, ProjectPath, SourceVisibility};
 use rift_error::{RiftError, errors};
 use rift_history::{Repository, ResolvedRevision, TreeFile, WindowCommit};
 use rift_protocol::source::{SOURCE_FILES_FIELD, SOURCE_WORKSPACE_SIZE_FIELD};
@@ -16,11 +16,14 @@ use crate::workspace::{CommittedFile, WorkspaceIndex};
 
 /// The key of one committed file: its blob id names the bytes, so a checkout whose file
 /// is that blob keys it the same without reading it.
-fn committed_digest(file: &TreeFile, text: &str) -> FileDigest {
-    FileDigest::of_identity(FileIdentity::Blob {
-        id: file.blob(),
-        length: u64::try_from(text.len()).unwrap_or(u64::MAX),
-    })
+fn committed_digest(file: &TreeFile, text: &str) -> FileKey {
+    FileKey::captured(
+        Path::new(file.path()),
+        FileIdentity::Blob {
+            id: file.blob(),
+            length: u64::try_from(text.len()).unwrap_or(u64::MAX),
+        },
+    )
 }
 
 impl WorkspaceIndex {
@@ -77,7 +80,7 @@ impl WorkspaceIndex {
                 .map(|id| view.inventory(id, self.limits().files_max()))
                 .transpose()?
                 .unwrap_or_default();
-            let mut changes = BTreeMap::<ProjectPath, Option<(String, bool, FileDigest)>>::new();
+            let mut changes = BTreeMap::<ProjectPath, Option<(String, bool, FileKey)>>::new();
             let mut admitted = (0usize, 0usize);
             for (path, entry) in &inventory {
                 if listed
@@ -118,7 +121,7 @@ impl WorkspaceIndex {
                 .map(|(path, file)| GenerationChange {
                     path,
                     file: file.as_ref().map(|(text, executable, digest)| {
-                        GenerationFile::source(text, *digest, *executable)
+                        GenerationFile::source(text, digest.clone(), *executable)
                     }),
                 })
                 .collect::<Vec<_>>();
@@ -232,7 +235,7 @@ impl WorkspaceIndex {
             .map(|gap| CommittedFile {
                 path: &gap.path,
                 source: &gap.source,
-                digest: gap.source_digest,
+                file_key: gap.source_key.clone(),
                 executable: gap.executable,
             })
             .collect::<Vec<_>>();

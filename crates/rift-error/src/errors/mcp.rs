@@ -171,12 +171,11 @@ error_namespace! {
     }
 
     server_identity_mismatch {
-        message = "workspace server identity differs from this rift process: server pid {pid}, version {server_version}, schema digest {server_schema_digest}; this process version {version}, schema digest {schema_digest}",
+        message = "workspace server identity differs from this rift process: server pid {pid}, version {server_version}; this process version {version}",
         action = "run rift server stop, then retry",
         fields = {
             pid: required(pid),
-            schema_digest: required(string),
-            server_schema_digest: required(string),
+
             server_version: required(string),
             version: required(string),
         },

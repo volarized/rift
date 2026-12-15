@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -109,15 +109,6 @@ fn history_task(root: &Path, gate: Option<AnalysisGate>) -> TestResult<HistoryTa
 /// How many commits the store of `task` holds.
 fn held(task: &HistoryTask) -> TestResult<usize> {
     Ok(task.store.reader().connect()?.held()?.len())
-}
-
-/// The file `suffix` names beside the store `task` opened.
-fn store_file(task: &HistoryTask, suffix: &str) -> PathBuf {
-    let location = task.store.location();
-    let revision = location.revision();
-    location
-        .folder()
-        .join(format!("history-{revision}{suffix}"))
 }
 
 /// Runs `statements` on the store `task` opened, through a connection of its own.
@@ -853,41 +844,52 @@ async fn a_release_pattern_that_does_not_compile_refuses_the_configuration() -> 
 fn a_released_fill_lock_the_sweep_cannot_delete_is_logged_and_the_lane_opens() -> TestResult {
     let directory = committed_workspace("")?;
     let root = directory.path();
-    let folder = root.join(".git").join(STORE_FOLDER_NAME);
-    fs::create_dir_all(folder.join("history-released.fill.lock"))?;
-    fs::write(folder.join("history-released.live.lock"), b"")?;
+    let location = StoreLocation::repository(&root.join(".git"), "released");
+    let released = HistoryStore::open(&location)?;
+    let fill = released.fill_lock_path();
+    let live = fill.with_file_name(
+        fill.file_name()
+            .ok_or("fill lock name")?
+            .to_string_lossy()
+            .replace(".fill.lock", ".live.lock"),
+    );
+    drop(released);
+    fs::create_dir_all(&fill)?;
 
     let (opened, mut drain) = opened_under_capture(root)?;
-
-    assert!(opened.is_some());
+    let opened = opened.ok_or("history lane opens")?;
     let records = records_at(&mut drain, "history.sweep");
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(
         records[0].0,
         "a released history store revision could not be swept"
     );
-    assert!(folder.join("history-released.live.lock").exists());
+    assert!(live.exists());
+    assert!(
+        location.has_scope()?,
+        "refused cleanup keeps its scope for a retry"
+    );
+    fs::remove_dir(&fill)?;
+    assert_eq!(opened.store.sweep()?.deleted(), ["released"]);
     Ok(())
 }
 
 #[cfg(unix)]
 #[test]
-fn a_store_folder_the_sweep_cannot_list_is_logged_and_the_lane_opens() -> TestResult {
+fn a_scope_sweep_releases_history_without_listing_the_store_folder() -> TestResult {
     use std::os::unix::fs::PermissionsExt as _;
     let directory = committed_workspace("")?;
     let root = directory.path();
     let folder = root.join(".git").join(STORE_FOLDER_NAME);
-    fs::create_dir_all(&folder)?;
-    // Creating and opening files in the folder needs write and search access alone;
-    // listing it needs read access.
+    let released = StoreLocation::repository(&root.join(".git"), "released");
+    drop(HistoryStore::open(&released)?);
+    // Scope selection reads SQLite; locking and deletion need write and search access.
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o300))?;
-    let (opened, mut drain) = opened_under_capture(root)?;
+    let (opened, _drain) = opened_under_capture(root)?;
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
 
     assert!(opened.is_some());
-    let records = records_at(&mut drain, "history.sweep");
-    assert_eq!(records.len(), 1, "{records:?}");
-    assert_eq!(records[0].0, "the history store folder could not be swept");
+    assert!(!released.has_scope()?, "the released scope was swept");
     Ok(())
 }
 
@@ -924,7 +926,7 @@ async fn a_fill_lock_the_filesystem_refuses_is_logged_and_the_task_observes() ->
     let directory = committed_workspace("")?;
     let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
     let mut task = history_task(directory.path(), None)?;
-    fs::create_dir(store_file(&task, ".fill.lock"))?;
+    fs::create_dir(task.store.fill_lock_path())?;
 
     let filler = task.fill(None, &CancellationToken::new()).await;
 

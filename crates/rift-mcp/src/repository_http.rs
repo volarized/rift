@@ -2130,13 +2130,13 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let root = committed_workspace(directory.path())?;
-        // Index storage keeps a table outside its layout, so storage opens; the repository
-        // content store then refuses the build, as its index needs a column the table lacks.
+        // Index storage keeps this unrelated table. Its name conflicts with the repository
+        // content store's index, so the build fails after storage opens.
         let index = rift_index::WorkspaceContentCache::repository_database_path(&root)?
             .ok_or("repository index path")?;
         std::fs::create_dir_all(index.parent().ok_or("repository index directory")?)?;
         rusqlite::Connection::open(&index)?
-            .execute_batch("CREATE TABLE source_syntax (key BLOB PRIMARY KEY) WITHOUT ROWID;")?;
+            .execute_batch("CREATE TABLE source_syntax_analyzer (value INTEGER);")?;
         // Storage alone opens over this file, so the refusal below comes from the build.
         drop(crate::WorkspaceStorage::open(&root).await?);
         let registry = unserved_registry(&root)?;

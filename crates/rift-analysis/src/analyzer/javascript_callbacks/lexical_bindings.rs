@@ -7,13 +7,13 @@ use rift_core::PortableSymbolFacts;
 use rift_error::RiftError;
 use rift_protocol::identity::{SymbolFqdn, SymbolNamespace};
 use rift_protocol::index::PackageSymbol;
-use rift_protocol::read::{Digest, EdgeKind, ExactKind, SourceAddress, SymbolKind, TextRange};
+use rift_protocol::read::{EdgeKind, ExactKind, SourceAddress, SymbolKind, TextRange};
 use rift_provider::AssembledSymbol;
 use rift_syntax::{
     ByteRange, EcmaScriptNodeKind, EcmaScriptSymbolKind, StaticBindingKind, SyntaxSymbol,
 };
 
-use crate::analyzer::{AnalyzedFile, Records, digest_of, line_of, wire_path};
+use crate::analyzer::{AnalyzedFile, Records, line_of, wire_path};
 
 use super::{CallbackFile, source_text};
 
@@ -97,7 +97,7 @@ impl Records {
                 }
                 for local in group {
                     occupied.insert(local.identity.clone());
-                    self.publish_typescript_callback_binding(owner, file, local)?;
+                    self.publish_typescript_callback_binding(file, local)?;
                 }
             }
         }
@@ -184,7 +184,6 @@ impl Records {
             }
             let row = &mut self.declarations[index];
             row.public = false;
-            row.digest = digest_of(row, owner)?;
         }
         Ok(())
     }
@@ -306,7 +305,6 @@ impl Records {
 
     fn publish_typescript_callback_binding(
         &mut self,
-        owner: &SymbolNamespace,
         file: &CallbackFile<'_>,
         local: Local<'_>,
     ) -> Result<(), RiftError> {
@@ -328,7 +326,7 @@ impl Records {
         object.container = Some(callback);
         object.document_local = true;
         let retained = self.retained(source, &wire_path(file.file.file.path()), 1)?;
-        let mut declaration = PackageSymbol {
+        let declaration = PackageSymbol {
             symbol: identity,
             origin: object.origin.clone(),
             unit: file.unit.clone(),
@@ -344,9 +342,8 @@ impl Records {
             source: retained.text,
             source_complete: retained.complete,
             public: false,
-            digest: Digest(String::new()),
         };
-        declaration.digest = digest_of(&declaration, owner)?;
+
         self.objects.push(object);
         self.declarations.push(declaration);
         Ok(())

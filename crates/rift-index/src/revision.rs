@@ -717,8 +717,11 @@ mod tests {
             assert_eq!(
                 cache
                     .restore(
-                        rift_core::FileDigest::of_identity(identity),
-                        source,
+                        &rift_core::FileKey::captured(&root.join("probe.rs"), identity),
+                        (
+                            source,
+                            rift_core::FileKey::captured(&root.join("probe.rs"), identity)
+                        ),
                         (limits.syntax(), 0),
                         provider
                     )

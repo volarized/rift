@@ -1522,7 +1522,6 @@ mod tests {
             DocumentIdentity::new(identity)?,
             DocumentLocation::Project(ProjectPath::new(format!("{identity}.md"))?),
             DocumentKind::TextFile,
-            fields.digest(),
             fields,
         ))
     }
@@ -1636,7 +1635,7 @@ mod tests {
     fn lexical_snapshot(path: &Path) -> Result<LexicalSnapshot, Box<dyn std::error::Error>> {
         let connection = rusqlite::Connection::open(path)?;
         let mut statement = connection.prepare(
-            "SELECT identity, path, kind, digest, byte_length, byte_offset, name, \
+            "SELECT identity, path, kind, byte_length, byte_offset, name, \
              qualified_name, identifier_terms, signature, documentation, file_content \
              FROM lexical_documents ORDER BY identity",
         )?;
@@ -1644,7 +1643,7 @@ mod tests {
         let mut documents = Vec::new();
         while let Some(row) = rows.next()? {
             documents.push(
-                (0..12)
+                (0..11)
                     .map(|column| row.get(column))
                     .collect::<rusqlite::Result<Vec<_>>>()?,
             );
@@ -1903,7 +1902,7 @@ mod tests {
     #[tokio::test]
     async fn an_extra_layout_object_rebuilds_only_its_store() -> TestResult {
         for extra in [
-            "CREATE INDEX extra_layout_object ON lexical_files(digest)",
+            "CREATE INDEX extra_layout_object ON lexical_files(file_key)",
             "CREATE TRIGGER extra_layout_object AFTER INSERT ON lexical_files \
              BEGIN SELECT 1; END",
         ] {
@@ -2071,7 +2070,7 @@ mod tests {
         let mut transaction = writing.transaction().await?;
         LexicalFileRecord::create()
             .project_path("committed".to_owned())
-            .digest(vec![0_u8; 4])
+            .file_key(vec![0_u8; 4])
             .exec(&mut transaction)
             .await?;
         transaction.commit().await?;
@@ -2822,7 +2821,7 @@ mod tests {
         let mut transaction = writing.transaction().await?;
         LexicalFileRecord::create()
             .project_path("held".to_owned())
-            .digest(vec![0_u8; 4])
+            .file_key(vec![0_u8; 4])
             .exec(&mut transaction)
             .await?;
 
@@ -3067,7 +3066,7 @@ mod tests {
         let mut transaction = writing.transaction().await?;
         LexicalFileRecord::create()
             .project_path("uncommitted".to_owned())
-            .digest(vec![0_u8; 4])
+            .file_key(vec![0_u8; 4])
             .exec(&mut transaction)
             .await?;
         let reader_database = Arc::clone(&database);

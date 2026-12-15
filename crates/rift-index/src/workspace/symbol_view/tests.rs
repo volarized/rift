@@ -199,13 +199,16 @@ fn captured_framework_charge_counts_template_capacity_and_checked_source() {
     let path = rift_core::ProjectPath::new("component.ts").expect("path");
     let text = "import {Component} from '@angular/core'; @Component({template:`<p>{{ title }}</p>`}) class Beacon {}";
     let blob = |byte| {
-        rift_core::FileDigest::of_identity(rift_core::FileIdentity::Blob {
-            id: rift_core::GitBlobId::from_bytes([byte; 20]),
-            length: text.len() as u64,
-        })
+        rift_core::FileKey::captured(
+            std::path::Path::new("fixture"),
+            rift_core::FileIdentity::Blob {
+                id: rift_core::GitBlobId::from_bytes([byte; 20]),
+                length: text.len() as u64,
+            },
+        )
     };
     let identity = blob(0);
-    let sources = [rift_analysis::PackageSource::new(&path, text).with_identity(identity)];
+    let sources = [rift_analysis::PackageSource::new(&path, text).with_identity(&identity)];
     let context = rift_analysis::FrameworkContext::resolve(
         &sources,
         &[],
@@ -332,11 +335,9 @@ fn captured_object_inventory_stays_complete_beside_an_unresolved_framework() {
     );
 }
 
-/// A declaration whose name the identity bounds refuse is left out of the file's symbols,
-/// so its language's identity coverage is incomplete while another language's stays
-/// complete.
+/// Long declarations retain physical facts alongside other languages.
 #[test]
-fn a_left_out_declaration_leaves_its_language_identity_coverage_incomplete() {
+fn a_long_declaration_keeps_its_physical_facts_beside_other_languages() {
     let root = tempfile::tempdir().expect("workspace");
     fs::write(
         root.path().join("Cargo.toml"),
@@ -371,7 +372,7 @@ fn a_left_out_declaration_leaves_its_language_identity_coverage_incomplete() {
             .expect("coverage")
     );
 
-    let name = "n".repeat(rift_core::PROVIDER_SYMBOL_ID_BYTES_MAX + 1);
+    let name = "n".repeat(8_192 + 1);
     fs::write(
         root.path().join("lib.rs"),
         format!("pub fn {name}() {{}}\npub fn finish() {{}}\n"),
@@ -381,7 +382,8 @@ fn a_left_out_declaration_leaves_its_language_identity_coverage_incomplete() {
     let file = left_out
         .file(&rift_core::ProjectPath::new("lib.rs").expect("path"))
         .expect("indexed source");
-    assert_eq!(file.syntax().left_out_symbols().len(), 1);
+    assert_eq!(file.syntax().symbols().len(), 2);
+    assert_eq!(file.syntax().left_out_symbols().len(), 0);
     assert!(
         left_out
             .warnings()

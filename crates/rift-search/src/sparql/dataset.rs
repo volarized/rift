@@ -10,7 +10,6 @@ use rift_protocol::identity::{
 };
 use rift_protocol::read::{Language, SymbolFqdn, TextRange};
 use rift_protocol::source_bytes::{SourceContent, SourceRead};
-use sha2::{Digest as _, Sha256};
 
 use super::limits::GraphLimits;
 use super::vocabulary::{VocabularyClass, VocabularyProperty as Property};
@@ -558,7 +557,7 @@ impl GraphFact<'_> {
                     SymbolAddress::Established(symbol) => out.symbol(symbol)?.into(),
                     SymbolAddress::Unestablished(reference) => out
                         .typed(
-                            content_blank_node(&[
+                            structural_blank_node(&[
                                 "symbol",
                                 reference.provider().as_str(),
                                 reference.symbol().as_str(),
@@ -598,7 +597,7 @@ impl GraphFact<'_> {
             } => {
                 let target = out.symbol(&occurrence.target)?;
                 let usage = out.typed(
-                    content_blank_node(&["occurrence", key]),
+                    structural_blank_node(&["occurrence", key]),
                     VocabularyClass::Occurrence,
                 );
                 out.link(&target, Property::Usages, usage.clone());
@@ -749,14 +748,14 @@ impl TripleWriter {
             } => {
                 let symbol = self.symbol(symbol)?;
                 let contribution = self.contribution(&symbol, span, revision)?;
-                let element = content_blank_node(&[contribution.as_str(), &index.to_string()]);
+                let element = structural_blank_node(&[contribution.as_str(), &index.to_string()]);
                 self.link(&element, Property::Of, symbol);
                 self.link(&element, Property::Contribution, contribution);
                 (element, index)
             }
             SyntaxAddress::Unit { unit, index } => {
                 let unit = self.unit(unit)?;
-                let element = content_blank_node(&[unit.as_str(), "-", &index.to_string()]);
+                let element = structural_blank_node(&[unit.as_str(), "-", &index.to_string()]);
                 self.link(&element, Property::Unit, unit);
                 (element, index)
             }
@@ -773,7 +772,7 @@ impl TripleWriter {
     ) -> Result<BlankNode, RiftError> {
         let unit = self.unit(span.unit)?;
         let revision = self.revision(revision);
-        let label = content_blank_node(&[
+        let label = structural_blank_node(&[
             unit.as_str(),
             &span.range.start.to_string(),
             &span.range.end.to_string(),
@@ -811,7 +810,7 @@ impl TripleWriter {
     ) -> Result<(), RiftError> {
         let unit = self.unit(unit)?;
         let (start, end) = (range.start.to_string(), range.end.to_string());
-        let location = content_blank_node(&[subject.as_str(), unit.as_str(), &start, &end]);
+        let location = structural_blank_node(&[subject.as_str(), unit.as_str(), &start, &end]);
         self.link(subject, property, location.clone());
         self.link(&location, Property::Unit, unit);
         self.link(&location, Property::Start, Literal::from(range.start));
@@ -857,7 +856,7 @@ impl TripleWriter {
     /// Writes `a :coChanges b` and its commit count on a reifier.
     fn co_change(&mut self, symbol: NamedNode, other: NamedNode, commit_count: u64) {
         let predicate = Property::CoChanges.iri();
-        let reifier = content_blank_node(&[predicate.as_str(), symbol.as_str(), other.as_str()]);
+        let reifier = structural_blank_node(&[predicate.as_str(), symbol.as_str(), other.as_str()]);
         let fact = Triple::new(symbol, predicate, other);
         self.0.push(fact.clone());
         self.0
@@ -866,17 +865,17 @@ impl TripleWriter {
     }
 }
 
-/// A blank node labeled by the SHA-256 of `parts`, so one fact always mints one label.
-fn content_blank_node(parts: &[&str]) -> BlankNode {
-    let digest = parts.iter().fold(Sha256::new(), |hasher, part| {
-        hasher
-            .chain_update((part.len() as u64).to_le_bytes())
-            .chain_update(part.as_bytes())
-    });
-    BlankNode::new_unchecked(format!(
-        "b{}",
-        data_encoding::HEXLOWER.encode(&digest.finalize())
-    ))
+/// A blank node labeled by the complete, length-delimited structural fields.
+fn structural_blank_node(parts: &[&str]) -> BlankNode {
+    use std::fmt::Write as _;
+
+    let mut label = String::from("b");
+    for part in parts {
+        write!(&mut label, "{}_", part.len()).expect("String accepts formatted fields");
+        label.push_str(&data_encoding::HEXLOWER.encode(part.as_bytes()));
+        label.push('_');
+    }
+    BlankNode::new_unchecked(label)
 }
 
 /// The literal text bytes one triple carries.
@@ -899,5 +898,47 @@ fn identity_iri(value: &str, prefix: &str) -> Result<NamedNode, RiftError> {
             .identity(value)
             .expected(format!("{prefix}..."))
             .fail(),
+    }
+}
+
+#[cfg(test)]
+mod structural_key_tests {
+    use super::structural_blank_node;
+
+    #[test]
+    fn blank_node_keys_preserve_fields_and_boundaries_at_every_length() {
+        for fields in [
+            vec!["ab", "c"],
+            vec!["a", "bc"],
+            vec!["", "a"],
+            vec!["a", ""],
+        ] {
+            let node = structural_blank_node(&fields);
+            let mut encoded = node.as_str().strip_prefix('b').expect("structural prefix");
+            for field in fields {
+                let (length, rest) = encoded.split_once('_').expect("length");
+                assert_eq!(length.parse::<usize>().expect("field length"), field.len());
+                let (hex, rest) = rest.split_once('_').expect("field");
+                assert_eq!(
+                    data_encoding::HEXLOWER
+                        .decode(hex.as_bytes())
+                        .expect("field bytes"),
+                    field.as_bytes()
+                );
+                encoded = rest;
+            }
+            assert!(encoded.is_empty());
+        }
+        assert_ne!(
+            structural_blank_node(&["ab", "c"]),
+            structural_blank_node(&["a", "bc"])
+        );
+        let address = "module/".repeat(10_000);
+        let node = structural_blank_node(&[&address]);
+        assert!(node.as_str().ends_with(&format!(
+            "{}_",
+            data_encoding::HEXLOWER.encode(address.as_bytes())
+        )));
+        assert!(oxrdf::BlankNode::new(node.as_str().to_owned()).is_ok());
     }
 }

@@ -1812,6 +1812,7 @@ mod tests {
     fn supplemental_static_edges_use_only_the_capacity_left_by_primary_calls() {
         use super::{StaticOccurrence, StaticResolution};
         use rift_provider::NormalizedTarget;
+        let fixture_file_key_1 = crate::test_capture::digest("");
 
         let path = "src/lib.rs";
         let alpha = fixture_symbol("alpha");
@@ -1826,7 +1827,7 @@ mod tests {
             binding: binding(path, start, start + 1),
             target: NormalizedTarget::Symbol(callee.clone()),
             target_binding: None,
-            source_identity: rift_core::FileDigest::of(b"supplemental fixture"),
+            source_identity: fixture_file_key_1.clone(),
             callee_range: rift_syntax::ByteRange {
                 start,
                 end: start + 1,
@@ -1919,6 +1920,15 @@ mod tests {
     fn captured_adjacency_replaces_old_and_new_endpoints_and_keeps_untouched_buckets() {
         use super::{DefinitionReuse, StaticOccurrence, StaticResolution, UnitDefinitions};
         use rift_provider::NormalizedTarget;
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::captured_adjacency_replaces_old_and_new_endpoints_and_keeps_untouched_buckets"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
 
         let from = fixture_symbol("from");
         let original = fixture_symbol("old");
@@ -1931,7 +1941,7 @@ mod tests {
             binding: binding(file, offset, offset + 1),
             target: NormalizedTarget::Symbol(endpoint.clone()),
             target_binding: None,
-            source_identity: rift_core::FileDigest::of(b"row"),
+            source_identity: fixture_file_key_1.clone(),
             callee_range: rift_syntax::ByteRange {
                 start: offset,
                 end: offset + 1,
@@ -2001,12 +2011,18 @@ mod tests {
     ) -> Arc<Vec<super::StaticOccurrence>> {
         use super::StaticOccurrence;
         use rift_provider::NormalizedTarget;
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::shared_call_rows").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         Arc::new(vec![
             StaticOccurrence {
                 binding: unit.clone(),
                 target: NormalizedTarget::Symbol(target.clone()),
                 target_binding: None,
-                source_identity: rift_core::FileDigest::of(b"input"),
+                source_identity: fixture_file_key_1.clone(),
                 callee_range: rift_syntax::ByteRange { start: 4, end: 5 },
                 role: ReferenceRole::Call,
                 edge_from: None,
@@ -2020,6 +2036,11 @@ mod tests {
     fn shared_primary_adjacency_requires_the_same_owner_and_rebuilds_external_tail() {
         use super::{DefinitionReuse, StaticResolution, UnitDefinitions};
         use crate::static_resolution::{ExternalOccurrence, OccurrenceRows};
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            "structural-fixture".to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
 
         let unit = binding("module.ts", 4, 5);
         let module = fixture_symbol("module");
@@ -2055,7 +2076,7 @@ mod tests {
                         target_revision: None,
                         binding: unit.clone(),
                         target: external.clone(),
-                        source_identity: rift_core::FileDigest::of(b"fixture"),
+                        source_identity: fixture_file_key_1.clone(),
                         callee_range: rift_syntax::ByteRange { start: 4, end: 5 },
                         role: ReferenceRole::Read,
                         edge_from: None,
@@ -2118,6 +2139,15 @@ mod tests {
     fn captured_adjacency_keeps_ordered_ties_and_priority_from_each_batch() {
         use super::{DefinitionReuse, StaticOccurrence, StaticResolution};
         use rift_provider::NormalizedTarget;
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::captured_adjacency_keeps_ordered_ties_and_priority_from_each_batch"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
 
         let from = fixture_symbol("caller");
         let to = fixture_symbol("target");
@@ -2127,7 +2157,7 @@ mod tests {
                 binding: binding("a.ts", 10, 11),
                 target: NormalizedTarget::Symbol(to.clone()),
                 target_binding: None,
-                source_identity: rift_core::FileDigest::of(b"declaration"),
+                source_identity: fixture_file_key_1.clone(),
                 callee_range: rift_syntax::ByteRange { start: 10, end: 11 },
                 role: ReferenceRole::Call,
                 edge_from: Some(from.clone()),
@@ -2183,6 +2213,7 @@ mod tests {
             UnitDefinitions,
         };
         use rift_provider::NormalizedTarget;
+        let fixture_file_key_1 = crate::test_capture::digest("");
 
         let containing_function = fixture_symbol("caller");
         let call_target = fixture_symbol("called");
@@ -2210,7 +2241,7 @@ mod tests {
                 binding: binding(path, start, end),
                 target: NormalizedTarget::Symbol(call_target.clone()),
                 target_binding: None,
-                source_identity: rift_core::FileDigest::of(b"fixture"),
+                source_identity: fixture_file_key_1.clone(),
                 callee_range: rift_syntax::ByteRange { start, end },
                 role: ReferenceRole::Call,
                 edge_from: None,
@@ -2223,7 +2254,7 @@ mod tests {
                     target_revision: None,
                     binding: binding(path, 31, 37),
                     target: fixture_symbol("external"),
-                    source_identity: rift_core::FileDigest::of(b"fixture"),
+                    source_identity: fixture_file_key_1.clone(),
                     callee_range: rift_syntax::ByteRange { start: 31, end: 37 },
                     role: ReferenceRole::Call,
                     edge_from: None,

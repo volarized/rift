@@ -5,7 +5,7 @@ use rift_error::{RiftError, errors};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use rift_core::FileDigest;
+use rift_core::FileKey;
 use rift_protocol::read::Language;
 
 use crate::rust::{RustGrammarSyntaxKind, RustSymbolKind};
@@ -28,7 +28,7 @@ pub struct SyntaxFactsParts {
     pub language: Language,
     /// Normalized declarations in source order.
     pub symbols: Vec<SyntaxSymbol>,
-    /// Full declarations omitted by the portable name bounds, in source order.
+    /// Full declarations with nonportable names, in source order.
     pub left_out_symbols: Vec<SyntaxSymbol>,
     /// Recorded export bindings. Missing facts remain unknown.
     pub export_bindings: Option<Vec<crate::SyntaxExportBinding>>,
@@ -49,7 +49,7 @@ pub struct SyntaxFactsParts {
     /// Complete Markdown structure, when present.
     pub markdown_facts: Option<crate::MarkdownFacts>,
     /// Identity key recorded for the original source.
-    pub source_identity: FileDigest,
+    pub source_identity: FileKey,
 }
 
 /// All Markdown fields needed for checked construction.

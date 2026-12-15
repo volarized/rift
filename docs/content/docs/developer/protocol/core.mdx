@@ -56,9 +56,9 @@ A package namespace starts with the authority that names the package. Yarn, pnpm
 use `npm` names. uv and Poetry use `pypi` names. The authority stays the same when the
 resolver changes.
 
-The key is never a digest. A `Digest` reaches the
-wire only as a short witness where byte identity matters: the first eight hex characters of a
-SHA-256. The server computes and compares the full digest internally, so it never travels whole.
+Files are identified by a Git blob OID and length, a captured path and stat record, or a
+package release and path. A `DerivationRevision` names the analyzer build's origin and
+incremental counter. Symbol keys retain their addresses, source units, and ranges.
 
 A symbol contribution names a source unit and byte range through its `SourceUnitSpan`, at the read's
 `revision`. A `SyntaxElement` inside a contribution carries that span as `contribution`. Its `index` counts

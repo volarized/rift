@@ -686,8 +686,7 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use rift_core::{
-        DeclarationBinding, FileDigest, ReferenceRole, SourcePath, SourceRange, SourceResolverId,
-        SourceUnitId,
+        DeclarationBinding, ReferenceRole, SourcePath, SourceRange, SourceResolverId, SourceUnitId,
     };
     use rift_protocol::identity::SymbolFqdn;
     use rift_protocol::read::EdgeKind;
@@ -713,6 +712,12 @@ mod tests {
     }
 
     fn occurrence(start: u64, edge_kind: Option<EdgeKind>) -> StaticOccurrence {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(module_path!(), "::occurrence").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+
         let unit = SourceUnitId::new(
             SourceResolverId::new("project").expect("fixture resolver"),
             SourcePath::new("src/lib.rs").expect("fixture path"),
@@ -725,7 +730,7 @@ mod tests {
             ),
             target: NormalizedTarget::Symbol(callee()),
             target_binding: None,
-            source_identity: FileDigest::of(b"capacity fixture"),
+            source_identity: fixture_file_key_1.clone(),
             callee_range: rift_syntax::ByteRange {
                 start,
                 end: start + 1,

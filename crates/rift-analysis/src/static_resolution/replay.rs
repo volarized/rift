@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, OnceLock, Weak};
 
 use rift_core::{
-    ContributionReference, DeclarationBinding, FileDigest, LoopBudget, ProjectPath, SourceUnitId,
+    ContributionReference, DeclarationBinding, FileKey, LoopBudget, ProjectPath, SourceUnitId,
 };
 use rift_protocol::read::EdgeKind;
 use rift_provider::{NormalizedGraph, NormalizedTarget, PublicationSet};
@@ -233,14 +233,14 @@ impl<'source> Files<'source> {
 /// Equal keys name equal bytes, so replay compares keys and never reads the bytes again.
 #[derive(Debug)]
 struct SourceContent {
-    key: FileDigest,
+    key: FileKey,
     shared: Option<Weak<String>>,
 }
 
 impl SourceContent {
     fn captured(document: &StaticSource<'_>) -> Self {
         Self {
-            key: document.identity,
+            key: document.identity.clone(),
             shared: document
                 .replay_content
                 .filter(|source| std::ptr::eq(source.as_str(), document.source))
@@ -259,7 +259,7 @@ struct Source {
     content: SourceContent,
     placement: Arc<DocumentPlacement>,
     package_binding_admission: Vec<bool>,
-    portable: OnceLock<Option<[u8; 32]>>,
+    portable: OnceLock<Option<String>>,
 }
 
 impl Source {
@@ -328,7 +328,7 @@ struct JavaScriptContext {
 /// requires the same complete selection for those namespace lookups.
 #[derive(Debug, PartialEq, Eq)]
 struct RustContext {
-    manifests: Vec<(ProjectPath, FileDigest)>,
+    manifests: Vec<(ProjectPath, FileKey)>,
     configuration: Option<(ProjectPath, Vec<String>)>,
     target: Option<RustTarget>,
     syntax: SyntaxLimits,
@@ -479,7 +479,7 @@ impl Entry {
         let mut rows = Vec::with_capacity(self.primary.occurrences.primary_len());
         self.primary.occurrences.append(
             file.document.placement.unit(),
-            self.primary.source_identity,
+            &self.primary.source_identity,
             &self.targets,
             [Some(&mut rows), None, None, None],
         );
@@ -577,9 +577,12 @@ impl Entry {
             entry.targets = targets.into_boxed_slice();
         }
         let primary = Arc::make_mut(&mut entry.primary);
-        primary
-            .occurrences
-            .repack_primary(&rows, unit, primary.source_identity, &entry.targets)?;
+        primary.occurrences.repack_primary(
+            &rows,
+            unit,
+            &primary.source_identity,
+            &entry.targets,
+        )?;
         Some(Cow::Owned(entry))
     }
 
@@ -781,8 +784,8 @@ pub(crate) struct StaticReplay {
     /// the previous one, so the late Rust output held there may repeat here.
     pub(super) rust_settled: bool,
     bytes: usize,
-    portable_javascript: OnceLock<Option<[u8; 32]>>,
-    portable_rust: OnceLock<Option<[u8; 32]>>,
+    portable_javascript: OnceLock<Option<Arc<str>>>,
+    portable_rust: OnceLock<Option<Arc<str>>>,
     #[cfg(test)]
     pub(super) reused: usize,
     #[cfg(test)]
@@ -1162,7 +1165,9 @@ impl<'index, 'source> Replay<'index, 'source> {
                 _ => {}
             }
         }
-        if let Some(bytes) = self.artifacts.and_then(|load| load(path))
+        if let Some(bytes) = self
+            .artifacts
+            .and_then(|load| load(path, self.current.portable_context(file.language)?))
             && let Some(entry) = codec::restore(&bytes, &self.current, self.index, file, budget)
             && let Some(output) = FileOutput::held(entry, FileWorkOrigin::Restored, file)
         {
@@ -1276,7 +1281,7 @@ impl<'index, 'source> Replay<'index, 'source> {
                 let mut rows = Vec::with_capacity(prior.import_charges.len());
                 entry.primary.occurrences.append(
                     file.document.placement.unit(),
-                    entry.primary.source_identity,
+                    &entry.primary.source_identity,
                     &entry.targets,
                     [Some(&mut rows), None, None, None],
                 );
@@ -2254,8 +2259,7 @@ fn validate_graph_reads<'index>(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Primary {
-    #[serde(with = "codec::source_identity")]
-    source_identity: FileDigest,
+    source_identity: FileKey,
     occurrences: Occurrences,
     rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolFqdn>,
     external: Vec<ExternalOccurrence>,
@@ -2327,7 +2331,7 @@ impl Primary {
         };
         let resolution = &result.resolution;
         let unit = file.document.placement.unit();
-        let source_identity = *file.document.facts.source_identity()?;
+        let source_identity = file.document.facts.source_identity()?.clone();
         let occurrences = Occurrences::capture(
             [
                 resolution.occurrences.unsealed(),
@@ -2336,7 +2340,7 @@ impl Primary {
                 &resolution.deferred_typescript_union_properties,
             ],
             unit,
-            source_identity,
+            &source_identity,
             probes,
         )?;
         Some(Self {
@@ -2432,7 +2436,7 @@ impl Primary {
         });
         self.occurrences.append(
             unit,
-            self.source_identity,
+            &self.source_identity,
             probes,
             [
                 include_primary.then_some(&mut primary),
@@ -2524,7 +2528,7 @@ mod tests {
         let namespace = rift_protocol::identity::SymbolNamespace::Local;
         let source = crate::PackageSource::new(&path, "[package]\nname='app'\nversion='0.1.0'\n");
         let digest = crate::test_capture::digest(source.text());
-        let files = [source.with_identity(digest)];
+        let files = [source.with_identity(&digest)];
         let input = ModulePlacementInput::project(
             &namespace,
             &language,
@@ -2534,7 +2538,7 @@ mod tests {
             crate::ExactPackageLimits::new(10, 1024),
         )?;
         let context = RustContext::captured(&input).expect("captured manifest");
-        assert_eq!(context.manifests, [(path.clone(), digest)]);
+        assert_eq!(context.manifests, [(path.clone(), digest.clone())]);
         let input = ModulePlacementInput::project(
             &namespace,
             &language,

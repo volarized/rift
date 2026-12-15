@@ -7,7 +7,7 @@ use rift_analysis::{
     ExactPackageInput, ExactPackageLimits, FrameworkContext, PackageAnalysis, PackageAnalyzer,
     PackageSource, PackageSyntax, PackageSyntaxSource,
 };
-use rift_core::{ContributionOrigin, FileDigest, ProjectPath, SourceKind, SourceLocation};
+use rift_core::{ContributionOrigin, FileKey, ProjectPath, SourceKind, SourceLocation};
 use rift_protocol::canonical::canonical_json;
 use rift_protocol::configuration::SyntaxFrameworkConfiguration;
 use rift_protocol::read::{PackageIdentity, PathPattern, ReadWarning, SyntaxFramework};
@@ -18,13 +18,13 @@ use rift_syntax::{
 fn sources<'a>(
     paths: &'a [ProjectPath],
     files: &'a [(&str, &'static str)],
+    keys: &'a [rift_core::FileKey],
 ) -> Vec<PackageSource<'a>> {
     paths
         .iter()
         .zip(files)
-        .map(|(path, (_, text))| {
-            PackageSource::new(path, text).with_identity(FileDigest::of(text.as_bytes()))
-        })
+        .zip(keys)
+        .map(|((path, (_, text)), key)| PackageSource::new(path, text).with_identity(key))
         .collect()
 }
 
@@ -66,7 +66,11 @@ fn angular_component_ownership_keeps_plain_html_and_package_boundaries() {
         ("apps/beacon/stylesheet.css", "p {color:red;}"),
     ];
     let paths = paths(&files);
-    let sources = sources(&paths, &files);
+    let keys = files
+        .iter()
+        .map(|(_, text)| super::test_capture::static_digest(text))
+        .collect::<Vec<_>>();
+    let sources = sources(&paths, &files, &keys);
     let context = FrameworkContext::resolve(&sources, &[], SyntaxLimits::default(), &|| false)
         .expect("component context");
     assert!(context.for_path(&paths[2]).expect("owned template").angular);
@@ -97,7 +101,7 @@ fn angular_component_ownership_keeps_plain_html_and_package_boundaries() {
         let source = SyntaxSource {
             path: &paths[index],
             text: files[index].1,
-            identity: Some(rift_core::FileDigest::of(files[index].1.as_bytes())),
+            identity: Some(&keys[index]),
         };
         let provider =
             rift_syntax::registry::provider_for_extension(if index == 1 { "ts" } else { "html" })
@@ -108,10 +112,7 @@ fn angular_component_ownership_keeps_plain_html_and_package_boundaries() {
         let (document, _, _) = context
             .apply(source, SyntaxLimits::default(), raw)
             .expect("component syntax");
-        assert_eq!(
-            document.source_identity(),
-            Some(&FileDigest::of(source.text.as_bytes()))
-        );
+        assert_eq!(document.source_identity(), Some(&keys[index]));
         assert_eq!(
             document.language().identity_segment(),
             if index == 2 {
@@ -137,7 +138,11 @@ fn angular_component_ownership_keeps_plain_html_and_package_boundaries() {
 fn explicit_angular_context_detects_conflicting_selections() {
     let files = [("view.html", "<p>{{ title }}</p>")];
     let paths = paths(&files);
-    let sources = sources(&paths, &files);
+    let keys = files
+        .iter()
+        .map(|(_, text)| super::test_capture::static_digest(text))
+        .collect::<Vec<_>>();
+    let sources = sources(&paths, &files, &keys);
     let selections = [SyntaxFrameworkConfiguration {
         include: vec![PathPattern("view.html".to_owned())],
         angular: true,
@@ -178,8 +183,16 @@ fn analyze_package(
     .expect("package origin");
     let paths = paths(files);
     let metadata_paths = self::paths(metadata);
-    let sources = sources(&paths, files);
-    let metadata_sources = self::sources(&metadata_paths, metadata);
+    let keys = files
+        .iter()
+        .map(|(_, text)| super::test_capture::static_digest(text))
+        .collect::<Vec<_>>();
+    let sources = sources(&paths, files, &keys);
+    let metadata_keys = metadata
+        .iter()
+        .map(|(_, text)| super::test_capture::static_digest(text))
+        .collect::<Vec<_>>();
+    let metadata_sources = self::sources(&metadata_paths, metadata, &metadata_keys);
     let bytes = files
         .iter()
         .chain(metadata)
@@ -231,7 +244,7 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
             let text = files
                 .iter()
                 .find(|(_, text)| {
-                    FileDigest::of(text.as_bytes()) == syntax.identity().source_identity
+                    super::test_capture::static_digest(text) == syntax.identity().source_identity
                 })
                 .expect("source witness")
                 .1;
@@ -262,7 +275,7 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
                     macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
                     scope: facts.scope().map(<[_]>::to_vec),
                     static_facts: facts.static_facts().cloned(),
-                    source_identity: syntax.identity().source_identity,
+                    source_identity: syntax.identity().source_identity.clone(),
                 },
             )
             .expect("restored raw facts");
@@ -297,7 +310,11 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
 fn framework_application_checks_source_witness_and_aggregate_bounds() {
     let files = [("view.html", "<p>{{title}}</p>")];
     let paths = paths(&files);
-    let sources = sources(&paths, &files);
+    let keys = files
+        .iter()
+        .map(|(_, text)| super::test_capture::static_digest(text))
+        .collect::<Vec<_>>();
+    let sources = sources(&paths, &files, &keys);
     let explicit = [SyntaxFrameworkConfiguration {
         include: vec![PathPattern("view.html".to_owned())],
         angular: true,
@@ -309,7 +326,7 @@ fn framework_application_checks_source_witness_and_aggregate_bounds() {
     let source = SyntaxSource {
         path: &paths[0],
         text: files[0].1,
-        identity: Some(rift_core::FileDigest::of(files[0].1.as_bytes())),
+        identity: Some(&keys[0]),
     };
     let raw = provider.analyze(source, limits).expect("raw syntax");
     let limited = SyntaxLimits::new(
@@ -322,7 +339,11 @@ fn framework_application_checks_source_witness_and_aggregate_bounds() {
     let changed = SyntaxSource {
         path: &paths[0],
         text: "<p>{{other}}</p>",
-        identity: Some(rift_core::FileDigest::from_bytes([1; 32])),
+        identity: Some(&rift_core::FileKey::released(
+            "fixture-record".into(),
+            "1".into(),
+            "source".into(),
+        )),
     };
     let changed_raw = provider
         .analyze(changed, limits)
@@ -407,9 +428,9 @@ fn framework_selection_uses_captured_git_and_stat_identities() {
         },
         FileIdentity::Stat(stat),
     ] {
-        let digest = FileDigest::of_identity(identity);
+        let digest = FileKey::captured(std::path::Path::new(path.as_str()), identity);
         let context = FrameworkContext::resolve(
-            &[source.with_identity(digest)],
+            &[source.with_identity(&digest)],
             &explicit,
             SyntaxLimits::default(),
             &|| false,
@@ -418,7 +439,10 @@ fn framework_selection_uses_captured_git_and_stat_identities() {
         assert!(context.for_source(&path, &digest).is_some());
         assert!(
             context
-                .for_source(&path, &FileDigest::of_identity(changed))
+                .for_source(
+                    &path,
+                    &FileKey::captured(std::path::Path::new(path.as_str()), changed)
+                )
                 .is_none()
         );
     }

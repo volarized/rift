@@ -360,7 +360,7 @@ impl WorkingFile {
                 rift_syntax::SyntaxSource {
                     path: file.path(),
                     text: &text,
-                    identity: Some(file.digest()),
+                    identity: Some(file.file_key()),
                 },
                 index.limits().syntax(),
             )
